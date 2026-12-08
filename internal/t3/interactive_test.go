@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/threads3/coder/internal/workspace"
 )
 
 type modelRequest struct {
@@ -93,6 +95,74 @@ func drainInteractive(t *testing.T, m tea.Model, cmd tea.Cmd) tea.Model {
 	}
 	t.Fatal("interactive turn did not finish")
 	return nil
+}
+
+func TestInteractiveForkPersistsTaskThread(t *testing.T) {
+	var requests atomic.Int32
+	fixture := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		if requests.Add(1) == 1 {
+			sseReply(w, map[string]any{"content": "Ready to fork."}, "stop")
+		} else {
+			sseTool(w, "fork-write", "write_file", `{"path":"changed.txt","content":"changed"}`)
+		}
+	})
+	repo, state := t.TempDir(), t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+	task, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.Thread = task.ID
+	task.Checkpoint, err = CreateCheckpoint(t.Context(), task.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fixture.cfg
+	cfg.Workdir = task.Path
+	cfg.OnThreadChange = func(id string) error {
+		task.Thread = id
+		return task.Save(state)
+	}
+	s, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, cmd := submitInteractive(s.(*session).interactiveModel(task.ID), "Start")
+	m = drainInteractive(t, m, cmd)
+	m, _ = submitInteractive(m, "/fork my-fork")
+	m, cmd = submitInteractive(m, "Write on the fork")
+	drainInteractive(t, m, cmd)
+
+	saved, err := workspace.Open(t.Context(), state, task.ID)
+	if err != nil || saved.Thread != "my-fork" {
+		t.Fatalf("reopened thread = %q; err=%v", saved.Thread, err)
+	}
+	reopened, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	got, err := reopened.Resume(t.Context(), saved.Thread, "", func(Event) error { return nil })
+	if err != nil || got.Status != NeedsApproval {
+		t.Fatalf("fork resume inspection = %+v; err=%v", got, err)
+	}
+	if err := RestoreCheckpoint(t.Context(), cfg, saved.Thread, saved.Checkpoint); err == nil ||
+		!strings.Contains(err.Error(), "waiting for an answer") {
+		t.Fatalf("restore did not reject the fork's pending approval: %v", err)
+	}
 }
 
 func TestInteractiveModelSetter(t *testing.T) {

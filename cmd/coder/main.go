@@ -96,6 +96,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		})
 	}
 	fmt.Fprintln(stderr, "coder workspace:", w.Path)
+	cfg.OnThreadChange = func(thread string) error {
+		w.Thread = thread
+		return w.Save(state)
+	}
 	s, err := t3.Open(cfg)
 	if err != nil {
 		return fail(err)

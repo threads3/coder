@@ -21,6 +21,7 @@ import (
 
 type Config struct {
 	Workdir, ConfigDir, Model, ApprovalMode, GitCommonDir string
+	OnThreadChange                                        func(string) error
 }
 
 type Event struct {

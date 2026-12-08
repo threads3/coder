@@ -28,7 +28,7 @@ coder task restore <task-id>
 coder task cleanup <task-id>
 ```
 
-`list` 和 `open` 输出 JSON；可在源仓库之外运行，使用创建任务时的状态目录。任务记录保存线程、初始提交、模型名、审批模式和启动前的 checkpoint（如可用），不保存模型凭据。交互模式仍可用 `/undo` 恢复单轮 checkpoint。
+`list` 和 `open` 输出 JSON；可在源仓库之外运行，使用创建任务时的状态目录。任务记录保存活动线程、初始提交、模型名、审批模式和启动前的 checkpoint（如可用），不保存模型凭据。交互模式下，`/fork` 会更新任务的活动线程，之后 `coder resume` 和 `coder task restore` 都使用该线程；仍可用 `/undo` 恢复单轮 checkpoint。
 
 `restore` 会将独立 worktree 的已跟踪文件、暂存区和普通未跟踪文件恢复到任务启动时，不回退对话或外部副作用，不触碰忽略文件。恢复前请保存后续改动。有待回答审批或待对账副作用时拒绝恢复；`--in-place` 任务不提供此命令。子模块或 sparse checkout 等不支持 checkpoint 的情况会告警，但仍可运行。 `cleanup` 不删除会话日志；对独立 worktree，仅在没有变更、忽略文件或额外提交且 Git 允许非强制删除时清理。`--in-place` 只清理任务记录，不删除原工作区。
 

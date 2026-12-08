@@ -2,6 +2,7 @@ package t3
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -18,6 +19,7 @@ const (
 type terminal struct {
 	tea.Model
 	running, cancelledTurn, cancelledSession, quitting bool
+	threadErr                                          error
 }
 
 type turnEvent struct{ msg tea.Msg }
@@ -28,16 +30,30 @@ func (s *session) Interactive(ctx context.Context, thread string) error {
 }
 
 func (s *session) interactiveModel(thread string) tea.Model {
+	t := &terminal{}
 	cfg := s.interactiveConfig(thread)
+	if save := s.cfg.OnThreadChange; save != nil {
+		cfg.OnThreadChange = func(id string) {
+			if err := save(id); err != nil {
+				t.threadErr = fmt.Errorf("persist active thread %q: %w", id, err)
+			}
+		}
+	}
 	cfg.Commands = map[string]func(string) string{
 		helpCommand: func(string) string { return "/model [spec] /compact /cost /undo /tree /fork [id]" },
 	}
-	return &terminal{Model: tui.New(cfg)}
+	t.Model = tui.New(cfg)
+	return t
 }
 
 func interactiveError(final tea.Model, err error) error {
-	if t, ok := final.(*terminal); err == nil && ok && t.cancelledSession {
-		return context.Canceled
+	if t, ok := final.(*terminal); err == nil && ok {
+		if t.threadErr != nil {
+			return t.threadErr
+		}
+		if t.cancelledSession {
+			return context.Canceled
+		}
 	}
 	return err
 }
@@ -68,6 +84,9 @@ func (t *terminal) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	var cmd tea.Cmd
 	t.Model, cmd = t.Model.Update(msg)
+	if t.threadErr != nil {
+		return t, tea.Quit
+	}
 	// The pinned TUI emits commands only to wait for the turn or to quit.
 	// Tag stream reads so a keypress returning no command doesn't end the turn.
 	if cmd != nil {

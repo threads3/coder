@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/threads3/threads3/log"
 )
+
+var threadID = regexp.MustCompile(`^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+){0,15}$`)
 
 func taskPath(state, id string) (string, error) {
 	suffix, ok := strings.CutPrefix(id, "task-")
@@ -59,7 +62,8 @@ func record(state, id string) (Workspace, error) {
 	if w.InPlace {
 		expected = w.Repository
 	}
-	if w.ID != id || w.Path != expected || !filepath.IsAbs(w.Repository) || w.Base == "" || (w.Thread != "" && w.Thread != w.ID) {
+	if w.ID != id || w.Path != expected || !filepath.IsAbs(w.Repository) || w.Base == "" ||
+		(w.Thread != "" && (len(w.Thread) > 256 || !threadID.MatchString(w.Thread))) {
 		return Workspace{}, errors.New("invalid task workspace record")
 	}
 	return w, nil
