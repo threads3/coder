@@ -160,11 +160,23 @@ func finish(r *agent.Result, emit func(Event) error) (Result, error) {
 		for _, p := range r.Pending {
 			if req, ok := requests[p.Key]; ok {
 				result.Status = NeedsApproval
-				if err := emit(Event{Type: "approval.needed", ApprovalKey: p.Key, ToolCallID: req.CallID, ToolName: req.Tool}); err != nil {
+				callID := req.CallID
+				if callID == "" && req.Tool == "task" && len(req.Nested) != 0 {
+					callID = delegationCallID(p.Key)
+				}
+				if err := emit(Event{Type: "approval.needed", ApprovalKey: p.Key, ToolCallID: callID, ToolName: req.Tool}); err != nil {
 					return Result{}, err
 				}
 			}
 		}
 	}
 	return result, nil
+}
+
+func delegationCallID(key string) string {
+	tail, ok := strings.CutPrefix(key, "deep/task-approval/")
+	if i := strings.LastIndexByte(tail, '/'); ok && i > 0 {
+		return tail[:i]
+	}
+	return ""
 }
