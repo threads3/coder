@@ -36,6 +36,7 @@ func TestHeadlessCLI(t *testing.T) {
 	}{
 		{"read", "plan", "read_file", `{"path":"sample.txt"}`, "completed", 0, 2, false, []string{"run.started", "tool.call", "tool.result", "message", "run.finished"}},
 		{"approval", "ask", "write_file", `{"path":"sample.txt","content":"edited"}`, "needs_approval", 10, 1, true, []string{"run.started", "tool.call", "approval.needed", "run.finished"}},
+		{"max-tokens", "plan", "", "", "failed", 1, 1, false, []string{"run.started", "message", "run.finished"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			repo, state := t.TempDir(), t.TempDir()
@@ -98,6 +99,14 @@ func TestHeadlessCLI(t *testing.T) {
 			}
 			if start.BaseCommit != base || string(events[len(events)-1].Status) != test.status {
 				t.Fatalf("base/status mismatch: %s", out)
+			}
+			if test.tool == "" {
+				var finish struct{ Reason string }
+				lines := bytes.Split(bytes.TrimSpace(out), []byte("\n"))
+				if err := json.Unmarshal(lines[len(lines)-1], &finish); err != nil || finish.Reason != "max_tokens" {
+					t.Fatalf("missing max_tokens reason: %s (%v)", out, err)
+				}
+				return
 			}
 			if events[1].ToolName != test.tool || events[1].ToolCallID != "fixture-call" ||
 				events[2].ToolCallID != events[1].ToolCallID {
@@ -165,7 +174,9 @@ func fixture(t *testing.T, tool, args string) (*httptest.Server, *atomic.Int32) 
 		}
 		delta := map[string]any{"role": "assistant"}
 		finish := "tool_calls"
-		if n == 1 {
+		if n == 1 && tool == "" {
+			delta["content"], finish = "Partial answer", "length"
+		} else if n == 1 {
 			delta["tool_calls"] = []any{map[string]any{
 				"index": 0, "id": "fixture-call", "type": "function",
 				"function": map[string]string{"name": tool, "arguments": args},

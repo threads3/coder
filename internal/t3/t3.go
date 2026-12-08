@@ -42,6 +42,7 @@ const (
 type Result struct {
 	Status Status
 	Text   string
+	Reason string
 }
 
 type Session interface {
@@ -161,7 +162,11 @@ func finish(r *agent.Result, emit func(Event) error) (Result, error) {
 	result := Result{Status: Blocked, Text: r.Text()}
 	switch r.Status {
 	case agent.StatusReady:
-		if r.Message == nil || r.Message.StopReason != schema.StopRefusal {
+		switch {
+		case r.Message != nil && r.Message.StopReason == schema.StopMaxTokens:
+			result.Status, result.Reason = Failed, schema.StopMaxTokens
+		case r.Message != nil && r.Message.StopReason == schema.StopRefusal:
+		default:
 			result.Status = Completed
 		}
 	case agent.StatusPaused:

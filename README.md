@@ -30,7 +30,7 @@ coder -p "阅读 README，指出安装步骤中的不明确之处" --model opena
 | 0 | `completed`：智能体完成一轮，不代表改动通过验证 |
 | 10 | `needs_approval`：等待人工审批 |
 | 11 | `blocked`：拒绝、等待其他输入或需要对账 |
-| 1 | `failed`：调用或 CLI 失败 |
+| 1 | `failed`：调用或 CLI 失败；模型输出被截断时，`run.finished.reason` 为 `max_tokens` |
 | 130 | `cancelled`：已取消 |
 
 ## 开发

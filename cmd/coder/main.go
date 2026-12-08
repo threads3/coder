@@ -94,6 +94,7 @@ type wireEvent struct {
 	Workspace  string    `json:"workspace,omitempty"`
 	BaseCommit string    `json:"base_commit,omitempty"`
 	Status     t3.Status `json:"status,omitempty"`
+	Reason     string    `json:"reason,omitempty"`
 	t3.Event
 }
 
@@ -135,7 +136,7 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, prom
 		result.Status = t3.Failed
 	}
 	if jsonl {
-		if err := encode(wireEvent{Event: t3.Event{Type: "run.finished"}, Status: result.Status}); err != nil {
+		if err := encode(wireEvent{Event: t3.Event{Type: "run.finished"}, Status: result.Status, Reason: result.Reason}); err != nil {
 			fmt.Fprintln(stderr, "coder:", err)
 			return exitCode(t3.Failed)
 		}
@@ -148,6 +149,9 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, prom
 		}
 		if result.Status == t3.Blocked {
 			fmt.Fprintln(stderr, "coder: the run is blocked")
+		}
+		if result.Reason != "" {
+			fmt.Fprintln(stderr, "coder:", result.Reason)
 		}
 	}
 	return exitCode(result.Status)
