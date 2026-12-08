@@ -2,10 +2,12 @@ module github.com/threads3/coder
 
 go 1.26.0
 
-require github.com/threads3/threads3 v0.4.1-0.20261208061539-f5978c3e2298
+require (
+	charm.land/bubbletea/v2 v2.2.0
+	github.com/threads3/threads3 v0.4.1-0.20261208061539-f5978c3e2298
+)
 
 require (
-	charm.land/bubbletea/v2 v2.2.0 // indirect
 	charm.land/lipgloss/v2 v2.1.1 // indirect
 	github.com/charmbracelet/colorprofile v0.4.3 // indirect
 	github.com/charmbracelet/ultraviolet v0.0.0-20261008173134-6b8d4baf91b4 // indirect

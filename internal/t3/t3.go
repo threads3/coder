@@ -57,6 +57,7 @@ type Session interface {
 
 type session struct {
 	a     *code.Agent
+	cfg   Config
 	model string
 	mode  code.ApprovalMode
 }
@@ -71,10 +72,19 @@ func Open(cfg Config) (Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	m, err := provider.Open(cfg.Model)
+	s := &session{cfg: cfg}
+	if _, err := s.rebuild(cfg.Model, mode); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *session) rebuild(spec string, mode code.ApprovalMode) (*code.Agent, error) {
+	m, err := provider.Open(spec)
 	if err != nil {
 		return nil, err
 	}
+	cfg := s.cfg
 	coding := code.Config{
 		Name: "coder", Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
 		Rules: []policy.Rule{
@@ -94,7 +104,11 @@ func Open(cfg Config) (Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &session{a: a, model: cfg.Model, mode: mode}, nil
+	if s.a != nil {
+		_ = s.a.Close()
+	}
+	s.a, s.model, s.mode = a, spec, mode
+	return a, nil
 }
 
 func isWithin(root, path string) bool {
@@ -118,9 +132,21 @@ func (s gitMetadataSandbox) Wrap(ctx context.Context, spec sandbox.Spec, argv []
 func (s *session) Close() error { return s.a.Close() }
 
 func (s *session) Interactive(ctx context.Context, thread string) error {
-	return tui.Run(ctx, tui.Config{
+	return tui.Run(ctx, s.interactiveConfig(thread))
+}
+
+func (s *session) interactiveConfig(thread string) tui.Config {
+	return tui.Config{
 		Agent: s.a, Workdir: s.a.Env.Workdir, Thread: thread, Model: s.model, ApprovalMode: s.mode,
-	})
+		SetModel: func(spec string) (*code.Agent, error) { return s.rebuild(spec, s.mode) },
+		SetApprovalMode: func(mode code.ApprovalMode) (*code.Agent, error) {
+			mode, err := code.ParseApprovalMode(string(mode))
+			if err != nil {
+				return nil, err
+			}
+			return s.rebuild(s.model, mode)
+		},
+	}
 }
 
 func (s *session) Run(ctx context.Context, thread, prompt string, emit func(Event) error) (Result, error) {
