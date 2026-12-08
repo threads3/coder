@@ -23,16 +23,17 @@ func populateSubmodules(ctx context.Context, source, target string) error {
 	if err != nil {
 		return err
 	}
-	links := map[string]bool{}
+	links := map[string]string{}
 	for entry := range strings.SplitSeq(index, "\x00") {
 		meta, path, _ := strings.Cut(entry, "\t")
-		if strings.HasPrefix(meta, "160000 ") {
-			links[path] = true
+		if oid, ok := strings.CutPrefix(meta, "160000 "); ok {
+			links[path], _, _ = strings.Cut(oid, " ")
 		}
 	}
 	for entry := range strings.SplitSeq(config, "\x00") {
 		key, path, _ := strings.Cut(entry, "\n")
-		if !strings.HasPrefix(key, "submodule.") || !strings.HasSuffix(key, ".path") || !links[path] {
+		oid, linked := links[path]
+		if !strings.HasPrefix(key, "submodule.") || !strings.HasSuffix(key, ".path") || !linked {
 			continue
 		}
 		localPath, err := filepath.Localize(path)
@@ -49,10 +50,14 @@ func populateSubmodules(ctx context.Context, source, target string) error {
 		if err != nil {
 			return err
 		}
-		url := strings.TrimSuffix(key, ".path") + ".url=" + gitdir
-		if _, err := git(ctx, target, "-c", "submodule.recurse=false", "-c", url,
-			"submodule", "update", "--init", "--no-fetch", "--checkout", "--", path); err != nil {
+		if _, err := git(ctx, target, "clone", "--origin", "origin", "--no-checkout", "--no-hardlinks", "--no-recurse-submodules", "--", gitdir, dst); err != nil {
 			return fmt.Errorf("populate submodule %q from the source checkout: %w", path, err)
+		}
+		if _, err := git(ctx, dst, "remote", "remove", "origin"); err != nil {
+			return fmt.Errorf("remove local clone remote for submodule %q: %w", path, err)
+		}
+		if _, err := git(ctx, dst, "checkout", "--detach", "--no-recurse-submodules", oid, "--"); err != nil {
+			return fmt.Errorf("check out recorded commit for submodule %q: %w", path, err)
 		}
 		if err := populateSubmodules(ctx, src, dst); err != nil {
 			return err

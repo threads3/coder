@@ -3,6 +3,7 @@ package workspace
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -53,11 +54,69 @@ func TestPrepareCopiesInitializedSubmodulesWithoutRemotes(t *testing.T) {
 	}
 }
 
-func mustGit(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	if _, err := git(t.Context(), dir, args...); err != nil {
+func TestPreparePreservesConfiguredSubmoduleGitDir(t *testing.T) {
+	root := t.TempDir()
+	commands, err := git(t.Context(), root, "help", "-c")
+	if err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(commands, "init.defaultSubmodulePathConfig") {
+		t.Skip("Git does not support the submodulePathConfig extension")
+	}
+	repo, child := filepath.Join(root, "parent"), filepath.Join(root, "child")
+	mustGit(t, root, "-c", "init.defaultSubmodulePathConfig=true", "init", "-q", repo)
+	mustGit(t, root, "init", "-q", child)
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(child, "sample.txt"), "committed")
+	mustGit(t, child, "add", "sample.txt")
+	commit(t, child)
+	mustGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", "--name", "child", child, "deps/child")
+	commit(t, repo)
+	src := filepath.Join(repo, "deps", "child")
+	gitdir := mustGit(t, src, "rev-parse", "--absolute-git-dir")
+	mustGit(t, repo, "config", "submodule.child.gitdir", gitdir)
+	write(filepath.Join(src, "sample.txt"), "staged")
+	mustGit(t, src, "add", "sample.txt")
+	write(filepath.Join(src, "sample.txt"), "unstaged")
+	wantWorktree := mustGit(t, src, "rev-parse", "--show-toplevel")
+
+	w, err := Prepare(t.Context(), repo, filepath.Join(root, "state"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(w.Path, "deps", "child")
+	if got := mustGit(t, dst, "rev-parse", "--absolute-git-dir"); got == gitdir {
+		t.Errorf("task submodule shares the source Git directory %q", gitdir)
+	}
+	if got := mustGit(t, src, "rev-parse", "--show-toplevel"); got != wantWorktree {
+		t.Errorf("source worktree = %q, want %q", got, wantWorktree)
+	}
+	if got, err := git(t.Context(), src, "show", ":sample.txt"); err != nil || got != "staged" {
+		t.Errorf("source index content = %q (%v), want staged", got, err)
+	}
+	for path, want := range map[string]string{
+		filepath.Join(src, "sample.txt"): "unstaged",
+		filepath.Join(dst, "sample.txt"): "committed",
+	} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Errorf("read %s: got %q (%v), want %q", path, got, err, want)
+		}
+	}
+}
+
+func mustGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := git(t.Context(), dir, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 func commit(t *testing.T, dir string) {
