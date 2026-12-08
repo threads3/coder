@@ -41,6 +41,7 @@ func TestHeadlessCLI(t *testing.T) {
 		{"approval", "ask", "write_file", `{"path":"sample.txt","content":"edited"}`, "needs_approval", 10, 1, true, []string{"run.started", "tool.call", "approval.needed", "run.finished"}},
 		{"resume-approve", "ask", "write_file", `{"path":"sample.txt","content":"edited"}`, "needs_approval", 10, 1, false, []string{"run.started", "tool.call", "approval.needed", "run.finished"}},
 		{"resume-reject", "ask", "write_file", `{"path":"sample.txt","content":"edited"}`, "needs_approval", 10, 1, false, []string{"run.started", "tool.call", "approval.needed", "run.finished"}},
+		{"resume-delegated", "ask", "task", `{"description":"Edit sample.txt","subagent_type":"general-purpose"}`, "needs_approval", 10, 2, false, []string{"run.started", "tool.call", "tool.call", "approval.needed", "run.finished"}},
 		{"max-tokens", "plan", "", "", "failed", 1, 1, false, []string{"run.started", "message", "run.finished"}},
 		{"git-status", "auto", "git_status", `{}`, "completed", 0, 2, false, []string{"run.started", "tool.call", "tool.result", "message", "run.finished"}},
 	} {
@@ -122,12 +123,16 @@ func TestHeadlessCLI(t *testing.T) {
 				}
 				return
 			}
+			outcome := events[len(events)-2]
+			if test.exit == 0 {
+				outcome = events[2]
+			}
 			if events[1].ToolName != test.tool || events[1].ToolCallID != "fixture-call" ||
-				events[2].ToolCallID != events[1].ToolCallID {
+				outcome.ToolCallID != events[1].ToolCallID {
 				t.Fatalf("tool evidence mismatch: %s", out)
 			}
 			if test.exit == 10 {
-				if events[2].ApprovalKey == "" || events[2].ToolName != test.tool {
+				if outcome.ApprovalKey == "" || outcome.ToolName != test.tool {
 					t.Fatalf("missing approval details: %s", out)
 				}
 			} else if events[2].IsError == nil || *events[2].IsError || events[3].Text != "Checked the fixture." {
@@ -159,8 +164,10 @@ func TestHeadlessCLI(t *testing.T) {
 				assertGolden(t, "initial", out, start, "")
 			}
 			if decision, ok := strings.CutPrefix(test.name, "resume-"); ok {
-				key := events[2].ApprovalKey
-				assertGolden(t, "pending", out, start, key)
+				key := outcome.ApprovalKey
+				if test.tool != "task" {
+					assertGolden(t, "pending", out, start, key)
+				}
 				resume := func(want int, answers string) []byte {
 					t.Helper()
 					cmd := exec.CommandContext(ctx, bin, "resume", "--task", start.TaskID, "--output", "jsonl", "--answers", answers)
@@ -176,17 +183,31 @@ func TestHeadlessCLI(t *testing.T) {
 				}
 				resume(1, `{"wrong-key":{"type":"approve"}}`)
 				resume(10, "")
-				if requests.Load() != 1 {
+				if requests.Load() != int32(test.requests) {
 					t.Fatal("inspection or invalid answer called model")
 				}
 				answer := fmt.Sprintf(`{%q:{"type":%q}}`, key, decision)
+				totalRequests := test.requests + 1
+				if test.tool == "task" {
+					if len(outcome.Nested) != 1 {
+						t.Fatalf("expected exactly one delegated approval: %s", out)
+					}
+					for child, approval := range outcome.Nested {
+						if approval.Tool != "write_file" {
+							t.Fatalf("expected delegated write approval: %s", out)
+						}
+						answer = fmt.Sprintf(`{%q:{%q:{"type":"approve"}}}`, key, child)
+					}
+					decision = "approve"
+					totalRequests++
+				}
 				assertGolden(t, test.name, resume(0, answer), start, key)
 				assertGolden(t, "resume-blocked", resume(11, answer), start, key)
 				wantFile := "committed fixture"
 				if decision == "approve" {
 					wantFile = "edited"
 				}
-				if got, err := os.ReadFile(filepath.Join(start.Workspace, "sample.txt")); err != nil || string(got) != wantFile || requests.Load() != 2 {
+				if got, err := os.ReadFile(filepath.Join(start.Workspace, "sample.txt")); err != nil || string(got) != wantFile || requests.Load() != int32(totalRequests) {
 					t.Fatalf("after resume: file=%q err=%v requests=%d", got, err, requests.Load())
 				}
 			}
@@ -355,6 +376,17 @@ func fixture(t *testing.T, tool, args string) (*httptest.Server, *atomic.Int32) 
 				"index": 0, "id": "fixture-call", "type": "function",
 				"function": map[string]string{"name": tool, "arguments": args},
 			}}
+		} else if tool == "task" && n == 2 {
+			delta["tool_calls"] = []any{map[string]any{
+				"index": 0, "id": "child-write", "type": "function",
+				"function": map[string]string{"name": "write_file", "arguments": `{"path":"sample.txt","content":"edited"}`},
+			}}
+		} else if tool == "task" && (n == 3 || n == 4) {
+			reply := "Child edited the file."
+			if n == 4 {
+				reply = "Parent finished."
+			}
+			delta["content"], finish = reply, "stop"
 		} else {
 			want := map[string]string{"read_file": "committed fixture", "git_status": "HEAD (no branch)"}[tool]
 			var read bool
