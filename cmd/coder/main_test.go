@@ -260,7 +260,8 @@ func TestTaskLifecycle(t *testing.T) {
 		}
 	}
 	write(repo, "sample.txt", "original")
-	gitTest(t, repo, "add", "sample.txt")
+	write(repo, ".gitignore", "original-ignore.txt\n")
+	gitTest(t, repo, "add", "sample.txt", ".gitignore")
 	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
 	w, err := workspace.Prepare(t.Context(), repo, state, false)
 	if err != nil {
@@ -304,8 +305,18 @@ func TestTaskLifecycle(t *testing.T) {
 	gitTest(t, w.Path, "add", "sample.txt")
 	write(w.Path, "sample.txt", "unstaged")
 	write(w.Path, "extra.txt", "untracked")
+	write(w.Path, ".gitignore", "protected.txt\n")
+	write(w.Path, "protected.txt", "ignored before restore")
+	gitTest(t, w.Path, "check-ignore", "--", "protected.txt")
 	command(1, "cleanup", w.ID)
 	command(0, "restore", w.ID)
+	protected := filepath.Join(w.Path, "protected.txt")
+	if got, err := os.ReadFile(protected); err != nil || string(got) != "ignored before restore" {
+		t.Fatalf("restore lost newly ignored file: %q (%v)", got, err)
+	}
+	if err := os.Remove(protected); err != nil {
+		t.Fatal(err)
+	}
 	if got := gitTest(t, w.Path, "status", "--porcelain"); got != "" {
 		t.Fatalf("restore left changes: %s", got)
 	}
