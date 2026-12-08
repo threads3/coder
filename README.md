@@ -63,4 +63,6 @@ coder resume --task "$task_id" --output jsonl --answers '{"<approval_key>":{"typ
 
 ## 开发
 
+交互和非交互共用编码工作流：理解需求 → 定位代码 → 计划 → 修改 → 验证 → 审查 diff → 报告。工作流提示要求模型报告实际运行的检查命令及结果，并区分通过、失败、受阻和未运行；`completed` 只表示本轮结束，不表示检查通过。
+
 见 [AGENTS.md](AGENTS.md)；端到端测试用本地假模型，不需要 API 密钥。
