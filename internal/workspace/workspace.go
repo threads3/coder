@@ -95,6 +95,9 @@ func Prepare(ctx context.Context, dir, state string, inPlace bool) (Workspace, e
 		if _, err := git(ctx, root, "worktree", "add", "--detach", "--", w.Path, base); err != nil {
 			return Workspace{}, fmt.Errorf("create task worktree: %w", err)
 		}
+		if err := populateSubmodules(ctx, root, w.Path); err != nil {
+			return Workspace{}, err
+		}
 	}
 	b, err := json.MarshalIndent(w, "", "  ")
 	if err != nil {
@@ -140,6 +143,7 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 			return false
 		}
 	})
+	cmd.Env = append(cmd.Env, "GIT_ALLOW_PROTOCOL=file", "GIT_NO_LAZY_FETCH=1")
 	out, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError
