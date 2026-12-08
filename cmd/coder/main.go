@@ -142,6 +142,7 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, json
 		}
 		if ev.Type == "approval.needed" {
 			fmt.Fprintf(stderr, "coder: approval needed for %s (%s)\n", ev.ToolName, ev.ApprovalKey)
+			printNestedApprovals(stderr, "  ", ev.Nested)
 		}
 		return nil
 	}

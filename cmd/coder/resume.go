@@ -4,11 +4,22 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
+	"maps"
+	"slices"
 
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
+
+func printNestedApprovals(w io.Writer, indent string, options map[string]t3.ApprovalOption) {
+	for _, key := range slices.Sorted(maps.Keys(options)) {
+		option := options[key]
+		fmt.Fprintf(w, "%s%s (%s)\n", indent, option.Tool, key)
+		printNestedApprovals(w, indent+"  ", option.Nested)
+	}
+}
 
 func resumeCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("coder resume", flag.ContinueOnError)
