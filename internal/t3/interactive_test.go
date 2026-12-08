@@ -18,6 +18,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/threads3/coder/internal/workspace"
+	"github.com/threads3/threads3/log"
 )
 
 type modelRequest struct {
@@ -192,7 +193,7 @@ func TestInteractiveModelSetter(t *testing.T) {
 	m, cmd := submitInteractive(s.interactiveModel("fixture"), "Start the conversation")
 	m = drainInteractive(t, m, cmd)
 	m, _ = submitInteractive(m, "/help")
-	if help := m.View().Content; !strings.Contains(help, "/model [spec]") || strings.Contains(help, "/approve-mode") {
+	if help := m.View().Content; !strings.Contains(help, "/model [spec]") || !strings.Contains(help, "/approve-mode [plan|ask|auto|yolo]") {
 		t.Errorf("incorrect slash command help: %q", help)
 	}
 	m, _ = submitInteractive(m, "/model does-not-exist:invalid")
@@ -234,7 +235,7 @@ func TestInteractiveHelpLeavesConversationTextIntact(t *testing.T) {
 		"Reply: " + original,
 		"  + " + original,
 		"approval required: write_file {\"content\":\"" + original,
-		"/model [spec] /compact /cost /undo /tree /fork [id]",
+		"/model [spec] /compact /cost /approve-mode [plan|ask|auto|yolo] /undo /tree /fork [id]",
 	} {
 		if !strings.Contains(view, want) {
 			t.Errorf("missing %q in view: %q", want, view)
@@ -339,11 +340,20 @@ func TestInteractiveApprovalModeDoesNotChangeReplay(t *testing.T) {
 					sseReply(w, map[string]any{"content": "First turn ended."}, "stop")
 				case 3:
 					sseReply(w, map[string]any{"content": "New text only."}, "stop")
+				case 4:
+					sseTool(w, "write-2", "write_file", `{"path":"new.txt","content":"new"}`)
+				case 5:
+					sseReply(w, map[string]any{"content": "New write finished."}, "stop")
 				default:
 					t.Error("unexpected model request")
 					http.Error(w, "unexpected request", http.StatusBadRequest)
 				}
 			})
+			var savedMode string
+			s.cfg.OnApprovalModeChange = func(mode string) error {
+				savedMode = mode
+				return nil
+			}
 			m, cmd := submitInteractive(s.interactiveModel("fixture"), "Write the file")
 			m = drainInteractive(t, m, cmd)
 			if test.reject {
@@ -366,9 +376,8 @@ func TestInteractiveApprovalModeDoesNotChangeReplay(t *testing.T) {
 			checkFile("first turn")
 			m, _ = submitInteractive(m, "/approve-mode "+test.attemptedMode)
 			m, _ = submitInteractive(m, "/approve-mode")
-			if view := m.View().Content; !strings.Contains(view, "approval mode cannot be changed by this host") ||
-				!strings.Contains(view, "approval mode: "+test.startingMode) {
-				t.Errorf("expected read-only approval mode: %q", view)
+			if view := m.View().Content; savedMode != test.attemptedMode || !strings.Contains(view, "approval mode: "+test.attemptedMode) {
+				t.Fatalf("expected switched approval mode, persisted=%q: %q", savedMode, view)
 			}
 			m, cmd = submitInteractive(m, "Reply with text only")
 			m = drainInteractive(t, m, cmd)
@@ -376,6 +385,42 @@ func TestInteractiveApprovalModeDoesNotChangeReplay(t *testing.T) {
 			if view := m.View().Content; !strings.Contains(view, "New text only.") || strings.Contains(view, " approval ") {
 				t.Errorf("text-only turn did not finish without another approval: %q", view)
 			}
+			m, cmd = submitInteractive(m, "Do a new write")
+			m = drainInteractive(t, m, cmd)
+			path = filepath.Join(s.a.Env.Workdir, "new.txt")
+			data, err := os.ReadFile(path)
+			if test.attemptedMode == "auto" {
+				if err != nil || string(data) != "new" || !strings.Contains(m.View().Content, "New write finished.") {
+					t.Fatalf("new write did not run under auto: %q (%v); %s", data, err, m.View().Content)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) || !strings.Contains(m.View().Content, "approval required: write_file") {
+				t.Fatalf("new write did not pause under ask: %q (%v); %s", data, err, m.View().Content)
+			}
 		})
+	}
+}
+
+func TestInteractiveApprovalModeRefusesLegacySession(t *testing.T) {
+	s := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		t.Error("switching mode should not call the model")
+		http.Error(w, "unexpected model request", http.StatusBadRequest)
+	})
+	h, err := s.a.Env.Store.Create(t.Context(), log.Header{ID: "legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.Append(t.Context(), log.Step.MustNew(log.StepData{Key: "input#1", Result: json.RawMessage(`1`)}))
+	if err := errors.Join(err, h.Close()); err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.OnApprovalModeChange = func(string) error {
+		t.Fatal("legacy mode change reached the host")
+		return nil
+	}
+	m, _ := submitInteractive(s.interactiveModel("legacy"), "/approve-mode auto")
+	m, _ = submitInteractive(m, "/approve-mode")
+	if view := m.View().Content; !strings.Contains(view, "sessions created before policy decisions were journaled") ||
+		!strings.Contains(view, "approval mode: ask") {
+		t.Fatalf("legacy approval mode was not preserved: %s", view)
 	}
 }

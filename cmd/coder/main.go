@@ -96,9 +96,22 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		})
 	}
 	fmt.Fprintln(stderr, "coder workspace:", w.Path)
+	save := func(next workspace.Workspace) error {
+		if err := next.Save(state); err != nil {
+			return err
+		}
+		w = next
+		return nil
+	}
 	cfg.OnThreadChange = func(thread string) error {
-		w.Thread = thread
-		return w.Save(state)
+		next := w
+		next.Thread = thread
+		return save(next)
+	}
+	cfg.OnApprovalModeChange = func(mode string) error {
+		next := w
+		next.ApprovalMode = mode
+		return save(next)
 	}
 	s, err := t3.Open(cfg)
 	if err != nil {

@@ -40,7 +40,9 @@ func (s *session) interactiveModel(thread string) tea.Model {
 		}
 	}
 	cfg.Commands = map[string]func(string) string{
-		helpCommand: func(string) string { return "/model [spec] /compact /cost /undo /tree /fork [id]" },
+		helpCommand: func(string) string {
+			return "/model [spec] /compact /cost /approve-mode [plan|ask|auto|yolo] /undo /tree /fork [id]"
+		},
 	}
 	t.Model = tui.New(cfg)
 	return t

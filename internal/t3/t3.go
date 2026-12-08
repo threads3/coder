@@ -22,6 +22,7 @@ import (
 type Config struct {
 	Workdir, ConfigDir, Model, ApprovalMode, GitCommonDir string
 	OnThreadChange                                        func(string) error
+	OnApprovalModeChange                                  func(string) error
 }
 
 type Event struct {
@@ -93,13 +94,17 @@ func Open(cfg Config) (Session, error) {
 }
 
 func (s *session) rebuild(spec string) (*code.Agent, error) {
+	return s.rebuildWithMode(spec, s.mode)
+}
+
+func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Agent, error) {
 	m, err := provider.Open(spec)
 	if err != nil {
 		return nil, err
 	}
 	cfg := s.cfg
 	coding := code.Config{
-		Name: "coder", Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: s.mode,
+		Name: "coder", Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
 		Rules: []policy.Rule{
 			{Tool: "web_fetch", Decision: policy.DecisionDeny},
 			{Tool: "web_search", Decision: policy.DecisionDeny},
@@ -117,10 +122,16 @@ func (s *session) rebuild(spec string) (*code.Agent, error) {
 	if err != nil {
 		return nil, err
 	}
+	if mode != s.mode && cfg.OnApprovalModeChange != nil {
+		if err := cfg.OnApprovalModeChange(string(mode)); err != nil {
+			_ = a.Close()
+			return nil, fmt.Errorf("persist approval mode: %w", err)
+		}
+	}
 	if s.a != nil {
 		_ = s.a.Close()
 	}
-	s.a, s.model = a, spec
+	s.a, s.model, s.mode = a, spec, mode
 	return a, nil
 }
 
@@ -148,6 +159,13 @@ func (s *session) interactiveConfig(thread string) tui.Config {
 	return tui.Config{
 		Agent: s.a, Workdir: s.a.Env.Workdir, Thread: thread, Model: s.model, ApprovalMode: s.mode,
 		SetModel: s.rebuild,
+		SetApprovalMode: func(mode code.ApprovalMode) (*code.Agent, error) {
+			mode, err := code.ParseApprovalMode(string(mode))
+			if err != nil {
+				return nil, err
+			}
+			return s.rebuildWithMode(s.model, mode)
+		},
 	}
 }
 
