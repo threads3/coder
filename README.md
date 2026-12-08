@@ -23,6 +23,8 @@ coder -p "阅读 README，指出安装步骤中的不明确之处" --model opena
 
 `--output jsonl` 每行输出一个对象，包含 `version: 1`、`type`、`task_id`、`thread_id`。工作区准备成功后，事件依次覆盖启动（`run.started`）、已提交的助手消息与工具调用/结果（`message`、`tool.call`、`tool.result`）、待审批请求（`approval.needed`）和结束（`run.finished`）。工具事件用 `tool_call_id` 关联，不包含原始参数或输出。诊断输出走 stderr。
 
+子智能体的消息和工具事件包含可选的 `subtask_id`（父线程的委派工具调用 ID）及 `agent`（产生事件的智能体名称）；`thread_id` 仍指当前运行的父线程。在同一子任务内用 `tool_call_id` 关联工具事件。
+
 | 退出码 | 状态 |
 |---|---|
 | 0 | `completed`：智能体完成一轮，不代表改动通过验证 |

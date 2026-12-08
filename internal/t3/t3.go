@@ -25,6 +25,8 @@ type Event struct {
 	ToolName    string `json:"tool_name,omitempty"`
 	IsError     *bool  `json:"is_error,omitempty"`
 	ApprovalKey string `json:"approval_key,omitempty"`
+	SubtaskID   string `json:"subtask_id,omitempty"`
+	Agent       string `json:"agent,omitempty"`
 }
 
 type Status string
@@ -105,7 +107,7 @@ func (s *session) Run(ctx context.Context, thread, prompt string, emit func(Even
 		switch ev.Kind {
 		case agent.EventMessage:
 			if ev.Message != nil {
-				sinkErr = emitMessage(ev.Message, emit)
+				sinkErr = emitMessage(ev, emit)
 			}
 		case agent.EventResult:
 			if ev.Result == nil {
@@ -124,7 +126,14 @@ func (s *session) Run(ctx context.Context, thread, prompt string, emit func(Even
 }
 
 // Project tool events from committed messages rather than the best-effort live broker.
-func emitMessage(m *schema.Message, emit func(Event) error) error {
+func emitMessage(ev agent.Event, emit func(Event) error) error {
+	send := func(e Event) error {
+		if ev.Task != "" {
+			e.SubtaskID, e.Agent = ev.Task, ev.Agent
+		}
+		return emit(e)
+	}
+	m := ev.Message
 	var message strings.Builder
 	for _, b := range m.Content {
 		switch b.Type {
@@ -133,17 +142,17 @@ func emitMessage(m *schema.Message, emit func(Event) error) error {
 				message.WriteString(b.Text)
 			}
 		case schema.BlockToolUse:
-			if err := emit(Event{Type: "tool.call", ToolCallID: b.ToolCallID, ToolName: b.ToolName}); err != nil {
+			if err := send(Event{Type: "tool.call", ToolCallID: b.ToolCallID, ToolName: b.ToolName}); err != nil {
 				return err
 			}
 		case schema.BlockToolResult:
-			if err := emit(Event{Type: "tool.result", ToolCallID: b.ToolCallID, IsError: &b.IsError}); err != nil {
+			if err := send(Event{Type: "tool.result", ToolCallID: b.ToolCallID, IsError: &b.IsError}); err != nil {
 				return err
 			}
 		}
 	}
 	if message.Len() > 0 {
-		return emit(Event{Type: "message", Text: message.String()})
+		return send(Event{Type: "message", Text: message.String()})
 	}
 	return nil
 }

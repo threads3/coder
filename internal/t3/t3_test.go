@@ -54,3 +54,44 @@ func TestNestedApprovalLinksDelegationCall(t *testing.T) {
 	}
 	t.Fatalf("no approval event: %+v", events)
 }
+
+func TestDelegatedMessageAttribution(t *testing.T) {
+	text := func(s string) fake.Step {
+		return fake.Step{Message: &schema.Message{
+			Role: schema.RoleAssistant, StopReason: schema.StopEndTurn,
+			Content: []schema.Block{{Type: schema.BlockText, Text: s}},
+		}}
+	}
+	res, events := runDelegation(t, text("child report"), text("parent report"))
+	if res.Status != Completed {
+		t.Fatalf("status = %s, want completed", res.Status)
+	}
+	found := make(map[string]bool)
+	for _, ev := range events {
+		if ev.Type != "message" {
+			continue
+		}
+		b, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]string
+		if err := json.Unmarshal(b, &fields); err != nil {
+			t.Fatal(err)
+		}
+		switch ev.Text {
+		case "child report":
+			if fields["subtask_id"] != "delegate-1" || fields["agent"] != "general-purpose" {
+				t.Fatalf("child message lacks attribution: %s", b)
+			}
+		case "parent report":
+			if fields["subtask_id"] != "" || fields["agent"] != "" {
+				t.Fatalf("parent message has unexpected child attribution: %s", b)
+			}
+		}
+		found[ev.Text] = true
+	}
+	if !found["child report"] || !found["parent report"] {
+		t.Fatalf("missing messages: %+v", events)
+	}
+}
