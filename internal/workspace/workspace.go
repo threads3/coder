@@ -1,0 +1,143 @@
+package workspace
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// Workspace identifies a task's checkout and its starting revision.
+type Workspace struct {
+	ID         string `json:"task_id"`
+	Repository string `json:"repository"`
+	Path       string `json:"workspace"`
+	Base       string `json:"base_commit"`
+	InPlace    bool   `json:"in_place"`
+}
+
+func StateDir() (string, error) {
+	if dir := os.Getenv("CODER_HOME"); dir != "" {
+		return filepath.Abs(dir)
+	}
+	if dir := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(dir) {
+		return filepath.Join(dir, "coder"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".local", "state", "coder"), nil
+}
+
+// Prepare retains the task directory and worktree for review after the run.
+func Prepare(ctx context.Context, dir, state string, inPlace bool) (Workspace, error) {
+	root, err := git(ctx, dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return Workspace{}, fmt.Errorf("find Git worktree: %w", err)
+	}
+	base, err := git(ctx, root, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return Workspace{}, fmt.Errorf("resolve starting commit: %w", err)
+	}
+	list, err := git(ctx, root, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return Workspace{}, err
+	}
+	state, err = resolvePath(state)
+	if err != nil {
+		return Workspace{}, fmt.Errorf("resolve state directory: %w", err)
+	}
+	for item := range strings.SplitSeq(list, "\x00") {
+		path, ok := strings.CutPrefix(item, "worktree ")
+		if !ok {
+			continue
+		}
+		path, err = resolvePath(path)
+		if err != nil {
+			return Workspace{}, err
+		}
+		if rel, err := filepath.Rel(path, state); err == nil && filepath.IsLocal(rel) {
+			return Workspace{}, fmt.Errorf("coder state directory %q must be outside Git worktree %q", state, path)
+		}
+	}
+	tasks, err := resolvePath(filepath.Join(state, "tasks"))
+	if err != nil {
+		return Workspace{}, err
+	}
+	if tasks != filepath.Join(state, "tasks") {
+		return Workspace{}, errors.New("coder tasks directory must not relocate through a symlink")
+	}
+	if err := os.MkdirAll(tasks, 0o700); err != nil {
+		return Workspace{}, err
+	}
+	task, err := os.MkdirTemp(tasks, "task-")
+	if err != nil {
+		return Workspace{}, err
+	}
+	w := Workspace{ID: filepath.Base(task), Repository: root, Path: root, Base: base, InPlace: inPlace}
+	if !inPlace {
+		w.Path = filepath.Join(task, "worktree")
+		if _, err := git(ctx, root, "worktree", "add", "--detach", "--", w.Path, base); err != nil {
+			return Workspace{}, fmt.Errorf("create task worktree: %w", err)
+		}
+	}
+	b, err := json.MarshalIndent(w, "", "  ")
+	if err != nil {
+		return Workspace{}, err
+	}
+	if err := os.WriteFile(filepath.Join(task, "workspace.json"), append(b, '\n'), 0o600); err != nil {
+		return Workspace{}, fmt.Errorf("record task workspace: %w", err)
+	}
+	return w, nil
+}
+
+func resolvePath(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+		return "", err
+	}
+	resolved, err = resolvePath(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolved, filepath.Base(path)), nil
+}
+
+func git(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=" + os.DevNull}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(entry string) bool {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX":
+			return true
+		default:
+			return false
+		}
+	})
+	out, err := cmd.Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return "", fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(string(exit.Stderr)))
+		}
+		return "", fmt.Errorf("git %s: %w", args[0], err)
+	}
+	return strings.TrimSuffix(string(out), "\n"), nil
+}

@@ -1,0 +1,169 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/workspace"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("coder", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	prompt := flags.String("p", "", "run a single prompt without the terminal UI")
+	model := flags.String("model", "", "model in provider:name form (default: provider from environment)")
+	mode := flags.String("approve-mode", "ask", "approval mode: plan, ask, auto, or yolo")
+	output := flags.String("output", "text", "headless output format: text or jsonl")
+	inPlace := flags.Bool("in-place", false, "use the current Git checkout instead of a new worktree")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	fail := func(err error) int {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return exitCode(t3.Cancelled)
+		}
+		fmt.Fprintln(stderr, "coder:", err)
+		return exitCode(t3.Failed)
+	}
+	headless := false
+	flags.Visit(func(f *flag.Flag) { headless = headless || f.Name == "p" })
+	if flags.NArg() != 0 || headless && strings.TrimSpace(*prompt) == "" {
+		return fail(errors.New("pass a non-empty prompt with -p; positional arguments are not accepted"))
+	}
+	if *output != "text" && (*output != "jsonl" || !headless) {
+		return fail(errors.New("--output accepts text, or jsonl with -p"))
+	}
+	if err := t3.ValidateApprovalMode(*mode); err != nil {
+		return fail(err)
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		return fail(err)
+	}
+	state, err := workspace.StateDir()
+	if err != nil {
+		return fail(err)
+	}
+	w, err := workspace.Prepare(ctx, dir, state, *inPlace)
+	if err != nil {
+		return fail(err)
+	}
+	cfg := t3.Config{Workdir: w.Path, ConfigDir: filepath.Join(state, "threads3"), Model: *model, ApprovalMode: *mode}
+	if headless {
+		return runHeadless(ctx, w, cfg, *prompt, *output == "jsonl", stdout, stderr)
+	}
+	fmt.Fprintln(stderr, "coder workspace:", w.Path)
+	s, err := t3.Open(cfg)
+	if err != nil {
+		return fail(err)
+	}
+	defer s.Close()
+	if err := s.Interactive(ctx, w.ID); err != nil {
+		return fail(err)
+	}
+	if ctx.Err() != nil {
+		return exitCode(t3.Cancelled)
+	}
+	return exitCode(t3.Completed)
+}
+
+type wireEvent struct {
+	Version    int       `json:"version"`
+	TaskID     string    `json:"task_id"`
+	ThreadID   string    `json:"thread_id"`
+	Workspace  string    `json:"workspace,omitempty"`
+	BaseCommit string    `json:"base_commit,omitempty"`
+	Status     t3.Status `json:"status,omitempty"`
+	t3.Event
+}
+
+func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, prompt string, jsonl bool, stdout, stderr io.Writer) int {
+	enc := json.NewEncoder(stdout)
+	encode := func(ev wireEvent) error {
+		ev.Version, ev.TaskID, ev.ThreadID = 1, w.ID, w.ID
+		return enc.Encode(ev)
+	}
+	emit := func(ev t3.Event) error {
+		if jsonl {
+			return encode(wireEvent{Event: ev})
+		}
+		if ev.Type == "approval.needed" {
+			fmt.Fprintf(stderr, "coder: approval needed for %s\n", ev.ToolName)
+		}
+		return nil
+	}
+	if jsonl {
+		err := encode(wireEvent{Event: t3.Event{Type: "run.started"}, Workspace: w.Path, BaseCommit: w.Base})
+		if err != nil {
+			fmt.Fprintln(stderr, "coder:", err)
+			return exitCode(t3.Failed)
+		}
+	} else {
+		fmt.Fprintln(stderr, "coder workspace:", w.Path)
+	}
+	var result t3.Result
+	s, err := t3.Open(cfg)
+	if err == nil {
+		result, err = s.Run(ctx, w.ID, prompt, emit)
+		err = errors.Join(err, s.Close())
+	}
+	switch {
+	case ctx.Err() != nil || errors.Is(err, context.Canceled):
+		result.Status = t3.Cancelled
+	case err != nil:
+		fmt.Fprintln(stderr, "coder:", err)
+		result.Status = t3.Failed
+	}
+	if jsonl {
+		if err := encode(wireEvent{Event: t3.Event{Type: "run.finished"}, Status: result.Status}); err != nil {
+			fmt.Fprintln(stderr, "coder:", err)
+			return exitCode(t3.Failed)
+		}
+	} else {
+		if result.Text != "" {
+			if _, err := fmt.Fprintln(stdout, result.Text); err != nil {
+				fmt.Fprintln(stderr, "coder:", err)
+				return exitCode(t3.Failed)
+			}
+		}
+		if result.Status == t3.Blocked {
+			fmt.Fprintln(stderr, "coder: the run is blocked")
+		}
+	}
+	return exitCode(result.Status)
+}
+
+func exitCode(status t3.Status) int {
+	switch status {
+	case t3.Completed:
+		return 0
+	case t3.NeedsApproval:
+		return 10
+	case t3.Blocked:
+		return 11
+	case t3.Cancelled:
+		return 130
+	default:
+		return 1
+	}
+}
