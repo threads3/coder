@@ -36,6 +36,11 @@ func interactiveFixture(t *testing.T, handle func(http.ResponseWriter, *http.Req
 
 func interactiveFixtureMode(t *testing.T, mode string, handle func(http.ResponseWriter, *http.Request, modelRequest)) *session {
 	t.Helper()
+	return interactiveFixtureAt(t, t.TempDir(), mode, handle)
+}
+
+func interactiveFixtureAt(t *testing.T, workdir, mode string, handle func(http.ResponseWriter, *http.Request, modelRequest)) *session {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req modelRequest
 		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil {
@@ -49,7 +54,7 @@ func interactiveFixtureMode(t *testing.T, mode string, handle func(http.Response
 	t.Cleanup(server.Close)
 	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
 	t.Setenv("OPENAI_API_KEY", "fixture")
-	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:initial", ApprovalMode: mode})
+	s, err := Open(Config{Workdir: workdir, ConfigDir: t.TempDir(), Model: "openai:initial", ApprovalMode: mode})
 	if err != nil {
 		t.Fatal(err)
 	}

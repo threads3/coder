@@ -103,6 +103,10 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 		return nil, err
 	}
 	cfg := s.cfg
+	// deep keeps apply_patch opt-in for embedders. coder enables it as its
+	// multi-file edit tool; the pinned threads3 version executes those patches
+	// with snapshot-based rollback when a backend operation fails.
+	fileTools := append(append([]string(nil), deep.FileTools...), deep.ToolApplyPatch)
 	coding := code.Config{
 		Name: "coder", Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
 		Rules: []policy.Rule{
@@ -110,6 +114,7 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 			{Tool: "web_search", Decision: policy.DecisionDeny},
 		},
 		SystemPrompt: workflowPrompt,
+		DeepOptions:  []deep.Option{deep.WithFileTools(fileTools...)},
 	}
 	env, err := code.Prepare(coding)
 	if err != nil {
