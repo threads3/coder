@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
 
@@ -37,6 +39,9 @@ func TestHeadlessCLI(t *testing.T) {
 	}{
 		{"read", "plan", "read_file", `{"path":"sample.txt"}`, "completed", 0, 2, false, []string{"run.started", "tool.call", "tool.result", "message", "run.finished"}},
 		{"approval", "ask", "write_file", `{"path":"sample.txt","content":"edited"}`, "needs_approval", 10, 1, true, []string{"run.started", "tool.call", "approval.needed", "run.finished"}},
+		{"resume-approve", "ask", "write_file", `{"path":"sample.txt","content":"edited"}`, "needs_approval", 10, 1, false, []string{"run.started", "tool.call", "approval.needed", "run.finished"}},
+		{"resume-reject", "ask", "write_file", `{"path":"sample.txt","content":"edited"}`, "needs_approval", 10, 1, false, []string{"run.started", "tool.call", "approval.needed", "run.finished"}},
+		{"resume-delegated", "ask", "task", `{"description":"Edit sample.txt","subagent_type":"general-purpose"}`, "needs_approval", 10, 2, false, []string{"run.started", "tool.call", "tool.call", "approval.needed", "run.finished"}},
 		{"max-tokens", "plan", "", "", "failed", 1, 1, false, []string{"run.started", "message", "run.finished"}},
 		{"git-status", "auto", "git_status", `{}`, "completed", 0, 2, false, []string{"run.started", "tool.call", "tool.result", "message", "run.finished"}},
 	} {
@@ -118,12 +123,16 @@ func TestHeadlessCLI(t *testing.T) {
 				}
 				return
 			}
+			outcome := events[len(events)-2]
+			if test.exit == 0 {
+				outcome = events[2]
+			}
 			if events[1].ToolName != test.tool || events[1].ToolCallID != "fixture-call" ||
-				events[2].ToolCallID != events[1].ToolCallID {
+				outcome.ToolCallID != events[1].ToolCallID {
 				t.Fatalf("tool evidence mismatch: %s", out)
 			}
 			if test.exit == 10 {
-				if events[2].ApprovalKey == "" || events[2].ToolName != test.tool {
+				if outcome.ApprovalKey == "" || outcome.ToolName != test.tool {
 					t.Fatalf("missing approval details: %s", out)
 				}
 			} else if events[2].IsError == nil || *events[2].IsError || events[3].Text != "Checked the fixture." {
@@ -151,7 +160,102 @@ func TestHeadlessCLI(t *testing.T) {
 			if got, err := os.ReadFile(filepath.Join(repo, "sample.txt")); err != nil || string(got) != "dirty checkout" {
 				t.Fatalf("source checkout changed: %q (%v)", got, err)
 			}
+			if test.name == "read" {
+				assertGolden(t, "initial", out, start, "")
+			}
+			if decision, ok := strings.CutPrefix(test.name, "resume-"); ok {
+				key := outcome.ApprovalKey
+				if test.tool != "task" {
+					assertGolden(t, "pending", out, start, key)
+				}
+				resume := func(want int, answers string) []byte {
+					t.Helper()
+					cmd := exec.CommandContext(ctx, bin, "resume", "--task", start.TaskID, "--output", "jsonl", "--answers", answers)
+					cmd.Dir = state
+					var diag bytes.Buffer
+					cmd.Stderr = &diag
+					output, err := cmd.Output()
+					var e *exec.ExitError
+					if want == 0 && err != nil || want != 0 && (!errors.As(err, &e) || e.ExitCode() != want) {
+						t.Fatalf("resume: want exit %d, got %v\n%s\n%s", want, err, output, &diag)
+					}
+					return output
+				}
+				resume(1, `{"wrong-key":{"type":"approve"}}`)
+				resume(10, "")
+				if requests.Load() != int32(test.requests) {
+					t.Fatal("inspection or invalid answer called model")
+				}
+				answer := fmt.Sprintf(`{%q:{"type":%q}}`, key, decision)
+				totalRequests := test.requests + 1
+				if test.tool == "task" {
+					if len(outcome.Nested) != 1 {
+						t.Fatalf("expected exactly one delegated approval: %s", out)
+					}
+					for child, approval := range outcome.Nested {
+						if approval.Tool != "write_file" {
+							t.Fatalf("expected delegated write approval: %s", out)
+						}
+						answer = fmt.Sprintf(`{%q:{%q:{"type":"approve"}}}`, key, child)
+					}
+					decision = "approve"
+					totalRequests++
+				}
+				assertGolden(t, test.name, resume(0, answer), start, key)
+				assertGolden(t, "resume-blocked", resume(11, answer), start, key)
+				wantFile := "committed fixture"
+				if decision == "approve" {
+					wantFile = "edited"
+				}
+				if got, err := os.ReadFile(filepath.Join(start.Workspace, "sample.txt")); err != nil || string(got) != wantFile || requests.Load() != int32(totalRequests) {
+					t.Fatalf("after resume: file=%q err=%v requests=%d", got, err, requests.Load())
+				}
+			}
 		})
+	}
+}
+
+func assertGolden(t *testing.T, name string, output []byte, start wireEvent, key string) {
+	t.Helper()
+	golden, err := os.ReadFile(filepath.Join("testdata", name+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := json.Marshal(start.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairs := []string{string(path), `"/fixture/worktree"`, start.TaskID, "task-fixture", start.BaseCommit, "fixture-base"}
+	if key != "" {
+		pairs = append(pairs, key, "fixture-approval")
+	}
+	got := strings.NewReplacer(pairs...).Replace(string(output))
+	if strings.TrimSpace(got) != strings.TrimSpace(string(golden)) {
+		t.Fatalf("%s JSONL mismatch:\ngot:\n%s\nwant:\n%s", name, got, golden)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(golden))
+	var first, last string
+	for {
+		var ev struct {
+			Version int    `json:"version"`
+			Type    string `json:"type"`
+			Task    string `json:"task_id"`
+			Thread  string `json:"thread_id"`
+		}
+		err := decoder.Decode(&ev)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil || ev.Version != 1 || ev.Task != "task-fixture" || ev.Thread != "task-fixture" || ev.Type == "" {
+			t.Fatalf("consumer: invalid event %+v (%v)", ev, err)
+		}
+		if first == "" {
+			first = ev.Type
+		}
+		last = ev.Type
+	}
+	if first != "run.started" || last != "run.finished" {
+		t.Fatalf("consumer: invalid boundaries %q, %q", first, last)
 	}
 }
 
@@ -164,6 +268,87 @@ func gitTest(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func TestTaskLifecycle(t *testing.T) {
+	repo, state := t.TempDir(), t.TempDir()
+	t.Setenv("CODER_HOME", state)
+	gitTest(t, repo, "init", "-q")
+	write := func(dir, name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(repo, "sample.txt", "original")
+	write(repo, ".gitignore", "original-ignore.txt\n")
+	gitTest(t, repo, "add", "sample.txt", ".gitignore")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	w, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Thread = w.ID
+	w.Checkpoint, err = t3.CreateCheckpoint(t.Context(), w.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	command := func(want int, args ...string) []byte {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		if code := run(t.Context(), append([]string{"task"}, args...), &out, &stderr); code != want {
+			t.Fatalf("task %v: exit=%d, want %d; %s", args, code, want, stderr.String())
+		}
+		return out.Bytes()
+	}
+	var tasks []workspace.Workspace
+	if err := json.Unmarshal(command(0, "list"), &tasks); err != nil || len(tasks) != 1 || tasks[0] != w {
+		t.Fatalf("list = %+v, %v; want %+v", tasks, err, w)
+	}
+	var opened workspace.Workspace
+	if err := json.Unmarshal(command(0, "open", w.ID), &opened); err != nil || opened != w {
+		t.Fatalf("open = %+v, %v; want %+v", opened, err, w)
+	}
+	command(1, "open", "../tasks/"+w.ID)
+	unlock, err := workspace.Lock(t.Context(), state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command(1, "cleanup", w.ID)
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+	write(repo, "sample.txt", "user work")
+	write(w.Path, "sample.txt", "staged")
+	gitTest(t, w.Path, "add", "sample.txt")
+	write(w.Path, "sample.txt", "unstaged")
+	write(w.Path, "extra.txt", "untracked")
+	write(w.Path, ".gitignore", "protected.txt\n")
+	write(w.Path, "protected.txt", "ignored before restore")
+	gitTest(t, w.Path, "check-ignore", "--", "protected.txt")
+	command(1, "cleanup", w.ID)
+	command(0, "restore", w.ID)
+	protected := filepath.Join(w.Path, "protected.txt")
+	if got, err := os.ReadFile(protected); err != nil || string(got) != "ignored before restore" {
+		t.Fatalf("restore lost newly ignored file: %q (%v)", got, err)
+	}
+	if err := os.Remove(protected); err != nil {
+		t.Fatal(err)
+	}
+	if got := gitTest(t, w.Path, "status", "--porcelain"); got != "" {
+		t.Fatalf("restore left changes: %s", got)
+	}
+	command(0, "cleanup", w.ID)
+	command(1, "open", w.ID)
+	if out := bytes.TrimSpace(command(0, "list")); string(out) != "[]" {
+		t.Fatalf("list after cleanup: %s", out)
+	}
+	if got, err := os.ReadFile(filepath.Join(repo, "sample.txt")); err != nil || string(got) != "user work" {
+		t.Fatalf("source checkout changed: %q (%v)", got, err)
+	}
 }
 
 func fixture(t *testing.T, tool, args string) (*httptest.Server, *atomic.Int32) {
@@ -191,13 +376,24 @@ func fixture(t *testing.T, tool, args string) (*httptest.Server, *atomic.Int32) 
 				"index": 0, "id": "fixture-call", "type": "function",
 				"function": map[string]string{"name": tool, "arguments": args},
 			}}
+		} else if tool == "task" && n == 2 {
+			delta["tool_calls"] = []any{map[string]any{
+				"index": 0, "id": "child-write", "type": "function",
+				"function": map[string]string{"name": "write_file", "arguments": `{"path":"sample.txt","content":"edited"}`},
+			}}
+		} else if tool == "task" && (n == 3 || n == 4) {
+			reply := "Child edited the file."
+			if n == 4 {
+				reply = "Parent finished."
+			}
+			delta["content"], finish = reply, "stop"
 		} else {
 			want := map[string]string{"read_file": "committed fixture", "git_status": "HEAD (no branch)"}[tool]
 			var read bool
 			for _, msg := range req.Messages {
 				read = read || msg.Role == "tool" && bytes.Contains(msg.Content, []byte(want))
 			}
-			if want == "" || n != 2 || !read {
+			if (want == "" && tool != "write_file") || n != 2 || !read {
 				t.Errorf("unexpected follow-up request %d for %s (expected tool result seen: %t)", n, tool, read)
 				http.Error(w, "unexpected mock request", http.StatusBadRequest)
 				return

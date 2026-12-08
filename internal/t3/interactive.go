@@ -2,9 +2,12 @@ package t3
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/threads3/threads3/log"
 	"github.com/threads3/threads3/x/code"
 	"github.com/threads3/threads3/x/code/tui"
 )
@@ -18,26 +21,61 @@ const (
 type terminal struct {
 	tea.Model
 	running, cancelledTurn, cancelledSession, quitting bool
+	threadErr                                          error
 }
 
 type turnEvent struct{ msg tea.Msg }
 
 func (s *session) Interactive(ctx context.Context, thread string) error {
-	final, err := tea.NewProgram(s.interactiveModel(thread), tea.WithContext(ctx)).Run()
+	m, err := s.interactiveModel(ctx, thread)
+	if err != nil {
+		return err
+	}
+	final, err := tea.NewProgram(m, tea.WithContext(ctx)).Run()
 	return interactiveError(final, err)
 }
 
-func (s *session) interactiveModel(thread string) tea.Model {
-	cfg := s.interactiveConfig(thread)
-	cfg.Commands = map[string]func(string) string{
-		helpCommand: func(string) string { return "/model [spec] /compact /cost /undo /tree /fork [id]" },
+func (s *session) interactiveModel(ctx context.Context, thread string) (tea.Model, error) {
+	if thread != "" {
+		// A task already has a thread ID, but the TUI needs a log to check approval-mode compatibility.
+		h, err := s.a.Env.Store.Create(ctx, log.Header{ID: thread, Meta: map[string]string{
+			"agent": "coder", "thread": thread, "workdir": s.a.Env.Workdir,
+		}})
+		switch {
+		case err == nil:
+			if err := h.Close(); err != nil {
+				return nil, fmt.Errorf("initialize interactive thread %q: %w", thread, err)
+			}
+		case !errors.Is(err, log.ErrExists):
+			return nil, fmt.Errorf("initialize interactive thread %q: %w", thread, err)
+		}
 	}
-	return &terminal{Model: tui.New(cfg)}
+	t := &terminal{}
+	cfg := s.interactiveConfig(thread)
+	if save := s.cfg.OnThreadChange; save != nil {
+		cfg.OnThreadChange = func(id string) {
+			if err := save(id); err != nil {
+				t.threadErr = fmt.Errorf("persist active thread %q: %w", id, err)
+			}
+		}
+	}
+	cfg.Commands = map[string]func(string) string{
+		helpCommand: func(string) string {
+			return "/model [spec] /compact /cost /approve-mode [plan|ask|auto|yolo] /undo /tree /fork [id]"
+		},
+	}
+	t.Model = tui.New(cfg)
+	return t, nil
 }
 
 func interactiveError(final tea.Model, err error) error {
-	if t, ok := final.(*terminal); err == nil && ok && t.cancelledSession {
-		return context.Canceled
+	if t, ok := final.(*terminal); err == nil && ok {
+		if t.threadErr != nil {
+			return t.threadErr
+		}
+		if t.cancelledSession {
+			return context.Canceled
+		}
 	}
 	return err
 }
@@ -68,6 +106,9 @@ func (t *terminal) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	var cmd tea.Cmd
 	t.Model, cmd = t.Model.Update(msg)
+	if t.threadErr != nil {
+		return t, tea.Quit
+	}
 	// The pinned TUI emits commands only to wait for the turn or to quit.
 	// Tag stream reads so a keypress returning no command doesn't end the turn.
 	if cmd != nil {

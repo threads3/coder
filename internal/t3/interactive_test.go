@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/threads3/coder/internal/workspace"
+	"github.com/threads3/threads3/log"
 )
 
 type modelRequest struct {
@@ -95,6 +98,83 @@ func drainInteractive(t *testing.T, m tea.Model, cmd tea.Cmd) tea.Model {
 	return nil
 }
 
+func testInteractiveModel(t *testing.T, s *session, thread string) tea.Model {
+	t.Helper()
+	m, err := s.interactiveModel(t.Context(), thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestInteractiveForkPersistsTaskThread(t *testing.T) {
+	var requests atomic.Int32
+	fixture := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		if requests.Add(1) == 1 {
+			sseReply(w, map[string]any{"content": "Ready to fork."}, "stop")
+		} else {
+			sseTool(w, "fork-write", "write_file", `{"path":"changed.txt","content":"changed"}`)
+		}
+	})
+	repo, state := t.TempDir(), t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+	task, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.Thread = task.ID
+	task.Checkpoint, err = CreateCheckpoint(t.Context(), task.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fixture.cfg
+	cfg.Workdir = task.Path
+	cfg.OnThreadChange = func(id string) error {
+		task.Thread = id
+		return task.Save(state)
+	}
+	s, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, cmd := submitInteractive(testInteractiveModel(t, s.(*session), task.ID), "Start")
+	m = drainInteractive(t, m, cmd)
+	m, _ = submitInteractive(m, "/fork my-fork")
+	m, cmd = submitInteractive(m, "Write on the fork")
+	drainInteractive(t, m, cmd)
+
+	saved, err := workspace.Open(t.Context(), state, task.ID)
+	if err != nil || saved.Thread != "my-fork" {
+		t.Fatalf("reopened thread = %q; err=%v", saved.Thread, err)
+	}
+	reopened, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	got, err := reopened.Resume(t.Context(), saved.Thread, "", func(Event) error { return nil })
+	if err != nil || got.Status != NeedsApproval {
+		t.Fatalf("fork resume inspection = %+v; err=%v", got, err)
+	}
+	if err := RestoreCheckpoint(t.Context(), cfg, saved.Thread, saved.Checkpoint); err == nil ||
+		!strings.Contains(err.Error(), "waiting for an answer") {
+		t.Fatalf("restore did not reject the fork's pending approval: %v", err)
+	}
+}
+
 func TestInteractiveModelSetter(t *testing.T) {
 	s := interactiveFixtureMode(t, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
 		switch req.Model {
@@ -119,10 +199,10 @@ func TestInteractiveModelSetter(t *testing.T) {
 			http.Error(w, "unexpected model", http.StatusBadRequest)
 		}
 	})
-	m, cmd := submitInteractive(s.interactiveModel("fixture"), "Start the conversation")
+	m, cmd := submitInteractive(testInteractiveModel(t, s, "fixture"), "Start the conversation")
 	m = drainInteractive(t, m, cmd)
 	m, _ = submitInteractive(m, "/help")
-	if help := m.View().Content; !strings.Contains(help, "/model [spec]") || strings.Contains(help, "/approve-mode") {
+	if help := m.View().Content; !strings.Contains(help, "/model [spec]") || !strings.Contains(help, "/approve-mode [plan|ask|auto|yolo]") {
 		t.Errorf("incorrect slash command help: %q", help)
 	}
 	m, _ = submitInteractive(m, "/model does-not-exist:invalid")
@@ -153,7 +233,7 @@ func TestInteractiveHelpLeavesConversationTextIntact(t *testing.T) {
 		args, _ := json.Marshal(map[string]string{"path": "sample.txt", "content": original})
 		sseTool(w, "write-1", "write_file", string(args))
 	})
-	m, cmd := submitInteractive(s.interactiveModel("fixture"), "Prompt: "+original)
+	m, cmd := submitInteractive(testInteractiveModel(t, s, "fixture"), "Prompt: "+original)
 	m = drainInteractive(t, m, cmd)
 	m, cmd = submitInteractive(m, "Preview a write")
 	m = drainInteractive(t, m, cmd)
@@ -164,7 +244,7 @@ func TestInteractiveHelpLeavesConversationTextIntact(t *testing.T) {
 		"Reply: " + original,
 		"  + " + original,
 		"approval required: write_file {\"content\":\"" + original,
-		"/model [spec] /compact /cost /undo /tree /fork [id]",
+		"/model [spec] /compact /cost /approve-mode [plan|ask|auto|yolo] /undo /tree /fork [id]",
 	} {
 		if !strings.Contains(view, want) {
 			t.Errorf("missing %q in view: %q", want, view)
@@ -192,7 +272,7 @@ func TestInteractiveCancellation(t *testing.T) {
 				case <-t.Context().Done():
 				}
 			})
-			m, cmd := submitInteractive(s.interactiveModel("fixture"), "Start a slow turn")
+			m, cmd := submitInteractive(testInteractiveModel(t, s, "fixture"), "Start a slow turn")
 			for i := 0; i < 20 && cmd != nil && !strings.Contains(m.View().Content, "Still streaming"); i++ {
 				m, cmd = m.Update(cmd())
 			}
@@ -241,7 +321,7 @@ func TestInteractiveCancellation(t *testing.T) {
 		s := interactiveFixture(t, func(http.ResponseWriter, *http.Request, modelRequest) {
 			t.Error("idle quit made a model request")
 		})
-		m, cmd := s.interactiveModel("fixture").Update(ctrlC)
+		m, cmd := testInteractiveModel(t, s, "fixture").Update(ctrlC)
 		if _, ok := cmd().(tea.QuitMsg); !ok {
 			t.Fatal("idle Ctrl-C did not quit")
 		}
@@ -269,12 +349,21 @@ func TestInteractiveApprovalModeDoesNotChangeReplay(t *testing.T) {
 					sseReply(w, map[string]any{"content": "First turn ended."}, "stop")
 				case 3:
 					sseReply(w, map[string]any{"content": "New text only."}, "stop")
+				case 4:
+					sseTool(w, "write-2", "write_file", `{"path":"new.txt","content":"new"}`)
+				case 5:
+					sseReply(w, map[string]any{"content": "New write finished."}, "stop")
 				default:
 					t.Error("unexpected model request")
 					http.Error(w, "unexpected request", http.StatusBadRequest)
 				}
 			})
-			m, cmd := submitInteractive(s.interactiveModel("fixture"), "Write the file")
+			var savedMode string
+			s.cfg.OnApprovalModeChange = func(mode string) error {
+				savedMode = mode
+				return nil
+			}
+			m, cmd := submitInteractive(testInteractiveModel(t, s, "fixture"), "Write the file")
 			m = drainInteractive(t, m, cmd)
 			if test.reject {
 				if !strings.Contains(m.View().Content, "approval required: write_file") {
@@ -296,9 +385,8 @@ func TestInteractiveApprovalModeDoesNotChangeReplay(t *testing.T) {
 			checkFile("first turn")
 			m, _ = submitInteractive(m, "/approve-mode "+test.attemptedMode)
 			m, _ = submitInteractive(m, "/approve-mode")
-			if view := m.View().Content; !strings.Contains(view, "approval mode cannot be changed by this host") ||
-				!strings.Contains(view, "approval mode: "+test.startingMode) {
-				t.Errorf("expected read-only approval mode: %q", view)
+			if view := m.View().Content; savedMode != test.attemptedMode || !strings.Contains(view, "approval mode: "+test.attemptedMode) {
+				t.Fatalf("expected switched approval mode, persisted=%q: %q", savedMode, view)
 			}
 			m, cmd = submitInteractive(m, "Reply with text only")
 			m = drainInteractive(t, m, cmd)
@@ -306,6 +394,71 @@ func TestInteractiveApprovalModeDoesNotChangeReplay(t *testing.T) {
 			if view := m.View().Content; !strings.Contains(view, "New text only.") || strings.Contains(view, " approval ") {
 				t.Errorf("text-only turn did not finish without another approval: %q", view)
 			}
+			m, cmd = submitInteractive(m, "Do a new write")
+			m = drainInteractive(t, m, cmd)
+			path = filepath.Join(s.a.Env.Workdir, "new.txt")
+			data, err := os.ReadFile(path)
+			if test.attemptedMode == "auto" {
+				if err != nil || string(data) != "new" || !strings.Contains(m.View().Content, "New write finished.") {
+					t.Fatalf("new write did not run under auto: %q (%v); %s", data, err, m.View().Content)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) || !strings.Contains(m.View().Content, "approval required: write_file") {
+				t.Fatalf("new write did not pause under ask: %q (%v); %s", data, err, m.View().Content)
+			}
 		})
+	}
+}
+
+func TestInteractiveApprovalModeRefusesLegacySession(t *testing.T) {
+	s := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		t.Error("switching mode should not call the model")
+		http.Error(w, "unexpected model request", http.StatusBadRequest)
+	})
+	h, err := s.a.Env.Store.Create(t.Context(), log.Header{ID: "legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.Append(t.Context(), log.Step.MustNew(log.StepData{Key: "input#1", Result: json.RawMessage(`1`)}))
+	if err := errors.Join(err, h.Close()); err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.OnApprovalModeChange = func(string) error {
+		t.Fatal("legacy mode change reached the host")
+		return nil
+	}
+	m, _ := submitInteractive(testInteractiveModel(t, s, "legacy"), "/approve-mode auto")
+	m, _ = submitInteractive(m, "/approve-mode")
+	if view := m.View().Content; !strings.Contains(view, "sessions created before policy decisions were journaled") ||
+		!strings.Contains(view, "approval mode: ask") {
+		t.Fatalf("legacy approval mode was not preserved: %s", view)
+	}
+}
+
+func TestInteractiveApprovalModeBeforeFirstPrompt(t *testing.T) {
+	var requests atomic.Int32
+	s := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		if requests.Add(1) == 1 {
+			sseTool(w, "write-1", "write_file", `{"path":"sample.txt","content":"edited"}`)
+			return
+		}
+		sseReply(w, map[string]any{"content": "Write turn ended."}, "stop")
+	})
+	const thread = "task-fixture"
+	var savedMode string
+	s.cfg.OnApprovalModeChange = func(mode string) error {
+		savedMode = mode
+		return nil
+	}
+	m, _ := submitInteractive(testInteractiveModel(t, s, thread), "/approve-mode auto")
+	view := m.View().Content
+	m, cmd := submitInteractive(m, "Write the file")
+	m = drainInteractive(t, m, cmd)
+	data, err := os.ReadFile(filepath.Join(s.cfg.Workdir, "sample.txt"))
+	if savedMode != "auto" || !strings.Contains(view, "approval mode: auto") ||
+		!strings.Contains(m.View().Content, "Write turn ended.") || string(data) != "edited" || err != nil {
+		t.Fatalf("first write did not run under auto: saved=%q file=%q (%v); command view: %s", savedMode, data, err, view)
+	}
+	if _, err := s.a.Entries(t.Context(), thread); err != nil {
+		t.Fatalf("first turn did not use the assigned task thread: %v", err)
 	}
 }

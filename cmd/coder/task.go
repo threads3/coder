@@ -1,0 +1,72 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+
+	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/workspace"
+)
+
+func taskCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	err := manageTask(ctx, args, stdout)
+	if err != nil {
+		return commandError(ctx, stderr, err)
+	}
+	return 0
+}
+
+func manageTask(ctx context.Context, args []string, stdout io.Writer) error {
+	state, err := workspace.StateDir()
+	if err != nil {
+		return err
+	}
+	usage := errors.New("usage: coder task list | coder task {open|restore|cleanup} <task-id>")
+	if len(args) == 1 && args[0] == "list" {
+		tasks, err := workspace.List(state)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(stdout).Encode(tasks)
+	}
+	if len(args) != 2 || (args[0] != "open" && args[0] != "restore" && args[0] != "cleanup") {
+		return usage
+	}
+	action, id := args[0], args[1]
+	if action == "open" {
+		w, err := workspace.Open(ctx, state, id)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(stdout).Encode(w)
+	}
+	unlock, err := workspace.Lock(ctx, state, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if action == "cleanup" {
+		return workspace.Cleanup(ctx, state, id)
+	}
+	w, err := workspace.Open(ctx, state, id)
+	if err != nil {
+		return err
+	}
+	if w.InPlace || w.Checkpoint == "" || w.Thread == "" {
+		return errors.New("task restore requires an isolated worktree and a recorded checkpoint")
+	}
+	if err := t3.RestoreCheckpoint(ctx, taskConfig(state, w), w.Thread, w.Checkpoint); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, w.Checkpoint)
+	return err
+}
+
+func taskConfig(state string, w workspace.Workspace) t3.Config {
+	return t3.Config{Workdir: w.Path, ConfigDir: filepath.Join(state, "threads3"), Model: w.Model,
+		ApprovalMode: w.ApprovalMode, GitCommonDir: w.GitCommonDir}
+}

@@ -2,12 +2,39 @@ package t3
 
 import (
 	"encoding/json"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/threads3/threads3/integrations/model/fake"
 	"github.com/threads3/threads3/schema"
 	"github.com/threads3/threads3/x/code"
 )
+
+func TestWorkflowPromptReachesModel(t *testing.T) {
+	s := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		var prompt string
+		for _, message := range req.Messages {
+			if message.Role == "system" {
+				var text string
+				if err := json.Unmarshal(message.Content, &text); err != nil {
+					t.Errorf("decode system message: %v", err)
+				}
+				prompt += text
+			}
+		}
+		for _, want := range []string{"1. Understand", "2. Locate", "3. Plan", "4. Modify", "5. Verify", "6. Review", "7. Report", "passed, failed, blocked, and not run", "unless you ran it and observed success"} {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("model system prompt missing %q", want)
+			}
+		}
+		sseReply(w, map[string]any{"content": "Fixture response"}, "stop")
+	})
+	result, err := s.Run(t.Context(), "workflow-fixture", "Review the workspace", func(Event) error { return nil })
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+}
 
 func runDelegation(t *testing.T, steps ...fake.Step) (Result, []Event) {
 	t.Helper()

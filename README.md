@@ -19,7 +19,20 @@ coder -p "阅读 README，指出安装步骤中的不明确之处" --model opena
 
 主仓库如果是 partial clone，创建 worktree 时 Git 可能会从已配置的远端获取缺失对象。已初始化的子模块仅使用源工作区的本地 Git 数据检出到记录的提交（包括嵌套子模块）；未初始化的子模块保持未初始化，不会从远端下载。
 
-审批模式为 `plan`（只读）、`ask`（默认）、`auto` 和 `yolo`。使用启动参数 `--approve-mode` 选择；交互会话中不能切换。只对信任的本地仓库运行；worktree 不是沙箱。shell 网络默认关闭，模型 API 仍需连接所选提供商。M0 headless 模式会报告待审批请求，不提供非交互审批或恢复命令。
+### 管理任务
+
+```sh
+coder task list
+coder task open <task-id>
+coder task restore <task-id>
+coder task cleanup <task-id>
+```
+
+`list` 和 `open` 输出 JSON；可在源仓库之外运行，使用创建任务时的状态目录。任务记录保存活动线程、初始提交、模型名、审批模式和启动前的 checkpoint（如可用），不保存模型凭据。交互模式下，`/fork` 会更新任务的活动线程，之后 `coder resume` 和 `coder task restore` 都使用该线程；仍可用 `/undo` 恢复单轮 checkpoint。
+
+`restore` 会将独立 worktree 的已跟踪文件、暂存区和普通未跟踪文件恢复到任务启动时，不回退对话或外部副作用，不触碰忽略文件。恢复前请保存后续改动。有待回答审批或待对账副作用时拒绝恢复；`--in-place` 任务不提供此命令。子模块或 sparse checkout 等不支持 checkpoint 的情况会告警，但仍可运行。 `cleanup` 不删除会话日志；对独立 worktree，仅在没有变更、忽略文件或额外提交且 Git 允许非强制删除时清理。`--in-place` 只清理任务记录，不删除原工作区。
+
+审批模式为 `plan`（只读）、`ask`（默认）、`auto` 和 `yolo`。使用启动参数 `--approve-mode` 选择；支持记录审批决定的会话可在交互界面使用 `/approve-mode <mode>` 切换。新模式保存在任务记录中，只影响尚未决定的工具调用，不改写既有审批结果。旧会话仍可查询模式，但不能切换。只对信任的本地仓库运行；worktree 不是沙箱。shell 网络默认关闭，模型 API 仍需连接所选提供商。
 
 交互模式下，运行中按 Ctrl-C 会取消当前轮次，显示 `cancelled` 并以退出码 `130` 退出；按 Esc 会取消当前轮次但保留界面，之后退出时同样返回 `130`。未取消过任务时，空闲状态按 Ctrl-C 正常退出，返回 `0`。
 
@@ -28,6 +41,17 @@ coder -p "阅读 README，指出安装步骤中的不明确之处" --model opena
 `--output jsonl` 每行输出一个对象，包含 `version: 1`、`type`、`task_id`、`thread_id`。工作区准备成功后，事件依次覆盖启动（`run.started`）、已提交的助手消息与工具调用/结果（`message`、`tool.call`、`tool.result`）、待审批请求（`approval.needed`）和结束（`run.finished`）。工具事件用 `tool_call_id` 关联，不包含原始参数或输出。诊断输出走 stderr。
 
 子智能体的消息和工具事件包含可选的 `subtask_id`（父线程的委派工具调用 ID）及 `agent`（产生事件的智能体名称）；`thread_id` 仍指当前运行的父线程。在同一子任务内用 `tool_call_id` 关联工具事件。
+
+### 非交互审批和恢复
+
+```sh
+coder resume --task "$task_id" --output jsonl
+coder resume --task "$task_id" --output jsonl --answers '{"<approval_key>":{"type":"approve"}}'
+```
+
+省略 `--answers` 时只查询当前审批。使用 `approval.needed` 的 `approval_key` 作为答复键，从 `allowed` 选择决定（如 `approve`、`reject` 或 `edit`）；`edit` 还需提供 `args` 对象，由框架校验工具参数及策略。子智能体审批的值为按 `nested` 中的键组织的答复对象，而非单个决定。恢复使用任务启动时记录的模型和审批模式；提供商凭据和端点仍从当前环境解析。不要在命令行参数中放秘密。
+
+恢复提交的 JSONL 在 `run.started` 增加 `resumed: true`，后续事件继续使用同一 task 和 thread ID。拒绝工具并不终止整轮：模型可以继续，拒绝的工具结果标为 `is_error: true`。没有待审批请求或工具效果需要对账时返回 `blocked`，不会提交答复。[Go 消费测试的 JSONL fixtures](cmd/coder/testdata) 包含首次运行、暂停、批准、拒绝和阻塞。
 
 | 退出码 | 状态 |
 |---|---|
@@ -38,5 +62,7 @@ coder -p "阅读 README，指出安装步骤中的不明确之处" --model opena
 | 130 | `cancelled`：已取消 |
 
 ## 开发
+
+交互和非交互共用编码工作流：理解需求 → 定位代码 → 计划 → 修改 → 验证 → 审查 diff → 报告。工作流提示要求模型报告实际运行的检查命令及结果，并区分通过、失败、受阻和未运行；`completed` 只表示本轮结束，不表示检查通过。
 
 见 [AGENTS.md](AGENTS.md)；端到端测试用本地假模型，不需要 API 密钥。
