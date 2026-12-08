@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -37,8 +38,17 @@ func TestHeadlessCLI(t *testing.T) {
 		{"read", "plan", "read_file", `{"path":"sample.txt"}`, "completed", 0, 2, false, []string{"run.started", "tool.call", "tool.result", "message", "run.finished"}},
 		{"approval", "ask", "write_file", `{"path":"sample.txt","content":"edited"}`, "needs_approval", 10, 1, true, []string{"run.started", "tool.call", "approval.needed", "run.finished"}},
 		{"max-tokens", "plan", "", "", "failed", 1, 1, false, []string{"run.started", "message", "run.finished"}},
+		{"git-status", "auto", "git_status", `{}`, "completed", 0, 2, false, []string{"run.started", "tool.call", "tool.result", "message", "run.finished"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if test.tool == "git_status" {
+				if runtime.GOOS != "linux" {
+					t.Skip("the regression concerns bubblewrap's Linux /tmp mount")
+				}
+				if out, err := exec.Command("bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net", "--", "true").CombinedOutput(); err != nil {
+					t.Skipf("bubblewrap unavailable: %v: %s", err, out)
+				}
+			}
 			repo, state := t.TempDir(), t.TempDir()
 			t.Setenv("CODER_HOME", state)
 			gitTest(t, repo, "init", "-q")
@@ -116,7 +126,7 @@ func TestHeadlessCLI(t *testing.T) {
 				if events[2].ApprovalKey == "" || events[2].ToolName != test.tool {
 					t.Fatalf("missing approval details: %s", out)
 				}
-			} else if events[2].IsError == nil || *events[2].IsError || events[3].Text != "Read the committed fixture." {
+			} else if events[2].IsError == nil || *events[2].IsError || events[3].Text != "Checked the fixture." {
 				t.Fatalf("missing successful result or message: %s", out)
 			}
 			data, err := os.ReadFile(filepath.Join(state, "tasks", start.TaskID, "workspace.json"))
@@ -182,16 +192,17 @@ func fixture(t *testing.T, tool, args string) (*httptest.Server, *atomic.Int32) 
 				"function": map[string]string{"name": tool, "arguments": args},
 			}}
 		} else {
+			want := map[string]string{"read_file": "committed fixture", "git_status": "HEAD (no branch)"}[tool]
 			var read bool
 			for _, msg := range req.Messages {
-				read = read || msg.Role == "tool" && bytes.Contains(msg.Content, []byte("committed fixture"))
+				read = read || msg.Role == "tool" && bytes.Contains(msg.Content, []byte(want))
 			}
-			if tool != "read_file" || n != 2 || !read {
-				t.Errorf("unexpected follow-up request %d for %s (committed fixture read: %t)", n, tool, read)
+			if want == "" || n != 2 || !read {
+				t.Errorf("unexpected follow-up request %d for %s (expected tool result seen: %t)", n, tool, read)
 				http.Error(w, "unexpected mock request", http.StatusBadRequest)
 				return
 			}
-			delta["content"], finish = "Read the committed fixture.", "stop"
+			delta["content"], finish = "Checked the fixture.", "stop"
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		chunk := func(delta map[string]any, finish any) {

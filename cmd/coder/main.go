@@ -68,7 +68,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	cfg := t3.Config{Workdir: w.Path, ConfigDir: filepath.Join(state, "threads3"), Model: *model, ApprovalMode: *mode}
+	cfg := t3.Config{Workdir: w.Path, ConfigDir: filepath.Join(state, "threads3"), Model: *model, ApprovalMode: *mode, GitCommonDir: w.GitCommonDir}
 	if headless {
 		return runHeadless(ctx, w, cfg, *prompt, *output == "jsonl", stdout, stderr)
 	}

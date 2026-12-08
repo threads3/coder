@@ -14,11 +14,12 @@ import (
 
 // Workspace identifies a task's checkout and its starting revision.
 type Workspace struct {
-	ID         string `json:"task_id"`
-	Repository string `json:"repository"`
-	Path       string `json:"workspace"`
-	Base       string `json:"base_commit"`
-	InPlace    bool   `json:"in_place"`
+	ID           string `json:"task_id"`
+	Repository   string `json:"repository"`
+	Path         string `json:"workspace"`
+	Base         string `json:"base_commit"`
+	InPlace      bool   `json:"in_place"`
+	GitCommonDir string `json:"-"`
 }
 
 func StateDir() (string, error) {
@@ -44,6 +45,14 @@ func Prepare(ctx context.Context, dir, state string, inPlace bool) (Workspace, e
 	base, err := git(ctx, root, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return Workspace{}, fmt.Errorf("resolve starting commit: %w", err)
+	}
+	common, err := git(ctx, root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return Workspace{}, fmt.Errorf("resolve Git metadata: %w", err)
+	}
+	common, err = resolvePath(common)
+	if err != nil {
+		return Workspace{}, fmt.Errorf("resolve Git metadata: %w", err)
 	}
 	list, err := git(ctx, root, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
@@ -80,7 +89,7 @@ func Prepare(ctx context.Context, dir, state string, inPlace bool) (Workspace, e
 	if err != nil {
 		return Workspace{}, err
 	}
-	w := Workspace{ID: filepath.Base(task), Repository: root, Path: root, Base: base, InPlace: inPlace}
+	w := Workspace{ID: filepath.Base(task), Repository: root, Path: root, Base: base, InPlace: inPlace, GitCommonDir: common}
 	if !inPlace {
 		w.Path = filepath.Join(task, "worktree")
 		if _, err := git(ctx, root, "worktree", "add", "--detach", "--", w.Path, base); err != nil {
