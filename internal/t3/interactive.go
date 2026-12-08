@@ -5,7 +5,14 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/threads3/threads3/x/code"
 	"github.com/threads3/threads3/x/code/tui"
+)
+
+const (
+	helpCommand = "coder-help"
+	statusStart = "\n\x1b[7m "
+	editorStart = "\n> "
 )
 
 type terminal struct {
@@ -21,7 +28,11 @@ func (s *session) Interactive(ctx context.Context, thread string) error {
 }
 
 func (s *session) interactiveModel(thread string) tea.Model {
-	return &terminal{Model: tui.New(s.interactiveConfig(thread))}
+	cfg := s.interactiveConfig(thread)
+	cfg.Commands = map[string]func(string) string{
+		helpCommand: func(string) string { return "/model [spec] /compact /cost /undo /tree /fork [id]" },
+	}
+	return &terminal{Model: tui.New(cfg)}
 }
 
 func interactiveError(final tea.Model, err error) error {
@@ -47,6 +58,8 @@ func (t *terminal) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return t, tea.Quit
 		case t.quitting:
 			return t, nil
+		case key.Code == tea.KeyEnter:
+			t.routeHelp()
 		}
 	}
 	event, fromTurn := msg.(turnEvent)
@@ -73,18 +86,46 @@ func (t *terminal) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return t, nil
 }
 
+func (t *terminal) routeHelp() {
+	// The pinned TUI doesn't expose the draft or override its built-in help.
+	// Read only the editor and route /help through its extension dispatcher.
+	content := t.Model.View().Content
+	_, end, ok := statusBounds(content)
+	if !ok {
+		return
+	}
+	draft := content[end+len(editorStart):]
+	cmd, ok := code.ParseCommand(draft)
+	if !ok || cmd.Name != "help" {
+		return
+	}
+	for range draft {
+		t.Model, _ = t.Model.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+	}
+	t.Model, _ = t.Model.Update(tea.KeyPressMsg{Text: "/" + helpCommand})
+}
+
 func (t *terminal) View() tea.View {
 	view := t.Model.View()
-	// The pinned TUI advertises the setter even when SetApprovalMode is nil.
-	view.Content = strings.ReplaceAll(view.Content, "/cost /approve-mode [plan|ask|auto|yolo] /undo", "/cost /undo")
 	if t.cancelledTurn {
-		// x/code/tui renders the reversed status line immediately before its editor.
-		const statusStart = "\n\x1b[7m "
-		if i := strings.LastIndex(view.Content, statusStart); i >= 0 {
-			if j := strings.IndexByte(view.Content[i+len(statusStart):], '\n'); j >= 0 {
-				view.Content = view.Content[:i] + statusStart + "cancelled \x1b[m" + view.Content[i+len(statusStart)+j:]
-			}
+		if start, end, ok := statusBounds(view.Content); ok {
+			view.Content = view.Content[:start] + statusStart + "cancelled \x1b[m" + view.Content[end:]
 		}
 	}
 	return view
+}
+
+func statusBounds(content string) (start, end int, ok bool) {
+	// x/code/tui renders the reversed status line immediately before its editor.
+	start = strings.LastIndex(content, statusStart)
+	if start < 0 {
+		return 0, 0, false
+	}
+	offset := start + len(statusStart)
+	n := strings.IndexByte(content[offset:], '\n')
+	if n < 0 {
+		return 0, 0, false
+	}
+	end = offset + n
+	return start, end, strings.HasPrefix(content[end:], editorStart)
 }

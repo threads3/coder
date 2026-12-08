@@ -142,6 +142,36 @@ func TestInteractiveModelSetter(t *testing.T) {
 	}
 }
 
+func TestInteractiveHelpLeavesConversationTextIntact(t *testing.T) {
+	const original = "/cost /approve-mode [plan|ask|auto|yolo] /undo"
+	var requests atomic.Int32
+	s := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		if requests.Add(1) == 1 {
+			sseReply(w, map[string]any{"content": "Reply: " + original}, "stop")
+			return
+		}
+		args, _ := json.Marshal(map[string]string{"path": "sample.txt", "content": original})
+		sseTool(w, "write-1", "write_file", string(args))
+	})
+	m, cmd := submitInteractive(s.interactiveModel("fixture"), "Prompt: "+original)
+	m = drainInteractive(t, m, cmd)
+	m, cmd = submitInteractive(m, "Preview a write")
+	m = drainInteractive(t, m, cmd)
+	m, _ = submitInteractive(m, "/help")
+	view := m.View().Content
+	for _, want := range []string{
+		"Prompt: " + original,
+		"Reply: " + original,
+		"  + " + original,
+		"approval required: write_file {\"content\":\"" + original,
+		"/model [spec] /compact /cost /undo /tree /fork [id]",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("missing %q in view: %q", want, view)
+		}
+	}
+}
+
 func TestInteractiveCancellation(t *testing.T) {
 	ctrlC := tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}
 	for _, test := range []struct {
