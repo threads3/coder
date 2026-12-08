@@ -98,6 +98,15 @@ func drainInteractive(t *testing.T, m tea.Model, cmd tea.Cmd) tea.Model {
 	return nil
 }
 
+func testInteractiveModel(t *testing.T, s *session, thread string) tea.Model {
+	t.Helper()
+	m, err := s.interactiveModel(t.Context(), thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
 func TestInteractiveForkPersistsTaskThread(t *testing.T) {
 	var requests atomic.Int32
 	fixture := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
@@ -141,7 +150,7 @@ func TestInteractiveForkPersistsTaskThread(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	m, cmd := submitInteractive(s.(*session).interactiveModel(task.ID), "Start")
+	m, cmd := submitInteractive(testInteractiveModel(t, s.(*session), task.ID), "Start")
 	m = drainInteractive(t, m, cmd)
 	m, _ = submitInteractive(m, "/fork my-fork")
 	m, cmd = submitInteractive(m, "Write on the fork")
@@ -190,7 +199,7 @@ func TestInteractiveModelSetter(t *testing.T) {
 			http.Error(w, "unexpected model", http.StatusBadRequest)
 		}
 	})
-	m, cmd := submitInteractive(s.interactiveModel("fixture"), "Start the conversation")
+	m, cmd := submitInteractive(testInteractiveModel(t, s, "fixture"), "Start the conversation")
 	m = drainInteractive(t, m, cmd)
 	m, _ = submitInteractive(m, "/help")
 	if help := m.View().Content; !strings.Contains(help, "/model [spec]") || !strings.Contains(help, "/approve-mode [plan|ask|auto|yolo]") {
@@ -224,7 +233,7 @@ func TestInteractiveHelpLeavesConversationTextIntact(t *testing.T) {
 		args, _ := json.Marshal(map[string]string{"path": "sample.txt", "content": original})
 		sseTool(w, "write-1", "write_file", string(args))
 	})
-	m, cmd := submitInteractive(s.interactiveModel("fixture"), "Prompt: "+original)
+	m, cmd := submitInteractive(testInteractiveModel(t, s, "fixture"), "Prompt: "+original)
 	m = drainInteractive(t, m, cmd)
 	m, cmd = submitInteractive(m, "Preview a write")
 	m = drainInteractive(t, m, cmd)
@@ -263,7 +272,7 @@ func TestInteractiveCancellation(t *testing.T) {
 				case <-t.Context().Done():
 				}
 			})
-			m, cmd := submitInteractive(s.interactiveModel("fixture"), "Start a slow turn")
+			m, cmd := submitInteractive(testInteractiveModel(t, s, "fixture"), "Start a slow turn")
 			for i := 0; i < 20 && cmd != nil && !strings.Contains(m.View().Content, "Still streaming"); i++ {
 				m, cmd = m.Update(cmd())
 			}
@@ -312,7 +321,7 @@ func TestInteractiveCancellation(t *testing.T) {
 		s := interactiveFixture(t, func(http.ResponseWriter, *http.Request, modelRequest) {
 			t.Error("idle quit made a model request")
 		})
-		m, cmd := s.interactiveModel("fixture").Update(ctrlC)
+		m, cmd := testInteractiveModel(t, s, "fixture").Update(ctrlC)
 		if _, ok := cmd().(tea.QuitMsg); !ok {
 			t.Fatal("idle Ctrl-C did not quit")
 		}
@@ -354,7 +363,7 @@ func TestInteractiveApprovalModeDoesNotChangeReplay(t *testing.T) {
 				savedMode = mode
 				return nil
 			}
-			m, cmd := submitInteractive(s.interactiveModel("fixture"), "Write the file")
+			m, cmd := submitInteractive(testInteractiveModel(t, s, "fixture"), "Write the file")
 			m = drainInteractive(t, m, cmd)
 			if test.reject {
 				if !strings.Contains(m.View().Content, "approval required: write_file") {
@@ -417,10 +426,39 @@ func TestInteractiveApprovalModeRefusesLegacySession(t *testing.T) {
 		t.Fatal("legacy mode change reached the host")
 		return nil
 	}
-	m, _ := submitInteractive(s.interactiveModel("legacy"), "/approve-mode auto")
+	m, _ := submitInteractive(testInteractiveModel(t, s, "legacy"), "/approve-mode auto")
 	m, _ = submitInteractive(m, "/approve-mode")
 	if view := m.View().Content; !strings.Contains(view, "sessions created before policy decisions were journaled") ||
 		!strings.Contains(view, "approval mode: ask") {
 		t.Fatalf("legacy approval mode was not preserved: %s", view)
+	}
+}
+
+func TestInteractiveApprovalModeBeforeFirstPrompt(t *testing.T) {
+	var requests atomic.Int32
+	s := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		if requests.Add(1) == 1 {
+			sseTool(w, "write-1", "write_file", `{"path":"sample.txt","content":"edited"}`)
+			return
+		}
+		sseReply(w, map[string]any{"content": "Write turn ended."}, "stop")
+	})
+	const thread = "task-fixture"
+	var savedMode string
+	s.cfg.OnApprovalModeChange = func(mode string) error {
+		savedMode = mode
+		return nil
+	}
+	m, _ := submitInteractive(testInteractiveModel(t, s, thread), "/approve-mode auto")
+	view := m.View().Content
+	m, cmd := submitInteractive(m, "Write the file")
+	m = drainInteractive(t, m, cmd)
+	data, err := os.ReadFile(filepath.Join(s.cfg.Workdir, "sample.txt"))
+	if savedMode != "auto" || !strings.Contains(view, "approval mode: auto") ||
+		!strings.Contains(m.View().Content, "Write turn ended.") || string(data) != "edited" || err != nil {
+		t.Fatalf("first write did not run under auto: saved=%q file=%q (%v); command view: %s", savedMode, data, err, view)
+	}
+	if _, err := s.a.Entries(t.Context(), thread); err != nil {
+		t.Fatalf("first turn did not use the assigned task thread: %v", err)
 	}
 }

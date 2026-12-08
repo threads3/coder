@@ -2,10 +2,12 @@ package t3
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/threads3/threads3/log"
 	"github.com/threads3/threads3/x/code"
 	"github.com/threads3/threads3/x/code/tui"
 )
@@ -25,11 +27,29 @@ type terminal struct {
 type turnEvent struct{ msg tea.Msg }
 
 func (s *session) Interactive(ctx context.Context, thread string) error {
-	final, err := tea.NewProgram(s.interactiveModel(thread), tea.WithContext(ctx)).Run()
+	m, err := s.interactiveModel(ctx, thread)
+	if err != nil {
+		return err
+	}
+	final, err := tea.NewProgram(m, tea.WithContext(ctx)).Run()
 	return interactiveError(final, err)
 }
 
-func (s *session) interactiveModel(thread string) tea.Model {
+func (s *session) interactiveModel(ctx context.Context, thread string) (tea.Model, error) {
+	if thread != "" {
+		// A task already has a thread ID, but the TUI needs a log to check approval-mode compatibility.
+		h, err := s.a.Env.Store.Create(ctx, log.Header{ID: thread, Meta: map[string]string{
+			"agent": "coder", "thread": thread, "workdir": s.a.Env.Workdir,
+		}})
+		switch {
+		case err == nil:
+			if err := h.Close(); err != nil {
+				return nil, fmt.Errorf("initialize interactive thread %q: %w", thread, err)
+			}
+		case !errors.Is(err, log.ErrExists):
+			return nil, fmt.Errorf("initialize interactive thread %q: %w", thread, err)
+		}
+	}
 	t := &terminal{}
 	cfg := s.interactiveConfig(thread)
 	if save := s.cfg.OnThreadChange; save != nil {
@@ -45,7 +65,7 @@ func (s *session) interactiveModel(thread string) tea.Model {
 		},
 	}
 	t.Model = tui.New(cfg)
-	return t
+	return t, nil
 }
 
 func interactiveError(final tea.Model, err error) error {
