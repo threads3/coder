@@ -19,7 +19,11 @@ type Workspace struct {
 	Path         string `json:"workspace"`
 	Base         string `json:"base_commit"`
 	InPlace      bool   `json:"in_place"`
-	GitCommonDir string `json:"-"`
+	GitCommonDir string `json:"git_common_dir,omitempty"`
+	Thread       string `json:"thread_id,omitempty"`
+	Model        string `json:"model,omitempty"`
+	ApprovalMode string `json:"approval_mode,omitempty"`
+	Checkpoint   string `json:"checkpoint_id,omitempty"`
 }
 
 func StateDir() (string, error) {
@@ -99,14 +103,30 @@ func Prepare(ctx context.Context, dir, state string, inPlace bool) (Workspace, e
 			return Workspace{}, err
 		}
 	}
-	b, err := json.MarshalIndent(w, "", "  ")
-	if err != nil {
-		return Workspace{}, err
-	}
-	if err := os.WriteFile(filepath.Join(task, "workspace.json"), append(b, '\n'), 0o600); err != nil {
+	if err := w.save(task); err != nil {
 		return Workspace{}, fmt.Errorf("record task workspace: %w", err)
 	}
 	return w, nil
+}
+
+func (w Workspace) save(task string) error {
+	b, err := json.MarshalIndent(w, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(task, ".workspace-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(append(b, '\n'))
+	if err == nil {
+		err = f.Sync()
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), filepath.Join(task, "workspace.json"))
 }
 
 func resolvePath(path string) (string, error) {

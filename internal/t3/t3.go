@@ -67,6 +67,14 @@ func ValidateApprovalMode(s string) error {
 	return err
 }
 
+func ResolveModel(s string) (string, error) {
+	spec, err := provider.Parse(s)
+	if err != nil {
+		return "", err
+	}
+	return spec.ProviderName + ":" + spec.Model, nil
+}
+
 func Open(cfg Config) (Session, error) {
 	mode, err := code.ParseApprovalMode(cfg.ApprovalMode)
 	if err != nil {

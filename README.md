@@ -19,6 +19,19 @@ coder -p "阅读 README，指出安装步骤中的不明确之处" --model opena
 
 主仓库如果是 partial clone，创建 worktree 时 Git 可能会从已配置的远端获取缺失对象。已初始化的子模块仅使用源工作区的本地 Git 数据检出到记录的提交（包括嵌套子模块）；未初始化的子模块保持未初始化，不会从远端下载。
 
+### 管理任务
+
+```sh
+coder task list
+coder task open <task-id>
+coder task restore <task-id>
+coder task cleanup <task-id>
+```
+
+`list` 和 `open` 输出 JSON；可在源仓库之外运行，使用创建任务时的状态目录。任务记录保存线程、初始提交、模型名、审批模式和启动前的 checkpoint（如可用），不保存模型凭据。交互模式仍可用 `/undo` 恢复单轮 checkpoint。
+
+`restore` 会将独立 worktree 的已跟踪文件、暂存区和普通未跟踪文件恢复到任务启动时，不回退对话或外部副作用，不触碰忽略文件。恢复前请保存后续改动。有待回答审批或待对账副作用时拒绝恢复；`--in-place` 任务不提供此命令。子模块或 sparse checkout 等不支持 checkpoint 的情况会告警，但仍可运行。 `cleanup` 不删除会话日志；对独立 worktree，仅在没有变更、忽略文件或额外提交且 Git 允许非强制删除时清理。`--in-place` 只清理任务记录，不删除原工作区。
+
 审批模式为 `plan`（只读）、`ask`（默认）、`auto` 和 `yolo`。使用启动参数 `--approve-mode` 选择；交互会话中不能切换。只对信任的本地仓库运行；worktree 不是沙箱。shell 网络默认关闭，模型 API 仍需连接所选提供商。M0 headless 模式会报告待审批请求，不提供非交互审批或恢复命令。
 
 交互模式下，运行中按 Ctrl-C 会取消当前轮次，显示 `cancelled` 并以退出码 `130` 退出；按 Esc 会取消当前轮次但保留界面，之后退出时同样返回 `130`。未取消过任务时，空闲状态按 Ctrl-C 正常退出，返回 `0`。

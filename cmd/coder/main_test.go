@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
 
@@ -164,6 +165,76 @@ func gitTest(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func TestTaskLifecycle(t *testing.T) {
+	repo, state := t.TempDir(), t.TempDir()
+	t.Setenv("CODER_HOME", state)
+	gitTest(t, repo, "init", "-q")
+	write := func(dir, name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(repo, "sample.txt", "original")
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	w, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Thread = w.ID
+	w.Checkpoint, err = t3.CreateCheckpoint(t.Context(), w.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	command := func(want int, args ...string) []byte {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		if code := run(t.Context(), append([]string{"task"}, args...), &out, &stderr); code != want {
+			t.Fatalf("task %v: exit=%d, want %d; %s", args, code, want, stderr.String())
+		}
+		return out.Bytes()
+	}
+	var tasks []workspace.Workspace
+	if err := json.Unmarshal(command(0, "list"), &tasks); err != nil || len(tasks) != 1 || tasks[0] != w {
+		t.Fatalf("list = %+v, %v; want %+v", tasks, err, w)
+	}
+	var opened workspace.Workspace
+	if err := json.Unmarshal(command(0, "open", w.ID), &opened); err != nil || opened != w {
+		t.Fatalf("open = %+v, %v; want %+v", opened, err, w)
+	}
+	command(1, "open", "../tasks/"+w.ID)
+	unlock, err := workspace.Lock(t.Context(), state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command(1, "cleanup", w.ID)
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+	write(repo, "sample.txt", "user work")
+	write(w.Path, "sample.txt", "staged")
+	gitTest(t, w.Path, "add", "sample.txt")
+	write(w.Path, "sample.txt", "unstaged")
+	write(w.Path, "extra.txt", "untracked")
+	command(1, "cleanup", w.ID)
+	command(0, "restore", w.ID)
+	if got := gitTest(t, w.Path, "status", "--porcelain"); got != "" {
+		t.Fatalf("restore left changes: %s", got)
+	}
+	command(0, "cleanup", w.ID)
+	command(1, "open", w.ID)
+	if out := bytes.TrimSpace(command(0, "list")); string(out) != "[]" {
+		t.Fatalf("list after cleanup: %s", out)
+	}
+	if got, err := os.ReadFile(filepath.Join(repo, "sample.txt")); err != nil || string(got) != "user work" {
+		t.Fatalf("source checkout changed: %q (%v)", got, err)
+	}
 }
 
 func fixture(t *testing.T, tool, args string) (*httptest.Server, *atomic.Int32) {

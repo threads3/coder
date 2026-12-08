@@ -1,0 +1,189 @@
+package workspace
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/threads3/threads3/log"
+)
+
+func taskPath(state, id string) (string, error) {
+	suffix, ok := strings.CutPrefix(id, "task-")
+	if !ok || suffix == "" || strings.ContainsFunc(suffix, func(r rune) bool {
+		return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z')
+	}) {
+		return "", fmt.Errorf("invalid task ID %q", id)
+	}
+	state, err := resolvePath(state)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(state, "tasks", id)
+	resolved, err := resolvePath(path)
+	if err != nil {
+		return "", err
+	}
+	if path != resolved {
+		return "", errors.New("task directory must not relocate through a symlink")
+	}
+	return path, nil
+}
+
+func record(state, id string) (Workspace, error) {
+	task, err := taskPath(state, id)
+	if err != nil {
+		return Workspace{}, err
+	}
+	path := filepath.Join(task, "workspace.json")
+	info, err := os.Lstat(path)
+	if err != nil {
+		return Workspace{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return Workspace{}, errors.New("task record is not a regular file")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Workspace{}, err
+	}
+	var w Workspace
+	if err := json.Unmarshal(raw, &w); err != nil {
+		return Workspace{}, err
+	}
+	expected := filepath.Join(task, "worktree")
+	if w.InPlace {
+		expected = w.Repository
+	}
+	if w.ID != id || w.Path != expected || !filepath.IsAbs(w.Repository) || w.Base == "" || (w.Thread != "" && w.Thread != w.ID) {
+		return Workspace{}, errors.New("invalid task workspace record")
+	}
+	return w, nil
+}
+
+func Open(ctx context.Context, state, id string) (Workspace, error) {
+	w, err := record(state, id)
+	if err != nil {
+		return Workspace{}, err
+	}
+	for _, path := range []string{w.Repository, w.Path} {
+		root, err := git(ctx, path, "rev-parse", "--show-toplevel")
+		if err != nil {
+			return Workspace{}, err
+		}
+		root, err = resolvePath(root)
+		if err != nil || root != path {
+			return Workspace{}, fmt.Errorf("task checkout %q no longer matches its recorded path", path)
+		}
+		common, err := git(ctx, path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		if err != nil {
+			return Workspace{}, err
+		}
+		common, err = resolvePath(common)
+		if err != nil || (w.GitCommonDir != "" && common != w.GitCommonDir) {
+			return Workspace{}, fmt.Errorf("Git metadata for %q no longer matches the task", path)
+		}
+		w.GitCommonDir = common
+	}
+	return w, nil
+}
+
+func List(state string) ([]Workspace, error) {
+	state, err := resolvePath(state)
+	if err != nil {
+		return nil, err
+	}
+	items, err := os.ReadDir(filepath.Join(state, "tasks"))
+	tasks := []Workspace{}
+	if errors.Is(err, os.ErrNotExist) {
+		return tasks, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range items {
+		if !item.IsDir() || !strings.HasPrefix(item.Name(), "task-") {
+			continue
+		}
+		w, err := record(state, item.Name())
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", item.Name(), err)
+		}
+		tasks = append(tasks, w)
+	}
+	return tasks, nil
+}
+
+func (w Workspace) Save(state string) error {
+	path, err := taskPath(state, w.ID)
+	if err != nil {
+		return err
+	}
+	return w.save(path)
+}
+
+// Lock serializes coder operations with a crash-released local file lock.
+func Lock(ctx context.Context, state, id string) (func() error, error) {
+	task, err := taskPath(state, id)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(filepath.Join(task, "workspace.json")); err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(filepath.Dir(filepath.Dir(task)), "task-locks")
+	resolved, err := resolvePath(dir)
+	if err != nil {
+		return nil, err
+	}
+	if dir != resolved {
+		return nil, errors.New("task lock directory must not relocate through a symlink")
+	}
+	store := log.NewJSONL(dir)
+	h, err := store.Create(ctx, log.Header{ID: id})
+	if errors.Is(err, log.ErrExists) {
+		h, err = store.Open(ctx, id, log.ReadWrite)
+	}
+	if errors.Is(err, log.ErrAlreadyOwned) {
+		return nil, fmt.Errorf("task %s is in use: %w", id, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return h.Close, nil
+}
+
+func Cleanup(ctx context.Context, state, id string) error {
+	w, err := Open(ctx, state, id)
+	if err != nil {
+		return err
+	}
+	if !w.InPlace {
+		dirty, err := git(ctx, w.Path, "status", "--porcelain=v1", "--untracked-files=all", "--ignored", "--ignore-submodules=none")
+		if err != nil {
+			return err
+		}
+		head, err := git(ctx, w.Path, "rev-parse", "HEAD")
+		if err != nil {
+			return err
+		}
+		if dirty != "" || head != w.Base {
+			return errors.New("task worktree contains changes, ignored files, or commits; preserve them before cleanup")
+		}
+		if _, err := git(ctx, w.Repository, "worktree", "remove", "--", w.Path); err != nil {
+			return err
+		}
+	}
+	task, err := taskPath(state, id)
+	if err != nil {
+		return err
+	}
+	return os.Remove(filepath.Join(task, "workspace.json"))
+}
