@@ -75,6 +75,8 @@ func (t *terminal) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (t *terminal) View() tea.View {
 	view := t.Model.View()
+	// The pinned TUI advertises the setter even when SetApprovalMode is nil.
+	view.Content = strings.ReplaceAll(view.Content, "/cost /approve-mode [plan|ask|auto|yolo] /undo", "/cost /undo")
 	if t.cancelledTurn {
 		// x/code/tui renders the reversed status line immediately before its editor.
 		const statusStart = "\n\x1b[7m "

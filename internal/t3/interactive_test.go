@@ -11,11 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/threads3/threads3/x/code/tui"
 )
 
 type modelRequest struct {
@@ -27,6 +27,11 @@ type modelRequest struct {
 }
 
 func interactiveFixture(t *testing.T, handle func(http.ResponseWriter, *http.Request, modelRequest)) *session {
+	t.Helper()
+	return interactiveFixtureMode(t, "ask", handle)
+}
+
+func interactiveFixtureMode(t *testing.T, mode string, handle func(http.ResponseWriter, *http.Request, modelRequest)) *session {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req modelRequest
@@ -41,7 +46,7 @@ func interactiveFixture(t *testing.T, handle func(http.ResponseWriter, *http.Req
 	t.Cleanup(server.Close)
 	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
 	t.Setenv("OPENAI_API_KEY", "fixture")
-	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:initial", ApprovalMode: "ask"})
+	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:initial", ApprovalMode: mode})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,8 +95,8 @@ func drainInteractive(t *testing.T, m tea.Model, cmd tea.Cmd) tea.Model {
 	return nil
 }
 
-func TestInteractiveSetters(t *testing.T) {
-	s := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+func TestInteractiveModelSetter(t *testing.T) {
+	s := interactiveFixtureMode(t, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
 		switch req.Model {
 		case "initial":
 			sseReply(w, map[string]any{"content": "Initial response."}, "stop")
@@ -105,7 +110,7 @@ func TestInteractiveSetters(t *testing.T) {
 				sseReply(w, map[string]any{"content": "Replacement done."}, "stop")
 			} else {
 				if !previous {
-					t.Error("switching model and approval mode lost conversation history")
+					t.Error("switching model lost conversation history")
 				}
 				sseTool(w, "write-1", "write_file", `{"path":"changed.txt","content":"changed"}`)
 			}
@@ -114,10 +119,12 @@ func TestInteractiveSetters(t *testing.T) {
 			http.Error(w, "unexpected model", http.StatusBadRequest)
 		}
 	})
-	m, cmd := submitInteractive(tui.New(s.interactiveConfig("fixture")), "Start the conversation")
+	m, cmd := submitInteractive(s.interactiveModel("fixture"), "Start the conversation")
 	m = drainInteractive(t, m, cmd)
 	m, _ = submitInteractive(m, "/help")
-	m, _ = submitInteractive(m, "/approve-mode AUTO")
+	if help := m.View().Content; !strings.Contains(help, "/model [spec]") || strings.Contains(help, "/approve-mode") {
+		t.Errorf("incorrect slash command help: %q", help)
+	}
 	m, _ = submitInteractive(m, "/model does-not-exist:invalid")
 	m, _ = submitInteractive(m, "/model openai:replacement")
 	m, _ = submitInteractive(m, "/approve-mode")
@@ -212,4 +219,63 @@ func TestInteractiveCancellation(t *testing.T) {
 			t.Errorf("idle quit returned %v", err)
 		}
 	})
+}
+
+func TestInteractiveApprovalModeDoesNotChangeReplay(t *testing.T) {
+	for _, test := range []struct {
+		name, startingMode, attemptedMode string
+		reject                            bool
+	}{
+		{"rejected write stays rejected", "ask", "auto", true},
+		{"completed write does not ask again", "auto", "ask", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var requests atomic.Int32
+			s := interactiveFixtureMode(t, test.startingMode, func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+				switch requests.Add(1) {
+				case 1:
+					sseTool(w, "write-1", "write_file", `{"path":"changed.txt","content":"changed"}`)
+				case 2:
+					sseReply(w, map[string]any{"content": "First turn ended."}, "stop")
+				case 3:
+					sseReply(w, map[string]any{"content": "New text only."}, "stop")
+				default:
+					t.Error("unexpected model request")
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+				}
+			})
+			m, cmd := submitInteractive(s.interactiveModel("fixture"), "Write the file")
+			m = drainInteractive(t, m, cmd)
+			if test.reject {
+				if !strings.Contains(m.View().Content, "approval required: write_file") {
+					t.Fatalf("first turn did not ask for approval: %q", m.View().Content)
+				}
+				m, cmd = m.Update(tea.KeyPressMsg{Code: 'n', Text: "n"})
+				m = drainInteractive(t, m, cmd)
+			}
+			path := filepath.Join(s.a.Env.Workdir, "changed.txt")
+			checkFile := func(phase string) {
+				t.Helper()
+				got, err := os.ReadFile(path)
+				if test.reject && !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s: rejected write was not absent: %q (%v)", phase, got, err)
+				} else if !test.reject && (err != nil || string(got) != "changed") {
+					t.Errorf("%s: approved write did not exist: %q (%v)", phase, got, err)
+				}
+			}
+			checkFile("first turn")
+			m, _ = submitInteractive(m, "/approve-mode "+test.attemptedMode)
+			m, _ = submitInteractive(m, "/approve-mode")
+			if view := m.View().Content; !strings.Contains(view, "approval mode cannot be changed by this host") ||
+				!strings.Contains(view, "approval mode: "+test.startingMode) {
+				t.Errorf("expected read-only approval mode: %q", view)
+			}
+			m, cmd = submitInteractive(m, "Reply with text only")
+			m = drainInteractive(t, m, cmd)
+			checkFile("after attempted switch and replay")
+			if view := m.View().Content; !strings.Contains(view, "New text only.") || strings.Contains(view, " approval ") {
+				t.Errorf("text-only turn did not finish without another approval: %q", view)
+			}
+		})
+	}
 }

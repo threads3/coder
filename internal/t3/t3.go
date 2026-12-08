@@ -72,21 +72,21 @@ func Open(cfg Config) (Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &session{cfg: cfg}
-	if _, err := s.rebuild(cfg.Model, mode); err != nil {
+	s := &session{cfg: cfg, mode: mode}
+	if _, err := s.rebuild(cfg.Model); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *session) rebuild(spec string, mode code.ApprovalMode) (*code.Agent, error) {
+func (s *session) rebuild(spec string) (*code.Agent, error) {
 	m, err := provider.Open(spec)
 	if err != nil {
 		return nil, err
 	}
 	cfg := s.cfg
 	coding := code.Config{
-		Name: "coder", Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
+		Name: "coder", Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: s.mode,
 		Rules: []policy.Rule{
 			{Tool: "web_fetch", Decision: policy.DecisionDeny},
 			{Tool: "web_search", Decision: policy.DecisionDeny},
@@ -107,7 +107,7 @@ func (s *session) rebuild(spec string, mode code.ApprovalMode) (*code.Agent, err
 	if s.a != nil {
 		_ = s.a.Close()
 	}
-	s.a, s.model, s.mode = a, spec, mode
+	s.a, s.model = a, spec
 	return a, nil
 }
 
@@ -134,14 +134,7 @@ func (s *session) Close() error { return s.a.Close() }
 func (s *session) interactiveConfig(thread string) tui.Config {
 	return tui.Config{
 		Agent: s.a, Workdir: s.a.Env.Workdir, Thread: thread, Model: s.model, ApprovalMode: s.mode,
-		SetModel: func(spec string) (*code.Agent, error) { return s.rebuild(spec, s.mode) },
-		SetApprovalMode: func(mode code.ApprovalMode) (*code.Agent, error) {
-			mode, err := code.ParseApprovalMode(string(mode))
-			if err != nil {
-				return nil, err
-			}
-			return s.rebuild(s.model, mode)
-		},
+		SetModel: s.rebuild,
 	}
 }
 
