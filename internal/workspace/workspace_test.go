@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -107,6 +108,33 @@ func TestPreparePreservesConfiguredSubmoduleGitDir(t *testing.T) {
 		if err != nil || string(got) != want {
 			t.Errorf("read %s: got %q (%v), want %q", path, got, err, want)
 		}
+	}
+}
+
+func TestPrepareHydratesPartialClone(t *testing.T) {
+	root := t.TempDir()
+	origin, repo := filepath.Join(root, "origin"), filepath.Join(root, "partial")
+	mustGit(t, root, "init", "-q", origin)
+	mustGit(t, origin, "config", "uploadpack.allowFilter", "true")
+	const content = "a blob available only from the promisor remote"
+	if err := os.WriteFile(filepath.Join(origin, "sample.txt"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, origin, "add", "sample.txt")
+	commit(t, origin)
+	remote := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(origin), "/")}).String()
+	mustGit(t, root, "-c", "protocol.file.allow=always", "clone", "--filter=blob:none", "--no-checkout", remote, repo)
+	if objects := mustGit(t, repo, "rev-list", "--objects", "--missing=print", "HEAD"); !strings.Contains(objects, "\n?") {
+		t.Fatal("fixture already has the blob; cannot exercise lazy fetching")
+	}
+
+	w, err := Prepare(t.Context(), repo, filepath.Join(root, "state"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(w.Path, "sample.txt"))
+	if err != nil || string(got) != content {
+		t.Errorf("read task file: got %q (%v), want %q", got, err, content)
 	}
 }
 

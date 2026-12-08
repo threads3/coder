@@ -132,6 +132,14 @@ func resolvePath(path string) (string, error) {
 }
 
 func git(ctx context.Context, dir string, args ...string) (string, error) {
+	return runGit(ctx, dir, false, args...)
+}
+
+func gitOffline(ctx context.Context, dir string, args ...string) (string, error) {
+	return runGit(ctx, dir, true, args...)
+}
+
+func runGit(ctx context.Context, dir string, offline bool, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=" + os.DevNull}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(entry string) bool {
@@ -143,7 +151,9 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 			return false
 		}
 	})
-	cmd.Env = append(cmd.Env, "GIT_ALLOW_PROTOCOL=file", "GIT_NO_LAZY_FETCH=1")
+	if offline {
+		cmd.Env = append(cmd.Env, "GIT_ALLOW_PROTOCOL=file", "GIT_NO_LAZY_FETCH=1")
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError

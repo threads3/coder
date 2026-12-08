@@ -15,11 +15,11 @@ func populateSubmodules(ctx context.Context, source, target string) error {
 	} else if err != nil {
 		return err
 	}
-	config, err := git(ctx, target, "config", "--null", "--no-includes", "--file", ".gitmodules", "--list")
+	config, err := gitOffline(ctx, target, "config", "--null", "--no-includes", "--file", ".gitmodules", "--list")
 	if err != nil {
 		return err
 	}
-	index, err := git(ctx, target, "ls-files", "--stage", "-z")
+	index, err := gitOffline(ctx, target, "ls-files", "--stage", "-z")
 	if err != nil {
 		return err
 	}
@@ -46,17 +46,17 @@ func populateSubmodules(ctx context.Context, source, target string) error {
 		} else if err != nil {
 			return err
 		}
-		gitdir, err := git(ctx, src, "rev-parse", "--absolute-git-dir")
+		gitdir, err := gitOffline(ctx, src, "rev-parse", "--absolute-git-dir")
 		if err != nil {
 			return err
 		}
-		if _, err := git(ctx, target, "clone", "--origin", "origin", "--no-checkout", "--no-hardlinks", "--no-recurse-submodules", "--", gitdir, dst); err != nil {
+		if _, err := gitOffline(ctx, target, "clone", "--origin", "origin", "--no-checkout", "--no-hardlinks", "--no-recurse-submodules", "--", gitdir, dst); err != nil {
 			return fmt.Errorf("populate submodule %q from the source checkout: %w", path, err)
 		}
-		if _, err := git(ctx, dst, "remote", "remove", "origin"); err != nil {
+		if _, err := gitOffline(ctx, dst, "remote", "remove", "origin"); err != nil {
 			return fmt.Errorf("remove local clone remote for submodule %q: %w", path, err)
 		}
-		if _, err := git(ctx, dst, "checkout", "--detach", "--no-recurse-submodules", oid, "--"); err != nil {
+		if _, err := gitOffline(ctx, dst, "checkout", "--detach", "--no-recurse-submodules", oid, "--"); err != nil {
 			return fmt.Errorf("check out recorded commit for submodule %q: %w", path, err)
 		}
 		if err := populateSubmodules(ctx, src, dst); err != nil {

@@ -17,7 +17,7 @@ coder -p "阅读 README，指出安装步骤中的不明确之处" --model opena
 
 默认从当前仓库的 `HEAD` 创建独立、detached 的 Git worktree；不会带入原工作区未提交文件。任务目录及 worktree 保留供审阅，`workspace.json` 记录初始 commit。文本和交互模式将工作区路径打印到 stderr，JSONL 模式在 `run.started` 中提供路径。使用 `--in-place` 显式允许在当前 Git 工作区运行。状态目录优先使用 `CODER_HOME`，其次是 `$XDG_STATE_HOME/coder` 或 `~/.local/state/coder`，必须位于仓库工作区之外。
 
-已初始化的子模块从源工作区的本地 Git 数据检出到记录的提交（包括嵌套子模块）；未初始化的子模块保持未初始化，不会从远端下载。
+主仓库如果是 partial clone，创建 worktree 时 Git 可能会从已配置的远端获取缺失对象。已初始化的子模块仅使用源工作区的本地 Git 数据检出到记录的提交（包括嵌套子模块）；未初始化的子模块保持未初始化，不会从远端下载。
 
 审批模式为 `plan`（只读）、`ask`（默认）、`auto` 和 `yolo`。只对信任的本地仓库运行；worktree 不是沙箱。shell 网络默认关闭，模型 API 仍需连接所选提供商。M0 headless 模式会报告待审批请求，不提供非交互审批或恢复命令。
 
