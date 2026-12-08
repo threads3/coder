@@ -85,7 +85,7 @@ func Open(ctx context.Context, state, id string) (Workspace, error) {
 		}
 		common, err = resolvePath(common)
 		if err != nil || (w.GitCommonDir != "" && common != w.GitCommonDir) {
-			return Workspace{}, fmt.Errorf("Git metadata for %q no longer matches the task", path)
+			return Workspace{}, fmt.Errorf("git metadata for %q no longer matches the task", path)
 		}
 		w.GitCommonDir = common
 	}
