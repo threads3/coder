@@ -3,6 +3,7 @@ package t3
 import (
 	"context"
 	"fmt"
+	"iter"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -23,14 +24,16 @@ type Config struct {
 }
 
 type Event struct {
-	Type        string `json:"type"`
-	Text        string `json:"text,omitempty"`
-	ToolCallID  string `json:"tool_call_id,omitempty"`
-	ToolName    string `json:"tool_name,omitempty"`
-	IsError     *bool  `json:"is_error,omitempty"`
-	ApprovalKey string `json:"approval_key,omitempty"`
-	SubtaskID   string `json:"subtask_id,omitempty"`
-	Agent       string `json:"agent,omitempty"`
+	Type        string                    `json:"type"`
+	Text        string                    `json:"text,omitempty"`
+	ToolCallID  string                    `json:"tool_call_id,omitempty"`
+	ToolName    string                    `json:"tool_name,omitempty"`
+	IsError     *bool                     `json:"is_error,omitempty"`
+	ApprovalKey string                    `json:"approval_key,omitempty"`
+	Allowed     []deep.DecisionType       `json:"allowed,omitempty"`
+	Nested      map[string]ApprovalOption `json:"nested,omitempty"`
+	SubtaskID   string                    `json:"subtask_id,omitempty"`
+	Agent       string                    `json:"agent,omitempty"`
 }
 
 type Status string
@@ -51,6 +54,7 @@ type Result struct {
 
 type Session interface {
 	Run(ctx context.Context, thread, prompt string, emit func(Event) error) (Result, error)
+	Resume(ctx context.Context, thread, answers string, emit func(Event) error) (Result, error)
 	Interactive(ctx context.Context, thread string) error
 	Close() error
 }
@@ -147,10 +151,16 @@ func (s *session) interactiveConfig(thread string) tui.Config {
 }
 
 func (s *session) Run(ctx context.Context, thread, prompt string, emit func(Event) error) (Result, error) {
+	return consume(ctx, emit, func(ctx context.Context) iter.Seq2[agent.Event, error] {
+		return s.a.Stream(ctx, thread, deep.UserMessages(deep.UserText(prompt)))
+	})
+}
+
+func consume(ctx context.Context, emit func(Event) error, stream func(context.Context) iter.Seq2[agent.Event, error]) (Result, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var sinkErr error
-	for ev, err := range s.a.Stream(ctx, thread, deep.UserMessages(deep.UserText(prompt))) {
+	for ev, err := range stream(ctx) {
 		if sinkErr != nil {
 			// Keep consuming after cancellation so the stream can collect the invocation outcome.
 			continue
@@ -227,15 +237,13 @@ func finish(r *agent.Result, emit func(Event) error) (Result, error) {
 		for _, p := range r.Pending {
 			if req, ok := requests[p.Key]; ok {
 				result.Status = NeedsApproval
-				callID := req.CallID
-				if callID == "" && req.Tool == "task" && len(req.Nested) != 0 {
-					callID = delegationCallID(p.Key)
-				}
-				if err := emit(Event{Type: "approval.needed", ApprovalKey: p.Key, ToolCallID: callID, ToolName: req.Tool}); err != nil {
+				if err := emit(approvalEvent(p.Key, req)); err != nil {
 					return Result{}, err
 				}
 			}
 		}
+	case agent.StatusOutcomeUnknown:
+		result.Reason = "outcome_unknown"
 	}
 	return result, nil
 }

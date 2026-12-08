@@ -32,7 +32,7 @@ coder task cleanup <task-id>
 
 `restore` 会将独立 worktree 的已跟踪文件、暂存区和普通未跟踪文件恢复到任务启动时，不回退对话或外部副作用，不触碰忽略文件。恢复前请保存后续改动。有待回答审批或待对账副作用时拒绝恢复；`--in-place` 任务不提供此命令。子模块或 sparse checkout 等不支持 checkpoint 的情况会告警，但仍可运行。 `cleanup` 不删除会话日志；对独立 worktree，仅在没有变更、忽略文件或额外提交且 Git 允许非强制删除时清理。`--in-place` 只清理任务记录，不删除原工作区。
 
-审批模式为 `plan`（只读）、`ask`（默认）、`auto` 和 `yolo`。使用启动参数 `--approve-mode` 选择；交互会话中不能切换。只对信任的本地仓库运行；worktree 不是沙箱。shell 网络默认关闭，模型 API 仍需连接所选提供商。M0 headless 模式会报告待审批请求，不提供非交互审批或恢复命令。
+审批模式为 `plan`（只读）、`ask`（默认）、`auto` 和 `yolo`。使用启动参数 `--approve-mode` 选择；交互会话中不能切换。只对信任的本地仓库运行；worktree 不是沙箱。shell 网络默认关闭，模型 API 仍需连接所选提供商。
 
 交互模式下，运行中按 Ctrl-C 会取消当前轮次，显示 `cancelled` 并以退出码 `130` 退出；按 Esc 会取消当前轮次但保留界面，之后退出时同样返回 `130`。未取消过任务时，空闲状态按 Ctrl-C 正常退出，返回 `0`。
 
@@ -41,6 +41,17 @@ coder task cleanup <task-id>
 `--output jsonl` 每行输出一个对象，包含 `version: 1`、`type`、`task_id`、`thread_id`。工作区准备成功后，事件依次覆盖启动（`run.started`）、已提交的助手消息与工具调用/结果（`message`、`tool.call`、`tool.result`）、待审批请求（`approval.needed`）和结束（`run.finished`）。工具事件用 `tool_call_id` 关联，不包含原始参数或输出。诊断输出走 stderr。
 
 子智能体的消息和工具事件包含可选的 `subtask_id`（父线程的委派工具调用 ID）及 `agent`（产生事件的智能体名称）；`thread_id` 仍指当前运行的父线程。在同一子任务内用 `tool_call_id` 关联工具事件。
+
+### 非交互审批和恢复
+
+```sh
+coder resume --task "$task_id" --output jsonl
+coder resume --task "$task_id" --output jsonl --answers '{"<approval_key>":{"type":"approve"}}'
+```
+
+省略 `--answers` 时只查询当前审批。使用 `approval.needed` 的 `approval_key` 作为答复键，从 `allowed` 选择决定（如 `approve`、`reject` 或 `edit`）；`edit` 还需提供 `args` 对象，由框架校验工具参数及策略。子智能体审批的值为按 `nested` 中的键组织的答复对象，而非单个决定。恢复使用任务启动时记录的模型和审批模式；提供商凭据和端点仍从当前环境解析。不要在命令行参数中放秘密。
+
+恢复提交的 JSONL 在 `run.started` 增加 `resumed: true`，后续事件继续使用同一 task 和 thread ID。拒绝工具并不终止整轮：模型可以继续，拒绝的工具结果标为 `is_error: true`。没有待审批请求或工具效果需要对账时返回 `blocked`，不会提交答复。[Go 消费测试的 JSONL fixtures](cmd/coder/testdata) 包含首次运行、暂停、批准、拒绝和阻塞。
 
 | 退出码 | 状态 |
 |---|---|

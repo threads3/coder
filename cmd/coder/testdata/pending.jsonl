@@ -1,0 +1,4 @@
+{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","workspace":"/fixture/worktree","base_commit":"fixture-base","type":"run.started"}
+{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","type":"tool.call","tool_call_id":"fixture-call","tool_name":"write_file"}
+{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","type":"approval.needed","tool_call_id":"fixture-call","tool_name":"write_file","approval_key":"fixture-approval","allowed":["approve","edit","reject"]}
+{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","status":"needs_approval","type":"run.finished"}

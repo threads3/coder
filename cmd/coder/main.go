@@ -27,6 +27,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "task" {
 		return taskCommand(ctx, args[1:], stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "resume" {
+		return resumeCommand(ctx, args[1:], stdout, stderr)
+	}
 	flags := flag.NewFlagSet("coder", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	prompt := flags.String("p", "", "run a single prompt without the terminal UI")
@@ -88,7 +91,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	cfg := taskConfig(state, w)
 	if headless {
-		return runHeadless(ctx, w, cfg, *prompt, *output == "jsonl", stdout, stderr)
+		return runHeadless(ctx, w, cfg, *output == "jsonl", false, stdout, stderr, func(s t3.Session, emit func(t3.Event) error) (t3.Result, error) {
+			return s.Run(ctx, w.Thread, *prompt, emit)
+		})
 	}
 	fmt.Fprintln(stderr, "coder workspace:", w.Path)
 	s, err := t3.Open(cfg)
@@ -121,10 +126,11 @@ type wireEvent struct {
 	BaseCommit string    `json:"base_commit,omitempty"`
 	Status     t3.Status `json:"status,omitempty"`
 	Reason     string    `json:"reason,omitempty"`
+	Resumed    bool      `json:"resumed,omitempty"`
 	t3.Event
 }
 
-func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, prompt string, jsonl bool, stdout, stderr io.Writer) int {
+func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, jsonl, resumed bool, stdout, stderr io.Writer, invoke func(t3.Session, func(t3.Event) error) (t3.Result, error)) int {
 	enc := json.NewEncoder(stdout)
 	encode := func(ev wireEvent) error {
 		ev.Version, ev.TaskID, ev.ThreadID = 1, w.ID, w.Thread
@@ -135,12 +141,12 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, prom
 			return encode(wireEvent{Event: ev})
 		}
 		if ev.Type == "approval.needed" {
-			fmt.Fprintf(stderr, "coder: approval needed for %s\n", ev.ToolName)
+			fmt.Fprintf(stderr, "coder: approval needed for %s (%s)\n", ev.ToolName, ev.ApprovalKey)
 		}
 		return nil
 	}
 	if jsonl {
-		err := encode(wireEvent{Event: t3.Event{Type: "run.started"}, Workspace: w.Path, BaseCommit: w.Base})
+		err := encode(wireEvent{Event: t3.Event{Type: "run.started"}, Workspace: w.Path, BaseCommit: w.Base, Resumed: resumed})
 		if err != nil {
 			fmt.Fprintln(stderr, "coder:", err)
 			return exitCode(t3.Failed)
@@ -151,7 +157,7 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, prom
 	var result t3.Result
 	s, err := t3.Open(cfg)
 	if err == nil {
-		result, err = s.Run(ctx, w.Thread, prompt, emit)
+		result, err = invoke(s, emit)
 		err = errors.Join(err, s.Close())
 	}
 	switch {

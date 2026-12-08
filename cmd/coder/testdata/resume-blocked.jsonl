@@ -1,0 +1,2 @@
+{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","workspace":"/fixture/worktree","base_commit":"fixture-base","resumed":true,"type":"run.started"}
+{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","status":"blocked","reason":"no_pending_approval","type":"run.finished"}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -38,6 +39,8 @@ func TestHeadlessCLI(t *testing.T) {
 	}{
 		{"read", "plan", "read_file", `{"path":"sample.txt"}`, "completed", 0, 2, false, []string{"run.started", "tool.call", "tool.result", "message", "run.finished"}},
 		{"approval", "ask", "write_file", `{"path":"sample.txt","content":"edited"}`, "needs_approval", 10, 1, true, []string{"run.started", "tool.call", "approval.needed", "run.finished"}},
+		{"resume-approve", "ask", "write_file", `{"path":"sample.txt","content":"edited"}`, "needs_approval", 10, 1, false, []string{"run.started", "tool.call", "approval.needed", "run.finished"}},
+		{"resume-reject", "ask", "write_file", `{"path":"sample.txt","content":"edited"}`, "needs_approval", 10, 1, false, []string{"run.started", "tool.call", "approval.needed", "run.finished"}},
 		{"max-tokens", "plan", "", "", "failed", 1, 1, false, []string{"run.started", "message", "run.finished"}},
 		{"git-status", "auto", "git_status", `{}`, "completed", 0, 2, false, []string{"run.started", "tool.call", "tool.result", "message", "run.finished"}},
 	} {
@@ -152,7 +155,86 @@ func TestHeadlessCLI(t *testing.T) {
 			if got, err := os.ReadFile(filepath.Join(repo, "sample.txt")); err != nil || string(got) != "dirty checkout" {
 				t.Fatalf("source checkout changed: %q (%v)", got, err)
 			}
+			if test.name == "read" {
+				assertGolden(t, "initial", out, start, "")
+			}
+			if decision, ok := strings.CutPrefix(test.name, "resume-"); ok {
+				key := events[2].ApprovalKey
+				assertGolden(t, "pending", out, start, key)
+				resume := func(want int, answers string) []byte {
+					t.Helper()
+					cmd := exec.CommandContext(ctx, bin, "resume", "--task", start.TaskID, "--output", "jsonl", "--answers", answers)
+					cmd.Dir = state
+					var diag bytes.Buffer
+					cmd.Stderr = &diag
+					output, err := cmd.Output()
+					var e *exec.ExitError
+					if want == 0 && err != nil || want != 0 && (!errors.As(err, &e) || e.ExitCode() != want) {
+						t.Fatalf("resume: want exit %d, got %v\n%s\n%s", want, err, output, &diag)
+					}
+					return output
+				}
+				resume(1, `{"wrong-key":{"type":"approve"}}`)
+				resume(10, "")
+				if requests.Load() != 1 {
+					t.Fatal("inspection or invalid answer called model")
+				}
+				answer := fmt.Sprintf(`{%q:{"type":%q}}`, key, decision)
+				assertGolden(t, test.name, resume(0, answer), start, key)
+				assertGolden(t, "resume-blocked", resume(11, answer), start, key)
+				wantFile := "committed fixture"
+				if decision == "approve" {
+					wantFile = "edited"
+				}
+				if got, err := os.ReadFile(filepath.Join(start.Workspace, "sample.txt")); err != nil || string(got) != wantFile || requests.Load() != 2 {
+					t.Fatalf("after resume: file=%q err=%v requests=%d", got, err, requests.Load())
+				}
+			}
 		})
+	}
+}
+
+func assertGolden(t *testing.T, name string, output []byte, start wireEvent, key string) {
+	t.Helper()
+	golden, err := os.ReadFile(filepath.Join("testdata", name+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := json.Marshal(start.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairs := []string{string(path), `"/fixture/worktree"`, start.TaskID, "task-fixture", start.BaseCommit, "fixture-base"}
+	if key != "" {
+		pairs = append(pairs, key, "fixture-approval")
+	}
+	got := strings.NewReplacer(pairs...).Replace(string(output))
+	if strings.TrimSpace(got) != strings.TrimSpace(string(golden)) {
+		t.Fatalf("%s JSONL mismatch:\ngot:\n%s\nwant:\n%s", name, got, golden)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(golden))
+	var first, last string
+	for {
+		var ev struct {
+			Version int    `json:"version"`
+			Type    string `json:"type"`
+			Task    string `json:"task_id"`
+			Thread  string `json:"thread_id"`
+		}
+		err := decoder.Decode(&ev)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil || ev.Version != 1 || ev.Task != "task-fixture" || ev.Thread != "task-fixture" || ev.Type == "" {
+			t.Fatalf("consumer: invalid event %+v (%v)", ev, err)
+		}
+		if first == "" {
+			first = ev.Type
+		}
+		last = ev.Type
+	}
+	if first != "run.started" || last != "run.finished" {
+		t.Fatalf("consumer: invalid boundaries %q, %q", first, last)
 	}
 }
 
@@ -268,7 +350,7 @@ func fixture(t *testing.T, tool, args string) (*httptest.Server, *atomic.Int32) 
 			for _, msg := range req.Messages {
 				read = read || msg.Role == "tool" && bytes.Contains(msg.Content, []byte(want))
 			}
-			if want == "" || n != 2 || !read {
+			if (want == "" && tool != "write_file") || n != 2 || !read {
 				t.Errorf("unexpected follow-up request %d for %s (expected tool result seen: %t)", n, tool, read)
 				http.Error(w, "unexpected mock request", http.StatusBadRequest)
 				return

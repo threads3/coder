@@ -1,0 +1,123 @@
+package t3
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"iter"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/threads3/threads3/agent"
+	"github.com/threads3/threads3/deep"
+)
+
+type ApprovalOption struct {
+	ToolCallID string                    `json:"tool_call_id,omitempty"`
+	Tool       string                    `json:"tool_name"`
+	Allowed    []deep.DecisionType       `json:"allowed,omitempty"`
+	Nested     map[string]ApprovalOption `json:"nested,omitempty"`
+}
+
+func approvalOption(req deep.ApprovalRequest) ApprovalOption {
+	opt := ApprovalOption{ToolCallID: req.CallID, Tool: req.Tool, Allowed: req.Allowed}
+	if len(req.Nested) > 0 {
+		opt.Nested = make(map[string]ApprovalOption, len(req.Nested))
+		for key, nested := range req.Nested {
+			opt.Nested[key] = approvalOption(nested)
+		}
+	}
+	return opt
+}
+
+func approvalEvent(key string, req deep.ApprovalRequest) Event {
+	opt := approvalOption(req)
+	if opt.ToolCallID == "" && req.Tool == "task" && len(req.Nested) > 0 {
+		opt.ToolCallID = delegationCallID(key)
+	}
+	return Event{Type: "approval.needed", ApprovalKey: key, ToolCallID: opt.ToolCallID,
+		ToolName: opt.Tool, Allowed: opt.Allowed, Nested: opt.Nested}
+}
+
+func (s *session) Resume(ctx context.Context, thread, raw string, emit func(Event) error) (Result, error) {
+	state, err := readThread(ctx, s.a.Env.Store, thread)
+	if err != nil {
+		return Result{}, err
+	}
+	if len(state.effects) != 0 {
+		return Result{Status: Blocked, Reason: "outcome_unknown"}, nil
+	}
+	requests := map[string]deep.ApprovalRequest{}
+	for key, pending := range state.awaits {
+		if !strings.HasPrefix(key, "deep/policy-approval/") && !strings.HasPrefix(key, "deep/approval/") && !strings.HasPrefix(key, "deep/task-approval/") {
+			continue
+		}
+		var req deep.ApprovalRequest
+		if err := json.Unmarshal(pending.Prompt, &req); err != nil {
+			return Result{}, fmt.Errorf("decode approval %q: %w", key, err)
+		}
+		if req.Tool != "" {
+			requests[key] = req
+		}
+	}
+	if len(requests) == 0 {
+		return Result{Status: Blocked, Reason: "no_pending_approval"}, nil
+	}
+	if raw == "" {
+		for _, key := range slices.Sorted(maps.Keys(requests)) {
+			if err := emit(approvalEvent(key, requests[key])); err != nil {
+				return Result{}, err
+			}
+		}
+		return Result{Status: NeedsApproval}, nil
+	}
+	answers, err := validateAnswers(json.RawMessage(raw), requests)
+	if err != nil {
+		return Result{}, err
+	}
+	return consume(ctx, emit, func(ctx context.Context) iter.Seq2[agent.Event, error] {
+		return s.a.ResumeStream(ctx, thread, answers)
+	})
+}
+
+func validateAnswers(raw json.RawMessage, requests map[string]deep.ApprovalRequest) (map[string]any, error) {
+	var input map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &input); err != nil || len(input) == 0 {
+		return nil, fmt.Errorf("answers must be a non-empty JSON object keyed by pending approval key")
+	}
+	answers := make(map[string]any, len(input))
+	for _, key := range slices.Sorted(maps.Keys(input)) {
+		req, ok := requests[key]
+		if !ok {
+			return nil, fmt.Errorf("approval key %q is not pending", key)
+		}
+		if len(req.Nested) > 0 {
+			nested, err := validateAnswers(input[key], req.Nested)
+			if err != nil {
+				return nil, fmt.Errorf("approval %q: %w", key, err)
+			}
+			answers[key] = nested
+			continue
+		}
+		var answer deep.Decision
+		dec := json.NewDecoder(strings.NewReader(string(input[key])))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&answer); err != nil {
+			return nil, fmt.Errorf("invalid decision for approval %q", key)
+		}
+		if !slices.Contains(req.Allowed, answer.Type) {
+			return nil, fmt.Errorf("decision %q is not allowed for approval %q", answer.Type, key)
+		}
+		if answer.Type == deep.Edit {
+			var args map[string]json.RawMessage
+			if err := json.Unmarshal(answer.Args, &args); err != nil || args == nil {
+				return nil, fmt.Errorf("edit for approval %q requires an args object", key)
+			}
+		} else if len(answer.Args) > 0 {
+			return nil, fmt.Errorf("args may only be sent with edit for approval %q", key)
+		}
+		answers[key] = answer
+	}
+	return answers, nil
+}
