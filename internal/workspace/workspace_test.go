@@ -1,0 +1,153 @@
+package workspace
+
+import (
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestPrepareCopiesInitializedSubmodulesWithoutRemotes(t *testing.T) {
+	root := t.TempDir()
+	newRepo := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(root, name)
+		mustGit(t, root, "init", "-q", path)
+		if err := os.WriteFile(filepath.Join(path, "sample.txt"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mustGit(t, path, "add", "sample.txt")
+		commit(t, path)
+		return path
+	}
+	leaf := newRepo("leaf-origin", "leaf snapshot")
+	child := newRepo("child-origin", "child snapshot")
+	mustGit(t, child, "-c", "protocol.file.allow=always", "submodule", "add", "--name", "nested-source", leaf, "a b/leaf")
+	commit(t, child)
+	repo := newRepo("repo", "parent")
+	mustGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", "--name", "child-source", child, "deps/child")
+	commit(t, repo)
+	mustGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
+	for _, path := range []string{child, leaf} {
+		if err := os.Rename(path, path+"-offline"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(repo, "deps/child/sample.txt")
+	if err := os.WriteFile(file, []byte("dirty child"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := Prepare(t.Context(), repo, filepath.Join(root, "state"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{
+		filepath.Join(w.Path, "deps/child/sample.txt"):          "child snapshot",
+		filepath.Join(w.Path, "deps/child/a b/leaf/sample.txt"): "leaf snapshot",
+		file: "dirty child",
+	} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Errorf("read %s: got %q (%v), want %q", path, got, err, want)
+		}
+	}
+}
+
+func TestPreparePreservesConfiguredSubmoduleGitDir(t *testing.T) {
+	root := t.TempDir()
+	commands, err := git(t.Context(), root, "help", "-c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(commands, "init.defaultSubmodulePathConfig") {
+		t.Skip("Git does not support the submodulePathConfig extension")
+	}
+	repo, child := filepath.Join(root, "parent"), filepath.Join(root, "child")
+	mustGit(t, root, "-c", "init.defaultSubmodulePathConfig=true", "init", "-q", repo)
+	mustGit(t, root, "init", "-q", child)
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(child, "sample.txt"), "committed")
+	mustGit(t, child, "add", "sample.txt")
+	commit(t, child)
+	mustGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", "--name", "child", child, "deps/child")
+	commit(t, repo)
+	src := filepath.Join(repo, "deps", "child")
+	gitdir := mustGit(t, src, "rev-parse", "--absolute-git-dir")
+	mustGit(t, repo, "config", "submodule.child.gitdir", gitdir)
+	write(filepath.Join(src, "sample.txt"), "staged")
+	mustGit(t, src, "add", "sample.txt")
+	write(filepath.Join(src, "sample.txt"), "unstaged")
+	wantWorktree := mustGit(t, src, "rev-parse", "--show-toplevel")
+
+	w, err := Prepare(t.Context(), repo, filepath.Join(root, "state"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(w.Path, "deps", "child")
+	if got := mustGit(t, dst, "rev-parse", "--absolute-git-dir"); got == gitdir {
+		t.Errorf("task submodule shares the source Git directory %q", gitdir)
+	}
+	if got := mustGit(t, src, "rev-parse", "--show-toplevel"); got != wantWorktree {
+		t.Errorf("source worktree = %q, want %q", got, wantWorktree)
+	}
+	if got, err := git(t.Context(), src, "show", ":sample.txt"); err != nil || got != "staged" {
+		t.Errorf("source index content = %q (%v), want staged", got, err)
+	}
+	for path, want := range map[string]string{
+		filepath.Join(src, "sample.txt"): "unstaged",
+		filepath.Join(dst, "sample.txt"): "committed",
+	} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Errorf("read %s: got %q (%v), want %q", path, got, err, want)
+		}
+	}
+}
+
+func TestPrepareHydratesPartialClone(t *testing.T) {
+	root := t.TempDir()
+	origin, repo := filepath.Join(root, "origin"), filepath.Join(root, "partial")
+	mustGit(t, root, "init", "-q", origin)
+	mustGit(t, origin, "config", "uploadpack.allowFilter", "true")
+	const content = "a blob available only from the promisor remote"
+	if err := os.WriteFile(filepath.Join(origin, "sample.txt"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, origin, "add", "sample.txt")
+	commit(t, origin)
+	remote := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(origin), "/")}).String()
+	mustGit(t, root, "-c", "protocol.file.allow=always", "clone", "--filter=blob:none", "--no-checkout", remote, repo)
+	if objects := mustGit(t, repo, "rev-list", "--objects", "--missing=print", "HEAD"); !strings.Contains(objects, "\n?") {
+		t.Fatal("fixture already has the blob; cannot exercise lazy fetching")
+	}
+
+	w, err := Prepare(t.Context(), repo, filepath.Join(root, "state"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(w.Path, "sample.txt"))
+	if err != nil || string(got) != content {
+		t.Errorf("read task file: got %q (%v), want %q", got, err, content)
+	}
+}
+
+func mustGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := git(t.Context(), dir, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func commit(t *testing.T, dir string) {
+	t.Helper()
+	mustGit(t, dir, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+}
