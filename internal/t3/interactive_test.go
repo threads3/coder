@@ -2,7 +2,9 @@ package t3
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/threads3/threads3/x/code/tui"
@@ -130,4 +133,83 @@ func TestInteractiveSetters(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(s.a.Env.Workdir, "changed.txt")); err != nil || string(got) != "changed" {
 		t.Errorf("replacement turn did not write the file: %q (%v)", got, err)
 	}
+}
+
+func TestInteractiveCancellation(t *testing.T) {
+	ctrlC := tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}
+	for _, test := range []struct {
+		name string
+		key  tea.KeyPressMsg
+	}{
+		{"interrupt and quit", ctrlC},
+		{"cancel then quit", tea.KeyPressMsg{Code: tea.KeyEscape}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			requestCancelled := make(chan struct{})
+			s := interactiveFixture(t, func(w http.ResponseWriter, r *http.Request, _ modelRequest) {
+				sseChunk(w, map[string]any{"role": "assistant", "content": "Still streaming"}, nil)
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+					close(requestCancelled)
+				case <-t.Context().Done():
+				}
+			})
+			m, cmd := submitInteractive(s.interactiveModel("fixture"), "Start a slow turn")
+			for i := 0; i < 20 && cmd != nil && !strings.Contains(m.View().Content, "Still streaming"); i++ {
+				m, cmd = m.Update(cmd())
+			}
+			if cmd == nil || !strings.Contains(m.View().Content, "Still streaming") {
+				t.Fatalf("turn never started streaming: %q", m.View().Content)
+			}
+			m, afterCancel := m.Update(test.key)
+			select {
+			case <-requestCancelled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("stream request was not cancelled")
+			}
+			if view := m.View().Content; !strings.Contains(view, " cancelled ") || strings.Contains(view, " running ") {
+				t.Errorf("status after cancellation: %q", view)
+			}
+			if afterCancel != nil {
+				if _, quit := afterCancel().(tea.QuitMsg); quit {
+					t.Errorf("quit before the cancelled turn's stream finished")
+				}
+			}
+			var quit bool
+			for i := 0; i < 20 && cmd != nil; i++ {
+				msg := cmd()
+				if _, quit = msg.(tea.QuitMsg); quit {
+					break
+				}
+				m, cmd = m.Update(msg)
+			}
+			if test.key.Code == tea.KeyEscape {
+				if quit || cmd != nil {
+					t.Fatal("Escape did not leave the drained terminal open")
+				}
+				m, cmd = m.Update(ctrlC)
+				if _, ok := cmd().(tea.QuitMsg); !ok {
+					t.Fatal("Ctrl-C after Escape did not quit")
+				}
+			} else if !quit {
+				t.Fatal("Ctrl-C did not quit after cancellation drained")
+			}
+			if err := interactiveError(m, nil); !errors.Is(err, context.Canceled) {
+				t.Errorf("exit error = %v, want context.Canceled (exit 130)", err)
+			}
+		})
+	}
+	t.Run("idle quit", func(t *testing.T) {
+		s := interactiveFixture(t, func(http.ResponseWriter, *http.Request, modelRequest) {
+			t.Error("idle quit made a model request")
+		})
+		m, cmd := s.interactiveModel("fixture").Update(ctrlC)
+		if _, ok := cmd().(tea.QuitMsg); !ok {
+			t.Fatal("idle Ctrl-C did not quit")
+		}
+		if err := interactiveError(m, nil); err != nil {
+			t.Errorf("idle quit returned %v", err)
+		}
+	})
 }

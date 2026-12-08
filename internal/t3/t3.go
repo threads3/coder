@@ -131,10 +131,6 @@ func (s gitMetadataSandbox) Wrap(ctx context.Context, spec sandbox.Spec, argv []
 
 func (s *session) Close() error { return s.a.Close() }
 
-func (s *session) Interactive(ctx context.Context, thread string) error {
-	return tui.Run(ctx, s.interactiveConfig(thread))
-}
-
 func (s *session) interactiveConfig(thread string) tui.Config {
 	return tui.Config{
 		Agent: s.a, Workdir: s.a.Env.Workdir, Thread: thread, Model: s.model, ApprovalMode: s.mode,

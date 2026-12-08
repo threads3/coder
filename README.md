@@ -21,6 +21,8 @@ coder -p "阅读 README，指出安装步骤中的不明确之处" --model opena
 
 审批模式为 `plan`（只读）、`ask`（默认）、`auto` 和 `yolo`。只对信任的本地仓库运行；worktree 不是沙箱。shell 网络默认关闭，模型 API 仍需连接所选提供商。M0 headless 模式会报告待审批请求，不提供非交互审批或恢复命令。
 
+交互模式下，运行中按 Ctrl-C 会取消当前轮次，显示 `cancelled` 并以退出码 `130` 退出；按 Esc 会取消当前轮次但保留界面，之后退出时同样返回 `130`。未取消过任务时，空闲状态按 Ctrl-C 正常退出，返回 `0`。
+
 ## 非交互输出
 
 `--output jsonl` 每行输出一个对象，包含 `version: 1`、`type`、`task_id`、`thread_id`。工作区准备成功后，事件依次覆盖启动（`run.started`）、已提交的助手消息与工具调用/结果（`message`、`tool.call`、`tool.result`）、待审批请求（`approval.needed`）和结束（`run.finished`）。工具事件用 `tool_call_id` 关联，不包含原始参数或输出。诊断输出走 stderr。
