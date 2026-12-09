@@ -2,7 +2,9 @@ package t3
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"github.com/threads3/threads3/agent"
 	"github.com/threads3/threads3/deep"
 	"github.com/threads3/threads3/integrations/model/fake"
+	"github.com/threads3/threads3/integrations/model/openai"
 	"github.com/threads3/threads3/integrations/model/provider"
 	"github.com/threads3/threads3/model"
 	"github.com/threads3/threads3/sandbox"
@@ -671,6 +674,166 @@ func TestFallbackModelAppliesInsideSubAgent(t *testing.T) {
 	if primaryRequests.Load() != 3 || backupRequests.Load() != 1 {
 		t.Fatalf("primary requests=%d backup requests=%d, want 3/1", primaryRequests.Load(), backupRequests.Load())
 	}
+}
+
+// capabilityOverrideModel lets a test keep the real OpenAI wire adapter while
+// presenting controlled modality capabilities to the failover router. That
+// combination is important here: a pure fake model would prove routing but not
+// the Responses JSON encoding, while the unmodified OpenAI adapter advertises
+// image support for both candidates.
+type capabilityOverrideModel struct {
+	model.Model
+	caps model.Capabilities
+}
+
+func (m capabilityOverrideModel) Capabilities() model.Capabilities { return m.caps }
+
+func TestResponsesFallbackReceivesReadFileImage(t *testing.T) {
+	// Use a real one-pixel PNG rather than only a magic prefix: the regression
+	// is about provider-visible image bytes, so the fixture itself should be a
+	// valid image even though the local HTTP server never parses it.
+	png, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workdir, "shot.png"), png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var primaryRequests, backupRequests atomic.Int32
+	bodies := make(chan []byte, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies <- body
+		var envelope struct {
+			Model string `json:"model"`
+		}
+		if r.URL.Path != "/responses" || json.Unmarshal(body, &envelope) != nil {
+			t.Error("invalid Responses fixture request")
+			http.Error(w, "invalid Responses fixture request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch envelope.Model {
+		case "primary":
+			if primaryRequests.Add(1) != 1 {
+				t.Error("text-only primary was called after the image entered the request")
+				http.Error(w, "unexpected primary request", http.StatusBadRequest)
+				return
+			}
+			// The first request contains no image, so the text-only primary may
+			// serve it. Its read_file call is what introduces the screenshot into
+			// the next request.
+			_, _ = io.WriteString(w, `
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"read-shot","name":"read_file"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"shot.png\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"read-shot","name":"read_file","arguments":"{\"path\":\"shot.png\"}"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"r1","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}
+
+`)
+		case "backup":
+			backupRequests.Add(1)
+			_, _ = io.WriteString(w, `
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","output_index":0,"delta":"image seen"}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"r2","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}
+
+`)
+		default:
+			t.Errorf("unexpected model %q", envelope.Model)
+			http.Error(w, "unexpected model", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	provider.Register("responsesfixture", func(_ func(string) string, modelName string) (model.Model, error) {
+		caps := model.Capabilities{Tools: true}
+		if modelName == "backup" {
+			caps.Images = true
+		}
+		return capabilityOverrideModel{Model: openai.New(openai.Config{
+			APIKey: "fixture", BaseURL: server.URL, Model: modelName, API: "responses",
+		}), caps: caps}, nil
+	})
+	t.Cleanup(func() { provider.Register("responsesfixture", nil) })
+
+	s, err := Open(Config{Workdir: workdir, ConfigDir: t.TempDir(), Model: "responsesfixture:primary", ApprovalMode: "auto",
+		FallbackModels: []string{"responsesfixture:backup"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	result, err := s.Run(t.Context(), "responses-image-fallback-fixture", "inspect shot.png", func(Event) error { return nil })
+	if err != nil || result.Status != Completed || result.Text != "image seen" {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if primaryRequests.Load() != 1 || backupRequests.Load() != 1 {
+		t.Fatalf("primary requests=%d backup requests=%d, want 1/1", primaryRequests.Load(), backupRequests.Load())
+	}
+
+	var backupBody []byte
+	for range 2 {
+		body := <-bodies
+		var envelope struct {
+			Model string `json:"model"`
+		}
+		if err := json.Unmarshal(body, &envelope); err != nil {
+			t.Fatal(err)
+		}
+		if envelope.Model == "backup" {
+			backupBody = body
+		}
+	}
+	output := responsesFunctionOutput(t, backupBody)
+	parts, ok := output.([]any)
+	if !ok {
+		t.Fatalf("Responses function output is not a media part list: %#v", output)
+	}
+	wantURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+	foundImage := false
+	for _, part := range parts {
+		partMap, _ := part.(map[string]any)
+		if partMap["type"] == "input_image" && partMap["image_url"] == wantURL {
+			foundImage = true
+		}
+	}
+	if !foundImage {
+		t.Fatalf("backup function output does not include the screenshot bytes: %s", backupBody)
+	}
+}
+
+// responsesFunctionOutput extracts the first function_call_output item from a
+// captured Responses request. The adapter emits function calls and their
+// outputs as sibling input items rather than ordinary chat messages, so the
+// assertion has to inspect this top-level item shape directly.
+func responsesFunctionOutput(t *testing.T, body []byte) any {
+	t.Helper()
+	var wire struct {
+		Input []map[string]any `json:"input"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range wire.Input {
+		if item["type"] == "function_call_output" {
+			return item["output"]
+		}
+	}
+	t.Fatalf("no function_call_output in request: %s", body)
+	return nil
 }
 
 func TestFallbackBackupReceivesAttachedImage(t *testing.T) {
