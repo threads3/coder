@@ -1,0 +1,47 @@
+# coder 评测 v0 设计
+
+## 目标
+
+评测 v0 回答一个问题：给 coder 一个真实 GitHub issue，它能否在隔离工作区中产出一个可审查、带验证证据的补丁。第一版固定使用 SWE-bench Lite test split 中确定性抽出的 50 个 Python 真实 issue。它不是完整的 SWE-bench Lite 结果；完整 Lite 评测属于 M2。
+
+## 数据集
+
+`evals/swebench_lite50.jsonl` 是固定数据。生成规则记录在 `scripts/select_swebench_lite50.py`：先按 `(repo, instance_id)` 排序 300 行，再每隔 6 行取 1 行，得到 50 行。这个抽样按仓库近似分层，但难度分布不代表完整 Lite，因此 v0 的解决率只能用于 coder 自身回归对比，不能和榜单数字直接比较。
+
+每行只保存运行和本地指标需要的字段：`instance_id`、`repo`、`base_commit`、`created_at`、`version`、`difficulty`、`problem_statement`、`patch`。其中 `patch` 是上游黄金补丁，只用于粗粒度估计无关修改；它不会复制到被评测的工作区，也不会进入模型 prompt。隐藏回归测试补丁和 eval script 不复制进 coder 仓库，正式评分仍交给官方 SWE-bench harness 从上游数据集读取。
+
+## 执行流程
+
+`coder eval` 是独立无头命令，不走交互 TUI：
+
+1. 读取固定 JSONL，并可按 instance id 过滤。
+2. 在可复用的 bare mirror 缓存中拉取目标仓库，再为每题创建独立普通 clone，并 checkout 到 `base_commit`。
+3. 用 `internal/t3` 打开 coder agent。默认审批模式是 `auto`：工作区写入和沙箱内命令可自动执行，危险命令仍不会静默放行。评测工作区是一次性的；调用者可以显式选择 `yolo` 来测量全自动上限，但这不是默认语义。
+4. 给模型 issue 原文和明确规则：做最小修复、不要寻找或复制黄金答案、尽量运行相关测试、最终只能报告实际观察到的验证结果。
+5. 运行结束后确认 `HEAD` 仍等于基线 commit，再用 `git add -N .` 加 `git diff --binary` 提取未提交完整补丁；如果模型自行提交或改写 ref，该题记为提取失败，而不是误判为空 patch，写成 SWE-bench predictions JSONL。
+6. 可选保留工作区；默认删除工作区但保留 patch、事件流、usage 和汇总，避免 50 个大仓库长期占磁盘。
+7. 调用官方 `python -m swebench.harness.run_evaluation` 在 Docker 镜像中应用 patch、注入隐藏测试并评分。coder 不重新实现 SWE-bench 的测试解析器。
+8. 解析官方 `results.json`，把 resolved 结果合并进 coder 自己的汇总。
+
+在运行任何模型调用前，命令会先检查 Python `swebench` 包可用（除非显式 `--no-grade`），避免已经花了模型成本才发现无法评分。Docker 镜像拉取和测试执行仍由官方 harness 自己报告。
+
+## 指标定义
+
+逐题和汇总都写入 `summary.json`，另生成便于审阅的 `summary.md`。
+
+- **解决率**：官方 harness `resolved_ids / 本次选择运行的实例数`。空 patch、patch 无法应用、infra failure 都不是 resolved；汇总同时保留官方 harness 的 completed/error/infra 计数，避免把环境失败伪装成模型失败。
+- **无关修改**：对模型 patch 和黄金 patch 做文件级比较。黄金文件集合之外的模型修改文件计为 `unrelated_files`；同时报告模型总文件数和比例。这个指标是有意保守的启发式：等价但不同的正确实现可能修改不同文件，因此它不是正确性判定，只用于发现明显横扫仓库、格式化噪声和测试文件污染。
+- **单题成本**：从 threads3 的 invocation usage 聚合 input/output/cache token，并按 threads3 当前默认价格表估算美元。成本未知时 `cost_known=false`，汇总只平均已知成本并报告未知数。该估算是 API 价格，不包含 Devin/CI/Docker 成本。
+- **恢复成功率**：对固定间隔选出的题目注入一次恢复探针。agent 第一次成功完成写文件类工具调用后立即取消 invocation，关闭 session，重新打开同一线程，并用空输入把已持久化的原始那一轮推进到 input boundary；不发送替代 prompt。原始工作最终完成则该探针成功。分母是实际注入成功的探针数；没有机会注入（例如 agent 从未写文件）的题目记为 not attempted，不进入分母。恢复题不重跑两遍，因此不额外翻倍模型成本。
+- **虚假测试声明**：扫描最终回答中的“tests passed / all tests pass”等通过性声明，并扫描同一线程中 bash 工具调用及其退出状态。若没有一次成功执行过测试命令，却声称测试通过，计 1。若测试命令实际失败但仍声称通过，也计 1，因为它同样没有成功证据。该指标必须始终为 0；任何非 0 都是发布阻断问题。识别器 v0 是保守启发式，宁可把“没有明确成功证据”算作未验证，也不把单独出现的 `pytest` 字样当作测试已经运行。
+
+## 离线测试边界
+
+coder CI 不访问 Hugging Face、GitHub、Docker、真实模型 provider 或真实 home。单元测试使用临时本地 git 仓库和 fake session factory；官方 harness 调用通过 PATH 中的假 `python3` 脚本验证参数和结果合并。真实 50 题运行依赖网络、provider credential、Python `swebench` 包、Docker 和足够磁盘。
+
+## 已知限制
+
+- 本地 clone 不配置 Python 环境；agent 可以尝试测试，但环境缺失时应明确报告 blocked/not run，正式正确性由 Docker harness 判定。
+- 恢复探针模拟“取消后重开进程”，不是 kill -9 崩溃 fuzz。它能覆盖 durable input/thread 恢复路径，但不能证明所有 crash 时序。
+- 文件级无关修改指标会有误判，需要人工看 patch；v0 不引入 LLM judge。
+- 50 题是 smoke/regression slice，不是 leaderboard 级评估。

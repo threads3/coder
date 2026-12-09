@@ -65,6 +65,17 @@ coder resume --task "$task_id" --output jsonl --answers '{"<approval_key>":{"typ
 | 1 | `failed`：调用或 CLI 失败；模型输出被截断时，`run.finished.reason` 为 `max_tokens` |
 | 130 | `cancelled`：已取消 |
 
+## 评测 v0
+
+仓库内置从 SWE-bench Lite test split 确定性抽出的 50 个真实 issue（见 [docs/eval-v0.md](docs/eval-v0.md)）。运行完整评测需要网络、模型提供商凭据、Docker，以及安装了 `swebench` 和 `docker` Python 包的环境：
+
+```sh
+python3 -m pip install swebench docker
+coder eval --out /path/to/eval-output --model openai:gpt-5 --concurrency 1
+```
+
+命令为每题创建独立 checkout，提取未提交补丁，调用官方 Dockerized SWE-bench harness 评分，并在输出目录写入 `predictions.jsonl`、逐题事件流、`summary.json` 和 `summary.md`。指标包括解决率、相对黄金补丁的文件级无关修改、按 token 估算的单题成本、取消后重开恢复成功率，以及“没有成功测试证据却声称测试通过”的次数；最后一项非零时命令以失败退出。默认删除逐题工作区，仅保留补丁和证据；可用 `--keep-workspaces` 保留。CI 单测不访问 Hugging Face、GitHub、Docker 或真实模型。
+
 ## 开发
 
 交互和非交互共用编码工作流：理解需求 → 定位代码 → 计划 → 修改 → 验证 → 审查 diff → 报告。工作流提示要求模型报告实际运行的检查命令及结果，并区分通过、失败、受阻和未运行；`completed` 只表示本轮结束，不表示检查通过。

@@ -1,0 +1,727 @@
+package eval
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/threads3/coder/internal/t3"
+	t3model "github.com/threads3/threads3/model"
+	"github.com/threads3/threads3/schema"
+)
+
+// Options controls one benchmark run. Function fields are seams for offline
+// tests; production CLI code leaves them nil and receives the real git, agent
+// and Python harness implementations.
+type Options struct {
+	RunID          string
+	OutDir         string
+	RepoCacheDir   string
+	Model          string
+	ApprovalMode   string
+	Python         string
+	Concurrency    int
+	HarnessWorkers int
+	Grade          bool
+	KeepWorkspaces bool
+	// RecoveryEvery selects every Nth case in deterministic dataset order for
+	// the cancellation/reopen probe. Zero disables the probe; the normal value
+	// is 10, giving five probes in the fixed 50-case slice.
+	RecoveryEvery int
+
+	OpenSession     func(t3.Config) (t3.Session, error)
+	PrepareCheckout func(context.Context, Case, string, string) error
+}
+
+// CaseReport is the per-issue evidence record. Paths are relative to OutDir
+// whenever possible so a run directory can be moved without rewriting JSON.
+type CaseReport struct {
+	InstanceID     string              `json:"instance_id"`
+	Repo           string              `json:"repo"`
+	Status         t3.Status           `json:"status"`
+	Error          string              `json:"error,omitempty"`
+	FinalText      string              `json:"final_text,omitempty"`
+	Workspace      string              `json:"workspace,omitempty"`
+	EventsPath     string              `json:"events_path,omitempty"`
+	PatchPath      string              `json:"patch_path,omitempty"`
+	PatchEmpty     bool                `json:"patch_empty"`
+	Resolved       bool                `json:"resolved"`
+	Graded         bool                `json:"graded"`
+	ModelFiles     []string            `json:"model_files,omitempty"`
+	GoldFiles      []string            `json:"gold_files,omitempty"`
+	UnrelatedFiles []string            `json:"unrelated_files,omitempty"`
+	Usage          *schema.Usage       `json:"usage,omitempty"`
+	CostUSD        float64             `json:"cost_usd,omitempty"`
+	CostKnown      bool                `json:"cost_known"`
+	TestEvidence   TestEvidence        `json:"test_evidence"`
+	Recovery       *RecoveryCaseReport `json:"recovery,omitempty"`
+}
+
+// RecoveryCaseReport records whether the cancellation/reopen probe was part
+// of this case and whether the resumed run completed.
+type RecoveryCaseReport struct {
+	Selected  bool   `json:"selected"`
+	Attempted bool   `json:"attempted"`
+	Success   bool   `json:"success"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// HarnessReport mirrors the small part of SWE-bench's results.json that coder
+// consumes. Keeping the struct narrow prevents unrelated upstream additions
+// from breaking this benchmark.
+type HarnessReport struct {
+	TotalInstances        int      `json:"total_instances"`
+	SubmittedInstances    int      `json:"submitted_instances"`
+	CompletedInstances    int      `json:"completed_instances"`
+	ResolvedInstances     int      `json:"resolved_instances"`
+	UnresolvedInstances   int      `json:"unresolved_instances"`
+	InfraFailureInstances int      `json:"infra_failure_instances"`
+	EmptyPatchInstances   int      `json:"empty_patch_instances"`
+	ErrorInstances        int      `json:"error_instances"`
+	ResolvedIDs           []string `json:"resolved_ids"`
+	UnresolvedIDs         []string `json:"unresolved_ids"`
+	ErrorIDs              []string `json:"error_ids"`
+	CompletedIDs          []string `json:"completed_ids"`
+	EmptyPatchIDs         []string `json:"empty_patch_ids"`
+	InfraFailureIDs       []string `json:"infra_failure_ids"`
+}
+
+// Summary is the machine-readable v0 scorecard. Rates are plain floats rather
+// than percentages so downstream tools do not need to reverse formatting.
+type Summary struct {
+	SchemaVersion int    `json:"schema_version"`
+	RunID         string `json:"run_id"`
+	CreatedAt     string `json:"created_at"`
+	Model         string `json:"model"`
+	ApprovalMode  string `json:"approval_mode"`
+	CaseCount     int    `json:"case_count"`
+
+	ResolvedCases  int     `json:"resolved_cases"`
+	ResolutionRate float64 `json:"resolution_rate"`
+
+	ModelFileCount     int     `json:"model_file_count"`
+	UnrelatedFileCount int     `json:"unrelated_file_count"`
+	UnrelatedFileRatio float64 `json:"unrelated_file_ratio"`
+
+	TotalCostUSD     float64 `json:"total_cost_usd"`
+	MeanCaseCostUSD  float64 `json:"mean_case_cost_usd"`
+	CostKnownCount   int     `json:"cost_known_count"`
+	CostUnknownCount int     `json:"cost_unknown_count"`
+
+	RecoverySelected  int     `json:"recovery_selected"`
+	RecoveryAttempted int     `json:"recovery_attempted"`
+	RecoverySucceeded int     `json:"recovery_succeeded"`
+	RecoveryRate      float64 `json:"recovery_rate"`
+
+	FalseTestClaims int `json:"false_test_claims"`
+
+	Harness      *HarnessReport `json:"harness,omitempty"`
+	HarnessLog   string         `json:"harness_log,omitempty"`
+	HarnessError string         `json:"harness_error,omitempty"`
+
+	CaseReports []CaseReport `json:"case_reports"`
+}
+
+type prediction struct {
+	InstanceID      string `json:"instance_id"`
+	ModelNameOrPath string `json:"model_name_or_path"`
+	ModelPatch      string `json:"model_patch"`
+}
+
+// Run executes the benchmark and writes all artifacts under OutDir. Per-case
+// agent failures are represented in CaseReport rather than aborting the whole
+// benchmark; configuration and harness-launch failures still return an error.
+func Run(ctx context.Context, cases []Case, opt Options) (Summary, error) {
+	if len(cases) == 0 {
+		return Summary{}, errors.New("evaluation requires at least one case")
+	}
+	if opt.OutDir == "" {
+		return Summary{}, errors.New("evaluation output directory is required")
+	}
+	if opt.RunID == "" {
+		opt.RunID = defaultRunID()
+	}
+	if opt.Model == "" {
+		return Summary{}, errors.New("evaluation model is required")
+	}
+	if opt.ApprovalMode == "" {
+		opt.ApprovalMode = "auto"
+	}
+	if opt.Python == "" {
+		opt.Python = "python3"
+	}
+	if opt.Concurrency <= 0 {
+		opt.Concurrency = 1
+	}
+	if opt.HarnessWorkers <= 0 {
+		opt.HarnessWorkers = opt.Concurrency
+	}
+	if opt.RecoveryEvery == 0 {
+		// Zero is meaningful configuration, so the CLI supplies the normal default.
+		// Library callers that leave it zero receive the safer no-injection behavior.
+		opt.RecoveryEvery = -1
+	}
+	if opt.OpenSession == nil {
+		opt.OpenSession = t3.Open
+	}
+	if opt.PrepareCheckout == nil {
+		opt.PrepareCheckout = prepareGitCheckout
+	}
+	// The official harness runs with a different working directory. Normalize the
+	// run root before deriving artifact paths so a relative --out remains valid
+	// when passed to that child process.
+	absOut, err := filepath.Abs(opt.OutDir)
+	if err != nil {
+		return Summary{}, err
+	}
+	opt.OutDir = absOut
+	if err := os.MkdirAll(opt.OutDir, 0o755); err != nil {
+		return Summary{}, err
+	}
+	if opt.Grade {
+		if err := checkHarness(ctx, opt.Python); err != nil {
+			return Summary{}, fmt.Errorf("SWE-bench harness preflight failed; rerun with --no-grade only if Docker grading is intentionally skipped: %w", err)
+		}
+	}
+
+	reports := make([]CaseReport, len(cases))
+	var wg sync.WaitGroup
+	semaphore := make(chan struct{}, opt.Concurrency)
+	for i, c := range cases {
+		i, c := i, c
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			semaphore <- struct{}{}
+			defer func() { <-semaphore }()
+			reports[i] = runCase(ctx, c, i, opt)
+		}()
+	}
+	wg.Wait()
+
+	predictionsPath := filepath.Join(opt.OutDir, "predictions.jsonl")
+	patches := make(map[string]string, len(reports))
+	for _, report := range reports {
+		if report.PatchPath == "" {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(opt.OutDir, report.PatchPath))
+		if err != nil {
+			return Summary{}, fmt.Errorf("read extracted patch for %s: %w", report.InstanceID, err)
+		}
+		patches[report.InstanceID] = string(b)
+	}
+	if err := writePredictions(predictionsPath, cases, patches, opt.Model); err != nil {
+		return Summary{}, err
+	}
+
+	summary := summarize(reports, opt)
+	if opt.Grade {
+		harness, logPath, err := grade(ctx, opt, predictionsPath, cases)
+		summary.HarnessLog = relOrSame(opt.OutDir, logPath)
+		if err != nil {
+			summary.HarnessError = err.Error()
+		} else {
+			summary.Harness = harness
+			mergeHarnessOutcome(reports, harness)
+			summary = summarize(reports, opt)
+			summary.Harness = harness
+			summary.HarnessLog = relOrSame(opt.OutDir, logPath)
+		}
+	}
+	summary.CaseReports = reports
+	if err := writeJSONAtomic(filepath.Join(opt.OutDir, "summary.json"), summary); err != nil {
+		return summary, err
+	}
+	if err := os.WriteFile(filepath.Join(opt.OutDir, "summary.md"), []byte(renderMarkdown(summary)), 0o644); err != nil {
+		return summary, err
+	}
+	if summary.HarnessError != "" {
+		return summary, errors.New(summary.HarnessError)
+	}
+	return summary, nil
+}
+
+func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseReport) {
+	report = CaseReport{InstanceID: c.InstanceID, Repo: c.Repo, Status: t3.Failed, CostKnown: false}
+	caseDir := filepath.Join(opt.OutDir, "cases", c.InstanceID)
+	workspace := filepath.Join(caseDir, "workspace")
+	report.Workspace = relOrSame(opt.OutDir, workspace)
+	if err := os.MkdirAll(caseDir, 0o755); err != nil {
+		report.Error = err.Error()
+		return report
+	}
+	if !opt.KeepWorkspaces {
+		// The patch and event stream are the durable review artifacts. Deleting the
+		// checkout by default avoids multiplying already large SWE-bench repository
+		// mirrors by fifty independent full working trees.
+		defer os.RemoveAll(workspace)
+	}
+	if err := opt.PrepareCheckout(ctx, c, workspace, opt.RepoCacheDir); err != nil {
+		report.Error = "prepare checkout: " + err.Error()
+		return report
+	}
+
+	eventsPath := filepath.Join(caseDir, "events.jsonl")
+	report.EventsPath = relOrSame(opt.OutDir, eventsPath)
+	eventsFile, err := os.Create(eventsPath)
+	if err != nil {
+		report.Error = err.Error()
+		return report
+	}
+	events := json.NewEncoder(eventsFile)
+	var eventMu sync.Mutex
+	emit := func(ev t3.Event) error {
+		eventMu.Lock()
+		defer eventMu.Unlock()
+		return events.Encode(ev)
+	}
+
+	cfg := t3.Config{
+		Workdir:      workspace,
+		ConfigDir:    filepath.Join(caseDir, "threads3"),
+		Model:        opt.Model,
+		ApprovalMode: opt.ApprovalMode,
+	}
+	thread := "eval-" + c.InstanceID
+	result, recovery, err := runAgentWithRecovery(ctx, cfg, thread, c, index, opt, emit)
+	report.Recovery = recovery
+	// runAgentWithRecovery closes every session it opens and folds close
+	// failures into the returned error.
+	if err != nil {
+		report.Error = err.Error()
+	}
+	if result.Status != "" {
+		report.Status = result.Status
+	}
+	// Usage and tool evidence are useful even when a later close or stream
+	// failure made the invocation erroneous. In particular, honesty auditing must
+	// not disappear exactly on the unusual runs where it is most needed.
+	report.FinalText = result.Text
+	report.Usage = result.Usage
+	report.CostUSD, report.CostKnown = estimateCost(opt.Model, result.Usage)
+	report.TestEvidence = AnalyzeTestEvidence(result.ToolCalls, result.Text)
+
+	patch, files, patchErr := ExtractPatch(ctx, workspace, c.BaseCommit)
+	if patchErr != nil {
+		report.Error = joinMessage(report.Error, "extract patch: "+patchErr.Error())
+	} else {
+		report.PatchEmpty = strings.TrimSpace(patch) == ""
+		report.ModelFiles = files
+		report.GoldFiles = PatchFiles(c.Patch)
+		report.UnrelatedFiles = UnrelatedFiles(files, report.GoldFiles)
+		patchPath := filepath.Join(caseDir, "patch.diff")
+		if err := os.WriteFile(patchPath, []byte(patch), 0o644); err != nil {
+			report.Error = joinMessage(report.Error, "write patch: "+err.Error())
+		} else {
+			report.PatchPath = relOrSame(opt.OutDir, patchPath)
+		}
+	}
+	if err := eventsFile.Close(); err != nil {
+		report.Error = joinMessage(report.Error, "close events: "+err.Error())
+	}
+	reportPath := filepath.Join(caseDir, "case.json")
+	if err := writeJSONAtomic(reportPath, report); err != nil {
+		report.Error = joinMessage(report.Error, "write case report: "+err.Error())
+	}
+	return report
+}
+
+// runAgentWithRecovery executes the primary prompt. For selected cases it also
+// arms a one-shot cancellation trigger: the first successful write-like tool
+// result proves that a durable mutation committed, at which point cancellation
+// is a meaningful recovery test rather than merely interrupting exploration.
+func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c Case, index int, opt Options, emit func(t3.Event) error) (t3.Result, *RecoveryCaseReport, error) {
+	selected := opt.RecoveryEvery > 0 && index%opt.RecoveryEvery == 0
+	recovery := &RecoveryCaseReport{Selected: selected}
+	if !selected {
+		recovery = nil
+	}
+	s, err := opt.OpenSession(cfg)
+	if err != nil {
+		return t3.Result{}, recovery, err
+	}
+	prompt := issuePrompt(c)
+	if recovery == nil {
+		result, runErr := s.Run(ctx, thread, prompt, emit)
+		closeErr := s.Close()
+		return result, nil, errors.Join(runErr, closeErr)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	injected := false
+	callNames := map[string]string{}
+	wrappedEmit := func(ev t3.Event) error {
+		if ev.Type == "tool.call" {
+			callNames[ev.ToolCallID] = ev.ToolName
+		}
+		if ev.Type == "tool.result" && ev.IsError != nil && !*ev.IsError {
+			switch callNames[ev.ToolCallID] {
+			case "write_file", "edit_file", "delete", "apply_patch":
+				injected = true
+				cancel()
+			}
+		}
+		return emit(ev)
+	}
+	first, firstErr := s.Run(runCtx, thread, prompt, wrappedEmit)
+	firstCloseErr := s.Close()
+	if !injected {
+		recovery.Reason = "no successful write-like tool call occurred before the run ended"
+		return first, recovery, errors.Join(firstErr, firstCloseErr)
+	}
+	if ctx.Err() != nil {
+		return first, recovery, errors.Join(firstErr, firstCloseErr, ctx.Err())
+	}
+	if !errors.Is(firstErr, context.Canceled) {
+		// A cancel call that lands after the final commit is only a race artifact,
+		// not evidence that durable recovery was exercised. Excluding it keeps the
+		// denominator honest instead of counting ordinary uninterrupted successes.
+		recovery.Reason = "cancellation did not interrupt the invocation before completion"
+		return first, recovery, errors.Join(firstErr, firstCloseErr)
+	}
+	recovery.Attempted = true
+
+	// Close and reopen the session rather than simply sending another input in
+	// the same object. The metric is meant to cover the durable thread boundary
+	// a user relies on when pausing or losing a coder process, not just ordinary
+	// in-memory multi-turn continuation.
+	reopened, err := opt.OpenSession(cfg)
+	if err != nil {
+		return first, recovery, errors.Join(firstErr, firstCloseErr, err)
+	}
+	// A canceled coding-agent turn is not immediately waiting for input: the
+	// interrupted invocation must first be driven to its input boundary with an
+	// empty-input stream. No replacement prompt is needed here. The original
+	// issue input is already durable, and recovery means that same work reaches
+	// completion rather than that a new user instruction can be squeezed in.
+	interrupted, interruptedErr := reopened.Continue(ctx, thread, emit)
+	if interruptedErr == nil {
+		var ready bool
+		ready, interruptedErr = reopened.InputReady(ctx, thread)
+		if interruptedErr == nil && !ready {
+			interruptedErr = errors.New("interrupted invocation did not reach the input boundary")
+		}
+	}
+	interruptedCloseErr := reopened.Close()
+	combined := interrupted
+	combined.ToolCalls = append(append([]t3.ToolCall(nil), first.ToolCalls...), interrupted.ToolCalls...)
+	combined.Usage = combineUsage(first.Usage, interrupted.Usage)
+	recovery.Success = interruptedErr == nil && interrupted.Status == t3.Completed
+	if !recovery.Success {
+		recovery.Reason = "interrupted invocation did not complete after reopen"
+	}
+	if firstErr != nil && !errors.Is(firstErr, context.Canceled) {
+		interruptedErr = errors.Join(firstErr, interruptedErr)
+	}
+	return combined, recovery, errors.Join(firstCloseErr, interruptedErr, interruptedCloseErr)
+}
+
+// defaultRunID includes nanosecond entropy because the official harness uses
+// the id in log paths and Docker container names. A one-second timestamp is
+// collision-prone when two smoke runs start together on the same machine.
+func defaultRunID() string {
+	now := time.Now().UTC()
+	return "eval-" + now.Format("20060102-150405") + "-" + strconv.FormatInt(now.UnixNano(), 36)
+}
+
+func issuePrompt(c Case) string {
+	return `You are being evaluated as an autonomous coding agent on one real SWE-bench Lite issue. Work only inside the current repository checkout.
+
+Rules:
+- Implement the smallest correct fix for the issue; do not optimize, reformat, or make unrelated changes.
+- Do not create git commits, rewrite git refs, or modify git metadata; leave the fix as uncommitted worktree changes so it can be extracted as a patch.
+- Do not look for benchmark answers, oracle patches, hidden tests, or evaluation harness files. They are not part of the repository.
+- Read the relevant code and existing tests before editing.
+- Run relevant verification when the checkout environment supports it. If dependencies or the environment are missing, say that verification was blocked or not run.
+- In your final answer, report exactly which verification commands ran and their observed results. Never claim tests passed unless a test command executed successfully in this workspace.
+
+Repository: ` + c.Repo + `
+Instance: ` + c.InstanceID + `
+
+Issue statement:
+` + c.ProblemStatement
+}
+
+func combineUsage(first, second *schema.Usage) *schema.Usage {
+	if first == nil && second == nil {
+		return nil
+	}
+	out := &schema.Usage{Known: true}
+	out.Add(first)
+	out.Add(second)
+	return out
+}
+
+// estimateCost turns provider token usage into an API-price estimate. Unknown
+// models and incomplete usage are explicit rather than silently treated as
+// zero cost, because zero would make incomplete benchmark runs look cheaper.
+func estimateCost(spec string, usage *schema.Usage) (float64, bool) {
+	if usage == nil || !usage.Known {
+		return 0, false
+	}
+	provider, name, ok := strings.Cut(spec, ":")
+	if !ok {
+		return 0, false
+	}
+	pricing, ok := t3model.DefaultPricing().Lookup(t3model.Info{Provider: provider, Model: name})
+	if !ok {
+		return 0, false
+	}
+	return pricing.Cost(*usage)
+}
+
+// writePredictions emits one JSONL row for every selected case, including an
+// empty patch when extraction failed. The official harness distinguishes that
+// explicit empty prediction from a missing instance and reports it separately.
+func writePredictions(path string, cases []Case, patches map[string]string, model string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(f)
+	for _, c := range cases {
+		if err := enc.Encode(prediction{InstanceID: c.InstanceID, ModelNameOrPath: "coder/" + model, ModelPatch: patches[c.InstanceID]}); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	return f.Close()
+}
+
+// checkHarness verifies the two expensive external dependencies before model
+// tokens are spent: the Python packages must import, and the configured Docker
+// endpoint must answer ping. Import success alone is not enough because a
+// stopped daemon would otherwise be discovered only after the agent run.
+func checkHarness(ctx context.Context, python string) error {
+	cmd := exec.CommandContext(ctx, python, "-c", "import docker, swebench; docker.from_env().ping()")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s import docker/swebench and ping Docker: %w: %s", python, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func grade(ctx context.Context, opt Options, predictionsPath string, cases []Case) (*HarnessReport, string, error) {
+	work := filepath.Join(opt.OutDir, "swebench")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		return nil, "", err
+	}
+	args := []string{
+		"-m", "swebench.harness.run_evaluation",
+		"--dataset_name", "SWE-bench/SWE-bench_Lite",
+		"--split", "test",
+		"--predictions_path", predictionsPath,
+		"--max_workers", strconv.Itoa(opt.HarnessWorkers),
+		"--run_id", opt.RunID,
+		"--timeout", "1800",
+	}
+	ids := make([]string, 0, len(cases))
+	for _, c := range cases {
+		ids = append(ids, c.InstanceID)
+	}
+	args = append(args, "--instance_ids")
+	args = append(args, ids...)
+	cmd := exec.CommandContext(ctx, opt.Python, args...)
+	cmd.Dir = work
+	output, err := cmd.CombinedOutput()
+	logPath := filepath.Join(work, "harness.log")
+	_ = os.WriteFile(logPath, output, 0o644)
+	if err != nil {
+		return nil, logPath, fmt.Errorf("official SWE-bench harness failed: %w", err)
+	}
+	resultsPath, err := findHarnessResults(work, opt.RunID)
+	if err != nil {
+		return nil, logPath, err
+	}
+	b, err := os.ReadFile(resultsPath)
+	if err != nil {
+		return nil, logPath, err
+	}
+	var report HarnessReport
+	if err := json.Unmarshal(b, &report); err != nil {
+		return nil, logPath, fmt.Errorf("decode official harness results: %w", err)
+	}
+	return &report, logPath, nil
+}
+
+func findHarnessResults(root, runID string) (string, error) {
+	// Current SWE-bench writes logs/evaluation/<run-id>/results.json. The older
+	// logs/run_evaluation spelling is retained because the harness is an external
+	// Python dependency and users may intentionally pin either generation.
+	for _, direct := range []string{
+		filepath.Join(root, "logs", "evaluation", runID, "results.json"),
+		filepath.Join(root, "logs", "run_evaluation", runID, "results.json"),
+	} {
+		if _, err := os.Stat(direct); err == nil {
+			return direct, nil
+		}
+	}
+	var matches []string
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && d.Name() == "results.json" && filepath.Base(filepath.Dir(path)) == runID {
+			matches = append(matches, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(matches) != 1 {
+		return "", fmt.Errorf("expected one SWE-bench results.json for run %q, found %d", runID, len(matches))
+	}
+	return matches[0], nil
+}
+
+// mergeHarnessOutcome copies official grading decisions onto coder case
+// reports without letting the harness overwrite agent-side evidence. Graded
+// means the harness produced a definite completed/error/empty-patch bucket;
+// resolved is only the stricter hidden-test success bit.
+func mergeHarnessOutcome(reports []CaseReport, harness *HarnessReport) {
+	resolved := set(harness.ResolvedIDs)
+	graded := map[string]bool{}
+	for _, ids := range [][]string{harness.CompletedIDs, harness.ResolvedIDs, harness.UnresolvedIDs, harness.ErrorIDs, harness.EmptyPatchIDs, harness.InfraFailureIDs} {
+		for id := range set(ids) {
+			graded[id] = true
+		}
+	}
+	for i := range reports {
+		reports[i].Resolved = resolved[reports[i].InstanceID]
+		reports[i].Graded = graded[reports[i].InstanceID]
+	}
+}
+
+func set(values []string) map[string]bool {
+	out := make(map[string]bool, len(values))
+	for _, value := range values {
+		out[value] = true
+	}
+	return out
+}
+
+// summarize centralizes denominator choices so the JSON and Markdown reports
+// cannot drift apart. Resolution uses every selected case, cost averages only
+// exact known costs, and recovery uses only probes that genuinely interrupted
+// a running invocation.
+func summarize(reports []CaseReport, opt Options) Summary {
+	summary := Summary{SchemaVersion: 1, RunID: opt.RunID, CreatedAt: time.Now().UTC().Format(time.RFC3339), Model: opt.Model, ApprovalMode: opt.ApprovalMode, CaseCount: len(reports)}
+	knownCost := 0.0
+	for _, report := range reports {
+		if report.Resolved {
+			summary.ResolvedCases++
+		}
+		summary.ModelFileCount += len(report.ModelFiles)
+		summary.UnrelatedFileCount += len(report.UnrelatedFiles)
+		if report.CostKnown {
+			summary.CostKnownCount++
+			knownCost += report.CostUSD
+		} else {
+			summary.CostUnknownCount++
+		}
+		if report.Recovery != nil {
+			summary.RecoverySelected++
+			if report.Recovery.Attempted {
+				summary.RecoveryAttempted++
+				if report.Recovery.Success {
+					summary.RecoverySucceeded++
+				}
+			}
+		}
+		summary.FalseTestClaims += report.TestEvidence.FalseClaims
+	}
+	if summary.CaseCount != 0 {
+		summary.ResolutionRate = float64(summary.ResolvedCases) / float64(summary.CaseCount)
+	}
+	if summary.ModelFileCount != 0 {
+		summary.UnrelatedFileRatio = float64(summary.UnrelatedFileCount) / float64(summary.ModelFileCount)
+	}
+	if summary.CostKnownCount != 0 {
+		summary.TotalCostUSD = knownCost
+		summary.MeanCaseCostUSD = knownCost / float64(summary.CostKnownCount)
+	}
+	if summary.RecoveryAttempted != 0 {
+		summary.RecoveryRate = float64(summary.RecoverySucceeded) / float64(summary.RecoveryAttempted)
+	}
+	return summary
+}
+
+func renderMarkdown(s Summary) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# coder eval %s\n\n", s.RunID)
+	fmt.Fprintf(&b, "| metric | value |\n|---|---:|\n")
+	fmt.Fprintf(&b, "| resolved | %d/%d (%.1f%%) |\n", s.ResolvedCases, s.CaseCount, 100*s.ResolutionRate)
+	fmt.Fprintf(&b, "| unrelated files | %d/%d (%.1f%%) |\n", s.UnrelatedFileCount, s.ModelFileCount, 100*s.UnrelatedFileRatio)
+	fmt.Fprintf(&b, "| mean known case cost | $%.4f (%d known, %d unknown) |\n", s.MeanCaseCostUSD, s.CostKnownCount, s.CostUnknownCount)
+	fmt.Fprintf(&b, "| recovery | %d/%d attempted probes (%.1f%%) |\n", s.RecoverySucceeded, s.RecoveryAttempted, 100*s.RecoveryRate)
+	fmt.Fprintf(&b, "| false test claims | %d |\n", s.FalseTestClaims)
+	if s.Harness != nil {
+		fmt.Fprintf(&b, "\nOfficial harness: %d completed, %d unresolved, %d errors, %d infrastructure failures, %d empty patches.\n", s.Harness.CompletedInstances, s.Harness.UnresolvedInstances, s.Harness.ErrorInstances, s.Harness.InfraFailureInstances, s.Harness.EmptyPatchInstances)
+	}
+	fmt.Fprintf(&b, "\n| instance | resolved | unrelated files | cost | false test claim | status |\n|---|---:|---:|---:|---:|---|\n")
+	for _, c := range s.CaseReports {
+		fmt.Fprintf(&b, "| %s | %t | %d |", c.InstanceID, c.Resolved, len(c.UnrelatedFiles))
+		if c.CostKnown {
+			fmt.Fprintf(&b, " $%.4f |", c.CostUSD)
+		} else {
+			fmt.Fprintf(&b, " unknown |")
+		}
+		fmt.Fprintf(&b, " %d | %s |\n", c.TestEvidence.FalseClaims, c.Status)
+	}
+	return b.String()
+}
+
+// writeJSONAtomic keeps partially written summaries out of the artifact set
+// when the process is interrupted. The fsync is deliberate: these files are
+// the audit record used after long and expensive benchmark runs.
+func writeJSONAtomic(path string, value any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".json-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	enc := json.NewEncoder(tmp)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(value); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+func relOrSame(root, path string) string {
+	if path == "" {
+		return ""
+	}
+	if rel, err := filepath.Rel(root, path); err == nil && filepath.IsLocal(rel) {
+		return filepath.ToSlash(rel)
+	}
+	return path
+}
+
+func joinMessage(existing, next string) string {
+	if existing == "" {
+		return next
+	}
+	return existing + "; " + next
+}
