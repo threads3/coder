@@ -73,6 +73,97 @@ func modelTool(id, name, args string) fake.Step {
 	}}
 }
 
+func TestExploreSubAgentIsRegisteredReadOnly(t *testing.T) {
+	workdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workdir, "notes.txt"), []byte("explore evidence\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	systemText := func(req modelRequest) string {
+		var all strings.Builder
+		for _, message := range req.Messages {
+			if message.Role != "system" {
+				continue
+			}
+			var text string
+			if err := json.Unmarshal(message.Content, &text); err == nil {
+				all.WriteString(text)
+			}
+		}
+		return all.String()
+	}
+	toolText := func(req modelRequest) string {
+		var all strings.Builder
+		for _, message := range req.Messages {
+			if message.Role != "tool" {
+				continue
+			}
+			var text string
+			if err := json.Unmarshal(message.Content, &text); err == nil {
+				all.WriteString(text)
+			} else {
+				all.Write(message.Content)
+			}
+			all.WriteByte('\n')
+		}
+		return all.String()
+	}
+	toolNames := func(req modelRequest) map[string]bool {
+		names := map[string]bool{}
+		for _, decl := range req.Tools {
+			names[decl.Function.Name] = true
+		}
+		return names
+	}
+
+	var requests atomic.Int32
+	var sawParentGuidance, sawChildPrompt, sawFileEvidence atomic.Bool
+	var childTools atomic.Value
+	s := interactiveFixtureAt(t, workdir, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		switch requests.Add(1) {
+		case 1:
+			sawParentGuidance.Store(strings.Contains(systemText(req), "read-only explore sub-agent"))
+			sseTool(w, "delegate-explore", "task", `{"description":"Inspect notes.txt","subagent_type":"explore"}`)
+		case 2:
+			sawChildPrompt.Store(strings.Contains(systemText(req), "read-only exploration sub-agent"))
+			childTools.Store(toolNames(req))
+			sseTool(w, "explore-read", "read_file", `{"path":"notes.txt"}`)
+		case 3:
+			sawFileEvidence.Store(strings.Contains(toolText(req), "explore evidence"))
+			sseReply(w, map[string]any{"content": "report: notes contain explore evidence"}, "stop")
+		case 4:
+			if !strings.Contains(toolText(req), "report: notes contain explore evidence") {
+				t.Errorf("parent did not receive the exploration report: %q", toolText(req))
+			}
+			sseReply(w, map[string]any{"content": "Exploration complete."}, "stop")
+		default:
+			t.Error("unexpected extra model request")
+			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
+		}
+	})
+	result, err := s.Run(t.Context(), "explore-fixture", "Inspect the workspace read-only", func(Event) error { return nil })
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if requests.Load() != 4 || !sawParentGuidance.Load() || !sawChildPrompt.Load() || !sawFileEvidence.Load() {
+		t.Fatalf("requests=%d parentGuidance=%v childPrompt=%v evidence=%v", requests.Load(), sawParentGuidance.Load(), sawChildPrompt.Load(), sawFileEvidence.Load())
+	}
+	names, ok := childTools.Load().(map[string]bool)
+	if !ok {
+		t.Fatal("exploration request did not expose its tool set")
+	}
+	for _, want := range []string{"read_file", "list_dir", "glob", "grep"} {
+		if !names[want] {
+			t.Errorf("explore missing read-only tool %s in %v", want, names)
+		}
+	}
+	for _, unwanted := range []string{"write_file", "edit_file", "delete", "apply_patch", "bash", "bash_output", "kill_process", "task", "web_fetch", "web_search"} {
+		if names[unwanted] {
+			t.Errorf("explore exposes unsafe or out-of-scope tool %s in %v", unwanted, names)
+		}
+	}
+}
+
 func TestApplyPatchRollback(t *testing.T) {
 	workdir := t.TempDir()
 	readonly := filepath.Join(workdir, "readonly")
