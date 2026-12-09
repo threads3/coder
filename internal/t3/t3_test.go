@@ -6,11 +6,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/threads3/threads3/integrations/model/fake"
+	"github.com/threads3/threads3/sandbox"
 	"github.com/threads3/threads3/schema"
 	"github.com/threads3/threads3/x/code"
 )
@@ -118,6 +121,179 @@ func TestApplyPatchRollback(t *testing.T) {
 	}
 	if requests.Load() != 2 {
 		t.Fatalf("model requests = %d, want 2", requests.Load())
+	}
+}
+
+func TestBackgroundProcessLifecycle(t *testing.T) {
+	if !sandbox.Default().Available() {
+		t.Skip("exec sandbox unavailable")
+	}
+	procPattern := regexp.MustCompile(`proc_[0-9a-f]{32}`)
+	toolText := func(req modelRequest) string {
+		var all strings.Builder
+		for _, message := range req.Messages {
+			if message.Role != "tool" {
+				continue
+			}
+			var text string
+			if err := json.Unmarshal(message.Content, &text); err == nil {
+				all.WriteString(text)
+			} else {
+				all.Write(message.Content)
+			}
+			all.WriteByte('\n')
+		}
+		return all.String()
+	}
+	toolArgs := func(v map[string]any) string {
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	var requests atomic.Int32
+	var sawOutput, sawKill atomic.Bool
+	s := interactiveFixtureMode(t, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		switch requests.Add(1) {
+		case 1:
+			sseTool(w, "bash-start", "bash", toolArgs(map[string]any{
+				"command": "printf 'ready\\n'; sleep 30", "run_in_background": true,
+			}))
+		case 2:
+			procID := procPattern.FindString(toolText(req))
+			if procID == "" {
+				t.Errorf("background start result had no process id: %q", toolText(req))
+				sseReply(w, map[string]any{"content": "missing process"}, "stop")
+				return
+			}
+			sseTool(w, "bash-output", "bash_output", toolArgs(map[string]any{"process_id": procID}))
+		case 3:
+			text := toolText(req)
+			sawOutput.Store(strings.Contains(text, "ready") && strings.Contains(text, "status=running"))
+			if !sawOutput.Load() {
+				t.Errorf("bash_output did not observe running process output: %q", text)
+			}
+			procID := procPattern.FindString(text)
+			if procID == "" {
+				t.Errorf("bash_output request context lost process id: %q", text)
+				sseReply(w, map[string]any{"content": "missing process"}, "stop")
+				return
+			}
+			sseTool(w, "bash-kill", "kill_process", toolArgs(map[string]any{"process_id": procID}))
+		case 4:
+			text := toolText(req)
+			sawKill.Store(strings.Contains(text, ": killed"))
+			if !sawKill.Load() {
+				t.Errorf("kill_process did not report killed: %q", text)
+			}
+			sseReply(w, map[string]any{"content": "Background lifecycle complete."}, "stop")
+		default:
+			t.Error("unexpected extra model request")
+			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
+		}
+	})
+	var events []Event
+	result, err := s.Run(t.Context(), "background-process-fixture", "Run and stop a background process", func(ev Event) error {
+		events = append(events, ev)
+		return nil
+	})
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if requests.Load() != 4 || !sawOutput.Load() || !sawKill.Load() {
+		t.Fatalf("requests=%d output=%v kill=%v", requests.Load(), sawOutput.Load(), sawKill.Load())
+	}
+	seen := map[string]bool{}
+	for _, ev := range events {
+		if ev.Type == "tool.call" {
+			seen[ev.ToolName] = true
+		}
+	}
+	for _, name := range []string{"bash", "bash_output", "kill_process"} {
+		if !seen[name] {
+			t.Fatalf("missing %s tool event: %+v", name, events)
+		}
+	}
+}
+
+func TestRebuildKeepsBackgroundProcess(t *testing.T) {
+	if !sandbox.Default().Available() {
+		t.Skip("exec sandbox unavailable")
+	}
+
+	// The first agent starts a supervised background process and then finishes
+	// its turn. No request is needed from the replacement model: the regression
+	// being exercised happens during rebuild itself, when coder constructs the
+	// replacement x/code agent and closes the agent that originally started the
+	// process.
+	var requests atomic.Int32
+	s := interactiveFixtureMode(t, "auto", func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		switch requests.Add(1) {
+		case 1:
+			sseTool(w, "bash-start", "bash", `{"command":"printf 'ready\\n'; sleep 30","run_in_background":true}`)
+		case 2:
+			sseReply(w, map[string]any{"content": "Background process started."}, "stop")
+		default:
+			t.Error("unexpected extra model request")
+			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
+		}
+	})
+	result, err := s.Run(t.Context(), "rebuild-process-fixture", "Start a background process", func(Event) error { return nil })
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+
+	// The process lease is the user-visible lifecycle contract. Reading it is
+	// more precise than probing a pid: even if the exact child timing changes,
+	// the framework must keep the lease running across a rebuild and must move it
+	// to killed only when the final owning agent closes.
+	processDir := filepath.Join(s.a.Env.SessionDir, "processes")
+	matches, err := filepath.Glob(filepath.Join(processDir, "proc_*.json"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("process leases %v, %v", matches, err)
+	}
+	readStatus := func() string {
+		data, err := os.ReadFile(matches[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta struct {
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal(data, &meta); err != nil {
+			t.Fatal(err)
+		}
+		return meta.Status
+	}
+	if status := readStatus(); status != "running" {
+		t.Fatalf("initial process lease status %q", status)
+	}
+
+	// rebuild is the same code path used by interactive /model. It deliberately
+	// constructs the replacement before closing the old agent; the pinned
+	// framework uses that overlap to hand the shared process manager from the
+	// old x/code agent to the new one without killing supervised work.
+	if _, err := s.rebuild("openai:replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if status := readStatus(); status != "running" {
+		t.Fatalf("process lease status after rebuild %q", status)
+	}
+
+	// The final close still owns cleanup. This assertion prevents the handoff
+	// fix from becoming a leak: once no replacement agent remains, closing the
+	// session must terminate the process group and publish the terminal state.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && readStatus() != "killed" {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if status := readStatus(); status != "killed" {
+		t.Fatalf("process lease status after final close %q", status)
 	}
 }
 
