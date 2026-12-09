@@ -586,7 +586,7 @@ func grade(ctx context.Context, opt Options, predictionsPath string, cases []Cas
 	if err != nil {
 		return nil, logPath, fmt.Errorf("official SWE-bench harness failed: %w", err)
 	}
-	resultsPath, err := findHarnessResults(work, opt.RunID)
+	resultsPath, err := findHarnessResults(work, opt.RunID, opt.Model)
 	if err != nil {
 		return nil, logPath, err
 	}
@@ -601,7 +601,7 @@ func grade(ctx context.Context, opt Options, predictionsPath string, cases []Cas
 	return &report, logPath, nil
 }
 
-func findHarnessResults(root, runID string) (string, error) {
+func findHarnessResults(root, runID, model string) (string, error) {
 	// Current SWE-bench writes logs/evaluation/<run-id>/results.json. The older
 	// logs/run_evaluation spelling is retained because the harness is an external
 	// Python dependency and users may intentionally pin either generation.
@@ -616,9 +616,17 @@ func findHarnessResults(root, runID string) (string, error) {
 	var matches []string
 	// Released swebench 5.x writes <model>.<run-id>.json directly in the
 	// harness working directory rather than logs/evaluation/.../results.json.
-	// Recognize that released layout before the generic legacy walk. Match the
-	// suffix literally instead of using a glob because run ids may contain glob
-	// metacharacters when supplied explicitly.
+	// Prefer the exact report for this evaluation's model. That matters when an
+	// operator deliberately reuses a comparison directory and run id: another
+	// model's report is independent evidence, not ambiguity in this run.
+	predictionModel := strings.ReplaceAll("coder/"+model, "/", "__")
+	exactReleased := filepath.Join(root, predictionModel+"."+runID+".json")
+	if _, err := os.Stat(exactReleased); err == nil {
+		return exactReleased, nil
+	}
+	// Fall back to a unique released-layout file for compatibility with older
+	// coder builds whose model naming may differ. Match the suffix literally
+	// instead of using a glob because run ids may contain glob metacharacters.
 	entries, readErr := os.ReadDir(root)
 	if readErr != nil {
 		return "", readErr

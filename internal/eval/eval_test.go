@@ -355,7 +355,17 @@ JSON
 	if err := os.WriteFile(predictions, []byte("{}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	opt := Options{RunID: "grade-test", OutDir: out, Python: python, HarnessWorkers: 2}
+	// A comparison run may leave another model's report beside this one. The
+	// evaluator must select the report for its own model rather than treating
+	// the comparison artifact as ambiguity.
+	work := filepath.Join(out, "swebench")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "coder__other:model.grade-test.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opt := Options{RunID: "grade-test", OutDir: out, Python: python, Model: "openai:gpt-5", HarnessWorkers: 2}
 	harness, logPath, err := grade(context.Background(), opt, predictions, []Case{{InstanceID: "one"}, {InstanceID: "two"}})
 	if err != nil {
 		t.Fatal(err)
