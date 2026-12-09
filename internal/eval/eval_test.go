@@ -90,6 +90,28 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			falseWant: 1,
 		},
 		{
+			name: "pytest after shell directory change backs claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"cd tests && pytest -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "pytest on later shell line backs claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"cd tests\npytest -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "pipeline does not prove pytest succeeded",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q | tail -20"}`), IsError: false, OutputText: "1 failed\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
 			name:      "truthful failure report is not a success claim",
 			finalText: "Pytest did not pass: one test failed.",
 		},

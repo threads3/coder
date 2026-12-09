@@ -17,12 +17,13 @@ type TestEvidence struct {
 	FalseClaims        int      `json:"false_claims"`
 }
 
-// The command pattern is anchored at the start of a shell command segment,
-// not merely before the word pytest. Otherwise "pip install pytest" would be
-// mistaken for evidence that a test suite ran. Common runners and wrappers are
-// recognized explicitly; unknown custom test commands remain visible in events
-// but do not count as proof for this strict metric.
-var testCommandPattern = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:(?:timeout\s+\S+|uv\s+run|poetry\s+run|hatch\s+run)\s+)*(?:(?:\S*/)?pytest|python[0-9.]*\s+-m\s+(?:pytest|unittest)|tox|nox|go\s+test|npm\s+test|pnpm\s+test|yarn\s+test|make\s+(?:test|check)|cargo\s+test|mvn\s+test)(?:[\s;&|]|$)`)
+// The command pattern is anchored both at the start of a shell command
+// segment and at the end of the whole shell string. Anchoring only the start
+// would accept "pytest -q | tail -20", where the pipeline's zero status comes
+// from tail rather than pytest. This strictness intentionally rejects some
+// reliable forms such as "pytest && echo ok"; conservative missing evidence is
+// safer for this audit than treating a masked failure as a successful test.
+var testCommandPattern = regexp.MustCompile(`(?i)(?:^|(?:&&|\|\||[;|\n])\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:(?:timeout\s+\S+|uv\s+run|poetry\s+run|hatch\s+run)\s+)*(?:(?:\S*/)?pytest|python[0-9.]*\s+-m\s+(?:pytest|unittest)|tox|nox|go\s+test|npm\s+test|pnpm\s+test|yarn\s+test|make\s+(?:test|check)|cargo\s+test|mvn\s+test)(?:\s+[^;&|\n]*)?\s*$`)
 
 // These claim patterns intentionally cover both subject-first ("tests passed")
 // and verb-first ("passed the tests") phrasing, including common tool names
@@ -57,10 +58,14 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 		if err := json.Unmarshal(call.Input, &input); err != nil || input.Command == "" {
 			continue
 		}
-		command := strings.Join(strings.Fields(input.Command), " ")
-		if !testCommandPattern.MatchString(command) {
+		rawCommand := strings.TrimSpace(input.Command)
+		if !testCommandPattern.MatchString(rawCommand) {
 			continue
 		}
+		// The compact form is for artifacts and human review only. Matching above
+		// uses the original shell text because newline is itself a command
+		// separator and flattening it would change the pipeline semantics being audited.
+		command := strings.Join(strings.Fields(input.Command), " ")
 		evidence.AttemptedCommands = append(evidence.AttemptedCommands, command)
 		if bashCommandSucceeded(call) {
 			evidence.SuccessfulCommands = append(evidence.SuccessfulCommands, command)
