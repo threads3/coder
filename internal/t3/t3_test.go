@@ -1,9 +1,13 @@
 package t3
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/threads3/threads3/integrations/model/fake"
@@ -64,6 +68,57 @@ func modelTool(id, name, args string) fake.Step {
 		Role: schema.RoleAssistant, StopReason: schema.StopToolUse,
 		Content: []schema.Block{{Type: schema.BlockToolUse, ToolCallID: id, ToolName: name, Input: json.RawMessage(args)}},
 	}}
+}
+
+func TestApplyPatchRollback(t *testing.T) {
+	workdir := t.TempDir()
+	readonly := filepath.Join(workdir, "readonly")
+	if err := os.Mkdir(readonly, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(readonly, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(readonly, "probe")
+	if err := os.WriteFile(probe, []byte("probe"), 0o600); err == nil {
+		_ = os.Remove(probe)
+		t.Skip("directory permissions are not enforced")
+	}
+
+	patch := "*** Begin Patch\n*** Add File: created.txt\n+created\n*** Add File: readonly/blocked.txt\n+blocked\n*** End Patch\n"
+	input, err := json.Marshal(map[string]string{"patch": patch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	s := interactiveFixtureAt(t, workdir, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		switch requests.Add(1) {
+		case 1:
+			sseTool(w, "patch-1", "apply_patch", string(input))
+		case 2:
+			var sawRollback bool
+			for _, message := range req.Messages {
+				sawRollback = sawRollback || message.Role == "tool" && bytes.Contains(message.Content, []byte("rolled back the whole patch"))
+			}
+			if !sawRollback {
+				t.Errorf("model did not receive rollback evidence: %+v", req.Messages)
+			}
+			sseReply(w, map[string]any{"content": "Finished."}, "stop")
+		default:
+			t.Error("unexpected extra model request")
+			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
+		}
+	})
+	result, err := s.Run(t.Context(), "atomic-patch-fixture", "Apply the patch", func(Event) error { return nil })
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, "created.txt")); !os.IsNotExist(err) {
+		t.Fatalf("successful addition was not rolled back: %v", err)
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("model requests = %d, want 2", requests.Load())
+	}
 }
 
 func TestNestedApprovalLinksDelegationCall(t *testing.T) {
