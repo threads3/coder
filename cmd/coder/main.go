@@ -30,6 +30,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "resume" {
 		return resumeCommand(ctx, args[1:], stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "eval" {
+		return evalCommand(ctx, args[1:], stdout, stderr)
+	}
 	flags := flag.NewFlagSet("coder", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	prompt := flags.String("p", "", "run a single prompt without the terminal UI")

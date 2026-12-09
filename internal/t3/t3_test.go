@@ -353,3 +353,38 @@ func TestDelegatedMessageAttribution(t *testing.T) {
 		t.Fatalf("missing messages: %+v", events)
 	}
 }
+
+func TestResultCarriesUsageAndCommittedToolEvidence(t *testing.T) {
+	workdir := t.TempDir()
+	write := modelTool("write-usage", "write_file", `{"path":"evidence.txt","content":"ok"}`)
+	final := fake.Step{Message: &schema.Message{
+		Role:       schema.RoleAssistant,
+		Content:    []schema.Block{{Type: schema.BlockText, Text: "done"}},
+		Usage:      &schema.Usage{InputTokens: 11, OutputTokens: 7, Known: true},
+		StopReason: schema.StopEndTurn,
+	}}
+	model := fake.New(fake.Config{Steps: []fake.Step{write, final}})
+	a, err := code.New(model, code.Config{Workdir: workdir, ConfigDir: t.TempDir(), ApprovalMode: code.ModeAuto})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+	s := session{a: a}
+	result, err := s.Run(t.Context(), "usage-evidence", "write the file", func(Event) error { return nil })
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if result.Usage == nil || result.Usage.InputTokens != 11 || result.Usage.OutputTokens != 7 {
+		t.Fatalf("usage %+v", result.Usage)
+	}
+	if len(result.ToolCalls) != 1 {
+		t.Fatalf("tool calls %+v", result.ToolCalls)
+	}
+	call := result.ToolCalls[0]
+	if call.ID != "write-usage" || call.Name != "write_file" || !strings.Contains(string(call.Input), "evidence.txt") {
+		t.Fatalf("tool call evidence %+v", call)
+	}
+	if call.IsError || !strings.Contains(call.OutputText, "evidence.txt") {
+		t.Fatalf("tool result evidence %+v", call)
+	}
+}

@@ -2,6 +2,7 @@ package t3
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"os/exec"
@@ -48,14 +49,44 @@ const (
 	Cancelled     Status = "cancelled"
 )
 
+// ToolCall is one committed tool invocation reconstructed from the durable
+// conversation. Input and output remain available because evaluation evidence
+// often depends on details that are not present in the compact JSONL events,
+// such as the exact shell command and its numeric exit status.
+type ToolCall struct {
+	ID         string          `json:"id"`
+	Name       string          `json:"name"`
+	Input      json.RawMessage `json:"input,omitempty"`
+	IsError    bool            `json:"is_error"`
+	OutputText string          `json:"output_text,omitempty"`
+	SubtaskID  string          `json:"subtask_id,omitempty"`
+	Agent      string          `json:"agent,omitempty"`
+}
+
 type Result struct {
 	Status Status
 	Text   string
 	Reason string
+	// Usage is the provider-reported consumption of this invocation. It is
+	// copied from the durable agent result rather than reconstructed from
+	// streaming events, so memoized replay does not charge tokens twice.
+	Usage *schema.Usage
+	// ToolCalls is the ordered committed tool trajectory observed while the
+	// invocation streamed. The eval harness uses it as evidence that a command
+	// really ran; final assistant text alone is never trusted as proof.
+	ToolCalls []ToolCall
 }
 
 type Session interface {
 	Run(ctx context.Context, thread, prompt string, emit func(Event) error) (Result, error)
+	// Continue resumes an interrupted invocation without adding user input. It
+	// is the adapter form of the framework's empty-input stream used after a
+	// cancellation or crash; callers must not use it as a substitute for Run.
+	Continue(ctx context.Context, thread string, emit func(Event) error) (Result, error)
+	// InputReady reports whether the durable thread is at an input boundary. It
+	// is separate from Continue because reaching completion and reaching the
+	// persistent input await are distinct states in the framework.
+	InputReady(ctx context.Context, thread string) (bool, error)
 	Resume(ctx context.Context, thread, answers string, emit func(Event) error) (Result, error)
 	Interactive(ctx context.Context, thread string) error
 	Close() error
@@ -180,37 +211,111 @@ func (s *session) Run(ctx context.Context, thread, prompt string, emit func(Even
 	})
 }
 
+func (s *session) Continue(ctx context.Context, thread string, emit func(Event) error) (Result, error) {
+	return consume(ctx, emit, func(ctx context.Context) iter.Seq2[agent.Event, error] {
+		return s.a.Stream(ctx, thread, agent.Input{})
+	})
+}
+
+func (s *session) InputReady(ctx context.Context, thread string) (bool, error) {
+	return s.a.InputReady(ctx, thread)
+}
+
+type transcript struct {
+	calls []ToolCall
+	byID  map[string]int
+}
+
+func newTranscript() *transcript {
+	return &transcript{byID: map[string]int{}}
+}
+
+// observe folds one committed message into the ordered tool trajectory.
+// Tool uses and their results normally live in different messages, so the
+// lookup must survive across observe calls. Output text is flattened because
+// evaluation only needs command evidence, not nested rich-media content.
+func (t *transcript) observe(ev agent.Event) {
+	if ev.Message == nil {
+		return
+	}
+	// Provider tool-call ids are only guaranteed unique within one model
+	// conversation. Delegated subtasks can therefore reuse the same id, so the
+	// transcript key includes the durable task attribution as well as the id.
+	key := func(id string) string { return ev.Task + "\x00" + id }
+	for _, b := range ev.Message.Content {
+		switch b.Type {
+		case schema.BlockToolUse:
+			t.byID[key(b.ToolCallID)] = len(t.calls)
+			t.calls = append(t.calls, ToolCall{ID: b.ToolCallID, Name: b.ToolName, Input: append(json.RawMessage(nil), b.Input...), SubtaskID: ev.Task, Agent: ev.Agent})
+		case schema.BlockToolResult:
+			i, ok := t.byID[key(b.ToolCallID)]
+			if !ok {
+				// A defensive placeholder keeps an unexpected result visible in order
+				// instead of silently dropping evidence because the use block was
+				// compacted away or arrived malformed.
+				t.byID[key(b.ToolCallID)] = len(t.calls)
+				t.calls = append(t.calls, ToolCall{ID: b.ToolCallID, SubtaskID: ev.Task, Agent: ev.Agent})
+				i = len(t.calls) - 1
+			}
+			t.calls[i].IsError = b.IsError
+			t.calls[i].OutputText = schema.Text(b.Content)
+		}
+	}
+}
+
 func consume(ctx context.Context, emit func(Event) error, stream func(context.Context) iter.Seq2[agent.Event, error]) (Result, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var sinkErr error
+	transcript := newTranscript()
 	for ev, err := range stream(ctx) {
 		if sinkErr != nil {
 			// Keep consuming after cancellation so the stream can collect the invocation outcome.
 			continue
 		}
 		if err != nil {
-			return Result{}, err
+			partial := Result{ToolCalls: append([]ToolCall(nil), transcript.calls...)}
+			if ev.Kind == agent.EventResult && ev.Result != nil {
+				// Agent streams pair terminal errors with a Result envelope precisely so
+				// interruption accounting is not lost. Preserve that usage/final text in
+				// the error result, but do not map it to a successful status: the error
+				// remains authoritative for control flow.
+				partial.Text = ev.Result.Text()
+				if ev.Result.Usage != nil {
+					usage := *ev.Result.Usage
+					partial.Usage = &usage
+				}
+			}
+			return partial, err
 		}
 		switch ev.Kind {
 		case agent.EventMessage:
 			if ev.Message != nil {
+				transcript.observe(ev)
 				sinkErr = emitMessage(ev, emit)
 			}
 		case agent.EventResult:
 			if ev.Result == nil {
 				return Result{}, fmt.Errorf("threads3 stream returned no result")
 			}
-			return finish(ev.Result, emit)
+			result, err := finish(ev.Result, emit)
+			if err == nil {
+				if ev.Result.Usage != nil {
+					usage := *ev.Result.Usage
+					result.Usage = &usage
+				}
+				result.ToolCalls = append([]ToolCall(nil), transcript.calls...)
+			}
+			return result, err
 		}
 		if sinkErr != nil {
 			cancel()
 		}
 	}
 	if sinkErr != nil {
-		return Result{}, sinkErr
+		return Result{ToolCalls: append([]ToolCall(nil), transcript.calls...)}, sinkErr
 	}
-	return Result{}, fmt.Errorf("threads3 stream ended without a result")
+	return Result{ToolCalls: append([]ToolCall(nil), transcript.calls...)}, fmt.Errorf("threads3 stream ended without a result")
 }
 
 // Project tool events from committed messages rather than the best-effort live broker.

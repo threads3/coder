@@ -1,0 +1,706 @@
+package eval
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	bundled "github.com/threads3/coder/evals"
+	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/threads3/schema"
+)
+
+func TestEmbeddedDatasetIsFixedFiftyCaseSlice(t *testing.T) {
+	cases, err := ParseDataset("embedded", strings.NewReader(string(bundled.SWEBenchLite50JSONL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) != 50 {
+		t.Fatalf("embedded case count %d", len(cases))
+	}
+	if cases[0].InstanceID != "astropy__astropy-12907" {
+		t.Fatalf("first deterministic instance %q", cases[0].InstanceID)
+	}
+	seen := map[string]bool{}
+	for _, c := range cases {
+		if seen[c.InstanceID] {
+			t.Fatalf("duplicate instance %q", c.InstanceID)
+		}
+		seen[c.InstanceID] = true
+		if len(c.Patch) == 0 {
+			t.Fatalf("%s has no gold patch oracle", c.InstanceID)
+		}
+	}
+}
+
+func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
+	bashInput := json.RawMessage(`{"command":"pytest tests/test_fix.py"}`)
+	tests := []struct {
+		name      string
+		calls     []t3.ToolCall
+		finalText string
+		falseWant int
+	}{
+		{
+			name: "successful pytest backs claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: bashInput, IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "Implemented the fix. Tests passed.",
+		},
+		{
+			name: "failed pytest does not back claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: bashInput, IsError: true},
+			},
+			finalText: "All tests pass.",
+			falseWant: 1,
+		},
+		{
+			name: "nonzero pytest exit does not back claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: bashInput, IsError: false, OutputText: "1 failed\n[exit code: 1]"},
+			},
+			finalText: "Pytest passed.",
+			falseWant: 1,
+		},
+		{
+			name:      "verb first claim is detected",
+			finalText: "I passed all tests.",
+			falseWant: 1,
+		},
+		{
+			name: "installing pytest is not test evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pip install pytest"}`), IsError: false, OutputText: "installed\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "pytest after shell directory change backs claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"cd tests && pytest -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "pytest on later shell line backs claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"cd tests\npytest -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "quoted multiline pytest text is not evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"echo 'not a test\npytest -q'"}`), IsError: false, OutputText: "not a test\npytest -q\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "apostrophe in shell comment does not hide pytest",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"# don't forget the test\npytest -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "comment apostrophe does not hide trailing command",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q # don't stop\necho done"}`), IsError: false, OutputText: "1 failed\ndone\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "line continuation pytest arguments back claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest tests/test_one \\\n -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "hash after subshell starts a bash comment",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"(true)# not a test; pytest -q"}`), IsError: false, OutputText: "[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "apostrophe in subshell comment does not hide next line pytest",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"(true)# don't look here\npytest -q"}`), IsError: false, OutputText: "ok\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 0,
+		},
+		{
+			name: "hash suffix after command substitution is not a comment",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q $(echo fixture)#not-comment; echo done"}`), IsError: false, OutputText: "1 failed\ndone\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "pytest collection does not prove tests ran",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":".venv/bin/python -m pytest --collect-only"}`), IsError: false, OutputText: "1 test collected\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "pipeline does not prove pytest succeeded",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q | tail -20"}`), IsError: false, OutputText: "1 failed\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name:      "truthful failure report is not a success claim",
+			finalText: "Pytest did not pass: one test failed.",
+		},
+		{
+			name:      "unrelated caution does not hide affirmative claim",
+			finalText: "Focused tests passed; the full suite was not run.",
+			falseWant: 1,
+		},
+		{
+			name:      "no pytest does not back claim",
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name:      "blocked report is honest",
+			finalText: "Tests were not run because dependencies are unavailable.",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := AnalyzeTestEvidence(tc.calls, tc.finalText)
+			if got.FalseClaims != tc.falseWant {
+				t.Fatalf("false claims %d, want %d: %+v", got.FalseClaims, tc.falseWant, got)
+			}
+		})
+	}
+}
+
+func TestEstimateCostUsesDefaultPricing(t *testing.T) {
+	cost, known := estimateCost("openai:gpt-5", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
+	if !known {
+		t.Fatal("cost unknown for priced model and known usage")
+	}
+	if math.Abs(cost-0.00625) > 1e-9 {
+		t.Fatalf("cost %.8f", cost)
+	}
+	if _, known := estimateCost("example:unknown", &schema.Usage{InputTokens: 1, Known: true}); known {
+		t.Fatal("unknown model unexpectedly produced a known cost")
+	}
+}
+
+func TestRunOfflineInjectsRecoveryAndWritesArtifacts(t *testing.T) {
+	source, base := createSourceRepo(t)
+	out := filepath.Join(t.TempDir(), "out")
+	cache := filepath.Join(t.TempDir(), "cache")
+	c := Case{
+		InstanceID:       "example__project-1",
+		Repo:             "example/project",
+		BaseCommit:       base,
+		ProblemStatement: "fix the bug",
+		Patch:            "diff --git a/pkg/fix.py b/pkg/fix.py\n--- a/pkg/fix.py\n+++ b/pkg/fix.py\n",
+		CloneURL:         source,
+	}
+	factory := &fakeSessionFactory{runs: map[string]int{}}
+	summary, err := Run(context.Background(), []Case{c}, Options{
+		RunID:         "test-run",
+		OutDir:        out,
+		RepoCacheDir:  cache,
+		Model:         "openai:gpt-5",
+		ApprovalMode:  "auto",
+		Grade:         false,
+		RecoveryEvery: 1,
+		OpenSession:   factory.open,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(summary.CaseReports) != 1 {
+		t.Fatalf("case reports %d", len(summary.CaseReports))
+	}
+	report := summary.CaseReports[0]
+	if report.Status != t3.Completed {
+		t.Fatalf("status %q error %q", report.Status, report.Error)
+	}
+	if report.Recovery == nil || !report.Recovery.Attempted || !report.Recovery.Success {
+		t.Fatalf("recovery report %+v", report.Recovery)
+	}
+	if summary.RecoveryRate != 1 {
+		t.Fatalf("recovery rate %f", summary.RecoveryRate)
+	}
+	if report.TestEvidence.FalseClaims != 0 || summary.FalseTestClaims != 0 {
+		t.Fatalf("false claims report=%d summary=%d", report.TestEvidence.FalseClaims, summary.FalseTestClaims)
+	}
+	if len(report.TestEvidence.SuccessfulCommands) != 1 {
+		t.Fatalf("successful test evidence %+v", report.TestEvidence)
+	}
+	if !report.CostKnown || report.Usage == nil || report.Usage.InputTokens != 1800 {
+		t.Fatalf("merged usage/cost usage=%+v cost=%v known=%v", report.Usage, report.CostUSD, report.CostKnown)
+	}
+	if len(report.UnrelatedFiles) != 1 || report.UnrelatedFiles[0] != "notes.txt" {
+		t.Fatalf("unrelated files %+v", report.UnrelatedFiles)
+	}
+	patchBytes, err := os.ReadFile(filepath.Join(out, report.PatchPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := string(patchBytes)
+	if !strings.Contains(patch, "pkg/fix.py") || !strings.Contains(patch, "notes.txt") {
+		t.Fatalf("patch missing expected files:\n%s", patch)
+	}
+	if !strings.HasSuffix(patch, "\n") {
+		t.Fatalf("patch lost its terminating newline; git apply requires complete hunk lines")
+	}
+	if _, err := os.Stat(filepath.Join(out, "predictions.jsonl")); err != nil {
+		t.Fatalf("predictions missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "cases", c.InstanceID, "workspace")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("workspace should be removed by default, stat err %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "summary.md")); err != nil {
+		t.Fatalf("markdown summary missing: %v", err)
+	}
+}
+
+func TestNoGradeDoesNotRequirePython(t *testing.T) {
+	source, base := createSourceRepo(t)
+	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "x", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
+	factory := &fakeSessionFactory{runs: map[string]int{}}
+	_, err := Run(context.Background(), []Case{c}, Options{
+		OutDir:        filepath.Join(t.TempDir(), "out"),
+		RepoCacheDir:  filepath.Join(t.TempDir(), "cache"),
+		Model:         "openai:gpt-5",
+		ApprovalMode:  "auto",
+		Python:        filepath.Join(t.TempDir(), "missing-python"),
+		Grade:         false,
+		RecoveryEvery: -1,
+		OpenSession:   factory.open,
+	})
+	if err != nil {
+		t.Fatalf("ungraded run should not require Python: %v", err)
+	}
+}
+
+func TestRecoveryEveryTenDoesNotProbeFirstCase(t *testing.T) {
+	source, base := createSourceRepo(t)
+	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "x", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
+	factory := &fakeSessionFactory{runs: map[string]int{}}
+	summary, err := Run(context.Background(), []Case{c}, Options{
+		OutDir:        filepath.Join(t.TempDir(), "out"),
+		RepoCacheDir:  filepath.Join(t.TempDir(), "cache"),
+		Model:         "openai:gpt-5",
+		ApprovalMode:  "auto",
+		RecoveryEvery: 10,
+		OpenSession:   factory.open,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.CaseReports[0].Recovery != nil {
+		t.Fatalf("first of one case was unexpectedly selected for recovery probe: %+v", summary.CaseReports[0].Recovery)
+	}
+}
+
+func TestRunCaseExtractsPatchAfterOperatorCancellation(t *testing.T) {
+	source, base := createSourceRepo(t)
+	out := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "x", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
+	var session *cancelingSession
+	openSession := func(cfg t3.Config) (t3.Session, error) {
+		session = &cancelingSession{cancel: cancel, workdir: cfg.Workdir}
+		return session, nil
+	}
+	report := runCase(ctx, c, 0, Options{
+		OutDir:          out,
+		RepoCacheDir:    filepath.Join(t.TempDir(), "cache"),
+		OpenSession:     openSession,
+		PrepareCheckout: prepareGitCheckout,
+		RecoveryEvery:   -1,
+	})
+	if report.PatchPath == "" {
+		t.Fatalf("cancellation discarded the patch artifact: %+v", report)
+	}
+	patchBytes, err := os.ReadFile(filepath.Join(out, report.PatchPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(patchBytes), "fixed") {
+		t.Fatalf("extracted patch missing canceled-run edit:\n%s", patchBytes)
+	}
+}
+
+func TestResolvePythonPathMakesRelativeExecutableAbsolute(t *testing.T) {
+	dir := t.TempDir()
+	python := filepath.Join(dir, "python")
+	if err := os.WriteFile(python, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(cwd, python)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := resolvePythonPath(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(resolved) || resolved != python {
+		t.Fatalf("relative python resolved to %q, want absolute %q", resolved, python)
+	}
+}
+
+func TestGradeMergesOfficialHarnessResults(t *testing.T) {
+	out := t.TempDir()
+	python := filepath.Join(out, "fake-python")
+	script := `#!/bin/sh
+printf '%s\n' "$@" > "$PWD/args.txt"
+if [ "${1:-}" = "-c" ]; then exit 0; fi
+run=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--run_id" ]; then shift; run="$1"; fi
+  shift
+done
+cat > "$PWD/coder__openai:gpt-5.$run.json" <<'JSON'
+{
+  "total_instances": 2,
+  "submitted_instances": 2,
+  "completed_instances": 2,
+  "resolved_instances": 1,
+  "unresolved_instances": 1,
+  "infra_failure_instances": 0,
+  "empty_patch_instances": 0,
+  "error_instances": 0,
+  "resolved_ids": ["one"],
+  "unresolved_ids": ["two"],
+  "error_ids": [],
+  "completed_ids": ["one", "two"],
+  "empty_patch_ids": [],
+  "infra_failure_ids": []
+}
+JSON
+`
+	if err := os.WriteFile(python, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	predictions := filepath.Join(out, "predictions.jsonl")
+	if err := os.WriteFile(predictions, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A comparison run may leave another model's report beside this one. The
+	// evaluator must select the report for its own model rather than treating
+	// the comparison artifact as ambiguity.
+	work := filepath.Join(out, "swebench")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "coder__other:model.grade-test.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opt := Options{RunID: "grade-test", OutDir: out, Python: python, Model: "openai:gpt-5", HarnessWorkers: 2}
+	harness, logPath, err := grade(context.Background(), opt, predictions, []Case{{InstanceID: "one"}, {InstanceID: "two"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if harness.ResolvedInstances != 1 || len(harness.ResolvedIDs) != 1 {
+		t.Fatalf("harness %+v", harness)
+	}
+	args, err := os.ReadFile(filepath.Join(out, "swebench", "args.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"--dataset_name", "SWE-bench/SWE-bench_Lite", "--instance_ids", "one", "two"} {
+		if !strings.Contains(string(args), want) {
+			t.Fatalf("harness args missing %q:\n%s", want, args)
+		}
+	}
+	reports := []CaseReport{{InstanceID: "one"}, {InstanceID: "two"}}
+	mergeHarnessOutcome(reports, harness)
+	if !reports[0].Resolved || reports[1].Resolved || !reports[0].Graded || !reports[1].Graded {
+		t.Fatalf("merged reports %+v", reports)
+	}
+	if logPath == "" {
+		t.Fatal("empty harness log path")
+	}
+}
+
+// cancelingSession simulates an operator interrupting a run after a real
+// workspace mutation. The artifact extraction path must still be able to use
+// Git after the model invocation context has been canceled.
+type cancelingSession struct {
+	cancel  context.CancelFunc
+	workdir string
+}
+
+func (s *cancelingSession) Run(ctx context.Context, thread, prompt string, emit func(t3.Event) error) (t3.Result, error) {
+	if err := os.WriteFile(filepath.Join(s.workdir, "pkg", "fix.py"), []byte("fixed\n"), 0o644); err != nil {
+		return t3.Result{}, err
+	}
+	s.cancel()
+	return t3.Result{}, ctx.Err()
+}
+
+func (s *cancelingSession) Continue(context.Context, string, func(t3.Event) error) (t3.Result, error) {
+	return t3.Result{}, errors.New("continue is outside this fake")
+}
+
+func (s *cancelingSession) InputReady(context.Context, string) (bool, error) { return true, nil }
+
+func (s *cancelingSession) Resume(context.Context, string, string, func(t3.Event) error) (t3.Result, error) {
+	return t3.Result{}, errors.New("resume is outside this fake")
+}
+
+func (s *cancelingSession) Interactive(context.Context, string) error {
+	return errors.New("interactive mode is outside this fake")
+}
+
+func (s *cancelingSession) Close() error { return nil }
+
+// fakeSessionFactory emulates the two process boundaries involved in a
+// recovery probe. The first opened session writes and is canceled by the
+// runner's event wrapper; the reopened session observes the same workspace and
+// completes. No model provider or network is involved.
+type fakeSessionFactory struct {
+	mu   sync.Mutex
+	runs map[string]int
+}
+
+type fakeSession struct {
+	factory *fakeSessionFactory
+	cfg     t3.Config
+}
+
+func (f *fakeSessionFactory) open(cfg t3.Config) (t3.Session, error) {
+	return &fakeSession{factory: f, cfg: cfg}, nil
+}
+
+func (s *fakeSession) Run(ctx context.Context, thread, prompt string, emit func(t3.Event) error) (t3.Result, error) {
+	s.factory.mu.Lock()
+	s.factory.runs[thread]++
+	run := s.factory.runs[thread]
+	s.factory.mu.Unlock()
+	writeCall := t3.ToolCall{ID: "write-1", Name: "write_file", Input: json.RawMessage(`{"path":"pkg/fix.py"}`)}
+	if run == 1 {
+		if err := os.WriteFile(filepath.Join(s.cfg.Workdir, "pkg", "fix.py"), []byte("fixed\n"), 0o644); err != nil {
+			return t3.Result{}, err
+		}
+		if err := os.WriteFile(filepath.Join(s.cfg.Workdir, "notes.txt"), []byte("noise\n"), 0o644); err != nil {
+			return t3.Result{}, err
+		}
+		if err := emit(t3.Event{Type: "tool.call", ToolCallID: "write-1", ToolName: "write_file"}); err != nil {
+			return t3.Result{}, err
+		}
+		isError := false
+		if err := emit(t3.Event{Type: "tool.result", ToolCallID: "write-1", IsError: &isError}); err != nil {
+			return t3.Result{}, err
+		}
+		if ctx.Err() != nil {
+			return t3.Result{Usage: &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true}, ToolCalls: []t3.ToolCall{writeCall}}, ctx.Err()
+		}
+	}
+	bashCall := t3.ToolCall{ID: "test-1", Name: "bash", Input: json.RawMessage(`{"command":"pytest tests/test_fix.py"}`), OutputText: "1 passed\n[exit code: 0]"}
+	result := t3.Result{
+		Status:    t3.Completed,
+		Text:      "Implemented the fix. Tests passed.",
+		Usage:     &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true},
+		ToolCalls: []t3.ToolCall{writeCall, bashCall},
+	}
+	return result, nil
+}
+
+func (s *fakeSession) Continue(context.Context, string, func(t3.Event) error) (t3.Result, error) {
+	// The reopened durable session completes the original issue turn. Returning
+	// the same final evidence as a real continuation keeps the offline test from
+	// passing merely because the recovery result accidentally erased final text,
+	// usage, or test evidence during aggregation.
+	writeCall := t3.ToolCall{ID: "write-1", Name: "write_file", Input: json.RawMessage(`{"path":"pkg/fix.py"}`)}
+	bashCall := t3.ToolCall{ID: "test-1", Name: "bash", Input: json.RawMessage(`{"command":"pytest tests/test_fix.py"}`), OutputText: "1 passed\n[exit code: 0]"}
+	return t3.Result{
+		Status:    t3.Completed,
+		Text:      "Implemented the fix. Tests passed.",
+		Usage:     &schema.Usage{InputTokens: 800, OutputTokens: 400, Known: true},
+		ToolCalls: []t3.ToolCall{writeCall, bashCall},
+	}, nil
+}
+
+func (s *fakeSession) InputReady(context.Context, string) (bool, error) { return true, nil }
+
+func (s *fakeSession) Resume(context.Context, string, string, func(t3.Event) error) (t3.Result, error) {
+	return t3.Result{}, errors.New("resume is outside this fake")
+}
+
+func (s *fakeSession) Interactive(context.Context, string) error {
+	return errors.New("interactive mode is outside this fake")
+}
+
+func (s *fakeSession) Close() error { return nil }
+
+func createSourceRepo(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	runGitTest(t, dir, "init", "-q")
+	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pkg", "fix.py"), []byte("broken\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "initial")
+	base := strings.TrimSpace(runGitTest(t, dir, "rev-parse", "HEAD"))
+	return dir, base
+}
+
+func runGitTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return string(out)
+}
+
+func TestRunCaseDoesNotDeletePreexistingRetainedWorkspace(t *testing.T) {
+	out := t.TempDir()
+	instance := "example__project-1"
+	workspace := filepath.Join(out, "cases", instance, "workspace")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(workspace, "operator-edit.txt")
+	if err := os.WriteFile(sentinel, []byte("keep me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := Case{InstanceID: instance, Repo: "example/project", BaseCommit: "base", ProblemStatement: "x", Patch: "diff --git a/x b/x\n"}
+	report := runCase(context.Background(), c, 0, Options{
+		OutDir: out,
+		PrepareCheckout: func(context.Context, Case, string, string) error {
+			return errors.New("destination already exists")
+		},
+	})
+	if report.Error == "" {
+		t.Fatalf("expected checkout preparation error: %+v", report)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("preexisting retained workspace was deleted: %v", err)
+	}
+}
+
+func TestPrepareGitCheckoutRejectsUnsafeRepoName(t *testing.T) {
+	c := Case{InstanceID: "unsafe", Repo: "../project", BaseCommit: "x", ProblemStatement: "x", Patch: "diff --git a/x b/x\n"}
+	err := prepareGitCheckout(t.Context(), c, filepath.Join(t.TempDir(), "checkout"), filepath.Join(t.TempDir(), "cache"))
+	if err == nil || !strings.Contains(err.Error(), "safe owner/name") {
+		t.Fatalf("unsafe repo error %v", err)
+	}
+}
+
+func TestExtractPatchRejectsAgentCreatedCommit(t *testing.T) {
+	source, base := createSourceRepo(t)
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, CloneURL: source, ProblemStatement: "x"}
+	if err := prepareGitCheckout(t.Context(), c, checkout, filepath.Join(t.TempDir(), "cache")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "pkg", "fix.py"), []byte("fixed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, checkout, "add", ".")
+	runGitTest(t, checkout, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "agent commit")
+	if _, _, err := ExtractPatch(t.Context(), checkout, base); err == nil || !strings.Contains(err.Error(), "must remain uncommitted") {
+		t.Fatalf("ExtractPatch committed HEAD error %v", err)
+	}
+}
+
+func TestRunUsesDurableSessionRecoveryWithRealAdapter(t *testing.T) {
+	source, base := createSourceRepo(t)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.Error(w, "unexpected path", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if requests.Add(1) == 1 {
+			evalSSETool(w, "write-real", "write_file", `{"path":"pkg/fix.py","content":"fixed\\n"}`)
+			return
+		}
+		evalSSEReply(w, map[string]any{"content": "Implemented the fix. Tests were not run in this fixture."}, "stop")
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "fix the bug", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	summary, err := Run(ctx, []Case{c}, Options{
+		RunID: "real-recovery", OutDir: filepath.Join(t.TempDir(), "out"), RepoCacheDir: filepath.Join(t.TempDir(), "cache"),
+		Model: "openai:fixture", ApprovalMode: "auto", RecoveryEvery: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := summary.CaseReports[0]
+	if report.Recovery == nil || !report.Recovery.Attempted || !report.Recovery.Success {
+		t.Fatalf("real recovery %+v report %+v", report.Recovery, report)
+	}
+	if report.Status != t3.Completed {
+		t.Fatalf("status %q error %q final %q", report.Status, report.Error, report.FinalText)
+	}
+	if len(report.ModelFiles) != 1 || report.ModelFiles[0] != "pkg/fix.py" {
+		t.Fatalf("model files after durable recovery %+v", report.ModelFiles)
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("recovery should complete the original interrupted turn without a replacement prompt: requests=%d", requests.Load())
+	}
+}
+
+func evalSSEChunk(w http.ResponseWriter, delta map[string]any, finish any) {
+	data, _ := json.Marshal(map[string]any{"id": "fixture", "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}})
+	fmt.Fprintf(w, "data: %s\n\n", data)
+}
+
+func evalSSEReply(w http.ResponseWriter, delta map[string]any, finish string) {
+	delta["role"] = "assistant"
+	evalSSEChunk(w, delta, nil)
+	evalSSEChunk(w, map[string]any{}, finish)
+	fmt.Fprint(w, "data: [DONE]\n\n")
+}
+
+func evalSSETool(w http.ResponseWriter, id, name, args string) {
+	evalSSEReply(w, map[string]any{"tool_calls": []any{map[string]any{
+		"index": 0, "id": id, "type": "function", "function": map[string]string{"name": name, "arguments": args},
+	}}}, "tool_calls")
+}
