@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/threads3/threads3/integrations/model/fake"
+	"github.com/threads3/threads3/sandbox"
 	"github.com/threads3/threads3/schema"
 	"github.com/threads3/threads3/x/code"
 )
@@ -118,6 +120,100 @@ func TestApplyPatchRollback(t *testing.T) {
 	}
 	if requests.Load() != 2 {
 		t.Fatalf("model requests = %d, want 2", requests.Load())
+	}
+}
+
+func TestBackgroundProcessLifecycle(t *testing.T) {
+	if !sandbox.Default().Available() {
+		t.Skip("exec sandbox unavailable")
+	}
+	procPattern := regexp.MustCompile(`proc_[0-9a-f]{32}`)
+	toolText := func(req modelRequest) string {
+		var all strings.Builder
+		for _, message := range req.Messages {
+			if message.Role != "tool" {
+				continue
+			}
+			var text string
+			if err := json.Unmarshal(message.Content, &text); err == nil {
+				all.WriteString(text)
+			} else {
+				all.Write(message.Content)
+			}
+			all.WriteByte('\n')
+		}
+		return all.String()
+	}
+	toolArgs := func(v map[string]any) string {
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	var requests atomic.Int32
+	var sawOutput, sawKill atomic.Bool
+	s := interactiveFixtureMode(t, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		switch requests.Add(1) {
+		case 1:
+			sseTool(w, "bash-start", "bash", toolArgs(map[string]any{
+				"command": "printf 'ready\\n'; sleep 30", "run_in_background": true,
+			}))
+		case 2:
+			procID := procPattern.FindString(toolText(req))
+			if procID == "" {
+				t.Errorf("background start result had no process id: %q", toolText(req))
+				sseReply(w, map[string]any{"content": "missing process"}, "stop")
+				return
+			}
+			sseTool(w, "bash-output", "bash_output", toolArgs(map[string]any{"process_id": procID}))
+		case 3:
+			text := toolText(req)
+			sawOutput.Store(strings.Contains(text, "ready") && strings.Contains(text, "status=running"))
+			if !sawOutput.Load() {
+				t.Errorf("bash_output did not observe running process output: %q", text)
+			}
+			procID := procPattern.FindString(text)
+			if procID == "" {
+				t.Errorf("bash_output request context lost process id: %q", text)
+				sseReply(w, map[string]any{"content": "missing process"}, "stop")
+				return
+			}
+			sseTool(w, "bash-kill", "kill_process", toolArgs(map[string]any{"process_id": procID}))
+		case 4:
+			text := toolText(req)
+			sawKill.Store(strings.Contains(text, ": killed"))
+			if !sawKill.Load() {
+				t.Errorf("kill_process did not report killed: %q", text)
+			}
+			sseReply(w, map[string]any{"content": "Background lifecycle complete."}, "stop")
+		default:
+			t.Error("unexpected extra model request")
+			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
+		}
+	})
+	var events []Event
+	result, err := s.Run(t.Context(), "background-process-fixture", "Run and stop a background process", func(ev Event) error {
+		events = append(events, ev)
+		return nil
+	})
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if requests.Load() != 4 || !sawOutput.Load() || !sawKill.Load() {
+		t.Fatalf("requests=%d output=%v kill=%v", requests.Load(), sawOutput.Load(), sawKill.Load())
+	}
+	seen := map[string]bool{}
+	for _, ev := range events {
+		if ev.Type == "tool.call" {
+			seen[ev.ToolName] = true
+		}
+	}
+	for _, name := range []string{"bash", "bash_output", "kill_process"} {
+		if !seen[name] {
+			t.Fatalf("missing %s tool event: %+v", name, events)
+		}
 	}
 }
 
