@@ -103,19 +103,36 @@ func bashCommandSucceeded(call t3.ToolCall) bool {
 // shellStructure projects a shell command into the subset of structure needed
 // by the evidence regex while preserving byte positions closely enough for
 // simple matching. It is deliberately conservative rather than a complete shell
-// parser: operators and unquoted newlines survive, quoted bytes become
-// non-command placeholders, and a backslash-newline continuation becomes a
-// space. This distinction is security-relevant to the audit. A newline inside a
-// quoted string is data passed to echo/python, not the start of a pytest
-// command; an escaped newline is only shell line folding and must remain valid.
+// parser: operators and unquoted newlines survive, quoted and comment bytes
+// become non-command placeholders, and a backslash-newline continuation becomes
+// a space. This distinction is security-relevant to the audit. A newline inside
+// a quoted string is data passed to echo/python, not the start of a pytest
+// command; an apostrophe in a shell comment is comment text, not the start of
+// a quoted string; an escaped newline is only shell line folding and must
+// remain valid.
 func shellStructure(input string) string {
 	var out strings.Builder
 	out.Grow(len(input))
 	inSingle := false
 	inDouble := false
+	inComment := false
 	escaped := false
 	doubleEscaped := false
+	// wordStart approximates the shell lexical position in which # begins a
+	// comment: the start of a word after whitespace or a command operator. A #
+	// inside an ordinary word, as in echo foo#bar, is argument text instead.
+	wordStart := true
 	for _, r := range input {
+		if inComment {
+			if r == '\n' {
+				inComment = false
+				out.WriteByte('\n')
+				wordStart = true
+			} else {
+				out.WriteByte('x')
+			}
+			continue
+		}
 		if escaped {
 			if r == '\n' {
 				out.WriteByte(' ')
@@ -123,6 +140,7 @@ func shellStructure(input string) string {
 				out.WriteByte('x')
 			}
 			escaped = false
+			wordStart = false
 			continue
 		}
 		if inSingle {
@@ -130,6 +148,7 @@ func shellStructure(input string) string {
 				inSingle = false
 			}
 			out.WriteByte('x')
+			wordStart = false
 			continue
 		}
 		if inDouble {
@@ -141,19 +160,29 @@ func shellStructure(input string) string {
 				inDouble = false
 			}
 			out.WriteByte('x')
+			wordStart = false
+			continue
+		}
+		if r == '#' && wordStart {
+			inComment = true
+			out.WriteByte('x')
 			continue
 		}
 		switch r {
 		case '\\':
 			escaped = true
+			wordStart = false
 		case '\'':
 			inSingle = true
 			out.WriteByte('x')
+			wordStart = false
 		case '"':
 			inDouble = true
 			out.WriteByte('x')
+			wordStart = false
 		default:
 			out.WriteRune(r)
+			wordStart = r == ' ' || r == '\t' || r == '\r' || r == '\n' || r == ';' || r == '&' || r == '|' || r == '(' || r == ')'
 		}
 	}
 	if escaped {

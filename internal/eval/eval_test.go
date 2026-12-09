@@ -112,6 +112,21 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			falseWant: 1,
 		},
 		{
+			name: "apostrophe in shell comment does not hide pytest",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"# don't forget the test\npytest -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "comment apostrophe does not hide trailing command",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q # don't stop\necho done"}`), IsError: false, OutputText: "1 failed\ndone\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
 			name: "line continuation pytest arguments back claim",
 			calls: []t3.ToolCall{
 				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest tests/test_one \\\n -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
