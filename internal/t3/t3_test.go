@@ -673,6 +673,83 @@ func TestFallbackModelAppliesInsideSubAgent(t *testing.T) {
 	}
 }
 
+func TestFallbackBackupReceivesAttachedImage(t *testing.T) {
+	text := fake.Step{Message: &schema.Message{Role: schema.RoleAssistant, StopReason: schema.StopEndTurn,
+		Content: []schema.Block{{Type: schema.BlockText, Text: "image inspected"}}}}
+	primary := fake.New(fake.Config{
+		Capabilities: model.Capabilities{Tools: true},
+		Steps:        []fake.Step{{Err: schema.Errorf(schema.CodeProviderUnavailable, "primary unavailable")}},
+	})
+	backup := fake.New(fake.Config{
+		Capabilities: model.Capabilities{Tools: true, Images: true},
+		Steps:        []fake.Step{text},
+	})
+	// Registering explicit fake providers keeps this integration test offline while
+	// still exercising the same provider:model parsing and failover-chain assembly
+	// used by the real CLI.
+	provider.Register("imageprimary", func(func(string) string, string) (model.Model, error) { return primary, nil })
+	provider.Register("imagebackup", func(func(string) string, string) (model.Model, error) { return backup, nil })
+	t.Cleanup(func() { provider.Register("imageprimary", nil); provider.Register("imagebackup", nil) })
+
+	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "imageprimary:main", ApprovalMode: "auto",
+		FallbackModels: []string{"imagebackup:backup"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	inner := s.(*session)
+	input := deep.UserMessages(schema.Message{Role: schema.RoleUser, Content: []schema.Block{
+		{Type: schema.BlockText, Text: "inspect the screenshot"},
+		{Type: schema.BlockImage, MediaType: "image/png", Data: []byte("png-bytes")},
+	}})
+	// Drive the durable agent directly rather than session.Run because Run only
+	// accepts text. This invocation carries the same multimodal user message shape
+	// produced by the interactive file-attachment path.
+	for ev, err := range inner.a.Stream(t.Context(), "fallback-image-fixture", input) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.Kind == agent.EventResult {
+			break
+		}
+	}
+	backupReqs := backup.Requests()
+	if len(backupReqs) != 1 {
+		t.Fatalf("backup requests=%d, want 1", len(backupReqs))
+	}
+	if len(primary.Requests()) != 0 {
+		t.Fatalf("text-only primary received %d requests, want capability skip before provider call", len(primary.Requests()))
+	}
+	if !requestHasImageData(backupReqs[0], "png-bytes") {
+		encoded, _ := json.Marshal(backupReqs[0].Messages)
+		t.Fatalf("backup request lost the attached image: %s", encoded)
+	}
+}
+
+// requestHasImageData checks nested blocks as well as top-level user content.
+// Tool results can carry images in their nested content, so a shallow assertion
+// would miss exactly the media shape this regression is meant to protect.
+func requestHasImageData(req *model.Request, data string) bool {
+	var walk func(blocks []schema.Block) bool
+	walk = func(blocks []schema.Block) bool {
+		for _, block := range blocks {
+			if block.Type == schema.BlockImage && string(block.Data) == data {
+				return true
+			}
+			if walk(block.Content) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, message := range req.Messages {
+		if walk(message.Content) {
+			return true
+		}
+	}
+	return false
+}
+
 func TestFallbackModelReceivesContextFittedRequest(t *testing.T) {
 	large := strings.Repeat("x", 60_000) + "END_MARKER"
 	text := func(s string) fake.Step {
@@ -687,7 +764,7 @@ func TestFallbackModelReceivesContextFittedRequest(t *testing.T) {
 			{Err: schema.Errorf(schema.CodeProviderUnavailable, "primary unavailable")},
 		},
 	})
-	backup := fake.New(fake.Config{Steps: []fake.Step{text("backup done")}})
+	backup := fake.New(fake.Config{Capabilities: model.Capabilities{Tools: true}, Steps: []fake.Step{text("backup done")}})
 	provider.Register("fitprimary", func(func(string) string, string) (model.Model, error) { return primary, nil })
 	provider.Register("fitbackup", func(func(string) string, string) (model.Model, error) { return backup, nil })
 	t.Cleanup(func() { provider.Register("fitprimary", nil); provider.Register("fitbackup", nil) })
