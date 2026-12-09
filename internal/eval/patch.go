@@ -16,10 +16,11 @@ import (
 // new files while still comparing everything against the checkout's detached
 // base commit.
 func ExtractPatch(ctx context.Context, dir, base string) (string, []string, error) {
-	head, err := gitOutput(ctx, dir, "rev-parse", "HEAD")
+	rawHead, err := gitOutput(ctx, dir, "rev-parse", "HEAD")
 	if err != nil {
 		return "", nil, fmt.Errorf("resolve final HEAD: %w", err)
 	}
+	head := strings.TrimSpace(rawHead)
 	if head != base {
 		return "", nil, fmt.Errorf("final HEAD %s does not match base commit %s; evaluation patches must remain uncommitted in the worktree", head, base)
 	}

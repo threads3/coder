@@ -190,6 +190,9 @@ func TestRunOfflineInjectsRecoveryAndWritesArtifacts(t *testing.T) {
 	if !strings.Contains(patch, "pkg/fix.py") || !strings.Contains(patch, "notes.txt") {
 		t.Fatalf("patch missing expected files:\n%s", patch)
 	}
+	if !strings.HasSuffix(patch, "\n") {
+		t.Fatalf("patch lost its terminating newline; git apply requires complete hunk lines")
+	}
 	if _, err := os.Stat(filepath.Join(out, "predictions.jsonl")); err != nil {
 		t.Fatalf("predictions missing: %v", err)
 	}

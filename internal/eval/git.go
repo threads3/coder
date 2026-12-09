@@ -89,6 +89,9 @@ func prepareGitCheckout(ctx context.Context, c Case, dest, cacheDir string) erro
 }
 
 // gitOutput runs git with repository-hostile environment variables removed.
+// Stdout is returned byte-for-byte; callers that expect a scalar must trim it
+// themselves. Patch extraction depends on this distinction because removing
+// the final newline corrupts the last hunk line in a unified diff.
 // In particular, a caller invoking coder from inside another git operation must
 // not leak GIT_DIR or GIT_WORK_TREE into benchmark checkouts.
 func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
@@ -114,7 +117,7 @@ func gitOutput(ctx context.Context, dir string, args ...string) (string, error) 
 		}
 		return "", fmt.Errorf("git %s: %w", args[0], err)
 	}
-	return strings.TrimSuffix(string(out), "\n"), nil
+	return string(out), nil
 }
 
 // safeGitHubName is deliberately stricter than GitHub's exact repository
