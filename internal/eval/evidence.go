@@ -96,7 +96,7 @@ func bashCommandSucceeded(call t3.ToolCall) bool {
 
 // shellCommandRunsTest reports whether the final command whose status becomes
 // the shell command's status is a supported test invocation. The check uses a
-// real POSIX-shell parser rather than handwritten lexical scanning. That
+// real Bash-compatible parser rather than handwritten lexical scanning. That
 // distinction matters for cases which look nearly identical in bytes but have
 // opposite Bash meaning: in "x=$(true)#suffix" the hash is part of a word,
 // while in "(true)#comment" the hash starts a comment.
@@ -162,11 +162,17 @@ func isTestCall(call *syntax.CallExpr) bool {
 		return false
 	}
 	name := path.Base(args[0].value)
-	if name == "pytest" || name == "tox" || name == "nox" {
+	if name == "pytest" {
+		return pytestExecutesTests(args)
+	}
+	if name == "tox" || name == "nox" {
 		return true
 	}
-	if pythonCommandPattern.MatchString(name) && len(args) >= 3 && argEquals(args, 1, "-m") && (argEquals(args, 2, "pytest") || argEquals(args, 2, "unittest")) {
-		return true
+	if pythonCommandPattern.MatchString(name) && len(args) >= 3 && argEquals(args, 1, "-m") {
+		if argEquals(args, 2, "pytest") {
+			return pytestExecutesTests(args[3:])
+		}
+		return argEquals(args, 2, "unittest")
 	}
 	if len(args) < 2 || !args[1].static {
 		return false
@@ -179,6 +185,27 @@ func isTestCall(call *syntax.CallExpr) bool {
 	default:
 		return false
 	}
+}
+
+// pytestExecutesTests rejects pytest's explicit inspection modes. A zero exit
+// from collection proves only that import/collection reached a stable state;
+// pytest deliberately does not execute any test call phase in that mode. The
+// scan stops at -- because later words are positional test selections rather
+// than pytest options. Other pytest commands remain evidence because a nonzero
+// test failure is faithfully propagated as the shell exit status.
+func pytestExecutesTests(args []shellArg) bool {
+	for _, arg := range args {
+		if !arg.static {
+			continue
+		}
+		if arg.value == "--" {
+			return true
+		}
+		if arg.value == "--collect-only" || arg.value == "--co" {
+			return false
+		}
+	}
+	return true
 }
 
 // stripCommandWrappers removes common process wrappers while preserving the
