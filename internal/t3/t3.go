@@ -16,6 +16,7 @@ import (
 	"github.com/threads3/threads3/deep"
 	"github.com/threads3/threads3/integrations/model/provider"
 	"github.com/threads3/threads3/model"
+	"github.com/threads3/threads3/model/router"
 	"github.com/threads3/threads3/policy"
 	"github.com/threads3/threads3/sandbox"
 	"github.com/threads3/threads3/schema"
@@ -75,8 +76,9 @@ type Config struct {
 	Budget Budget
 	// FallbackModels are provider:model candidates tried in order after a
 	// fallbackable primary-model failure, before any stream output is emitted.
-	// The same middleware is installed for declarative sub-agents because they
-	// can make model calls outside the parent model wrapper.
+	// They are composed into the concrete model object rather than installed as
+	// middleware: model-level failover preserves backup streaming deltas, and
+	// declarative sub-agents inheriting the main model receive the same chain.
 	FallbackModels       []string
 	OnThreadChange       func(string) error
 	OnApprovalModeChange func(string) error
@@ -206,22 +208,23 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 	if budget, enabled := cfg.Budget.framework(); enabled {
 		middleware = append(middleware, deep.Budget(budget))
 	}
-	var subagentFallback deep.Option
 	if len(cfg.FallbackModels) != 0 {
-		models := make([]model.Model, 0, len(cfg.FallbackModels))
+		chain := make([]model.Model, 0, len(cfg.FallbackModels)+1)
+		chain = append(chain, m)
 		for _, spec := range cfg.FallbackModels {
 			fallbackModel, err := provider.Open(spec)
 			if err != nil {
 				return nil, fmt.Errorf("open fallback model %q: %w", spec, err)
 			}
-			models = append(models, fallbackModel)
+			chain = append(chain, fallbackModel)
 		}
-		fallback := deep.ModelFallback(models...)
-		middleware = append(middleware, fallback)
-		// Declarative sub-agents invoke their own model middleware chain. Without
-		// this second registration a delegated exploration would still fail hard
-		// on a retryable provider outage even though the parent would fail over.
-		subagentFallback = deep.WithSubAgentMiddleware(fallback)
+		// router.Failover is deliberately a model wrapper, not deep.ModelFallback
+		// middleware. The wrapper sits inside the context pipeline, so every
+		// candidate receives the already fitted request, and its stream republishes
+		// backup deltas through the agent's ordinary model stream path. Middleware
+		// failover can only return a collected message after the fact, which loses
+		// terminal streaming and retries with the pre-fit conversation.
+		m = router.Failover(chain...)
 	}
 	// deep keeps apply_patch opt-in for embedders. coder enables it as its
 	// multi-file edit tool; the pinned threads3 version executes those patches
@@ -245,9 +248,6 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 			Tools:    []tool.Tool{},
 			ReadOnly: true,
 		}),
-	}
-	if subagentFallback != nil {
-		deepOptions = append([]deep.Option{subagentFallback}, deepOptions...)
 	}
 	coding := code.Config{
 		Name: "coder", Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,

@@ -8,12 +8,17 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/threads3/threads3/agent"
+	"github.com/threads3/threads3/deep"
 	"github.com/threads3/threads3/integrations/model/fake"
+	"github.com/threads3/threads3/integrations/model/provider"
+	"github.com/threads3/threads3/model"
 	"github.com/threads3/threads3/sandbox"
 	"github.com/threads3/threads3/schema"
 	"github.com/threads3/threads3/x/code"
@@ -481,6 +486,51 @@ func TestResultCarriesUsageAndCommittedToolEvidence(t *testing.T) {
 	}
 }
 
+func TestFallbackModelStreamsBackupText(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req modelRequest
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid fixture request")
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if req.Model == "primary" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"primary unavailable"}}`))
+			return
+		}
+		sseReply(w, map[string]any{"content": "backup answer"}, "stop")
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:primary", ApprovalMode: "auto",
+		FallbackModels: []string{"openai:backup"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	inner := s.(*session)
+	var deltas strings.Builder
+	for ev, err := range inner.a.Stream(t.Context(), "fallback-stream-fixture", deep.UserMessages(deep.UserText("answer"))) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.Kind == agent.EventTextDelta {
+			deltas.WriteString(ev.Delta)
+		}
+		if ev.Kind == agent.EventResult {
+			break
+		}
+	}
+	if got := deltas.String(); got != "backup answer" {
+		t.Fatalf("streamed backup text %q, want %q", got, "backup answer")
+	}
+}
+
 func TestFallbackModelRescuesPrimaryFailure(t *testing.T) {
 	var primaryFailures, backupRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -620,5 +670,61 @@ func TestFallbackModelAppliesInsideSubAgent(t *testing.T) {
 	}
 	if primaryRequests.Load() != 3 || backupRequests.Load() != 1 {
 		t.Fatalf("primary requests=%d backup requests=%d, want 3/1", primaryRequests.Load(), backupRequests.Load())
+	}
+}
+
+func TestFallbackModelReceivesContextFittedRequest(t *testing.T) {
+	large := strings.Repeat("x", 60_000) + "END_MARKER"
+	text := func(s string) fake.Step {
+		return fake.Step{Message: &schema.Message{Role: schema.RoleAssistant, StopReason: schema.StopEndTurn,
+			Content: []schema.Block{{Type: schema.BlockText, Text: s}}}}
+	}
+	primary := fake.New(fake.Config{
+		Capabilities: model.Capabilities{MaxContext: 16_000, Tools: true},
+		Steps: []fake.Step{
+			modelTool("write-large", "write_file", `{"path":"large.txt","content":`+strconv.Quote(large)+`}`),
+			text("first done"),
+			{Err: schema.Errorf(schema.CodeProviderUnavailable, "primary unavailable")},
+		},
+	})
+	backup := fake.New(fake.Config{Steps: []fake.Step{text("backup done")}})
+	provider.Register("fitprimary", func(func(string) string, string) (model.Model, error) { return primary, nil })
+	provider.Register("fitbackup", func(func(string) string, string) (model.Model, error) { return backup, nil })
+	t.Cleanup(func() { provider.Register("fitprimary", nil); provider.Register("fitbackup", nil) })
+
+	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "fitprimary:main", ApprovalMode: "auto",
+		FallbackModels: []string{"fitbackup:backup"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if result, err := s.Run(t.Context(), "fallback-fit-fixture", "write the large file", func(Event) error { return nil }); err != nil || result.Status != Completed {
+		t.Fatalf("first run: %+v, %v", result, err)
+	}
+	if result, err := s.Run(t.Context(), "fallback-fit-fixture", "continue", func(Event) error { return nil }); err != nil || result.Status != Completed || result.Text != "backup done" {
+		t.Fatalf("fallback run: %+v, %v", result, err)
+	}
+
+	primaryReqs := primary.Requests()
+	backupReqs := backup.Requests()
+	if len(primaryReqs) != 3 || len(backupReqs) != 1 {
+		t.Fatalf("primary requests=%d backup requests=%d, want 3/1", len(primaryReqs), len(backupReqs))
+	}
+	encodedPrimary, err := json.Marshal(primaryReqs[2].Messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encodedPrimary, []byte("END_MARKER")) {
+		t.Fatal("test setup did not trigger context fitting on the primary request")
+	}
+	encodedBackup, err := json.Marshal(backupReqs[0].Messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encodedBackup, []byte("END_MARKER")) {
+		t.Fatal("backup received the original oversized history instead of the context-fitted request")
+	}
+	if !bytes.Contains(encodedBackup, []byte("truncated: the file has the full content")) {
+		t.Fatalf("backup request does not show the fitted write_file argument: %s", encodedBackup)
 	}
 }
