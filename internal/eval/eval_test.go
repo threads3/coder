@@ -256,6 +256,29 @@ func TestRunCaseExtractsPatchAfterOperatorCancellation(t *testing.T) {
 	}
 }
 
+func TestResolvePythonPathMakesRelativeExecutableAbsolute(t *testing.T) {
+	dir := t.TempDir()
+	python := filepath.Join(dir, "python")
+	if err := os.WriteFile(python, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(cwd, python)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := resolvePythonPath(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(resolved) || resolved != python {
+		t.Fatalf("relative python resolved to %q, want absolute %q", resolved, python)
+	}
+}
+
 func TestGradeMergesOfficialHarnessResults(t *testing.T) {
 	out := t.TempDir()
 	python := filepath.Join(out, "fake-python")

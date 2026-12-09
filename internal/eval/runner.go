@@ -186,6 +186,15 @@ func Run(ctx context.Context, cases []Case, opt Options) (Summary, error) {
 	if err := os.MkdirAll(opt.OutDir, 0o755); err != nil {
 		return Summary{}, err
 	}
+	// Resolve the interpreter before any harness child process changes its
+	// working directory. A relative executable such as .venv/bin/python is
+	// meaningful only in the caller's current directory; without this
+	// normalization preflight succeeds and the later grading child cannot start.
+	resolvedPython, err := resolvePythonPath(opt.Python)
+	if err != nil {
+		return Summary{}, fmt.Errorf("resolve Python interpreter: %w", err)
+	}
+	opt.Python = resolvedPython
 	if opt.Grade {
 		if err := checkHarness(ctx, opt.Python); err != nil {
 			return Summary{}, fmt.Errorf("SWE-bench harness preflight failed; rerun with --no-grade only if Docker grading is intentionally skipped: %w", err)
@@ -519,6 +528,25 @@ func writePredictions(path string, cases []Case, patches map[string]string, mode
 // tokens are spent: the Python packages must import, and the configured Docker
 // endpoint must answer ping. Import success alone is not enough because a
 // stopped daemon would otherwise be discovered only after the agent run.
+
+// resolvePythonPath freezes interpreter resolution at benchmark startup. PATH
+// lookup happens in the caller's working directory, and slash-bearing relative
+// paths are converted to absolute form before cmd.Dir can reinterpret them.
+func resolvePythonPath(path string) (string, error) {
+	resolved, err := exec.LookPath(path)
+	if err != nil {
+		return "", err
+	}
+	if filepath.IsAbs(resolved) {
+		return resolved, nil
+	}
+	abs, err := filepath.Abs(resolved)
+	if err != nil {
+		return "", err
+	}
+	return abs, nil
+}
+
 func checkHarness(ctx context.Context, python string) error {
 	cmd := exec.CommandContext(ctx, python, "-c", "import docker, swebench; docker.from_env().ping()")
 	out, err := cmd.CombinedOutput()
