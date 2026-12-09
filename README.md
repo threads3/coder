@@ -34,6 +34,20 @@ coder task cleanup <task-id>
 
 审批模式为 `plan`（只读）、`ask`（默认）、`auto` 和 `yolo`。使用启动参数 `--approve-mode` 选择；支持记录审批决定的会话可在交互界面使用 `/approve-mode <mode>` 切换。新模式保存在任务记录中，只影响尚未决定的工具调用，不改写既有审批结果。旧会话仍可查询模式，但不能切换。只对信任的本地仓库运行；worktree 不是沙箱。shell 网络默认关闭，模型 API 仍需连接所选提供商。
 
+### 运行预算和模型回退
+
+启动命令和 `coder eval` 都接受相同的治理参数：`--max-turns`、`--max-input-tokens`、`--max-output-tokens`、`--max-duration`、`--max-cost-usd` 和可重复/可逗号分隔的 `--fallback-model`。所有预算默认 unlimited；预算按“最近一次用户输入开启的运行”计算，交互中的新输入或运行中 steering 会开启新的预算边界。达到上限后，框架会给模型一次不带工具的简短收尾机会，而不是静默丢弃已有证据。
+
+预算使用 durable 线程日志而不是压缩后的模型上下文计算；同步子智能体的 token、调用次数和可定价成本会随任务结果原子汇总进父运行，因此委派不能绕过上限。成本上限依赖内置价格目录，提供商不报告 usage 或模型没有价格卡片时无法精确执行。任务记录会保存这些设置，`coder resume` 在新进程中继续使用同一份预算和回退列表。
+
+`--fallback-model provider:model` 按顺序声明备用模型。只有可重试的提供商/能力错误、且主模型还没有流出任何内容时才会切换；一旦已有部分输出，错误会保留而不是冒险重复用户可见文本。回退同样适用于 `explore` 等声明式子智能体。举例：
+
+```sh
+coder --model anthropic:claude-sonnet-5 \
+  --fallback-model openai:gpt-5 --fallback-model gemini:gemini-3.1-pro-preview \
+  --max-cost-usd 2 --max-duration 30m
+```
+
 文件编辑工具包括 `write_file`、`edit_file` 和 `apply_patch`。`apply_patch` 可在一个调用中新增、修改、移动或删除多个文件；后端写入或删除失败时，已应用的改动会按相反顺序尽力回滚，避免静默留下半份补丁。文件校验失败会在任何写入前拒绝整个补丁。字节级回滚无法重建符号链接，因此直接把符号链接作为补丁目标（包括删除、移动、经链接更新或覆盖悬空链接）也会在写入前拒绝。
 
 coder 还会注册名为 `explore` 的只读探索子智能体，供主智能体委派大范围代码阅读和独立证据收集。它只暴露 `read_file`、`list_dir`、`glob` 和 `grep` 等工作区检查能力，不暴露 shell、进程管理、网络、写入、补丁或继续委派的工具；框架层会硬性拒绝剩余的非只读效果，而不是只靠提示词约束。

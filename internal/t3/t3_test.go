@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -477,5 +478,147 @@ func TestResultCarriesUsageAndCommittedToolEvidence(t *testing.T) {
 	}
 	if call.IsError || !strings.Contains(call.OutputText, "evidence.txt") {
 		t.Fatalf("tool result evidence %+v", call)
+	}
+}
+
+func TestFallbackModelRescuesPrimaryFailure(t *testing.T) {
+	var primaryFailures, backupRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req modelRequest
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid fixture request")
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
+		switch req.Model {
+		case "primary":
+			primaryFailures.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"primary unavailable"}}`))
+		case "backup":
+			backupRequests.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			sseReply(w, map[string]any{"content": "backup answer"}, "stop")
+		default:
+			t.Errorf("unexpected model %q", req.Model)
+			http.Error(w, "unexpected model", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:primary", ApprovalMode: "auto",
+		FallbackModels: []string{"openai:backup"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	result, err := s.Run(t.Context(), "fallback-fixture", "answer", func(Event) error { return nil })
+	if err != nil || result.Status != Completed || result.Text != "backup answer" {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if primaryFailures.Load() != 1 || backupRequests.Load() != 1 {
+		t.Fatalf("primary failures=%d backup requests=%d, want 1/1", primaryFailures.Load(), backupRequests.Load())
+	}
+}
+
+func TestBudgetLimitsModelTurns(t *testing.T) {
+	var requests atomic.Int32
+	var sawWrapup, wrapupHadNoTools atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req modelRequest
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid fixture request")
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if requests.Add(1) == 1 {
+			sseTool(w, "write-fixture", "write_file", `{"path":"note.txt","content":"x"}`)
+			return
+		}
+		if len(req.Messages) != 0 {
+			// Chat Completions represents user text as an array of content parts;
+			// searching the raw final part avoids baking that wire detail into a
+			// brittle complete-message assertion while still proving the exact
+			// framework wrap-up instruction reached the provider.
+			sawWrapup.Store(bytes.Contains(req.Messages[len(req.Messages)-1].Content, []byte("budget is exhausted")))
+		}
+		wrapupHadNoTools.Store(len(req.Tools) == 0)
+		sseReply(w, map[string]any{"content": "wrapped up"}, "stop")
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:primary", ApprovalMode: "auto",
+		Budget: Budget{MaxTurns: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	result, err := s.Run(t.Context(), "budget-fixture", "write", func(Event) error { return nil })
+	if err != nil || result.Status != Completed || result.Text != "wrapped up" {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if requests.Load() != 2 || !sawWrapup.Load() || !wrapupHadNoTools.Load() {
+		t.Fatalf("requests=%d sawWrapup=%v noTools=%v", requests.Load(), sawWrapup.Load(), wrapupHadNoTools.Load())
+	}
+}
+
+func TestFallbackModelAppliesInsideSubAgent(t *testing.T) {
+	var primaryRequests, backupRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req modelRequest
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid fixture request")
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch req.Model {
+		case "primary":
+			switch primaryRequests.Add(1) {
+			case 1:
+				// The parent delegates first. The child uses the same primary model,
+				// so the next primary request is the one that simulates the child-side
+				// provider failure.
+				sseTool(w, "delegate-explore", "task", `{"description":"Inspect the workspace","subagent_type":"explore"}`)
+			case 2:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":{"message":"child primary unavailable"}}`))
+			case 3:
+				sseReply(w, map[string]any{"content": "parent done"}, "stop")
+			default:
+				t.Errorf("unexpected primary request")
+				http.Error(w, "unexpected primary request", http.StatusBadRequest)
+			}
+		case "backup":
+			backupRequests.Add(1)
+			sseReply(w, map[string]any{"content": "child report from backup"}, "stop")
+		default:
+			t.Errorf("unexpected model %q", req.Model)
+			http.Error(w, "unexpected model", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:primary", ApprovalMode: "auto",
+		FallbackModels: []string{"openai:backup"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	result, err := s.Run(t.Context(), "subagent-fallback-fixture", "delegate", func(Event) error { return nil })
+	if err != nil || result.Status != Completed || result.Text != "parent done" {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if primaryRequests.Load() != 3 || backupRequests.Load() != 1 {
+		t.Fatalf("primary requests=%d backup requests=%d, want 3/1", primaryRequests.Load(), backupRequests.Load())
 	}
 }

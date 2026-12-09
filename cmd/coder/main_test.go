@@ -305,11 +305,11 @@ func TestTaskLifecycle(t *testing.T) {
 		return out.Bytes()
 	}
 	var tasks []workspace.Workspace
-	if err := json.Unmarshal(command(0, "list"), &tasks); err != nil || len(tasks) != 1 || tasks[0] != w {
+	if err := json.Unmarshal(command(0, "list"), &tasks); err != nil || len(tasks) != 1 || !reflect.DeepEqual(tasks[0], w) {
 		t.Fatalf("list = %+v, %v; want %+v", tasks, err, w)
 	}
 	var opened workspace.Workspace
-	if err := json.Unmarshal(command(0, "open", w.ID), &opened); err != nil || opened != w {
+	if err := json.Unmarshal(command(0, "open", w.ID), &opened); err != nil || !reflect.DeepEqual(opened, w) {
 		t.Fatalf("open = %+v, %v; want %+v", opened, err, w)
 	}
 	command(1, "open", "../tasks/"+w.ID)
