@@ -215,9 +215,7 @@ while [ "$#" -gt 0 ]; do
   if [ "$1" = "--run_id" ]; then shift; run="$1"; fi
   shift
 done
-dir="$PWD/logs/evaluation/$run"
-mkdir -p "$dir"
-cat > "$dir/results.json" <<'JSON'
+cat > "$PWD/coder__openai:gpt-5.$run.json" <<'JSON'
 {
   "total_instances": 2,
   "submitted_instances": 2,

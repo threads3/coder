@@ -566,6 +566,25 @@ func findHarnessResults(root, runID string) (string, error) {
 		}
 	}
 	var matches []string
+	// Released swebench 5.x writes <model>.<run-id>.json directly in the
+	// harness working directory rather than logs/evaluation/.../results.json.
+	// Recognize that released layout before the generic legacy walk. Match the
+	// suffix literally instead of using a glob because run ids may contain glob
+	// metacharacters when supplied explicitly.
+	entries, readErr := os.ReadDir(root)
+	if readErr != nil {
+		return "", readErr
+	}
+	releasedSuffix := "." + runID + ".json"
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), releasedSuffix) {
+			matches = append(matches, filepath.Join(root, entry.Name()))
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	matches = nil
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
