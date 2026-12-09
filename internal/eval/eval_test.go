@@ -134,6 +134,22 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			finalText: "Tests passed.",
 		},
 		{
+			name: "hash after subshell starts a bash comment",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"(true)# not a test; pytest -q"}`), IsError: false, OutputText: "[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "apostrophe in subshell comment does not hide next line pytest",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"(true)# don't look here\npytest -q"}`), IsError: false, OutputText: "ok\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 0,
+		},
+		{
 			name: "hash suffix after command substitution is not a comment",
 			calls: []t3.ToolCall{
 				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q $(echo fixture)#not-comment; echo done"}`), IsError: false, OutputText: "1 failed\ndone\n[exit code: 0]"},
