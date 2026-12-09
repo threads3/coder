@@ -32,9 +32,9 @@ type Options struct {
 	HarnessWorkers int
 	Grade          bool
 	KeepWorkspaces bool
-	// RecoveryEvery selects every Nth case in deterministic dataset order for
-	// the cancellation/reopen probe. Zero disables the probe; the normal value
-	// is 10, giving five probes in the fixed 50-case slice.
+	// RecoveryEvery selects every Nth one-based case in deterministic dataset
+	// order for the cancellation/reopen probe: with 10 these are cases 10, 20,
+	// 30, 40 and 50. Zero disables the probe.
 	RecoveryEvery int
 
 	OpenSession     func(t3.Config) (t3.Session, error)
@@ -367,7 +367,7 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 // result proves that a durable mutation committed, at which point cancellation
 // is a meaningful recovery test rather than merely interrupting exploration.
 func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c Case, index int, opt Options, emit func(t3.Event) error) (t3.Result, *RecoveryCaseReport, error) {
-	selected := opt.RecoveryEvery > 0 && index%opt.RecoveryEvery == 0
+	selected := opt.RecoveryEvery > 0 && (index+1)%opt.RecoveryEvery == 0
 	recovery := &RecoveryCaseReport{Selected: selected}
 	if !selected {
 		recovery = nil

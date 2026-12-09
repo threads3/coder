@@ -226,6 +226,26 @@ func TestRunOfflineInjectsRecoveryAndWritesArtifacts(t *testing.T) {
 	}
 }
 
+func TestRecoveryEveryTenDoesNotProbeFirstCase(t *testing.T) {
+	source, base := createSourceRepo(t)
+	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "x", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
+	factory := &fakeSessionFactory{runs: map[string]int{}}
+	summary, err := Run(context.Background(), []Case{c}, Options{
+		OutDir:        filepath.Join(t.TempDir(), "out"),
+		RepoCacheDir:  filepath.Join(t.TempDir(), "cache"),
+		Model:         "openai:gpt-5",
+		ApprovalMode:  "auto",
+		RecoveryEvery: 10,
+		OpenSession:   factory.open,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.CaseReports[0].Recovery != nil {
+		t.Fatalf("first of one case was unexpectedly selected for recovery probe: %+v", summary.CaseReports[0].Recovery)
+	}
+}
+
 func TestRunCaseExtractsPatchAfterOperatorCancellation(t *testing.T) {
 	source, base := createSourceRepo(t)
 	out := t.TempDir()
