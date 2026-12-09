@@ -104,6 +104,21 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			finalText: "Tests passed.",
 		},
 		{
+			name: "quoted multiline pytest text is not evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"echo 'not a test\npytest -q'"}`), IsError: false, OutputText: "not a test\npytest -q\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "line continuation pytest arguments back claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest tests/test_one \\\n -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
 			name: "pipeline does not prove pytest succeeded",
 			calls: []t3.ToolCall{
 				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q | tail -20"}`), IsError: false, OutputText: "1 failed\n[exit code: 0]"},

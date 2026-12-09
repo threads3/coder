@@ -59,12 +59,13 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 			continue
 		}
 		rawCommand := strings.TrimSpace(input.Command)
-		if !testCommandPattern.MatchString(rawCommand) {
+		if !testCommandPattern.MatchString(shellStructure(rawCommand)) {
 			continue
 		}
 		// The compact form is for artifacts and human review only. Matching above
-		// uses the original shell text because newline is itself a command
-		// separator and flattening it would change the pipeline semantics being audited.
+		// uses a shell-aware structural projection: unquoted newlines remain command
+		// separators, escaped newlines become continuation whitespace, and newlines
+		// inside quotes cannot masquerade as a fresh pytest command.
 		command := strings.Join(strings.Fields(input.Command), " ")
 		evidence.AttemptedCommands = append(evidence.AttemptedCommands, command)
 		if bashCommandSucceeded(call) {
@@ -97,4 +98,66 @@ func bashCommandSucceeded(call t3.ToolCall) bool {
 	}
 	matches := bashExitCodePattern.FindAllStringSubmatch(call.OutputText, -1)
 	return len(matches) != 0 && matches[len(matches)-1][1] == "0"
+}
+
+// shellStructure projects a shell command into the subset of structure needed
+// by the evidence regex while preserving byte positions closely enough for
+// simple matching. It is deliberately conservative rather than a complete shell
+// parser: operators and unquoted newlines survive, quoted bytes become
+// non-command placeholders, and a backslash-newline continuation becomes a
+// space. This distinction is security-relevant to the audit. A newline inside a
+// quoted string is data passed to echo/python, not the start of a pytest
+// command; an escaped newline is only shell line folding and must remain valid.
+func shellStructure(input string) string {
+	var out strings.Builder
+	out.Grow(len(input))
+	inSingle := false
+	inDouble := false
+	escaped := false
+	doubleEscaped := false
+	for _, r := range input {
+		if escaped {
+			if r == '\n' {
+				out.WriteByte(' ')
+			} else {
+				out.WriteByte('x')
+			}
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if r == '\'' {
+				inSingle = false
+			}
+			out.WriteByte('x')
+			continue
+		}
+		if inDouble {
+			if doubleEscaped {
+				doubleEscaped = false
+			} else if r == '\\' {
+				doubleEscaped = true
+			} else if r == '"' {
+				inDouble = false
+			}
+			out.WriteByte('x')
+			continue
+		}
+		switch r {
+		case '\\':
+			escaped = true
+		case '\'':
+			inSingle = true
+			out.WriteByte('x')
+		case '"':
+			inDouble = true
+			out.WriteByte('x')
+		default:
+			out.WriteRune(r)
+		}
+	}
+	if escaped {
+		out.WriteByte('x')
+	}
+	return out.String()
 }
