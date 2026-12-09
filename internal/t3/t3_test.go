@@ -2,17 +2,26 @@ package t3
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/threads3/threads3/agent"
+	"github.com/threads3/threads3/deep"
 	"github.com/threads3/threads3/integrations/model/fake"
+	"github.com/threads3/threads3/integrations/model/openai"
+	"github.com/threads3/threads3/integrations/model/provider"
+	"github.com/threads3/threads3/model"
 	"github.com/threads3/threads3/sandbox"
 	"github.com/threads3/threads3/schema"
 	"github.com/threads3/threads3/x/code"
@@ -477,5 +486,485 @@ func TestResultCarriesUsageAndCommittedToolEvidence(t *testing.T) {
 	}
 	if call.IsError || !strings.Contains(call.OutputText, "evidence.txt") {
 		t.Fatalf("tool result evidence %+v", call)
+	}
+}
+
+func TestFallbackModelStreamsBackupText(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req modelRequest
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid fixture request")
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if req.Model == "primary" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"primary unavailable"}}`))
+			return
+		}
+		sseReply(w, map[string]any{"content": "backup answer"}, "stop")
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:primary", ApprovalMode: "auto",
+		FallbackModels: []string{"openai:backup"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	inner := s.(*session)
+	var deltas strings.Builder
+	for ev, err := range inner.a.Stream(t.Context(), "fallback-stream-fixture", deep.UserMessages(deep.UserText("answer"))) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.Kind == agent.EventTextDelta {
+			deltas.WriteString(ev.Delta)
+		}
+		if ev.Kind == agent.EventResult {
+			break
+		}
+	}
+	if got := deltas.String(); got != "backup answer" {
+		t.Fatalf("streamed backup text %q, want %q", got, "backup answer")
+	}
+}
+
+func TestFallbackModelRescuesPrimaryFailure(t *testing.T) {
+	var primaryFailures, backupRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req modelRequest
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid fixture request")
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
+		switch req.Model {
+		case "primary":
+			primaryFailures.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"primary unavailable"}}`))
+		case "backup":
+			backupRequests.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			sseReply(w, map[string]any{"content": "backup answer"}, "stop")
+		default:
+			t.Errorf("unexpected model %q", req.Model)
+			http.Error(w, "unexpected model", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:primary", ApprovalMode: "auto",
+		FallbackModels: []string{"openai:backup"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	result, err := s.Run(t.Context(), "fallback-fixture", "answer", func(Event) error { return nil })
+	if err != nil || result.Status != Completed || result.Text != "backup answer" {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if primaryFailures.Load() != 1 || backupRequests.Load() != 1 {
+		t.Fatalf("primary failures=%d backup requests=%d, want 1/1", primaryFailures.Load(), backupRequests.Load())
+	}
+}
+
+func TestBudgetLimitsModelTurns(t *testing.T) {
+	var requests atomic.Int32
+	var sawWrapup, wrapupHadNoTools atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req modelRequest
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid fixture request")
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if requests.Add(1) == 1 {
+			sseTool(w, "write-fixture", "write_file", `{"path":"note.txt","content":"x"}`)
+			return
+		}
+		if len(req.Messages) != 0 {
+			// Chat Completions represents user text as an array of content parts;
+			// searching the raw final part avoids baking that wire detail into a
+			// brittle complete-message assertion while still proving the exact
+			// framework wrap-up instruction reached the provider.
+			sawWrapup.Store(bytes.Contains(req.Messages[len(req.Messages)-1].Content, []byte("budget is exhausted")))
+		}
+		wrapupHadNoTools.Store(len(req.Tools) == 0)
+		sseReply(w, map[string]any{"content": "wrapped up"}, "stop")
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:primary", ApprovalMode: "auto",
+		Budget: Budget{MaxTurns: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	result, err := s.Run(t.Context(), "budget-fixture", "write", func(Event) error { return nil })
+	if err != nil || result.Status != Completed || result.Text != "wrapped up" {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if requests.Load() != 2 || !sawWrapup.Load() || !wrapupHadNoTools.Load() {
+		t.Fatalf("requests=%d sawWrapup=%v noTools=%v", requests.Load(), sawWrapup.Load(), wrapupHadNoTools.Load())
+	}
+}
+
+func TestFallbackModelAppliesInsideSubAgent(t *testing.T) {
+	var primaryRequests, backupRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req modelRequest
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid fixture request")
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch req.Model {
+		case "primary":
+			switch primaryRequests.Add(1) {
+			case 1:
+				// The parent delegates first. The child uses the same primary model,
+				// so the next primary request is the one that simulates the child-side
+				// provider failure.
+				sseTool(w, "delegate-explore", "task", `{"description":"Inspect the workspace","subagent_type":"explore"}`)
+			case 2:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":{"message":"child primary unavailable"}}`))
+			case 3:
+				sseReply(w, map[string]any{"content": "parent done"}, "stop")
+			default:
+				t.Errorf("unexpected primary request")
+				http.Error(w, "unexpected primary request", http.StatusBadRequest)
+			}
+		case "backup":
+			backupRequests.Add(1)
+			sseReply(w, map[string]any{"content": "child report from backup"}, "stop")
+		default:
+			t.Errorf("unexpected model %q", req.Model)
+			http.Error(w, "unexpected model", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:primary", ApprovalMode: "auto",
+		FallbackModels: []string{"openai:backup"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	result, err := s.Run(t.Context(), "subagent-fallback-fixture", "delegate", func(Event) error { return nil })
+	if err != nil || result.Status != Completed || result.Text != "parent done" {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if primaryRequests.Load() != 3 || backupRequests.Load() != 1 {
+		t.Fatalf("primary requests=%d backup requests=%d, want 3/1", primaryRequests.Load(), backupRequests.Load())
+	}
+}
+
+// capabilityOverrideModel lets a test keep the real OpenAI wire adapter while
+// presenting controlled modality capabilities to the failover router. That
+// combination is important here: a pure fake model would prove routing but not
+// the Responses JSON encoding, while the unmodified OpenAI adapter advertises
+// image support for both candidates.
+type capabilityOverrideModel struct {
+	model.Model
+	caps model.Capabilities
+}
+
+func (m capabilityOverrideModel) Capabilities() model.Capabilities { return m.caps }
+
+func TestResponsesFallbackReceivesReadFileImage(t *testing.T) {
+	// Use a real one-pixel PNG rather than only a magic prefix: the regression
+	// is about provider-visible image bytes, so the fixture itself should be a
+	// valid image even though the local HTTP server never parses it.
+	png, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workdir, "shot.png"), png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var primaryRequests, backupRequests atomic.Int32
+	bodies := make(chan []byte, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies <- body
+		var envelope struct {
+			Model string `json:"model"`
+		}
+		if r.URL.Path != "/responses" || json.Unmarshal(body, &envelope) != nil {
+			t.Error("invalid Responses fixture request")
+			http.Error(w, "invalid Responses fixture request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch envelope.Model {
+		case "primary":
+			if primaryRequests.Add(1) != 1 {
+				t.Error("text-only primary was called after the image entered the request")
+				http.Error(w, "unexpected primary request", http.StatusBadRequest)
+				return
+			}
+			// The first request contains no image, so the text-only primary may
+			// serve it. Its read_file call is what introduces the screenshot into
+			// the next request.
+			_, _ = io.WriteString(w, `
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"read-shot","name":"read_file"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"shot.png\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"read-shot","name":"read_file","arguments":"{\"path\":\"shot.png\"}"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"r1","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}
+
+`)
+		case "backup":
+			backupRequests.Add(1)
+			_, _ = io.WriteString(w, `
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","output_index":0,"delta":"image seen"}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"r2","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}
+
+`)
+		default:
+			t.Errorf("unexpected model %q", envelope.Model)
+			http.Error(w, "unexpected model", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	provider.Register("responsesfixture", func(_ func(string) string, modelName string) (model.Model, error) {
+		caps := model.Capabilities{Tools: true}
+		if modelName == "backup" {
+			caps.Images = true
+		}
+		return capabilityOverrideModel{Model: openai.New(openai.Config{
+			APIKey: "fixture", BaseURL: server.URL, Model: modelName, API: "responses",
+		}), caps: caps}, nil
+	})
+	t.Cleanup(func() { provider.Register("responsesfixture", nil) })
+
+	s, err := Open(Config{Workdir: workdir, ConfigDir: t.TempDir(), Model: "responsesfixture:primary", ApprovalMode: "auto",
+		FallbackModels: []string{"responsesfixture:backup"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	result, err := s.Run(t.Context(), "responses-image-fallback-fixture", "inspect shot.png", func(Event) error { return nil })
+	if err != nil || result.Status != Completed || result.Text != "image seen" {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if primaryRequests.Load() != 1 || backupRequests.Load() != 1 {
+		t.Fatalf("primary requests=%d backup requests=%d, want 1/1", primaryRequests.Load(), backupRequests.Load())
+	}
+
+	var backupBody []byte
+	for range 2 {
+		body := <-bodies
+		var envelope struct {
+			Model string `json:"model"`
+		}
+		if err := json.Unmarshal(body, &envelope); err != nil {
+			t.Fatal(err)
+		}
+		if envelope.Model == "backup" {
+			backupBody = body
+		}
+	}
+	output := responsesFunctionOutput(t, backupBody)
+	parts, ok := output.([]any)
+	if !ok {
+		t.Fatalf("Responses function output is not a media part list: %#v", output)
+	}
+	wantURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+	foundImage := false
+	for _, part := range parts {
+		partMap, _ := part.(map[string]any)
+		if partMap["type"] == "input_image" && partMap["image_url"] == wantURL {
+			foundImage = true
+		}
+	}
+	if !foundImage {
+		t.Fatalf("backup function output does not include the screenshot bytes: %s", backupBody)
+	}
+}
+
+// responsesFunctionOutput extracts the first function_call_output item from a
+// captured Responses request. The adapter emits function calls and their
+// outputs as sibling input items rather than ordinary chat messages, so the
+// assertion has to inspect this top-level item shape directly.
+func responsesFunctionOutput(t *testing.T, body []byte) any {
+	t.Helper()
+	var wire struct {
+		Input []map[string]any `json:"input"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range wire.Input {
+		if item["type"] == "function_call_output" {
+			return item["output"]
+		}
+	}
+	t.Fatalf("no function_call_output in request: %s", body)
+	return nil
+}
+
+func TestFallbackBackupReceivesAttachedImage(t *testing.T) {
+	text := fake.Step{Message: &schema.Message{Role: schema.RoleAssistant, StopReason: schema.StopEndTurn,
+		Content: []schema.Block{{Type: schema.BlockText, Text: "image inspected"}}}}
+	primary := fake.New(fake.Config{
+		Capabilities: model.Capabilities{Tools: true},
+		Steps:        []fake.Step{{Err: schema.Errorf(schema.CodeProviderUnavailable, "primary unavailable")}},
+	})
+	backup := fake.New(fake.Config{
+		Capabilities: model.Capabilities{Tools: true, Images: true},
+		Steps:        []fake.Step{text},
+	})
+	// Registering explicit fake providers keeps this integration test offline while
+	// still exercising the same provider:model parsing and failover-chain assembly
+	// used by the real CLI.
+	provider.Register("imageprimary", func(func(string) string, string) (model.Model, error) { return primary, nil })
+	provider.Register("imagebackup", func(func(string) string, string) (model.Model, error) { return backup, nil })
+	t.Cleanup(func() { provider.Register("imageprimary", nil); provider.Register("imagebackup", nil) })
+
+	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "imageprimary:main", ApprovalMode: "auto",
+		FallbackModels: []string{"imagebackup:backup"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	inner := s.(*session)
+	input := deep.UserMessages(schema.Message{Role: schema.RoleUser, Content: []schema.Block{
+		{Type: schema.BlockText, Text: "inspect the screenshot"},
+		{Type: schema.BlockImage, MediaType: "image/png", Data: []byte("png-bytes")},
+	}})
+	// Drive the durable agent directly rather than session.Run because Run only
+	// accepts text. This invocation carries the same multimodal user message shape
+	// produced by the interactive file-attachment path.
+	for ev, err := range inner.a.Stream(t.Context(), "fallback-image-fixture", input) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.Kind == agent.EventResult {
+			break
+		}
+	}
+	backupReqs := backup.Requests()
+	if len(backupReqs) != 1 {
+		t.Fatalf("backup requests=%d, want 1", len(backupReqs))
+	}
+	if len(primary.Requests()) != 0 {
+		t.Fatalf("text-only primary received %d requests, want capability skip before provider call", len(primary.Requests()))
+	}
+	if !requestHasImageData(backupReqs[0], "png-bytes") {
+		encoded, _ := json.Marshal(backupReqs[0].Messages)
+		t.Fatalf("backup request lost the attached image: %s", encoded)
+	}
+}
+
+// requestHasImageData checks nested blocks as well as top-level user content.
+// Tool results can carry images in their nested content, so a shallow assertion
+// would miss exactly the media shape this regression is meant to protect.
+func requestHasImageData(req *model.Request, data string) bool {
+	var walk func(blocks []schema.Block) bool
+	walk = func(blocks []schema.Block) bool {
+		for _, block := range blocks {
+			if block.Type == schema.BlockImage && string(block.Data) == data {
+				return true
+			}
+			if walk(block.Content) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, message := range req.Messages {
+		if walk(message.Content) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestFallbackModelReceivesContextFittedRequest(t *testing.T) {
+	large := strings.Repeat("x", 60_000) + "END_MARKER"
+	text := func(s string) fake.Step {
+		return fake.Step{Message: &schema.Message{Role: schema.RoleAssistant, StopReason: schema.StopEndTurn,
+			Content: []schema.Block{{Type: schema.BlockText, Text: s}}}}
+	}
+	primary := fake.New(fake.Config{
+		Capabilities: model.Capabilities{MaxContext: 16_000, Tools: true},
+		Steps: []fake.Step{
+			modelTool("write-large", "write_file", `{"path":"large.txt","content":`+strconv.Quote(large)+`}`),
+			text("first done"),
+			{Err: schema.Errorf(schema.CodeProviderUnavailable, "primary unavailable")},
+		},
+	})
+	backup := fake.New(fake.Config{Capabilities: model.Capabilities{Tools: true}, Steps: []fake.Step{text("backup done")}})
+	provider.Register("fitprimary", func(func(string) string, string) (model.Model, error) { return primary, nil })
+	provider.Register("fitbackup", func(func(string) string, string) (model.Model, error) { return backup, nil })
+	t.Cleanup(func() { provider.Register("fitprimary", nil); provider.Register("fitbackup", nil) })
+
+	s, err := Open(Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "fitprimary:main", ApprovalMode: "auto",
+		FallbackModels: []string{"fitbackup:backup"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if result, err := s.Run(t.Context(), "fallback-fit-fixture", "write the large file", func(Event) error { return nil }); err != nil || result.Status != Completed {
+		t.Fatalf("first run: %+v, %v", result, err)
+	}
+	if result, err := s.Run(t.Context(), "fallback-fit-fixture", "continue", func(Event) error { return nil }); err != nil || result.Status != Completed || result.Text != "backup done" {
+		t.Fatalf("fallback run: %+v, %v", result, err)
+	}
+
+	primaryReqs := primary.Requests()
+	backupReqs := backup.Requests()
+	if len(primaryReqs) != 3 || len(backupReqs) != 1 {
+		t.Fatalf("primary requests=%d backup requests=%d, want 3/1", len(primaryReqs), len(backupReqs))
+	}
+	encodedPrimary, err := json.Marshal(primaryReqs[2].Messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encodedPrimary, []byte("END_MARKER")) {
+		t.Fatal("test setup did not trigger context fitting on the primary request")
+	}
+	encodedBackup, err := json.Marshal(backupReqs[0].Messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encodedBackup, []byte("END_MARKER")) {
+		t.Fatal("backup received the original oversized history instead of the context-fitted request")
+	}
+	if !bytes.Contains(encodedBackup, []byte("truncated: the file has the full content")) {
+		t.Fatalf("backup request does not show the fitted write_file argument: %s", encodedBackup)
 	}
 }

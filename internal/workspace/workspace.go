@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Workspace identifies a task's checkout and its starting revision.
@@ -24,6 +25,17 @@ type Workspace struct {
 	Model        string `json:"model,omitempty"`
 	ApprovalMode string `json:"approval_mode,omitempty"`
 	Checkpoint   string `json:"checkpoint_id,omitempty"`
+	// Budget and fallback settings are launch-time product policy. They must
+	// live in the durable task record rather than only in the first CLI process:
+	// coder resume reconstructs the session in a new process and would otherwise
+	// silently continue with unlimited spend or without the configured backups.
+	// Duration is encoded by encoding/json as nanoseconds, exact but compact.
+	BudgetMaxTurns        int           `json:"budget_max_turns,omitempty"`
+	BudgetMaxInputTokens  int           `json:"budget_max_input_tokens,omitempty"`
+	BudgetMaxOutputTokens int           `json:"budget_max_output_tokens,omitempty"`
+	BudgetMaxDuration     time.Duration `json:"budget_max_duration_ns,omitempty"`
+	BudgetMaxCostUSD      float64       `json:"budget_max_cost_usd,omitempty"`
+	FallbackModels        []string      `json:"fallback_models,omitempty"`
 }
 
 func StateDir() (string, error) {

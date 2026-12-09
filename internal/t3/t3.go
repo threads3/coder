@@ -5,14 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"math"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/threads3/threads3/agent"
 	"github.com/threads3/threads3/deep"
 	"github.com/threads3/threads3/integrations/model/provider"
+	"github.com/threads3/threads3/model"
+	"github.com/threads3/threads3/model/router"
 	"github.com/threads3/threads3/policy"
 	"github.com/threads3/threads3/sandbox"
 	"github.com/threads3/threads3/schema"
@@ -21,10 +25,63 @@ import (
 	"github.com/threads3/threads3/x/code/tui"
 )
 
+// Budget is coder's serializable form of the framework's per-run budget.
+// Every zero field means unlimited. Duration is stored as time.Duration (and
+// therefore as nanoseconds in task JSON) so no precision is lost while the
+// value moves between the CLI, durable task record and resumed process.
+type Budget struct {
+	MaxTurns        int           `json:"max_turns,omitempty"`
+	MaxInputTokens  int           `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens int           `json:"max_output_tokens,omitempty"`
+	MaxDuration     time.Duration `json:"max_duration_ns,omitempty"`
+	MaxCostUSD      float64       `json:"max_cost_usd,omitempty"`
+}
+
+// validate rejects values that would make a budget silently meaningless. In
+// particular NaN is not a valid cost cap because every comparison involving it
+// is false, and infinities are not useful caps even though Go's flag parser can
+// spell them. Accepting either would look like an enabled cap while never
+// enforcing anything.
+func (b Budget) validate() error {
+	if b.MaxTurns < 0 || b.MaxInputTokens < 0 || b.MaxOutputTokens < 0 || b.MaxDuration < 0 {
+		return fmt.Errorf("budget limits must be non-negative")
+	}
+	if b.MaxCostUSD < 0 || math.IsNaN(b.MaxCostUSD) || math.IsInf(b.MaxCostUSD, 0) {
+		return fmt.Errorf("budget cost limit must be a non-negative number")
+	}
+	return nil
+}
+
+// framework converts the product setting to deep.BudgetConfig. The boolean is
+// false when every limit is zero, letting the adapter omit the middleware
+// entirely instead of installing a no-op wrapper in every model call chain.
+func (b Budget) framework() (deep.BudgetConfig, bool) {
+	cfg := deep.BudgetConfig{
+		MaxTurns:        b.MaxTurns,
+		MaxInputTokens:  b.MaxInputTokens,
+		MaxOutputTokens: b.MaxOutputTokens,
+		MaxDuration:     b.MaxDuration,
+		MaxCostUSD:      b.MaxCostUSD,
+	}
+	return cfg, cfg != (deep.BudgetConfig{})
+}
+
 type Config struct {
 	Workdir, ConfigDir, Model, ApprovalMode, GitCommonDir string
-	OnThreadChange                                        func(string) error
-	OnApprovalModeChange                                  func(string) error
+	// Budget applies to each top-level run. The framework's parent-thread
+	// accounting includes usage rolled up from synchronous sub-agent results,
+	// so delegation cannot bypass the configured turn, token, duration or cost
+	// caps. Budget is intentionally not installed inside each child as a second
+	// independent budget: the product semantics are one cap for the user's run.
+	Budget Budget
+	// FallbackModels are provider:model candidates tried in order after a
+	// fallbackable primary-model failure, before any stream output is emitted.
+	// They are composed into the concrete model object rather than installed as
+	// middleware: model-level failover preserves backup streaming deltas, and
+	// declarative sub-agents inheriting the main model receive the same chain.
+	FallbackModels       []string
+	OnThreadChange       func(string) error
+	OnApprovalModeChange func(string) error
 }
 
 type Event struct {
@@ -113,11 +170,23 @@ func ResolveModel(s string) (string, error) {
 	return spec.ProviderName + ":" + spec.Model, nil
 }
 
+// ValidateBudget reports whether b can be enforced honestly. It is exported
+// inside the module so CLI parsing can reject a bad cap before creating a
+// task worktree rather than only after the session adapter opens.
+func ValidateBudget(b Budget) error { return b.validate() }
+
 func Open(cfg Config) (Session, error) {
 	mode, err := code.ParseApprovalMode(cfg.ApprovalMode)
 	if err != nil {
 		return nil, err
 	}
+	if err := ValidateBudget(cfg.Budget); err != nil {
+		return nil, err
+	}
+	// Sessions rebuild agents when the interactive user changes the primary
+	// model. Copy caller-owned slices once so later mutation of the original
+	// CLI/eval configuration cannot retroactively change a running session.
+	cfg.FallbackModels = append([]string(nil), cfg.FallbackModels...)
 	s := &session{cfg: cfg, mode: mode}
 	if _, err := s.rebuild(cfg.Model); err != nil {
 		return nil, err
@@ -135,10 +204,51 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 		return nil, err
 	}
 	cfg := s.cfg
+	var middleware []agent.Middleware
+	if budget, enabled := cfg.Budget.framework(); enabled {
+		middleware = append(middleware, deep.Budget(budget))
+	}
+	if len(cfg.FallbackModels) != 0 {
+		chain := make([]model.Model, 0, len(cfg.FallbackModels)+1)
+		chain = append(chain, m)
+		for _, spec := range cfg.FallbackModels {
+			fallbackModel, err := provider.Open(spec)
+			if err != nil {
+				return nil, fmt.Errorf("open fallback model %q: %w", spec, err)
+			}
+			chain = append(chain, fallbackModel)
+		}
+		// router.Failover is deliberately a model wrapper, not deep.ModelFallback
+		// middleware. The wrapper sits inside the context pipeline, so every
+		// candidate receives the already fitted request, and its stream republishes
+		// backup deltas through the agent's ordinary model stream path. Middleware
+		// failover can only return a collected message after the fact, which loses
+		// terminal streaming and retries with the pre-fit conversation.
+		m = router.Failover(chain...)
+	}
 	// deep keeps apply_patch opt-in for embedders. coder enables it as its
 	// multi-file edit tool; the pinned threads3 version executes those patches
 	// with snapshot-based rollback when a backend operation fails.
 	fileTools := append(append([]string(nil), deep.FileTools...), deep.ToolApplyPatch)
+	deepOptions := []deep.Option{
+		deep.WithFileTools(fileTools...),
+		// The exploration specialist is part of coder's product workflow:
+		// broad repository reading should be isolated from the editing agent's
+		// shell/write capabilities. The framework enforces ReadOnly as a hard
+		// boundary; the prompt below only shapes how the child reports evidence.
+		deep.WithSubAgents(deep.SubAgent{
+			Name:         "explore",
+			Description:  "Read-only workspace exploration and evidence gathering",
+			SystemPrompt: explorationPrompt,
+			// An explicitly empty tool list is intentional: nil would inherit
+			// the parent's shell/process/web tools before ReadOnly filtered them.
+			// Workspace exploration should expose only the read-only filesystem
+			// tools plus deep's internal planning/context tools, not merely rely
+			// on policy denials after a broad parent tool set was inherited.
+			Tools:    []tool.Tool{},
+			ReadOnly: true,
+		}),
+	}
 	coding := code.Config{
 		Name: "coder", Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
 		Rules: []policy.Rule{
@@ -146,25 +256,8 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 			{Tool: "web_search", Decision: policy.DecisionDeny},
 		},
 		SystemPrompt: workflowPrompt,
-		DeepOptions: []deep.Option{
-			deep.WithFileTools(fileTools...),
-			// The exploration specialist is part of coder's product workflow:
-			// broad repository reading should be isolated from the editing agent's
-			// shell/write capabilities. The framework enforces ReadOnly as a hard
-			// boundary; the prompt below only shapes how the child reports evidence.
-			deep.WithSubAgents(deep.SubAgent{
-				Name:         "explore",
-				Description:  "Read-only workspace exploration and evidence gathering",
-				SystemPrompt: explorationPrompt,
-				// An explicitly empty tool list is intentional: nil would inherit
-				// the parent's shell/process/web tools before ReadOnly filtered them.
-				// Workspace exploration should expose only the read-only filesystem
-				// tools plus deep's internal planning/context tools, not merely rely
-				// on policy denials after a broad parent tool set was inherited.
-				Tools:    []tool.Tool{},
-				ReadOnly: true,
-			}),
-		},
+		Middleware:   middleware,
+		DeepOptions:  deepOptions,
 	}
 	env, err := code.Prepare(coding)
 	if err != nil {

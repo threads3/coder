@@ -40,6 +40,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	mode := flags.String("approve-mode", "ask", "approval mode: plan, ask, auto, or yolo")
 	output := flags.String("output", "text", "headless output format: text or jsonl")
 	inPlace := flags.Bool("in-place", false, "use the current Git checkout instead of a new worktree")
+	governance := addBudgetFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -64,6 +65,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
+	budget, fallbackModels, err := governance.config()
+	if err != nil {
+		return fail(err)
+	}
 	dir, err := os.Getwd()
 	if err != nil {
 		return fail(err)
@@ -82,6 +87,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	defer unlock()
 	w.Thread, w.Model, w.ApprovalMode = w.ID, resolvedModel, *mode
+	w.BudgetMaxTurns, w.BudgetMaxInputTokens, w.BudgetMaxOutputTokens = budget.MaxTurns, budget.MaxInputTokens, budget.MaxOutputTokens
+	w.BudgetMaxDuration, w.BudgetMaxCostUSD = budget.MaxDuration, budget.MaxCostUSD
+	w.FallbackModels = append([]string(nil), fallbackModels...)
 	w.Checkpoint, err = t3.CreateCheckpoint(ctx, w.Path)
 	if err != nil {
 		if ctx.Err() != nil {

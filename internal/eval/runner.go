@@ -22,11 +22,16 @@ import (
 // tests; production CLI code leaves them nil and receives the real git, agent
 // and Python harness implementations.
 type Options struct {
-	RunID          string
-	OutDir         string
-	RepoCacheDir   string
-	Model          string
-	ApprovalMode   string
+	RunID        string
+	OutDir       string
+	RepoCacheDir string
+	Model        string
+	ApprovalMode string
+	// Budget and FallbackModels carry the product's per-run governance into
+	// every benchmark case. They are part of Options rather than globals so
+	// independent eval invocations in one process cannot affect one another.
+	Budget         t3.Budget
+	FallbackModels []string
 	Python         string
 	Concurrency    int
 	HarnessWorkers int
@@ -309,10 +314,12 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	}
 
 	cfg := t3.Config{
-		Workdir:      workspace,
-		ConfigDir:    filepath.Join(caseDir, "threads3"),
-		Model:        opt.Model,
-		ApprovalMode: opt.ApprovalMode,
+		Workdir:        workspace,
+		ConfigDir:      filepath.Join(caseDir, "threads3"),
+		Model:          opt.Model,
+		ApprovalMode:   opt.ApprovalMode,
+		Budget:         opt.Budget,
+		FallbackModels: append([]string(nil), opt.FallbackModels...),
 	}
 	thread := "eval-" + c.InstanceID
 	result, recovery, err := runAgentWithRecovery(ctx, cfg, thread, c, index, opt, emit)

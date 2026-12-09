@@ -68,5 +68,16 @@ func manageTask(ctx context.Context, args []string, stdout io.Writer) error {
 
 func taskConfig(state string, w workspace.Workspace) t3.Config {
 	return t3.Config{Workdir: w.Path, ConfigDir: filepath.Join(state, "threads3"), Model: w.Model,
-		ApprovalMode: w.ApprovalMode, GitCommonDir: w.GitCommonDir}
+		ApprovalMode: w.ApprovalMode, GitCommonDir: w.GitCommonDir,
+		Budget: t3.Budget{
+			MaxTurns:        w.BudgetMaxTurns,
+			MaxInputTokens:  w.BudgetMaxInputTokens,
+			MaxOutputTokens: w.BudgetMaxOutputTokens,
+			MaxDuration:     w.BudgetMaxDuration,
+			MaxCostUSD:      w.BudgetMaxCostUSD,
+		},
+		// Copy the task-owned slice into every reconstructed adapter config. The
+		// adapter also copies it, but keeping this boundary clean prevents a
+		// resumed process from sharing mutable backing arrays across workspaces.
+		FallbackModels: append([]string(nil), w.FallbackModels...)}
 }

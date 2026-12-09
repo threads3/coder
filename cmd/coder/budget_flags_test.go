@@ -1,0 +1,73 @@
+package main
+
+import (
+	"flag"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/workspace"
+)
+
+func TestBudgetFlagsConfigCanonicalizesGovernance(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "fixture")
+	flags := flag.NewFlagSet("test", flag.ContinueOnError)
+	governance := addBudgetFlags(flags)
+	if err := flags.Parse([]string{
+		"--max-turns", "3", "--max-input-tokens", "1000", "--max-output-tokens", "200",
+		"--max-duration", "90s", "--max-cost-usd", "0.25",
+		"--fallback-model", "openai:gpt-5", "--fallback-model", "openai:gpt-5-nano",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	budget, fallbacks, err := governance.config()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBudget := t3.Budget{MaxTurns: 3, MaxInputTokens: 1000, MaxOutputTokens: 200, MaxDuration: 90 * time.Second, MaxCostUSD: 0.25}
+	if budget != wantBudget {
+		t.Fatalf("budget %+v, want %+v", budget, wantBudget)
+	}
+	if !reflect.DeepEqual(fallbacks, []string{"openai:gpt-5", "openai:gpt-5-nano"}) {
+		t.Fatalf("fallbacks %v", fallbacks)
+	}
+}
+
+func TestBudgetFlagsRejectNegativeLimit(t *testing.T) {
+	flags := flag.NewFlagSet("test", flag.ContinueOnError)
+	governance := addBudgetFlags(flags)
+	if err := flags.Parse([]string{"--max-turns", "-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := governance.config(); err == nil {
+		t.Fatal("negative budget limit accepted")
+	}
+}
+
+func TestTaskConfigPreservesGovernance(t *testing.T) {
+	w := workspace.Workspace{
+		Path: "worktree", Model: "openai:primary", ApprovalMode: "auto",
+		BudgetMaxTurns:        4,
+		BudgetMaxInputTokens:  1000,
+		BudgetMaxOutputTokens: 200,
+		BudgetMaxDuration:     time.Minute,
+		BudgetMaxCostUSD:      0.5,
+		FallbackModels:        []string{"openai:backup"},
+	}
+	cfg := taskConfig(t.TempDir(), w)
+	wantBudget := t3.Budget{MaxTurns: 4, MaxInputTokens: 1000, MaxOutputTokens: 200, MaxDuration: time.Minute, MaxCostUSD: 0.5}
+	if cfg.Budget != wantBudget {
+		t.Fatalf("budget %+v, want %+v", cfg.Budget, wantBudget)
+	}
+	if !reflect.DeepEqual(cfg.FallbackModels, w.FallbackModels) {
+		t.Fatalf("fallbacks %v", cfg.FallbackModels)
+	}
+	// The task record remains the owner of its slice. A caller mutating the
+	// reconstructed adapter config must not rewrite the workspace record that a
+	// later resume in the same process may still use.
+	cfg.FallbackModels[0] = "openai:mutated"
+	if w.FallbackModels[0] != "openai:backup" {
+		t.Fatalf("task fallback mutated to %q", w.FallbackModels[0])
+	}
+}

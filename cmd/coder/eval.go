@@ -36,6 +36,7 @@ func evalCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	recoveryEvery := flags.Int("recovery-every", 10, "inject a recovery probe into every Nth case; 0 disables")
 	python := flags.String("python", "python3", "Python executable with the swebench package installed")
 	runID := flags.String("run-id", "", "SWE-bench harness run id (default: generated)")
+	governance := addBudgetFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -50,6 +51,10 @@ func evalCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		return fail(err)
 	}
 	resolvedModel, err := t3.ResolveModel(*model)
+	if err != nil {
+		return fail(err)
+	}
+	budget, fallbackModels, err := governance.config()
 	if err != nil {
 		return fail(err)
 	}
@@ -88,6 +93,8 @@ func evalCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		RepoCacheDir:   cache,
 		Model:          resolvedModel,
 		ApprovalMode:   *mode,
+		Budget:         budget,
+		FallbackModels: append([]string(nil), fallbackModels...),
 		Python:         *python,
 		Concurrency:    *concurrency,
 		HarnessWorkers: *harnessWorkers,
