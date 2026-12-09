@@ -121,6 +121,9 @@ func shellStructure(input string) string {
 	// wordStart approximates the shell lexical position in which # begins a
 	// comment: the start of a word after whitespace or a command operator. A #
 	// inside an ordinary word, as in echo foo#bar, is argument text instead.
+	// Closing parentheses are deliberately not word separators here: this scanner
+	// cannot distinguish a subshell operator from the end of $(...) in the middle
+	// of a word, and treating the latter as a separator would invent a comment.
 	wordStart := true
 	for _, r := range input {
 		if inComment {
@@ -182,7 +185,7 @@ func shellStructure(input string) string {
 			wordStart = false
 		default:
 			out.WriteRune(r)
-			wordStart = r == ' ' || r == '\t' || r == '\r' || r == '\n' || r == ';' || r == '&' || r == '|' || r == '(' || r == ')'
+			wordStart = r == ' ' || r == '\t' || r == '\r' || r == '\n' || r == ';' || r == '&' || r == '|' || r == '('
 		}
 	}
 	if escaped {
