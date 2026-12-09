@@ -27,6 +27,15 @@ type modelRequest struct {
 		Role    string          `json:"role"`
 		Content json.RawMessage `json:"content"`
 	} `json:"messages"`
+	// The OpenAI chat wire format nests each tool declaration under "function".
+	// Tests decode only the name because capability assertions must answer the
+	// product-level question "what could this agent call?" without depending on
+	// incidental schema formatting.
+	Tools []struct {
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	} `json:"tools"`
 }
 
 func interactiveFixture(t *testing.T, handle func(http.ResponseWriter, *http.Request, modelRequest)) *session {

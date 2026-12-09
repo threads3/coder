@@ -16,6 +16,7 @@ import (
 	"github.com/threads3/threads3/policy"
 	"github.com/threads3/threads3/sandbox"
 	"github.com/threads3/threads3/schema"
+	"github.com/threads3/threads3/tool"
 	"github.com/threads3/threads3/x/code"
 	"github.com/threads3/threads3/x/code/tui"
 )
@@ -145,7 +146,25 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 			{Tool: "web_search", Decision: policy.DecisionDeny},
 		},
 		SystemPrompt: workflowPrompt,
-		DeepOptions:  []deep.Option{deep.WithFileTools(fileTools...)},
+		DeepOptions: []deep.Option{
+			deep.WithFileTools(fileTools...),
+			// The exploration specialist is part of coder's product workflow:
+			// broad repository reading should be isolated from the editing agent's
+			// shell/write capabilities. The framework enforces ReadOnly as a hard
+			// boundary; the prompt below only shapes how the child reports evidence.
+			deep.WithSubAgents(deep.SubAgent{
+				Name:         "explore",
+				Description:  "Read-only workspace exploration and evidence gathering",
+				SystemPrompt: explorationPrompt,
+				// An explicitly empty tool list is intentional: nil would inherit
+				// the parent's shell/process/web tools before ReadOnly filtered them.
+				// Workspace exploration should expose only the read-only filesystem
+				// tools plus deep's internal planning/context tools, not merely rely
+				// on policy denials after a broad parent tool set was inherited.
+				Tools:    []tool.Tool{},
+				ReadOnly: true,
+			}),
+		},
 	}
 	env, err := code.Prepare(coding)
 	if err != nil {
