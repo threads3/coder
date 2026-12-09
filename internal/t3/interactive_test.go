@@ -207,8 +207,12 @@ func TestInteractiveModelSetter(t *testing.T) {
 	m, cmd := submitInteractive(testInteractiveModel(t, s, "fixture"), "Start the conversation")
 	m = drainInteractive(t, m, cmd)
 	m, _ = submitInteractive(m, "/help")
-	if help := m.View().Content; !strings.Contains(help, "/model [spec]") || !strings.Contains(help, "/approve-mode [plan|ask|auto|yolo]") {
+	help := m.View().Content
+	if !strings.Contains(help, "/model [spec]") || !strings.Contains(help, "/approve-mode [plan|ask|auto|yolo]") || !strings.Contains(help, "shift/alt+enter") {
 		t.Errorf("incorrect slash command help: %q", help)
+	}
+	if strings.Contains(help, "extension commands:") {
+		t.Errorf("framework help rendered instead of coder help override: %q", help)
 	}
 	m, _ = submitInteractive(m, "/model does-not-exist:invalid")
 	m, _ = submitInteractive(m, "/model openai:replacement")
