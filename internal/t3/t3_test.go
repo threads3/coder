@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/threads3/threads3/integrations/model/fake"
 	"github.com/threads3/threads3/sandbox"
@@ -214,6 +215,85 @@ func TestBackgroundProcessLifecycle(t *testing.T) {
 		if !seen[name] {
 			t.Fatalf("missing %s tool event: %+v", name, events)
 		}
+	}
+}
+
+func TestRebuildKeepsBackgroundProcess(t *testing.T) {
+	if !sandbox.Default().Available() {
+		t.Skip("exec sandbox unavailable")
+	}
+
+	// The first agent starts a supervised background process and then finishes
+	// its turn. No request is needed from the replacement model: the regression
+	// being exercised happens during rebuild itself, when coder constructs the
+	// replacement x/code agent and closes the agent that originally started the
+	// process.
+	var requests atomic.Int32
+	s := interactiveFixtureMode(t, "auto", func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		switch requests.Add(1) {
+		case 1:
+			sseTool(w, "bash-start", "bash", `{"command":"printf 'ready\\n'; sleep 30","run_in_background":true}`)
+		case 2:
+			sseReply(w, map[string]any{"content": "Background process started."}, "stop")
+		default:
+			t.Error("unexpected extra model request")
+			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
+		}
+	})
+	result, err := s.Run(t.Context(), "rebuild-process-fixture", "Start a background process", func(Event) error { return nil })
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+
+	// The process lease is the user-visible lifecycle contract. Reading it is
+	// more precise than probing a pid: even if the exact child timing changes,
+	// the framework must keep the lease running across a rebuild and must move it
+	// to killed only when the final owning agent closes.
+	processDir := filepath.Join(s.a.Env.SessionDir, "processes")
+	matches, err := filepath.Glob(filepath.Join(processDir, "proc_*.json"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("process leases %v, %v", matches, err)
+	}
+	readStatus := func() string {
+		data, err := os.ReadFile(matches[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta struct {
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal(data, &meta); err != nil {
+			t.Fatal(err)
+		}
+		return meta.Status
+	}
+	if status := readStatus(); status != "running" {
+		t.Fatalf("initial process lease status %q", status)
+	}
+
+	// rebuild is the same code path used by interactive /model. It deliberately
+	// constructs the replacement before closing the old agent; the pinned
+	// framework uses that overlap to hand the shared process manager from the
+	// old x/code agent to the new one without killing supervised work.
+	if _, err := s.rebuild("openai:replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if status := readStatus(); status != "running" {
+		t.Fatalf("process lease status after rebuild %q", status)
+	}
+
+	// The final close still owns cleanup. This assertion prevents the handoff
+	// fix from becoming a leak: once no replacement agent remains, closing the
+	// session must terminate the process group and publish the terminal state.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && readStatus() != "killed" {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if status := readStatus(); status != "killed" {
+		t.Fatalf("process lease status after final close %q", status)
 	}
 }
 
