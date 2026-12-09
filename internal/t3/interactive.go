@@ -4,18 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/threads3/threads3/log"
-	"github.com/threads3/threads3/x/code"
 	"github.com/threads3/threads3/x/code/tui"
-)
-
-const (
-	helpCommand = "coder-help"
-	statusStart = "\n\x1b[7m "
-	editorStart = "\n> "
 )
 
 type terminal struct {
@@ -59,9 +51,13 @@ func (s *session) interactiveModel(ctx context.Context, thread string) (tea.Mode
 			}
 		}
 	}
+	// The framework lets host commands replace same-named built-ins. Registering
+	// help directly keeps product-specific help authoritative without scraping
+	// the rendered editor or rewriting the user's draft before submission.
 	cfg.Commands = map[string]func(string) string{
-		helpCommand: func(string) string {
-			return "/model [spec] /compact /cost /approve-mode [plan|ask|auto|yolo] /undo /tree /fork [id]"
+		"help": func(string) string {
+			return "/model [spec] /compact /cost /approve-mode [plan|ask|auto|yolo] /undo /tree /fork [id]\n" +
+				"editing: arrows/ctrl+a/e/u/k/w edit text; shift/alt+enter inserts a newline; pgup/pgdn or mouse wheel scrolls output"
 		},
 	}
 	t.Model = tui.New(cfg)
@@ -96,8 +92,6 @@ func (t *terminal) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return t, tea.Quit
 		case t.quitting:
 			return t, nil
-		case key.Code == tea.KeyEnter:
-			t.routeHelp()
 		}
 	}
 	event, fromTurn := msg.(turnEvent)
@@ -125,48 +119,4 @@ func (t *terminal) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return t, nil
-}
-
-func (t *terminal) routeHelp() {
-	// The pinned TUI doesn't expose the draft or override its built-in help.
-	// Read only the editor and route /help through its extension dispatcher.
-	content := t.Model.View().Content
-	_, end, ok := statusBounds(content)
-	if !ok {
-		return
-	}
-	draft := content[end+len(editorStart):]
-	cmd, ok := code.ParseCommand(draft)
-	if !ok || cmd.Name != "help" {
-		return
-	}
-	for range draft {
-		t.Model, _ = t.Model.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
-	}
-	t.Model, _ = t.Model.Update(tea.KeyPressMsg{Text: "/" + helpCommand})
-}
-
-func (t *terminal) View() tea.View {
-	view := t.Model.View()
-	if t.cancelledTurn {
-		if start, end, ok := statusBounds(view.Content); ok {
-			view.Content = view.Content[:start] + statusStart + "cancelled \x1b[m" + view.Content[end:]
-		}
-	}
-	return view
-}
-
-func statusBounds(content string) (start, end int, ok bool) {
-	// x/code/tui renders the reversed status line immediately before its editor.
-	start = strings.LastIndex(content, statusStart)
-	if start < 0 {
-		return 0, 0, false
-	}
-	offset := start + len(statusStart)
-	n := strings.IndexByte(content[offset:], '\n')
-	if n < 0 {
-		return 0, 0, false
-	}
-	end = offset + n
-	return start, end, strings.HasPrefix(content[end:], editorStart)
 }
