@@ -322,7 +322,13 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	report.CostUSD, report.CostKnown = estimateCost(opt.Model, result.Usage)
 	report.TestEvidence = AnalyzeTestEvidence(result.ToolCalls, result.Text)
 
-	patch, files, patchErr := ExtractPatch(ctx, workspace, c.BaseCommit)
+	// Operator cancellation must stop model work, but it must not discard the
+	// audit artifact that the already-completed work produced. Extraction uses a
+	// short independent deadline so a canceled benchmark still serializes the
+	// final diff instead of deleting the checkout before anyone can inspect it.
+	extractCtx, stopExtraction := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	patch, files, patchErr := ExtractPatch(extractCtx, workspace, c.BaseCommit)
+	stopExtraction()
 	if patchErr != nil {
 		report.Error = joinMessage(report.Error, "extract patch: "+patchErr.Error())
 	} else {

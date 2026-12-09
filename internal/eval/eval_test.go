@@ -204,6 +204,36 @@ func TestRunOfflineInjectsRecoveryAndWritesArtifacts(t *testing.T) {
 	}
 }
 
+func TestRunCaseExtractsPatchAfterOperatorCancellation(t *testing.T) {
+	source, base := createSourceRepo(t)
+	out := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "x", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
+	var session *cancelingSession
+	openSession := func(cfg t3.Config) (t3.Session, error) {
+		session = &cancelingSession{cancel: cancel, workdir: cfg.Workdir}
+		return session, nil
+	}
+	report := runCase(ctx, c, 0, Options{
+		OutDir:          out,
+		RepoCacheDir:    filepath.Join(t.TempDir(), "cache"),
+		OpenSession:     openSession,
+		PrepareCheckout: prepareGitCheckout,
+		RecoveryEvery:   -1,
+	})
+	if report.PatchPath == "" {
+		t.Fatalf("cancellation discarded the patch artifact: %+v", report)
+	}
+	patchBytes, err := os.ReadFile(filepath.Join(out, report.PatchPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(patchBytes), "fixed") {
+		t.Fatalf("extracted patch missing canceled-run edit:\n%s", patchBytes)
+	}
+}
+
 func TestGradeMergesOfficialHarnessResults(t *testing.T) {
 	out := t.TempDir()
 	python := filepath.Join(out, "fake-python")
@@ -267,6 +297,38 @@ JSON
 		t.Fatal("empty harness log path")
 	}
 }
+
+// cancelingSession simulates an operator interrupting a run after a real
+// workspace mutation. The artifact extraction path must still be able to use
+// Git after the model invocation context has been canceled.
+type cancelingSession struct {
+	cancel  context.CancelFunc
+	workdir string
+}
+
+func (s *cancelingSession) Run(ctx context.Context, thread, prompt string, emit func(t3.Event) error) (t3.Result, error) {
+	if err := os.WriteFile(filepath.Join(s.workdir, "pkg", "fix.py"), []byte("fixed\n"), 0o644); err != nil {
+		return t3.Result{}, err
+	}
+	s.cancel()
+	return t3.Result{}, ctx.Err()
+}
+
+func (s *cancelingSession) Continue(context.Context, string, func(t3.Event) error) (t3.Result, error) {
+	return t3.Result{}, errors.New("continue is outside this fake")
+}
+
+func (s *cancelingSession) InputReady(context.Context, string) (bool, error) { return true, nil }
+
+func (s *cancelingSession) Resume(context.Context, string, string, func(t3.Event) error) (t3.Result, error) {
+	return t3.Result{}, errors.New("resume is outside this fake")
+}
+
+func (s *cancelingSession) Interactive(context.Context, string) error {
+	return errors.New("interactive mode is outside this fake")
+}
+
+func (s *cancelingSession) Close() error { return nil }
 
 // fakeSessionFactory emulates the two process boundaries involved in a
 // recovery probe. The first opened session writes and is canceled by the
