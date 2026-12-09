@@ -259,10 +259,22 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 		report.Error = err.Error()
 		return report
 	}
+	if _, err := os.Stat(workspace); err == nil {
+		// Never clone over or clean a checkout that already exists. It may be a
+		// retained operator workspace containing uncommitted inspection edits;
+		// preparation failure must not turn into destructive cleanup.
+		report.Error = "workspace already exists; choose a fresh output directory or remove it explicitly"
+		return report
+	} else if !errors.Is(err, os.ErrNotExist) {
+		report.Error = "inspect workspace: " + err.Error()
+		return report
+	}
 	if !opt.KeepWorkspaces {
 		// The patch and event stream are the durable review artifacts. Deleting the
 		// checkout by default avoids multiplying already large SWE-bench repository
-		// mirrors by fifty independent full working trees.
+		// mirrors by fifty independent full working trees. This cleanup is safe only
+		// because the existence check above proves the workspace was created by this
+		// run rather than retained by an earlier one.
 		defer os.RemoveAll(workspace)
 	}
 	if err := opt.PrepareCheckout(ctx, c, workspace, opt.RepoCacheDir); err != nil {

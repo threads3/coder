@@ -374,6 +374,32 @@ func runGitTest(t *testing.T, dir string, args ...string) string {
 	return string(out)
 }
 
+func TestRunCaseDoesNotDeletePreexistingRetainedWorkspace(t *testing.T) {
+	out := t.TempDir()
+	instance := "example__project-1"
+	workspace := filepath.Join(out, "cases", instance, "workspace")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(workspace, "operator-edit.txt")
+	if err := os.WriteFile(sentinel, []byte("keep me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := Case{InstanceID: instance, Repo: "example/project", BaseCommit: "base", ProblemStatement: "x", Patch: "diff --git a/x b/x\n"}
+	report := runCase(context.Background(), c, 0, Options{
+		OutDir: out,
+		PrepareCheckout: func(context.Context, Case, string, string) error {
+			return errors.New("destination already exists")
+		},
+	})
+	if report.Error == "" {
+		t.Fatalf("expected checkout preparation error: %+v", report)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("preexisting retained workspace was deleted: %v", err)
+	}
+}
+
 func TestPrepareGitCheckoutRejectsUnsafeRepoName(t *testing.T) {
 	c := Case{InstanceID: "unsafe", Repo: "../project", BaseCommit: "x", ProblemStatement: "x", Patch: "diff --git a/x b/x\n"}
 	err := prepareGitCheckout(t.Context(), c, filepath.Join(t.TempDir(), "checkout"), filepath.Join(t.TempDir(), "cache"))
