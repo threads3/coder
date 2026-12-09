@@ -226,6 +226,25 @@ func TestRunOfflineInjectsRecoveryAndWritesArtifacts(t *testing.T) {
 	}
 }
 
+func TestNoGradeDoesNotRequirePython(t *testing.T) {
+	source, base := createSourceRepo(t)
+	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "x", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
+	factory := &fakeSessionFactory{runs: map[string]int{}}
+	_, err := Run(context.Background(), []Case{c}, Options{
+		OutDir:        filepath.Join(t.TempDir(), "out"),
+		RepoCacheDir:  filepath.Join(t.TempDir(), "cache"),
+		Model:         "openai:gpt-5",
+		ApprovalMode:  "auto",
+		Python:        filepath.Join(t.TempDir(), "missing-python"),
+		Grade:         false,
+		RecoveryEvery: -1,
+		OpenSession:   factory.open,
+	})
+	if err != nil {
+		t.Fatalf("ungraded run should not require Python: %v", err)
+	}
+}
+
 func TestRecoveryEveryTenDoesNotProbeFirstCase(t *testing.T) {
 	source, base := createSourceRepo(t)
 	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "x", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}

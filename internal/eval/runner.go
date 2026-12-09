@@ -186,16 +186,18 @@ func Run(ctx context.Context, cases []Case, opt Options) (Summary, error) {
 	if err := os.MkdirAll(opt.OutDir, 0o755); err != nil {
 		return Summary{}, err
 	}
-	// Resolve the interpreter before any harness child process changes its
-	// working directory. A relative executable such as .venv/bin/python is
-	// meaningful only in the caller's current directory; without this
-	// normalization preflight succeeds and the later grading child cannot start.
-	resolvedPython, err := resolvePythonPath(opt.Python)
-	if err != nil {
-		return Summary{}, fmt.Errorf("resolve Python interpreter: %w", err)
-	}
-	opt.Python = resolvedPython
 	if opt.Grade {
+		// Resolve the interpreter before any harness child process changes its
+		// working directory. A relative executable such as .venv/bin/python is
+		// meaningful only in the caller's current directory; without this
+		// normalization preflight succeeds and the later grading child cannot start.
+		// This belongs inside the grading branch so --no-grade remains usable on
+		// machines that do not have the SWE-bench Python environment at all.
+		resolvedPython, err := resolvePythonPath(opt.Python)
+		if err != nil {
+			return Summary{}, fmt.Errorf("resolve Python interpreter: %w", err)
+		}
+		opt.Python = resolvedPython
 		if err := checkHarness(ctx, opt.Python); err != nil {
 			return Summary{}, fmt.Errorf("SWE-bench harness preflight failed; rerun with --no-grade only if Docker grading is intentionally skipped: %w", err)
 		}
