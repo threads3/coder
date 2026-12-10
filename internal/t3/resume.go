@@ -90,7 +90,18 @@ func (s *session) Resume(ctx context.Context, thread, raw string, emit func(Even
 			}
 		}
 		if len(turnLimits) != 0 {
-			return Result{Status: NeedsApproval, Reason: "turn_limit"}, nil
+			result := Result{Status: NeedsApproval, Reason: "turn_limit"}
+			if len(turnLimits) == 1 {
+				for key, prompt := range turnLimits {
+					// Callers need the exact durable key to answer the checkpoint.
+					// The framework normally exposes one turn-limit await at a time;
+					// an impossible multi-key state is still reported as needing a
+					// decision, but no single key is guessed for it.
+					result.TurnLimitKey = key
+					result.MaxTurns = prompt.MaxTurns
+				}
+			}
+			return result, nil
 		}
 		return Result{Status: NeedsApproval}, nil
 	}
