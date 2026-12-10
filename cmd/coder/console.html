@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>coder console</title>
+  <link rel="stylesheet" href="./console.css">
+  <script src="./console.js" defer></script>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>coder console</h1>
+      <p>Single-operator service console. Data access uses the operator bearer token; static assets contain no task data.</p>
+    </div>
+    <div class="header-actions">
+      <button id="refreshButton" type="button">Refresh</button>
+      <button id="scanButton" type="button">Scan tasks</button>
+    </div>
+  </header>
+
+  <section class="card" id="tokenCard">
+    <h2>Operator token</h2>
+    <p class="muted">Paste the token from the service token file. It is kept only in this tab's session storage and is sent as an Authorization header to this loopback service.</p>
+    <div class="row">
+      <input id="tokenInput" type="password" autocomplete="off" placeholder="operator bearer token">
+      <button id="saveTokenButton" type="button">Use token</button>
+      <button id="clearTokenButton" type="button" class="secondary">Clear</button>
+    </div>
+  </section>
+
+  <div id="message" role="status"></div>
+
+  <section class="card">
+    <h2>Intake</h2>
+    <form id="intakeForm">
+      <label>Repository absolute path <input name="repo" placeholder="/absolute/path/to/repo" required></label>
+      <label>Prompt <textarea name="prompt" rows="3" placeholder="Describe the task"></textarea></label>
+      <label>Issue URL <input name="issue_url" placeholder="https://github.com/owner/repo/issues/123"></label>
+      <div class="grid-two">
+        <label>Model <input name="model" placeholder="service default"></label>
+        <label>Approval mode
+          <select name="approval_mode">
+            <option value="">service default</option>
+            <option value="plan">plan</option>
+            <option value="ask">ask</option>
+            <option value="auto">auto</option>
+            <option value="yolo">yolo</option>
+          </select>
+        </label>
+      </div>
+      <button type="submit">Create and queue task</button>
+    </form>
+    <pre id="intakeResult" class="output hidden"></pre>
+  </section>
+
+  <main class="layout">
+    <section class="card tasks-card">
+      <h2>Tasks</h2>
+      <div id="taskWarnings"></div>
+      <table>
+        <thead><tr><th>Task</th><th>Status</th><th>Issue / model</th><th>Registered</th></tr></thead>
+        <tbody id="taskRows"></tbody>
+      </table>
+    </section>
+
+    <section class="card detail-card" id="detailCard">
+      <h2>Task detail</h2>
+      <div id="detailEmpty" class="empty">Select a task.</div>
+      <div id="detailContent" class="hidden">
+        <dl id="detailMeta"></dl>
+        <h3>Pending approvals</h3>
+        <p class="muted small">Read-only in console v0; answer approvals with the CLI/TUI.</p>
+        <div id="pendingList"></div>
+        <h3>Artifacts</h3>
+        <div id="artifactSummary"></div>
+        <div class="row">
+          <button id="loadPatchButton" type="button" class="secondary">patch.diff</button>
+          <button id="loadPatchMetaButton" type="button" class="secondary">patch.json</button>
+          <button id="loadEvidenceButton" type="button" class="secondary">evidence.json</button>
+        </div>
+        <pre id="artifactView" class="output"></pre>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

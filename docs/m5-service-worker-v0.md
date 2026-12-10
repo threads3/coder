@@ -2,9 +2,9 @@
 
 ## 目标
 
-北极星要求 coder 的运行可以安全暂停、恢复、审查和撤销。M5 的第一步不是直接做 Web 控制台，而是证明并固定服务化执行边界：多个 coding workspace 可以由一个 `x/serve` worker 服务执行，同时 REST 线程投影、审批恢复和 coding agent 的真实执行写入同一份 durable thread log。
+北极星要求 coder 的运行可以安全暂停、恢复、审查和撤销。M5 的服务化切片先固定执行边界：多个 coding workspace 可以由一个 `x/serve` worker 服务执行，同时 REST 线程投影、审批恢复和 coding agent 的真实执行写入同一份 durable thread log；随后在同一边界上增加动态注册、显式 intake 和单 operator Web 控制台 v0。
 
-本切片实现：
+当前实现：
 
 - 新增 `coder serve`，在 loopback 地址提供 threads3 原生 REST/SSE 内核和 coder 产品级任务控制 API。
 - 新启动任务记录在共享 SQLite thread store 中；`coder resume`、`coder task revise` 和 service worker 可以使用同一份会话日志。
@@ -15,12 +15,13 @@
 - 服务要求本地 operator bearer token；token 只写入 `operator-token` 文件，不打印到终端。
 - 支持显式动态注册：`POST /coder/v1/tasks/scan` 扫描启动后由 CLI 创建的任务并注册为 workspace agent，无需重启 service。
 - 支持显式任务 intake：`POST /coder/v1/tasks/intake` 输入绝对 repo 路径和 prompt/issue URL，创建 workspace、持久化与 CLI 相同的启动快照、动态注册 agent，并把首个 prompt 放入 durable SQL queue。
+- 新增 `/coder/console/` 单 operator Web 控制台 v0：任务列表/scan/intake、线程状态、只读审批视图和 patch/evidence artifact 查看全部通过认证 API 完成。
 
 ## 明确非目标
 
 v0 仍不是完整托管 worker 池：
 
-- 不自动轮询或接收 GitHub issue；intake 必须是一次显式 authenticated API 调用。后续控制台应使用这组 API，而不是绕过 durable log。
+- 不自动轮询或接收 GitHub issue；intake 必须是一次显式 authenticated API 调用。控制台也只能使用这组 API 和 x/serve REST/SSE，不能绕过 durable log。
 - 只支持单宿主 SQLite/loopback。多机 worker 调度、TLS/OIDC、多租户 quota 和远程 sandbox 是后续切片。
 - 服务启动后创建的**已有任务之外的旧 JSONL 会话不会迁移**。`workspace.json` 空 `session_backend` 表示 legacy per-project JSONL；新任务写入 `session_backend: shared-sql`。legacy workspace 仍可被 service 用于新 thread，但旧 thread 不会出现在 SQL store 中。
 - 动态扫描是显式操作而不是后台 watcher；service 不会自动把磁盘上新出现的任务注册成可执行 agent。
@@ -72,7 +73,19 @@ operator token 默认是：
 
 service worker 在每次 invocation、审批 resume 或 outcome-unknown reconcile 到达终态时，仍在 workspace 锁内为 issue 任务生成 `patch.diff`/`patch.json` 并合并 `evidence.json`。证据从共享 durable thread log 重建 committed tool-use/tool-result（包括 `/task/`、`/async/` 子线程），并用 artifact 中持久化的 thread cursor 精确限定“上次成功写入证据之后”的新消息；因此审批前后的证据不会互相伪装成新结果，进程重启或 reconcile 也不会丢失已提交但尚未写 artifact 的消息。operator 另建的 REST thread 不会混入 issue 证据。operator 取消运行时，artifact 提取使用有上限的取消独立上下文。artifact 写入失败不会把已经完成的模型运行改写为队列失败，而是追加到任务目录的 `artifact-errors.jsonl`；`coder task evidence` 在 evidence 缺失时会指出该诊断文件。
 
-两个产品端点与 `/v1` 使用同一个 operator bearer token，但在产品 mux 层独立验证。这样即使未来调整 x/serve 适配器路由，也不会意外出现未认证的任务创建入口。v0 不做自动 issue polling、批量 intake、Web UI 或多租户身份映射。
+scan/intake 两个写端点和控制台读端点都与 `/v1` 使用同一个 operator bearer token，但在产品 mux 层独立验证。这样即使未来调整 x/serve 适配器路由，也不会意外出现未认证的任务创建入口。v0 不做自动 issue polling、批量 intake、流式控制台 transcript 或多租户身份映射。
+
+## Web 控制台 v0
+
+`GET /coder/console/` 提供嵌入在 coder 二进制中的静态控制台。HTML/JS/CSS 不携带任何任务数据，因此可以在 loopback 上无认证返回；所有数据请求仍由浏览器显式携带 operator bearer token 访问 `/coder/v1` 或 `/v1`。页面把 token 保存在当前标签页的 session storage，不写入 localStorage；静态资源带严格 CSP、`nosniff` 和 `no-store`。这不是多租户浏览器认证设计，只是单 operator loopback v0。
+
+新增产品 API：
+
+- `GET /coder/v1/tasks`：列出 durable task record、注册状态和扫描警告；不为列表强行验证每个 live Git checkout，避免一个坏 worktree 隐藏其他任务。
+- `GET /coder/v1/tasks/{id}`：返回单个任务元数据和 patch/evidence/artifact-error 摘要。
+- `GET /coder/v1/tasks/{id}/artifacts/{patch.diff,patch.json,evidence.json}`：只暴露三个明确 review artifact，不是通用文件 API。
+
+控制台 v0 不提供审批回答按钮：x/serve 的 resume 是请求同步语义，直接把长任务执行绑定到浏览器连接不符合后台 worker 产品边界。操作者仍通过 CLI/TUI 或后续专门的 durable resume 队列回答审批。线程状态来自 `GET /v1/threads/{id}` 的框架投影，因此 v0 显示的是 durable thread 的 ready/running/paused/outcome_unknown 状态，而不是伪造一个独立的任务状态机。
 
 ## 线程和主体模型
 
@@ -105,6 +118,6 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 
 ## 后续切片建议
 
-1. Web 控制台：复用 REST/SSE 和 coder 控制 API，不直接读 SQLite，不绕过审批。
+1. 控制台二期：流式 transcript/SSE、run 取消、显式修订 prompt 和富 diff/evidence 视图，仍复用 REST/SSE 和 coder 控制 API。
 2. 多 worker 放置：在共享 queue 上增加 workspace-aware placement，而不是仅靠本地文件锁。
 3. TLS/OIDC 或多租户 principal 后再开放非 loopback listener。

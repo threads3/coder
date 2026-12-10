@@ -505,3 +505,105 @@ func TestWriteServiceIssueArtifactsAfterCancellation(t *testing.T) {
 		t.Fatalf("artifact errors after cancellation: %s", raw)
 	}
 }
+
+func TestServiceConsoleAndTaskAPIs(t *testing.T) {
+	repo, state := t.TempDir(), t.TempDir()
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+	item, err := workspace.Prepare(t.Context(), repo, state, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.SessionBackend = workspace.SessionBackendSharedSQL
+	item.Thread = t3.ServiceThreadID(item.ID)
+	item.Model = "openai:coder-fixture"
+	item.ApprovalMode = "auto"
+	item.IssueURL = "https://github.com/owner/repo/issues/42"
+	item.IssueTitle = "fixture issue"
+	if err := item.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	taskDir, err := workspace.TaskDir(state, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "patch.diff"), []byte("diff --git a/sample.txt b/sample.txt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "patch.json"), []byte(`{"generated_at":"2026-01-01T00:00:00Z","empty":false,"files":["sample.txt"],"base_commit":"base"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "evidence.json"), []byte(`{"version":1,"attempted_commands":["go test ./..."],"successful_commands":["go test ./..."],"false_claims":0}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: 1, Token: "control-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	control := serviceControl{state: state, service: service}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+
+	code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/console/", "", nil)
+	if code != http.StatusOK || !bytes.Contains(body, []byte("coder console")) {
+		t.Fatalf("console page %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/console/console.js", "", nil)
+	if code != http.StatusOK || !bytes.Contains(body, []byte("coder-console-token")) {
+		t.Fatalf("console asset %d: %s", code, body)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks", "", nil); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated task list %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks", "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("task list %d: %s", code, body)
+	}
+	var list serviceTasksResponse
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Tasks) != 1 || list.Tasks[0].TaskID != item.ID || list.Tasks[0].Registered || list.Tasks[0].IssueTitle != "fixture issue" {
+		t.Fatalf("task list %+v", list)
+	}
+
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/scan", "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("scan %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+url.PathEscape(item.ID), "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("task detail %d: %s", code, body)
+	}
+	var detail serviceTaskDetailResponse
+	if err := json.Unmarshal(body, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if !detail.Registered || !detail.Artifacts.Patch.Available || detail.Artifacts.Patch.Files != 1 || !detail.Artifacts.Evidence.Available || detail.Artifacts.Evidence.SuccessfulCommands != 1 || detail.Artifacts.Evidence.FalseClaims != 0 {
+		t.Fatalf("task detail %+v", detail)
+	}
+
+	artifactURL := api.URL + "/coder/v1/tasks/" + url.PathEscape(item.ID) + "/artifacts/patch.diff"
+	if code, body := serviceControlRequest(t, api.Client(), "GET", artifactURL, "", nil); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated artifact %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", artifactURL, "control-token", nil)
+	if code != http.StatusOK || !bytes.Contains(body, []byte("diff --git")) {
+		t.Fatalf("artifact %d: %s", code, body)
+	}
+	unknownURL := api.URL + "/coder/v1/tasks/" + url.PathEscape(item.ID) + "/artifacts/workspace.json"
+	if code, body := serviceControlRequest(t, api.Client(), "GET", unknownURL, "control-token", nil); code != http.StatusNotFound {
+		t.Fatalf("workspace record exposed as artifact %d: %s", code, body)
+	}
+}

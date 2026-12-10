@@ -19,12 +19,13 @@ import (
 	"github.com/threads3/coder/internal/workspace"
 )
 
-// serveCommand runs coder's single-operator worker service. v0 intentionally
-// serves existing task workspaces rather than creating tasks itself: GitHub
-// intake, task placement and the web console are later product slices. The
-// important boundary proven here is that CLI and REST workers share one SQL
-// thread log and one durable queue without weakening workspace execution
-// isolation.
+// serveCommand runs coder's single-operator worker service. It exposes
+// existing workspaces, explicit dynamic intake/scan, the framework REST/SSE
+// kernel, and a small operator console over one shared SQL thread log and
+// durable queue. Remote placement, multi-tenant identity and richer console
+// workflows remain later product slices; the invariant proven here is that
+// every control operation crosses the same authenticated service boundary
+// without weakening workspace execution isolation.
 func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("coder serve", flag.ContinueOnError)
 	flags.SetOutput(stderr)

@@ -64,8 +64,9 @@ type serviceScanResponse struct {
 // cannot rely on the inner adapter routing accidentally matching first.
 func (c serviceControl) handler(token string, framework http.Handler) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("/coder/v1/tasks/intake", operatorAuth(token, http.HandlerFunc(c.intake)))
-	mux.Handle("/coder/v1/tasks/scan", operatorAuth(token, http.HandlerFunc(c.scan)))
+	c.installConsole(mux, token)
+	mux.Handle("POST /coder/v1/tasks/intake", operatorAuth(token, http.HandlerFunc(c.intake)))
+	mux.Handle("POST /coder/v1/tasks/scan", operatorAuth(token, http.HandlerFunc(c.scan)))
 	mux.Handle("/", framework)
 	return mux
 }
@@ -89,6 +90,10 @@ func writeServiceError(w http.ResponseWriter, status int, err error) {
 
 func writeServiceJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
+	// Operational task/run state changes while workers execute. Product API
+	// responses must never be heuristically reused by a browser cache merely
+	// because the same console poll URL is requested again seconds later.
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
