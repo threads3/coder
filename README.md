@@ -39,12 +39,13 @@ coder task open <task-id>
 coder task status <task-id>
 coder task patch <task-id>
 coder task evidence <task-id>
+coder task revise <task-id> --prompt <text> [--output text|jsonl]
 coder task publish <task-id> --yes [--branch=<name>] [--draft] [--include-evidence]
 coder task restore <task-id>
 coder task cleanup <task-id>
 ```
 
-`list` 和 `open` 输出 JSON；可在源仓库之外运行，使用创建任务时的状态目录。任务记录保存活动线程、初始提交、模型名、审批模式和启动前的 checkpoint（如可用），不保存模型凭据。`status` 对已发布任务只读拉取 GitHub PR metadata、check runs、reviews、inline review comments 和 conversation comments，输出本地 JSON；它比较 PR head 与记录的 `published_commit`，但不把评论喂给模型、不写 GitHub，也不声称 REST 能判断 review thread 是否 resolved。`patch` 把当前未提交审查补丁写到 stdout，同时刷新任务目录中的 `patch.diff`/`patch.json`；可用 shell 重定向保存副本。`evidence` 把已沉淀的 `evidence.json` 写到 stdout，便于发布前审查。交互模式下，`/fork` 会更新任务的活动线程，之后 `coder resume` 和 `coder task restore` 都使用该线程；仍可用 `/undo` 恢复单轮 checkpoint。
+`list` 和 `open` 输出 JSON；可在源仓库之外运行，使用创建任务时的状态目录。任务记录保存活动线程、初始提交、模型名、审批模式和启动前的 checkpoint（如可用），不保存模型凭据。`status` 对已发布任务只读拉取 GitHub PR metadata、check runs、reviews、inline review comments 和 conversation comments，输出本地 JSON；它比较 PR head 与记录的 `published_commit`，但不把评论喂给模型、不写 GitHub，也不声称 REST 能判断 review thread 是否 resolved。`patch` 把当前未提交审查补丁写到 stdout，同时刷新任务目录中的 `patch.diff`/`patch.json`；可用 shell 重定向保存副本。`evidence` 把已沉淀的 `evidence.json` 写到 stdout，便于发布前审查。`revise` 只在 durable thread 到达 input boundary 后，把操作者显式给出的 `--prompt` 追加到同一 thread 继续修改；它不自动读取或注入 GitHub 评论，粘贴进来的外部反馈仍按 untrusted task data 处理，设计边界见 [docs/m4-task-revise-v0.md](docs/m4-task-revise-v0.md)。交互模式下，`/fork` 会更新任务的活动线程，之后 `coder resume` 和 `coder task restore` 都使用该线程；仍可用 `/undo` 恢复单轮 checkpoint。
 
 `publish` 是 issue 任务的人工审查后发布步骤，只支持 canonical github.com 同仓库流程。它会重新提取当前 `patch.diff`，在同一 object store 的临时 worktree 中从启动 commit 应用该补丁并提交，因此 hygiene 排除的依赖文件不会重新进入 PR；原任务 worktree 和 index 不被 add/commit。`origin` 必须与 issue 仓库一致，`HEAD` 必须仍等于启动 commit，补丁必须非空；命令要求显式 `--yes`，默认非强推创建分支并开 PR，`--draft` 创建草稿 PR。token 只从 `GITHUB_TOKEN`/`GH_TOKEN` 读取；HTTPS push 使用不含 token、且只响应 canonical `github.com` 请求的临时 credential helper，单独 `pushurl` 也必须指向同一仓库。已经发布过的任务会返回原 PR；push 后崩溃的重试会复用内容相同的远端分支/PR，内容不同的同名分支或 lookup 后并发创建的分支会失败而不是覆盖。PR 正文默认只带 evidence 计数、虚假声明状态和本地 artifact SHA-256，不包含命令文本或输出；显式 `--include-evidence` 才会上传成功测试命令的 exact bash input（最多 50 条、总字节预算 16000，超长整条省略），仍不上传 shell 输出、claims 或 pending 状态。publish 的本地 JSON 输出包含 evidence 文件路径和计数；artifact 缺失/损坏不阻止人工 publish，但会写入本地 `evidence_error`，PR 正文也会明确说明没有可读证据。设计边界见 [docs/m4-github-publish-v0.md](docs/m4-github-publish-v0.md) 和 [docs/m4-publish-evidence-v0.md](docs/m4-publish-evidence-v0.md)。
 
