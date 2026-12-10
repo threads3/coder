@@ -49,7 +49,16 @@ func (s *session) Resume(ctx context.Context, thread, raw string, emit func(Even
 		return Result{Status: Blocked, Reason: "outcome_unknown"}, nil
 	}
 	requests := map[string]deep.ApprovalRequest{}
+	turnLimits := map[string]agent.TurnLimitPrompt{}
 	for key, pending := range state.awaits {
+		if strings.HasPrefix(key, "agent/turn-limit/") {
+			var prompt agent.TurnLimitPrompt
+			if err := json.Unmarshal(pending.Prompt, &prompt); err != nil {
+				return Result{}, fmt.Errorf("decode turn limit %q: %w", key, err)
+			}
+			turnLimits[key] = prompt
+			continue
+		}
 		// Filesystem permission prompts are durable approvals too. They use a
 		// distinct key prefix because they are raised inside deep's filesystem
 		// gate rather than by policy middleware; omitting that prefix would make
@@ -65,8 +74,14 @@ func (s *session) Resume(ctx context.Context, thread, raw string, emit func(Even
 			requests[key] = req
 		}
 	}
-	if len(requests) == 0 {
+	if len(requests) == 0 && len(turnLimits) == 0 {
 		return Result{Status: Blocked, Reason: "no_pending_approval"}, nil
+	}
+	if len(turnLimits) != 0 && len(requests) != 0 {
+		// The durable agent loop normally exposes exactly one await at a time.
+		// Refuse an impossible mixed state rather than guessing which reviewer
+		// decision a partial answers object was meant to authorize.
+		return Result{}, fmt.Errorf("thread has mixed turn-limit and tool approvals")
 	}
 	if raw == "" {
 		for _, key := range slices.Sorted(maps.Keys(requests)) {
@@ -74,15 +89,43 @@ func (s *session) Resume(ctx context.Context, thread, raw string, emit func(Even
 				return Result{}, err
 			}
 		}
+		if len(turnLimits) != 0 {
+			return Result{Status: NeedsApproval, Reason: "turn_limit"}, nil
+		}
 		return Result{Status: NeedsApproval}, nil
 	}
-	answers, err := validateAnswers(json.RawMessage(raw), requests)
+	var answers map[string]any
+	if len(turnLimits) != 0 {
+		answers, err = validateTurnLimitAnswers(json.RawMessage(raw), turnLimits)
+	} else {
+		answers, err = validateAnswers(json.RawMessage(raw), requests)
+	}
 	if err != nil {
 		return Result{}, err
 	}
 	return consume(ctx, emit, func(ctx context.Context) iter.Seq2[agent.Event, error] {
 		return s.a.ResumeStream(ctx, thread, answers)
 	})
+}
+
+// validateTurnLimitAnswers validates boolean continuation answers keyed by the
+// exact durable turn-limit await keys. Turn limits are deliberately not shaped
+// as deep approvals: no tool is being authorized, only another bounded block of
+// model turns. Keeping the types distinct prevents a tool approval decision
+// from accidentally satisfying a run-continuation checkpoint.
+func validateTurnLimitAnswers(raw json.RawMessage, requests map[string]agent.TurnLimitPrompt) (map[string]any, error) {
+	var input map[string]bool
+	if err := json.Unmarshal(raw, &input); err != nil || len(input) == 0 {
+		return nil, fmt.Errorf("answers must be a non-empty JSON object keyed by pending turn-limit key")
+	}
+	answers := make(map[string]any, len(input))
+	for key, answer := range input {
+		if _, ok := requests[key]; !ok {
+			return nil, fmt.Errorf("turn-limit key %q is not pending", key)
+		}
+		answers[key] = answer
+	}
+	return answers, nil
 }
 
 func validateAnswers(raw json.RawMessage, requests map[string]deep.ApprovalRequest) (map[string]any, error) {

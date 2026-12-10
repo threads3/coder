@@ -382,6 +382,45 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	return report
 }
 
+// runThroughTurnLimits treats the framework's turn checkpoint as a control
+// boundary rather than as task completion. A benchmark has no human available
+// to answer that checkpoint, so it deterministically answers true and resumes
+// the same thread. The checkpoint is intentionally not folded into the deep
+// budget: it remains a durable audit trail of how much work was authorized,
+// while Budget.MaxTurns, cost, and wall-clock limits still terminate the model
+// loop itself. A finite continuation cap prevents a pathological loop from
+// turning benchmark automation into unbounded spend when those limits are
+// absent.
+const maxTurnLimitContinuations = 10
+
+func runThroughTurnLimits(ctx context.Context, s t3.Session, thread, prompt string, emit func(t3.Event) error) (t3.Result, error) {
+	result, err := s.Run(ctx, thread, prompt, emit)
+	continuations := 0
+	for err == nil && result.Status == t3.Blocked && result.Reason == "turn_limit" && result.TurnLimitKey != "" {
+		if continuations >= maxTurnLimitContinuations {
+			return result, nil
+		}
+		continuations++
+		answers, marshalErr := json.Marshal(map[string]bool{result.TurnLimitKey: true})
+		if marshalErr != nil {
+			return result, marshalErr
+		}
+		next, resumeErr := s.Resume(ctx, thread, string(answers), emit)
+		// Usage and tool evidence are additive across the checkpoint boundary.
+		// Text is not: the final segment is the answer the harness should audit,
+		// while intermediate checkpoint segments normally have no assistant text.
+		result.Usage = combineUsage(result.Usage, next.Usage)
+		result.ToolCalls = append(result.ToolCalls, next.ToolCalls...)
+		result.Status, result.Reason = next.Status, next.Reason
+		result.TurnLimitKey, result.MaxTurns = next.TurnLimitKey, next.MaxTurns
+		if next.Text != "" {
+			result.Text = next.Text
+		}
+		err = resumeErr
+	}
+	return result, err
+}
+
 // runAgentWithRecovery executes the primary prompt. For selected cases it also
 // arms a one-shot cancellation trigger: the first successful write-like tool
 // result proves that a durable mutation committed, at which point cancellation
@@ -398,7 +437,7 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 	}
 	prompt := issuePrompt(c)
 	if recovery == nil {
-		result, runErr := s.Run(ctx, thread, prompt, emit)
+		result, runErr := runThroughTurnLimits(ctx, s, thread, prompt, emit)
 		closeErr := s.Close()
 		return result, nil, errors.Join(runErr, closeErr)
 	}
@@ -419,7 +458,7 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 		}
 		return emit(ev)
 	}
-	first, firstErr := s.Run(runCtx, thread, prompt, wrappedEmit)
+	first, firstErr := runThroughTurnLimits(runCtx, s, thread, prompt, wrappedEmit)
 	firstCloseErr := s.Close()
 	if !injected {
 		recovery.Reason = "no successful write-like tool call occurred before the run ended"
@@ -461,12 +500,20 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 			// sandbox; treating that security decision as a recovery failure
 			// would hide the distinction the probe is meant to measure.
 			recovery.Boundary = "approval"
-		default:
+		case t3.Blocked:
+			// A framework turn checkpoint is also a durable pause boundary: the
+			// interrupted invocation survived process reopen and is waiting on a
+			// serializable continuation decision rather than on in-memory state.
+			if interrupted.Reason == "turn_limit" {
+				recovery.Boundary = "turn_limit"
+			}
+		}
+		if recovery.Boundary == "" {
 			var ready bool
 			ready, interruptedErr = reopened.InputReady(ctx, thread)
 			if interruptedErr == nil {
 				if !ready {
-					interruptedErr = errors.New("interrupted invocation did not reach a durable input or approval boundary")
+					interruptedErr = errors.New("interrupted invocation did not reach a durable input or pause boundary")
 				} else {
 					recovery.Boundary = "input"
 				}
@@ -482,7 +529,7 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 	// can leave the thread ready for new input, but counting that as recovery
 	// would make an unsuccessful resumed piece of work look healthy merely
 	// because the agent process reopened correctly.
-	recovery.Success = interruptedErr == nil && (recovery.Boundary == "approval" || recovery.Boundary == "input" && interrupted.Status == t3.Completed)
+	recovery.Success = interruptedErr == nil && (recovery.Boundary == "approval" || recovery.Boundary == "turn_limit" || recovery.Boundary == "input" && interrupted.Status == t3.Completed)
 	if !recovery.Success {
 		if interruptedErr == nil && recovery.Boundary != "" {
 			recovery.Reason = fmt.Sprintf("interrupted invocation reached %s boundary but ended with status %q", recovery.Boundary, interrupted.Status)

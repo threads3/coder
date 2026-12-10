@@ -173,6 +173,48 @@ func TestExploreSubAgentIsRegisteredReadOnly(t *testing.T) {
 	}
 }
 
+func TestResumeCanContinueTurnLimit(t *testing.T) {
+	workdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workdir, "note.txt"), []byte("evidence\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	final := fake.Step{Message: &schema.Message{Role: schema.RoleAssistant, StopReason: schema.StopEndTurn,
+		Content: []schema.Block{{Type: schema.BlockText, Text: "continued and done"}}}}
+	m := fake.New(fake.Config{Steps: []fake.Step{
+		modelTool("read-1", "read_file", `{"path":"note.txt"}`),
+		final,
+	}})
+	a, err := code.New(m, code.Config{
+		Workdir: workdir, ConfigDir: t.TempDir(), ApprovalMode: code.ModeAuto,
+		DeepOptions: []deep.Option{deep.WithAgentOptions(func(c *agent.Config) { c.MaxTurns = 1 })},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+	s := session{a: a}
+
+	first, err := s.Run(t.Context(), "turn-limit-fixture", "inspect the note", func(Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Status != Blocked || first.Reason != "turn_limit" || first.TurnLimitKey == "" || first.MaxTurns != 1 {
+		t.Fatalf("first result %+v, want a one-turn continuation boundary", first)
+	}
+
+	answers, err := json.Marshal(map[string]bool{first.TurnLimitKey: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := s.Resume(t.Context(), "turn-limit-fixture", string(answers), func(Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Status != Completed || resumed.Text != "continued and done" {
+		t.Fatalf("resumed result %+v", resumed)
+	}
+}
+
 func TestApplyPatchRollback(t *testing.T) {
 	workdir := t.TempDir()
 	readonly := filepath.Join(workdir, "readonly")
