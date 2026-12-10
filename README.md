@@ -29,18 +29,21 @@ coder --issue https://github.com/owner/repo/issues/123 --output jsonl
 
 运行结束时，issue 任务会在任务目录写入 `patch.diff` 和 `patch.json`；JSONL 的 `run.finished` 事件带 `patch_file`。补丁表示相对启动 commit 的 staged、unstaged 和 untracked 修改；提取使用临时 Git index，不会把 untracked 文件变成真实 index 里的 intent-to-add。完全未跟踪的 virtualenv 依赖目录会按卫生规则排除，排除清单在 `patch.json` 中审计；如果 virtualenv 的 `pyvenv.cfg` 直接位于 submodule 替换目录根部，生成环境和替换源码无法无损分离，提取会明确报错；initialized submodule 内的编辑或新嵌入仓库无法用单个 superproject patch 无损传输，提取会明确报错；被修改的非 UTF-8 文件名也无法在 `patch.json` 中无损编码，同样会明确报错而不是写出损坏的清单。设计边界见 [docs/m4-github-intake-v0.md](docs/m4-github-intake-v0.md)。
 
+同一运行或恢复结束时还会原子写入 `evidence.json`，JSONL 的 `run.finished` 事件带 `evidence_file`。它复用评测的严格识别器，根据 committed shell 工具轨迹记录 `attempted_commands`、`successful_commands`、测试通过 `claims` 和 `false_claims`；助手自述永远不是证据。证据会跨审批/取消后的恢复合并，历史虚假声明不会因后来测试通过而抹掉。artifact 只保存规范化命令和声明，不保存完整输出；v0 也不会把原始命令上传到 PR 正文。设计边界见 [docs/m4-issue-evidence-v0.md](docs/m4-issue-evidence-v0.md)。
+
 ### 管理任务
 
 ```sh
 coder task list
 coder task open <task-id>
 coder task patch <task-id>
+coder task evidence <task-id>
 coder task publish <task-id> --yes [--branch=<name>] [--draft]
 coder task restore <task-id>
 coder task cleanup <task-id>
 ```
 
-`list` 和 `open` 输出 JSON；可在源仓库之外运行，使用创建任务时的状态目录。任务记录保存活动线程、初始提交、模型名、审批模式和启动前的 checkpoint（如可用），不保存模型凭据。`patch` 把当前未提交审查补丁写到 stdout，同时刷新任务目录中的 `patch.diff`/`patch.json`；可用 shell 重定向保存副本。交互模式下，`/fork` 会更新任务的活动线程，之后 `coder resume` 和 `coder task restore` 都使用该线程；仍可用 `/undo` 恢复单轮 checkpoint。
+`list` 和 `open` 输出 JSON；可在源仓库之外运行，使用创建任务时的状态目录。任务记录保存活动线程、初始提交、模型名、审批模式和启动前的 checkpoint（如可用），不保存模型凭据。`patch` 把当前未提交审查补丁写到 stdout，同时刷新任务目录中的 `patch.diff`/`patch.json`；可用 shell 重定向保存副本。`evidence` 把已沉淀的 `evidence.json` 写到 stdout，便于发布前审查。交互模式下，`/fork` 会更新任务的活动线程，之后 `coder resume` 和 `coder task restore` 都使用该线程；仍可用 `/undo` 恢复单轮 checkpoint。
 
 `publish` 是 issue 任务的人工审查后发布步骤，只支持 canonical github.com 同仓库流程。它会重新提取当前 `patch.diff`，在同一 object store 的临时 worktree 中从启动 commit 应用该补丁并提交，因此 hygiene 排除的依赖文件不会重新进入 PR；原任务 worktree 和 index 不被 add/commit。`origin` 必须与 issue 仓库一致，`HEAD` 必须仍等于启动 commit，补丁必须非空；命令要求显式 `--yes`，默认非强推创建分支并开 PR，`--draft` 创建草稿 PR。token 只从 `GITHUB_TOKEN`/`GH_TOKEN` 读取；HTTPS push 使用不含 token、且只响应 canonical `github.com` 请求的临时 credential helper，单独 `pushurl` 也必须指向同一仓库。已经发布过的任务会返回原 PR；push 后崩溃的重试会复用内容相同的远端分支/PR，内容不同的同名分支或 lookup 后并发创建的分支会失败而不是覆盖。设计边界见 [docs/m4-github-publish-v0.md](docs/m4-github-publish-v0.md)。
 
@@ -100,7 +103,7 @@ shell 工具支持 `run_in_background`：后台构建、测试或开发服务器
 
 ## 非交互输出
 
-`--output jsonl` 每行输出一个对象，包含 `version: 1`、`type`、`task_id`、`thread_id`。GitHub issue 任务的 `run.finished` 还可包含 `patch_file`；提取失败时包含 `patch_error`。工作区准备成功后，事件依次覆盖启动（`run.started`）、已提交的助手消息与工具调用/结果（`message`、`tool.call`、`tool.result`）、待审批请求（`approval.needed`）和结束（`run.finished`）。工具事件用 `tool_call_id` 关联，不包含原始参数或输出。诊断输出走 stderr。
+`--output jsonl` 每行输出一个对象，包含 `version: 1`、`type`、`task_id`、`thread_id`。GitHub issue 任务的 `run.finished` 还可包含 `patch_file` 和 `evidence_file`；提取失败时分别包含 `patch_error` 或 `evidence_error`。工作区准备成功后，事件依次覆盖启动（`run.started`）、已提交的助手消息与工具调用/结果（`message`、`tool.call`、`tool.result`）、待审批请求（`approval.needed`）和结束（`run.finished`）。工具事件用 `tool_call_id` 关联，不包含原始参数或输出。诊断输出走 stderr。
 
 子智能体的消息和工具事件包含可选的 `subtask_id`（父线程的委派工具调用 ID）及 `agent`（产生事件的智能体名称）；`thread_id` 仍指当前运行的父线程。在同一子任务内用 `tool_call_id` 关联工具事件。
 

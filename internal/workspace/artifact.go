@@ -75,23 +75,23 @@ func WritePatchArtifact(ctx context.Context, state string, w Workspace) (PatchAr
 		ExcludedFiles: excluded,
 		BaseCommit:    w.Base,
 	}
-	if err := writeFileAtomic(artifact.Path, []byte(patch)); err != nil {
+	if err := WriteFileAtomic(artifact.Path, []byte(patch)); err != nil {
 		return PatchArtifact{}, fmt.Errorf("write patch artifact: %w", err)
 	}
 	metadata, err := json.MarshalIndent(artifact, "", "  ")
 	if err != nil {
 		return PatchArtifact{}, err
 	}
-	if err := writeFileAtomic(artifact.MetadataPath, append(metadata, '\n')); err != nil {
+	if err := WriteFileAtomic(artifact.MetadataPath, append(metadata, '\n')); err != nil {
 		return PatchArtifact{}, fmt.Errorf("write patch metadata: %w", err)
 	}
 	return artifact, nil
 }
 
-// writeFileAtomic serializes artifact replacement within the task directory.
+// WriteFileAtomic serializes artifact replacement within the task directory.
 // A cancelled or crashed extraction must not leave a truncated patch that a
 // caller could mistake for the agent's complete work.
-func writeFileAtomic(path string, data []byte) error {
+func WriteFileAtomic(path string, data []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".artifact-*")
 	if err != nil {
 		return err

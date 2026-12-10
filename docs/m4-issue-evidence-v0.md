@@ -1,0 +1,26 @@
+# M4 issue 测试证据 artifact v0
+
+## 目标
+
+北极星要求“带测试证据、可审查的补丁”。issue intake 已经产生 `patch.diff`/`patch.json`，publish 已经能把审查后的补丁发布成 PR，但验证证据仍主要来自模型最后一段自述。这个切片把证据变成任务目录里的 durable artifact：每次 issue 任务运行或恢复结束时，coder 根据真实 committed shell 工具轨迹生成并合并 `evidence.json`。
+
+## 证据边界
+
+- 只把 shell 工具的真实输入、退出状态和输出当作测试证据；助手文本只当作“声明”，本身永远不是证据。
+- 复用 eval 的严格识别器：只有识别为测试命令且零退出、输出形态能证明测试执行成功的命令才进入 `successful_commands`。
+- artifact 记录 `attempted_commands`、`successful_commands`、`claims`、`false_claims`、版本和生成时间；不记录完整命令输出，避免把大日志或偶然敏感输出长期复制到第二个 artifact。
+- 初次运行、审批后恢复、取消后恢复可能分属多个模型 invocation。coder 会合并既有 artifact 和当前 invocation 的证据：命令/声明去重，之前已经发生过的虚假声明不会因为后来测试通过而被抹掉。
+- 如果后续声明依赖之前已经成功运行的测试，合并后的成功命令可以避免误报；这仍然是宽松语义，因为 v0 不重建每条声明和每次命令的精确时间顺序。
+
+## 故障和完整性
+
+- `evidence.json` 通过同目录临时文件 + rename 原子替换；取消或崩溃不能留下半份 JSON。
+- 既有 artifact 损坏时明确报错，不静默覆盖，因为覆盖会破坏审计链。
+- evidence 提取失败只作为 `evidence_error` 诊断进入 JSONL/stderr，不把已经结束的模型运行改写成败；durable 事件仍为主记录。
+- 本切片不把原始命令上传到 PR 正文。命令可能包含测试过滤词、本地路径或操作者不想公开的信息；publish 只面向已经本地审查过 artifact 的人。把证据安全地发布给远端 reviewer 需要单独的数据最小化设计。
+
+## 非目标
+
+- 不做任意 shell 命令的语义证明，不识别所有测试框架；识别缺口表现为缺少证据，而不是假装证据存在。
+- 不阻止 publish。是否接受“无成功测试证据”或 `false_claims` 仍由审查者决定。
+- 不自动评论 issue、不同步 CI/review、不根据 evidence 自动 merge。

@@ -286,6 +286,25 @@ func TestHeadlessGitHubIssueRunWritesPatchArtifact(t *testing.T) {
 	if record.IssueRepository != "threads3/coder" || record.IssueNumber != 42 || record.IssueTitle != "Fix sample" {
 		t.Fatalf("issue metadata not persisted: %s", raw)
 	}
+	if finish.EvidenceFile == "" {
+		t.Fatalf("run.finished missing evidence_file: %s", lines[len(lines)-1])
+	}
+	evidenceRaw, err := os.ReadFile(finish.EvidenceFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidence issueEvidenceArtifact
+	if err := json.Unmarshal(evidenceRaw, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	if evidence.Version != 1 || evidence.FalseClaims != 0 {
+		t.Fatalf("unexpected issue evidence artifact: %s", evidenceRaw)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(ctx, []string{"task", "evidence", finish.TaskID}, &stdout, &stderr); code != 0 || !bytes.Equal(bytes.TrimSpace(stdout.Bytes()), bytes.TrimSpace(evidenceRaw)) {
+		t.Fatalf("task evidence exit=%d stdout=%q stderr=%q", code, &stdout, &stderr)
+	}
 }
 
 func TestIssueFlagValidation(t *testing.T) {
