@@ -389,6 +389,10 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 	if err != nil {
 		return err
 	}
+	candidateAuthorship, err := workspace.ReadCommitAuthorship(ctx, w, commit)
+	if err != nil {
+		return err
+	}
 	if pendingCommitRecorded(w.PublishPendingCommits, branchSHA) {
 		// Exact equality with the durable pre-push candidate reconciles an
 		// outcome-unknown update: the object must be the one coder materialized,
@@ -410,11 +414,13 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 		}
 		pendingTree, treeErr := workspace.CommitTree(ctx, w, pending)
 		pendingMessage, messageErr := workspace.CommitMessage(ctx, w, pending)
-		if treeErr == nil && messageErr == nil && pendingTree == candidateTree && pendingMessage == message {
-			// Retrying the same reviewed patch must reuse the exact candidate
-			// whose push may still be in flight. Creating a timestamp-only
-			// replacement would otherwise erase provenance for that older
-			// outcome-unknown push.
+		pendingAuthorship, authorshipErr := workspace.ReadCommitAuthorship(ctx, w, pending)
+		if treeErr == nil && messageErr == nil && authorshipErr == nil && pendingTree == candidateTree && pendingMessage == message && pendingAuthorship == candidateAuthorship {
+			// Retrying the same reviewed patch with unchanged author/committer
+			// configuration must reuse the exact candidate whose push may still
+			// be in flight. Creating a timestamp-only replacement would erase
+			// provenance for that outcome-unknown push, while an authorship
+			// correction must intentionally create a fresh candidate.
 			commit = pending
 			break
 		}

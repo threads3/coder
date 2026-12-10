@@ -128,6 +128,36 @@ func CommitTree(ctx context.Context, w Workspace, commit string) (string, error)
 	return strings.TrimSpace(tree), nil
 }
 
+// CommitAuthorship is the non-time identity metadata which affects whether a
+// generated commit is acceptable to the operator and hosting provider. Dates
+// intentionally remain outside this value: publish recovery must tolerate a
+// retry in a later second, while an author/committer correction must produce
+// a fresh candidate rather than reusing a rejected pending object.
+type CommitAuthorship struct {
+	AuthorName     string
+	AuthorEmail    string
+	CommitterName  string
+	CommitterEmail string
+}
+
+// ReadCommitAuthorship reads exact author and committer identities without
+// formatting spaces into a lossy single line. NUL separators are safe here
+// because Git authorship fields cannot contain NUL.
+func ReadCommitAuthorship(ctx context.Context, w Workspace, commit string) (CommitAuthorship, error) {
+	if !validCommitID(commit) {
+		return CommitAuthorship{}, fmt.Errorf("invalid commit id %q", commit)
+	}
+	raw, err := runGit(ctx, w.Repository, true, "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce", commit)
+	if err != nil {
+		return CommitAuthorship{}, fmt.Errorf("read publish commit authorship: %w", err)
+	}
+	parts := strings.Split(strings.TrimSuffix(raw, "\n"), "\x00")
+	if len(parts) != 4 {
+		return CommitAuthorship{}, errors.New("publish commit authorship response was incomplete")
+	}
+	return CommitAuthorship{AuthorName: parts[0], AuthorEmail: parts[1], CommitterName: parts[2], CommitterEmail: parts[3]}, nil
+}
+
 // CommitMessage returns the byte-exact commit message. `git show --format=%B`
 // is display output and appends formatting newlines, which would make two
 // otherwise identical generated commits compare unequal after timestamps make

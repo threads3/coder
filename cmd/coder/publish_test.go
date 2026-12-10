@@ -351,6 +351,56 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	}
 	updated = overlap
 
+	// If a hosting provider rejects the author identity, correcting Git's
+	// configured email must produce a fresh candidate. Tree/message equality
+	// alone must not reuse the rejected pending object.
+	if err := os.WriteFile(filepath.Join(w.Path, "sample.txt"), []byte("email-fix\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "config", "user.email", "rejected@test.invalid")
+	t.Setenv("GIT_COMMITTER_DATE", "1700000400 +0000")
+	rejectedCommit, cleanupRejected, err := materializeReviewedPatch(t.Context(), state, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupRejected(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(filepath.Join(state, "tasks", w.ID, "workspace.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &record); err != nil {
+		t.Fatal(err)
+	}
+	record.PublishPendingCommits = []string{rejectedCommit}
+	raw, err = json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "tasks", w.ID, "workspace.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "config", "user.email", "corrected@test.invalid")
+	t.Setenv("GIT_COMMITTER_DATE", "1700000500 +0000")
+	branchHead.Store(updated.Commit)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--update"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("authorship correction update exit=%d stderr=%s", code, &stderr)
+	}
+	var corrected publishOutput
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &corrected); err != nil {
+		t.Fatalf("authorship correction update output %q: %v", &stdout, err)
+	}
+	if corrected.Commit == rejectedCommit {
+		t.Fatalf("authorship correction reused rejected pending commit %s", rejectedCommit)
+	}
+	if got := gitTest(t, root, "--git-dir", remote, "show", "-s", "--format=%ae", corrected.Commit); got != "corrected@test.invalid" {
+		t.Fatalf("corrected remote commit author email = %q", got)
+	}
+	updated = corrected
+
 	// A maintainer may sign or recreate the published commit without changing
 	// its tree or message. That new object is still external provenance, so
 	// update must fail closed and the conditional push lease must leave it
