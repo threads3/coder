@@ -70,7 +70,8 @@ func record(state, id string) (Workspace, error) {
 		expected = w.Repository
 	}
 	if w.ID != id || w.Path != expected || !filepath.IsAbs(w.Repository) || w.Base == "" ||
-		(w.Thread != "" && (len(w.Thread) > 256 || !threadID.MatchString(w.Thread))) {
+		(w.Thread != "" && (len(w.Thread) > 256 || !threadID.MatchString(w.Thread))) ||
+		(w.SessionBackend != "" && w.SessionBackend != SessionBackendSharedSQL) {
 		return Workspace{}, errors.New("invalid task workspace record")
 	}
 	return w, nil

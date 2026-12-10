@@ -1,6 +1,6 @@
-{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","workspace":"/fixture/worktree","base_commit":"fixture-base","resumed":true,"type":"run.started"}
-{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","type":"tool.result","tool_call_id":"child-write","is_error":false,"subtask_id":"fixture-call","agent":"general-purpose"}
-{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","type":"message","text":"Child edited the file.","subtask_id":"fixture-call","agent":"general-purpose"}
-{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","type":"tool.result","tool_call_id":"fixture-call","is_error":false}
-{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","type":"message","text":"Parent finished."}
-{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","status":"completed","type":"run.finished"}
+{"version":1,"task_id":"task-fixture","thread_id":"local/operator/task-fixture","workspace":"/fixture/worktree","base_commit":"fixture-base","resumed":true,"type":"run.started"}
+{"version":1,"task_id":"task-fixture","thread_id":"local/operator/task-fixture","type":"tool.result","tool_call_id":"child-write","is_error":false,"subtask_id":"fixture-call","agent":"general-purpose"}
+{"version":1,"task_id":"task-fixture","thread_id":"local/operator/task-fixture","type":"message","text":"Child edited the file.","subtask_id":"fixture-call","agent":"general-purpose"}
+{"version":1,"task_id":"task-fixture","thread_id":"local/operator/task-fixture","type":"tool.result","tool_call_id":"fixture-call","is_error":false}
+{"version":1,"task_id":"task-fixture","thread_id":"local/operator/task-fixture","type":"message","text":"Parent finished."}
+{"version":1,"task_id":"task-fixture","thread_id":"local/operator/task-fixture","status":"completed","type":"run.finished"}

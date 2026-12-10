@@ -25,7 +25,18 @@ func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string) error
 	if err := checkGitEnvironment(); err != nil {
 		return err
 	}
-	env, err := code.Prepare(code.Config{Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: code.ModeAsk})
+	store, closeStore, err := configuredThreadStore(cfg)
+	if err != nil {
+		return err
+	}
+	if closeStore != nil {
+		defer closeStore()
+	}
+	// Restore must inspect the same backend that execution used. In particular
+	// a service-backed task can otherwise appear to have no pending effects in
+	// an empty legacy JSONL store, which would make rollback look safer than it
+	// actually is.
+	env, err := code.Prepare(code.Config{Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: code.ModeAsk, SessionStore: store})
 	if err != nil {
 		return err
 	}

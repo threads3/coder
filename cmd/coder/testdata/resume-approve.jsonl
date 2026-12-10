@@ -1,4 +1,4 @@
-{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","workspace":"/fixture/worktree","base_commit":"fixture-base","resumed":true,"type":"run.started"}
-{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","type":"tool.result","tool_call_id":"fixture-call","is_error":false}
-{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","type":"message","text":"Checked the fixture."}
-{"version":1,"task_id":"task-fixture","thread_id":"task-fixture","status":"completed","type":"run.finished"}
+{"version":1,"task_id":"task-fixture","thread_id":"local/operator/task-fixture","workspace":"/fixture/worktree","base_commit":"fixture-base","resumed":true,"type":"run.started"}
+{"version":1,"task_id":"task-fixture","thread_id":"local/operator/task-fixture","type":"tool.result","tool_call_id":"fixture-call","is_error":false}
+{"version":1,"task_id":"task-fixture","thread_id":"local/operator/task-fixture","type":"message","text":"Checked the fixture."}
+{"version":1,"task_id":"task-fixture","thread_id":"local/operator/task-fixture","status":"completed","type":"run.finished"}

@@ -374,7 +374,7 @@ func assertGolden(t *testing.T, name string, output []byte, start wireEvent, key
 		if errors.Is(err, io.EOF) {
 			break
 		}
-		if err != nil || ev.Version != 1 || ev.Task != "task-fixture" || ev.Thread != "task-fixture" || ev.Type == "" {
+		if err != nil || ev.Version != 1 || ev.Task != "task-fixture" || ev.Thread != "local/operator/task-fixture" || ev.Type == "" {
 			t.Fatalf("consumer: invalid event %+v (%v)", ev, err)
 		}
 		if first == "" {

@@ -151,3 +151,25 @@ func commit(t *testing.T, dir string) {
 	t.Helper()
 	mustGit(t, dir, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
 }
+
+func TestRecordRejectsUnknownSessionBackend(t *testing.T) {
+	state := t.TempDir()
+	id := "task-backend"
+	task, err := taskPath(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(task, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w := Workspace{
+		ID: id, Path: filepath.Join(task, "worktree"), Repository: t.TempDir(), Base: "base",
+		SessionBackend: "future-backend",
+	}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := record(state, id); err == nil || !strings.Contains(err.Error(), "invalid task workspace record") {
+		t.Fatalf("record error = %v", err)
+	}
+}
