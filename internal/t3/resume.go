@@ -75,6 +75,22 @@ func (s *session) Resume(ctx context.Context, thread, raw string, emit func(Even
 		}
 	}
 	if len(requests) == 0 && len(turnLimits) == 0 {
+		ready, err := s.a.InputReady(ctx, thread)
+		if err != nil {
+			return Result{}, err
+		}
+		if !ready {
+			// Cancellation or process loss can leave an invocation with no durable
+			// approval await even though it has not reached the input loop again.
+			// The framework's recovery contract is to drive that original input
+			// forward with an empty-input stream; a replacement prompt would fork
+			// the work and is therefore not implicit recovery. Answers are still
+			// rejected here because there is no pending decision they could mean.
+			if raw != "" {
+				return Result{}, fmt.Errorf("thread has an interrupted invocation but no pending approval accepts answers")
+			}
+			return s.Continue(ctx, thread, emit)
+		}
 		return Result{Status: Blocked, Reason: "no_pending_approval"}, nil
 	}
 	if len(turnLimits) != 0 && len(requests) != 0 {

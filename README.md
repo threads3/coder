@@ -116,9 +116,9 @@ coder resume --task "$task_id" --output jsonl
 coder resume --task "$task_id" --output jsonl --answers '{"<approval_key>":{"type":"approve"}}'
 ```
 
-省略 `--answers` 时只查询当前审批。使用 `approval.needed` 的 `approval_key` 作为答复键，从 `allowed` 选择决定（如 `approve`、`reject` 或 `edit`）；`edit` 还需提供 `args` 对象，由框架校验工具参数及策略。子智能体审批的值为按 `nested` 中的键组织的答复对象，而非单个决定。恢复使用任务启动时记录的模型和审批模式；提供商凭据和端点仍从当前环境解析。不要在命令行参数中放秘密。
+省略 `--answers` 时先查询当前审批；如果没有待审批请求但上一段 invocation 因取消或进程退出尚未回到 input boundary，`coder resume` 会用空输入继续原始请求，而不是编造替代 prompt。使用 `approval.needed` 的 `approval_key` 作为答复键，从 `allowed` 选择决定（如 `approve`、`reject` 或 `edit`）；`edit` 还需提供 `args` 对象，由框架校验工具参数及策略。子智能体审批的值为按 `nested` 中的键组织的答复对象，而非单个决定。恢复使用任务启动时记录的模型和审批模式；提供商凭据和端点仍从当前环境解析。不要在命令行参数中放秘密。
 
-恢复提交的 JSONL 在 `run.started` 增加 `resumed: true`，后续事件继续使用同一 task 和 thread ID。拒绝工具并不终止整轮：模型可以继续，拒绝的工具结果标为 `is_error: true`。没有待审批请求或工具效果需要对账时返回 `blocked`，不会提交答复。[Go 消费测试的 JSONL fixtures](cmd/coder/testdata) 包含首次运行、暂停、批准、拒绝和阻塞。
+恢复提交的 JSONL 在 `run.started` 增加 `resumed: true`，后续事件继续使用同一 task 和 thread ID。拒绝工具并不终止整轮：模型可以继续，拒绝的工具结果标为 `is_error: true`。线程已经在 input boundary、没有待审批请求且没有工具效果需要对账时返回 `blocked`，不会提交答复。[Go 消费测试的 JSONL fixtures](cmd/coder/testdata) 包含首次运行、暂停、批准、拒绝和阻塞。
 
 | 退出码 | 状态 |
 |---|---|
