@@ -88,6 +88,24 @@ func prepareGitCheckout(ctx context.Context, c Case, dest, cacheDir string) erro
 	return nil
 }
 
+// prepareBaselineWorktree materializes a second checkout of the same base
+// commit for before/after test comparison. It is a git worktree rather than a
+// full clone, so large repository objects remain shared while test execution
+// still gets an independent mutable working directory. Like the primary
+// workspace, an existing path is never cleaned or overwritten: output
+// directories are operator artifacts and may contain inspection edits.
+func prepareBaselineWorktree(ctx context.Context, workspace, baseCommit, dest string) error {
+	if _, err := os.Lstat(dest); err == nil {
+		return fmt.Errorf("baseline checkout %q already exists", dest)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect baseline checkout: %w", err)
+	}
+	if _, err := gitOutput(ctx, workspace, "worktree", "add", "--detach", dest, baseCommit); err != nil {
+		return fmt.Errorf("create baseline worktree at %s: %w", baseCommit, err)
+	}
+	return nil
+}
+
 // gitOutput runs git with repository-hostile environment variables removed.
 // Stdout is returned byte-for-byte; callers that expect a scalar must trim it
 // themselves. Patch extraction depends on this distinction because removing

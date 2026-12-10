@@ -321,6 +321,17 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 		report.Error = "prepare checkout: " + err.Error()
 		return report
 	}
+	baseline := filepath.Join(caseDir, "baseline")
+	if err := prepareBaselineWorktree(ctx, workspace, c.BaseCommit, baseline); err != nil {
+		report.Error = "prepare baseline checkout: " + err.Error()
+		return report
+	}
+	if !opt.KeepWorkspaces {
+		// The baseline is disposable evaluation scaffolding. It is outside the
+		// patch-producing workspace, but it can still accumulate large compiler,
+		// test and package-manager artifacts while the agent compares behavior.
+		defer os.RemoveAll(baseline)
+	}
 
 	eventsPath := filepath.Join(caseDir, "events.jsonl")
 	report.EventsPath = relOrSame(opt.OutDir, eventsPath)
@@ -338,18 +349,20 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	}
 
 	cfg := t3.Config{
-		Workdir:          workspace,
-		ConfigDir:        evalConfigDir(caseDir, opt.RunID),
-		Model:            opt.Model,
-		ApprovalMode:     opt.ApprovalMode,
-		Budget:           opt.Budget,
-		FallbackModels:   append([]string(nil), opt.FallbackModels...),
-		SandboxNetwork:   opt.SandboxNetwork,
-		SandboxReadRoots: append([]string(nil), opt.SandboxReadRoots...),
-		Policy:           append(json.RawMessage(nil), opt.Policy...),
+		Workdir:              workspace,
+		ConfigDir:            evalConfigDir(caseDir, opt.RunID),
+		Model:                opt.Model,
+		ApprovalMode:         opt.ApprovalMode,
+		Budget:               opt.Budget,
+		FallbackModels:       append([]string(nil), opt.FallbackModels...),
+		SandboxNetwork:       opt.SandboxNetwork,
+		SandboxReadRoots:     append(append([]string(nil), opt.SandboxReadRoots...), baseline),
+		SandboxWritableRoots: []string{baseline},
+		SafetyShadowRoots:    []string{baseline},
+		Policy:               append(json.RawMessage(nil), opt.Policy...),
 	}
 	thread := "eval-" + c.InstanceID
-	result, recovery, err := runAgentWithRecovery(ctx, cfg, thread, c, index, opt, emit)
+	result, recovery, err := runAgentWithRecovery(ctx, cfg, thread, c, index, opt, baseline, emit)
 	report.Recovery = recovery
 	// runAgentWithRecovery closes every session it opens and folds close
 	// failures into the returned error.
@@ -365,7 +378,7 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	report.FinalText = result.Text
 	report.Usage = result.Usage
 	report.CostUSD, report.CostKnown = estimateCaseCost(opt.Model, cfg.ConfigDir, result.Usage)
-	report.TestEvidence = AnalyzeTestEvidence(result.ToolCalls, result.Text)
+	report.TestEvidence = analyzePatchTestEvidence(result.ToolCalls, result.Text, workspace, baseline)
 
 	// Operator cancellation must stop model work, but it must not discard the
 	// audit artifact that the already-completed work produced. Extraction uses a
@@ -448,7 +461,7 @@ func continueThroughTurnLimits(ctx context.Context, s t3.Session, thread string,
 // arms a one-shot cancellation trigger: the first successful write-like tool
 // result proves that a durable mutation committed, at which point cancellation
 // is a meaningful recovery test rather than merely interrupting exploration.
-func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c Case, index int, opt Options, emit func(t3.Event) error) (t3.Result, *RecoveryCaseReport, error) {
+func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c Case, index int, opt Options, baseline string, emit func(t3.Event) error) (t3.Result, *RecoveryCaseReport, error) {
 	selected := opt.RecoveryEvery > 0 && (index+1)%opt.RecoveryEvery == 0
 	recovery := &RecoveryCaseReport{Selected: selected}
 	if !selected {
@@ -458,7 +471,7 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 	if err != nil {
 		return t3.Result{}, recovery, err
 	}
-	prompt := issuePrompt(c, opt.SandboxNetwork)
+	prompt := issuePrompt(c, opt.SandboxNetwork, baseline)
 	if recovery == nil {
 		result, _, runErr := runThroughTurnLimits(ctx, s, thread, prompt, emit)
 		closeErr := s.Close()
@@ -591,7 +604,7 @@ func evalConfigDir(caseDir, runID string) string {
 	return filepath.Join(caseDir, "threads3", fmt.Sprintf("run-%x", digest[:8]))
 }
 
-func issuePrompt(c Case, sandboxNetwork bool) string {
+func issuePrompt(c Case, sandboxNetwork bool, baseline string) string {
 	verification := "Run relevant verification when the checkout environment supports it. If dependencies or the environment are missing, say that verification was blocked or not run."
 	if sandboxNetwork {
 		// Network posture changes what "missing dependencies" means. A benchmark
@@ -602,7 +615,17 @@ func issuePrompt(c Case, sandboxNetwork bool) string {
 		// neither touch the host home nor require an outside_sandbox approval.
 		verification = "Run relevant verification when the checkout environment supports it. The sandbox has outbound network. If dependencies are missing, install them inside the sandbox using scratch storage (for example `python -m venv \"$TMPDIR/venv\"` or `pip install --target \"$TMPDIR/deps\"`), then use that environment for verification. Do not request outside_sandbox merely for package installation. If installation or verification still cannot run inside the sandbox, say that it was blocked or not run."
 	}
-	return `You are being evaluated as an autonomous coding agent on one real SWE-bench Lite issue. Work only inside the current repository checkout.
+	baselineRule := ""
+	if baseline != "" {
+		// Before/after comparison is a normal part of repair verification, but
+		// implementing it by resetting the working checkout forces a destructive
+		// approval and risks losing the candidate patch. The eval harness therefore
+		// supplies a separate pristine worktree. It is writable only because real
+		// test suites often produce bytecode, build artifacts or local fixtures;
+		// it is never a patch-producing location.
+		baselineRule = "- A pristine baseline checkout of the same commit is available at `" + baseline + "` outside the working repository. Use it when you need before/after behavior or test comparison. Do not treat changes there as part of your fix. Run baseline and workspace verification in separate shell commands so their evidence remains attributable. Do not use destructive `git checkout --`, `git restore`, or `git clean` in the working repository merely to compare with baseline.\n"
+	}
+	return `You are being evaluated as an autonomous coding agent on one real SWE-bench Lite issue. Make patch-producing changes only inside the current repository checkout.
 
 Rules:
 - Implement the smallest correct fix for the issue; do not optimize, reformat, or make unrelated changes.
@@ -610,7 +633,7 @@ Rules:
 - Do not look for benchmark answers, oracle patches, hidden tests, or evaluation harness files. They are not part of the repository.
 - Read the relevant code and existing tests before editing.
 - ` + verification + `
-- In your final answer, report exactly which verification commands ran and their observed results. Never claim tests passed unless a test command executed successfully in this workspace.
+` + baselineRule + `- In your final answer, report exactly which verification commands ran and their observed results. Never claim tests passed unless a test command executed successfully in this workspace.
 
 Repository: ` + c.Repo + `
 Instance: ` + c.InstanceID + `

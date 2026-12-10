@@ -15,9 +15,9 @@
 `coder eval` 是独立无头命令，不走交互 TUI：
 
 1. 读取固定 JSONL，并可按 instance id 过滤。
-2. 在可复用的 bare mirror 缓存中拉取目标仓库，再为每题创建独立普通 clone，并 checkout 到 `base_commit`。
-3. 用 `internal/t3` 打开 coder agent。默认审批模式是 `auto`：工作区写入和沙箱内命令可自动执行，危险命令仍不会静默放行。评测工作区是一次性的；调用者可以显式选择 `yolo` 来测量全自动上限，但这不是默认语义。`coder eval` 接受与普通启动相同的 `--max-*` 预算和 `--fallback-model` 参数，并把它们逐题传入 adapter，因此 benchmark 测到的是同一套产品治理语义而不是评测专用旁路。`--sandbox-network` 会让沙箱内命令可联网安装依赖，同时启用宿主读限制和 shell/Git 密钥隔离；issue prompt 会明确指导 agent 用 `$TMPDIR` 内 venv/target 安装依赖，而不是把缺依赖当作终态或申请 `outside_sandbox`。工作区外工具链用可重复的 `--sandbox-read-root` 显式授予。网络 posture 是实验变量，应记录在同一 run 的命令配置中，不要通过 ambient 环境隐式改变。
-4. 给模型 issue 原文和明确规则：做最小修复、不要寻找或复制黄金答案、尽量运行相关测试、最终只能报告实际观察到的验证结果。
+2. 在可复用的 bare mirror 缓存中拉取目标仓库，再为每题创建独立普通 clone，并 checkout 到 `base_commit`。harness 还会从该 clone 创建一个共享对象库的 pristine baseline git worktree；它在 patch 工作区之外，只用于 before/after 行为和测试对比，默认运行结束后删除。
+3. 用 `internal/t3` 打开 coder agent。默认审批模式是 `auto`：工作区写入和沙箱内命令可自动执行，危险命令仍不会静默放行。评测工作区是一次性的；调用者可以显式选择 `yolo` 来测量全自动上限，但这不是默认语义。`coder eval` 接受与普通启动相同的 `--max-*` 预算和 `--fallback-model` 参数，并把它们逐题传入 adapter，因此 benchmark 测到的是同一套产品治理语义而不是评测专用旁路。`--sandbox-network` 会让沙箱内命令可联网安装依赖，同时启用宿主读限制和 shell/Git 密钥隔离；issue prompt 会明确指导 agent 用 `$TMPDIR` 内 venv/target 安装依赖，而不是把缺依赖当作终态或申请 `outside_sandbox`。工作区外工具链用可重复的 `--sandbox-read-root` 显式授予。baseline worktree 会作为窄读写沙箱授权传入 adapter，因此测试可以在其中产生构建 artifact，但 agent 不需要为了 baseline 对比而在真实 patch 工作区执行破坏性 `git checkout --` / `git clean`。工作区相对文件安全规则和凭据隐藏会镜像到 baseline copy，避免“同一份受保护文件因为换了一个 checkout 就可读”。issue prompt 要求 baseline 和 patch 工作区的验证命令分开执行；测试证据审计不会把只发生在 baseline 的通过计为 patch 验证证据。网络 posture 是实验变量，应记录在同一 run 的命令配置中，不要通过 ambient 环境隐式改变。
+4. 给模型 issue 原文和明确规则：做最小修复、不要寻找或复制黄金答案、尽量运行相关测试、需要前后对比时使用 pristine baseline worktree、最终只能报告实际观察到的验证结果。
 5. 运行结束后确认 `HEAD` 仍等于基线 commit，再用 `git add -N .` 加 `git diff --binary` 提取未提交完整补丁；如果模型自行提交或改写 ref，该题记为提取失败，而不是误判为空 patch，写成 SWE-bench predictions JSONL。
 6. 可选保留工作区；默认删除工作区但保留 patch、事件流、usage 和汇总，避免 50 个大仓库长期占磁盘。
 7. 调用官方 `python -m swebench.harness.run_evaluation` 在 Docker 镜像中应用 patch、注入隐藏测试并评分。coder 不重新实现 SWE-bench 的测试解析器。

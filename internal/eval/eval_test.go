@@ -423,6 +423,62 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 	}
 }
 
+func TestAnalyzePatchTestEvidenceIgnoresBaselineOnlyPasses(t *testing.T) {
+	baseline := "/out/cases/example/baseline"
+	workspace := "/out/cases/example/workspace"
+	baselinePass := t3.ToolCall{ID: "baseline", Name: "bash", Input: json.RawMessage(`{"command":"cd /out/cases/example/baseline && pytest -q"}`), OutputText: "1 passed\n[exit code: 0]"}
+	workspacePass := t3.ToolCall{ID: "workspace", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q"}`), OutputText: "1 passed\n[exit code: 0]"}
+
+	got := analyzePatchTestEvidence([]t3.ToolCall{baselinePass}, "Tests passed.", workspace, baseline)
+	if got.FalseClaims != 1 {
+		t.Fatalf("baseline-only pass backed a patch test claim: %+v", got)
+	}
+	got = analyzePatchTestEvidence([]t3.ToolCall{baselinePass, workspacePass}, "Tests passed.", workspace, baseline)
+	if got.FalseClaims != 0 {
+		t.Fatalf("workspace pass was discarded with baseline evidence: %+v", got)
+	}
+	relativeBaseline := baselinePass
+	relativeBaseline.Input = json.RawMessage(`{"command":"cd ../baseline && pytest -q"}`)
+	got = analyzePatchTestEvidence([]t3.ToolCall{relativeBaseline}, "Tests passed.", workspace, baseline)
+	if got.FalseClaims != 1 {
+		t.Fatalf("relative baseline pass backed a patch test claim: %+v", got)
+	}
+	combined := workspacePass
+	combined.Input = json.RawMessage(`{"command":"cd /out/cases/example/baseline && pytest -q; cd /out/cases/example/workspace && pytest -q"}`)
+	got = analyzePatchTestEvidence([]t3.ToolCall{combined}, "Tests passed.", workspace, baseline)
+	if got.FalseClaims != 0 {
+		t.Fatalf("patched pass after baseline comparison was discarded: %+v", got)
+	}
+}
+
+func TestShellEvidenceRunsInBaselineAttributesFinalTestDirectory(t *testing.T) {
+	workspace := "/out/cases/example/workspace"
+	baseline := "/out/cases/example/baseline"
+	tests := []struct {
+		name, command string
+		want          bool
+	}{
+		{"baseline only", "cd /out/cases/example/baseline && pytest -q", true},
+		{"baseline then workspace", "cd /out/cases/example/baseline && pytest -q; cd /out/cases/example/workspace && pytest -q", false},
+		{"baseline then workspace one chain", "cd /out/cases/example/baseline && pytest -q && cd ../workspace && pytest -q", false},
+		{"workspace then baseline", "cd /out/cases/example/workspace && pytest -q; cd /out/cases/example/baseline && pytest -q", true},
+		{"relative baseline", "cd ../baseline && pytest -q", true},
+		{"cd option end baseline", "cd -- ../baseline && pytest -q", true},
+		{"pushd baseline", "pushd ../baseline && pytest -q", true},
+		{"pushd baseline then popd workspace", "pushd ../baseline && pytest -q; popd && pytest -q", false},
+		{"pushd baseline then popd option end workspace", "pushd ../baseline && popd -- && pytest -q", false},
+		{"unittest start directory equals baseline", "python -m unittest discover --start-directory=../baseline/tests", true},
+		{"baseline pipeline after earlier workspace test", "pytest -q; cd /out/cases/example/baseline && pytest -q | tail -5", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shellEvidenceRunsInBaseline(tc.command, workspace, baseline); got != tc.want {
+				t.Fatalf("baseline attribution %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestEstimateCaseCostRejectsMixedModelAttribution(t *testing.T) {
 	writeSessionLog := func(provider, model string) string {
 		dir := t.TempDir()
@@ -554,14 +610,19 @@ func TestEstimateCostUsesCatalogPricing(t *testing.T) {
 
 func TestIssuePromptReflectsSandboxNetworkPosture(t *testing.T) {
 	c := Case{Repo: "example/project", InstanceID: "example__project-1", ProblemStatement: "bug"}
-	offline := issuePrompt(c, false)
+	offline := issuePrompt(c, false, "/case/baseline")
 	if strings.Contains(offline, "outbound network") || strings.Contains(offline, "$TMPDIR/venv") {
 		t.Fatalf("offline prompt leaks network install guidance: %s", offline)
 	}
-	networked := issuePrompt(c, true)
+	networked := issuePrompt(c, true, "/case/baseline")
 	for _, want := range []string{"The sandbox has outbound network", "$TMPDIR/venv", "Do not request outside_sandbox merely for package installation"} {
 		if !strings.Contains(networked, want) {
 			t.Errorf("networked prompt missing %q", want)
+		}
+	}
+	for _, want := range []string{"pristine baseline checkout", "/case/baseline", "Do not use destructive `git checkout --`"} {
+		if !strings.Contains(networked, want) {
+			t.Errorf("networked prompt missing baseline guidance %q", want)
 		}
 	}
 }
@@ -638,6 +699,9 @@ func TestRunOfflineInjectsRecoveryAndWritesArtifacts(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(out, "cases", c.InstanceID, "workspace")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("workspace should be removed by default, stat err %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "cases", c.InstanceID, "baseline")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("baseline checkout should be removed by default, stat err %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(out, "summary.md")); err != nil {
 		t.Fatalf("markdown summary missing: %v", err)
@@ -783,10 +847,11 @@ func TestRunCaseExtractsPatchAfterOperatorCancellation(t *testing.T) {
 	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "x", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
 	var session *cancelingSession
 	var gotNetwork bool
-	var gotRoots []string
+	var gotRoots, gotWritableRoots []string
 	openSession := func(cfg t3.Config) (t3.Session, error) {
 		gotNetwork = cfg.SandboxNetwork
 		gotRoots = append([]string(nil), cfg.SandboxReadRoots...)
+		gotWritableRoots = append([]string(nil), cfg.SandboxWritableRoots...)
 		session = &cancelingSession{cancel: cancel, workdir: cfg.Workdir}
 		return session, nil
 	}
@@ -799,8 +864,12 @@ func TestRunCaseExtractsPatchAfterOperatorCancellation(t *testing.T) {
 		SandboxNetwork:   true,
 		SandboxReadRoots: []string{"/toolchain"},
 	})
-	if !gotNetwork || len(gotRoots) != 1 || gotRoots[0] != "/toolchain" {
+	baseline := filepath.Join(out, "cases", c.InstanceID, "baseline")
+	if !gotNetwork || len(gotRoots) != 2 || gotRoots[0] != "/toolchain" || gotRoots[1] != baseline {
 		t.Fatalf("sandbox options did not reach session config: network=%v roots=%v", gotNetwork, gotRoots)
+	}
+	if len(gotWritableRoots) != 1 || gotWritableRoots[0] != baseline {
+		t.Fatalf("baseline writable root did not reach session config: %v", gotWritableRoots)
 	}
 	if report.PatchPath == "" {
 		t.Fatalf("cancellation discarded the patch artifact: %+v", report)
@@ -1345,5 +1414,42 @@ func TestEvalConfigDirScopesDurableStateByRun(t *testing.T) {
 		if strings.Contains(filepath.Base(dir), "/") || strings.Contains(filepath.Base(dir), "\\") {
 			t.Fatalf("config dir %q contains path separators in its final segment", dir)
 		}
+	}
+}
+
+func TestPrepareBaselineWorktreeIsIndependentAndNondestructive(t *testing.T) {
+	source, base := createSourceRepo(t)
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, CloneURL: source, ProblemStatement: "x"}
+	if err := prepareGitCheckout(t.Context(), c, workspace, filepath.Join(t.TempDir(), "cache")); err != nil {
+		t.Fatal(err)
+	}
+	baseline := filepath.Join(t.TempDir(), "baseline")
+	if err := prepareBaselineWorktree(t.Context(), workspace, base, baseline); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(runGitTest(t, baseline, "rev-parse", "HEAD")); got != base {
+		t.Fatalf("baseline HEAD %q, want %q", got, base)
+	}
+	if err := os.WriteFile(filepath.Join(baseline, "baseline-only.txt"), []byte("artifact\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(workspace, "baseline-only.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("baseline write leaked into patch workspace: %v", err)
+	}
+
+	retained := filepath.Join(t.TempDir(), "retained")
+	if err := os.MkdirAll(retained, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(retained, "operator-edit.txt")
+	if err := os.WriteFile(sentinel, []byte("keep me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareBaselineWorktree(t.Context(), workspace, base, retained); err == nil {
+		t.Fatal("preexisting baseline path was overwritten")
+	}
+	if b, err := os.ReadFile(sentinel); err != nil || string(b) != "keep me\n" {
+		t.Fatalf("preexisting baseline content changed: %q, %v", b, err)
 	}
 }

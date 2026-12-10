@@ -324,31 +324,16 @@ func appendUnique(paths []string, more ...string) []string {
 	return paths
 }
 
-// installSafetyPolicy wires the task policy into both enforcement layers:
-// framework filesystem permissions for file tools, and sandbox path denials for
-// shell commands. The two layers are complementary. File permissions can ask a
-// human; OS sandbox rules cannot, so ask/deny rules that have a literal shell
-// interpretation become denials there. Wildcard-only rules remain file-tool
-// guardrails, while the built-in scan hides existing credential files even when
-// they are nested below the workspace root.
-func installSafetyPolicy(env *code.Environment, raw json.RawMessage) ([]deep.Permission, error) {
-	p, err := loadSafetyPolicy(raw)
-	if err != nil {
-		return nil, err
-	}
-	userPermissions, err := userFilePermissions(env.Workdir, p)
-	if err != nil {
-		return nil, err
-	}
-	permissions := append(append([]deep.Permission(nil), userPermissions...), builtinSensitiveFilePermissions(env.Workdir)...)
-	filterAutomaticContext(env, permissions)
-	// Only restrictive user rules are compiled into shell path rules here. An
-	// allow rule cannot be represented as an exception without risking a broad
-	// parent re-bind that exposes a separately protected child in bubblewrap;
-	// shell enforcement therefore remains stricter than the file tools in that
-	// overlapping-rule case. Built-in sensitive-file handling uses the scan
-	// below so that an explicit first-match user allow can still suppress shell
-	// hiding for a trusted fixture.
+// installShellSafetyForRoot mirrors workspace-relative file restrictions onto
+// one shell-visible tree. Shell commands cannot pause for filesystem approval,
+// so ask/deny rules that have a literal shell interpretation become denials
+// there. An allow rule still cannot be represented as an exception without
+// risking a broad parent re-bind that exposes a separately protected child in
+// bubblewrap; shell enforcement therefore remains stricter than file tools in
+// that overlapping-rule case. Built-in sensitive-file handling scans this root
+// as well: copying a checkout must never copy a hole in credential protection.
+func installShellSafetyForRoot(env *code.Environment, root string, userPermissions []deep.Permission) error {
+	permissions := append(append([]deep.Permission(nil), userPermissions...), builtinSensitiveFilePermissions(root)...)
 	var restrictive []deep.Permission
 	for _, rule := range userPermissions {
 		if rule.Deny || rule.Ask {
@@ -360,13 +345,9 @@ func installSafetyPolicy(env *code.Environment, raw json.RawMessage) ([]deep.Per
 	env.Sandbox.AllowRead = appendUnique(env.Sandbox.AllowRead, shell.AllowRead...)
 	env.Sandbox.DenyWrite = appendUnique(env.Sandbox.DenyWrite, shell.DenyWrite...)
 
-	hostCredentials := hostCredentialPaths()
-	env.Sandbox.DenyRead = appendUnique(env.Sandbox.DenyRead, hostCredentials...)
-	env.Sandbox.DenyWrite = appendUnique(env.Sandbox.DenyWrite, hostCredentials...)
-
-	sensitive, err := sensitiveWorkspaceFiles(env.Workdir)
+	sensitive, err := sensitiveWorkspaceFiles(root)
 	if err != nil {
-		return nil, fmt.Errorf("scan workspace credential files: %w", err)
+		return fmt.Errorf("scan credential files under %s: %w", root, err)
 	}
 	hideFromShell := func(path string) {
 		virtual := filepath.ToSlash(path)
@@ -383,5 +364,43 @@ func installSafetyPolicy(env *code.Environment, raw json.RawMessage) ([]deep.Per
 	for _, blockedDir := range sensitive.blockedDirs {
 		hideFromShell(blockedDir)
 	}
+	return nil
+}
+
+// installSafetyPolicy wires the task policy into both enforcement layers:
+// framework filesystem permissions for file tools, and sandbox path denials for
+// shell commands. The two layers are complementary. File permissions can ask a
+// human; OS sandbox rules cannot, so restrictive shell rules fail closed.
+// Shadow roots are shell-readable copies of the same checkout (currently the
+// eval baseline). They do not participate in file-tool permission because file
+// tools are confined to the real workspace, but their shell rules must mirror
+// the workspace exactly; otherwise copying the tree would bypass the policy.
+func installSafetyPolicy(env *code.Environment, raw json.RawMessage, shadowRoots []string) ([]deep.Permission, error) {
+	p, err := loadSafetyPolicy(raw)
+	if err != nil {
+		return nil, err
+	}
+	userPermissions, err := userFilePermissions(env.Workdir, p)
+	if err != nil {
+		return nil, err
+	}
+	permissions := append(append([]deep.Permission(nil), userPermissions...), builtinSensitiveFilePermissions(env.Workdir)...)
+	filterAutomaticContext(env, permissions)
+	if err := installShellSafetyForRoot(env, env.Workdir, userPermissions); err != nil {
+		return nil, err
+	}
+	for _, root := range shadowRoots {
+		shadowPermissions, err := userFilePermissions(root, p)
+		if err != nil {
+			return nil, err
+		}
+		if err := installShellSafetyForRoot(env, root, shadowPermissions); err != nil {
+			return nil, err
+		}
+	}
+
+	hostCredentials := hostCredentialPaths()
+	env.Sandbox.DenyRead = appendUnique(env.Sandbox.DenyRead, hostCredentials...)
+	env.Sandbox.DenyWrite = appendUnique(env.Sandbox.DenyWrite, hostCredentials...)
 	return permissions, nil
 }
