@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -302,5 +303,55 @@ func TestWorkspaceFactoryRebuildsWhenApprovalModeTightens(t *testing.T) {
 	}
 	if err := factory.close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestRestoreCheckpointScansPausedServiceThreads reproduces the service-only
+// rollback hazard: REST can create a second thread in the same workspace while
+// the task record still names the CLI thread. Restore must see that paused
+// service conversation before discarding checkout edits.
+func TestRestoreCheckpointScansPausedServiceThreads(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		sseTool(w, "service-write", "write_file", `{"path":"changed.txt","content":"changed"}`)
+	}))
+	defer provider.Close()
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	workdir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = workdir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+	checkpoint, err := CreateCheckpoint(t.Context(), workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{
+		Workdir: workdir, ConfigDir: t.TempDir(), Model: "openai:fixture", ApprovalMode: "ask",
+		AgentName: "task-service", SessionStorePath: filepath.Join(t.TempDir(), "sessions", "service", "coder.db"),
+	}
+	session, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	serviceThread := "local/operator/rest-thread"
+	result, err := session.Run(t.Context(), serviceThread, "write a file", func(Event) error { return nil })
+	if err != nil || result.Status != NeedsApproval {
+		t.Fatalf("service thread result %+v err=%v", result, err)
+	}
+
+	err = RestoreCheckpoint(t.Context(), cfg, ServiceThreadID("task-service"), checkpoint)
+	if err == nil || !strings.Contains(err.Error(), "waiting for an answer") {
+		t.Fatalf("restore error = %v", err)
 	}
 }
