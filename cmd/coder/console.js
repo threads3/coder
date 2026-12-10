@@ -132,6 +132,13 @@ function renderTasks(warnings) {
 
 async function selectTask(id) {
   state.selected = id;
+  // Selection is a navigation boundary. Drop the previous detail model and
+  // artifact contents before loading the next task; otherwise a slow or
+  // failed detail request would leave artifact controls bound to the prior
+  // task visibly underneath the new selection.
+  state.selectedDetail = null;
+  $('artifactView').textContent = '';
+  renderDetail();
   renderTasks([]);
   await refreshDetail(true);
 }
