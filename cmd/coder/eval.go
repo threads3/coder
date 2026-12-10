@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	bundled "github.com/threads3/coder/evals"
 	codereval "github.com/threads3/coder/internal/eval"
 	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/workspace"
 )
 
 // evalCommand wires the user-facing CLI to the internal benchmark runner. It
@@ -37,6 +39,7 @@ func evalCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	python := flags.String("python", "python3", "Python executable with the swebench package installed")
 	runID := flags.String("run-id", "", "SWE-bench harness run id (default: generated)")
 	governance := addBudgetFlags(flags)
+	safetyFlags := addPolicyFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -55,6 +58,14 @@ func evalCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		return fail(err)
 	}
 	budget, fallbackModels, err := governance.config()
+	if err != nil {
+		return fail(err)
+	}
+	state, err := workspace.StateDir()
+	if err != nil {
+		return fail(err)
+	}
+	policySnapshot, err := safetyFlags.snapshot(state)
 	if err != nil {
 		return fail(err)
 	}
@@ -95,6 +106,7 @@ func evalCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		ApprovalMode:   *mode,
 		Budget:         budget,
 		FallbackModels: append([]string(nil), fallbackModels...),
+		Policy:         append(json.RawMessage(nil), policySnapshot...),
 		Python:         *python,
 		Concurrency:    *concurrency,
 		HarnessWorkers: *harnessWorkers,

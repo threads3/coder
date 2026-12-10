@@ -1,0 +1,297 @@
+package t3
+
+import (
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/threads3/coder/internal/safety"
+	"github.com/threads3/threads3/backend"
+	"github.com/threads3/threads3/deep"
+	"github.com/threads3/threads3/policy"
+	"github.com/threads3/threads3/tools/coding"
+	"github.com/threads3/threads3/x/code"
+)
+
+// loadSafetyPolicy parses the exact policy snapshot carried by a task. The
+// snapshot is intentionally not a path: resume must reproduce the launch-time
+// rules even when the user later edits their default policy file.
+func loadSafetyPolicy(raw json.RawMessage) (safety.Policy, error) {
+	p, err := safety.Parse(raw)
+	if err != nil {
+		return safety.Policy{}, fmt.Errorf("task safety policy: %w", err)
+	}
+	return p, nil
+}
+
+// toolPolicyRules converts product JSON rules to the framework's policy rule
+// form. Validation normally happens when the file is loaded, but conversion is
+// still total so a hand-edited durable task record fails explicitly rather than
+// silently dropping a safety rule.
+func toolPolicyRules(p safety.Policy) ([]policy.Rule, error) {
+	out := make([]policy.Rule, 0, len(p.ToolRules))
+	for i, r := range p.ToolRules {
+		rule := policy.Rule{Tool: r.Tool, Command: append([]string(nil), r.Commands...)}
+		switch r.Decision {
+		case "allow":
+			rule.Decision = policy.DecisionAllow
+		case "ask":
+			rule.Decision = policy.DecisionAsk
+		case "deny":
+			rule.Decision = policy.DecisionDeny
+		default:
+			return nil, fmt.Errorf("tool_rules[%d]: unsupported decision %q", i, r.Decision)
+		}
+		out = append(out, rule)
+	}
+	return out, nil
+}
+
+// workspacePermissionPattern maps a workspace-relative policy glob onto the
+// absolute virtual path used by deep's workspace backend. The model-facing
+// coding dialect hides this distinction, but permission evaluation happens on
+// backend paths after relative input has been joined to the workdir.
+func workspacePermissionPattern(workdir, rel string) string {
+	root := strings.TrimSuffix(filepath.ToSlash(filepath.Clean(workdir)), "/")
+	rel = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel))), "./")
+	return root + "/" + rel
+}
+
+// userFilePermissions converts only the caller-configured file rules. Keeping
+// this layer separate lets the shell sandbox compile user rules without turning
+// coder's broad built-in sensitive-file prompt into an unconditional shell
+// denial that an explicit user allow could never override.
+func userFilePermissions(workdir string, p safety.Policy) ([]deep.Permission, error) {
+	out := make([]deep.Permission, 0, len(p.FileRules))
+	for i, r := range p.FileRules {
+		perm := deep.Permission{}
+		switch r.Decision {
+		case "allow":
+		case "ask":
+			perm.Ask = true
+		case "deny":
+			perm.Deny = true
+		default:
+			return nil, fmt.Errorf("file_rules[%d]: unsupported decision %q", i, r.Decision)
+		}
+		for _, op := range r.Operations {
+			switch op {
+			case "read":
+				perm.Operations = append(perm.Operations, deep.OpRead)
+			case "write":
+				perm.Operations = append(perm.Operations, deep.OpWrite)
+			default:
+				return nil, fmt.Errorf("file_rules[%d]: unsupported operation %q", i, op)
+			}
+		}
+		for _, path := range r.Paths {
+			perm.Paths = append(perm.Paths, workspacePermissionPattern(workdir, path))
+		}
+		out = append(out, perm)
+	}
+	return out, nil
+}
+
+// caseInsensitiveGlob rewrites the literal ASCII letters in a glob segment as
+// character classes. Sensitive-file protection is convention-based rather than
+// a user-authored include pattern, so `.ENV` and `.env` should receive the same
+// treatment on case-sensitive filesystems. Glob metacharacters are preserved.
+func caseInsensitiveGlob(pattern string) string {
+	var out strings.Builder
+	for _, r := range pattern {
+		if r >= 'a' && r <= 'z' {
+			out.WriteByte('[')
+			out.WriteRune(r)
+			out.WriteByte(byte(r - 'a' + 'A'))
+			out.WriteByte(']')
+		} else {
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
+// builtinSensitiveFilePermissions asks before exposing common credential files
+// through file tools. The broad rules use recursive globs so they apply both at
+// the repository root and in nested project directories. Example/template env
+// files are explicitly allowed first because they are intended to be committed
+// documentation rather than secret material.
+func builtinSensitiveFilePermissions(workdir string) []deep.Permission {
+	pattern := func(rel string) string { return workspacePermissionPattern(workdir, caseInsensitiveGlob(rel)) }
+	examples := []string{
+		pattern(".env.example"), pattern("**/.env.example"),
+		pattern(".env.sample"), pattern("**/.env.sample"),
+		pattern(".env.template"), pattern("**/.env.template"),
+	}
+	sensitive := []string{
+		pattern(".env"), pattern("**/.env"),
+		pattern(".env.*"), pattern("**/.env.*"),
+		pattern("*.pem"), pattern("**/*.pem"),
+		pattern("*.key"), pattern("**/*.key"),
+		pattern("*.p12"), pattern("**/*.p12"),
+		pattern("*.pfx"), pattern("**/*.pfx"),
+		pattern("id_rsa"), pattern("**/id_rsa"),
+		pattern("id_dsa"), pattern("**/id_dsa"),
+		pattern("id_ecdsa"), pattern("**/id_ecdsa"),
+		pattern("id_ed25519"), pattern("**/id_ed25519"),
+		pattern(".netrc"), pattern("**/.netrc"),
+		pattern(".npmrc"), pattern("**/.npmrc"),
+		pattern(".pypirc"), pattern("**/.pypirc"),
+		pattern(".git-credentials"), pattern("**/.git-credentials"),
+		pattern(".aws/credentials"), pattern("**/.aws/credentials"),
+		pattern(".kube/config"), pattern("**/.kube/config"),
+		pattern(".docker/config.json"), pattern("**/.docker/config.json"),
+	}
+	return []deep.Permission{
+		deep.Allow(deep.ReadWrite, examples...),
+		deep.AskFor(deep.ReadWrite, sensitive...),
+	}
+}
+
+// sensitiveWorkspaceFiles scans the checkout for existing files whose names
+// match coder's built-in credential heuristics. Shell commands cannot pause for
+// filesystem approval, so existing matches are hidden from the OS sandbox
+// instead. Dependency and VCS directories are skipped for the same reason the
+// search tools skip them: they are not project-authored configuration and make
+// the scan proportional to dependency size rather than repository size.
+func sensitiveWorkspaceFiles(root string) ([]string, error) {
+	ignored := map[string]bool{}
+	for _, dir := range backend.IgnoredDirs {
+		ignored[dir] = true
+	}
+	var out []string
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if path != root && ignored[entry.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if safety.SensitiveWorkspaceFile(rel) {
+			out = append(out, path)
+		}
+		return nil
+	})
+	return out, err
+}
+
+// permissionPatternMatches mirrors deep's filesystem permission matching. The
+// framework does not export that helper; duplicating the small matcher here is
+// safer than treating "no match" as permission to expose a scanned credential
+// file. A trailing /** also matches the directory itself, and ** spans any
+// number of intermediate path segments.
+func permissionPatternMatches(pattern, p string) bool {
+	pattern = backend.Clean(pattern)
+	p = backend.Clean(p)
+	if strings.HasSuffix(pattern, "/**") && p == strings.TrimSuffix(pattern, "/**") {
+		return true
+	}
+	return coding.MatchGlob(strings.TrimPrefix(pattern, "/"), strings.TrimPrefix(p, "/"))
+}
+
+// firstMatchAllows applies the first-match rule for one operation. It returns
+// false when no rule matches: callers use it only to decide whether an explicit
+// allow suppresses shell hiding, so unknown outcomes must fail closed.
+func firstMatchAllows(rules []deep.Permission, op deep.Operation, p string) bool {
+	for _, rule := range rules {
+		if !slices.Contains(rule.Operations, op) {
+			continue
+		}
+		for _, pattern := range rule.Paths {
+			if permissionPatternMatches(pattern, p) {
+				return !rule.Deny && !rule.Ask
+			}
+		}
+	}
+	return false
+}
+
+// hostCredentialPaths returns standard per-user credential locations that a
+// coding shell has no legitimate need to read. Reads outside the workspace are
+// otherwise visible to sandboxed commands in workspace-write mode; hiding these
+// locations closes the common `cat ~/.ssh/id_rsa` and cloud-credential escape
+// paths without making ordinary compiler/runtime files unavailable.
+func hostCredentialPaths() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	rel := []string{
+		".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker",
+		".password-store", ".netrc", ".git-credentials",
+		filepath.Join(".config", "gcloud"), filepath.Join(".config", "gh"),
+		filepath.Join(".config", "hub"), filepath.Join(".config", "sops"),
+		filepath.Join(".config", "age"),
+	}
+	out := make([]string, 0, len(rel))
+	for _, r := range rel {
+		out = append(out, filepath.Join(home, r))
+	}
+	return out
+}
+
+func appendUnique(paths []string, more ...string) []string {
+	for _, path := range more {
+		if path != "" && !slices.Contains(paths, path) {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
+// installSafetyPolicy wires the task policy into both enforcement layers:
+// framework filesystem permissions for file tools, and sandbox path denials for
+// shell commands. The two layers are complementary. File permissions can ask a
+// human; OS sandbox rules cannot, so ask/deny rules that have a literal shell
+// interpretation become denials there. Wildcard-only rules remain file-tool
+// guardrails, while the built-in scan hides existing credential files even when
+// they are nested below the workspace root.
+func installSafetyPolicy(env *code.Environment, raw json.RawMessage) ([]deep.Permission, error) {
+	p, err := loadSafetyPolicy(raw)
+	if err != nil {
+		return nil, err
+	}
+	userPermissions, err := userFilePermissions(env.Workdir, p)
+	if err != nil {
+		return nil, err
+	}
+	permissions := append(append([]deep.Permission(nil), userPermissions...), builtinSensitiveFilePermissions(env.Workdir)...)
+	// Only user rules are compiled into shell path rules here. Built-in
+	// sensitive-file handling uses the scan below so that an explicit first-match
+	// user allow can suppress shell hiding for a trusted fixture; compiling the
+	// built-in exact-path ask rules too would make that override impossible.
+	shell, _ := deep.ShellRules(userPermissions)
+	env.Sandbox.DenyRead = appendUnique(env.Sandbox.DenyRead, shell.DenyRead...)
+	env.Sandbox.AllowRead = appendUnique(env.Sandbox.AllowRead, shell.AllowRead...)
+	env.Sandbox.DenyWrite = appendUnique(env.Sandbox.DenyWrite, shell.DenyWrite...)
+
+	hostCredentials := hostCredentialPaths()
+	env.Sandbox.DenyRead = appendUnique(env.Sandbox.DenyRead, hostCredentials...)
+	env.Sandbox.DenyWrite = appendUnique(env.Sandbox.DenyWrite, hostCredentials...)
+
+	sensitive, err := sensitiveWorkspaceFiles(env.Workdir)
+	if err != nil {
+		return nil, fmt.Errorf("scan workspace credential files: %w", err)
+	}
+	for _, sensitivePath := range sensitive {
+		virtual := filepath.ToSlash(sensitivePath)
+		if !firstMatchAllows(permissions, deep.OpRead, virtual) {
+			env.Sandbox.DenyRead = appendUnique(env.Sandbox.DenyRead, sensitivePath)
+		}
+		if !firstMatchAllows(permissions, deep.OpWrite, virtual) {
+			env.Sandbox.DenyWrite = appendUnique(env.Sandbox.DenyWrite, sensitivePath)
+		}
+	}
+	return permissions, nil
+}

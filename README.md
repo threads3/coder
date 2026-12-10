@@ -34,6 +34,28 @@ coder task cleanup <task-id>
 
 审批模式为 `plan`（只读）、`ask`（默认）、`auto` 和 `yolo`。使用启动参数 `--approve-mode` 选择；支持记录审批决定的会话可在交互界面使用 `/approve-mode <mode>` 切换。新模式保存在任务记录中，只影响尚未决定的工具调用，不改写既有审批结果。旧会话仍可查询模式，但不能切换。只对信任的本地仓库运行；worktree 不是沙箱。shell 网络默认关闭，模型 API 仍需连接所选提供商。
 
+### 编码安全策略
+
+coder 默认叠加两类内置保护。第一类是敏感文件保护：`.env`（`.env.example`、`.env.sample`、`.env.template` 除外）、常见私钥/证书容器（如 `*.pem`、`*.key`、`*.p12`、`*.pfx`）、`.netrc`、`.npmrc`、`.pypirc`、`.git-credentials`、`.aws/credentials`、`.kube/config` 和 `.docker/config.json` 在文件工具中需要显式批准后才能读写；这些审批可在交互界面回答，也可用 `coder resume --answers` 在非交互流程中回答。启动时已经存在的匹配文件还会在 shell 沙箱中隐藏读写。第二类是宿主凭据保护：`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.azure`、`~/.kube`、`~/.docker`、`~/.config/gcloud`、`~/.config/gh` 等标准凭据位置会对 shell 隐藏读写，避免 `cat ~/.ssh/id_rsa` 这类命令把宿主密钥带入模型上下文。危险 Git 丢弃命令和沙箱外执行仍按原有分类策略审批；web 工具在 coder 中始终拒绝。
+
+可配置规则使用 JSON。用户级默认文件是 coder 状态目录下的 `policy.json`（例如 `$CODER_HOME/policy.json`）；也可用重复的 `--policy <path>` 显式叠加文件。因为文件规则按首条匹配生效，显式文件排在用户默认文件之前，重复的显式文件保持命令行顺序。仓库内文件不会隐式加载，因为仓库内容本身不可信；要使用项目策略，必须显式传 `--policy .coder/policy.json`。启动时所有规则会合成为一份快照写入 `workspace.json`，之后 `coder resume` 使用该快照，不会受后续编辑影响。schema：
+
+```json
+{
+  "version": 1,
+  "tool_rules": [
+    {"tool": "bash", "decision": "allow", "commands": ["go test", "git status"]},
+    {"tool": "bash:git_discard", "decision": "deny"}
+  ],
+  "file_rules": [
+    {"decision": "allow", "operations": ["read"], "paths": [".env.example"]},
+    {"decision": "ask", "operations": ["read", "write"], "paths": ["secrets/**"]}
+  ]
+}
+```
+
+`tool` 使用 threads3 的工具 glob；`bash:git_discard` 这类形式匹配已分类命令。`decision` 为 `allow`、`ask` 或 `deny`；`commands` 只能用于 `allow`，并按保守的简单命令/复合命令前缀匹配。文件规则路径始终是工作区相对路径，`read`/`write` 至少一个，第一条匹配规则生效；用户规则在内置敏感文件规则之前评估，因此可以显式允许可信 fixture。对 shell 而言，`ask` 无法交互回答，凡是能转换为字面目录/文件前缀的 ask/deny 文件规则都会在沙箱中 fail-closed 隐藏；纯通配规则仍由文件工具强制执行，shell 侧应配合 `tool_rules` 或内置扫描保护。显式 allow 不能放开 coder 对 web 工具的硬拒绝。当前版本不会过滤 shell 从 coder 进程继承的环境变量；如果启动环境本身含有凭据，应把它们视为仍可被 shell 命令读取，不要仅依赖本策略隔离。
+
 ### 运行预算和模型回退
 
 启动命令和 `coder eval` 都接受相同的治理参数：`--max-turns`、`--max-input-tokens`、`--max-output-tokens`、`--max-duration`、`--max-cost-usd` 和可重复/可逗号分隔的 `--fallback-model`。所有预算默认 unlimited；预算按“最近一次用户输入开启的运行”计算，交互中的新输入或运行中 steering 会开启新的预算边界。达到上限后，框架会给模型一次不带工具的简短收尾机会，而不是静默丢弃已有证据。

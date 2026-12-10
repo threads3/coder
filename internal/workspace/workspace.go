@@ -36,6 +36,11 @@ type Workspace struct {
 	BudgetMaxDuration     time.Duration `json:"budget_max_duration_ns,omitempty"`
 	BudgetMaxCostUSD      float64       `json:"budget_max_cost_usd,omitempty"`
 	FallbackModels        []string      `json:"fallback_models,omitempty"`
+	// Policy is the exact merged user policy snapshot selected at launch. It is
+	// stored as raw canonical JSON so workspace does not depend on the adapter or
+	// framework layers; resume passes the bytes back to the same parser instead
+	// of rereading mutable user policy files.
+	Policy json.RawMessage `json:"policy,omitempty"`
 }
 
 func StateDir() (string, error) {
