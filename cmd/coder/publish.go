@@ -373,9 +373,19 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 	if err != nil {
 		return err
 	}
-	trustedRemote := strings.EqualFold(branchSHA, w.PublishedCommit) ||
-		w.PublishPendingCommit != "" && strings.EqualFold(branchSHA, w.PublishPendingCommit)
-	if !trustedRemote {
+	if w.PublishPendingCommit != "" && strings.EqualFold(branchSHA, w.PublishPendingCommit) {
+		// Exact equality with the durable pre-push candidate reconciles an
+		// outcome-unknown update: the object must be the one coder materialized,
+		// regardless of who later pushed the same object. Promote it before any
+		// newer revision is attempted so a failed follow-up push cannot strand
+		// provenance by overwriting the only pending record.
+		w.PublishedCommit = branchSHA
+		w.PublishPendingCommit = ""
+		if err := w.Save(state); err != nil {
+			return fmt.Errorf("reconcile pending publication update: %w", err)
+		}
+	}
+	if !strings.EqualFold(branchSHA, w.PublishedCommit) {
 		return fmt.Errorf("remote branch %s is at %s, not recorded publish commit %s; refusing to overwrite external work", branch, branchSHA, w.PublishedCommit)
 	}
 	if !strings.EqualFold(branchSHA, commit) {
