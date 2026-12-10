@@ -470,6 +470,16 @@ func TestEstimateCostUsesCatalogPricing(t *testing.T) {
 	if math.Abs(cost-0.0105) > 1e-9 {
 		t.Fatalf("fallback anthropic cost %.8f", cost)
 	}
+	// Dated OpenAI deployment IDs are aliases of their undated catalog model.
+	// Missing that normalization makes gpt-5-nano-2025-08-07 fall through to
+	// the generic gpt-5 glob and overstates cost by 25x.
+	cost, known = estimateCost("openai:gpt-5-nano-2025-08-07", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
+	if !known {
+		t.Fatal("cost unknown for dated GPT-5 nano deployment")
+	}
+	if math.Abs(cost-0.00025) > 1e-9 {
+		t.Fatalf("dated GPT-5 nano cost %.8f", cost)
+	}
 	if _, known := estimateCost("example:unknown", &schema.Usage{InputTokens: 1, Known: true}); known {
 		t.Fatal("unknown model unexpectedly produced a known cost")
 	}

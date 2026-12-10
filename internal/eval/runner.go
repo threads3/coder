@@ -644,6 +644,14 @@ func estimateCost(spec string, usage *schema.Usage) (float64, bool) {
 	// for example DeepSeek cache reads are priced far below its generic rate.
 	entry, ok := catalog.DefaultCatalog().Lookup(spec)
 	if !ok {
+		if alias, isAlias := openAIDatedDeploymentAlias(spec); isAlias {
+			entry, ok = catalog.DefaultCatalog().Lookup(alias)
+			if ok {
+				spec = alias
+			}
+		}
+	}
+	if !ok {
 		// The catalog is the preferred source, but provider preset aliases can be
 		// older than the generated catalog IDs (notably anthropic:claude-sonnet-4-5).
 		// The broad fallback table is less precise than a catalog hit, yet it is
@@ -668,6 +676,36 @@ func estimateCost(spec string, usage *schema.Usage) (float64, bool) {
 		return 0, false
 	}
 	return entry.Cost(*usage)
+}
+
+// openAIDatedDeploymentAlias maps OpenAI's dated deployment IDs such as
+// gpt-5-nano-2025-08-07 to the undated catalog model. The dated ID is a
+// deployment snapshot of the same model family, so for cost estimation it is a
+// much closer alias than the broad provider glob that would otherwise match.
+// Catalog lookup still tries the exact spelling first; this helper only supplies
+// a fallback candidate when the exact dated ID is absent.
+func openAIDatedDeploymentAlias(spec string) (string, bool) {
+	providerName, modelName, found := strings.Cut(spec, ":")
+	if !found || providerName != "openai" || len(modelName) < len("m-2006-01-02") {
+		return "", false
+	}
+	dateStart := len(modelName) - len("2006-01-02")
+	if modelName[dateStart-1] != '-' {
+		return "", false
+	}
+	date := modelName[dateStart:]
+	for i, r := range date {
+		if i == 4 || i == 7 {
+			if r != '-' {
+				return "", false
+			}
+			continue
+		}
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	return providerName + ":" + modelName[:dateStart-1], true
 }
 
 // cumulativeUsageCertainlyBaseTier reports whether a cumulative input total is
