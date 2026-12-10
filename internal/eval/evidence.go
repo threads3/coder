@@ -412,9 +412,12 @@ func isTestCall(call *syntax.CallExpr) (testRunnerKind, bool) {
 		return testRunnerGeneric, false
 	}
 	// Sympy's conventional bin/test entry point is a repository test runner,
-	// unlike the bare shell/Unix utility named test. Require the bin/ path so a
-	// bare "test" invocation cannot be mistaken for project verification.
-	if name == "test" && (args[0].value == "bin/test" || strings.HasSuffix(args[0].value, "/bin/test")) {
+	// unlike the bare shell/Unix utility named test. Require the relative
+	// repository spelling: absolute paths such as /usr/bin/test name the system
+	// predicate utility, and even an absolute workspace spelling is not portable
+	// evidence because the audit does not know which checkout root the caller
+	// intended.
+	if name == "test" && (args[0].value == "bin/test" || args[0].value == "./bin/test") {
 		return testRunnerGeneric, true
 	}
 	if len(args) < 2 || !args[1].static {
