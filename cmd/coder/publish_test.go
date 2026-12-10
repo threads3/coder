@@ -303,6 +303,54 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 		t.Fatalf("interrupted update recovery moved remote branch: %s", got)
 	}
 
+	// A retry can race an earlier outcome-unknown push. When the same reviewed
+	// patch already has a durable pending candidate, update must reuse that exact
+	// object instead of replacing provenance with a timestamp-only commit.
+	if err := os.WriteFile(filepath.Join(w.Path, "sample.txt"), []byte("overlap\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_COMMITTER_DATE", "1700000200 +0000")
+	pendingCommit, cleanupPending, err := materializeReviewedPatch(t.Context(), state, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupPending(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(filepath.Join(state, "tasks", w.ID, "workspace.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &record); err != nil {
+		t.Fatal(err)
+	}
+	record.PublishPendingCommits = []string{pendingCommit}
+	raw, err = json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "tasks", w.ID, "workspace.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_COMMITTER_DATE", "1700000300 +0000")
+	branchHead.Store(updated.Commit)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--update"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("overlapping pending update exit=%d stderr=%s", code, &stderr)
+	}
+	var overlap publishOutput
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &overlap); err != nil {
+		t.Fatalf("overlapping pending update output %q: %v", &stdout, err)
+	}
+	if overlap.Commit != pendingCommit {
+		t.Fatalf("retry replaced pending provenance: got %s want exact pending %s", overlap.Commit, pendingCommit)
+	}
+	if got := gitTest(t, root, "--git-dir", remote, "rev-parse", "refs/heads/"+out.Branch); got != pendingCommit {
+		t.Fatalf("overlapping pending retry pushed wrong commit: %s", got)
+	}
+	updated = overlap
+
 	// A maintainer may sign or recreate the published commit without changing
 	// its tree or message. That new object is still external provenance, so
 	// update must fail closed and the conditional push lease must leave it
