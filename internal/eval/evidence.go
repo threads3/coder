@@ -210,8 +210,13 @@ func scanShellEvidenceCall(call *syntax.CallExpr, state *shellEvidenceScan, base
 			if !arg.static {
 				continue
 			}
-			if strings.Contains(arg.value, baseline) || pathWithinShellRoot(resolveShellEvidencePath(state.cwd, arg.value), baseline) {
-				inBaseline = true
+			for _, value := range shellEvidencePathValues(arg.value) {
+				if strings.Contains(value, baseline) || pathWithinShellRoot(resolveShellEvidencePath(state.cwd, value), baseline) {
+					inBaseline = true
+					break
+				}
+			}
+			if inBaseline {
 				break
 			}
 		}
@@ -258,6 +263,22 @@ func shellDirectoryChangeTarget(args []shellArg) (target string, hasTarget bool,
 		return arg.value, true, true
 	}
 	return "", false, true
+}
+
+// shellEvidencePathValues exposes both a whole argument and the value half of
+// --option=value spellings. Test runners commonly accept collection roots in
+// either form (`--start-directory DIR` or `--start-directory=DIR`); checking
+// only the whole option would hide the baseline path behind its option name.
+// This intentionally treats every option value as path-like when it resolves
+// under baseline. That can discard some true workspace evidence, but it never
+// converts baseline evidence into patch evidence, which is the audit's
+// security-critical direction.
+func shellEvidencePathValues(value string) []string {
+	values := []string{value}
+	if index := strings.IndexByte(value, '='); index >= 0 && index+1 < len(value) {
+		values = append(values, value[index+1:])
+	}
+	return values
 }
 
 func resolveShellEvidencePath(cwd, value string) string {
