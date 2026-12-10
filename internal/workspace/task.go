@@ -2,6 +2,8 @@ package workspace
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -150,6 +152,24 @@ func Lock(ctx context.Context, state, id string) (func() error, error) {
 	if _, err := os.Stat(filepath.Join(task, "workspace.json")); err != nil {
 		return nil, err
 	}
+	w, err := record(state, id)
+	if err != nil {
+		return nil, err
+	}
+	lockID := id
+	if w.InPlace {
+		resolved, err := resolvePath(w.Path)
+		if err != nil {
+			return nil, err
+		}
+		// In-place tasks derive no isolation from their task ID: two records can
+		// intentionally name the same checkout. The execution mutex must therefore
+		// be checkout-scoped. Hashing the canonical path keeps the JSONL lock ID
+		// inside the framework's portable filename alphabet while avoiding any
+		// workspace-path disclosure in the task-locks directory.
+		sum := sha256.Sum256([]byte(resolved))
+		lockID = "checkout-" + base64.RawURLEncoding.EncodeToString(sum[:])
+	}
 	dir := filepath.Join(filepath.Dir(filepath.Dir(task)), "task-locks")
 	resolved, err := resolvePath(dir)
 	if err != nil {
@@ -159,9 +179,9 @@ func Lock(ctx context.Context, state, id string) (func() error, error) {
 		return nil, errors.New("task lock directory must not relocate through a symlink")
 	}
 	store := log.NewJSONL(dir)
-	h, err := store.Create(ctx, log.Header{ID: id})
+	h, err := store.Create(ctx, log.Header{ID: lockID})
 	if errors.Is(err, log.ErrExists) {
-		h, err = store.Open(ctx, id, log.ReadWrite)
+		h, err = store.Open(ctx, lockID, log.ReadWrite)
 	}
 	if errors.Is(err, log.ErrAlreadyOwned) {
 		return nil, fmt.Errorf("task %s is in use: %w", id, err)

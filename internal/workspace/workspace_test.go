@@ -1,11 +1,14 @@
 package workspace
 
 import (
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/threads3/threads3/log"
 )
 
 func TestPrepareCopiesInitializedSubmodulesWithoutRemotes(t *testing.T) {
@@ -171,5 +174,31 @@ func TestRecordRejectsUnknownSessionBackend(t *testing.T) {
 	}
 	if _, err := record(state, id); err == nil || !strings.Contains(err.Error(), "invalid task workspace record") {
 		t.Fatalf("record error = %v", err)
+	}
+}
+
+func TestInPlaceTasksShareCheckoutLock(t *testing.T) {
+	repo, state := t.TempDir(), t.TempDir()
+	mustGit(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repo, "add", "sample.txt")
+	commit(t, repo)
+	first, err := Prepare(t.Context(), repo, state, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Prepare(t.Context(), repo, state, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := Lock(t.Context(), state, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if _, err := Lock(t.Context(), state, second.ID); !errors.Is(err, log.ErrAlreadyOwned) {
+		t.Fatalf("second in-place lock err = %v", err)
 	}
 }
