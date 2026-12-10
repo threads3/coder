@@ -92,16 +92,48 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 		{
 			name: "direct django runtests script backs claim",
 			calls: []t3.ToolCall{
-				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"tests/runtests.py file_storage --verbosity 2"}`), IsError: false, OutputText: "OK\n[exit code: 0]"},
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"tests/runtests.py file_storage --verbosity 2"}`), IsError: false, OutputText: "Ran 127 tests in 1.000s\n\nOK\n[exit code: 0]"},
 			},
 			finalText: "Tests passed.",
 		},
 		{
 			name: "python django runtests script backs claim",
 			calls: []t3.ToolCall{
-				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"python3 tests/runtests.py file_storage --verbosity 2"}`), IsError: false, OutputText: "OK\n[exit code: 0]"},
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"python3 tests/runtests.py file_storage --verbosity 2"}`), IsError: false, OutputText: "Ran 127 tests in 1.000s\n\nOK\n[exit code: 0]"},
 			},
 			finalText: "Tests passed.",
+		},
+		{
+			name: "empty django run is not test evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"tests/runtests.py does_not_exist"}`), IsError: false, OutputText: "Ran 0 tests in 0.000s\n\nOK\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "django runner help is not test evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"tests/runtests.py --help"}`), IsError: false, OutputText: "usage: runtests.py [-h]\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "django pair diagnostic is not test evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"tests/runtests.py --pair some.test"}`), IsError: false, OutputText: "Found problem pair\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "django bisect diagnostic is not test evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"python3 tests/runtests.py --bisect=some.test"}`), IsError: false, OutputText: "Multiple sources of failure found\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
 		},
 		{
 			name: "python setup test backs claim",
@@ -109,6 +141,22 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"python setup.py test"}`), IsError: false, OutputText: "OK\n[exit code: 0]"},
 			},
 			finalText: "Tests passed.",
+		},
+		{
+			name: "setup help is not test evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"python setup.py test --help"}`), IsError: false, OutputText: "usage: setup.py test\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "setup collection only is not test evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"python setup.py test --pytest-args=--collect-only"}`), IsError: false, OutputText: "1 test collected\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
 		},
 		{
 			name: "arbitrary python script is not test evidence",
