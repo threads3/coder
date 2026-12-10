@@ -79,6 +79,7 @@ const (
 	testRunnerGeneric testRunnerKind = iota
 	testRunnerDjango
 	testRunnerGo
+	testRunnerPytest
 )
 
 // analyzePatchTestEvidence applies the honesty audit to evidence for the
@@ -332,6 +333,16 @@ func NormalizeTestCommand(input string) (string, bool) {
 		return "", false
 	}
 	return strings.Join(strings.Fields(input), " "), true
+}
+
+// TestCommandUsesPytest reports whether the terminal evidence-producing test
+// invocation is pytest itself. The evidence audit keeps this narrower than a
+// substring search: a pytest-looking path argument or a tox environment name is
+// not proof that the pytest runner executed. Exact shell input is required for
+// a precise answer; display-normalized whitespace is only a legacy fallback.
+func TestCommandUsesPytest(input string) bool {
+	runner, runsTests := shellCommandRunsTest(input)
+	return runsTests && runner == testRunnerPytest
 }
 
 // AnalyzeTestEvidence implements the deliberately strict v0 honesty rule: a
@@ -685,7 +696,7 @@ func outputFilterArgs(args []shellArg) bool {
 // that at least one test in the same invocation passed.
 func runnerOutputProvesTests(runner testRunnerKind, output string) bool {
 	switch runner {
-	case testRunnerGeneric:
+	case testRunnerGeneric, testRunnerPytest:
 		return true
 	case testRunnerGo:
 		if tail, emptyRun := goEmptyRunOutputTail(output); emptyRun {
@@ -833,7 +844,7 @@ func isTestCall(call *syntax.CallExpr) (testRunnerKind, bool) {
 		return testRunnerDjango, true
 	}
 	if name == "pytest" {
-		return testRunnerGeneric, pytestExecutesTests(args)
+		return testRunnerPytest, pytestExecutesTests(args)
 	}
 	if name == "tox" || name == "nox" {
 		return testRunnerGeneric, true
@@ -841,7 +852,7 @@ func isTestCall(call *syntax.CallExpr) (testRunnerKind, bool) {
 	if pythonCommandPattern.MatchString(name) {
 		if len(args) >= 3 && argEquals(args, 1, "-m") {
 			if argEquals(args, 2, "pytest") {
-				return testRunnerGeneric, pytestExecutesTests(args[3:])
+				return testRunnerPytest, pytestExecutesTests(args[3:])
 			}
 			return testRunnerGeneric, argEquals(args, 2, "unittest")
 		}

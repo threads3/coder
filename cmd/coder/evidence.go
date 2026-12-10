@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	codereval "github.com/threads3/coder/internal/eval"
@@ -107,11 +108,12 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 	// success may also support a truthful resume of the same logical input, but
 	// only when the command was not rerun and observed failing in this invocation.
 	if artifact.FalseClaims == 0 && len(current.Claims) != 0 {
-		currentSuccess := len(current.SuccessfulCommands) != 0
+		pytestSpecific := claimsExplicitlyNamePytest(current.Claims)
+		currentSuccess := successfulEvidenceSupportsClaim(current.SuccessfulCommands, pytestSpecific, artifact.SuccessfulCommandDetails)
 		invalidated := failedReruns(priorSuccessfulCommands, current)
 		priorSuccessSupportsClaim := false
 		for _, command := range priorSuccessfulCommands {
-			if !invalidated[command] {
+			if !invalidated[command] && successfulCommandSupportsClaim(command, pytestSpecific, artifact.SuccessfulCommandDetails) {
 				priorSuccessSupportsClaim = true
 				break
 			}
@@ -129,6 +131,47 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 		return "", fmt.Errorf("write test evidence artifact: %w", err)
 	}
 	return path, nil
+}
+
+var pytestClaimWordPattern = regexp.MustCompile(`(?i)\bpytest\b`)
+
+// claimsExplicitlyNamePytest narrows support only for claims which name the
+// runner themselves. Generic "tests passed" prose remains intentionally broad
+// in v0 because the artifact does not reconstruct a precise claim-to-command
+// graph; once the model says "pytest passed", however, an unrelated Go suite
+// is not evidence for that specific statement.
+func claimsExplicitlyNamePytest(claims []string) bool {
+	for _, claim := range claims {
+		if pytestClaimWordPattern.MatchString(claim) {
+			return true
+		}
+	}
+	return false
+}
+
+func successfulEvidenceSupportsClaim(commands []string, pytestSpecific bool, details []codereval.TestCommandEvidence) bool {
+	for _, command := range commands {
+		if successfulCommandSupportsClaim(command, pytestSpecific, details) {
+			return true
+		}
+	}
+	return false
+}
+
+func successfulCommandSupportsClaim(command string, pytestSpecific bool, details []codereval.TestCommandEvidence) bool {
+	if !pytestSpecific {
+		return true
+	}
+	for _, detail := range details {
+		if detail.Display == command && codereval.TestCommandUsesPytest(detail.Input) {
+			return true
+		}
+	}
+	// Artifacts written before exact inputs were retained contain display-only
+	// commands. Simple one-line pytest commands still parse correctly after
+	// display normalization; multiline legacy commands conservatively fail to
+	// support a runner-specific claim rather than guessing from a substring.
+	return codereval.TestCommandUsesPytest(command)
 }
 
 // failedReruns returns the prior successful checks whose current rerun was
