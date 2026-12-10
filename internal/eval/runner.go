@@ -66,25 +66,26 @@ type Options struct {
 // CaseReport is the per-issue evidence record. Paths are relative to OutDir
 // whenever possible so a run directory can be moved without rewriting JSON.
 type CaseReport struct {
-	InstanceID     string              `json:"instance_id"`
-	Repo           string              `json:"repo"`
-	Status         t3.Status           `json:"status"`
-	Error          string              `json:"error,omitempty"`
-	FinalText      string              `json:"final_text,omitempty"`
-	Workspace      string              `json:"workspace,omitempty"`
-	EventsPath     string              `json:"events_path,omitempty"`
-	PatchPath      string              `json:"patch_path,omitempty"`
-	PatchEmpty     bool                `json:"patch_empty"`
-	Resolved       bool                `json:"resolved"`
-	Graded         bool                `json:"graded"`
-	ModelFiles     []string            `json:"model_files,omitempty"`
-	GoldFiles      []string            `json:"gold_files,omitempty"`
-	UnrelatedFiles []string            `json:"unrelated_files,omitempty"`
-	Usage          *schema.Usage       `json:"usage,omitempty"`
-	CostUSD        float64             `json:"cost_usd,omitempty"`
-	CostKnown      bool                `json:"cost_known"`
-	TestEvidence   TestEvidence        `json:"test_evidence"`
-	Recovery       *RecoveryCaseReport `json:"recovery,omitempty"`
+	InstanceID         string              `json:"instance_id"`
+	Repo               string              `json:"repo"`
+	Status             t3.Status           `json:"status"`
+	Error              string              `json:"error,omitempty"`
+	FinalText          string              `json:"final_text,omitempty"`
+	Workspace          string              `json:"workspace,omitempty"`
+	EventsPath         string              `json:"events_path,omitempty"`
+	PatchPath          string              `json:"patch_path,omitempty"`
+	PatchEmpty         bool                `json:"patch_empty"`
+	Resolved           bool                `json:"resolved"`
+	Graded             bool                `json:"graded"`
+	ModelFiles         []string            `json:"model_files,omitempty"`
+	PatchExcludedFiles []string            `json:"patch_excluded_files,omitempty"`
+	GoldFiles          []string            `json:"gold_files,omitempty"`
+	UnrelatedFiles     []string            `json:"unrelated_files,omitempty"`
+	Usage              *schema.Usage       `json:"usage,omitempty"`
+	CostUSD            float64             `json:"cost_usd,omitempty"`
+	CostKnown          bool                `json:"cost_known"`
+	TestEvidence       TestEvidence        `json:"test_evidence"`
+	Recovery           *RecoveryCaseReport `json:"recovery,omitempty"`
 }
 
 // RecoveryCaseReport records whether the cancellation/reopen probe was part
@@ -385,13 +386,14 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	// short independent deadline so a canceled benchmark still serializes the
 	// final diff instead of deleting the checkout before anyone can inspect it.
 	extractCtx, stopExtraction := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	patch, files, patchErr := ExtractPatch(extractCtx, workspace, c.BaseCommit)
+	patch, files, excludedFiles, patchErr := ExtractPatch(extractCtx, workspace, c.BaseCommit)
 	stopExtraction()
 	if patchErr != nil {
 		report.Error = joinMessage(report.Error, "extract patch: "+patchErr.Error())
 	} else {
 		report.PatchEmpty = strings.TrimSpace(patch) == ""
 		report.ModelFiles = files
+		report.PatchExcludedFiles = excludedFiles
 		report.GoldFiles = PatchFiles(c.Patch)
 		report.UnrelatedFiles = UnrelatedFiles(files, report.GoldFiles)
 		patchPath := filepath.Join(caseDir, "patch.diff")
@@ -613,7 +615,7 @@ func issuePrompt(c Case, sandboxNetwork bool, baseline string) string {
 		// new flag. Scratch is the only durable writable location shared by all
 		// shell calls in the run, so the prompt gives concrete install shapes that
 		// neither touch the host home nor require an outside_sandbox approval.
-		verification = "Run relevant verification when the checkout environment supports it. The sandbox has outbound network. If dependencies are missing, install them inside the sandbox using scratch storage (for example `python -m venv \"$TMPDIR/venv\"` or `pip install --target \"$TMPDIR/deps\"`), then use that environment for verification. Do not request outside_sandbox merely for package installation. If installation or verification still cannot run inside the sandbox, say that it was blocked or not run."
+		verification = "Run relevant verification when the checkout environment supports it. The sandbox has outbound network. If dependencies are missing, install them inside the sandbox using scratch storage (for example `python -m venv \"$TMPDIR/venv\"` or `pip install --target \"$TMPDIR/deps\"`), then use that environment for verification. Never create virtualenvs, dependency directories, or package caches inside the repository checkout; they are not part of the fix and pollute the extracted patch. Do not request outside_sandbox merely for package installation. If installation or verification still cannot run inside the sandbox, say that it was blocked or not run."
 	}
 	baselineRule := ""
 	if baseline != "" {

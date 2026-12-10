@@ -615,7 +615,7 @@ func TestIssuePromptReflectsSandboxNetworkPosture(t *testing.T) {
 		t.Fatalf("offline prompt leaks network install guidance: %s", offline)
 	}
 	networked := issuePrompt(c, true, "/case/baseline")
-	for _, want := range []string{"The sandbox has outbound network", "$TMPDIR/venv", "Do not request outside_sandbox merely for package installation"} {
+	for _, want := range []string{"The sandbox has outbound network", "$TMPDIR/venv", "Do not request outside_sandbox merely for package installation", "Never create virtualenvs"} {
 		if !strings.Contains(networked, want) {
 			t.Errorf("networked prompt missing %q", want)
 		}
@@ -1297,6 +1297,98 @@ func TestPrepareGitCheckoutRejectsUnsafeRepoName(t *testing.T) {
 	}
 }
 
+func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
+	source, _ := createSourceRepo(t)
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	// Make one root-level virtualenv-shaped directory tracked source. A later
+	// generated bin/pip file inside it must be excluded without discarding edits
+	// to the tracked module merely because the directory contains pyvenv.cfg.
+	if err := os.MkdirAll(filepath.Join(source, "venv"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "venv", "pyvenv.cfg"), []byte("home = python\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "venv", "module.py"), []byte("source = False\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, ".gitignore"), []byte("pyvenv.cfg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, source, "add", "-f", ".gitignore", "venv/pyvenv.cfg", "venv/module.py")
+	runGitTest(t, source, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "tracked venv source")
+	base := strings.TrimSpace(runGitTest(t, source, "rev-parse", "HEAD"))
+	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, CloneURL: source, ProblemStatement: "x"}
+	if err := prepareGitCheckout(t.Context(), c, checkout, filepath.Join(t.TempDir(), "cache")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "pkg", "fix.py"), []byte("fixed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{".venv-py39", ".venv-x[y]", ".venv-staged", "pkg/.venv"} {
+		binDir := filepath.Join(checkout, root, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(checkout, root, "pyvenv.cfg"), []byte("home = python\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "pip"), []byte("generated\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Staging without committing must not bypass hygiene: even though the issue
+	// prompt forbids git metadata changes, extraction is the last line of defense
+	// and treats a staged but HEAD-absent environment the same as an untracked one.
+	runGitTest(t, checkout, "add", "-f", ".venv-staged/pyvenv.cfg", ".venv-staged/bin/pip")
+
+	// The marker itself may be ignored while generated dependencies remain
+	// unignored. The ignored-marker scan must still classify the directory as a
+	// virtualenv; otherwise one narrow ignore rule reintroduces the original
+	// dependency pollution.
+	ignoredEnv := filepath.Join(checkout, ".venv-ignored")
+	if err := os.MkdirAll(filepath.Join(ignoredEnv, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ignoredEnv, "pyvenv.cfg"), []byte("home = python\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ignoredEnv, "bin", "pip"), []byte("generated\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// The tracked venv-shaped source directory must remain patchable even though
+	// it contains pyvenv.cfg; only newly generated untracked files inside it are
+	// artifact noise.
+	if err := os.WriteFile(filepath.Join(checkout, "venv", "module.py"), []byte("source = True\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(checkout, "venv", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "venv", "bin", "pip"), []byte("generated\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	patch, files, excluded, err := ExtractPatch(t.Context(), checkout, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(patch, "pkg/fix.py") || !strings.Contains(patch, "venv/module.py") {
+		t.Fatalf("patch missing source files:\n%s", patch)
+	}
+	if strings.Contains(patch, ".venv-py39") || strings.Contains(patch, ".venv-x[y]") || strings.Contains(patch, ".venv-staged") || strings.Contains(patch, "pkg/.venv") || strings.Contains(patch, ".venv-ignored") {
+		t.Fatalf("patch contains generated virtualenv artifacts:\n%s", patch)
+	}
+	joinedFiles := strings.Join(files, "\n")
+	if strings.Contains(joinedFiles, ".venv-py39") || strings.Contains(joinedFiles, ".venv-x[y]") || strings.Contains(joinedFiles, ".venv-staged") || strings.Contains(joinedFiles, "pkg/.venv") || strings.Contains(joinedFiles, ".venv-ignored") {
+		t.Fatalf("model files contain generated virtualenv artifacts: %+v", files)
+	}
+	if len(excluded) != 6 {
+		t.Fatalf("excluded artifact files %+v", excluded)
+	}
+}
+
 func TestExtractPatchRejectsAgentCreatedCommit(t *testing.T) {
 	source, base := createSourceRepo(t)
 	checkout := filepath.Join(t.TempDir(), "checkout")
@@ -1309,7 +1401,7 @@ func TestExtractPatchRejectsAgentCreatedCommit(t *testing.T) {
 	}
 	runGitTest(t, checkout, "add", ".")
 	runGitTest(t, checkout, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "agent commit")
-	if _, _, err := ExtractPatch(t.Context(), checkout, base); err == nil || !strings.Contains(err.Error(), "must remain uncommitted") {
+	if _, _, _, err := ExtractPatch(t.Context(), checkout, base); err == nil || !strings.Contains(err.Error(), "must remain uncommitted") {
 		t.Fatalf("ExtractPatch committed HEAD error %v", err)
 	}
 }
