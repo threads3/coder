@@ -1322,7 +1322,7 @@ func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(checkout, "pkg", "fix.py"), []byte("fixed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, root := range []string{".venv-py39", ".venv-x[y]", ".venv-staged"} {
+	for _, root := range []string{".venv-py39", ".venv-x[y]", ".venv-staged", "pkg/.venv"} {
 		binDir := filepath.Join(checkout, root, "bin")
 		if err := os.MkdirAll(binDir, 0o755); err != nil {
 			t.Fatal(err)
@@ -1359,14 +1359,14 @@ func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 	if !strings.Contains(patch, "pkg/fix.py") || !strings.Contains(patch, "venv/module.py") {
 		t.Fatalf("patch missing source files:\n%s", patch)
 	}
-	if strings.Contains(patch, ".venv-py39") || strings.Contains(patch, ".venv-x[y]") || strings.Contains(patch, ".venv-staged") {
+	if strings.Contains(patch, ".venv-py39") || strings.Contains(patch, ".venv-x[y]") || strings.Contains(patch, ".venv-staged") || strings.Contains(patch, "pkg/.venv") {
 		t.Fatalf("patch contains generated virtualenv artifacts:\n%s", patch)
 	}
 	joinedFiles := strings.Join(files, "\n")
-	if strings.Contains(joinedFiles, ".venv-py39") || strings.Contains(joinedFiles, ".venv-x[y]") || strings.Contains(joinedFiles, ".venv-staged") {
+	if strings.Contains(joinedFiles, ".venv-py39") || strings.Contains(joinedFiles, ".venv-x[y]") || strings.Contains(joinedFiles, ".venv-staged") || strings.Contains(joinedFiles, "pkg/.venv") {
 		t.Fatalf("model files contain generated virtualenv artifacts: %+v", files)
 	}
-	if len(excluded) != 6 {
+	if len(excluded) != 8 {
 		t.Fatalf("excluded artifact files %+v", excluded)
 	}
 }

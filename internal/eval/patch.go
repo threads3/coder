@@ -2,10 +2,8 @@ package eval
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -29,21 +27,20 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 	if head != base {
 		return "", nil, nil, fmt.Errorf("final HEAD %s does not match base commit %s; evaluation patches must remain uncommitted in the worktree", head, base)
 	}
-	artifactRoots, err := virtualenvArtifactRoots(dir)
-	if err != nil {
-		return "", nil, nil, err
+	if _, err := gitOutput(ctx, dir, "add", "-N", "."); err != nil {
+		return "", nil, nil, fmt.Errorf("register untracked files: %w", err)
 	}
+	allFilesOutput, err := gitOutput(ctx, dir, "diff", "--name-only", "-z", "HEAD", "--")
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("list unfiltered final diff files: %w", err)
+	}
+	allFiles := splitNUL(allFilesOutput)
+	artifactRoots := virtualenvArtifactRoots(allFiles)
 	artifactPathspecs, artifactRootsToExclude, err := virtualenvArtifactExclusions(ctx, dir, artifactRoots)
 	if err != nil {
 		return "", nil, nil, err
 	}
-	if _, err := gitOutput(ctx, dir, "add", "-N", "."); err != nil {
-		return "", nil, nil, fmt.Errorf("register untracked files: %w", err)
-	}
-	excluded, err := virtualenvExcludedFiles(ctx, dir, artifactRootsToExclude)
-	if err != nil {
-		return "", nil, nil, err
-	}
+	excluded := excludedArtifactFiles(allFiles, artifactRootsToExclude)
 
 	// Git pathspec exclusions are used instead of deleting the generated
 	// environment. The workspace remains inspectable when --keep-workspaces is
@@ -68,45 +65,41 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 	return patch, files, excluded, nil
 }
 
-// virtualenvArtifactRoots recognizes disposable Python environments created at
-// the root of the evaluation checkout. pyvenv.cfg is the defining marker of a
-// virtualenv; matching on names such as "venv" alone would incorrectly erase a
-// legitimate source directory in repositories that themselves ship a venv
-// package. The scan is intentionally limited to the root because that is where
-// agents create ad-hoc environments, and because a recursive scan of a large
-// dependency tree would make patch extraction depend on the size of the very
-// artifact it is trying to exclude.
-func virtualenvArtifactRoots(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("scan workspace artifact roots: %w", err)
-	}
-	var roots []string
-	for _, entry := range entries {
-		if !entry.IsDir() {
+// virtualenvArtifactRoots recognizes disposable Python environments by the
+// pyvenv.cfg marker in files that would otherwise enter the prediction patch.
+// Deriving candidates from the HEAD-relative diff avoids a recursive scan of
+// large dependency trees and handles staged and unstaged environments alike.
+// A root-level pyvenv.cfg means the agent created an environment in the
+// checkout itself; that layout cannot be separated from the source tree without
+// guessing, so it is intentionally left intact rather than risking source loss.
+func virtualenvArtifactRoots(files []string) []string {
+	seen := map[string]bool{}
+	for _, file := range files {
+		if path.Base(file) != "pyvenv.cfg" {
 			continue
 		}
-		marker := filepath.Join(dir, entry.Name(), "pyvenv.cfg")
-		if _, err := os.Lstat(marker); err == nil {
-			roots = append(roots, entry.Name())
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("inspect virtualenv marker %s: %w", marker, err)
+		root := path.Dir(file)
+		if root != "." {
+			seen[root] = true
 		}
 	}
+	roots := make([]string, 0, len(seen))
+	for root := range seen {
+		roots = append(roots, root)
+	}
 	sort.Strings(roots)
-	return roots, nil
+	return roots
 }
 
 // virtualenvArtifactExclusions chooses lossless exclusions for generated
 // environments. A `.venv` directory wholly absent from HEAD can be excluded as
-// one recursive directory pathspec whether the agent left it untracked or
-// staged it without committing; both states are outside the base source tree.
-// If the directory already contains tracked source files, virtualenv files and
-// legitimate new source files are indistinguishable by path alone. The audit
-// therefore leaves that mixed root intact rather than silently dropping part of
-// the candidate fix. This ordering is deliberate: patch hygiene is
-// best-effort, but losing model-produced source edits would corrupt the
-// benchmark result.
+// one recursive directory pathspec whether it is at the checkout root or nested
+// under a source directory. If the directory already contains tracked source
+// files, virtualenv files and legitimate new source files are indistinguishable
+// by path alone. The audit therefore leaves that mixed root intact rather than
+// silently dropping part of the candidate fix. This ordering is deliberate:
+// patch hygiene is best-effort, but losing model-produced source edits would
+// corrupt the benchmark result.
 func virtualenvArtifactExclusions(ctx context.Context, dir string, roots []string) (pathspecs, rootsToExclude []string, err error) {
 	for _, root := range roots {
 		literalRoot := ":(literal)" + root
@@ -123,22 +116,17 @@ func virtualenvArtifactExclusions(ctx context.Context, dir string, roots []strin
 	return pathspecs, rootsToExclude, nil
 }
 
-// virtualenvExcludedFiles records exactly which HEAD-relative diff files were
-// omitted. It runs after git add -N so wholly new environments are represented
-// the same way whether the agent left them untracked or staged them. Keeping
-// this audit list separate from ModelFiles is important: exclusion is a
-// harness hygiene decision and must remain visible rather than silent.
-func virtualenvExcludedFiles(ctx context.Context, dir string, roots []string) ([]string, error) {
+func excludedArtifactFiles(files, roots []string) []string {
 	var excluded []string
-	for _, root := range roots {
-		output, err := gitOutput(ctx, dir, "diff", "--name-only", "-z", "HEAD", "--", ":(literal)"+root)
-		if err != nil {
-			return nil, fmt.Errorf("list excluded virtualenv files under %s: %w", root, err)
+	for _, file := range files {
+		for _, root := range roots {
+			if file == root || strings.HasPrefix(file, root+"/") {
+				excluded = append(excluded, file)
+				break
+			}
 		}
-		excluded = append(excluded, splitNUL(output)...)
 	}
-	sort.Strings(excluded)
-	return excluded, nil
+	return excluded
 }
 
 func splitNUL(s string) []string {
