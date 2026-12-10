@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	"unicode/utf8"
 )
 
 // PatchArtifact is the durable, machine-readable description of the patch
@@ -28,6 +29,27 @@ type PatchArtifact struct {
 	BaseCommit    string    `json:"base_commit"`
 }
 
+// validatePatchArtifactPaths fails closed where JSON cannot carry the path
+// bytes exactly. Go strings and Git pathspecs can round-trip non-UTF-8 Unix
+// filenames, but encoding/json silently replaces invalid bytes with U+FFFD.
+// Emitting patch.json in that state would make the manifest name different
+// files from patch.diff. Supporting a lossless path encoding is a deliberate
+// schema decision; until then an edited non-UTF-8 path is an explicit
+// unsupported artifact case rather than corrupted metadata.
+func validatePatchArtifactPaths(files, excluded []string) error {
+	for _, file := range files {
+		if !utf8.ValidString(file) {
+			return fmt.Errorf("patch metadata cannot losslessly represent non-UTF-8 file path %q", file)
+		}
+	}
+	for _, file := range excluded {
+		if !utf8.ValidString(file) {
+			return fmt.Errorf("patch metadata cannot losslessly represent non-UTF-8 excluded path %q", file)
+		}
+	}
+	return nil
+}
+
 // WritePatchArtifact extracts the task's current uncommitted diff and writes
 // it next to workspace.json as patch.diff plus patch.json. Extraction uses an
 // ephemeral Git index, so even untracked files can be represented without
@@ -39,6 +61,9 @@ func WritePatchArtifact(ctx context.Context, state string, w Workspace) (PatchAr
 	}
 	patch, files, excluded, err := ExtractPatch(ctx, w.Path, w.Base)
 	if err != nil {
+		return PatchArtifact{}, err
+	}
+	if err := validatePatchArtifactPaths(files, excluded); err != nil {
 		return PatchArtifact{}, err
 	}
 	artifact := PatchArtifact{

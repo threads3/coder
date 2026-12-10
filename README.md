@@ -27,7 +27,7 @@ coder --issue https://github.com/owner/repo/issues/123 --output jsonl
 
 `--issue` 是非交互输入，不能和 `-p` 同时使用。coder 会读取 issue 标题、正文和最近评论，把它们作为 untrusted task data 组成任务 prompt；公开仓库无需凭据，私有仓库从 `GITHUB_TOKEN` 或 `GH_TOKEN` 读取 token（不要放到命令行）。任务记录只保存 issue URL、仓库、编号和标题，不保存 token。issue 模式禁止模型创建 commit/branch/tag/PR，最终改动保持未提交，以便提取审查补丁。
 
-运行结束时，issue 任务会在任务目录写入 `patch.diff` 和 `patch.json`；JSONL 的 `run.finished` 事件带 `patch_file`。补丁表示相对启动 commit 的 staged、unstaged 和 untracked 修改；提取使用临时 Git index，不会把 untracked 文件变成真实 index 里的 intent-to-add。完全未跟踪的 virtualenv 依赖目录会按卫生规则排除，排除清单在 `patch.json` 中审计；initialized submodule 内的编辑或新嵌入仓库无法用单个 superproject patch 无损传输，提取会明确报错。设计边界见 [docs/m4-github-intake-v0.md](docs/m4-github-intake-v0.md)。
+运行结束时，issue 任务会在任务目录写入 `patch.diff` 和 `patch.json`；JSONL 的 `run.finished` 事件带 `patch_file`。补丁表示相对启动 commit 的 staged、unstaged 和 untracked 修改；提取使用临时 Git index，不会把 untracked 文件变成真实 index 里的 intent-to-add。完全未跟踪的 virtualenv 依赖目录会按卫生规则排除，排除清单在 `patch.json` 中审计；initialized submodule 内的编辑或新嵌入仓库无法用单个 superproject patch 无损传输，提取会明确报错；被修改的非 UTF-8 文件名也无法在 `patch.json` 中无损编码，同样会明确报错而不是写出损坏的清单。设计边界见 [docs/m4-github-intake-v0.md](docs/m4-github-intake-v0.md)。
 
 ### 管理任务
 
