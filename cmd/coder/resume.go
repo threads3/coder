@@ -25,7 +25,7 @@ func resumeCommand(ctx context.Context, args []string, stdout, stderr io.Writer)
 	flags := flag.NewFlagSet("coder resume", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	id := flags.String("task", "", "task ID")
-	answers := flags.String("answers", "", "JSON object of decisions keyed by pending approval key; omit to list pending approvals")
+	answers := flags.String("answers", "", "JSON object of decisions keyed by pending approval or turn-checkpoint key; omit to list pending checkpoints")
 	output := flags.String("output", "text", "output format: text or jsonl")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

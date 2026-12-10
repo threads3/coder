@@ -215,6 +215,26 @@ func TestHeadlessCLI(t *testing.T) {
 	}
 }
 
+func TestWireEventIncludesTurnCheckpoint(t *testing.T) {
+	encoded, err := json.Marshal(wireEvent{
+		Event:        t3.Event{Type: "run.finished"},
+		Status:       t3.Blocked,
+		Reason:       "turn_limit",
+		TurnLimitKey: "agent/turn-limit/0/50",
+		MaxTurns:     50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["turn_limit_key"] != "agent/turn-limit/0/50" || decoded["max_turns"] != float64(50) {
+		t.Fatalf("turn checkpoint missing from wire event: %s", encoded)
+	}
+}
+
 func assertGolden(t *testing.T, name string, output []byte, start wireEvent, key string) {
 	t.Helper()
 	golden, err := os.ReadFile(filepath.Join("testdata", name+".jsonl"))
