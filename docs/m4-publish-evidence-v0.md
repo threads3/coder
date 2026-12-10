@@ -8,7 +8,7 @@
 
 - 永远不自动上传完整 shell 输出。输出可能很大，也可能复制文件内容、环境信息或偶然敏感数据。
 - 默认 PR 正文不包含命令文本，因为命令可能包含本地绝对路径、测试过滤词、内部服务名或操作者不想公开的信息。默认只包含：attempted/successful 数量、claims 数量、`false_claims`、生成时间和 evidence 文件字节 SHA-256。
-- `--include-evidence` 是单独的人为选择，不由模型、issue 或评论触发。它只上传成功命令的 exact bash input（来自 `successful_command_details`）；不上传 shell 输出、assistant claims、pending 恢复关联状态或完整 artifact。exact input 必须保留换行和引号内空白，否则 reviewer 复制到的就不是同一 shell 程序。早期只有 display-normalized 命令的 artifact 不会被伪装成可执行 shell。
+- `--include-evidence` 是单独的人为选择，不由模型、issue 或评论触发。它只上传成功命令的 exact bash input（来自 `successful_command_details`）；不上传 shell 输出、assistant claims、pending 恢复关联状态或完整 artifact。exact input 必须保留换行和引号内空白，否则 reviewer 复制到的就不是同一 shell 程序。早期只有 display-normalized 命令的 artifact 不会被伪装成可执行 shell。 混合 artifact 中无法恢复的 display-only 成功命令会计入本地/PR 计数，但不会伪装成 exact shell，正文明确标注数量。
 - 上传命令最多 50 条且总字节预算为 16000；超长或超预算命令整条省略，绝不截断成未执行过的命令。省略数量在正文中明确标注，digest 仍对应完整本地 artifact。 每条成功命令使用独立 shell fence，避免多行命令之间丢失调用边界；成功命令计数优先使用 exact input detail，避免 display normalization 把引号内不同空白折叠成同一条。
 - artifact 缺失或损坏不阻止 publish，保持上一切片的显式人工决策边界；但 PR 正文会明确说明发布时没有可读证据，publish 的本地 JSON 输出带 `evidence_error`。这避免把无证据静默伪装成有证据。
 

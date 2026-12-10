@@ -396,6 +396,9 @@ func publishBody(w workspace.Workspace, evidence *publishEvidenceInfo, includeEv
 		}
 		body.WriteString(markdownShellFence(command))
 	}
+	if unavailable := successfulEvidenceCount(artifact) - len(inputs); unavailable > 0 {
+		fmt.Fprintf(&body, "\n%d successful command(s) predate exact-input preservation and are not republished as shell; the digest above covers the complete local artifact.\n", unavailable)
+	}
 	if omitted != 0 {
 		fmt.Fprintf(&body, "\n%d successful command(s) omitted to keep the pull request body bounded; the digest above covers the complete local artifact.\n", omitted)
 	}
@@ -412,16 +415,31 @@ const (
 	publishEvidenceByteBudget = 16000
 )
 
-// successfulEvidenceCount counts distinct exact successful commands when the
-// artifact has them. Display normalization intentionally collapses whitespace
-// even inside quotes, so counting the display list can report one success while
-// the exact publication shows two different shell programs. Legacy artifacts
-// without exact details fall back to the only count they can support.
+// successfulEvidenceCount counts distinct exact successful commands and then
+// adds display-only legacy successes which those details do not represent.
+// Display normalization intentionally collapses whitespace even inside quotes,
+// so counting only the display list can report one success while exact
+// publication shows two different shell programs. A mixed artifact can occur
+// when an older invocation predates exact-input preservation and a resumed
+// invocation records the first exact detail; dropping either side would
+// understate the durable evidence. If a legacy display string collides with a
+// newer detail's display string the exact legacy spelling is unrecoverable, so
+// representing it by that detail is the only truthful approximation available.
 func successfulEvidenceCount(artifact issueEvidenceArtifact) int {
-	if len(artifact.SuccessfulCommandDetails) != 0 {
-		return len(artifact.SuccessfulCommandDetails)
+	if len(artifact.SuccessfulCommandDetails) == 0 {
+		return len(artifact.SuccessfulCommands)
 	}
-	return len(artifact.SuccessfulCommands)
+	represented := make(map[string]bool, len(artifact.SuccessfulCommandDetails))
+	for _, detail := range artifact.SuccessfulCommandDetails {
+		represented[detail.Display] = true
+	}
+	count := len(artifact.SuccessfulCommandDetails)
+	for _, command := range artifact.SuccessfulCommands {
+		if !represented[command] {
+			count++
+		}
+	}
+	return count
 }
 
 // exactSuccessfulEvidenceInputs returns the republishable command spellings.

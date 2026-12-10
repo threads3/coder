@@ -288,6 +288,38 @@ func TestPublishBodyCountsExactSuccessfulEvidenceCommands(t *testing.T) {
 	}
 }
 
+func TestPublishBodyCountsLegacyAndExactSuccessfulEvidence(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	legacy := issueEvidenceArtifact{
+		Version: 1, GeneratedAt: time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC),
+		AttemptedCommands: []string{"pytest -q"}, SuccessfulCommands: []string{"pytest -q"},
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call := t3.ToolCall{
+		ID:         "exact-go-pass",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"go test ./..."}`),
+		OutputText: "ok\texample.com/project\t0.1s\n[exit code: 0]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{call}}); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := loadPublishEvidence(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := publishBody(w, evidence, true)
+	if !strings.Contains(body, "Successful zero-exit test commands: `2`") {
+		t.Fatalf("publish body dropped the legacy successful command:\n%s", body)
+	}
+}
+
 func TestTaskPublishRequiresYesAndIssueTask(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "offline-test-token")
 	repo, state := t.TempDir(), t.TempDir()
