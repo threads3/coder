@@ -33,6 +33,8 @@ type publishOutput struct {
 	Issue         string                 `json:"issue"`
 	Draft         bool                   `json:"draft"`
 	PublishedAt   time.Time              `json:"published_at"`
+	Updated       bool                   `json:"updated,omitempty"`
+	UpdatedAt     *time.Time             `json:"updated_at,omitempty"`
 	AlreadyExists bool                   `json:"already_exists,omitempty"`
 	Evidence      *publishEvidenceOutput `json:"evidence,omitempty"`
 	EvidenceError string                 `json:"evidence_error,omitempty"`
@@ -61,12 +63,90 @@ type publishEvidenceInfo struct {
 	Artifact issueEvidenceArtifact
 }
 
+// publishTarget is the canonical repository identity validated before any
+// outward write. Keeping issue, pull-request, fetch-remote and push-remote
+// validation together prevents update mode from accidentally weakening the
+// same-repository boundary established by initial publication.
+type publishTarget struct {
+	remoteRef codergithub.RepositoryReference
+	repo      codergithub.Repository
+}
+
+func validatePublishTarget(ctx context.Context, w workspace.Workspace, client codergithub.Client) (publishTarget, error) {
+	if w.IssueURL == "" || w.IssueNumber == 0 || w.IssueRepository == "" {
+		return publishTarget{}, errors.New("task publish requires a task created from a GitHub issue")
+	}
+	if w.InPlace {
+		return publishTarget{}, errors.New("task publish requires an isolated task worktree")
+	}
+	issueRef, err := codergithub.ParseIssueURL(w.IssueURL)
+	if err != nil {
+		return publishTarget{}, fmt.Errorf("task issue metadata is not a canonical GitHub issue URL: %w", err)
+	}
+	if !strings.EqualFold(issueRef.Repository(), w.IssueRepository) {
+		return publishTarget{}, errors.New("task issue metadata is internally inconsistent; refusing to publish")
+	}
+	if client.Token == "" {
+		return publishTarget{}, errors.New("task publish requires GITHUB_TOKEN or GH_TOKEN with push and pull-request permission")
+	}
+	remote, err := workspace.OriginURL(ctx, w)
+	if err != nil {
+		return publishTarget{}, err
+	}
+	remoteRef, err := codergithub.ParseRepositoryURL(remote)
+	if err != nil {
+		return publishTarget{}, fmt.Errorf("task repository origin cannot be used for GitHub publish: %w", err)
+	}
+	if !strings.EqualFold(remoteRef.Repository(), issueRef.Repository()) {
+		return publishTarget{}, fmt.Errorf("origin repository %s does not match issue repository %s", remoteRef.Repository(), issueRef.Repository())
+	}
+	pushURL, err := workspace.PushURL(ctx, w)
+	if err != nil {
+		return publishTarget{}, err
+	}
+	pushRef, err := codergithub.ParseRepositoryURL(pushURL)
+	if err != nil {
+		return publishTarget{}, fmt.Errorf("origin push URL cannot be used for GitHub publish: %w", err)
+	}
+	if !strings.EqualFold(pushRef.Repository(), remoteRef.Repository()) {
+		return publishTarget{}, fmt.Errorf("origin push repository %s does not match fetch repository %s", pushRef.Repository(), remoteRef.Repository())
+	}
+	repo, err := client.GetRepository(ctx, remoteRef)
+	if err != nil {
+		return publishTarget{}, fmt.Errorf("read GitHub repository metadata: %w", err)
+	}
+	return publishTarget{remoteRef: remoteRef, repo: repo}, nil
+}
+
+// materializeReviewedPatch refreshes the patch artifact immediately before
+// publication and materializes exactly those bytes. The patch file is the
+// operator-reviewed artifact; this helper intentionally does not inspect or
+// commit the task worktree directly.
+func materializeReviewedPatch(ctx context.Context, state string, w workspace.Workspace) (string, func() error, error) {
+	artifact, err := workspace.WritePatchArtifact(ctx, state, w)
+	if err != nil {
+		return "", nil, fmt.Errorf("refresh reviewed patch artifact: %w", err)
+	}
+	if artifact.Empty {
+		return "", nil, errors.New("task publish requires a non-empty patch")
+	}
+	patch, err := os.ReadFile(artifact.Path)
+	if err != nil {
+		return "", nil, err
+	}
+	commit, cleanup, err := workspace.MaterializePatchCommit(ctx, w, string(patch), publishCommitMessage(w))
+	if err != nil {
+		return "", nil, err
+	}
+	return commit, cleanup, nil
+}
+
 func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: coder task publish <task-id> --yes [--branch=<name>] [--draft] [--include-evidence]")
+		return errors.New("usage: coder task publish <task-id> --yes [--branch=<name>] [--draft] [--include-evidence] [--update]")
 	}
 	id := args[0]
-	var yes, draft, includeEvidence bool
+	var yes, draft, includeEvidence, update bool
 	var branch string
 	for _, arg := range args[1:] {
 		switch {
@@ -76,6 +156,8 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 			draft = true
 		case arg == "--include-evidence":
 			includeEvidence = true
+		case arg == "--update":
+			update = true
 		case arg == "--branch":
 			return errors.New("--branch requires a value; use --branch=<name>")
 		case strings.HasPrefix(arg, "--branch="):
@@ -101,54 +183,37 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 	evidence, evidenceErr := loadPublishEvidence(state, w.ID)
-	if w.PublishedURL != "" {
-		out := publishOutput{
-			TaskID: w.ID, PullRequest: w.PublishedURL, Branch: w.PublishedBranch,
-			Commit: w.PublishedCommit, Issue: w.IssueURL, PublishedAt: w.PublishedAt,
-			AlreadyExists: true,
-		}
-		applyPublishEvidenceOutput(&out, evidence, evidenceErr)
-		return writePublishOutput(stdout, out)
-	}
-	if w.IssueURL == "" || w.IssueNumber == 0 || w.IssueRepository == "" {
-		return errors.New("task publish requires a task created from a GitHub issue")
-	}
-	if w.InPlace {
-		return errors.New("task publish requires an isolated task worktree")
-	}
-	issueRef, err := codergithub.ParseIssueURL(w.IssueURL)
-	if err != nil {
-		return fmt.Errorf("task issue metadata is not a canonical GitHub issue URL: %w", err)
-	}
-	if !strings.EqualFold(issueRef.Repository(), w.IssueRepository) {
-		return errors.New("task issue metadata is internally inconsistent; refusing to publish")
-	}
 	client := publishGitHubClient()
-	if client.Token == "" {
-		return errors.New("task publish requires GITHUB_TOKEN or GH_TOKEN with push and pull-request permission")
+	if w.PublishedURL != "" {
+		if !update {
+			out := publishOutput{
+				TaskID: w.ID, PullRequest: w.PublishedURL, Branch: w.PublishedBranch,
+				Commit: w.PublishedCommit, Issue: w.IssueURL, PublishedAt: w.PublishedAt,
+				AlreadyExists: true,
+			}
+			applyPublishEvidenceOutput(&out, evidence, evidenceErr)
+			return writePublishOutput(stdout, out)
+		}
+		if branch != "" {
+			return errors.New("publish --update uses the recorded publication branch; --branch is only valid for initial publish")
+		}
+		if draft {
+			return errors.New("publish --update preserves the existing draft state; --draft is only valid for initial publish")
+		}
+		target, err := validatePublishTarget(ctx, w, client)
+		if err != nil {
+			return err
+		}
+		return updatePublishedTask(ctx, state, w, client, target, evidence, evidenceErr, includeEvidence, stdout)
 	}
-	remote, err := workspace.OriginURL(ctx, w)
+	if update {
+		return errors.New("publish --update requires a task with recorded publication metadata")
+	}
+	target, err := validatePublishTarget(ctx, w, client)
 	if err != nil {
 		return err
 	}
-	remoteRef, err := codergithub.ParseRepositoryURL(remote)
-	if err != nil {
-		return fmt.Errorf("task repository origin cannot be used for GitHub publish: %w", err)
-	}
-	if !strings.EqualFold(remoteRef.Repository(), issueRef.Repository()) {
-		return fmt.Errorf("origin repository %s does not match issue repository %s", remoteRef.Repository(), issueRef.Repository())
-	}
-	pushURL, err := workspace.PushURL(ctx, w)
-	if err != nil {
-		return err
-	}
-	pushRef, err := codergithub.ParseRepositoryURL(pushURL)
-	if err != nil {
-		return fmt.Errorf("origin push URL cannot be used for GitHub publish: %w", err)
-	}
-	if !strings.EqualFold(pushRef.Repository(), remoteRef.Repository()) {
-		return fmt.Errorf("origin push repository %s does not match fetch repository %s", pushRef.Repository(), remoteRef.Repository())
-	}
+	remoteRef, repo := target.remoteRef, target.repo
 	if branch == "" {
 		branch = defaultPublishBranch(w)
 	}
@@ -156,27 +221,12 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 
-	artifact, err := workspace.WritePatchArtifact(ctx, state, w)
-	if err != nil {
-		return fmt.Errorf("refresh reviewed patch artifact: %w", err)
-	}
-	if artifact.Empty {
-		return errors.New("task publish requires a non-empty patch")
-	}
-	patch, err := os.ReadFile(artifact.Path)
-	if err != nil {
-		return err
-	}
-	repo, err := client.GetRepository(ctx, remoteRef)
-	if err != nil {
-		return fmt.Errorf("read GitHub repository metadata: %w", err)
-	}
-	message := publishCommitMessage(w)
-	commit, cleanup, err := workspace.MaterializePatchCommit(ctx, w, string(patch), message)
+	commit, cleanup, err := materializeReviewedPatch(ctx, state, w)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
+	message := publishCommitMessage(w)
 
 	// Query before writing. This is both collision protection and crash-safe
 	// idempotence. Commit timestamps make bit-identical patches materialize as
@@ -264,6 +314,102 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 		TaskID: w.ID, PullRequest: pr.HTMLURL, Branch: branch, Commit: commit,
 		Base: repo.DefaultBranch, Issue: w.IssueURL, Draft: draft, PublishedAt: publishedAt,
 		AlreadyExists: alreadyPublished,
+	}
+	applyPublishEvidenceOutput(&out, evidence, evidenceErr)
+	return writePublishOutput(stdout, out)
+}
+
+// updatePublishedTask is the explicit second publication step for a revised
+// patch. It never creates a new branch or PR identity: the recorded branch,
+// recorded PR number, remote branch head and conditional lease together form
+// a compare-and-swap chain which prevents coder from overwriting reviewer or
+// operator commits that it did not publish.
+func updatePublishedTask(ctx context.Context, state string, w workspace.Workspace, client codergithub.Client, target publishTarget, evidence *publishEvidenceInfo, evidenceErr error, includeEvidence bool, stdout io.Writer) error {
+	if w.PublishedBranch == "" || w.PublishedCommit == "" {
+		return errors.New("publication metadata is incomplete; refusing to update")
+	}
+	prRef, err := codergithub.ParsePullRequestURL(w.PublishedURL)
+	if err != nil {
+		return fmt.Errorf("recorded publication URL is not a canonical GitHub pull request URL: %w", err)
+	}
+	if !strings.EqualFold(prRef.Repository(), target.remoteRef.Repository()) {
+		return errors.New("recorded pull request repository does not match the task origin; refusing to update")
+	}
+	branch := w.PublishedBranch
+	if err := workspace.ValidatePublishBranch(ctx, w.Repository, branch); err != nil {
+		return err
+	}
+	branchSHA, branchExists, err := client.BranchHead(ctx, target.remoteRef, branch)
+	if err != nil {
+		return fmt.Errorf("check remote publish branch: %w", err)
+	}
+	if !branchExists {
+		return fmt.Errorf("remote publish branch %s was not found; refusing to recreate it implicitly", branch)
+	}
+	pr, found, err := client.FindOpenPullRequest(ctx, target.remoteRef, branch)
+	if err != nil {
+		return fmt.Errorf("check existing pull requests for publish branch: %w", err)
+	}
+	if !found {
+		return fmt.Errorf("recorded pull request is not open for branch %s; refusing to update", branch)
+	}
+	if pr.Number != prRef.Number || !strings.EqualFold(pr.HTMLURL, w.PublishedURL) {
+		return errors.New("open pull request for the recorded branch does not match recorded publication metadata; refusing to update")
+	}
+	if pr.HeadSHA != "" && !strings.EqualFold(pr.HeadSHA, branchSHA) {
+		return fmt.Errorf("pull request head %s does not match remote branch head %s; refusing to update", pr.HeadSHA, branchSHA)
+	}
+
+	commit, cleanup, err := materializeReviewedPatch(ctx, state, w)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	message := publishCommitMessage(w)
+	candidateTree, err := workspace.CommitTree(ctx, w, commit)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(branchSHA, commit) {
+		// A previous update may have pushed successfully and crashed before
+		// workspace metadata was saved. Equal tree and message prove this is
+		// the same reviewed patch despite a different timestamped commit ID,
+		// so adopting it is safe and makes the retry skip the push. Objects
+		// created by such a crashed attempt are present in this repository;
+		// if they are not present, the remote head cannot be proven to be our
+		// interrupted publication and must not be overwritten when it also is
+		// not the recorded publication.
+		samePatch := false
+		remoteTree, treeErr := workspace.CommitTree(ctx, w, branchSHA)
+		remoteMessage, messageErr := workspace.CommitMessage(ctx, w, branchSHA)
+		if treeErr == nil && messageErr == nil {
+			samePatch = remoteTree == candidateTree && remoteMessage == message
+		}
+		if samePatch {
+			commit = branchSHA
+		} else {
+			if !strings.EqualFold(branchSHA, w.PublishedCommit) {
+				return fmt.Errorf("remote branch %s is at %s, not recorded publish commit %s; refusing to overwrite external work", branch, branchSHA, w.PublishedCommit)
+			}
+			if err := workspace.UpdateCommit(ctx, w, branch, commit, branchSHA, client.Token); err != nil {
+				return err
+			}
+		}
+	}
+	if err := client.UpdatePullRequestBody(ctx, prRef, publishBody(w, evidence, includeEvidence)); err != nil {
+		return fmt.Errorf("update GitHub pull request body: %w", err)
+	}
+	updatedAt := time.Now().UTC()
+	w.PublishedURL = pr.HTMLURL
+	w.PublishedCommit = commit
+	w.PublishUpdatedAt = updatedAt
+	if err := w.Save(state); err != nil {
+		return fmt.Errorf("record publication update metadata after updating pull request: %w", err)
+	}
+	out := publishOutput{
+		TaskID: w.ID, PullRequest: pr.HTMLURL, Branch: branch, Commit: commit,
+		Base: target.repo.DefaultBranch, Issue: w.IssueURL, Draft: pr.Draft,
+		PublishedAt: w.PublishedAt, Updated: true, UpdatedAt: &updatedAt,
 	}
 	applyPublishEvidenceOutput(&out, evidence, evidenceErr)
 	return writePublishOutput(stdout, out)

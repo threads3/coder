@@ -66,6 +66,10 @@ type Workspace struct {
 	PublishedBranch string    `json:"published_branch,omitempty"`
 	PublishedCommit string    `json:"published_commit,omitempty"`
 	PublishedAt     time.Time `json:"published_at,omitempty"`
+	// PublishUpdatedAt records the latest explicit publish --update completion.
+	// It is separate from PublishedAt so the original publication audit time is
+	// not rewritten by later reviewed revisions.
+	PublishUpdatedAt time.Time `json:"publish_updated_at,omitempty"`
 }
 
 func StateDir() (string, error) {

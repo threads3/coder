@@ -196,6 +196,22 @@ fi
 // helper file contains no secret and the token never appears in argv, task
 // records, patch metadata, or the PR body.
 func PushCommit(ctx context.Context, w Workspace, branch, commit, token string) error {
+	return pushCommit(ctx, w, branch, commit, "", token)
+}
+
+// UpdateCommit force-updates an existing publish branch, but only if the
+// remote ref still equals expected. The expected value is the head observed
+// after validating that it matches the locally recorded publication. This is
+// a compare-and-swap boundary: reviewer or operator commits racing with the
+// lookup make the push fail instead of being overwritten.
+func UpdateCommit(ctx context.Context, w Workspace, branch, commit, expected, token string) error {
+	if !validCommitID(expected) {
+		return fmt.Errorf("invalid expected publish branch commit %q", expected)
+	}
+	return pushCommit(ctx, w, branch, commit, expected, token)
+}
+
+func pushCommit(ctx context.Context, w Workspace, branch, commit, expected, token string) error {
 	if err := ValidatePublishBranch(ctx, w.Repository, branch); err != nil {
 		return err
 	}
@@ -239,10 +255,11 @@ func PushCommit(ctx context.Context, w Workspace, branch, commit, token string) 
 	}
 	// The lease with an empty expected value means "create only": it wins the
 	// race with another writer who creates the branch after our API lookup, but
-	// it never overwrites an existing ref. --no-follow-tags likewise keeps the
-	// publication surface exactly one branch even when the operator enables
-	// push.followTags globally.
-	args = append(args, "push", "--no-follow-tags", "--force-with-lease=refs/heads/"+branch+":", "--", "origin", commit+":refs/heads/"+branch)
+	// it never overwrites an existing ref. Update mode instead supplies the
+	// exact observed head, making publication a compare-and-swap rather than a
+	// blind force push. --no-follow-tags likewise keeps the publication surface
+	// exactly one branch even when the operator enables push.followTags globally.
+	args = append(args, "push", "--no-follow-tags", "--force-with-lease=refs/heads/"+branch+":"+expected, "--", "origin", commit+":refs/heads/"+branch)
 	if _, err := runGitEnv(ctx, w.Repository, false, env, args...); err != nil {
 		return fmt.Errorf("push publish branch: %w", err)
 	}

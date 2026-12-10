@@ -77,27 +77,51 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 
 	var posts atomic.Int32
 	var payload map[string]any
+	var patchPayload map[string]any
+	var branchHead atomic.Value
+	branchHead.Store("")
+	var pullRequestOpen atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		rw.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/project":
 			_ = json.NewEncoder(rw).Encode(map[string]any{"default_branch": "main", "html_url": "https://github.com/acme/project"})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/project/pulls":
-			_ = json.NewEncoder(rw).Encode([]map[string]any{})
+			if !pullRequestOpen.Load() {
+				_ = json.NewEncoder(rw).Encode([]map[string]any{})
+				return
+			}
+			head, _ := branchHead.Load().(string)
+			_ = json.NewEncoder(rw).Encode([]map[string]any{{
+				"number": 33, "html_url": "https://github.com/acme/project/pull/33", "draft": true,
+				"head": map[string]string{"sha": head},
+			}})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/project/git/ref/heads/"):
-			rw.WriteHeader(http.StatusNotFound)
-			_ = json.NewEncoder(rw).Encode(map[string]string{"message": "not found"})
+			head, _ := branchHead.Load().(string)
+			if head == "" {
+				rw.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(rw).Encode(map[string]string{"message": "not found"})
+				return
+			}
+			_ = json.NewEncoder(rw).Encode(map[string]any{"object": map[string]string{"sha": head}})
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/project/pulls":
 			posts.Add(1)
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 				http.Error(rw, err.Error(), http.StatusBadRequest)
 				return
 			}
+			pullRequestOpen.Store(true)
 			rw.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(rw).Encode(map[string]any{
-				"number": 33, "html_url": "https://github.com/acme/project/pull/33",
+				"number": 33, "html_url": "https://github.com/acme/project/pull/33", "draft": true,
 				"head": map[string]string{"sha": "0000000000000000000000000000000000000000"},
 			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/acme/project/pulls/33":
+			if err := json.NewDecoder(r.Body).Decode(&patchPayload); err != nil {
+				http.Error(rw, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(rw).Encode(map[string]any{"number": 33, "html_url": "https://github.com/acme/project/pull/33"})
 		default:
 			http.NotFound(rw, r)
 		}
@@ -178,6 +202,124 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	}
 	if posts.Load() != 1 {
 		t.Fatalf("repeat publish created another PR, posts=%d", posts.Load())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--update", "--branch=other"}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "--branch is only valid") {
+		t.Fatalf("update accepted replacement branch exit=%d stderr=%s", code, &stderr)
+	}
+	stderr.Reset()
+	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--update", "--draft"}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "--draft is only valid") {
+		t.Fatalf("update accepted draft change exit=%d stderr=%s", code, &stderr)
+	}
+
+	// A revision changes the reviewed patch. Updating must move the same branch
+	// with a lease-protected force push and replace the generated PR body rather
+	// than creating another pull request or branch identity.
+	if err := os.WriteFile(filepath.Join(w.Path, "sample.txt"), []byte("revised\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	branchHead.Store(out.Commit)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--update", "--include-evidence"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("publish update exit=%d stderr=%s", code, &stderr)
+	}
+	var updated publishOutput
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &updated); err != nil {
+		t.Fatalf("publish update output %q: %v", &stdout, err)
+	}
+	if !updated.Updated || updated.Commit == out.Commit || updated.PullRequest != out.PullRequest || updated.Branch != out.Branch || updated.UpdatedAt == nil {
+		t.Fatalf("unexpected publish update output %+v", updated)
+	}
+	if updated.PublishedAt != out.PublishedAt {
+		t.Fatalf("update rewrote original publication time: %+v", updated)
+	}
+	remoteCommit = gitTest(t, root, "--git-dir", remote, "rev-parse", "refs/heads/"+out.Branch)
+	if remoteCommit != updated.Commit {
+		t.Fatalf("remote branch update commit %s, want %s", remoteCommit, updated.Commit)
+	}
+	if got := gitTest(t, root, "--git-dir", remote, "show", updated.Commit+":sample.txt"); got != "revised" {
+		t.Fatalf("updated remote sample.txt = %q", got)
+	}
+	branchHead.Store(updated.Commit)
+	body, _ = patchPayload["body"].(string)
+	if strings.Contains(body, "offline-test-token") || !strings.Contains(body, out.Evidence.SHA256) || !strings.Contains(body, "pytest -q") {
+		t.Fatalf("updated pull request body missing evidence summary:\n%s", body)
+	}
+	raw, err = os.ReadFile(filepath.Join(state, "tasks", w.ID, "workspace.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.PublishedCommit != updated.Commit || record.PublishUpdatedAt.IsZero() || !record.PublishedAt.Equal(out.PublishedAt) {
+		t.Fatalf("publication update metadata missing: %s", raw)
+	}
+
+	pullRequestOpen.Store(false)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--update"}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "not open") {
+		t.Fatalf("closed pull request update exit=%d stderr=%s", code, &stderr)
+	}
+	pullRequestOpen.Store(true)
+
+	// Simulate a crash after a successful update push but before workspace
+	// metadata was saved: the recorded commit is still the pre-update head while
+	// the remote branch already carries the same revised patch. Equal tree and
+	// commit message must let the retry adopt that commit instead of failing or
+	// force-pushing a timestamp-only duplicate.
+	record.PublishedCommit = out.Commit
+	record.PublishUpdatedAt = time.Time{}
+	raw, err = json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "tasks", w.ID, "workspace.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--update"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("interrupted update recovery exit=%d stderr=%s", code, &stderr)
+	}
+	var recovered publishOutput
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &recovered); err != nil {
+		t.Fatalf("interrupted update recovery output %q: %v", &stdout, err)
+	}
+	if recovered.Commit != updated.Commit {
+		t.Fatalf("interrupted update recovery did not adopt remote commit: %+v", recovered)
+	}
+	if got := gitTest(t, root, "--git-dir", remote, "rev-parse", "refs/heads/"+out.Branch); got != updated.Commit {
+		t.Fatalf("interrupted update recovery moved remote branch: %s", got)
+	}
+
+	// If the remote branch no longer points at the recorded publication, an
+	// operator or reviewer may have added work. Update must fail closed and the
+	// conditional push lease must leave that external commit intact.
+	external := filepath.Join(root, "external")
+	gitTest(t, root, "clone", "-q", remote, external)
+	gitTest(t, external, "checkout", "-q", out.Branch)
+	if err := os.WriteFile(filepath.Join(external, "sample.txt"), []byte("external\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, external, "config", "user.name", "External Test")
+	gitTest(t, external, "config", "user.email", "external@test.invalid")
+	gitTest(t, external, "add", "sample.txt")
+	gitTest(t, external, "commit", "-qm", "external review edit")
+	externalCommit := gitTest(t, external, "rev-parse", "HEAD")
+	gitTest(t, external, "push", "-q", "origin", "HEAD:refs/heads/"+out.Branch)
+	branchHead.Store(externalCommit)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--update"}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "refusing to overwrite external work") {
+		t.Fatalf("external drift update exit=%d stderr=%s", code, &stderr)
+	}
+	if got := gitTest(t, root, "--git-dir", remote, "rev-parse", "refs/heads/"+out.Branch); got != externalCommit {
+		t.Fatalf("external remote commit was overwritten: %s", got)
 	}
 }
 

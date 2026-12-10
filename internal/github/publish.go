@@ -101,18 +101,20 @@ type PullRequest struct {
 	Number  int
 	HTMLURL string
 	HeadSHA string
+	Draft   bool
 }
 
 type pullRequestResponse struct {
 	Number  int    `json:"number"`
 	HTMLURL string `json:"html_url"`
+	Draft   bool   `json:"draft"`
 	Head    struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
 }
 
 func (p pullRequestResponse) pullRequest() PullRequest {
-	return PullRequest{Number: p.Number, HTMLURL: p.HTMLURL, HeadSHA: p.Head.SHA}
+	return PullRequest{Number: p.Number, HTMLURL: p.HTMLURL, HeadSHA: p.Head.SHA, Draft: p.Draft}
 }
 
 // PullRequestInput is the user-visible pull-request metadata coder writes.
@@ -138,6 +140,18 @@ func (c Client) CreatePullRequest(ctx context.Context, ref RepositoryReference, 
 		return PullRequest{}, errors.New("GitHub pull request response was incomplete")
 	}
 	return response.pullRequest(), nil
+}
+
+// UpdatePullRequestBody replaces the generated body of one canonical pull
+// request. The method deliberately accepts only a body: publish update owns
+// the generated evidence section but must not silently change title, base,
+// draft state, or reviewer-visible metadata in the same outward write.
+func (c Client) UpdatePullRequestBody(ctx context.Context, ref Reference, body string) error {
+	input := struct {
+		Body string `json:"body"`
+	}{Body: body}
+	endpoint := fmt.Sprintf("/repos/%s/%s/pulls/%d", url.PathEscape(ref.Owner), url.PathEscape(ref.Repo), ref.Number)
+	return c.doJSON(ctx, http.MethodPatch, endpoint, input, nil, http.StatusOK)
 }
 
 // FindOpenPullRequest returns the first open same-repository PR for head.
