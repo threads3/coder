@@ -29,7 +29,7 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
-	usage := errors.New("usage: coder task list | coder task {open|status|patch|evidence|restore|cleanup} <task-id> | coder task revise <task-id> --prompt <text> [--output text|jsonl] | coder task publish <task-id> --yes [--branch=<name>] [--draft] [--include-evidence]")
+	usage := errors.New("usage: coder task list | coder task {open|status|patch|evidence|restore|cleanup} <task-id> | coder task revise <task-id> --prompt <text> [--output text|jsonl] | coder task publish <task-id> --yes [--branch=<name>] [--draft] [--include-evidence] [--update]")
 	if len(args) == 1 && args[0] == "list" {
 		tasks, err := workspace.List(state)
 		if err != nil {

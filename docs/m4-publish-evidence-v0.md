@@ -18,7 +18,7 @@
 
 ## 崩溃恢复和幂等
 
-证据摘要只在创建 PR 时写入正文。重复 publish 仍返回已记录的 `published_url`，不重复 push、创建或更新 PR；因此事后追加 `--include-evidence` 不会偷偷改写已发布正文。需要改变远端证据呈现时，由人显式编辑 PR 或关闭后重新发布，coder 不做隐式 rewrite。
+证据摘要在创建 PR 时写入正文。重复 publish 仍返回已记录的 `published_url`，不重复 push、创建或更新 PR；因此事后追加 `--include-evidence` 不会偷偷改写已发布正文。修订补丁并重新审查后，`coder task publish <task-id> --yes --update` 是单独的显式 rewrite：它更新 lease-protected branch 并把 PR 正文替换为本次命令生成的摘要；只有这次 update 也带 `--include-evidence` 才上传命令文本。具体安全语义见 `docs/m4-publish-update-v0.md`。
 
 ## 非目标
 

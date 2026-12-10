@@ -27,5 +27,5 @@ coder 把这条新指令追加到同一 durable thread，让模型在原有 issu
 ## 后续不属于本切片
 
 - 自动选择 review comments、自动总结 CI failure、自动把反馈送入模型。
-- 更新已发布分支/PR 正文或同步新的 evidence digest；这需要独立的 publish-update 设计，尤其要防止覆盖 reviewer 或机器人推送的远端提交。
+- 自动更新已发布分支/PR 正文或同步新的 evidence digest；修订后是否发布仍由人显式运行 `coder task publish --update`，安全语义见 `docs/m4-publish-update-v0.md`。
 - 交互式反馈选择器、review-thread resolution 查询、批量最小化评论。

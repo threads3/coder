@@ -66,6 +66,17 @@ type Workspace struct {
 	PublishedBranch string    `json:"published_branch,omitempty"`
 	PublishedCommit string    `json:"published_commit,omitempty"`
 	PublishedAt     time.Time `json:"published_at,omitempty"`
+	// PublishPendingCommits are candidates recorded locally immediately before
+	// update pushes. They are outcome-unknown recovery state: after a crash, an
+	// exact remote match proves the commit object is coder's interrupted update
+	// even though timestamps prevented the retry from deriving the same ID. A
+	// list is required because a retry can start another conditional push while
+	// an earlier interrupted push is still in flight.
+	PublishPendingCommits []string `json:"publish_pending_commits,omitempty"`
+	// PublishUpdatedAt records the latest explicit publish --update completion.
+	// It is separate from PublishedAt so the original publication audit time is
+	// not rewritten by later reviewed revisions.
+	PublishUpdatedAt time.Time `json:"publish_updated_at,omitempty"`
 }
 
 func StateDir() (string, error) {
@@ -168,7 +179,20 @@ func (w Workspace) save(task string) error {
 	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), filepath.Join(task, "workspace.json"))
+	if err := os.Rename(f.Name(), filepath.Join(task, "workspace.json")); err != nil {
+		return err
+	}
+	// Rename alone does not guarantee that the new directory entry survives a
+	// host crash. Publication recovery depends on pre-push metadata being
+	// durable before the outward write, so sync the containing directory as the
+	// final half of the atomic file replacement.
+	dir, err := os.Open(task)
+	if err != nil {
+		return err
+	}
+	syncErr := dir.Sync()
+	closeErr := dir.Close()
+	return errors.Join(syncErr, closeErr)
 }
 
 func resolvePath(path string) (string, error) {
