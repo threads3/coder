@@ -1322,7 +1322,7 @@ func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(checkout, "pkg", "fix.py"), []byte("fixed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, root := range []string{".venv-py39", ".venv-x[y]"} {
+	for _, root := range []string{".venv-py39", ".venv-x[y]", ".venv-staged"} {
 		binDir := filepath.Join(checkout, root, "bin")
 		if err := os.MkdirAll(binDir, 0o755); err != nil {
 			t.Fatal(err)
@@ -1334,6 +1334,11 @@ func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Staging without committing must not bypass hygiene: even though the issue
+	// prompt forbids git metadata changes, extraction is the last line of defense
+	// and treats a staged but HEAD-absent environment the same as an untracked one.
+	runGitTest(t, checkout, "add", ".venv-staged/pyvenv.cfg", ".venv-staged/bin/pip")
+
 	// The tracked venv-shaped source directory must remain patchable even though
 	// it contains pyvenv.cfg; only newly generated untracked files inside it are
 	// artifact noise.
@@ -1354,14 +1359,14 @@ func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 	if !strings.Contains(patch, "pkg/fix.py") || !strings.Contains(patch, "venv/module.py") {
 		t.Fatalf("patch missing source files:\n%s", patch)
 	}
-	if strings.Contains(patch, ".venv-py39") || strings.Contains(patch, ".venv-x[y]") {
+	if strings.Contains(patch, ".venv-py39") || strings.Contains(patch, ".venv-x[y]") || strings.Contains(patch, ".venv-staged") {
 		t.Fatalf("patch contains generated virtualenv artifacts:\n%s", patch)
 	}
 	joinedFiles := strings.Join(files, "\n")
-	if strings.Contains(joinedFiles, ".venv-py39") || strings.Contains(joinedFiles, ".venv-x[y]") {
+	if strings.Contains(joinedFiles, ".venv-py39") || strings.Contains(joinedFiles, ".venv-x[y]") || strings.Contains(joinedFiles, ".venv-staged") {
 		t.Fatalf("model files contain generated virtualenv artifacts: %+v", files)
 	}
-	if len(excluded) != 4 {
+	if len(excluded) != 6 {
 		t.Fatalf("excluded artifact files %+v", excluded)
 	}
 }

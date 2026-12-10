@@ -33,12 +33,16 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 	if err != nil {
 		return "", nil, nil, err
 	}
-	artifactPathspecs, excluded, err := virtualenvArtifactExclusions(ctx, dir, artifactRoots)
+	artifactPathspecs, artifactRootsToExclude, err := virtualenvArtifactExclusions(ctx, dir, artifactRoots)
 	if err != nil {
 		return "", nil, nil, err
 	}
 	if _, err := gitOutput(ctx, dir, "add", "-N", "."); err != nil {
 		return "", nil, nil, fmt.Errorf("register untracked files: %w", err)
+	}
+	excluded, err := virtualenvExcludedFiles(ctx, dir, artifactRootsToExclude)
+	if err != nil {
+		return "", nil, nil, err
 	}
 
 	// Git pathspec exclusions are used instead of deleting the generated
@@ -94,24 +98,18 @@ func virtualenvArtifactRoots(dir string) ([]string, error) {
 }
 
 // virtualenvArtifactExclusions chooses lossless exclusions for generated
-// environments. A wholly untracked `.venv` directory can be excluded as one
-// recursive directory pathspec. If the directory already contains tracked
-// source files, untracked virtualenv files and legitimate new source files are
-// indistinguishable by path alone; the audit therefore leaves that mixed root
-// intact rather than silently dropping part of the candidate fix. This ordering
-// is deliberate: patch hygiene is best-effort, but losing model-produced source
-// edits would corrupt the benchmark result.
-func virtualenvArtifactExclusions(ctx context.Context, dir string, roots []string) (pathspecs, excluded []string, err error) {
+// environments. A `.venv` directory wholly absent from HEAD can be excluded as
+// one recursive directory pathspec whether the agent left it untracked or
+// staged it without committing; both states are outside the base source tree.
+// If the directory already contains tracked source files, virtualenv files and
+// legitimate new source files are indistinguishable by path alone. The audit
+// therefore leaves that mixed root intact rather than silently dropping part of
+// the candidate fix. This ordering is deliberate: patch hygiene is
+// best-effort, but losing model-produced source edits would corrupt the
+// benchmark result.
+func virtualenvArtifactExclusions(ctx context.Context, dir string, roots []string) (pathspecs, rootsToExclude []string, err error) {
 	for _, root := range roots {
 		literalRoot := ":(literal)" + root
-		untrackedOutput, err := gitOutput(ctx, dir, "ls-files", "--others", "--exclude-standard", "-z", "--", literalRoot)
-		if err != nil {
-			return nil, nil, fmt.Errorf("list untracked virtualenv files under %s: %w", root, err)
-		}
-		untracked := splitNUL(untrackedOutput)
-		if len(untracked) == 0 {
-			continue
-		}
 		trackedOutput, err := gitOutput(ctx, dir, "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", literalRoot)
 		if err != nil {
 			return nil, nil, fmt.Errorf("inspect tracked files under %s: %w", root, err)
@@ -120,10 +118,27 @@ func virtualenvArtifactExclusions(ctx context.Context, dir string, roots []strin
 			continue
 		}
 		pathspecs = append(pathspecs, ":(exclude,literal)"+root)
-		excluded = append(excluded, untracked...)
+		rootsToExclude = append(rootsToExclude, root)
+	}
+	return pathspecs, rootsToExclude, nil
+}
+
+// virtualenvExcludedFiles records exactly which HEAD-relative diff files were
+// omitted. It runs after git add -N so wholly new environments are represented
+// the same way whether the agent left them untracked or staged them. Keeping
+// this audit list separate from ModelFiles is important: exclusion is a
+// harness hygiene decision and must remain visible rather than silent.
+func virtualenvExcludedFiles(ctx context.Context, dir string, roots []string) ([]string, error) {
+	var excluded []string
+	for _, root := range roots {
+		output, err := gitOutput(ctx, dir, "diff", "--name-only", "-z", "HEAD", "--", ":(literal)"+root)
+		if err != nil {
+			return nil, fmt.Errorf("list excluded virtualenv files under %s: %w", root, err)
+		}
+		excluded = append(excluded, splitNUL(output)...)
 	}
 	sort.Strings(excluded)
-	return pathspecs, excluded, nil
+	return excluded, nil
 }
 
 func splitNUL(s string) []string {
