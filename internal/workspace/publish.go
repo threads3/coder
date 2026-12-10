@@ -140,22 +140,79 @@ type CommitAuthorship struct {
 	CommitterEmail string
 }
 
-// ReadCommitAuthorship reads exact author and committer identities without
-// formatting spaces into a lossy single line. NUL separators are safe here
-// because Git authorship fields cannot contain NUL.
+// ReadCommitAuthorship reads exact author and committer identities from the
+// commit object itself rather than pretty-printed log output. Display output
+// is subject to i18n.logOutputEncoding (including UTF-16/UTF-32), while the
+// object header preserves the identity bytes whose correction must force a
+// fresh publish candidate.
 func ReadCommitAuthorship(ctx context.Context, w Workspace, commit string) (CommitAuthorship, error) {
 	if !validCommitID(commit) {
 		return CommitAuthorship{}, fmt.Errorf("invalid commit id %q", commit)
 	}
-	raw, err := runGit(ctx, w.Repository, true, "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce", commit)
+	raw, err := runGit(ctx, w.Repository, true, "cat-file", "commit", commit)
 	if err != nil {
-		return CommitAuthorship{}, fmt.Errorf("read publish commit authorship: %w", err)
+		return CommitAuthorship{}, fmt.Errorf("read publish commit object: %w", err)
 	}
-	parts := strings.Split(strings.TrimSuffix(raw, "\n"), "\x00")
-	if len(parts) != 4 {
-		return CommitAuthorship{}, errors.New("publish commit authorship response was incomplete")
+	headers, _, found := strings.Cut(raw, "\n\n")
+	if !found {
+		return CommitAuthorship{}, errors.New("publish commit object is missing its header/message separator")
 	}
-	return CommitAuthorship{AuthorName: parts[0], AuthorEmail: parts[1], CommitterName: parts[2], CommitterEmail: parts[3]}, nil
+	var authorLine, committerLine string
+	for line := range strings.Lines(headers) {
+		if strings.HasPrefix(line, "author ") {
+			authorLine = line
+		} else if strings.HasPrefix(line, "committer ") {
+			committerLine = line
+		}
+	}
+	if authorLine == "" || committerLine == "" {
+		return CommitAuthorship{}, errors.New("publish commit object is missing author or committer identity")
+	}
+	authorName, authorEmail, err := parseCommitIdentity(authorLine, "author")
+	if err != nil {
+		return CommitAuthorship{}, err
+	}
+	committerName, committerEmail, err := parseCommitIdentity(committerLine, "committer")
+	if err != nil {
+		return CommitAuthorship{}, err
+	}
+	return CommitAuthorship{AuthorName: authorName, AuthorEmail: authorEmail, CommitterName: committerName, CommitterEmail: committerEmail}, nil
+}
+
+func parseCommitIdentity(line, kind string) (name, email string, err error) {
+	value, found := strings.CutPrefix(line, kind+" ")
+	if !found {
+		return "", "", fmt.Errorf("commit identity does not use %s header", kind)
+	}
+	open := strings.LastIndexByte(value, '<')
+	close := strings.LastIndexByte(value, '>')
+	if open < 0 || close < open {
+		return "", "", fmt.Errorf("commit %s identity is malformed", kind)
+	}
+	stamp := strings.Fields(value[close+1:])
+	if len(stamp) != 2 || !decimalDigits(stamp[0]) || !gitTimezone(stamp[1]) {
+		return "", "", fmt.Errorf("commit %s identity timestamp is malformed", kind)
+	}
+	return strings.TrimSuffix(value[:open], " "), value[open+1 : close], nil
+}
+
+func decimalDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func gitTimezone(value string) bool {
+	if len(value) != 5 || value[0] != '+' && value[0] != '-' {
+		return false
+	}
+	return decimalDigits(value[1:])
 }
 
 // CommitMessage returns the byte-exact commit message. `git show --format=%B`

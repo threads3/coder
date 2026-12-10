@@ -164,3 +164,17 @@ func TestGitHubCredentialHelperOnlyAnswersCanonicalHost(t *testing.T) {
 		}
 	}
 }
+
+func TestReadCommitAuthorshipIgnoresLogOutputEncoding(t *testing.T) {
+	repo, _ := publishTestWorkspace(t)
+	mustGit(t, repo, "config", "i18n.logOutputEncoding", "UTF-16")
+	head := mustGit(t, repo, "rev-parse", "HEAD")
+	authorship, err := ReadCommitAuthorship(t.Context(), Workspace{Repository: repo}, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authorship.AuthorName != "Coder Test" || authorship.AuthorEmail != "coder@test.invalid" ||
+		authorship.CommitterName != "Coder Test" || authorship.CommitterEmail != "coder@test.invalid" {
+		t.Fatalf("unexpected authorship %+v", authorship)
+	}
+}
