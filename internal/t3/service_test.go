@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -375,5 +376,39 @@ func TestWorkspaceLockContentionWaits(t *testing.T) {
 	}
 	if !ran || calls.Load() != 2 {
 		t.Fatalf("ran=%v lock calls=%d", ran, calls.Load())
+	}
+}
+
+func TestOpenServiceStoreAllowsSymlinkedStateRoot(t *testing.T) {
+	real := t.TempDir()
+	linkParent := t.TempDir()
+	link := filepath.Join(linkParent, "coder-home")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenServiceStore(filepath.Join(link, "threads3", "sessions", "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(real, "threads3", "sessions", "service", "coder.db")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenServiceStoreRejectsSessionsSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "threads3"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "threads3", "sessions")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenServiceStore(filepath.Join(root, "threads3", "sessions", "service", "coder.db")); err == nil ||
+		!strings.Contains(err.Error(), "must not relocate") {
+		t.Fatalf("err %v", err)
 	}
 }

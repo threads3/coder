@@ -124,17 +124,24 @@ func openServiceSQLite(path string) (*sqlite.Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create service store directory: %w", err)
 	}
+	// Symlinked user/state roots are legitimate (x/code canonicalizes the
+	// configured root the same way). The sessions subtree itself remains
+	// fail-closed because replacing that interior component could move hidden
+	// transcripts outside the shell policy path after x/code computed it.
+	for _, path := range []string{filepath.Dir(dir), dir} {
+		if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("service sessions path %q must not relocate through a symlink", path)
+		}
+	}
 	resolved, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve service store directory: %w", err)
 	}
-	if resolved != dir {
-		return nil, fmt.Errorf("service store directory %q must not relocate through a symlink", dir)
+	dbPath := filepath.Join(resolved, filepath.Base(abs))
+	if info, err := os.Lstat(dbPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("service store %q must not be a symlink", dbPath)
 	}
-	if info, err := os.Lstat(abs); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("service store %q must not be a symlink", abs)
-	}
-	db, err := sqlite.Open(abs)
+	db, err := sqlite.Open(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open service store: %w", err)
 	}
