@@ -319,6 +319,22 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 	return writePublishOutput(stdout, out)
 }
 
+func pendingCommitRecorded(pending []string, commit string) bool {
+	for _, candidate := range pending {
+		if strings.EqualFold(candidate, commit) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendPendingCommit(pending []string, commit string) []string {
+	if pendingCommitRecorded(pending, commit) {
+		return pending
+	}
+	return append(pending, commit)
+}
+
 // updatePublishedTask is the explicit second publication step for a revised
 // patch. It never creates a new branch or PR identity: the recorded branch,
 // recorded PR number, remote branch head and conditional lease together form
@@ -373,14 +389,14 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 	if err != nil {
 		return err
 	}
-	if w.PublishPendingCommit != "" && strings.EqualFold(branchSHA, w.PublishPendingCommit) {
+	if pendingCommitRecorded(w.PublishPendingCommits, branchSHA) {
 		// Exact equality with the durable pre-push candidate reconciles an
 		// outcome-unknown update: the object must be the one coder materialized,
 		// regardless of who later pushed the same object. Promote it before any
 		// newer revision is attempted so a failed follow-up push cannot strand
 		// provenance by overwriting the only pending record.
 		w.PublishedCommit = branchSHA
-		w.PublishPendingCommit = ""
+		w.PublishPendingCommits = nil
 		if err := w.Save(state); err != nil {
 			return fmt.Errorf("reconcile pending publication update: %w", err)
 		}
@@ -388,6 +404,22 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 	if !strings.EqualFold(branchSHA, w.PublishedCommit) {
 		return fmt.Errorf("remote branch %s is at %s, not recorded publish commit %s; refusing to overwrite external work", branch, branchSHA, w.PublishedCommit)
 	}
+	for _, pending := range w.PublishPendingCommits {
+		if strings.EqualFold(pending, commit) {
+			break
+		}
+		pendingTree, treeErr := workspace.CommitTree(ctx, w, pending)
+		pendingMessage, messageErr := workspace.CommitMessage(ctx, w, pending)
+		if treeErr == nil && messageErr == nil && pendingTree == candidateTree && pendingMessage == message {
+			// Retrying the same reviewed patch must reuse the exact candidate
+			// whose push may still be in flight. Creating a timestamp-only
+			// replacement would otherwise erase provenance for that older
+			// outcome-unknown push.
+			commit = pending
+			break
+		}
+	}
+	pushSucceeded := false
 	if !strings.EqualFold(branchSHA, commit) {
 		// Tree/message comparison is only an idempotence optimization after the
 		// exact trusted-head check above. It must never be the trust decision:
@@ -408,13 +440,14 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 			// this durable pending value is the only unambiguous recovery proof:
 			// tree and message are content, not provenance, and can be copied by
 			// a signed or recreated external commit.
-			w.PublishPendingCommit = commit
+			w.PublishPendingCommits = appendPendingCommit(w.PublishPendingCommits, commit)
 			if err := w.Save(state); err != nil {
 				return fmt.Errorf("record pending publication update before push: %w", err)
 			}
 			if err := workspace.UpdateCommit(ctx, w, branch, commit, branchSHA, client.Token); err != nil {
 				return err
 			}
+			pushSucceeded = true
 		}
 	}
 	if err := client.UpdatePullRequestBody(ctx, prRef, publishBody(w, evidence, includeEvidence)); err != nil {
@@ -423,7 +456,13 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 	updatedAt := time.Now().UTC()
 	w.PublishedURL = pr.HTMLURL
 	w.PublishedCommit = commit
-	w.PublishPendingCommit = ""
+	if pushSucceeded {
+		// Once this conditional push wins, earlier candidates using the same
+		// expected head cannot still land: their leases are stale. Clearing is
+		// safe only for this ordering; when no push was necessary, an older
+		// outcome-unknown push may still be in flight and must remain trusted.
+		w.PublishPendingCommits = nil
+	}
 	w.PublishUpdatedAt = updatedAt
 	if err := w.Save(state); err != nil {
 		return fmt.Errorf("record publication update metadata after updating pull request: %w", err)

@@ -277,7 +277,7 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	// commit message must let the retry adopt that commit instead of failing or
 	// force-pushing a timestamp-only duplicate.
 	record.PublishedCommit = out.Commit
-	record.PublishPendingCommit = updated.Commit
+	record.PublishPendingCommits = []string{updated.Commit}
 	record.PublishUpdatedAt = time.Time{}
 	raw, err = json.Marshal(record)
 	if err != nil {

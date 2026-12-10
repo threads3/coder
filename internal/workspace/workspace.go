@@ -66,11 +66,13 @@ type Workspace struct {
 	PublishedBranch string    `json:"published_branch,omitempty"`
 	PublishedCommit string    `json:"published_commit,omitempty"`
 	PublishedAt     time.Time `json:"published_at,omitempty"`
-	// PublishPendingCommit is the candidate recorded locally immediately before
-	// an update push. It is outcome-unknown recovery state: after a crash, an
+	// PublishPendingCommits are candidates recorded locally immediately before
+	// update pushes. They are outcome-unknown recovery state: after a crash, an
 	// exact remote match proves the commit object is coder's interrupted update
-	// even though timestamps prevented the retry from deriving the same ID.
-	PublishPendingCommit string `json:"publish_pending_commit,omitempty"`
+	// even though timestamps prevented the retry from deriving the same ID. A
+	// list is required because a retry can start another conditional push while
+	// an earlier interrupted push is still in flight.
+	PublishPendingCommits []string `json:"publish_pending_commits,omitempty"`
 	// PublishUpdatedAt records the latest explicit publish --update completion.
 	// It is separate from PublishedAt so the original publication audit time is
 	// not rewritten by later reviewed revisions.
