@@ -90,6 +90,35 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			falseWant: 1,
 		},
 		{
+			name: "direct django runtests script backs claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"tests/runtests.py file_storage --verbosity 2"}`), IsError: false, OutputText: "OK\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "python django runtests script backs claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"python3 tests/runtests.py file_storage --verbosity 2"}`), IsError: false, OutputText: "OK\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "python setup test backs claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"python setup.py test"}`), IsError: false, OutputText: "OK\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "arbitrary python script is not test evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"python scripts/check_fixture.py"}`), IsError: false, OutputText: "ok\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
 			name: "pytest after shell directory change backs claim",
 			calls: []t3.ToolCall{
 				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"cd tests && pytest -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},

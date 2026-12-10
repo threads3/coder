@@ -168,11 +168,34 @@ func isTestCall(call *syntax.CallExpr) bool {
 	if name == "tox" || name == "nox" {
 		return true
 	}
-	if pythonCommandPattern.MatchString(name) && len(args) >= 3 && argEquals(args, 1, "-m") {
-		if argEquals(args, 2, "pytest") {
-			return pytestExecutesTests(args[3:])
+	if pythonCommandPattern.MatchString(name) {
+		if len(args) >= 3 && argEquals(args, 1, "-m") {
+			if argEquals(args, 2, "pytest") {
+				return pytestExecutesTests(args[3:])
+			}
+			return argEquals(args, 2, "unittest")
 		}
-		return argEquals(args, 2, "unittest")
+		// Several Python projects in SWE-bench predate pytest's dominance and use
+		// repository-specific test entry points instead. Django's historical
+		// tests/runtests.py and setuptools' setup.py test both make the script's
+		// exit status the test result, so recognizing these exact forms does not
+		// weaken the audit. Arbitrary Python scripts remain opaque: merely being
+		// named test_something.py is not evidence that invoking it ran a suite.
+		if len(args) >= 2 && args[1].static {
+			script := path.Base(args[1].value)
+			if script == "runtests.py" {
+				return true
+			}
+			return script == "setup.py" && len(args) >= 3 && argEquals(args, 2, "test")
+		}
+		return false
+	}
+	// Django projects often execute the same runner directly through its
+	// shebang (for example "tests/runtests.py file_storage"). Treat that exact
+	// conventional entry point the same as invoking it through a Python
+	// interpreter, while continuing to reject unknown executable scripts.
+	if name == "runtests.py" {
+		return true
 	}
 	if len(args) < 2 || !args[1].static {
 		return false
@@ -182,6 +205,8 @@ func isTestCall(call *syntax.CallExpr) bool {
 		return args[1].value == "test"
 	case "make":
 		return args[1].value == "test" || args[1].value == "check"
+	case "setup.py":
+		return args[1].value == "test"
 	default:
 		return false
 	}
