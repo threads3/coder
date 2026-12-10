@@ -99,6 +99,15 @@ type Config struct {
 	// sandbox mode otherwise confines subprocess mutations to the workspace
 	// and per-agent scratch.
 	SandboxWritableRoots []string
+	// SafetyShadowRoots are additional absolute roots that contain a copy of
+	// the workspace tree and are reachable by shell commands. File tools remain
+	// confined to the real workspace, so these roots do not need framework
+	// filesystem permissions; they exist specifically so shell sandbox enforcement
+	// can mirror workspace-relative file rules and credential hiding onto the
+	// copy. Evaluation uses this for its pristine baseline checkout. Without the
+	// mirror, a policy denying secrets/** in the patch workspace would still let
+	// a shell read the same file from the baseline copy.
+	SafetyShadowRoots []string
 	// Policy is the exact merged safety-policy snapshot for this task. It is
 	// raw JSON because durable task records must round-trip the launch-time
 	// policy without coupling internal/workspace to framework types.
@@ -217,6 +226,13 @@ func Open(cfg Config) (Session, error) {
 	// CLI/eval configuration cannot retroactively change a running session.
 	cfg.FallbackModels = append([]string(nil), cfg.FallbackModels...)
 	cfg.SandboxReadRoots = append([]string(nil), cfg.SandboxReadRoots...)
+	cfg.SandboxWritableRoots = append([]string(nil), cfg.SandboxWritableRoots...)
+	cfg.SafetyShadowRoots = append([]string(nil), cfg.SafetyShadowRoots...)
+	for _, root := range cfg.SafetyShadowRoots {
+		if !filepath.IsAbs(root) {
+			return nil, fmt.Errorf("safety shadow root %q must be absolute", root)
+		}
+	}
 	s := &session{cfg: cfg, mode: mode}
 	if _, err := s.rebuild(cfg.Model); err != nil {
 		return nil, err
@@ -306,7 +322,7 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 	if err != nil {
 		return nil, err
 	}
-	permissions, err := installSafetyPolicy(env, cfg.Policy)
+	permissions, err := installSafetyPolicy(env, cfg.Policy, cfg.SafetyShadowRoots)
 	if err != nil {
 		return nil, err
 	}

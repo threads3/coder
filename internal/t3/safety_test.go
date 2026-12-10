@@ -198,6 +198,41 @@ func TestSafetyInstallHidesCredentialPathsFromShellSandbox(t *testing.T) {
 	}
 }
 
+func TestSafetyShadowRootMirrorsShellFileRestrictions(t *testing.T) {
+	workdir := t.TempDir()
+	shadow := t.TempDir()
+	for _, root := range []string{workdir, shadow} {
+		if err := os.MkdirAll(filepath.Join(root, "secrets"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "secrets", "token.txt"), []byte("secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".env"), []byte("TOKEN=secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("model invocation is unexpected for sandbox construction")
+		http.Error(w, "unexpected", http.StatusBadRequest)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+	policy := json.RawMessage(`{"version":1,"file_rules":[{"decision":"deny","operations":["read","write"],"paths":["secrets/**"]}]}`)
+	sess, err := Open(Config{Workdir: workdir, ConfigDir: t.TempDir(), Model: "openai:initial", ApprovalMode: "auto", Policy: policy, SafetyShadowRoots: []string{shadow}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := sess.(*session)
+	t.Cleanup(func() { _ = s.Close() })
+	for _, path := range []string{filepath.Join(shadow, "secrets"), filepath.Join(shadow, ".env")} {
+		if !slicesContains(s.a.Env.Sandbox.DenyRead, path) || !slicesContains(s.a.Env.Sandbox.DenyWrite, path) {
+			t.Errorf("shadow sandbox does not hide %s: read=%v write=%v", path, s.a.Env.Sandbox.DenyRead, s.a.Env.Sandbox.DenyWrite)
+		}
+	}
+}
+
 func TestSensitiveFileRulesTreatWorkspaceNameAsLiteral(t *testing.T) {
 	base := t.TempDir()
 	// Workspace names are attacker-controlled input to glob permission rules in

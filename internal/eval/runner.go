@@ -358,6 +358,7 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 		SandboxNetwork:       opt.SandboxNetwork,
 		SandboxReadRoots:     append(append([]string(nil), opt.SandboxReadRoots...), baseline),
 		SandboxWritableRoots: []string{baseline},
+		SafetyShadowRoots:    []string{baseline},
 		Policy:               append(json.RawMessage(nil), opt.Policy...),
 	}
 	thread := "eval-" + c.InstanceID
