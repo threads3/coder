@@ -156,3 +156,50 @@ func TestGetPullRequestStatusFetchesLatestFeedbackPage(t *testing.T) {
 		t.Fatalf("status did not combine the latest feedback pages: %+v\nrequests: %v", status, requestPages)
 	}
 }
+
+func TestGetPullRequestStatusMarksExactLatestWindowTruncated(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/repos/threads3/coder/pulls/12" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": 12, "head": map[string]string{"sha": "0123456789012345678901234567890123456789"}})
+			return
+		}
+		if r.URL.Path == "/repos/threads3/coder/commits/0123456789012345678901234567890123456789/check-runs" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 0, "check_runs": []map[string]any{}})
+			return
+		}
+		page := r.URL.Query().Get("page")
+		if page == "1" {
+			lastURL := strings.Replace(r.URL.String(), "page=1", "page=2", 1)
+			w.Header().Set("Link", `<`+lastURL+`>; rel="last"`)
+		}
+		count := 1
+		body := "older"
+		if page == "2" {
+			count = statusRetainLimit
+			body = "newest"
+		}
+		user := map[string]string{"login": "reviewer"}
+		items := make([]map[string]any, 0, count)
+		for i := 0; i < count; i++ {
+			items = append(items, map[string]any{"state": "COMMENTED", "body": body, "submitted_at": time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC), "created_at": time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC), "user": user})
+		}
+		switch r.URL.Path {
+		case "/repos/threads3/coder/pulls/12/reviews", "/repos/threads3/coder/pulls/12/comments", "/repos/threads3/coder/issues/12/comments":
+			_ = json.NewEncoder(w).Encode(items)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	status, err := (Client{BaseURL: server.URL}).GetPullRequestStatus(t.Context(), Reference{Owner: "threads3", Repo: "coder", Number: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Reviews) != statusRetainLimit || len(status.ReviewComments) != statusRetainLimit || len(status.IssueComments) != statusRetainLimit {
+		t.Fatalf("status did not retain the latest feedback window: %+v", status)
+	}
+	if !status.ReviewsTruncated || !status.ReviewCommentsTruncated || !status.IssueCommentsTruncated {
+		t.Fatalf("status hid older feedback without marking truncation: %+v", status)
+	}
+}

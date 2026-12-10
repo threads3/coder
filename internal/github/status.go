@@ -253,8 +253,11 @@ func (c Client) GetPullRequestStatus(ctx context.Context, ref Reference) (PullRe
 // when the final page has fewer entries than the retention limit: returning
 // only that page would show one newest comment but erase the preceding
 // nineteen, while reading only page one would miss the newest feedback
-// entirely. Pages are prepended in ascending order; the later retention cap
-// still decides how much of this bounded window is exposed.
+// entirely. Fetching stops only after the window is overfull (or page one is
+// reached): an exactly-full window still needs one older entry to distinguish
+// "complete history" from "older feedback was omitted". Pages are prepended in
+// ascending order; the later retention cap still decides how much of this
+// bounded window is exposed.
 func fetchStatusFeedback[T any](ctx context.Context, c Client, endpoint string) ([]T, error) {
 	first, err := statusPageEndpoint(endpoint, 1)
 	if err != nil {
@@ -274,7 +277,7 @@ func fetchStatusFeedback[T any](ctx context.Context, c Client, endpoint string) 
 	}
 
 	items := make([]T, 0, statusRetainLimit)
-	for page := last; page >= 1 && len(items) < statusRetainLimit; page-- {
+	for page := last; page >= 1 && len(items) <= statusRetainLimit; page-- {
 		body := firstBody
 		if page != 1 {
 			pageEndpoint, err := statusPageEndpoint(endpoint, page)
