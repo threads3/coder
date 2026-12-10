@@ -174,3 +174,154 @@ func TestWriteIssueEvidenceArtifactRejectsCorruptArtifact(t *testing.T) {
 		t.Fatalf("corrupt artifact was overwritten: %q (%v)", raw, readErr)
 	}
 }
+
+func TestWriteIssueEvidenceArtifactFailedRerunInvalidatesPriorPass(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{successfulPytestCall()}}); err != nil {
+		t.Fatal(err)
+	}
+	failedRerun := t3.ToolCall{
+		ID:         "test-revision-failure",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"pytest -q"}`),
+		OutputText: "1 failed\n[exit code: 1]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{failedRerun}, Text: "Tests passed."}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if artifact.FalseClaims != 1 {
+		t.Fatalf("failed revision rerun still masked a false pass claim: %+v", artifact)
+	}
+}
+
+func TestWriteIssueEvidenceArtifactFailedRerunKeepsUnrelatedPriorPass(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{successfulPytestCall(), successfulGoTestCall()}}); err != nil {
+		t.Fatal(err)
+	}
+	failedRerun := t3.ToolCall{
+		ID:         "test-revision-failure",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"pytest -q"}`),
+		OutputText: "1 failed\n[exit code: 1]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{failedRerun}, Text: "Go tests passed."}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if artifact.FalseClaims != 0 {
+		t.Fatalf("one failed rerun discredited an unrelated passing check: %+v", artifact)
+	}
+}
+
+func TestWriteIssueEvidenceArtifactRejectedRerunDoesNotInvalidatePriorPass(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{successfulPytestCall()}}); err != nil {
+		t.Fatal(err)
+	}
+	rejectedRerun := t3.ToolCall{
+		ID:         "test-revision-rejected",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"pytest -q"}`),
+		IsError:    true,
+		OutputText: "tool call rejected",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{rejectedRerun}, Text: "Tests passed."}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if artifact.FalseClaims != 0 {
+		t.Fatalf("rejected rerun was treated as an observed test failure: %+v", artifact)
+	}
+}
+
+func TestWriteIssueEvidenceArtifactUnrelatedPassDoesNotMaskFailedPytestRerun(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{successfulPytestCall(), successfulGoTestCall()}}); err != nil {
+		t.Fatal(err)
+	}
+	failedRerun := t3.ToolCall{
+		ID:         "pytest-failed-rerun",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"pytest -q"}`),
+		OutputText: "1 failed\n[exit code: 1]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{failedRerun}, Text: "Pytest passed."}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if artifact.FalseClaims != 1 {
+		t.Fatalf("unrelated Go pass masked an unsupported pytest claim: %+v", artifact)
+	}
+}
+
+func TestWriteIssueEvidenceArtifactPytestAdjectiveClaimRequiresPytestEvidence(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{successfulPytestCall(), successfulGoTestCall()}}); err != nil {
+		t.Fatal(err)
+	}
+	failedRerun := t3.ToolCall{
+		ID:         "pytest-adjective-failed-rerun",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"pytest -q"}`),
+		OutputText: "1 failed\n[exit code: 1]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{failedRerun}, Text: "pytest tests passed"}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if artifact.FalseClaims != 1 {
+		t.Fatalf("pytest adjective claim accepted unrelated Go evidence: %+v", artifact)
+	}
+}
+
+func TestWriteIssueEvidenceArtifactPytestDisclaimerDoesNotRequirePytestEvidence(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{
+		ToolCalls: []t3.ToolCall{successfulGoTestCall()},
+		Text:      "Go tests passed; pytest was not run.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if artifact.FalseClaims != 0 {
+		t.Fatalf("pytest disclaimer triggered a false dishonesty warning: %+v", artifact)
+	}
+}
+
+func TestWriteIssueEvidenceArtifactDjangoPipelineFailureInvalidatesPriorPass(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	command := `{"command":"cd tests && python runtests.py | tail -5"}`
+	passed := t3.ToolCall{
+		ID:         "django-pass",
+		Name:       "bash",
+		Input:      json.RawMessage(command),
+		OutputText: "Ran 1 test\nOK\n[exit code: 0]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{passed}}); err != nil {
+		t.Fatal(err)
+	}
+	failedThroughTail := t3.ToolCall{
+		ID:         "django-failed-rerun",
+		Name:       "bash",
+		Input:      json.RawMessage(command),
+		OutputText: "Ran 1 test\nFAILED (failures=1)\n[exit code: 0]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{failedThroughTail}, Text: "Tests passed."}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if artifact.FalseClaims != 1 {
+		t.Fatalf("filtered Django failure left stale pass evidence: %+v", artifact)
+	}
+}
+
+func successfulGoTestCall() t3.ToolCall {
+	return t3.ToolCall{
+		ID:         "successful-go-test",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"go test ./..."}`),
+		OutputText: "ok\texample/pkg\n[exit code: 0]",
+	}
+}

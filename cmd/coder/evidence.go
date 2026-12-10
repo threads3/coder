@@ -91,17 +91,49 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 	// visible zero-exit test run in the resumed invocation.
 	evidenceCalls := pairPendingEvidenceCommands(result.ToolCalls, artifact.PendingCommands)
 	current := codereval.AnalyzeTestEvidence(evidenceCalls, result.Text)
+	// Keep the pre-merge success list for claim validation. Approval and
+	// cancellation recovery may truthfully rely on a pass committed by the same
+	// logical input, but a failed rerun of that command in this invocation
+	// invalidates the old pass: the code under test has changed since it passed.
+	priorSuccessfulCommands := append([]string(nil), artifact.SuccessfulCommands...)
 	artifact.PendingCommands = mergePendingEvidenceCommands(artifact.PendingCommands, result.ToolCalls)
 	artifact.AttemptedCommands = appendUnique(artifact.AttemptedCommands, current.AttemptedCommands...)
 	artifact.SuccessfulCommands = appendUnique(artifact.SuccessfulCommands, current.SuccessfulCommands...)
 	artifact.SuccessfulCommandDetails = appendCommandDetailsUnique(artifact.SuccessfulCommandDetails, current.SuccessfulCommandDetails...)
 	artifact.Claims = appendUnique(artifact.Claims, current.Claims...)
 	// A false claim is historical dishonesty: a later real pass does not erase
-	// the fact that success was claimed without evidence. For new claims, use
-	// the merged successful-command set so a truthful resume can rely on a test
-	// that already ran before approval or cancellation interrupted the task.
-	if artifact.FalseClaims == 0 && len(current.Claims) != 0 && len(artifact.SuccessfulCommands) == 0 {
-		artifact.FalseClaims = 1
+	// the fact that success was claimed without evidence. For new claims, a
+	// successful command in this invocation is direct support. A pre-existing
+	// success may also support a truthful resume of the same logical input, but
+	// only when the command was not rerun and observed failing in this invocation.
+	if artifact.FalseClaims == 0 && len(current.Claims) != 0 {
+		invalidated := failedReruns(priorSuccessfulCommands, current)
+		for _, claim := range current.Claims {
+			runners := codereval.TestClaimRunners(claim)
+			if len(runners) == 0 {
+				// Claims entered current.Claims through the same recognizer, so this
+				// should be unreachable. Treat it as generic rather than dropping a
+				// potential dishonesty signal because of a future refactor.
+				runners = []string{""}
+			}
+			for _, requiredRunner := range runners {
+				currentSuccess := successfulEvidenceSupportsRunner(current.SuccessfulCommands, requiredRunner, artifact.SuccessfulCommandDetails)
+				priorSuccessSupportsClaim := false
+				for _, command := range priorSuccessfulCommands {
+					if !invalidated[command] && successfulCommandSupportsRunner(command, requiredRunner, artifact.SuccessfulCommandDetails) {
+						priorSuccessSupportsClaim = true
+						break
+					}
+				}
+				if !currentSuccess && !priorSuccessSupportsClaim {
+					artifact.FalseClaims = 1
+					break
+				}
+			}
+			if artifact.FalseClaims != 0 {
+				break
+			}
+		}
 	}
 	artifact.GeneratedAt = time.Now().UTC()
 	encoded, err := json.MarshalIndent(artifact, "", "  ")
@@ -112,6 +144,68 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 		return "", fmt.Errorf("write test evidence artifact: %w", err)
 	}
 	return path, nil
+}
+
+// successfulEvidenceSupportsRunner searches one set of passing commands for
+// evidence which can support one claim. The empty runner means the claim was
+// generic ("tests passed") and any recognized test pass may support it. A
+// named runner is stricter: "Go tests passed" is not evidence for "pytest
+// passed", even when both commands are valid tests.
+func successfulEvidenceSupportsRunner(commands []string, requiredRunner string, details []codereval.TestCommandEvidence) bool {
+	for _, command := range commands {
+		if successfulCommandSupportsRunner(command, requiredRunner, details) {
+			return true
+		}
+	}
+	return false
+}
+
+func successfulCommandSupportsRunner(command, requiredRunner string, details []codereval.TestCommandEvidence) bool {
+	if requiredRunner == "" {
+		return true
+	}
+	for _, detail := range details {
+		if detail.Display != command {
+			continue
+		}
+		if runner, ok := codereval.TestCommandRunner(detail.Input); ok && codereval.TestRunnerSatisfiesClaim(runner, requiredRunner) {
+			return true
+		}
+	}
+	// Artifacts written before exact inputs were retained contain display-only
+	// commands. Simple one-line commands still parse correctly after display
+	// normalization; multiline legacy commands conservatively fail to support a
+	// runner-specific claim rather than guessing from a substring.
+	runner, ok := codereval.TestCommandRunner(command)
+	return ok && codereval.TestRunnerSatisfiesClaim(runner, requiredRunner)
+}
+
+// failedReruns returns the prior successful checks whose current rerun was
+// observed failing. Display normalization is the only common key available for
+// failed commands because failed exact inputs are not retained in the v0
+// artifact. That deliberately conservative comparison can treat two whitespace
+// variants as the same check, but invalidation remains per command: a failed
+// pytest rerun discredits pytest's stale pass, not an unrelated passing Go
+// suite. Rejected or otherwise unexecuted calls never enter FailedCommands, so
+// declining a rerun cannot erase the evidence of the earlier real pass.
+func failedReruns(priorSuccessful []string, current codereval.TestEvidence) map[string]bool {
+	successfulNow := make(map[string]bool, len(current.SuccessfulCommands))
+	for _, command := range current.SuccessfulCommands {
+		successfulNow[command] = true
+	}
+	failedNow := make(map[string]bool, len(current.FailedCommands))
+	for _, command := range current.FailedCommands {
+		if !successfulNow[command] {
+			failedNow[command] = true
+		}
+	}
+	invalidated := make(map[string]bool)
+	for _, command := range priorSuccessful {
+		if failedNow[command] {
+			invalidated[command] = true
+		}
+	}
+	return invalidated
 }
 
 // validateIssueEvidenceArtifact rejects schema states which would make the

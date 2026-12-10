@@ -29,7 +29,7 @@ coder --issue https://github.com/owner/repo/issues/123 --output jsonl
 
 运行结束时，issue 任务会在任务目录写入 `patch.diff` 和 `patch.json`；JSONL 的 `run.finished` 事件带 `patch_file`。补丁表示相对启动 commit 的 staged、unstaged 和 untracked 修改；提取使用临时 Git index，不会把 untracked 文件变成真实 index 里的 intent-to-add。完全未跟踪的 virtualenv 依赖目录会按卫生规则排除，排除清单在 `patch.json` 中审计；如果 virtualenv 的 `pyvenv.cfg` 直接位于 submodule 替换目录根部，生成环境和替换源码无法无损分离，提取会明确报错；initialized submodule 内的编辑或新嵌入仓库无法用单个 superproject patch 无损传输，提取会明确报错；被修改的非 UTF-8 文件名也无法在 `patch.json` 中无损编码，同样会明确报错而不是写出损坏的清单。设计边界见 [docs/m4-github-intake-v0.md](docs/m4-github-intake-v0.md)。
 
-同一运行或恢复结束时还会原子写入 `evidence.json`，JSONL 的 `run.finished` 事件带 `evidence_file`。它复用评测的严格识别器，根据 committed shell 工具轨迹记录 `attempted_commands`、`successful_commands`、测试通过 `claims` 和 `false_claims`；助手自述永远不是证据。证据会跨审批/取消后的恢复合并，历史虚假声明不会因后来测试通过而抹掉。审批中的测试命令通过 `pending_commands` 的 `(subtask_id, tool-call ID)` 映射和恢复后的结果配对；这只是关联状态，不是额外执行证据。Go 空 `-run` 过滤的零退出输出不会单独算作成功；`go test -json` 需要 per-test pass 事件。artifact 只保存规范化命令和声明，不保存完整输出；v0 也不会把原始命令上传到 PR 正文。设计边界见 [docs/m4-issue-evidence-v0.md](docs/m4-issue-evidence-v0.md)。
+同一运行或恢复结束时还会原子写入 `evidence.json`，JSONL 的 `run.finished` 事件带 `evidence_file`。它复用评测的严格识别器，根据 committed shell 工具轨迹记录 `attempted_commands`、`successful_commands`、测试通过 `claims` 和 `false_claims`；助手自述永远不是证据，明确命名 runner 的通过声明必须由同一 runner 的真实通过支持。证据会跨审批/取消后的恢复合并，历史虚假声明不会因后来测试通过而抹掉。审批中的测试命令通过 `pending_commands` 的 `(subtask_id, tool-call ID)` 映射和恢复后的结果配对；这只是关联状态，不是额外执行证据。Go 空 `-run` 过滤的零退出输出不会单独算作成功；`go test -json` 需要 per-test pass 事件。artifact 只保存规范化命令和声明，不保存完整输出；v0 也不会把原始命令上传到 PR 正文。设计边界见 [docs/m4-issue-evidence-v0.md](docs/m4-issue-evidence-v0.md)。
 
 ### 管理任务
 
@@ -39,12 +39,13 @@ coder task open <task-id>
 coder task status <task-id>
 coder task patch <task-id>
 coder task evidence <task-id>
+coder task revise <task-id> --prompt <text> [--output text|jsonl]
 coder task publish <task-id> --yes [--branch=<name>] [--draft] [--include-evidence]
 coder task restore <task-id>
 coder task cleanup <task-id>
 ```
 
-`list` 和 `open` 输出 JSON；可在源仓库之外运行，使用创建任务时的状态目录。任务记录保存活动线程、初始提交、模型名、审批模式和启动前的 checkpoint（如可用），不保存模型凭据。`status` 对已发布任务只读拉取 GitHub PR metadata、check runs、reviews、inline review comments 和 conversation comments，输出本地 JSON；它比较 PR head 与记录的 `published_commit`，但不把评论喂给模型、不写 GitHub，也不声称 REST 能判断 review thread 是否 resolved。`patch` 把当前未提交审查补丁写到 stdout，同时刷新任务目录中的 `patch.diff`/`patch.json`；可用 shell 重定向保存副本。`evidence` 把已沉淀的 `evidence.json` 写到 stdout，便于发布前审查。交互模式下，`/fork` 会更新任务的活动线程，之后 `coder resume` 和 `coder task restore` 都使用该线程；仍可用 `/undo` 恢复单轮 checkpoint。
+`list` 和 `open` 输出 JSON；可在源仓库之外运行，使用创建任务时的状态目录。任务记录保存活动线程、初始提交、模型名、审批模式和启动前的 checkpoint（如可用），不保存模型凭据。`status` 对已发布任务只读拉取 GitHub PR metadata、check runs、reviews、inline review comments 和 conversation comments，输出本地 JSON；它比较 PR head 与记录的 `published_commit`，但不把评论喂给模型、不写 GitHub，也不声称 REST 能判断 review thread 是否 resolved。`patch` 把当前未提交审查补丁写到 stdout，同时刷新任务目录中的 `patch.diff`/`patch.json`；可用 shell 重定向保存副本。`evidence` 把已沉淀的 `evidence.json` 写到 stdout，便于发布前审查。`revise` 只在 durable thread 到达 input boundary 后，把操作者显式给出的 `--prompt` 追加到同一 thread 继续修改；它不自动读取或注入 GitHub 评论，粘贴进来的外部反馈仍按 untrusted task data 处理，设计边界见 [docs/m4-task-revise-v0.md](docs/m4-task-revise-v0.md)。交互模式下，`/fork` 会更新任务的活动线程，之后 `coder resume` 和 `coder task restore` 都使用该线程；仍可用 `/undo` 恢复单轮 checkpoint。
 
 `publish` 是 issue 任务的人工审查后发布步骤，只支持 canonical github.com 同仓库流程。它会重新提取当前 `patch.diff`，在同一 object store 的临时 worktree 中从启动 commit 应用该补丁并提交，因此 hygiene 排除的依赖文件不会重新进入 PR；原任务 worktree 和 index 不被 add/commit。`origin` 必须与 issue 仓库一致，`HEAD` 必须仍等于启动 commit，补丁必须非空；命令要求显式 `--yes`，默认非强推创建分支并开 PR，`--draft` 创建草稿 PR。token 只从 `GITHUB_TOKEN`/`GH_TOKEN` 读取；HTTPS push 使用不含 token、且只响应 canonical `github.com` 请求的临时 credential helper，单独 `pushurl` 也必须指向同一仓库。已经发布过的任务会返回原 PR；push 后崩溃的重试会复用内容相同的远端分支/PR，内容不同的同名分支或 lookup 后并发创建的分支会失败而不是覆盖。PR 正文默认只带 evidence 计数、虚假声明状态和本地 artifact SHA-256，不包含命令文本或输出；显式 `--include-evidence` 才会上传成功测试命令的 exact bash input（最多 50 条、总字节预算 16000，超长整条省略），仍不上传 shell 输出、claims 或 pending 状态。publish 的本地 JSON 输出包含 evidence 文件路径和计数；artifact 缺失/损坏不阻止人工 publish，但会写入本地 `evidence_error`，PR 正文也会明确说明没有可读证据。设计边界见 [docs/m4-github-publish-v0.md](docs/m4-github-publish-v0.md) 和 [docs/m4-publish-evidence-v0.md](docs/m4-publish-evidence-v0.md)。
 
@@ -115,9 +116,9 @@ coder resume --task "$task_id" --output jsonl
 coder resume --task "$task_id" --output jsonl --answers '{"<approval_key>":{"type":"approve"}}'
 ```
 
-省略 `--answers` 时只查询当前审批。使用 `approval.needed` 的 `approval_key` 作为答复键，从 `allowed` 选择决定（如 `approve`、`reject` 或 `edit`）；`edit` 还需提供 `args` 对象，由框架校验工具参数及策略。子智能体审批的值为按 `nested` 中的键组织的答复对象，而非单个决定。恢复使用任务启动时记录的模型和审批模式；提供商凭据和端点仍从当前环境解析。不要在命令行参数中放秘密。
+省略 `--answers` 时先查询当前审批；如果没有待审批请求但上一段 invocation 因取消或进程退出尚未回到 input boundary，`coder resume` 会用空输入继续原始请求，而不是编造替代 prompt。使用 `approval.needed` 的 `approval_key` 作为答复键，从 `allowed` 选择决定（如 `approve`、`reject` 或 `edit`）；`edit` 还需提供 `args` 对象，由框架校验工具参数及策略。子智能体审批的值为按 `nested` 中的键组织的答复对象，而非单个决定。恢复使用任务启动时记录的模型和审批模式；提供商凭据和端点仍从当前环境解析。不要在命令行参数中放秘密。
 
-恢复提交的 JSONL 在 `run.started` 增加 `resumed: true`，后续事件继续使用同一 task 和 thread ID。拒绝工具并不终止整轮：模型可以继续，拒绝的工具结果标为 `is_error: true`。没有待审批请求或工具效果需要对账时返回 `blocked`，不会提交答复。[Go 消费测试的 JSONL fixtures](cmd/coder/testdata) 包含首次运行、暂停、批准、拒绝和阻塞。
+恢复提交的 JSONL 在 `run.started` 增加 `resumed: true`，后续事件继续使用同一 task 和 thread ID。拒绝工具并不终止整轮：模型可以继续，拒绝的工具结果标为 `is_error: true`。线程已经在 input boundary、没有待审批请求且没有工具效果需要对账时返回 `blocked`，不会提交答复。[Go 消费测试的 JSONL fixtures](cmd/coder/testdata) 包含首次运行、暂停、批准、拒绝和阻塞。
 
 | 退出码 | 状态 |
 |---|---|

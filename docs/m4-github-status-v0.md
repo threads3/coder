@@ -23,7 +23,7 @@ publish 之后，操作者需要知道远端 PR 是否仍对应本地审查过�
 
 ## 后续不属于本切片
 
-- 把 review comments 自动变成新的模型输入并继续修改补丁。
+- 自动选择 review comments 并变成新的模型输入；人工显式修订入口由 `docs/m4-task-revise-v0.md` 补充。
 - 更新已发布分支/PR正文或同步新的 evidence digest。
 - issue/PR 自动评论、自动关闭、自动 merge。
 - GraphQL unresolved thread 查询和批量最小化评论。

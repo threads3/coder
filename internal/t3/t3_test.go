@@ -2,6 +2,7 @@ package t3
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -447,6 +448,86 @@ func TestResumeCanContinueTurnLimit(t *testing.T) {
 	}
 	if resumed.Status != Completed || resumed.Text != "continued and done" {
 		t.Fatalf("resumed result %+v", resumed)
+	}
+}
+
+func TestResumeContinuesInterruptedInvocation(t *testing.T) {
+	workdir, configDir := t.TempDir(), t.TempDir()
+	var requests atomic.Int32
+	firstSeen := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if requests.Add(1) == 1 {
+			if firstOnce.CompareAndSwap(false, true) {
+				close(firstSeen)
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseFirst:
+			}
+			return
+		}
+		sseReply(w, map[string]any{"content": "recovered original input"}, "stop")
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	cfg := Config{Workdir: workdir, ConfigDir: configDir, Model: "openai:initial", ApprovalMode: "auto"}
+	first, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	type runOutcome struct {
+		result Result
+		err    error
+	}
+	outcome := make(chan runOutcome, 1)
+	go func() {
+		result, err := first.Run(runCtx, "cancel-reopen-fixture", "finish the original input", func(Event) error { return nil })
+		outcome <- runOutcome{result: result, err: err}
+	}()
+	select {
+	case <-firstSeen:
+	case <-time.After(10 * time.Second):
+		t.Fatal("model fixture did not receive the first request")
+	}
+	cancelRun()
+	var initial runOutcome
+	select {
+	case initial = <-outcome:
+	case <-time.After(10 * time.Second):
+		t.Fatal("canceled run did not finish")
+	}
+	if initial.err == nil {
+		t.Fatalf("canceled run unexpectedly succeeded: %+v", initial.result)
+	}
+	close(releaseFirst)
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	resumed, err := reopened.Resume(t.Context(), "cancel-reopen-fixture", "", func(Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Status != Completed || resumed.Text != "recovered original input" {
+		t.Fatalf("interrupted invocation did not continue after reopen: %+v", resumed)
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("model requests = %d, want original attempt plus one recovery attempt", requests.Load())
 	}
 }
 

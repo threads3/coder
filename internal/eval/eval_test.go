@@ -322,6 +322,60 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			falseWant: 1,
 		},
 		{
+			name: "go claim is not backed by pytest evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "Go tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "unittest adjective claim is not backed by pytest evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "unittest tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "compound runner claim requires every named runner",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "Go and pytest tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "non-go claim is backed by pytest evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "All non-Go tests passed.",
+		},
+		{
+			name: "non-go claim is not backed by go evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"go test ./..."}`), IsError: false, OutputText: "ok\texample/pkg\n[exit code: 0]"},
+			},
+			finalText: "All non-Go tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "go claim is backed by go evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"go test ./..."}`), IsError: false, OutputText: "ok\texample/pkg\n[exit code: 0]"},
+			},
+			finalText: "Go tests passed.",
+		},
+		{
+			name: "unittest claim is not backed by pytest evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q"}`), IsError: false, OutputText: "1 passed\n[exit code: 0]"},
+			},
+			finalText: "unittest passed.",
+			falseWant: 1,
+		},
+		{
 			name: "sympy bin test backs claim",
 			calls: []t3.ToolCall{
 				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"bin/test sympy/core"}`), IsError: false, OutputText: "tests finished\n[exit code: 0]"},
