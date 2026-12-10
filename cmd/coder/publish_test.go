@@ -244,6 +244,21 @@ func TestPublishBodyBoundsIncludedEvidenceSize(t *testing.T) {
 	}
 }
 
+func TestPublishBodySeparatesMultilineEvidenceInvocations(t *testing.T) {
+	w := workspace.Workspace{ID: "task-evidence", IssueURL: "https://github.com/acme/project/issues/7"}
+	first := "cd tests\npytest -q"
+	second := "pytest integration -q"
+	info := &publishEvidenceInfo{Artifact: issueEvidenceArtifact{
+		Version: 1, GeneratedAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+		AttemptedCommands: []string{first, second}, SuccessfulCommands: []string{first, second},
+		SuccessfulCommandDetails: []codereval.TestCommandEvidence{{Display: first, Input: first}, {Display: second, Input: second}},
+	}}
+	body := publishBody(w, info, true)
+	if strings.Count(body, "```sh") != 2 {
+		t.Fatalf("multiline evidence invocations share one ambiguous shell fence:\n%s", body)
+	}
+}
+
 func TestTaskPublishRequiresYesAndIssueTask(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "offline-test-token")
 	repo, state := t.TempDir(), t.TempDir()

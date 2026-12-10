@@ -390,8 +390,11 @@ func publishBody(w workspace.Workspace, evidence *publishEvidenceInfo, includeEv
 	}
 	commands, omitted := selectPublishEvidenceCommands(inputs)
 	body.WriteString("\nSuccessful test commands (exact bash input, included because publish used `--include-evidence`):\n\n")
-	if len(commands) != 0 {
-		body.WriteString(markdownShellFence(commands))
+	for i, command := range commands {
+		if i != 0 {
+			body.WriteString("\n")
+		}
+		body.WriteString(markdownShellFence(command))
 	}
 	if omitted != 0 {
 		fmt.Fprintf(&body, "\n%d successful command(s) omitted to keep the pull request body bounded; the digest above covers the complete local artifact.\n", omitted)
@@ -448,23 +451,21 @@ func selectPublishEvidenceCommands(inputs []string) ([]string, int) {
 	return commands, omitted
 }
 
-// markdownShellFence chooses a fence longer than any backtick run in the
-// commands. Exact bash input may span several lines and may contain Markdown-
-// significant bytes; a dynamic fence keeps the evidence copy verbatim without
-// treating command text as HTML or Markdown structure.
-func markdownShellFence(commands []string) string {
+// markdownShellFence chooses a fence longer than any backtick run in one exact
+// invocation. Each invocation gets its own fence: multiline inputs concatenated
+// in one fence would otherwise look like one shell script, letting a directory
+// change from the first invocation affect the second when a reviewer copies it.
+func markdownShellFence(command string) string {
 	longest := 0
-	for _, command := range commands {
-		run := 0
-		for _, r := range command {
-			if r == '`' {
-				run++
-				if run > longest {
-					longest = run
-				}
-			} else {
-				run = 0
+	run := 0
+	for _, r := range command {
+		if r == '`' {
+			run++
+			if run > longest {
+				longest = run
 			}
+		} else {
+			run = 0
 		}
 	}
 	width := longest + 1
@@ -472,7 +473,7 @@ func markdownShellFence(commands []string) string {
 		width = 3
 	}
 	fence := strings.Repeat("`", width)
-	return fence + "sh\n" + strings.Join(commands, "\n") + "\n" + fence + "\n"
+	return fence + "sh\n" + command + "\n" + fence + "\n"
 }
 
 func singleLine(text string) string {
