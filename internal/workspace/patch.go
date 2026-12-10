@@ -166,12 +166,19 @@ func unsupportedSubmoduleEditsIn(ctx context.Context, dir, prefix string) ([]str
 	return unsupported, nil
 }
 
-func indexGitlinks(ctx context.Context, dir, index string) ([]headGitlink, error) {
+type indexEntry struct {
+	Mode  string
+	OID   string
+	Stage string
+	Path  string
+}
+
+func indexEntries(ctx context.Context, dir, index string) ([]indexEntry, error) {
 	output, err := gitIndexedRaw(ctx, dir, index, "ls-files", "--stage", "-z")
 	if err != nil {
-		return nil, fmt.Errorf("list index submodule gitlinks: %w", err)
+		return nil, fmt.Errorf("list private index entries: %w", err)
 	}
-	var links []headGitlink
+	var entries []indexEntry
 	for entry := range strings.SplitSeq(output, "\x00") {
 		if entry == "" {
 			continue
@@ -181,8 +188,22 @@ func indexGitlinks(ctx context.Context, dir, index string) ([]headGitlink, error
 			return nil, fmt.Errorf("malformed ls-files entry %q", entry)
 		}
 		fields := strings.Fields(meta)
-		if len(fields) >= 2 && fields[0] == "160000" {
-			links = append(links, headGitlink{Path: name, OID: fields[1]})
+		if len(fields) >= 3 {
+			entries = append(entries, indexEntry{Mode: fields[0], OID: fields[1], Stage: fields[2], Path: name})
+		}
+	}
+	return entries, nil
+}
+
+func indexGitlinks(ctx context.Context, dir, index string) ([]headGitlink, error) {
+	entries, err := indexEntries(ctx, dir, index)
+	if err != nil {
+		return nil, err
+	}
+	var links []headGitlink
+	for _, entry := range entries {
+		if entry.Mode == "160000" {
+			links = append(links, headGitlink{Path: entry.Path, OID: entry.OID})
 		}
 	}
 	return links, nil
@@ -212,6 +233,108 @@ func headGitlinks(ctx context.Context, dir string) ([]headGitlink, error) {
 		}
 	}
 	return links, nil
+}
+
+// stagedExecutableModePatches recovers mode changes that exist only in the
+// index. `git diff HEAD` is fundamentally a worktree diff: after
+// `git add --chmod=+x` without chmodding the file on disk, the worktree mode
+// still equals HEAD and the staged executable bit disappears from the export.
+// Mode changes commute with textual hunks, so appending a small mode-only diff
+// section is valid even when the same file also has content changes. Git apply
+// accepts that form; there is no need to rewrite the primary worktree diff.
+func stagedExecutableModePatches(ctx context.Context, dir, index string, excludedRoots []string) (sections, paths []string, err error) {
+	entries, err := indexEntries(ctx, dir, index)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, entry := range entries {
+		if entry.Stage != "0" || entry.Mode != "100644" && entry.Mode != "100755" {
+			continue
+		}
+		if len(excludedArtifactFiles([]string{entry.Path}, excludedRoots)) != 0 {
+			continue
+		}
+		local, err := filepath.Localize(entry.Path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid executable path %q: %w", entry.Path, err)
+		}
+		info, err := os.Lstat(filepath.Join(dir, local))
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		indexExecutable := entry.Mode == "100755"
+		worktreeExecutable := info.Mode().Perm()&0o100 != 0
+		if indexExecutable == worktreeExecutable {
+			continue
+		}
+		headMode, err := headFileMode(ctx, dir, index, entry.Path)
+		if err != nil {
+			return nil, nil, err
+		}
+		// When the index mode still equals HEAD, the mismatch is an ordinary
+		// unstaged chmod and the primary worktree diff already represents it.
+		// Only a staged change (or a newly added file's staged mode) needs the
+		// synthetic section.
+		if headMode != "" && indexExecutable == (headMode == "100755") {
+			continue
+		}
+		section, err := cachedModeOnlySection(ctx, dir, index, entry.Path)
+		if err != nil {
+			return nil, nil, err
+		}
+		if section != "" {
+			sections = append(sections, section)
+			paths = append(paths, entry.Path)
+		}
+	}
+	return sections, paths, nil
+}
+
+func headFileMode(ctx context.Context, dir, index, file string) (string, error) {
+	output, err := gitIndexedRaw(ctx, dir, index, "ls-tree", "-z", "HEAD", "--", ":(literal)"+file)
+	if err != nil {
+		return "", fmt.Errorf("inspect HEAD mode for %s: %w", file, err)
+	}
+	for entry := range strings.SplitSeq(output, "\x00") {
+		if entry == "" {
+			continue
+		}
+		meta, _, ok := strings.Cut(entry, "\t")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) >= 1 {
+			return fields[0], nil
+		}
+	}
+	return "", nil
+}
+
+func cachedModeOnlySection(ctx context.Context, dir, index, file string) (string, error) {
+	output, err := gitIndexedRaw(ctx, dir, index, "diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-color", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--", ":(literal)"+file)
+	if err != nil {
+		return "", fmt.Errorf("inspect staged mode change for %s: %w", file, err)
+	}
+	var header, oldMode, newMode string
+	for line := range strings.Lines(output) {
+		if strings.HasPrefix(line, "diff --git ") && header == "" {
+			header = line
+		}
+		if strings.HasPrefix(line, "old mode ") {
+			oldMode = line
+		}
+		if strings.HasPrefix(line, "new mode ") {
+			newMode = line
+		}
+	}
+	if header == "" || oldMode == "" || newMode == "" {
+		return "", nil
+	}
+	// Copy Git's own quoted diff header rather than trying to quote potentially
+	// hostile paths ourselves. The mode lines are context-free and therefore
+	// remain valid after the primary content patch has been applied.
+	return header + oldMode + newMode, nil
 }
 
 // ExtractPatch converts the checkout state into a reviewable patch artifact.
@@ -284,6 +407,33 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 			return fmt.Errorf("list final diff files: %w", err)
 		}
 		files = splitNUL(filesOutput)
+		modeSections, modeFiles, err := stagedExecutableModePatches(ctx, dir, index, artifactRootsToExclude)
+		if err != nil {
+			return err
+		}
+		if len(modeSections) != 0 {
+			var combined strings.Builder
+			combined.WriteString(patch)
+			for i, section := range modeSections {
+				// Only the first join can need a separator: every synthetic section
+				// itself ends with a newline, so later sections are already bounded.
+				if i == 0 && combined.Len() != 0 && !strings.HasSuffix(patch, "\n") {
+					combined.WriteByte('\n')
+				}
+				combined.WriteString(section)
+			}
+			patch = combined.String()
+			present := map[string]bool{}
+			for _, file := range files {
+				present[file] = true
+			}
+			for _, file := range modeFiles {
+				if !present[file] {
+					files = append(files, file)
+				}
+			}
+			sort.Strings(files)
+		}
 		return nil
 	})
 	if err != nil {

@@ -158,6 +158,44 @@ func TestExtractPatchIgnoresDisplayConfiguration(t *testing.T) {
 	}
 }
 
+func TestExtractPatchPreservesStagedExecutableBit(t *testing.T) {
+	source, base := createPatchSourceRepo(t)
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	runPatchGitTest(t, "", "clone", "--no-hardlinks", "--", source, checkout)
+	runPatchGitTest(t, checkout, "checkout", "--detach", base)
+	// `git add --chmod=+x` deliberately changes only the index: the file on
+	// disk remains 0644. This is the case a HEAD-to-worktree diff cannot see.
+	runPatchGitTest(t, checkout, "add", "--chmod=+x", "tool.sh")
+
+	patch, files, _, err := ExtractPatch(t.Context(), checkout, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(patch, "old mode 100644") || !strings.Contains(patch, "new mode 100755") {
+		t.Fatalf("staged executable bit missing:\n%s", patch)
+	}
+	if len(files) != 1 || files[0] != "tool.sh" {
+		t.Fatalf("mode-only file list %+v", files)
+	}
+	// Validate the serialized artifact rather than merely inspecting strings:
+	// a fresh checkout must be able to apply it and observe the executable bit.
+	replay := filepath.Join(t.TempDir(), "replay")
+	runPatchGitTest(t, "", "clone", "--no-hardlinks", "--", source, replay)
+	runPatchGitTest(t, replay, "checkout", "--detach", base)
+	patchFile := filepath.Join(t.TempDir(), "patch.diff")
+	if err := os.WriteFile(patchFile, []byte(patch), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, replay, "apply", patchFile)
+	info, err := os.Stat(filepath.Join(replay, "tool.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o100 == 0 {
+		t.Fatalf("replayed patch did not set executable bit: %v", info.Mode())
+	}
+}
+
 func TestExtractPatchRejectsUnrepresentableSubmoduleEdits(t *testing.T) {
 	root := t.TempDir()
 	child := filepath.Join(root, "child")
