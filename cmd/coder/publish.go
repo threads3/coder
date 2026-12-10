@@ -388,22 +388,26 @@ func publishBody(w workspace.Workspace, evidence *publishEvidenceInfo, includeEv
 		body.WriteString("\nExact successful command text is unavailable in this artifact. Display-normalized commands are deliberately not republished as shell because flattened whitespace can change command separators or quoted arguments.\n")
 		return body.String()
 	}
-	commands := inputs
-	omitted := 0
-	if len(commands) > publishEvidenceCommandLimit {
-		omitted = len(commands) - publishEvidenceCommandLimit
-		commands = commands[:publishEvidenceCommandLimit]
-	}
+	commands, omitted := selectPublishEvidenceCommands(inputs)
 	body.WriteString("\nSuccessful test commands (exact bash input, included because publish used `--include-evidence`):\n\n")
-	body.WriteString(markdownShellFence(commands))
+	if len(commands) != 0 {
+		body.WriteString(markdownShellFence(commands))
+	}
 	if omitted != 0 {
-		fmt.Fprintf(&body, "\n%d additional successful command(s) omitted to keep the pull request body bounded; the digest above covers the complete local artifact.\n", omitted)
+		fmt.Fprintf(&body, "\n%d successful command(s) omitted to keep the pull request body bounded; the digest above covers the complete local artifact.\n", omitted)
 	}
 	body.WriteString("\nShell output and assistant prose are not included.\n")
 	return body.String()
 }
 
-const publishEvidenceCommandLimit = 50
+const (
+	publishEvidenceCommandLimit = 50
+	// The byte budget is deliberately far below GitHub's pull-request body limit.
+	// It leaves room for the summary and metadata while preserving whole exact
+	// commands: truncating one command would create evidence which was never
+	// executed, whereas omission plus the complete-artifact digest stays truthful.
+	publishEvidenceByteBudget = 16000
+)
 
 // exactSuccessfulEvidenceInputs returns the republishable command spellings.
 // Artifacts written before exact-input preservation have only display-normalized
@@ -418,6 +422,30 @@ func exactSuccessfulEvidenceInputs(artifact issueEvidenceArtifact) []string {
 		}
 	}
 	return inputs
+}
+
+// selectPublishEvidenceCommands chooses whole commands under both count and
+// byte budgets. Oversized commands are skipped individually so one generated
+// test-selection list cannot hide every later small command; the omission count
+// makes the incompleteness explicit in the pull request body.
+func selectPublishEvidenceCommands(inputs []string) ([]string, int) {
+	commands := make([]string, 0, min(len(inputs), publishEvidenceCommandLimit))
+	omitted := 0
+	used := 0
+	for i, input := range inputs {
+		if i >= publishEvidenceCommandLimit {
+			omitted += len(inputs) - i
+			break
+		}
+		cost := len(input) + 1
+		if cost > publishEvidenceByteBudget || used+cost > publishEvidenceByteBudget {
+			omitted++
+			continue
+		}
+		used += cost
+		commands = append(commands, input)
+	}
+	return commands, omitted
 }
 
 // markdownShellFence chooses a fence longer than any backtick run in the

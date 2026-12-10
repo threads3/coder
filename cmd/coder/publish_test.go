@@ -227,6 +227,23 @@ func TestPublishBodyPreservesExactMultilineEvidenceCommand(t *testing.T) {
 	}
 }
 
+func TestPublishBodyBoundsIncludedEvidenceSize(t *testing.T) {
+	w := workspace.Workspace{ID: "task-evidence", IssueURL: "https://github.com/acme/project/issues/7"}
+	longCommand := "pytest -q " + strings.Repeat("very_long_test_selection/", 3000)
+	info := &publishEvidenceInfo{Artifact: issueEvidenceArtifact{
+		Version: 1, GeneratedAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+		AttemptedCommands: []string{longCommand}, SuccessfulCommands: []string{longCommand},
+		SuccessfulCommandDetails: []codereval.TestCommandEvidence{{Display: longCommand, Input: longCommand}},
+	}}
+	body := publishBody(w, info, true)
+	if len(body) > 20000 {
+		t.Fatalf("publish body is unbounded: %d bytes", len(body))
+	}
+	if !strings.Contains(body, "omitted") {
+		t.Fatalf("oversized evidence omission is not explicit:\n%s", body)
+	}
+}
+
 func TestTaskPublishRequiresYesAndIssueTask(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "offline-test-token")
 	repo, state := t.TempDir(), t.TempDir()
