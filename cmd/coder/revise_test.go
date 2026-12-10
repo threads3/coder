@@ -187,3 +187,14 @@ func TestTaskReviseRejectsPendingApprovalBoundary(t *testing.T) {
 		t.Fatalf("revision called the model despite a pending approval: requests=%d", requests.Load())
 	}
 }
+
+func TestTaskReviseRejectsOptionSwallowedAsPrompt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	t.Setenv("CODER_HOME", t.TempDir())
+	var stdout, stderr bytes.Buffer
+	code := run(ctx, []string{"task", "revise", "task-missing", "--prompt", "--output=jsonl"}, &stdout, &stderr)
+	if code == 0 || !strings.Contains(stderr.String(), "--prompt requires revision text") {
+		t.Fatalf("missing prompt exit=%d stderr=%q", code, &stderr)
+	}
+}

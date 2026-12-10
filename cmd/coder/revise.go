@@ -29,8 +29,16 @@ func reviseTask(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	for i := 0; i < len(values); i++ {
 		arg := values[i]
 		next := func(name string) (string, bool) {
-			if i+1 == len(values) {
-				commandError(ctx, stderr, fmt.Errorf("%s requires a value", name))
+			// A separate flag value which itself starts with -- is almost always
+			// the next option, not operator text. Requiring --prompt=--literal for
+			// those rare instructions prevents a missing prompt from becoming a
+			// model invocation whose "instruction" is merely --output=jsonl.
+			if i+1 == len(values) || strings.HasPrefix(values[i+1], "--") {
+				want := "a value"
+				if name == "--prompt" {
+					want = "revision text"
+				}
+				commandError(ctx, stderr, fmt.Errorf("%s requires %s", name, want))
 				return "", false
 			}
 			i++
