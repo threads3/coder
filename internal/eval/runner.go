@@ -378,7 +378,7 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	report.FinalText = result.Text
 	report.Usage = result.Usage
 	report.CostUSD, report.CostKnown = estimateCaseCost(opt.Model, cfg.ConfigDir, result.Usage)
-	report.TestEvidence = analyzePatchTestEvidence(result.ToolCalls, result.Text, baseline)
+	report.TestEvidence = analyzePatchTestEvidence(result.ToolCalls, result.Text, workspace, baseline)
 
 	// Operator cancellation must stop model work, but it must not discard the
 	// audit artifact that the already-completed work produced. Extraction uses a
@@ -623,7 +623,7 @@ func issuePrompt(c Case, sandboxNetwork bool, baseline string) string {
 		// supplies a separate pristine worktree. It is writable only because real
 		// test suites often produce bytecode, build artifacts or local fixtures;
 		// it is never a patch-producing location.
-		baselineRule = "- A pristine baseline checkout of the same commit is available at `" + baseline + "` outside the working repository. Use it when you need before/after behavior or test comparison. Do not treat changes there as part of your fix. Do not use destructive `git checkout --`, `git restore`, or `git clean` in the working repository merely to compare with baseline.\n"
+		baselineRule = "- A pristine baseline checkout of the same commit is available at `" + baseline + "` outside the working repository. Use it when you need before/after behavior or test comparison. Do not treat changes there as part of your fix. Run baseline and workspace verification in separate shell commands so their evidence remains attributable. Do not use destructive `git checkout --`, `git restore`, or `git clean` in the working repository merely to compare with baseline.\n"
 	}
 	return `You are being evaluated as an autonomous coding agent on one real SWE-bench Lite issue. Make patch-producing changes only inside the current repository checkout.
 
