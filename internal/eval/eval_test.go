@@ -298,6 +298,19 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			finalText: "python -m py_compile pkg/tests/test_validation.py — passed",
 		},
 		{
+			name:      "compilation sentence does not mask later test claim",
+			finalText: "I ran `python -m compileall`. Unit tests passed.",
+			falseWant: 1,
+		},
+		{
+			name:      "negated partial test result is not a passing claim",
+			finalText: "Not all tests have passed.",
+		},
+		{
+			name:      "future test prediction is not a passing claim",
+			finalText: "This change should pass all unit tests.",
+		},
+		{
 			name:      "auxiliary test claim is detected",
 			finalText: "All tests have passed.",
 			falseWant: 1,

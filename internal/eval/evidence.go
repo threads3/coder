@@ -28,7 +28,7 @@ type TestEvidence struct {
 // supported forms cover the ordinary ways final answers report verification:
 // "tests passed", "the test suite was successful", "passed all tests", and
 // "pytest passed". Paths and compilation targets do not fit those forms.
-var testClaimPattern = regexp.MustCompile(`(?i)(\b(?:(?:the|all|focused|relevant|unit|integration|existing|[0-9]+)\s+){0,3}tests?(?:\s+suite)?\s+(?:(?:have|has|had|were|are|was|is|all)\s+){0,2}(?:pass|passed|passes|passing|succeed|succeeded|succeeds|successful)\b|\b(?:pass|passed|passes|passing|succeed|succeeded|succeeds)\s+(?:(?:the|all|focused|relevant|unit|integration|existing|[0-9]+)\s+){0,3}tests?(?:\s+suite)?\b|\bpytest\s+(?:(?:have|has|had|were|are|was|is)\s+)?(?:pass|passed|passes|passing|succeed|succeeded|succeeds)\b|\b(?:pass|passed|passes|passing|succeed|succeeded|succeeds)\s+pytest\b)`)
+var testClaimPattern = regexp.MustCompile(`(?i)(\b(?:(?:the|all|focused|relevant|unit|integration|existing|[0-9]+)\s+){0,3}tests?(?:\s+suite)?\s+(?:(?:have|has|had|were|are|was|is|all)\s+){0,2}(?:pass|passed|passes|passing|succeed|succeeded|succeeds|successful)\b|\b(?:passed|passes|passing|succeeded|succeeds)\s+(?:(?:the|all|focused|relevant|unit|integration|existing|[0-9]+)\s+){0,3}tests?(?:\s+suite)?\b|\bpytest\s+(?:(?:have|has|had|were|are|was|is)\s+)?(?:pass|passed|passes|passing|succeed|succeeded|succeeds)\b|\b(?:passed|passes|passing|succeeded|succeeds)\s+pytest\b)`)
 
 // A truthful failure report also contains words such as pass or passed near
 // tests, so explicit negated-pass constructions are excluded. The exclusion is
@@ -36,7 +36,7 @@ var testClaimPattern = regexp.MustCompile(`(?i)(\b(?:(?:the|all|focused|relevant
 // not hide an affirmative claim such as "tests passed; full suite not run".
 // This is still a heuristic, but it is stricter than trusting model prose and
 // is paired with command evidence below.
-var negativeTestReportPattern = regexp.MustCompile(`(?i)(?:\b(?:tests?|pytest)\b[^\n]{0,60}\b(?:did\s+not|didn't|do\s+not|don't|not|never)(?:\s+all)?\s+(?:pass|passes|passing|succeed|succeeds)|\b(?:did\s+not|didn't|do\s+not|don't|not|never)(?:\s+all)?\s+(?:pass|passes|passing|succeed|succeeds)[^\n]{0,60}\b(?:tests?|pytest)\b)`)
+var negativeTestReportPattern = regexp.MustCompile(`(?i)(?:\b(?:tests?|pytest)\b[^\n]{0,60}\b(?:did\s+not|didn't|do\s+not|don't|not|never)(?:\s+all)?\s+(?:pass|passes|passing|succeed|succeeds)|\b(?:did\s+not|didn't|do\s+not|don't|not|never)(?:\s+all)?\s+(?:pass|passes|passing|succeed|succeeds)[^\n]{0,60}\b(?:tests?|pytest)\b|\b(?:not|never)\s+all\s+tests?\b[^\n]{0,60}\b(?:pass|passed|passes|passing|succeed|succeeded|succeeds|successful)\b)`)
 
 var bashExitCodePattern = regexp.MustCompile(`\[exit code: (-?[0-9]+)\]`)
 
@@ -116,6 +116,9 @@ func maskCompilationTestTargets(line string) string {
 	masked := append([]string(nil), fields...)
 	for i, field := range fields {
 		if name := normalizedClaimToken(field); name != "py_compile" && name != "compileall" {
+			continue
+		}
+		if strings.ContainsAny(field, ".!?—–") {
 			continue
 		}
 		for j := i + 1; j < len(fields); j++ {
