@@ -52,6 +52,8 @@ github.com/santhosh-tekuri/jsonschema/v6 v6.0.2 h1:KRzFb2m7YtdldCEkzs6KqmJw4nqEV
 github.com/santhosh-tekuri/jsonschema/v6 v6.0.2/go.mod h1:JXeL+ps8p7/KNMjDQk3TCwPpBy0wYklyWTfbkIzdIFU=
 github.com/threads3/threads3 v0.4.1-0.20261210061311-2df64b4a7264 h1:8L6I9nTd/AgV1WZdHE7+WZ0+U6NsryGIoMkbJqfd1zY=
 github.com/threads3/threads3 v0.4.1-0.20261210061311-2df64b4a7264/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
+github.com/threads3/threads3 v0.4.1-0.20261210063059-75d707d1a5ec h1:NQ6evM13cVcVhIoVmdvPh3l48eXNNn34E4pdd94GhT8=
+github.com/threads3/threads3 v0.4.1-0.20261210063059-75d707d1a5ec/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
 github.com/xo/terminfo v1.0.0 h1:2ZpYzqWzyyytjk3TP6aJVDhkMAkc99/1xKQdA3TDTBY=
 github.com/xo/terminfo v1.0.0/go.mod h1:RbqR21r5mrJuqunuUZ/Dhy/avygyECGrLceyNeo4LiM=
 github.com/yuin/goldmark v1.8.7 h1:XT/tNqCIbabh0ln675w4x3dv04kQBKi8NwYqi9IJaxI=
