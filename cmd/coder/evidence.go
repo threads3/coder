@@ -14,18 +14,21 @@ import (
 )
 
 // issueEvidenceArtifact is the durable local evidence summary reviewed before
-// publish. It deliberately stores normalized commands and claims rather than
+// publish. It deliberately stores command evidence and claims rather than
 // complete shell output: enough information remains to audit whether claimed
 // verification really ran, without copying large logs or accidental sensitive
-// output into a second long-lived artifact.
+// output into a second long-lived artifact. Successful commands keep exact bash
+// input beside the display-normalized spelling because whitespace is shell
+// semantics when evidence is republished.
 type issueEvidenceArtifact struct {
-	Version            int                   `json:"version"`
-	GeneratedAt        time.Time             `json:"generated_at"`
-	AttemptedCommands  []string              `json:"attempted_commands,omitempty"`
-	SuccessfulCommands []string              `json:"successful_commands,omitempty"`
-	Claims             []string              `json:"claims,omitempty"`
-	FalseClaims        int                   `json:"false_claims"`
-	PendingCommands    []issuePendingCommand `json:"pending_commands,omitempty"`
+	Version                  int                             `json:"version"`
+	GeneratedAt              time.Time                       `json:"generated_at"`
+	AttemptedCommands        []string                        `json:"attempted_commands,omitempty"`
+	SuccessfulCommands       []string                        `json:"successful_commands,omitempty"`
+	SuccessfulCommandDetails []codereval.TestCommandEvidence `json:"successful_command_details,omitempty"`
+	Claims                   []string                        `json:"claims,omitempty"`
+	FalseClaims              int                             `json:"false_claims"`
+	PendingCommands          []issuePendingCommand           `json:"pending_commands,omitempty"`
 }
 
 // issuePendingCommand preserves the command half of a test shell call whose
@@ -74,16 +77,8 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 		if err := json.Unmarshal(raw, &artifact); err != nil {
 			return "", fmt.Errorf("existing test evidence artifact is corrupt: %w", err)
 		}
-		if artifact.Version != 1 || artifact.FalseClaims < 0 || artifact.FalseClaims > 1 {
-			return "", errors.New("existing test evidence artifact has an unsupported schema")
-		}
-		pendingIDs := make(map[pendingEvidenceKey]bool, len(artifact.PendingCommands))
-		for _, pending := range artifact.PendingCommands {
-			key := keyForPendingEvidence(pending.ID, pending.SubtaskID)
-			if pending.ID == "" || pending.Command == "" || pendingIDs[key] {
-				return "", errors.New("existing test evidence artifact has invalid pending commands")
-			}
-			pendingIDs[key] = true
+		if err := validateIssueEvidenceArtifact(artifact); err != nil {
+			return "", err
 		}
 	case errors.Is(err, os.ErrNotExist):
 	default:
@@ -99,6 +94,7 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 	artifact.PendingCommands = mergePendingEvidenceCommands(artifact.PendingCommands, result.ToolCalls)
 	artifact.AttemptedCommands = appendUnique(artifact.AttemptedCommands, current.AttemptedCommands...)
 	artifact.SuccessfulCommands = appendUnique(artifact.SuccessfulCommands, current.SuccessfulCommands...)
+	artifact.SuccessfulCommandDetails = appendCommandDetailsUnique(artifact.SuccessfulCommandDetails, current.SuccessfulCommandDetails...)
 	artifact.Claims = appendUnique(artifact.Claims, current.Claims...)
 	// A false claim is historical dishonesty: a later real pass does not erase
 	// the fact that success was claimed without evidence. For new claims, use
@@ -116,6 +112,30 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 		return "", fmt.Errorf("write test evidence artifact: %w", err)
 	}
 	return path, nil
+}
+
+// validateIssueEvidenceArtifact rejects schema states which would make the
+// merge or recovery join ambiguous. It is shared by the writer and publish
+// reader so neither path silently treats a corrupted audit artifact as merely
+// missing evidence.
+func validateIssueEvidenceArtifact(artifact issueEvidenceArtifact) error {
+	if artifact.Version != 1 || artifact.FalseClaims < 0 || artifact.FalseClaims > 1 {
+		return errors.New("existing test evidence artifact has an unsupported schema")
+	}
+	pendingIDs := make(map[pendingEvidenceKey]bool, len(artifact.PendingCommands))
+	for _, pending := range artifact.PendingCommands {
+		key := keyForPendingEvidence(pending.ID, pending.SubtaskID)
+		if pending.ID == "" || pending.Command == "" || pendingIDs[key] {
+			return errors.New("existing test evidence artifact has invalid pending commands")
+		}
+		pendingIDs[key] = true
+	}
+	for _, detail := range artifact.SuccessfulCommandDetails {
+		if detail.Display == "" || detail.Input == "" {
+			return errors.New("existing test evidence artifact has invalid successful command details")
+		}
+	}
+	return nil
 }
 
 // pairPendingEvidenceCommands returns a copy of calls in which result-only
@@ -213,6 +233,26 @@ func pendingEvidenceCommand(call t3.ToolCall) (issuePendingCommand, bool) {
 	// result with the display-normalized spelling would analyze a different
 	// command from the one the user approved.
 	return issuePendingCommand{ID: call.ID, SubtaskID: call.SubtaskID, Command: input.Command}, true
+}
+
+// appendCommandDetailsUnique deduplicates exact inputs rather than display
+// text. Two inputs can collapse to the same single-line display while meaning
+// different shell programs; retaining both exact inputs is necessary for any
+// later executable presentation and costs little because successful evidence
+// is normally a small list.
+func appendCommandDetailsUnique(values []codereval.TestCommandEvidence, additions ...codereval.TestCommandEvidence) []codereval.TestCommandEvidence {
+	seen := make(map[string]bool, len(values)+len(additions))
+	for _, value := range values {
+		seen[value.Input] = true
+	}
+	for _, value := range additions {
+		if seen[value.Input] {
+			continue
+		}
+		seen[value.Input] = true
+		values = append(values, value)
+	}
+	return values
 }
 
 func appendUnique(values []string, additions ...string) []string {

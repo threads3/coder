@@ -11,8 +11,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	codereval "github.com/threads3/coder/internal/eval"
 	codergithub "github.com/threads3/coder/internal/github"
+	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
 
@@ -53,6 +56,9 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	w.IssueNumber = 7
 	w.IssueTitle = "Fix sample"
 	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{successfulPytestCall()}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(w.Path, "sample.txt"), []byte("fixed\n"), 0o600); err != nil {
@@ -104,7 +110,7 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--draft"}, &stdout, &stderr)
+	code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--draft", "--include-evidence"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("publish exit=%d stderr=%s", code, &stderr)
 	}
@@ -115,11 +121,18 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	if out.PullRequest != "https://github.com/acme/project/pull/33" || out.Commit == "" || out.Branch == "" || out.Base != "main" || !out.Draft {
 		t.Fatalf("unexpected publish output %+v", out)
 	}
+	if out.Evidence == nil || out.EvidenceError != "" || out.Evidence.SuccessfulCommands != 1 || out.Evidence.SHA256 == "" || out.Evidence.File == "" {
+		t.Fatalf("publish evidence output missing: %+v error=%q", out.Evidence, out.EvidenceError)
+	}
 	if payload["head"] != out.Branch || payload["base"] != "main" || payload["draft"] != true {
 		t.Fatalf("pull request payload %+v", payload)
 	}
-	if strings.Contains(payload["body"].(string), "offline-test-token") || strings.Contains(payload["title"].(string), "offline-test-token") {
+	body := payload["body"].(string)
+	if strings.Contains(body, "offline-test-token") || strings.Contains(payload["title"].(string), "offline-test-token") {
 		t.Fatalf("token leaked into pull request payload %+v", payload)
+	}
+	if !strings.Contains(body, "pytest -q") || !strings.Contains(body, out.Evidence.SHA256) || strings.Contains(body, out.Evidence.File) {
+		t.Fatalf("pull request evidence presentation incorrect:\n%s", body)
 	}
 	remoteCommit := gitTest(t, root, "--git-dir", remote, "rev-parse", "refs/heads/"+out.Branch)
 	if remoteCommit != out.Commit {
@@ -160,8 +173,150 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &repeat); err != nil || !repeat.AlreadyExists || repeat.PullRequest != out.PullRequest {
 		t.Fatalf("repeat publish output %q error=%v", &stdout, err)
 	}
+	if repeat.Evidence == nil || repeat.Evidence.SHA256 != out.Evidence.SHA256 {
+		t.Fatalf("repeat publish evidence output missing: %+v", repeat.Evidence)
+	}
 	if posts.Load() != 1 {
 		t.Fatalf("repeat publish created another PR, posts=%d", posts.Load())
+	}
+}
+
+func TestPublishBodyEvidenceDataMinimization(t *testing.T) {
+	w := workspace.Workspace{ID: "task-evidence", IssueURL: "https://github.com/acme/project/issues/7"}
+	info := &publishEvidenceInfo{
+		SHA256: "0123456789abcdef",
+		Artifact: issueEvidenceArtifact{
+			Version: 1, GeneratedAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+			AttemptedCommands: []string{"pytest -q"}, SuccessfulCommands: []string{"pytest -q"},
+			SuccessfulCommandDetails: []codereval.TestCommandEvidence{{Display: "pytest -q", Input: "pytest -q"}},
+			Claims:                   []string{"Tests passed."},
+		},
+	}
+	omitted := publishBody(w, info, false)
+	if strings.Contains(omitted, "pytest -q") || !strings.Contains(omitted, "0123456789abcdef") || !strings.Contains(omitted, "intentionally omitted") {
+		t.Fatalf("default publish body leaked or omitted evidence summary incorrectly:\n%s", omitted)
+	}
+	included := publishBody(w, info, true)
+	if !strings.Contains(included, "pytest -q") || strings.Contains(included, "Tests passed.") {
+		t.Fatalf("include-evidence body missing command or leaked claim prose:\n%s", included)
+	}
+	missing := publishBody(w, nil, true)
+	if !strings.Contains(missing, "No readable local evidence artifact") {
+		t.Fatalf("missing evidence was not explicit in publish body:\n%s", missing)
+	}
+}
+
+func TestPublishBodyPreservesExactMultilineEvidenceCommand(t *testing.T) {
+	state, w, _ := evidenceTestTask(t)
+	call := t3.ToolCall{
+		ID:         "multiline-pass",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"cd tests\npytest -q"}`),
+		OutputText: "1 passed\n[exit code: 0]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{call}}); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := loadPublishEvidence(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := publishBody(w, evidence, true)
+	if !strings.Contains(body, "cd tests\npytest -q") || strings.Contains(body, "cd tests pytest -q") {
+		t.Fatalf("publish body did not preserve exact shell separators:\n%s", body)
+	}
+}
+
+func TestPublishBodyBoundsIncludedEvidenceSize(t *testing.T) {
+	w := workspace.Workspace{ID: "task-evidence", IssueURL: "https://github.com/acme/project/issues/7"}
+	longCommand := "pytest -q " + strings.Repeat("very_long_test_selection/", 3000)
+	info := &publishEvidenceInfo{Artifact: issueEvidenceArtifact{
+		Version: 1, GeneratedAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+		AttemptedCommands: []string{longCommand}, SuccessfulCommands: []string{longCommand},
+		SuccessfulCommandDetails: []codereval.TestCommandEvidence{{Display: longCommand, Input: longCommand}},
+	}}
+	body := publishBody(w, info, true)
+	if len(body) > 20000 {
+		t.Fatalf("publish body is unbounded: %d bytes", len(body))
+	}
+	if !strings.Contains(body, "omitted") {
+		t.Fatalf("oversized evidence omission is not explicit:\n%s", body)
+	}
+}
+
+func TestPublishBodySeparatesMultilineEvidenceInvocations(t *testing.T) {
+	w := workspace.Workspace{ID: "task-evidence", IssueURL: "https://github.com/acme/project/issues/7"}
+	first := "cd tests\npytest -q"
+	second := "pytest integration -q"
+	info := &publishEvidenceInfo{Artifact: issueEvidenceArtifact{
+		Version: 1, GeneratedAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+		AttemptedCommands: []string{first, second}, SuccessfulCommands: []string{first, second},
+		SuccessfulCommandDetails: []codereval.TestCommandEvidence{{Display: first, Input: first}, {Display: second, Input: second}},
+	}}
+	body := publishBody(w, info, true)
+	if strings.Count(body, "```sh") != 2 {
+		t.Fatalf("multiline evidence invocations share one ambiguous shell fence:\n%s", body)
+	}
+}
+
+func TestPublishBodyCountsExactSuccessfulEvidenceCommands(t *testing.T) {
+	state, w, _ := evidenceTestTask(t)
+	calls := []t3.ToolCall{
+		{
+			ID:         "quoted-pass-one",
+			Name:       "bash",
+			Input:      json.RawMessage(`{"command":"pytest -q 'tests/test_one.py  '"}`),
+			OutputText: "1 passed\n[exit code: 0]",
+		},
+		{
+			ID:         "quoted-pass-two",
+			Name:       "bash",
+			Input:      json.RawMessage(`{"command":"pytest -q 'tests/test_one.py   '"}`),
+			OutputText: "1 passed\n[exit code: 0]",
+		},
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: calls}); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := loadPublishEvidence(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := publishBody(w, evidence, true)
+	if !strings.Contains(body, "Successful zero-exit test commands: `2`") || !strings.Contains(body, "Test-looking commands attempted: `2`") {
+		t.Fatalf("publish body undercounted distinct exact commands:\n%s", body)
+	}
+}
+
+func TestPublishBodyCountsLegacyAndExactSuccessfulEvidence(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	legacy := issueEvidenceArtifact{
+		Version: 1, GeneratedAt: time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC),
+		AttemptedCommands: []string{"pytest -q"}, SuccessfulCommands: []string{"pytest -q"},
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call := t3.ToolCall{
+		ID:         "exact-go-pass",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"go test ./..."}`),
+		OutputText: "ok\texample.com/project\t0.1s\n[exit code: 0]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{call}}); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := loadPublishEvidence(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := publishBody(w, evidence, true)
+	if !strings.Contains(body, "Successful zero-exit test commands: `2`") {
+		t.Fatalf("publish body dropped the legacy successful command:\n%s", body)
 	}
 }
 
