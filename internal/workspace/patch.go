@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 )
@@ -51,6 +52,24 @@ func withEphemeralIndex(ctx context.Context, dir string, use func(index string) 
 
 func gitIndexedRaw(ctx context.Context, dir, index string, args ...string) (string, error) {
 	return runGitEnv(ctx, dir, false, []string{"GIT_INDEX_FILE=" + index}, args...)
+}
+
+// localizeGitPath converts Git's slash-separated repository path for filesystem
+// use. filepath.Localize is the right portable validation layer, but on Unix it
+// also rejects valid existing filenames merely because their bytes are not
+// UTF-8. Those names are round-trippable through Go strings and syscalls, so
+// Unix falls back to separator conversion after the same repository-relative
+// safety check. Windows keeps Localize's stricter result because such byte
+// names cannot be represented faithfully through its UTF-16 filesystem APIs.
+func localizeGitPath(name string) (string, error) {
+	local, err := filepath.Localize(name)
+	if err == nil {
+		return local, nil
+	}
+	if runtime.GOOS == "windows" || path.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") {
+		return "", err
+	}
+	return filepath.FromSlash(name), nil
 }
 
 type headGitlink struct {
@@ -121,7 +140,7 @@ func unsupportedSubmoduleEditsIn(ctx context.Context, dir, prefix string, active
 		if active != nil && !active[link.Path] {
 			continue
 		}
-		local, err := filepath.Localize(link.Path)
+		local, err := localizeGitPath(link.Path)
 		if err != nil {
 			return nil, fmt.Errorf("invalid submodule path %q: %w", link.Path, err)
 		}
@@ -200,7 +219,7 @@ func prepareSubmoduleReplacements(ctx context.Context, dir, index string) error 
 		if !active[link.Path] {
 			continue
 		}
-		local, err := filepath.Localize(link.Path)
+		local, err := localizeGitPath(link.Path)
 		if err != nil {
 			return fmt.Errorf("invalid submodule path %q: %w", link.Path, err)
 		}
@@ -326,7 +345,7 @@ func stagedExecutableModePatches(ctx context.Context, dir, index string, exclude
 		if len(excludedArtifactFiles([]string{entry.Path}, excludedRoots)) != 0 {
 			continue
 		}
-		local, err := filepath.Localize(entry.Path)
+		local, err := localizeGitPath(entry.Path)
 		if err != nil {
 			return nil, nil, fmt.Errorf("invalid executable path %q: %w", entry.Path, err)
 		}

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -155,6 +156,33 @@ func TestExtractPatchIgnoresDisplayConfiguration(t *testing.T) {
 	}
 	if !strings.Contains(patch, "diff --git a/pkg/fix.py b/pkg/fix.py") || strings.Contains(patch, "\x1b[") {
 		t.Fatalf("display configuration corrupted patch:\n%q", patch)
+	}
+}
+
+func TestExtractPatchAllowsNonUTF8UnchangedFilename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot round-trip arbitrary non-UTF-8 byte filenames")
+	}
+	source, _ := createPatchSourceRepo(t)
+	name := string(append([]byte{'r', 'a', 'w', 0xff}, ".txt"...))
+	if err := os.WriteFile(filepath.Join(source, name), []byte("unchanged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, source, "add", "--", name)
+	runPatchGitTest(t, source, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "add non-UTF8 filename")
+	base := strings.TrimSpace(runPatchGitTest(t, source, "rev-parse", "HEAD"))
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	runPatchGitTest(t, "", "clone", "--no-hardlinks", "--", source, checkout)
+	runPatchGitTest(t, checkout, "checkout", "--detach", base)
+
+	// The file is untouched. Even when extraction has no reason to inspect its
+	// mode, filename decoding must not make an otherwise valid empty patch fail.
+	patch, files, _, err := ExtractPatch(t.Context(), checkout, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if patch != "" || len(files) != 0 {
+		t.Fatalf("unchanged checkout produced patch %q files %+v", patch, files)
 	}
 }
 
