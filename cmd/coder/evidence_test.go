@@ -195,3 +195,32 @@ func TestWriteIssueEvidenceArtifactFailedRerunInvalidatesPriorPass(t *testing.T)
 		t.Fatalf("failed revision rerun still masked a false pass claim: %+v", artifact)
 	}
 }
+
+func TestWriteIssueEvidenceArtifactFailedRerunKeepsUnrelatedPriorPass(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{successfulPytestCall(), successfulGoTestCall()}}); err != nil {
+		t.Fatal(err)
+	}
+	failedRerun := t3.ToolCall{
+		ID:         "test-revision-failure",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"pytest -q"}`),
+		OutputText: "1 failed\n[exit code: 1]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{failedRerun}, Text: "Go tests passed."}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if artifact.FalseClaims != 0 {
+		t.Fatalf("one failed rerun discredited an unrelated passing check: %+v", artifact)
+	}
+}
+
+func successfulGoTestCall() t3.ToolCall {
+	return t3.ToolCall{
+		ID:         "successful-go-test",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"go test ./..."}`),
+		OutputText: "ok\texample/pkg\n[exit code: 0]",
+	}
+}

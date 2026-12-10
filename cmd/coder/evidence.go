@@ -108,7 +108,14 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 	// only when the command was not rerun and observed failing in this invocation.
 	if artifact.FalseClaims == 0 && len(current.Claims) != 0 {
 		currentSuccess := len(current.SuccessfulCommands) != 0
-		priorSuccessSupportsClaim := len(priorSuccessfulCommands) != 0 && !failedRerunInvalidatesPriorSuccess(priorSuccessfulCommands, current)
+		invalidated := failedReruns(priorSuccessfulCommands, current)
+		priorSuccessSupportsClaim := false
+		for _, command := range priorSuccessfulCommands {
+			if !invalidated[command] {
+				priorSuccessSupportsClaim = true
+				break
+			}
+		}
 		if !currentSuccess && !priorSuccessSupportsClaim {
 			artifact.FalseClaims = 1
 		}
@@ -124,14 +131,14 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 	return path, nil
 }
 
-// failedRerunInvalidatesPriorSuccess reports whether this invocation tried a
-// previously successful test command again without a successful result. Display
-// normalization is the only common key available for failed commands because
-// failed exact inputs are not retained in the v0 artifact. That deliberately
-// conservative comparison can treat two whitespace variants as the same check,
-// but it never lets a stale pass excuse a failure observed under the same
-// normalized command spelling.
-func failedRerunInvalidatesPriorSuccess(priorSuccessful []string, current codereval.TestEvidence) bool {
+// failedReruns returns the prior successful checks whose current rerun did
+// not succeed. Display normalization is the only common key available for
+// failed commands because failed exact inputs are not retained in the v0
+// artifact. That deliberately conservative comparison can treat two whitespace
+// variants as the same check, but invalidation remains per command: a failed
+// pytest rerun discredits pytest's stale pass, not an unrelated passing Go
+// suite.
+func failedReruns(priorSuccessful []string, current codereval.TestEvidence) map[string]bool {
 	successfulNow := make(map[string]bool, len(current.SuccessfulCommands))
 	for _, command := range current.SuccessfulCommands {
 		successfulNow[command] = true
@@ -142,12 +149,13 @@ func failedRerunInvalidatesPriorSuccess(priorSuccessful []string, current codere
 			failedNow[command] = true
 		}
 	}
+	invalidated := make(map[string]bool)
 	for _, command := range priorSuccessful {
 		if failedNow[command] {
-			return true
+			invalidated[command] = true
 		}
 	}
-	return false
+	return invalidated
 }
 
 // validateIssueEvidenceArtifact rejects schema states which would make the
