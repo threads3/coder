@@ -298,6 +298,20 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			finalText: "python -m py_compile pkg/tests/test_validation.py — passed",
 		},
 		{
+			name:      "auxiliary test claim is detected",
+			finalText: "All tests have passed.",
+			falseWant: 1,
+		},
+		{
+			name:      "verb first adjective test claim is detected",
+			finalText: "Passed all unit tests.",
+			falseWant: 1,
+		},
+		{
+			name:      "adjacent compileall target is not a passing test claim",
+			finalText: "python -m compileall tests passed",
+		},
+		{
 			name:      "compileall bare tests directory is not a passing test claim",
 			finalText: "python -m compileall tests — passed",
 		},
