@@ -125,14 +125,25 @@ func (s *session) Resume(ctx context.Context, thread, raw string, emit func(Even
 // model turns. Keeping the types distinct prevents a tool approval decision
 // from accidentally satisfying a run-continuation checkpoint.
 func validateTurnLimitAnswers(raw json.RawMessage, requests map[string]agent.TurnLimitPrompt) (map[string]any, error) {
-	var input map[string]bool
+	var input map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &input); err != nil || len(input) == 0 {
 		return nil, fmt.Errorf("answers must be a non-empty JSON object keyed by pending turn-limit key")
 	}
 	answers := make(map[string]any, len(input))
-	for key, answer := range input {
+	for key, rawAnswer := range input {
 		if _, ok := requests[key]; !ok {
 			return nil, fmt.Errorf("turn-limit key %q is not pending", key)
+		}
+		var decoded any
+		if err := json.Unmarshal(rawAnswer, &decoded); err != nil {
+			return nil, fmt.Errorf("decode turn-limit answer %q: %w", key, err)
+		}
+		answer, ok := decoded.(bool)
+		if !ok {
+			// null is especially dangerous here: unmarshalling directly into a
+			// bool would convert it to false, durably recording a refusal the
+			// caller never explicitly chose and leaving no checkpoint to retry.
+			return nil, fmt.Errorf("turn-limit answer %q must be true or false", key)
 		}
 		answers[key] = answer
 	}

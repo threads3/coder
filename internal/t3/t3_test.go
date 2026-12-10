@@ -215,6 +215,20 @@ func TestResumeCanContinueTurnLimit(t *testing.T) {
 	}
 }
 
+func TestValidateTurnLimitAnswersRejectsNull(t *testing.T) {
+	requests := map[string]agent.TurnLimitPrompt{"agent/turn-limit/0/50": {MaxTurns: 50}}
+	if _, err := validateTurnLimitAnswers(json.RawMessage(`{"agent/turn-limit/0/50":null}`), requests); err == nil {
+		t.Fatal("null turn-limit answer was accepted as an implicit refusal")
+	}
+	answers, err := validateTurnLimitAnswers(json.RawMessage(`{"agent/turn-limit/0/50":true}`), requests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answers["agent/turn-limit/0/50"] != true {
+		t.Fatalf("answers %#v, want explicit true", answers)
+	}
+}
+
 func TestApplyPatchRollback(t *testing.T) {
 	workdir := t.TempDir()
 	readonly := filepath.Join(workdir, "readonly")
