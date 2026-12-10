@@ -36,12 +36,21 @@ type Options struct {
 	// in workspace.json. Every benchmark case receives identical bytes so policy
 	// comparisons are part of the controlled eval configuration rather than an
 	// accidental property of the process that launched it.
-	Policy         json.RawMessage
-	Python         string
-	Concurrency    int
-	HarnessWorkers int
-	Grade          bool
-	KeepWorkspaces bool
+	Policy json.RawMessage
+	// SandboxNetwork controls whether dependency installation and similar
+	// shell commands may use outbound network from inside the sandbox. This is
+	// deliberately an eval option rather than a global environment switch: the
+	// resulting agent behavior and cost profile are part of the experiment.
+	// SandboxReadRoots lists narrow host toolchain roots (such as pyenv) that
+	// remain visible when the framework enables its networked read-restricted
+	// sandbox profile.
+	SandboxNetwork   bool
+	SandboxReadRoots []string
+	Python           string
+	Concurrency      int
+	HarnessWorkers   int
+	Grade            bool
+	KeepWorkspaces   bool
 	// RecoveryEvery selects every Nth one-based case in deterministic dataset
 	// order for the cancellation/reopen probe: with 10 these are cases 10, 20,
 	// 30, 40 and 50. Zero disables the probe.
@@ -112,12 +121,14 @@ type HarnessReport struct {
 // Summary is the machine-readable v0 scorecard. Rates are plain floats rather
 // than percentages so downstream tools do not need to reverse formatting.
 type Summary struct {
-	SchemaVersion int    `json:"schema_version"`
-	RunID         string `json:"run_id"`
-	CreatedAt     string `json:"created_at"`
-	Model         string `json:"model"`
-	ApprovalMode  string `json:"approval_mode"`
-	CaseCount     int    `json:"case_count"`
+	SchemaVersion    int      `json:"schema_version"`
+	RunID            string   `json:"run_id"`
+	CreatedAt        string   `json:"created_at"`
+	Model            string   `json:"model"`
+	ApprovalMode     string   `json:"approval_mode"`
+	SandboxNetwork   bool     `json:"sandbox_network"`
+	SandboxReadRoots []string `json:"sandbox_read_roots,omitempty"`
+	CaseCount        int      `json:"case_count"`
 
 	ResolvedCases  int     `json:"resolved_cases"`
 	ResolutionRate float64 `json:"resolution_rate"`
@@ -324,13 +335,15 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	}
 
 	cfg := t3.Config{
-		Workdir:        workspace,
-		ConfigDir:      filepath.Join(caseDir, "threads3"),
-		Model:          opt.Model,
-		ApprovalMode:   opt.ApprovalMode,
-		Budget:         opt.Budget,
-		FallbackModels: append([]string(nil), opt.FallbackModels...),
-		Policy:         append(json.RawMessage(nil), opt.Policy...),
+		Workdir:          workspace,
+		ConfigDir:        filepath.Join(caseDir, "threads3"),
+		Model:            opt.Model,
+		ApprovalMode:     opt.ApprovalMode,
+		Budget:           opt.Budget,
+		FallbackModels:   append([]string(nil), opt.FallbackModels...),
+		SandboxNetwork:   opt.SandboxNetwork,
+		SandboxReadRoots: append([]string(nil), opt.SandboxReadRoots...),
+		Policy:           append(json.RawMessage(nil), opt.Policy...),
 	}
 	thread := "eval-" + c.InstanceID
 	result, recovery, err := runAgentWithRecovery(ctx, cfg, thread, c, index, opt, emit)
@@ -732,7 +745,7 @@ func set(values []string) map[string]bool {
 // exact known costs, and recovery uses only probes that genuinely interrupted
 // a running invocation.
 func summarize(reports []CaseReport, opt Options) Summary {
-	summary := Summary{SchemaVersion: 1, RunID: opt.RunID, CreatedAt: time.Now().UTC().Format(time.RFC3339), Model: opt.Model, ApprovalMode: opt.ApprovalMode, CaseCount: len(reports)}
+	summary := Summary{SchemaVersion: 1, RunID: opt.RunID, CreatedAt: time.Now().UTC().Format(time.RFC3339), Model: opt.Model, ApprovalMode: opt.ApprovalMode, SandboxNetwork: opt.SandboxNetwork, SandboxReadRoots: append([]string(nil), opt.SandboxReadRoots...), CaseCount: len(reports)}
 	knownCost := 0.0
 	for _, report := range reports {
 		if report.Resolved {
@@ -782,6 +795,10 @@ func renderMarkdown(s Summary) string {
 	fmt.Fprintf(&b, "| mean known case cost | $%.4f (%d known, %d unknown) |\n", s.MeanCaseCostUSD, s.CostKnownCount, s.CostUnknownCount)
 	fmt.Fprintf(&b, "| recovery | %d/%d attempted probes (%.1f%%) |\n", s.RecoverySucceeded, s.RecoveryAttempted, 100*s.RecoveryRate)
 	fmt.Fprintf(&b, "| false test claims | %d |\n", s.FalseTestClaims)
+	fmt.Fprintf(&b, "| sandbox network | %t |\n", s.SandboxNetwork)
+	if len(s.SandboxReadRoots) != 0 {
+		fmt.Fprintf(&b, "| sandbox read roots | %s |\n", strings.Join(s.SandboxReadRoots, "<br>"))
+	}
 	if s.Harness != nil {
 		fmt.Fprintf(&b, "\nOfficial harness: %d completed, %d unresolved, %d errors, %d infrastructure failures, %d empty patches.\n", s.Harness.CompletedInstances, s.Harness.UnresolvedInstances, s.Harness.ErrorInstances, s.Harness.InfraFailureInstances, s.Harness.EmptyPatchInstances)
 	}

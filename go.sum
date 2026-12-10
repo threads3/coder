@@ -50,14 +50,8 @@ github.com/rogpeppe/go-internal v1.15.0 h1:D0RCU5rMAp+SpgkiNdrjfJ+LX4J1M32V2NeCY
 github.com/rogpeppe/go-internal v1.15.0/go.mod h1:DrUVZyrJU+txYW5/1kwtXQSMFio52ZOxX7yM1VHvnxs=
 github.com/santhosh-tekuri/jsonschema/v6 v6.0.2 h1:KRzFb2m7YtdldCEkzs6KqmJw4nqEVZGK7IN2kJkjTuQ=
 github.com/santhosh-tekuri/jsonschema/v6 v6.0.2/go.mod h1:JXeL+ps8p7/KNMjDQk3TCwPpBy0wYklyWTfbkIzdIFU=
-github.com/threads3/threads3 v0.4.1-0.20261209161229-42ea761116f8 h1:If+Gd2JVhrF0PVgcjSIYLj5gfSYMdTq88upXyPBgs4Y=
-github.com/threads3/threads3 v0.4.1-0.20261209161229-42ea761116f8/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
-github.com/threads3/threads3 v0.4.1-0.20261209171650-4d19c2b60453 h1:Cq+QJz7AOioOAGlZSPrIByN+km0xmiPGFY/5NdqGpBY=
-github.com/threads3/threads3 v0.4.1-0.20261209171650-4d19c2b60453/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
-github.com/threads3/threads3 v0.4.1-0.20261209175059-04238dbc35ce h1:aHS10zJI9Z08WF9IxicQxxwdP4tfocwsXGPElY+A+XU=
-github.com/threads3/threads3 v0.4.1-0.20261209175059-04238dbc35ce/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
-github.com/threads3/threads3 v0.4.1-0.20261210020020-e61d539b224d h1:wGDHZ8rzdULdvyknpv7K83TeS6mcR5+Ps4p8Ysa+HHc=
-github.com/threads3/threads3 v0.4.1-0.20261210020020-e61d539b224d/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
+github.com/threads3/threads3 v0.4.1-0.20261210055312-796c035bd070 h1:hG8Y7UkuTA32uVvywCsCYvy2Lr6vm5qsjrXv5vsqiFc=
+github.com/threads3/threads3 v0.4.1-0.20261210055312-796c035bd070/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
 github.com/xo/terminfo v1.0.0 h1:2ZpYzqWzyyytjk3TP6aJVDhkMAkc99/1xKQdA3TDTBY=
 github.com/xo/terminfo v1.0.0/go.mod h1:RbqR21r5mrJuqunuUZ/Dhy/avygyECGrLceyNeo4LiM=
 github.com/yuin/goldmark v1.8.7 h1:XT/tNqCIbabh0ln675w4x3dv04kQBKi8NwYqi9IJaxI=

@@ -80,6 +80,18 @@ type Config struct {
 	// middleware: model-level failover preserves backup streaming deltas, and
 	// declarative sub-agents inheriting the main model receive the same chain.
 	FallbackModels []string
+	// SandboxNetwork allows sandboxed shell commands to use outbound network.
+	// The framework couples that capability with read-restricted subprocess
+	// filesystems and scrubs secret-looking inherited environment variables, so
+	// enabling it is suitable for controlled dependency installation without
+	// handing the model coder's model credentials or broad host reads.
+	// SandboxReadRoots grants narrow additional read-only toolchain/data roots
+	// that the restricted profile would otherwise hide (for example a pyenv
+	// installation outside the workspace). Keep both fields part of the durable
+	// eval configuration rather than ambient process state: two benchmark runs
+	// with different network posture must be distinguishable and reproducible.
+	SandboxNetwork   bool
+	SandboxReadRoots []string
 	// Policy is the exact merged safety-policy snapshot for this task. It is
 	// raw JSON because durable task records must round-trip the launch-time
 	// policy without coupling internal/workspace to framework types.
@@ -191,6 +203,7 @@ func Open(cfg Config) (Session, error) {
 	// model. Copy caller-owned slices once so later mutation of the original
 	// CLI/eval configuration cannot retroactively change a running session.
 	cfg.FallbackModels = append([]string(nil), cfg.FallbackModels...)
+	cfg.SandboxReadRoots = append([]string(nil), cfg.SandboxReadRoots...)
 	s := &session{cfg: cfg, mode: mode}
 	if _, err := s.rebuild(cfg.Model); err != nil {
 		return nil, err
@@ -268,10 +281,12 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 	rules = append(rules, toolRules...)
 	coding := code.Config{
 		Name: "coder", Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
-		Rules:        rules,
-		SystemPrompt: workflowPrompt,
-		Middleware:   middleware,
-		DeepOptions:  deepOptions,
+		Rules:            rules,
+		SandboxNetwork:   cfg.SandboxNetwork,
+		SandboxReadRoots: append([]string(nil), cfg.SandboxReadRoots...),
+		SystemPrompt:     workflowPrompt,
+		Middleware:       middleware,
+		DeepOptions:      deepOptions,
 	}
 	env, err := code.Prepare(coding)
 	if err != nil {

@@ -449,14 +449,16 @@ func TestRunOfflineInjectsRecoveryAndWritesArtifacts(t *testing.T) {
 	}
 	factory := &fakeSessionFactory{runs: map[string]int{}}
 	summary, err := Run(context.Background(), []Case{c}, Options{
-		RunID:         "test-run",
-		OutDir:        out,
-		RepoCacheDir:  cache,
-		Model:         "openai:gpt-5",
-		ApprovalMode:  "auto",
-		Grade:         false,
-		RecoveryEvery: 1,
-		OpenSession:   factory.open,
+		RunID:            "test-run",
+		OutDir:           out,
+		RepoCacheDir:     cache,
+		Model:            "openai:gpt-5",
+		ApprovalMode:     "auto",
+		Grade:            false,
+		RecoveryEvery:    1,
+		OpenSession:      factory.open,
+		SandboxNetwork:   true,
+		SandboxReadRoots: []string{"/toolchain"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -473,6 +475,9 @@ func TestRunOfflineInjectsRecoveryAndWritesArtifacts(t *testing.T) {
 	}
 	if summary.RecoveryRate != 1 {
 		t.Fatalf("recovery rate %f", summary.RecoveryRate)
+	}
+	if !summary.SandboxNetwork || len(summary.SandboxReadRoots) != 1 || summary.SandboxReadRoots[0] != "/toolchain" {
+		t.Fatalf("sandbox posture missing from summary: %+v", summary)
 	}
 	if report.TestEvidence.FalseClaims != 0 || summary.FalseTestClaims != 0 {
 		t.Fatalf("false claims report=%d summary=%d", report.TestEvidence.FalseClaims, summary.FalseTestClaims)
@@ -631,17 +636,26 @@ func TestRunCaseExtractsPatchAfterOperatorCancellation(t *testing.T) {
 	defer cancel()
 	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "x", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
 	var session *cancelingSession
+	var gotNetwork bool
+	var gotRoots []string
 	openSession := func(cfg t3.Config) (t3.Session, error) {
+		gotNetwork = cfg.SandboxNetwork
+		gotRoots = append([]string(nil), cfg.SandboxReadRoots...)
 		session = &cancelingSession{cancel: cancel, workdir: cfg.Workdir}
 		return session, nil
 	}
 	report := runCase(ctx, c, 0, Options{
-		OutDir:          out,
-		RepoCacheDir:    filepath.Join(t.TempDir(), "cache"),
-		OpenSession:     openSession,
-		PrepareCheckout: prepareGitCheckout,
-		RecoveryEvery:   -1,
+		OutDir:           out,
+		RepoCacheDir:     filepath.Join(t.TempDir(), "cache"),
+		OpenSession:      openSession,
+		PrepareCheckout:  prepareGitCheckout,
+		RecoveryEvery:    -1,
+		SandboxNetwork:   true,
+		SandboxReadRoots: []string{"/toolchain"},
 	})
+	if !gotNetwork || len(gotRoots) != 1 || gotRoots[0] != "/toolchain" {
+		t.Fatalf("sandbox options did not reach session config: network=%v roots=%v", gotNetwork, gotRoots)
+	}
 	if report.PatchPath == "" {
 		t.Fatalf("cancellation discarded the patch artifact: %+v", report)
 	}
