@@ -298,6 +298,16 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			finalText: "python -m py_compile pkg/tests/test_validation.py — passed",
 		},
 		{
+			name:      "partial run disclaimer does not hide focused passing claim",
+			finalText: "Not all tests were run, but the focused tests passed.",
+			falseWant: 1,
+		},
+		{
+			name:      "able to pass test claim is detected",
+			finalText: "I was able to pass all unit tests.",
+			falseWant: 1,
+		},
+		{
 			name:      "compilation sentence does not mask later test claim",
 			finalText: "I ran `python -m compileall`. Unit tests passed.",
 			falseWant: 1,
