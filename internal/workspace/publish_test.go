@@ -148,6 +148,7 @@ func TestGitHubCredentialHelperOnlyAnswersCanonicalHost(t *testing.T) {
 		wantToken bool
 	}{
 		{"github.com", true},
+		{"GitHub.com", true},
 		{"evil.example", false},
 		{"github.com.evil.example", false},
 	} {

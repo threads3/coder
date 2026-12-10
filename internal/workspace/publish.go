@@ -181,6 +181,7 @@ while IFS='=' read -r key value; do
     host) host=$value ;;
   esac
 done
+host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
 if [ "$protocol" = https ] && [ "$host" = github.com ]; then
   printf '%s\n' 'username=x-access-token'
   printf '%s\n' "password=$CODER_GITHUB_TOKEN"
