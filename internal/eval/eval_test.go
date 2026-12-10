@@ -151,6 +151,21 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			falseWant: 1,
 		},
 		{
+			name: "empty go test filter is not test evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"go test -run '^$' ./pkg"}`), IsError: false, OutputText: "testing: warning: no tests to run\nPASS\nok  example/pkg 0.003s\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "verbose go pass alongside empty package remains evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"go test -v ./..."}`), IsError: false, OutputText: "testing: warning: no tests to run\n--- PASS: TestReal (0.00s)\nPASS\nok  example/pkg 0.003s\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
 			name: "python setup test backs claim",
 			calls: []t3.ToolCall{
 				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"python setup.py test"}`), IsError: false, OutputText: "OK\n[exit code: 0]"},
