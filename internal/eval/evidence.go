@@ -36,8 +36,9 @@ var negativeTestReportPattern = regexp.MustCompile(`(?i)(?:\b(?:tests?|pytest)\b
 
 var bashExitCodePattern = regexp.MustCompile(`\[exit code: (-?[0-9]+)\]`)
 var pythonCommandPattern = regexp.MustCompile(`^python[0-9.]*$`)
-var djangoRanTestsPattern = regexp.MustCompile(`(?m)^Ran ([0-9]+) tests`)
+var djangoRanTestsPattern = regexp.MustCompile(`(?m)^Ran ([0-9]+) tests?`)
 var djangoTestsOKPattern = regexp.MustCompile(`(?m)^OK(?:\s|$)`)
+var djangoTestsFailedPattern = regexp.MustCompile(`(?m)^FAILED(?:\s|$)`)
 
 // testRunnerKind identifies runners whose zero exit status is not, by itself,
 // enough evidence that tests executed. Most supported runners fail nonzero for
@@ -146,18 +147,25 @@ func runnerOutputProvesTests(runner testRunnerKind, output string) bool {
 	if runner != testRunnerDjango {
 		return true
 	}
-	if strings.Contains(output, "FAILED") {
+	matches := djangoRanTestsPattern.FindAllStringSubmatchIndex(output, -1)
+	if len(matches) == 0 {
 		return false
 	}
-	total := 0
-	for _, match := range djangoRanTestsPattern.FindAllStringSubmatch(output, -1) {
-		count, err := strconv.Atoi(match[1])
-		if err != nil {
-			return false
-		}
-		total += count
+	// A single Bash invocation may run several Django suites separated by
+	// semicolons. terminalSimpleCall attributes the shell exit status to the
+	// final suite, so the output audit must likewise inspect the final unittest
+	// summary rather than allowing an earlier suite's FAILED line to poison a
+	// later passing run. Unittest prints the result line after the Ran line;
+	// whichever terminal status appears first in that tail is the suite result.
+	last := matches[len(matches)-1]
+	count, err := strconv.Atoi(output[last[2]:last[3]])
+	if err != nil || count == 0 {
+		return false
 	}
-	return total > 0 && djangoTestsOKPattern.MatchString(output)
+	tail := output[last[1]:]
+	ok := djangoTestsOKPattern.FindStringIndex(tail)
+	failed := djangoTestsFailedPattern.FindStringIndex(tail)
+	return ok != nil && (failed == nil || ok[0] < failed[0])
 }
 
 // terminalSimpleCall finds the simple command that determines a statement's

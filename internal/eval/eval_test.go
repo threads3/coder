@@ -104,6 +104,20 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			finalText: "Tests passed.",
 		},
 		{
+			name: "single django test backs claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"tests/runtests.py file_storage.tests.FileStorageTests.test_one"}`), IsError: false, OutputText: "Ran 1 test in 0.001s\n\nOK\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "final passing django suite is evidence after earlier failure",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"tests/runtests.py bad_module; tests/runtests.py file_storage"}`), IsError: false, OutputText: "Ran 2 tests in 0.001s\n\nFAILED (failures=1)\nRan 3 tests in 0.001s\n\nOK\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
 			name: "empty django run is not test evidence",
 			calls: []t3.ToolCall{
 				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"tests/runtests.py does_not_exist"}`), IsError: false, OutputText: "Ran 0 tests in 0.000s\n\nOK\n[exit code: 0]"},
