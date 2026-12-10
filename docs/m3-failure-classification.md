@@ -2,56 +2,112 @@
 
 ## 数据来源
 
-本文分析 2026-12-10 的 DeepSeek flash 固定 50 题运行：`deepseek:deepseek-flash`、`auto` 审批模式、单题上限 $1 / 30 分钟、并发 4。官方 Docker harness 结果为 28/50 resolved；这里只分析 22 个未解决 case，其中 13 个有非空 patch、9 个空 patch。
+本文比较 2026-12-10 的两次固定 SWE-bench Lite 50 题运行。两次都使用 `deepseek:deepseek-flash`、`auto` 审批模式、单题上限 $1 / 30 分钟、并发 4。
 
-这次运行有一个已知环境偏差：本地 checkout 不预装各 SWE-bench 实例的 Python 依赖，沙箱默认又无网络。因此它适合暴露产品摩擦，但不能直接当作纯编码能力评估。
+| 运行 | 环境 | 官方 resolved | 主要用途 |
+|---|---|---:|---|
+| 初始运行 | 沙箱无网络，checkout 不预装实例依赖 | 28/50 = 56.0% | 暴露依赖、审批和恢复摩擦 |
+| 干净重跑 `secure50-network` | 安全沙箱联网、shell 密钥隔离、显式只读授权 pyenv、checkpoint 自动续跑 | **40/50 = 80.0%** | 判断干净验证环境下的真实瓶颈 |
 
-## 终态分类
+干净重跑的第一次官方 grading 因宿主磁盘写满，19 题没有真正执行；这些 case 随后在清理临时镜像后按仓库分批重跑。最终 50/50 都有有效官方 report，重试批次没有 harness error。
 
-| 终态 | 数量 | 直接表现 |
+两轮分数不能直接解释为单一因素收益，因为其间也合并了 checkpoint 续跑、沙箱工具链和评测修复；但它们共享同一模型和固定题目，足以检验“缺依赖/无网络是否掩盖了真实瓶颈”。
+
+## 干净重跑核心指标
+
+| 指标 | 结果 |
+|---|---:|
+| 官方 resolved | **40/50 = 80.0%** |
+| agent completed | 42/50 |
+| agent needs_approval | 8/50 |
+| 非空 patch | 50/50 |
+| patch 修改黄金文件 | 50/50 |
+| 第一次触及黄金文件的中位 tool call | 第 3 个 |
+| 恢复探针成功 | 5/5 |
+| `outside_sandbox` 出现次数 | 0 |
+| 模型调用总数 | 2,101 |
+| 逐调用重建的 API 成本 | **$0.92596** |
+| 单题平均 / 中位成本 | $0.01852 / $0.01568 |
+
+成本不是运行二进制直接输出的 `$5.14262`：该二进制仍用宽泛 fallback 价格表，显著高估 DeepSeek cache read。这里改为扫描 durable session log 中 2,101 次实际 assistant model call，逐次按 catalog 价格重建；50/50 usage 完整。
+
+严格产品审计仍报告 4 个 “false test claim”。逐个人工复核这 4 个 case 的 durable shell 输出后，最终声明都有对应测试输出；它们是审计器对复杂 shell/pipeline 的识别缺口，不是确认的模型造假。
+
+## 干净重跑的 10 个未解决 case
+
+| 分类 | 数量 | case |
 |---|---:|---|
-| 空 patch，停在依赖安装审批 | 9 | 全部在 `pip install`/下载依赖的 `outside_sandbox` 审批处暂停 |
-| 非空 patch，停在依赖安装审批 | 3 | 已写出修复候选，但验证依赖安装需要 `outside_sandbox` 审批 |
-| blocked：50 turn 上限 | 5 | 全部伴随依赖 hunting、手写 dependency stub 或复制 mpmath/asgiref/sqlparse 等噪音文件 |
-| completed 但 patch 错误 | 5 | 到达终局并给出补丁，但官方 hidden tests 未通过 |
-| 合计 | 22 | 17/22 的终态或主要干扰直接来自依赖/验证环境 |
+| 正确文件内的修复语义或验证选择错误 | 8 | `django__django-11848`, `django__django-14411`, `django__django-16816`, `matplotlib__matplotlib-18869`, `matplotlib__matplotlib-24265`, `scikit-learn__scikit-learn-10949`, `sphinx-doc__sphinx-7686`, `sympy__sympy-13177` |
+| 验证环境/版本保真度不足 | 1 | `psf__requests-1963` |
+| patch 应用/卫生失败 | 1 | `django__django-13401` |
 
-关键事实：5 个 turn-limit case 的 patch 都包含依赖 stub/vendored dependency 噪音，而不是纯粹把 turn 花在代码理解上。
+这个分类按三个独立维度标记：定位、验证、修复。它不是声称每个 case 只有一个原因，而是标记最直接的可行动失败面。
 
-## 文件级导航证据
+## 定位证据
 
-对 22 个失败 case 扫描 durable tool trajectory 中第一次出现黄金补丁文件的位置：
+干净重跑比初始运行更强地否定了文件级导航瓶颈：
 
-- 19/22 曾显式读取、grep 或以 shell 命令触及黄金文件；
+- 50/50 的 durable trajectory 都触及黄金文件；
+- 50/50 的最终 patch 都修改黄金文件；
 - 第一次触及黄金文件的中位数是第 3 个 tool call；
-- 只有 `sympy__sympy-12419`、`sympy__sympy-13895`、`sympy__sympy-15346` 没触及黄金文件，而这 3 题都在 9–24 个 tool call 内停在 mpmath 安装审批，尚未进入正常探索阶段。
+- resolved 和 unresolved case 的 shell 调用中位数接近（37.5 vs 38.5），没有“失败 case 因找不到文件而多绕路”的信号。
 
-13 个非空但未解决 case 中，9 个 patch 已修改黄金文件。剩余 4 个未修改黄金文件的 case 也全都曾触及黄金文件；它们主要被依赖环境或 turn 上限截断，而不是“找不到文件”。
+导航效率仍然差：shell 调用中位数为 37.5，而结构化 `read_file`/`grep`/`glob`/`list_dir` 中位数只有 1。这会增加 turn、成本和上下文噪声，但本轮数据不能把它解释为正确性失败的主因。
 
-因此，本轮数据不支持“文件级导航是主要失败瓶颈”。更准确的结论是：
+## 验证证据
 
-1. **依赖/验证环境是第一噪声源和第一终止原因**。它直接造成空 patch、审批暂停、dependency stub 污染和 turn 上限消耗，也剥夺了模型用真实测试反馈修正错误补丁的机会。
-2. **正确定位后的修复推理仍是重要失败面**。9/13 个非空失败 patch 已落到黄金文件仍未通过 hidden tests；这说明仅改进导航不足以解决主要正确性问题。
-3. **导航效率确实差，但不是本轮可证明的主要正确性瓶颈**。agent 极度依赖 shell 做读取/搜索：resolved case 的 shell 命令中位数为 37.5，failed case 为 27.5；结构化 `read_file`/`grep`/`glob`/`list_dir` 中位数都只有 2。resolved case 反而运行更长、shell 更多，所以不能把 shell 导航量直接解释成失败原因。它更像是普遍成本和 turn 预算消耗，而不是失败-specific 信号。
+依赖/验证环境已经不再是主要终止原因：
+
+- `outside_sandbox` 出现次数为 0；
+- 48/50 至少有一次透明规则识别的真实测试成功输出；
+- 37/50 也看到过测试失败输出，说明 agent 能拿到真实反馈而不只是最终猜 patch；
+- 8 个 `needs_approval` 中 7 个最终仍然 resolved，审批没有普遍阻止正确 patch。
+
+剩余验证问题更像“保真度和覆盖范围”而不是“完全装不了依赖”：
+
+- `psf__requests-1963` 的 pinned `pytest==2.3.4` / `py==1.4.12` 与可用解释器不兼容，agent 改用较新 pytest 和本地 httpbin，验证保真度不足；
+- 若干 resolved/unresolved case 只运行了相关模块或自定义 reproduction，没有运行完整套件；这无法证明 hidden edge cases；
+- 6/50 有恢复后 scratch 依赖环境丢失迹象，只有 `django__django-13401` 因此造成灾难性 patch 污染。
+
+## 修复证据
+
+8/10 未解决 case 已经修改黄金文件，并至少运行成功过一次真实测试，但官方 hidden tests 仍失败。两个代表性例子：
+
+- `django__django-14411`：模型实现 `id_for_label` 返回 `''`，黄金补丁返回 `None`；模型还添加了断言 `''` 的测试，把错误理解固化进了本地验证。
+- `django__django-11848`：模型的两位年份逻辑在数学上接近黄金补丁，但使用 `datetime.now(datetime.timezone.utc)`；hidden tests mock `django.utils.http.datetime` 后触发 `MagicMock` 比较错误。失败点是接口/可测试性语义，不是找不到文件。
+
+这些例子说明 residual bottleneck 是“正确语义、边缘条件和验证选择”，不是文件级导航。
+
+## 恢复、审批和 patch 卫生
+
+恢复机制本身不再表现为主要失败：
+
+- 恢复探针 5/5 成功；
+- 恢复边界包括 input、approval 和 turn limit，均能被正确识别；
+- 但 scratch 依赖环境不保证跨恢复保留，agent 必须能重建它。
+
+审批摩擦集中在 baseline 对比和清理：
+
+- 多数 `needs_approval` 来自 `git checkout -- <file>` 或 `git clean`；
+- 7/8 个 `needs_approval` case 最终仍 resolved，说明 patch 通常已经在审批前形成；
+- 但审批会阻止最后迭代、baseline 对比和最终总结，仍是产品体验问题。
+
+patch 卫生整体良好但有一个极端 outlier：
+
+- 无关文件数中位数为 1；
+- 最大为 1701，来自 `django__django-13401` 在仓库内创建 `.venv-py39`；官方 harness 因此无法应用 patch；
+- 其余少量无关文件多为测试、文档或 changelog，部分符合上游贡献习惯，不能机械视为污染。
 
 ## 对 M3 顺序的决策
 
-不直接进入 LSP subprocess。原 roadmap 要求“先证明导航瓶颈，再做 LSP/符号检索/repo map”；本轮证据证明的是另一个瓶颈：**可验证执行环境**。
+本轮干净数据仍不支持“文件级导航是主要瓶颈”。因此不应把 LSP、符号检索或 repo map 作为下一项默认实现。
 
-M3 第一步调整为：
+下一优先级应是修复正确性和验证保真度：
 
-1. 先消除依赖环境噪声：让 eval agent 在预装依赖的 per-instance 环境中运行，或提供安全的沙箱内联网/密钥隔离机制；优先选择更接近官方 SWE-bench image 的预装环境。
-2. 同时改善 blocked/turn-limit 原因的可观测性，避免把预算、审批和 durable recovery 混在一个状态里。
-3. 用修正后的环境重跑固定 50 题，再重复本分类。若那时仍看到大量 turn 花在符号/引用查找，或正确文件内补丁因缺少调用关系理解而失败，再实现 repo map / symbol retrieval / LSP。
+1. 提供安全的 baseline 对比机制，减少 agent 请求破坏性 `git checkout --` / `git clean`。
+2. 让恢复后的 scratch 依赖环境可重建、可发现，并防止依赖目录进入 patch。
+3. 改进测试证据识别，把复杂 shell/pipeline 中真实运行过的 pytest/Django runner 纳入结构化证据。
+4. 对 unresolved case 做更细的语义审查：区分错误规格理解、边缘条件遗漏、测试选择错误和上游接口/可测试性约束。
+5. 只有当后续分类证明“正确文件内仍因缺少调用关系、类型关系或符号语义而修错”，或者大量 turn 明确消耗在引用/符号查找时，再实现 repo map、symbol retrieval 或 LSP。
 
-这并不否定代码智能方向；它只是把顺序改成先得到能区分“找不到代码”和“修不对代码”的干净实验数据。
-
-## 后续分类 rubric
-
-下一轮每个失败 case 按三个独立维度标记，而不是混成一个原因：
-
-- **定位**：是否触及黄金文件、是否修改黄金文件、第一次触及位置；
-- **验证**：是否安装/找到依赖、是否运行真实测试、是否被审批或沙箱终止；
-- **修复**：patch 是否触及正确语义点、是否缺少边缘条件、是否引入无关文件。
-
-只有这三类噪声分开后，LSP/符号检索/repo map 的收益才可测量。
+这并不否定代码智能方向；它把 M3 的首个可证明需求从“找到代码”改为“理解并验证正确修复”。
