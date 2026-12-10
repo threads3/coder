@@ -554,14 +554,19 @@ func TestEstimateCostUsesCatalogPricing(t *testing.T) {
 
 func TestIssuePromptReflectsSandboxNetworkPosture(t *testing.T) {
 	c := Case{Repo: "example/project", InstanceID: "example__project-1", ProblemStatement: "bug"}
-	offline := issuePrompt(c, false)
+	offline := issuePrompt(c, false, "/case/baseline")
 	if strings.Contains(offline, "outbound network") || strings.Contains(offline, "$TMPDIR/venv") {
 		t.Fatalf("offline prompt leaks network install guidance: %s", offline)
 	}
-	networked := issuePrompt(c, true)
+	networked := issuePrompt(c, true, "/case/baseline")
 	for _, want := range []string{"The sandbox has outbound network", "$TMPDIR/venv", "Do not request outside_sandbox merely for package installation"} {
 		if !strings.Contains(networked, want) {
 			t.Errorf("networked prompt missing %q", want)
+		}
+	}
+	for _, want := range []string{"pristine baseline checkout", "/case/baseline", "Do not use destructive `git checkout --`"} {
+		if !strings.Contains(networked, want) {
+			t.Errorf("networked prompt missing baseline guidance %q", want)
 		}
 	}
 }
@@ -638,6 +643,9 @@ func TestRunOfflineInjectsRecoveryAndWritesArtifacts(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(out, "cases", c.InstanceID, "workspace")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("workspace should be removed by default, stat err %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "cases", c.InstanceID, "baseline")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("baseline checkout should be removed by default, stat err %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(out, "summary.md")); err != nil {
 		t.Fatalf("markdown summary missing: %v", err)
@@ -783,10 +791,11 @@ func TestRunCaseExtractsPatchAfterOperatorCancellation(t *testing.T) {
 	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "x", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
 	var session *cancelingSession
 	var gotNetwork bool
-	var gotRoots []string
+	var gotRoots, gotWritableRoots []string
 	openSession := func(cfg t3.Config) (t3.Session, error) {
 		gotNetwork = cfg.SandboxNetwork
 		gotRoots = append([]string(nil), cfg.SandboxReadRoots...)
+		gotWritableRoots = append([]string(nil), cfg.SandboxWritableRoots...)
 		session = &cancelingSession{cancel: cancel, workdir: cfg.Workdir}
 		return session, nil
 	}
@@ -799,8 +808,12 @@ func TestRunCaseExtractsPatchAfterOperatorCancellation(t *testing.T) {
 		SandboxNetwork:   true,
 		SandboxReadRoots: []string{"/toolchain"},
 	})
-	if !gotNetwork || len(gotRoots) != 1 || gotRoots[0] != "/toolchain" {
+	baseline := filepath.Join(out, "cases", c.InstanceID, "baseline")
+	if !gotNetwork || len(gotRoots) != 2 || gotRoots[0] != "/toolchain" || gotRoots[1] != baseline {
 		t.Fatalf("sandbox options did not reach session config: network=%v roots=%v", gotNetwork, gotRoots)
+	}
+	if len(gotWritableRoots) != 1 || gotWritableRoots[0] != baseline {
+		t.Fatalf("baseline writable root did not reach session config: %v", gotWritableRoots)
 	}
 	if report.PatchPath == "" {
 		t.Fatalf("cancellation discarded the patch artifact: %+v", report)
@@ -1345,5 +1358,42 @@ func TestEvalConfigDirScopesDurableStateByRun(t *testing.T) {
 		if strings.Contains(filepath.Base(dir), "/") || strings.Contains(filepath.Base(dir), "\\") {
 			t.Fatalf("config dir %q contains path separators in its final segment", dir)
 		}
+	}
+}
+
+func TestPrepareBaselineWorktreeIsIndependentAndNondestructive(t *testing.T) {
+	source, base := createSourceRepo(t)
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, CloneURL: source, ProblemStatement: "x"}
+	if err := prepareGitCheckout(t.Context(), c, workspace, filepath.Join(t.TempDir(), "cache")); err != nil {
+		t.Fatal(err)
+	}
+	baseline := filepath.Join(t.TempDir(), "baseline")
+	if err := prepareBaselineWorktree(t.Context(), workspace, base, baseline); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(runGitTest(t, baseline, "rev-parse", "HEAD")); got != base {
+		t.Fatalf("baseline HEAD %q, want %q", got, base)
+	}
+	if err := os.WriteFile(filepath.Join(baseline, "baseline-only.txt"), []byte("artifact\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(workspace, "baseline-only.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("baseline write leaked into patch workspace: %v", err)
+	}
+
+	retained := filepath.Join(t.TempDir(), "retained")
+	if err := os.MkdirAll(retained, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(retained, "operator-edit.txt")
+	if err := os.WriteFile(sentinel, []byte("keep me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareBaselineWorktree(t.Context(), workspace, base, retained); err == nil {
+		t.Fatal("preexisting baseline path was overwritten")
+	}
+	if b, err := os.ReadFile(sentinel); err != nil || string(b) != "keep me\n" {
+		t.Fatalf("preexisting baseline content changed: %q, %v", b, err)
 	}
 }

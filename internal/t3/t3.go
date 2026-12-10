@@ -91,6 +91,14 @@ type Config struct {
 	// with different network posture must be distinguishable and reproducible.
 	SandboxNetwork   bool
 	SandboxReadRoots []string
+	// SandboxWritableRoots grants narrow additional writable roots outside the
+	// workspace. Evaluation uses this for a disposable pristine baseline
+	// checkout: the model may run tests there and let those tests produce build
+	// artifacts, but must never need to reset the real workspace destructively
+	// just to compare behavior. Keep this list narrow because workspace-write
+	// sandbox mode otherwise confines subprocess mutations to the workspace
+	// and per-agent scratch.
+	SandboxWritableRoots []string
 	// Policy is the exact merged safety-policy snapshot for this task. It is
 	// raw JSON because durable task records must round-trip the launch-time
 	// policy without coupling internal/workspace to framework types.
@@ -289,6 +297,7 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 		Rules:            rules,
 		SandboxNetwork:   cfg.SandboxNetwork,
 		SandboxReadRoots: append([]string(nil), cfg.SandboxReadRoots...),
+		WritableRoots:    append([]string(nil), cfg.SandboxWritableRoots...),
 		SystemPrompt:     workflowPrompt,
 		Middleware:       middleware,
 		DeepOptions:      deepOptions,
