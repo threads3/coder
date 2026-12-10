@@ -370,15 +370,17 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 	if err != nil {
 		return err
 	}
+	trustedRemote := strings.EqualFold(branchSHA, w.PublishedCommit) ||
+		w.PublishPendingCommit != "" && strings.EqualFold(branchSHA, w.PublishPendingCommit)
+	if !trustedRemote {
+		return fmt.Errorf("remote branch %s is at %s, not recorded publish commit %s; refusing to overwrite external work", branch, branchSHA, w.PublishedCommit)
+	}
 	if !strings.EqualFold(branchSHA, commit) {
-		// A previous update may have pushed successfully and crashed before
-		// workspace metadata was saved. Equal tree and message prove this is
-		// the same reviewed patch despite a different timestamped commit ID,
-		// so adopting it is safe and makes the retry skip the push. Objects
-		// created by such a crashed attempt are present in this repository;
-		// if they are not present, the remote head cannot be proven to be our
-		// interrupted publication and must not be overwritten when it also is
-		// not the recorded publication.
+		// Tree/message comparison is only an idempotence optimization after the
+		// exact trusted-head check above. It must never be the trust decision:
+		// a maintainer can sign or recreate a commit with the same tree and
+		// message, and treating that distinct object as coder's interrupted
+		// update would let a later force push discard their commit metadata.
 		samePatch := false
 		remoteTree, treeErr := workspace.CommitTree(ctx, w, branchSHA)
 		remoteMessage, messageErr := workspace.CommitMessage(ctx, w, branchSHA)
@@ -388,8 +390,14 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 		if samePatch {
 			commit = branchSHA
 		} else {
-			if !strings.EqualFold(branchSHA, w.PublishedCommit) {
-				return fmt.Errorf("remote branch %s is at %s, not recorded publish commit %s; refusing to overwrite external work", branch, branchSHA, w.PublishedCommit)
+			// Record the exact candidate before the outward push. If the process
+			// crashes after a successful push but before final metadata is saved,
+			// this durable pending value is the only unambiguous recovery proof:
+			// tree and message are content, not provenance, and can be copied by
+			// a signed or recreated external commit.
+			w.PublishPendingCommit = commit
+			if err := w.Save(state); err != nil {
+				return fmt.Errorf("record pending publication update before push: %w", err)
 			}
 			if err := workspace.UpdateCommit(ctx, w, branch, commit, branchSHA, client.Token); err != nil {
 				return err
@@ -402,6 +410,7 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 	updatedAt := time.Now().UTC()
 	w.PublishedURL = pr.HTMLURL
 	w.PublishedCommit = commit
+	w.PublishPendingCommit = ""
 	w.PublishUpdatedAt = updatedAt
 	if err := w.Save(state); err != nil {
 		return fmt.Errorf("record publication update metadata after updating pull request: %w", err)

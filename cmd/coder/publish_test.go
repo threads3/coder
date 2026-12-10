@@ -273,6 +273,7 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	// commit message must let the retry adopt that commit instead of failing or
 	// force-pushing a timestamp-only duplicate.
 	record.PublishedCommit = out.Commit
+	record.PublishPendingCommit = updated.Commit
 	record.PublishUpdatedAt = time.Time{}
 	raw, err = json.Marshal(record)
 	if err != nil {
@@ -297,21 +298,20 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 		t.Fatalf("interrupted update recovery moved remote branch: %s", got)
 	}
 
-	// If the remote branch no longer points at the recorded publication, an
-	// operator or reviewer may have added work. Update must fail closed and the
-	// conditional push lease must leave that external commit intact.
+	// A maintainer may sign or recreate the published commit without changing
+	// its tree or message. That new object is still external provenance, so
+	// update must fail closed and the conditional push lease must leave it
+	// intact even though its content exactly matches coder's patch.
 	external := filepath.Join(root, "external")
 	gitTest(t, root, "clone", "-q", remote, external)
 	gitTest(t, external, "checkout", "-q", out.Branch)
-	if err := os.WriteFile(filepath.Join(external, "sample.txt"), []byte("external\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	gitTest(t, external, "config", "user.name", "External Test")
 	gitTest(t, external, "config", "user.email", "external@test.invalid")
-	gitTest(t, external, "add", "sample.txt")
-	gitTest(t, external, "commit", "-qm", "external review edit")
-	externalCommit := gitTest(t, external, "rev-parse", "HEAD")
-	gitTest(t, external, "push", "-q", "origin", "HEAD:refs/heads/"+out.Branch)
+	externalCommit := gitTest(t, external, "commit-tree", updated.Commit+"^{tree}", "-p", updated.Commit, "-m", publishCommitMessage(w))
+	if externalCommit == updated.Commit {
+		t.Fatal("external commit-tree fixture unexpectedly reused the published commit")
+	}
+	gitTest(t, external, "push", "-q", "origin", externalCommit+":refs/heads/"+out.Branch)
 	branchHead.Store(externalCommit)
 	stdout.Reset()
 	stderr.Reset()
