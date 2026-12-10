@@ -462,6 +462,29 @@ func TestEstimateCaseCostRejectsMixedModelAttribution(t *testing.T) {
 	}
 }
 
+func TestEstimateCaseCostHandlesGlobMetacharactersInOutputPath(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "out[")
+	logDir := filepath.Join(dir, "sessions", "workspace-test", "thread-test")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entry := map[string]any{
+		"type": "message",
+		"data": map[string]any{"role": "assistant", "provider": "deepseek", "model": "deepseek-flash"},
+	}
+	line, err := json.Marshal([]map[string]any{entry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "session.v2.jsonl"), append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	usage := &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true}
+	if _, known := estimateCaseCost("deepseek:deepseek-flash", dir, usage); !known {
+		t.Fatal("single-model cost became unknown for an output path containing a glob metacharacter")
+	}
+}
+
 func TestEstimateCostUsesCatalogPricing(t *testing.T) {
 	cost, known := estimateCost("openai:gpt-5", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
 	if !known {

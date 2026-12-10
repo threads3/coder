@@ -672,7 +672,23 @@ func sessionLogHasNonprimaryModel(configDir, primarySpec string) (bool, error) {
 	if !found {
 		primaryProvider, primaryModel = "", primarySpec
 	}
-	paths, err := filepath.Glob(filepath.Join(configDir, "sessions", "*", "*", "session.v2.jsonl"))
+	// Walk the session store instead of expanding a glob built from the output
+	// path. Glob metacharacters are legal in ordinary directory names (including
+	// an unmatched '['), while WalkDir treats every path component as data.
+	root := filepath.Join(configDir, "sessions")
+	var paths []string
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && entry.Name() == "session.v2.jsonl" {
+			paths = append(paths, path)
+		}
+		return nil
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
