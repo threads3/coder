@@ -74,16 +74,8 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 		if err := json.Unmarshal(raw, &artifact); err != nil {
 			return "", fmt.Errorf("existing test evidence artifact is corrupt: %w", err)
 		}
-		if artifact.Version != 1 || artifact.FalseClaims < 0 || artifact.FalseClaims > 1 {
-			return "", errors.New("existing test evidence artifact has an unsupported schema")
-		}
-		pendingIDs := make(map[pendingEvidenceKey]bool, len(artifact.PendingCommands))
-		for _, pending := range artifact.PendingCommands {
-			key := keyForPendingEvidence(pending.ID, pending.SubtaskID)
-			if pending.ID == "" || pending.Command == "" || pendingIDs[key] {
-				return "", errors.New("existing test evidence artifact has invalid pending commands")
-			}
-			pendingIDs[key] = true
+		if err := validateIssueEvidenceArtifact(artifact); err != nil {
+			return "", err
 		}
 	case errors.Is(err, os.ErrNotExist):
 	default:
@@ -116,6 +108,25 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 		return "", fmt.Errorf("write test evidence artifact: %w", err)
 	}
 	return path, nil
+}
+
+// validateIssueEvidenceArtifact rejects schema states which would make the
+// merge or recovery join ambiguous. It is shared by the writer and publish
+// reader so neither path silently treats a corrupted audit artifact as merely
+// missing evidence.
+func validateIssueEvidenceArtifact(artifact issueEvidenceArtifact) error {
+	if artifact.Version != 1 || artifact.FalseClaims < 0 || artifact.FalseClaims > 1 {
+		return errors.New("existing test evidence artifact has an unsupported schema")
+	}
+	pendingIDs := make(map[pendingEvidenceKey]bool, len(artifact.PendingCommands))
+	for _, pending := range artifact.PendingCommands {
+		key := keyForPendingEvidence(pending.ID, pending.SubtaskID)
+		if pending.ID == "" || pending.Command == "" || pendingIDs[key] {
+			return errors.New("existing test evidence artifact has invalid pending commands")
+		}
+		pendingIDs[key] = true
+	}
+	return nil
 }
 
 // pairPendingEvidenceCommands returns a copy of calls in which result-only

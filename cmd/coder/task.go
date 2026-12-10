@@ -26,7 +26,7 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
-	usage := errors.New("usage: coder task list | coder task {open|patch|evidence|restore|cleanup} <task-id> | coder task publish <task-id> --yes [--branch=<name>] [--draft]")
+	usage := errors.New("usage: coder task list | coder task {open|patch|evidence|restore|cleanup} <task-id> | coder task publish <task-id> --yes [--branch=<name>] [--draft] [--include-evidence]")
 	if len(args) == 1 && args[0] == "list" {
 		tasks, err := workspace.List(state)
 		if err != nil {

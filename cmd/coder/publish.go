@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -22,23 +24,48 @@ import (
 var publishGitHubClient = codergithub.ClientFromEnv
 
 type publishOutput struct {
-	TaskID        string    `json:"task_id"`
-	PullRequest   string    `json:"pull_request"`
-	Branch        string    `json:"branch"`
-	Commit        string    `json:"commit"`
-	Base          string    `json:"base"`
-	Issue         string    `json:"issue"`
-	Draft         bool      `json:"draft"`
-	PublishedAt   time.Time `json:"published_at"`
-	AlreadyExists bool      `json:"already_exists,omitempty"`
+	TaskID        string                 `json:"task_id"`
+	PullRequest   string                 `json:"pull_request"`
+	Branch        string                 `json:"branch"`
+	Commit        string                 `json:"commit"`
+	Base          string                 `json:"base"`
+	Issue         string                 `json:"issue"`
+	Draft         bool                   `json:"draft"`
+	PublishedAt   time.Time              `json:"published_at"`
+	AlreadyExists bool                   `json:"already_exists,omitempty"`
+	Evidence      *publishEvidenceOutput `json:"evidence,omitempty"`
+	EvidenceError string                 `json:"evidence_error,omitempty"`
+}
+
+// publishEvidenceOutput is the operator-local evidence summary. Counts and
+// digests are safe to print locally and to summarize remotely; the file path is
+// local-only and is deliberately never copied into the pull request body.
+type publishEvidenceOutput struct {
+	File               string    `json:"file"`
+	SHA256             string    `json:"sha256"`
+	AttemptedCommands  int       `json:"attempted_commands"`
+	SuccessfulCommands int       `json:"successful_commands"`
+	Claims             int       `json:"claims"`
+	FalseClaims        int       `json:"false_claims"`
+	GeneratedAt        time.Time `json:"generated_at"`
+}
+
+// publishEvidenceInfo keeps the validated artifact beside the digest of its
+// exact bytes. The digest is the only artifact-derived identifier uploaded by
+// default; it lets a reviewer pin which local evidence snapshot the author
+// used without exposing the artifact contents.
+type publishEvidenceInfo struct {
+	File     string
+	SHA256   string
+	Artifact issueEvidenceArtifact
 }
 
 func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: coder task publish <task-id> --yes [--branch=<name>] [--draft]")
+		return errors.New("usage: coder task publish <task-id> --yes [--branch=<name>] [--draft] [--include-evidence]")
 	}
 	id := args[0]
-	var yes, draft bool
+	var yes, draft, includeEvidence bool
 	var branch string
 	for _, arg := range args[1:] {
 		switch {
@@ -46,6 +73,8 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 			yes = true
 		case arg == "--draft":
 			draft = true
+		case arg == "--include-evidence":
+			includeEvidence = true
 		case arg == "--branch":
 			return errors.New("--branch requires a value; use --branch=<name>")
 		case strings.HasPrefix(arg, "--branch="):
@@ -70,12 +99,15 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	evidence, evidenceErr := loadPublishEvidence(state, w.ID)
 	if w.PublishedURL != "" {
-		return writePublishOutput(stdout, publishOutput{
+		out := publishOutput{
 			TaskID: w.ID, PullRequest: w.PublishedURL, Branch: w.PublishedBranch,
 			Commit: w.PublishedCommit, Issue: w.IssueURL, PublishedAt: w.PublishedAt,
 			AlreadyExists: true,
-		})
+		}
+		applyPublishEvidenceOutput(&out, evidence, evidenceErr)
+		return writePublishOutput(stdout, out)
 	}
 	if w.IssueURL == "" || w.IssueNumber == 0 || w.IssueRepository == "" {
 		return errors.New("task publish requires a task created from a GitHub issue")
@@ -202,7 +234,7 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 			Title: publishTitle(w),
 			Head:  branch,
 			Base:  repo.DefaultBranch,
-			Body:  publishBody(w),
+			Body:  publishBody(w, evidence, includeEvidence),
 			Draft: draft,
 		})
 		if err != nil {
@@ -227,15 +259,59 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 	if err := w.Save(state); err != nil {
 		return fmt.Errorf("record publication metadata after creating pull request: %w", err)
 	}
-	return writePublishOutput(stdout, publishOutput{
+	out := publishOutput{
 		TaskID: w.ID, PullRequest: pr.HTMLURL, Branch: branch, Commit: commit,
 		Base: repo.DefaultBranch, Issue: w.IssueURL, Draft: draft, PublishedAt: publishedAt,
 		AlreadyExists: alreadyPublished,
-	})
+	}
+	applyPublishEvidenceOutput(&out, evidence, evidenceErr)
+	return writePublishOutput(stdout, out)
 }
 
 func writePublishOutput(stdout io.Writer, out publishOutput) error {
 	return json.NewEncoder(stdout).Encode(out)
+}
+
+// loadPublishEvidence reads the durable artifact without merging or modifying
+// it. Publish is a read-only consumer of evidence: refreshing or repairing the
+// artifact here would make an outward write operation depend on hidden local
+// mutation and could destroy the exact digest the operator reviewed.
+func loadPublishEvidence(state, id string) (*publishEvidenceInfo, error) {
+	task, err := workspace.TaskDir(state, id)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(task, "evidence.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var artifact issueEvidenceArtifact
+	if err := json.Unmarshal(raw, &artifact); err != nil {
+		return nil, fmt.Errorf("test evidence artifact is corrupt: %w", err)
+	}
+	if err := validateIssueEvidenceArtifact(artifact); err != nil {
+		return nil, fmt.Errorf("test evidence artifact is invalid: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	return &publishEvidenceInfo{File: path, SHA256: fmt.Sprintf("%x", sum), Artifact: artifact}, nil
+}
+
+func applyPublishEvidenceOutput(out *publishOutput, evidence *publishEvidenceInfo, evidenceErr error) {
+	if evidenceErr != nil {
+		out.EvidenceError = evidenceErr.Error()
+		return
+	}
+	if evidence == nil {
+		return
+	}
+	out.Evidence = &publishEvidenceOutput{
+		File: evidence.File, SHA256: evidence.SHA256,
+		AttemptedCommands:  len(evidence.Artifact.AttemptedCommands),
+		SuccessfulCommands: len(evidence.Artifact.SuccessfulCommands),
+		Claims:             len(evidence.Artifact.Claims), FalseClaims: evidence.Artifact.FalseClaims,
+		GeneratedAt: evidence.Artifact.GeneratedAt,
+	}
 }
 
 // defaultPublishBranch derives a unique but safe ref from public issue
@@ -281,8 +357,74 @@ func publishCommitMessage(w workspace.Workspace) string {
 	return fmt.Sprintf("%s\n\nRefs %s\n\nGenerated by coder task %s after explicit human review.", publishTitle(w), w.IssueURL, w.ID)
 }
 
-func publishBody(w workspace.Workspace) string {
-	return fmt.Sprintf("## Summary\n\n- Implements %s\n\nGenerated by coder from task `%s` after explicit human review of the patch artifact. Review validation evidence before merging.\n", w.IssueURL, w.ID)
+func publishBody(w workspace.Workspace, evidence *publishEvidenceInfo, includeEvidence bool) string {
+	var body strings.Builder
+	fmt.Fprintf(&body, "## Summary\n\n- Implements %s\n\nGenerated by coder from task `%s` after explicit human review of the patch artifact.\n", w.IssueURL, w.ID)
+	body.WriteString("\n## Validation evidence\n\n")
+	if evidence == nil {
+		body.WriteString("No readable local evidence artifact was available when this pull request was created. Validate the patch independently before merging.\n")
+		return body.String()
+	}
+	artifact := evidence.Artifact
+	fmt.Fprintf(&body, "- Local evidence artifact SHA-256: `%s`\n", evidence.SHA256)
+	fmt.Fprintf(&body, "- Artifact generated at: `%s`\n", artifact.GeneratedAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(&body, "- Test-looking commands attempted: `%d`\n", len(artifact.AttemptedCommands))
+	fmt.Fprintf(&body, "- Successful zero-exit test commands: `%d`\n", len(artifact.SuccessfulCommands))
+	fmt.Fprintf(&body, "- Test-pass claims recorded: `%d`\n", len(artifact.Claims))
+	fmt.Fprintf(&body, "- Unsupported test-pass claim events: `%d`\n", artifact.FalseClaims)
+	if artifact.FalseClaims != 0 {
+		body.WriteString("\n**Review carefully:** the durable artifact records an unsupported test-pass claim. A later real pass does not erase that historical dishonesty.\n")
+	}
+	if !includeEvidence {
+		body.WriteString("\nExact command text is intentionally omitted because commands can contain local paths or other sensitive details. Shell output and assistant prose are never included.\n")
+		return body.String()
+	}
+	if len(artifact.SuccessfulCommands) == 0 {
+		body.WriteString("\nNo successful zero-exit test command was recorded. Shell output and assistant prose are not included.\n")
+		return body.String()
+	}
+	commands := artifact.SuccessfulCommands
+	omitted := 0
+	if len(commands) > publishEvidenceCommandLimit {
+		omitted = len(commands) - publishEvidenceCommandLimit
+		commands = commands[:publishEvidenceCommandLimit]
+	}
+	body.WriteString("\nSuccessful test commands (included because publish used `--include-evidence`):\n\n")
+	body.WriteString(markdownShellFence(commands))
+	if omitted != 0 {
+		fmt.Fprintf(&body, "\n%d additional successful command(s) omitted to keep the pull request body bounded; the digest above covers the complete local artifact.\n", omitted)
+	}
+	body.WriteString("\nShell output and assistant prose are not included.\n")
+	return body.String()
+}
+
+const publishEvidenceCommandLimit = 50
+
+// markdownShellFence chooses a fence longer than any backtick run in the
+// commands. Test commands are normalized to single-line shell text but may
+// still contain Markdown-significant bytes; a dynamic fence keeps the evidence
+// copy verbatim without treating command text as HTML or Markdown structure.
+func markdownShellFence(commands []string) string {
+	longest := 0
+	for _, command := range commands {
+		run := 0
+		for _, r := range command {
+			if r == '`' {
+				run++
+				if run > longest {
+					longest = run
+				}
+			} else {
+				run = 0
+			}
+		}
+	}
+	width := longest + 1
+	if width < 3 {
+		width = 3
+	}
+	fence := strings.Repeat("`", width)
+	return fence + "sh\n" + strings.Join(commands, "\n") + "\n" + fence + "\n"
 }
 
 func singleLine(text string) string {

@@ -11,8 +11,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	codergithub "github.com/threads3/coder/internal/github"
+	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
 
@@ -53,6 +55,9 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	w.IssueNumber = 7
 	w.IssueTitle = "Fix sample"
 	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{successfulPytestCall()}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(w.Path, "sample.txt"), []byte("fixed\n"), 0o600); err != nil {
@@ -104,7 +109,7 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--draft"}, &stdout, &stderr)
+	code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--draft", "--include-evidence"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("publish exit=%d stderr=%s", code, &stderr)
 	}
@@ -115,11 +120,18 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	if out.PullRequest != "https://github.com/acme/project/pull/33" || out.Commit == "" || out.Branch == "" || out.Base != "main" || !out.Draft {
 		t.Fatalf("unexpected publish output %+v", out)
 	}
+	if out.Evidence == nil || out.EvidenceError != "" || out.Evidence.SuccessfulCommands != 1 || out.Evidence.SHA256 == "" || out.Evidence.File == "" {
+		t.Fatalf("publish evidence output missing: %+v error=%q", out.Evidence, out.EvidenceError)
+	}
 	if payload["head"] != out.Branch || payload["base"] != "main" || payload["draft"] != true {
 		t.Fatalf("pull request payload %+v", payload)
 	}
-	if strings.Contains(payload["body"].(string), "offline-test-token") || strings.Contains(payload["title"].(string), "offline-test-token") {
+	body := payload["body"].(string)
+	if strings.Contains(body, "offline-test-token") || strings.Contains(payload["title"].(string), "offline-test-token") {
 		t.Fatalf("token leaked into pull request payload %+v", payload)
+	}
+	if !strings.Contains(body, "pytest -q") || !strings.Contains(body, out.Evidence.SHA256) || strings.Contains(body, out.Evidence.File) {
+		t.Fatalf("pull request evidence presentation incorrect:\n%s", body)
 	}
 	remoteCommit := gitTest(t, root, "--git-dir", remote, "rev-parse", "refs/heads/"+out.Branch)
 	if remoteCommit != out.Commit {
@@ -160,8 +172,35 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &repeat); err != nil || !repeat.AlreadyExists || repeat.PullRequest != out.PullRequest {
 		t.Fatalf("repeat publish output %q error=%v", &stdout, err)
 	}
+	if repeat.Evidence == nil || repeat.Evidence.SHA256 != out.Evidence.SHA256 {
+		t.Fatalf("repeat publish evidence output missing: %+v", repeat.Evidence)
+	}
 	if posts.Load() != 1 {
 		t.Fatalf("repeat publish created another PR, posts=%d", posts.Load())
+	}
+}
+
+func TestPublishBodyEvidenceDataMinimization(t *testing.T) {
+	w := workspace.Workspace{ID: "task-evidence", IssueURL: "https://github.com/acme/project/issues/7"}
+	info := &publishEvidenceInfo{
+		SHA256: "0123456789abcdef",
+		Artifact: issueEvidenceArtifact{
+			Version: 1, GeneratedAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+			AttemptedCommands: []string{"pytest -q"}, SuccessfulCommands: []string{"pytest -q"},
+			Claims: []string{"Tests passed."},
+		},
+	}
+	omitted := publishBody(w, info, false)
+	if strings.Contains(omitted, "pytest -q") || !strings.Contains(omitted, "0123456789abcdef") || !strings.Contains(omitted, "intentionally omitted") {
+		t.Fatalf("default publish body leaked or omitted evidence summary incorrectly:\n%s", omitted)
+	}
+	included := publishBody(w, info, true)
+	if !strings.Contains(included, "pytest -q") || strings.Contains(included, "Tests passed.") {
+		t.Fatalf("include-evidence body missing command or leaked claim prose:\n%s", included)
+	}
+	missing := publishBody(w, nil, true)
+	if !strings.Contains(missing, "No readable local evidence artifact") {
+		t.Fatalf("missing evidence was not explicit in publish body:\n%s", missing)
 	}
 }
 
