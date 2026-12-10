@@ -259,6 +259,35 @@ func TestPublishBodySeparatesMultilineEvidenceInvocations(t *testing.T) {
 	}
 }
 
+func TestPublishBodyCountsExactSuccessfulEvidenceCommands(t *testing.T) {
+	state, w, _ := evidenceTestTask(t)
+	calls := []t3.ToolCall{
+		{
+			ID:         "quoted-pass-one",
+			Name:       "bash",
+			Input:      json.RawMessage(`{"command":"pytest -q 'tests/test_one.py  '"}`),
+			OutputText: "1 passed\n[exit code: 0]",
+		},
+		{
+			ID:         "quoted-pass-two",
+			Name:       "bash",
+			Input:      json.RawMessage(`{"command":"pytest -q 'tests/test_one.py   '"}`),
+			OutputText: "1 passed\n[exit code: 0]",
+		},
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: calls}); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := loadPublishEvidence(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := publishBody(w, evidence, true)
+	if !strings.Contains(body, "Successful zero-exit test commands: `2`") {
+		t.Fatalf("publish body undercounted distinct exact commands:\n%s", body)
+	}
+}
+
 func TestTaskPublishRequiresYesAndIssueTask(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "offline-test-token")
 	repo, state := t.TempDir(), t.TempDir()

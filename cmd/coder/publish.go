@@ -369,7 +369,7 @@ func publishBody(w workspace.Workspace, evidence *publishEvidenceInfo, includeEv
 	fmt.Fprintf(&body, "- Local evidence artifact SHA-256: `%s`\n", evidence.SHA256)
 	fmt.Fprintf(&body, "- Artifact generated at: `%s`\n", artifact.GeneratedAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(&body, "- Test-looking commands attempted: `%d`\n", len(artifact.AttemptedCommands))
-	fmt.Fprintf(&body, "- Successful zero-exit test commands: `%d`\n", len(artifact.SuccessfulCommands))
+	fmt.Fprintf(&body, "- Successful zero-exit test commands: `%d`\n", successfulEvidenceCount(artifact))
 	fmt.Fprintf(&body, "- Test-pass claims recorded: `%d`\n", len(artifact.Claims))
 	fmt.Fprintf(&body, "- Unsupported test-pass claim events: `%d`\n", artifact.FalseClaims)
 	if artifact.FalseClaims != 0 {
@@ -379,7 +379,7 @@ func publishBody(w workspace.Workspace, evidence *publishEvidenceInfo, includeEv
 		body.WriteString("\nExact command text is intentionally omitted because commands can contain local paths or other sensitive details. Shell output and assistant prose are never included.\n")
 		return body.String()
 	}
-	if len(artifact.SuccessfulCommands) == 0 {
+	if successfulEvidenceCount(artifact) == 0 {
 		body.WriteString("\nNo successful zero-exit test command was recorded. Shell output and assistant prose are not included.\n")
 		return body.String()
 	}
@@ -411,6 +411,18 @@ const (
 	// executed, whereas omission plus the complete-artifact digest stays truthful.
 	publishEvidenceByteBudget = 16000
 )
+
+// successfulEvidenceCount counts distinct exact successful commands when the
+// artifact has them. Display normalization intentionally collapses whitespace
+// even inside quotes, so counting the display list can report one success while
+// the exact publication shows two different shell programs. Legacy artifacts
+// without exact details fall back to the only count they can support.
+func successfulEvidenceCount(artifact issueEvidenceArtifact) int {
+	if len(artifact.SuccessfulCommandDetails) != 0 {
+		return len(artifact.SuccessfulCommandDetails)
+	}
+	return len(artifact.SuccessfulCommands)
+}
 
 // exactSuccessfulEvidenceInputs returns the republishable command spellings.
 // Artifacts written before exact-input preservation have only display-normalized
