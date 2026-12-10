@@ -29,19 +29,17 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 	if head != base {
 		return "", nil, nil, fmt.Errorf("final HEAD %s does not match base commit %s; evaluation patches must remain uncommitted in the worktree", head, base)
 	}
-	if _, err := gitOutput(ctx, dir, "add", "-N", "."); err != nil {
-		return "", nil, nil, fmt.Errorf("register untracked files: %w", err)
-	}
-
 	artifactRoots, err := virtualenvArtifactRoots(dir)
 	if err != nil {
 		return "", nil, nil, err
 	}
-	allFilesOutput, err := gitOutput(ctx, dir, "diff", "--name-only", "-z", "HEAD", "--")
+	artifactPathspecs, excluded, err := virtualenvArtifactExclusions(ctx, dir, artifactRoots)
 	if err != nil {
-		return "", nil, nil, fmt.Errorf("list unfiltered final diff files: %w", err)
+		return "", nil, nil, err
 	}
-	allFiles := splitNUL(allFilesOutput)
+	if _, err := gitOutput(ctx, dir, "add", "-N", "."); err != nil {
+		return "", nil, nil, fmt.Errorf("register untracked files: %w", err)
+	}
 
 	// Git pathspec exclusions are used instead of deleting the generated
 	// environment. The workspace remains inspectable when --keep-workspaces is
@@ -49,9 +47,7 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 	// container. literal pathspec magic is important because directory names are
 	// model-controlled and may contain fnmatch metacharacters.
 	pathspecs := []string{"."}
-	for _, root := range artifactRoots {
-		pathspecs = append(pathspecs, ":(exclude,literal)"+root)
-	}
+	pathspecs = append(pathspecs, artifactPathspecs...)
 	diffArgs := []string{"-c", "core.fileMode=false", "diff", "--binary", "--full-index", "--no-ext-diff", "HEAD", "--"}
 	diffArgs = append(diffArgs, pathspecs...)
 	patch, err := gitOutput(ctx, dir, diffArgs...)
@@ -65,7 +61,6 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 		return "", nil, nil, fmt.Errorf("list final diff files: %w", err)
 	}
 	files := splitNUL(filesOutput)
-	excluded := excludedArtifactFiles(allFiles, artifactRoots)
 	return patch, files, excluded, nil
 }
 
@@ -98,17 +93,37 @@ func virtualenvArtifactRoots(dir string) ([]string, error) {
 	return roots, nil
 }
 
-func excludedArtifactFiles(files, roots []string) []string {
-	var excluded []string
-	for _, file := range files {
-		for _, root := range roots {
-			if file == root || strings.HasPrefix(file, root+"/") {
-				excluded = append(excluded, file)
-				break
-			}
+// virtualenvArtifactExclusions chooses lossless exclusions for generated
+// environments. A wholly untracked `.venv` directory can be excluded as one
+// recursive directory pathspec. If the directory already contains tracked
+// source files, untracked virtualenv files and legitimate new source files are
+// indistinguishable by path alone; the audit therefore leaves that mixed root
+// intact rather than silently dropping part of the candidate fix. This ordering
+// is deliberate: patch hygiene is best-effort, but losing model-produced source
+// edits would corrupt the benchmark result.
+func virtualenvArtifactExclusions(ctx context.Context, dir string, roots []string) (pathspecs, excluded []string, err error) {
+	for _, root := range roots {
+		literalRoot := ":(literal)" + root
+		untrackedOutput, err := gitOutput(ctx, dir, "ls-files", "--others", "--exclude-standard", "-z", "--", literalRoot)
+		if err != nil {
+			return nil, nil, fmt.Errorf("list untracked virtualenv files under %s: %w", root, err)
 		}
+		untracked := splitNUL(untrackedOutput)
+		if len(untracked) == 0 {
+			continue
+		}
+		trackedOutput, err := gitOutput(ctx, dir, "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", literalRoot)
+		if err != nil {
+			return nil, nil, fmt.Errorf("inspect tracked files under %s: %w", root, err)
+		}
+		if len(splitNUL(trackedOutput)) != 0 {
+			continue
+		}
+		pathspecs = append(pathspecs, ":(exclude,literal)"+root)
+		excluded = append(excluded, untracked...)
 	}
-	return excluded
+	sort.Strings(excluded)
+	return pathspecs, excluded, nil
 }
 
 func splitNUL(s string) []string {

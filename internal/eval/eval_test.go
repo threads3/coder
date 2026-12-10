@@ -1300,6 +1300,21 @@ func TestPrepareGitCheckoutRejectsUnsafeRepoName(t *testing.T) {
 func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 	source, base := createSourceRepo(t)
 	checkout := filepath.Join(t.TempDir(), "checkout")
+	// Make one root-level virtualenv-shaped directory tracked source. A later
+	// generated bin/pip file inside it must be excluded without discarding edits
+	// to the tracked module merely because the directory contains pyvenv.cfg.
+	if err := os.MkdirAll(filepath.Join(source, "venv"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "venv", "pyvenv.cfg"), []byte("home = python\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "venv", "module.py"), []byte("source = False\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, source, "add", "venv/pyvenv.cfg", "venv/module.py")
+	runGitTest(t, source, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "tracked venv source")
+	base = strings.TrimSpace(runGitTest(t, source, "rev-parse", "HEAD"))
 	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, CloneURL: source, ProblemStatement: "x"}
 	if err := prepareGitCheckout(t.Context(), c, checkout, filepath.Join(t.TempDir(), "cache")); err != nil {
 		t.Fatal(err)
@@ -1319,13 +1334,16 @@ func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A source directory merely named venv is not an artifact without the
-	// definitive pyvenv.cfg marker. This protects repositories whose real source
-	// tree contains virtualenv implementation code.
-	if err := os.MkdirAll(filepath.Join(checkout, "venv"), 0o755); err != nil {
+	// The tracked venv-shaped source directory must remain patchable even though
+	// it contains pyvenv.cfg; only newly generated untracked files inside it are
+	// artifact noise.
+	if err := os.WriteFile(filepath.Join(checkout, "venv", "module.py"), []byte("source = True\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(checkout, "venv", "module.py"), []byte("source = True\n"), 0o644); err != nil {
+	if err := os.MkdirAll(filepath.Join(checkout, "venv", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "venv", "bin", "pip"), []byte("generated\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
