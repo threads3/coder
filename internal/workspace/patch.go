@@ -174,6 +174,70 @@ func unsupportedSubmoduleEditsIn(ctx context.Context, dir, prefix string, active
 	return unsupported, nil
 }
 
+// prepareSubmoduleReplacements normalizes unstaged replacements in the private
+// index. While a gitlink remains in the index, Git refuses to look through that
+// path for ordinary replacement files, so a directory substitution that the
+// user did not stage would otherwise export only the gitlink deletion (or even
+// look like a smaller type change) and omit the replacement source. Removing
+// the gitlink only in the ephemeral index lets the normal intent-to-add pass
+// see the replacement as ordinary worktree content; the real index is never
+// changed. Empty directories are left alone because an uninitialized submodule
+// commonly appears that way and empty directories are not representable source.
+func prepareSubmoduleReplacements(ctx context.Context, dir, index string) error {
+	links, err := headGitlinks(ctx, dir)
+	if err != nil {
+		return err
+	}
+	current, err := indexGitlinks(ctx, dir, index)
+	if err != nil {
+		return err
+	}
+	active := map[string]bool{}
+	for _, link := range current {
+		active[link.Path] = true
+	}
+	for _, link := range links {
+		if !active[link.Path] {
+			continue
+		}
+		local, err := filepath.Localize(link.Path)
+		if err != nil {
+			return fmt.Errorf("invalid submodule path %q: %w", link.Path, err)
+		}
+		fullPath := filepath.Join(dir, local)
+		info, err := os.Lstat(fullPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		replacement := false
+		if !info.IsDir() {
+			replacement = true
+		} else if _, err := os.Lstat(filepath.Join(fullPath, ".git")); os.IsNotExist(err) {
+			entries, readErr := os.ReadDir(fullPath)
+			if readErr != nil && !os.IsNotExist(readErr) {
+				return readErr
+			}
+			replacement = readErr == nil && len(entries) != 0
+		} else if err != nil {
+			return err
+		}
+		if !replacement {
+			continue
+		}
+		literal := ":(literal)" + link.Path
+		if _, err := gitIndexedRaw(ctx, dir, index, "rm", "-q", "--cached", "-r", "--ignore-unmatch", "--", literal); err != nil {
+			return fmt.Errorf("stage replacement of submodule %s in private index: %w", link.Path, err)
+		}
+		if _, err := gitIndexedRaw(ctx, dir, index, "add", "-N", "--", literal); err != nil {
+			return fmt.Errorf("register replacement files for submodule %s: %w", link.Path, err)
+		}
+	}
+	return nil
+}
+
 type indexEntry struct {
 	Mode  string
 	OID   string
@@ -368,6 +432,9 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 		}
 		if _, err := gitIndexedRaw(ctx, dir, index, "add", "-N", "."); err != nil {
 			return fmt.Errorf("register untracked files: %w", err)
+		}
+		if err := prepareSubmoduleReplacements(ctx, dir, index); err != nil {
+			return err
 		}
 		unsupported, err := unsupportedSubmoduleEdits(ctx, dir, index)
 		if err != nil {

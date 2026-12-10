@@ -263,19 +263,25 @@ func TestExtractPatchAllowsSubmoduleReplacement(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(checkout, "deps", "child", "replacement.py"), []byte("replacement\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	assertReplacementPatch := func(state string) {
+		patch, files, _, err := ExtractPatch(t.Context(), checkout, base)
+		if err != nil {
+			t.Fatalf("%s replacement extraction: %v", state, err)
+		}
+		if !strings.Contains(patch, "deleted file mode 160000") || !strings.Contains(patch, "replacement.py") {
+			t.Fatalf("%s submodule replacement missing from patch:\n%s", state, patch)
+		}
+		if len(files) == 0 {
+			t.Fatalf("%s submodule replacement produced an empty file list", state)
+		}
+	}
+	// The unstaged form is the important artifact-extraction case: the private
+	// index must be normalized because Git otherwise refuses to descend through
+	// the recorded gitlink and silently omits replacement.py.
+	assertReplacementPatch("unstaged")
 	runPatchGitTest(t, checkout, "rm", "-q", "--cached", "-r", "deps/child")
 	runPatchGitTest(t, checkout, "add", "deps/child/replacement.py")
-
-	patch, files, _, err := ExtractPatch(t.Context(), checkout, base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(patch, "deleted file mode 160000") || !strings.Contains(patch, "replacement.py") {
-		t.Fatalf("submodule replacement missing from patch:\n%s", patch)
-	}
-	if len(files) == 0 {
-		t.Fatal("submodule replacement produced an empty file list")
-	}
+	assertReplacementPatch("staged")
 }
 
 func TestExtractPatchRejectsNewEmbeddedGitlink(t *testing.T) {
