@@ -105,6 +105,17 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 	if !strings.EqualFold(remoteRef.Repository(), issueRef.Repository()) {
 		return fmt.Errorf("origin repository %s does not match issue repository %s", remoteRef.Repository(), issueRef.Repository())
 	}
+	pushURL, err := workspace.PushURL(ctx, w)
+	if err != nil {
+		return err
+	}
+	pushRef, err := codergithub.ParseRepositoryURL(pushURL)
+	if err != nil {
+		return fmt.Errorf("origin push URL cannot be used for GitHub publish: %w", err)
+	}
+	if !strings.EqualFold(pushRef.Repository(), remoteRef.Repository()) {
+		return fmt.Errorf("origin push repository %s does not match fetch repository %s", pushRef.Repository(), remoteRef.Repository())
+	}
 	if branch == "" {
 		branch = defaultPublishBranch(w)
 	}

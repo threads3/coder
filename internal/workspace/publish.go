@@ -48,14 +48,14 @@ func MaterializePatchCommit(ctx context.Context, w Workspace, patch, message str
 		return "", nil, err
 	}
 	worktree := filepath.Join(tmp, "worktree")
-	cleanup = func() error {
+	cleanupWorktree := func() error {
 		_, removeErr := gitOffline(context.Background(), w.Repository, "worktree", "remove", "--force", "--", worktree)
 		return errors.Join(removeErr, os.RemoveAll(tmp))
 	}
 	success := false
 	defer func() {
 		if !success {
-			_ = cleanup()
+			_ = cleanupWorktree()
 		}
 	}()
 	if _, err := gitOffline(ctx, w.Repository, "worktree", "add", "--detach", "--", worktree, w.Base); err != nil {
@@ -68,7 +68,7 @@ func MaterializePatchCommit(ctx context.Context, w Workspace, patch, message str
 	if _, err := git(ctx, worktree, "apply", "--", patchPath); err != nil {
 		return "", nil, fmt.Errorf("apply reviewed patch in publish worktree: %w", err)
 	}
-	if _, err := git(ctx, worktree, "add", "-A", "--", "."); err != nil {
+	if _, err := git(ctx, worktree, "add", "-f", "-A", "--", "."); err != nil {
 		return "", nil, fmt.Errorf("stage reviewed patch in publish worktree: %w", err)
 	}
 	name, nameErr := git(ctx, worktree, "config", "--get", "user.name")
@@ -84,7 +84,7 @@ func MaterializePatchCommit(ctx context.Context, w Workspace, patch, message str
 		return "", nil, err
 	}
 	success = true
-	return commit, cleanup, nil
+	return commit, cleanupWorktree, nil
 }
 
 // OriginURL reads the task repository's origin for repository identity
@@ -102,11 +102,25 @@ func OriginURL(ctx context.Context, w Workspace) (string, error) {
 	return strings.TrimSpace(remote), nil
 }
 
+// PushURL reads the exact URL git push will use. A fetch URL that names the
+// canonical repository does not make a separate pushurl safe, so publish must
+// validate this value independently before offering credentials.
+func PushURL(ctx context.Context, w Workspace) (string, error) {
+	pushURL, err := git(ctx, w.Repository, "config", "--get", "remote.origin.pushurl")
+	if err != nil || strings.TrimSpace(pushURL) == "" {
+		return OriginURL(ctx, w)
+	}
+	return strings.TrimSpace(pushURL), nil
+}
+
 // CommitTree returns the tree object for a commit in the task repository.
 // Publish compares trees rather than commit IDs when recovering an existing
 // remote branch: committer timestamps make re-materialized commits differ even
 // when they encode exactly the same reviewed patch.
 func CommitTree(ctx context.Context, w Workspace, commit string) (string, error) {
+	if !validCommitID(commit) {
+		return "", fmt.Errorf("invalid commit id %q", commit)
+	}
 	tree, err := gitOffline(ctx, w.Repository, "rev-parse", commit+"^{tree}")
 	if err != nil {
 		return "", fmt.Errorf("resolve publish commit tree: %w", err)
@@ -114,19 +128,69 @@ func CommitTree(ctx context.Context, w Workspace, commit string) (string, error)
 	return strings.TrimSpace(tree), nil
 }
 
-// CommitMessage returns the complete commit message. Recovery compares it in
-// addition to the tree so an unrelated branch cannot be adopted merely by
-// copying the same source content into a differently labeled commit.
+// CommitMessage returns the byte-exact commit message. `git show --format=%B`
+// is display output and appends formatting newlines, which would make two
+// otherwise identical generated commits compare unequal after timestamps make
+// their IDs differ. Reading the commit object preserves the reviewed message
+// exactly instead of comparing presentation text.
 func CommitMessage(ctx context.Context, w Workspace, commit string) (string, error) {
-	message, err := gitOffline(ctx, w.Repository, "show", "-s", "--format=%B", commit)
-	if err != nil {
-		return "", fmt.Errorf("read publish commit message: %w", err)
+	if !validCommitID(commit) {
+		return "", fmt.Errorf("invalid commit id %q", commit)
 	}
-	return message, nil
+	raw, err := runGit(ctx, w.Repository, true, "cat-file", "commit", commit)
+	if err != nil {
+		return "", fmt.Errorf("read publish commit object: %w", err)
+	}
+	_, message, found := strings.Cut(raw, "\n\n")
+	if !found {
+		return "", errors.New("publish commit object is missing its header/message separator")
+	}
+	// Git canonicalizes commit objects to end in one newline even when the
+	// `-m` input does not. Publish messages are generated in that canonical
+	// input form, so remove the storage terminator without hiding any further
+	// intentional blank lines.
+	return strings.TrimSuffix(message, "\n"), nil
+}
+
+func validCommitID(commit string) bool {
+	if len(commit) != 40 && len(commit) != 64 {
+		return false
+	}
+	for _, r := range commit {
+		if r >= '0' && r <= '9' || r >= 'a' && r <= 'f' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// githubCredentialHelperScript answers only canonical github.com HTTPS
+// credential requests. Git may rewrite even a canonical configured URL through
+// url.insteadOf or remote.pushurl before asking for credentials; echoing the
+// token unconditionally would turn those rewrite features into a token
+// exfiltration path. Returning no credentials is fail-closed: the push fails
+// instead of authenticating an unexpected host with a GitHub token.
+func githubCredentialHelperScript() string {
+	return `#!/bin/sh
+protocol=
+host=
+while IFS='=' read -r key value; do
+  case "$key" in
+    protocol) protocol=$value ;;
+    host) host=$value ;;
+  esac
+done
+if [ "$protocol" = https ] && [ "$host" = github.com ]; then
+  printf '%s\n' 'username=x-access-token'
+  printf '%s\n' "password=$CODER_GITHUB_TOKEN"
+fi
+`
 }
 
 // PushCommit pushes exactly one already-materialized commit to a new remote
-// branch. It is intentionally non-forced. HTTPS authentication uses a temporary
+// branch. Its conditional lease permits creation only and never overwrites an
+// existing ref. HTTPS authentication uses a temporary
 // credential helper that reads the token from this process's environment; the
 // helper file contains no secret and the token never appears in argv, task
 // records, patch metadata, or the PR body.
@@ -134,13 +198,13 @@ func PushCommit(ctx context.Context, w Workspace, branch, commit, token string) 
 	if err := ValidatePublishBranch(ctx, w.Repository, branch); err != nil {
 		return err
 	}
-	if strings.TrimSpace(commit) != commit || len(commit) < 40 {
+	if !validCommitID(commit) {
 		return fmt.Errorf("invalid publish commit %q", commit)
 	}
 	if _, err := gitOffline(ctx, w.Repository, "cat-file", "-e", commit+"^{commit}"); err != nil {
 		return fmt.Errorf("publish commit is not present in the task repository: %w", err)
 	}
-	remote, err := OriginURL(ctx, w)
+	remote, err := PushURL(ctx, w)
 	if err != nil {
 		return err
 	}
@@ -155,7 +219,7 @@ func PushCommit(ctx context.Context, w Workspace, branch, commit, token string) 
 			return err
 		}
 		helperPath := helper.Name()
-		script := "#!/bin/sh\nprintf '%s\\n' 'username=x-access-token'\nprintf '%s\\n' \"password=$CODER_GITHUB_TOKEN\"\n"
+		script := githubCredentialHelperScript()
 		_, writeErr := helper.WriteString(script)
 		closeErr := helper.Close()
 		if err := errors.Join(writeErr, closeErr); err != nil {
@@ -172,7 +236,12 @@ func PushCommit(ctx context.Context, w Workspace, branch, commit, token string) 
 		args = append(args, "-c", "credential.helper=", "-c", "credential.helper="+helperPath)
 		env = append(env, "CODER_GITHUB_TOKEN="+token)
 	}
-	args = append(args, "push", "--", "origin", commit+":refs/heads/"+branch)
+	// The lease with an empty expected value means "create only": it wins the
+	// race with another writer who creates the branch after our API lookup, but
+	// it never overwrites an existing ref. --no-follow-tags likewise keeps the
+	// publication surface exactly one branch even when the operator enables
+	// push.followTags globally.
+	args = append(args, "push", "--no-follow-tags", "--force-with-lease=refs/heads/"+branch+":", "--", "origin", commit+":refs/heads/"+branch)
 	if _, err := runGitEnv(ctx, w.Repository, false, env, args...); err != nil {
 		return fmt.Errorf("push publish branch: %w", err)
 	}

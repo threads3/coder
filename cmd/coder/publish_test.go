@@ -166,6 +166,7 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 }
 
 func TestTaskPublishRequiresYesAndIssueTask(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "offline-test-token")
 	repo, state := t.TempDir(), t.TempDir()
 	t.Setenv("CODER_HOME", state)
 	gitTest(t, repo, "init", "-q")
@@ -188,6 +189,20 @@ func TestTaskPublishRequiresYesAndIssueTask(t *testing.T) {
 	stderr.Reset()
 	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes"}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "created from a GitHub issue") {
 		t.Fatalf("non-issue publish exit=%d stderr=%s", code, &stderr)
+	}
+
+	w.IssueURL = "https://github.com/acme/project/issues/7"
+	w.IssueRepository = "acme/project"
+	w.IssueNumber = 7
+	w.IssueTitle = "Fix sample"
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "remote", "add", "origin", "https://github.com/acme/project")
+	gitTest(t, repo, "config", "remote.origin.pushurl", "https://evil.example/acme/project")
+	stderr.Reset()
+	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes"}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "push URL") {
+		t.Fatalf("unsafe push URL exit=%d stderr=%s", code, &stderr)
 	}
 }
 
@@ -239,6 +254,11 @@ func TestTaskPublishAdoptsInterruptedSamePatchBranch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Force the interrupted attempt and retry onto different committer times.
+	// Git timestamps have second precision; otherwise fast tests can accidentally
+	// produce the same commit ID and skip the tree/message recovery comparison
+	// that real cross-process retries exercise.
+	t.Setenv("GIT_COMMITTER_DATE", "1700000000 +0000")
 	interruptedCommit, cleanup, err := workspace.MaterializePatchCommit(t.Context(), w, string(patch), publishCommitMessage(w))
 	if err != nil {
 		t.Fatal(err)
@@ -278,6 +298,7 @@ func TestTaskPublishAdoptsInterruptedSamePatchBranch(t *testing.T) {
 		return codergithub.Client{BaseURL: server.URL, Token: "offline-test-token"}
 	}
 
+	t.Setenv("GIT_COMMITTER_DATE", "1700000100 +0000")
 	var stdout, stderr bytes.Buffer
 	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("recovery publish exit=%d stderr=%s", code, &stderr)
