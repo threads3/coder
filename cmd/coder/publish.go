@@ -1,0 +1,300 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	codergithub "github.com/threads3/coder/internal/github"
+	"github.com/threads3/coder/internal/workspace"
+)
+
+// publishGitHubClient is a test seam for the same reason as fetchGitHubIssue:
+// CLI tests must prove request shape and idempotence without using a real
+// token or contacting GitHub. Production still reads only GITHUB_TOKEN/GH_TOKEN.
+var publishGitHubClient = codergithub.ClientFromEnv
+
+type publishOutput struct {
+	TaskID        string    `json:"task_id"`
+	PullRequest   string    `json:"pull_request"`
+	Branch        string    `json:"branch"`
+	Commit        string    `json:"commit"`
+	Base          string    `json:"base"`
+	Issue         string    `json:"issue"`
+	Draft         bool      `json:"draft"`
+	PublishedAt   time.Time `json:"published_at"`
+	AlreadyExists bool      `json:"already_exists,omitempty"`
+}
+
+func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: coder task publish <task-id> --yes [--branch=<name>] [--draft]")
+	}
+	id := args[0]
+	var yes, draft bool
+	var branch string
+	for _, arg := range args[1:] {
+		switch {
+		case arg == "--yes":
+			yes = true
+		case arg == "--draft":
+			draft = true
+		case arg == "--branch":
+			return errors.New("--branch requires a value; use --branch=<name>")
+		case strings.HasPrefix(arg, "--branch="):
+			branch = strings.TrimPrefix(arg, "--branch=")
+		default:
+			return fmt.Errorf("unknown publish flag %q", arg)
+		}
+	}
+	if !yes {
+		return errors.New("publish writes a branch and pull request to GitHub; rerun with --yes after reviewing the patch")
+	}
+	state, err := workspace.StateDir()
+	if err != nil {
+		return err
+	}
+	unlock, err := workspace.Lock(ctx, state, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	w, err := workspace.Open(ctx, state, id)
+	if err != nil {
+		return err
+	}
+	if w.PublishedURL != "" {
+		return writePublishOutput(stdout, publishOutput{
+			TaskID: w.ID, PullRequest: w.PublishedURL, Branch: w.PublishedBranch,
+			Commit: w.PublishedCommit, Issue: w.IssueURL, PublishedAt: w.PublishedAt,
+			AlreadyExists: true,
+		})
+	}
+	if w.IssueURL == "" || w.IssueNumber == 0 || w.IssueRepository == "" {
+		return errors.New("task publish requires a task created from a GitHub issue")
+	}
+	if w.InPlace {
+		return errors.New("task publish requires an isolated task worktree")
+	}
+	issueRef, err := codergithub.ParseIssueURL(w.IssueURL)
+	if err != nil {
+		return fmt.Errorf("task issue metadata is not a canonical GitHub issue URL: %w", err)
+	}
+	if !strings.EqualFold(issueRef.Repository(), w.IssueRepository) {
+		return errors.New("task issue metadata is internally inconsistent; refusing to publish")
+	}
+	client := publishGitHubClient()
+	if client.Token == "" {
+		return errors.New("task publish requires GITHUB_TOKEN or GH_TOKEN with push and pull-request permission")
+	}
+	remote, err := workspace.OriginURL(ctx, w)
+	if err != nil {
+		return err
+	}
+	remoteRef, err := codergithub.ParseRepositoryURL(remote)
+	if err != nil {
+		return fmt.Errorf("task repository origin cannot be used for GitHub publish: %w", err)
+	}
+	if !strings.EqualFold(remoteRef.Repository(), issueRef.Repository()) {
+		return fmt.Errorf("origin repository %s does not match issue repository %s", remoteRef.Repository(), issueRef.Repository())
+	}
+	pushURL, err := workspace.PushURL(ctx, w)
+	if err != nil {
+		return err
+	}
+	pushRef, err := codergithub.ParseRepositoryURL(pushURL)
+	if err != nil {
+		return fmt.Errorf("origin push URL cannot be used for GitHub publish: %w", err)
+	}
+	if !strings.EqualFold(pushRef.Repository(), remoteRef.Repository()) {
+		return fmt.Errorf("origin push repository %s does not match fetch repository %s", pushRef.Repository(), remoteRef.Repository())
+	}
+	if branch == "" {
+		branch = defaultPublishBranch(w)
+	}
+	if err := workspace.ValidatePublishBranch(ctx, w.Repository, branch); err != nil {
+		return err
+	}
+
+	artifact, err := workspace.WritePatchArtifact(ctx, state, w)
+	if err != nil {
+		return fmt.Errorf("refresh reviewed patch artifact: %w", err)
+	}
+	if artifact.Empty {
+		return errors.New("task publish requires a non-empty patch")
+	}
+	patch, err := os.ReadFile(artifact.Path)
+	if err != nil {
+		return err
+	}
+	repo, err := client.GetRepository(ctx, remoteRef)
+	if err != nil {
+		return fmt.Errorf("read GitHub repository metadata: %w", err)
+	}
+	message := publishCommitMessage(w)
+	commit, cleanup, err := workspace.MaterializePatchCommit(ctx, w, string(patch), message)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	// Query before writing. This is both collision protection and crash-safe
+	// idempotence. Commit timestamps make bit-identical patches materialize as
+	// different commit IDs across attempts, so adoption compares the immutable
+	// tree of the existing remote commit with the tree of the freshly reviewed
+	// patch. Equal trees and messages prove the same reviewed commit content
+	// without force-pushing, while still allowing timestamps to differ.
+	candidateTree, err := workspace.CommitTree(ctx, w, commit)
+	if err != nil {
+		return err
+	}
+	branchSHA, branchExists, err := client.BranchHead(ctx, remoteRef, branch)
+	if err != nil {
+		return fmt.Errorf("check remote publish branch: %w", err)
+	}
+	adoptIfSamePatch := func() error {
+		if strings.EqualFold(branchSHA, commit) {
+			return nil
+		}
+		remoteTree, err := workspace.CommitTree(ctx, w, branchSHA)
+		if err != nil {
+			return fmt.Errorf("existing remote branch commit %s is not available locally for tree comparison: %w", branchSHA, err)
+		}
+		remoteMessage, err := workspace.CommitMessage(ctx, w, branchSHA)
+		if err != nil {
+			return fmt.Errorf("existing remote branch commit %s is not available locally for message comparison: %w", branchSHA, err)
+		}
+		if remoteTree != candidateTree || remoteMessage != message {
+			return fmt.Errorf("remote branch %s already exists with different content at commit %s; choose another --branch", branch, branchSHA)
+		}
+		commit = branchSHA
+		return nil
+	}
+	pr, found, err := client.FindOpenPullRequest(ctx, remoteRef, branch)
+	if err != nil {
+		return fmt.Errorf("check existing pull requests for publish branch: %w", err)
+	}
+	alreadyPublished := false
+	if found {
+		if !branchExists {
+			return fmt.Errorf("open pull request exists for %s but the remote branch was not found", branch)
+		}
+		if err := adoptIfSamePatch(); err != nil {
+			return err
+		}
+		alreadyPublished = true
+	} else {
+		if branchExists {
+			if err := adoptIfSamePatch(); err != nil {
+				return err
+			}
+		} else if err := workspace.PushCommit(ctx, w, branch, commit, client.Token); err != nil {
+			return err
+		}
+		pr, err = client.CreatePullRequest(ctx, remoteRef, codergithub.PullRequestInput{
+			Title: publishTitle(w),
+			Head:  branch,
+			Base:  repo.DefaultBranch,
+			Body:  publishBody(w),
+			Draft: draft,
+		})
+		if err != nil {
+			// A network failure after GitHub created the PR is indistinguishable
+			// from a failed creation. Reconciliation by the exact head commit is
+			// safe because branch names are unique to this task unless the user
+			// deliberately supplied a colliding branch, which the check above
+			// already rejected before push.
+			if existing, foundExisting, lookupErr := client.FindOpenPullRequest(ctx, remoteRef, branch); lookupErr == nil && foundExisting &&
+				(existing.HeadSHA == "" || strings.EqualFold(existing.HeadSHA, commit)) {
+				pr = existing
+			} else {
+				return fmt.Errorf("create GitHub pull request: %w", err)
+			}
+		}
+	}
+	publishedAt := time.Now().UTC()
+	w.PublishedURL = pr.HTMLURL
+	w.PublishedBranch = branch
+	w.PublishedCommit = commit
+	w.PublishedAt = publishedAt
+	if err := w.Save(state); err != nil {
+		return fmt.Errorf("record publication metadata after creating pull request: %w", err)
+	}
+	return writePublishOutput(stdout, publishOutput{
+		TaskID: w.ID, PullRequest: pr.HTMLURL, Branch: branch, Commit: commit,
+		Base: repo.DefaultBranch, Issue: w.IssueURL, Draft: draft, PublishedAt: publishedAt,
+		AlreadyExists: alreadyPublished,
+	})
+}
+
+func writePublishOutput(stdout io.Writer, out publishOutput) error {
+	return json.NewEncoder(stdout).Encode(out)
+}
+
+// defaultPublishBranch derives a unique but safe ref from public issue
+// metadata. The issue title is untrusted input, so only ASCII alphanumerics
+// survive; everything else becomes a separator. The task suffix prevents two
+// attempts at the same issue from colliding without making the branch opaque.
+func defaultPublishBranch(w workspace.Workspace) string {
+	var slug strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(w.IssueTitle) {
+		valid := r >= 'a' && r <= 'z' || r >= '0' && r <= '9'
+		if valid {
+			slug.WriteRune(r)
+			lastDash = false
+		} else if !lastDash && slug.Len() != 0 {
+			slug.WriteByte('-')
+			lastDash = true
+		}
+		if slug.Len() >= 36 {
+			break
+		}
+	}
+	text := strings.Trim(slug.String(), "-")
+	if text == "" {
+		text = "fix"
+	}
+	suffix := strings.TrimPrefix(w.ID, "task-")
+	return fmt.Sprintf("coder/issue-%d-%s-%s", w.IssueNumber, text, suffix)
+}
+
+// publishTitle is generated rather than copied wholesale because issue titles
+// may contain newlines or excessive length. Truncation is rune-safe and never
+// splits a UTF-8 sequence.
+func publishTitle(w workspace.Workspace) string {
+	title := singleLine(w.IssueTitle)
+	if title == "" {
+		return fmt.Sprintf("Fix issue #%d", w.IssueNumber)
+	}
+	return truncateRunes(fmt.Sprintf("Fix #%d: %s", w.IssueNumber, title), 120)
+}
+
+func publishCommitMessage(w workspace.Workspace) string {
+	return fmt.Sprintf("%s\n\nRefs %s\n\nGenerated by coder task %s after explicit human review.", publishTitle(w), w.IssueURL, w.ID)
+}
+
+func publishBody(w workspace.Workspace) string {
+	return fmt.Sprintf("## Summary\n\n- Implements %s\n\nGenerated by coder from task `%s` after explicit human review of the patch artifact. Review validation evidence before merging.\n", w.IssueURL, w.ID)
+}
+
+func singleLine(text string) string {
+	return strings.Join(strings.FieldsFunc(text, func(r rune) bool {
+		return unicode.IsControl(r)
+	}), " ")
+}
+
+func truncateRunes(text string, limit int) string {
+	if utf8.RuneCountInString(text) <= limit {
+		return text
+	}
+	runes := []rune(text)
+	return string(runes[:limit-1]) + "…"
+}

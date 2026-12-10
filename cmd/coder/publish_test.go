@@ -1,0 +1,316 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	codergithub "github.com/threads3/coder/internal/github"
+	"github.com/threads3/coder/internal/workspace"
+)
+
+func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	remote := filepath.Join(root, "remote.git")
+	repo := filepath.Join(root, "repo")
+	state := t.TempDir()
+	t.Setenv("CODER_HOME", state)
+
+	gitTest(t, root, "init", "-q", "-b", "main", seed)
+	if err := os.WriteFile(filepath.Join(seed, "sample.txt"), []byte("broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, seed, "add", "sample.txt")
+	gitTest(t, seed, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	gitTest(t, root, "init", "-q", "--bare", remote)
+	gitTest(t, root, "--git-dir", remote, "symbolic-ref", "HEAD", "refs/heads/main")
+	gitTest(t, seed, "push", "-q", remote, "main:main")
+	gitTest(t, root, "clone", "-q", remote, repo)
+	gitTest(t, repo, "remote", "set-url", "origin", "https://github.com/acme/project")
+	// The API and remote identity remain canonical github.com, while transport
+	// is rewritten to the local bare repository. This exercises the real push
+	// path offline instead of mocking away Git behavior.
+	fileRemote := (&url.URL{Scheme: "file", Path: remote}).String()
+	gitTest(t, repo, "config", "url."+fileRemote+".insteadOf", "https://github.com/acme/project")
+	gitTest(t, repo, "config", "user.name", "Coder Test")
+	gitTest(t, repo, "config", "user.email", "coder@test.invalid")
+
+	w, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Thread = w.ID
+	w.IssueURL = "https://github.com/acme/project/issues/7"
+	w.IssueRepository = "acme/project"
+	w.IssueNumber = 7
+	w.IssueTitle = "Fix sample"
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.Path, "sample.txt"), []byte("fixed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	venv := filepath.Join(w.Path, ".venv")
+	if err := os.MkdirAll(venv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = python\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(venv, "generated.py"), []byte("generated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var posts atomic.Int32
+	var payload map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/project":
+			_ = json.NewEncoder(rw).Encode(map[string]any{"default_branch": "main", "html_url": "https://github.com/acme/project"})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/project/pulls":
+			_ = json.NewEncoder(rw).Encode([]map[string]any{})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/project/git/ref/heads/"):
+			rw.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(rw).Encode(map[string]string{"message": "not found"})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/project/pulls":
+			posts.Add(1)
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(rw, err.Error(), http.StatusBadRequest)
+				return
+			}
+			rw.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(rw).Encode(map[string]any{
+				"number": 33, "html_url": "https://github.com/acme/project/pull/33",
+				"head": map[string]string{"sha": "0000000000000000000000000000000000000000"},
+			})
+		default:
+			http.NotFound(rw, r)
+		}
+	}))
+	defer server.Close()
+	oldClient := publishGitHubClient
+	defer func() { publishGitHubClient = oldClient }()
+	publishGitHubClient = func() codergithub.Client {
+		return codergithub.Client{BaseURL: server.URL, Token: "offline-test-token"}
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--draft"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("publish exit=%d stderr=%s", code, &stderr)
+	}
+	var out publishOutput
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &out); err != nil {
+		t.Fatalf("publish output %q: %v", &stdout, err)
+	}
+	if out.PullRequest != "https://github.com/acme/project/pull/33" || out.Commit == "" || out.Branch == "" || out.Base != "main" || !out.Draft {
+		t.Fatalf("unexpected publish output %+v", out)
+	}
+	if payload["head"] != out.Branch || payload["base"] != "main" || payload["draft"] != true {
+		t.Fatalf("pull request payload %+v", payload)
+	}
+	if strings.Contains(payload["body"].(string), "offline-test-token") || strings.Contains(payload["title"].(string), "offline-test-token") {
+		t.Fatalf("token leaked into pull request payload %+v", payload)
+	}
+	remoteCommit := gitTest(t, root, "--git-dir", remote, "rev-parse", "refs/heads/"+out.Branch)
+	if remoteCommit != out.Commit {
+		t.Fatalf("remote branch commit %s, want %s", remoteCommit, out.Commit)
+	}
+	if got := gitTest(t, root, "--git-dir", remote, "show", out.Commit+":sample.txt"); got != "fixed" {
+		t.Fatalf("published sample.txt %q", got)
+	}
+	tree := gitTest(t, root, "--git-dir", remote, "ls-tree", "-r", "--name-only", out.Commit)
+	if strings.Contains(tree, ".venv") || strings.Contains(tree, "generated.py") {
+		t.Fatalf("hygiene-excluded virtualenv entered published commit:\n%s", tree)
+	}
+	if got := gitTest(t, w.Path, "rev-parse", "HEAD"); got != w.Base {
+		t.Fatalf("publish moved task HEAD to %s", got)
+	}
+	status := gitTest(t, w.Path, "status", "--porcelain=v1", "--untracked-files=all")
+	if !strings.HasPrefix(status, "M sample.txt") || !strings.Contains(status, "?? .venv/generated.py") {
+		t.Fatalf("publish mutated original task worktree state:\n%s", status)
+	}
+	raw, err := os.ReadFile(filepath.Join(state, "tasks", w.ID, "workspace.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record workspace.Workspace
+	if err := json.Unmarshal(raw, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.PublishedURL != out.PullRequest || record.PublishedBranch != out.Branch || record.PublishedCommit != out.Commit || record.PublishedAt.IsZero() {
+		t.Fatalf("publication metadata missing: %s", raw)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repeat publish exit=%d stderr=%s", code, &stderr)
+	}
+	var repeat publishOutput
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &repeat); err != nil || !repeat.AlreadyExists || repeat.PullRequest != out.PullRequest {
+		t.Fatalf("repeat publish output %q error=%v", &stdout, err)
+	}
+	if posts.Load() != 1 {
+		t.Fatalf("repeat publish created another PR, posts=%d", posts.Load())
+	}
+}
+
+func TestTaskPublishRequiresYesAndIssueTask(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "offline-test-token")
+	repo, state := t.TempDir(), t.TempDir()
+	t.Setenv("CODER_HOME", state)
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "commit", "-qm", "fixture")
+	w, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"task", "publish", w.ID}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "--yes") {
+		t.Fatalf("missing --yes exit=%d stderr=%s", code, &stderr)
+	}
+	stderr.Reset()
+	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes"}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "created from a GitHub issue") {
+		t.Fatalf("non-issue publish exit=%d stderr=%s", code, &stderr)
+	}
+
+	w.IssueURL = "https://github.com/acme/project/issues/7"
+	w.IssueRepository = "acme/project"
+	w.IssueNumber = 7
+	w.IssueTitle = "Fix sample"
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "remote", "add", "origin", "https://github.com/acme/project")
+	gitTest(t, repo, "config", "remote.origin.pushurl", "https://evil.example/acme/project")
+	stderr.Reset()
+	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes"}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "push URL") {
+		t.Fatalf("unsafe push URL exit=%d stderr=%s", code, &stderr)
+	}
+}
+
+func TestTaskPublishAdoptsInterruptedSamePatchBranch(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	remote := filepath.Join(root, "remote.git")
+	repo := filepath.Join(root, "repo")
+	state := t.TempDir()
+	t.Setenv("CODER_HOME", state)
+
+	gitTest(t, root, "init", "-q", "-b", "main", seed)
+	if err := os.WriteFile(filepath.Join(seed, "sample.txt"), []byte("broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, seed, "add", "sample.txt")
+	gitTest(t, seed, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	gitTest(t, root, "init", "-q", "--bare", remote)
+	gitTest(t, root, "--git-dir", remote, "symbolic-ref", "HEAD", "refs/heads/main")
+	gitTest(t, seed, "push", "-q", remote, "main:main")
+	gitTest(t, root, "clone", "-q", remote, repo)
+	gitTest(t, repo, "remote", "set-url", "origin", "https://github.com/acme/project")
+	fileRemote := (&url.URL{Scheme: "file", Path: remote}).String()
+	gitTest(t, repo, "config", "url."+fileRemote+".insteadOf", "https://github.com/acme/project")
+	gitTest(t, repo, "config", "user.name", "Coder Test")
+	gitTest(t, repo, "config", "user.email", "coder@test.invalid")
+
+	w, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Thread = w.ID
+	w.IssueURL = "https://github.com/acme/project/issues/7"
+	w.IssueRepository = "acme/project"
+	w.IssueNumber = 7
+	w.IssueTitle = "Fix sample"
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.Path, "sample.txt"), []byte("fixed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	branch := defaultPublishBranch(w)
+	artifact, err := workspace.WritePatchArtifact(t.Context(), state, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch, err := os.ReadFile(artifact.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Force the interrupted attempt and retry onto different committer times.
+	// Git timestamps have second precision; otherwise fast tests can accidentally
+	// produce the same commit ID and skip the tree/message recovery comparison
+	// that real cross-process retries exercise.
+	t.Setenv("GIT_COMMITTER_DATE", "1700000000 +0000")
+	interruptedCommit, cleanup, err := workspace.MaterializePatchCommit(t.Context(), w, string(patch), publishCommitMessage(w))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := workspace.PushCommit(t.Context(), w, branch, interruptedCommit, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/project":
+			_ = json.NewEncoder(rw).Encode(map[string]any{"default_branch": "main"})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/project/pulls":
+			_ = json.NewEncoder(rw).Encode([]map[string]any{})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/project/git/ref/heads/"):
+			_ = json.NewEncoder(rw).Encode(map[string]any{"object": map[string]string{"sha": interruptedCommit}})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/project/pulls":
+			posts.Add(1)
+			rw.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(rw).Encode(map[string]any{
+				"number": 34, "html_url": "https://github.com/acme/project/pull/34",
+				"head": map[string]string{"sha": interruptedCommit},
+			})
+		default:
+			http.NotFound(rw, r)
+		}
+	}))
+	defer server.Close()
+	oldClient := publishGitHubClient
+	defer func() { publishGitHubClient = oldClient }()
+	publishGitHubClient = func() codergithub.Client {
+		return codergithub.Client{BaseURL: server.URL, Token: "offline-test-token"}
+	}
+
+	t.Setenv("GIT_COMMITTER_DATE", "1700000100 +0000")
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("recovery publish exit=%d stderr=%s", code, &stderr)
+	}
+	var out publishOutput
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &out); err != nil {
+		t.Fatalf("recovery publish output %q: %v", &stdout, err)
+	}
+	if out.Commit != interruptedCommit || out.PullRequest != "https://github.com/acme/project/pull/34" || posts.Load() != 1 {
+		t.Fatalf("recovery publish did not adopt interrupted commit: %+v posts=%d", out, posts.Load())
+	}
+	if got := gitTest(t, root, "--git-dir", remote, "rev-parse", "refs/heads/"+branch); got != interruptedCommit {
+		t.Fatalf("remote branch moved during recovery: %s", got)
+	}
+}
