@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -170,6 +172,133 @@ func TestExploreSubAgentIsRegisteredReadOnly(t *testing.T) {
 		if names[unwanted] {
 			t.Errorf("explore exposes unsafe or out-of-scope tool %s in %v", unwanted, names)
 		}
+	}
+}
+
+// TestNetworkedGitInspectionReadsNonTempRepositoryMetadata reproduces the
+// default-product topology that matters outside benchmark temporary
+// directories: the user's original repository lives somewhere such as their
+// home directory, while coder edits a linked worktree. Networked sandboxes
+// deliberately restrict host reads, so fixed-argv git inspection needs an
+// explicit grant for that repository's common metadata directory. The grant
+// must not depend on the repository happening to live under /tmp.
+func TestNetworkedGitInspectionReadsNonTempRepositoryMetadata(t *testing.T) {
+	if runtime.GOOS != "linux" || !sandbox.Default().Available() {
+		t.Skip("linux sandbox unavailable")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+
+	// /var/tmp is intentionally outside /tmp: using t.TempDir for the source
+	// repository would accidentally satisfy the old benchmark-only special
+	// case and fail to reproduce the linked-worktree failure seen for normal
+	// repositories under a user's home directory.
+	source, err := os.MkdirTemp("/var/tmp", "coder-git-source-")
+	if err != nil {
+		t.Skipf("/var/tmp is not writable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(source) })
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = source
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %s: %v", args, out, err)
+		}
+		return string(out)
+	}
+	runGit("init", "-q")
+	runGit("config", "user.email", "coder-test@example.com")
+	runGit("config", "user.name", "coder test")
+	if err := os.WriteFile(filepath.Join(source, "tracked.txt"), []byte("tracked\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "tracked.txt")
+	runGit("commit", "-qm", "initial")
+
+	worktree := filepath.Join(t.TempDir(), "worktree")
+	runGit("worktree", "add", "-q", "-b", "coder-test", worktree, "HEAD")
+	common := strings.TrimSpace(runGit("-C", worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+	if !strings.HasPrefix(common, source) {
+		t.Fatalf("test setup did not create linked metadata outside the worktree: %q", common)
+	}
+
+	toolTexts := func(req modelRequest) []string {
+		var out []string
+		for _, message := range req.Messages {
+			if message.Role != "tool" {
+				continue
+			}
+			var text string
+			if err := json.Unmarshal(message.Content, &text); err == nil {
+				out = append(out, text)
+			}
+		}
+		return out
+	}
+
+	var requests atomic.Int32
+	var sawBranch, shellDenied atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req modelRequest
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid fixture request")
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch requests.Add(1) {
+		case 1:
+			// The metadata grant belongs only to fixed-argv repository
+			// inspection. Arbitrary shell commands must remain unable to read
+			// the source repository metadata directly, because shell is the
+			// much broader prompt-injection and exfiltration surface.
+			args, _ := json.Marshal(map[string]string{"command": "cat " + common + "/config"})
+			sseTool(w, "probe-shell", "bash", string(args))
+		case 2:
+			texts := toolTexts(req)
+			if len(texts) == 0 {
+				t.Error("bash probe result missing")
+			} else {
+				shellDenied.Store(!strings.Contains(texts[len(texts)-1], "repositoryformatversion"))
+			}
+			sseTool(w, "inspect-git", "git_status", `{}`)
+		case 3:
+			texts := toolTexts(req)
+			for _, text := range texts {
+				if strings.Contains(text, "## coder-test") {
+					sawBranch.Store(true)
+				}
+			}
+			if !sawBranch.Load() {
+				t.Errorf("git_status failed in networked linked worktree: %#v", texts)
+			}
+			sseReply(w, map[string]any{"content": "done"}, "stop")
+		default:
+			t.Error("unexpected extra model request")
+			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	session, err := Open(Config{
+		Workdir: worktree, ConfigDir: t.TempDir(), Model: "openai:initial",
+		ApprovalMode: "auto", GitCommonDir: common, SandboxNetwork: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	result, err := session.Run(t.Context(), "linked-worktree", "Inspect git status", func(Event) error { return nil })
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if requests.Load() != 3 || !sawBranch.Load() || !shellDenied.Load() {
+		t.Fatalf("requests=%d sawBranch=%v shellDenied=%v", requests.Load(), sawBranch.Load(), shellDenied.Load())
 	}
 }
 

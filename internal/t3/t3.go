@@ -8,7 +8,6 @@ import (
 	"math"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -301,7 +300,16 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 	// permissions explicitly so rebuilding the agent cannot silently drop the
 	// safety filesystem rules when append allocates a new backing array.
 	coding.DeepOptions = deepOptions
-	if runtime.GOOS == "linux" && isWithin("/tmp", cfg.GitCommonDir) && !isWithin(env.Workdir, cfg.GitCommonDir) {
+	// A linked worktree keeps only a .git pointer inside the workspace; its
+	// object database and refs live in the source repository's common metadata
+	// directory. Fixed-argv git inspection is already intended to expose this
+	// repository's status/diff/log, and the decorator below adds the metadata
+	// root only to those git invocations rather than to arbitrary shell
+	// commands. The source repository's location therefore must not matter:
+	// restricting the grant to benchmark-style repositories under /tmp makes
+	// ordinary repositories under the user's home fail in exactly the same
+	// read-restricted networked sandbox.
+	if cfg.GitCommonDir != "" && !isWithin(env.Workdir, cfg.GitCommonDir) {
 		env.Sandbox.Impl = gitMetadataSandbox{Sandbox: env.Sandbox.ImplOrDefault(), path: cfg.GitCommonDir}
 	}
 	a, err := code.NewWithEnvironment(m, env, coding)
