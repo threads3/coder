@@ -360,7 +360,7 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 		if bashCommandSucceeded(call) && runnerOutputProvesTests(runner, call.OutputText) {
 			evidence.SuccessfulCommands = append(evidence.SuccessfulCommands, command)
 			evidence.SuccessfulCommandDetails = append(evidence.SuccessfulCommandDetails, TestCommandEvidence{Display: command, Input: input.Command})
-		} else if bashCommandFailed(call) {
+		} else if bashCommandFailed(call) || runnerOutputProvesFailure(runner, call.OutputText) {
 			evidence.FailedCommands = append(evidence.FailedCommands, command)
 		}
 	}
@@ -712,6 +712,30 @@ func runnerOutputProvesTests(runner testRunnerKind, output string) bool {
 	ok := djangoTestsOKPattern.FindStringIndex(tail)
 	failed := djangoTestsFailedPattern.FindStringIndex(tail)
 	return ok != nil && (failed == nil || ok[0] < failed[0])
+}
+
+// runnerOutputProvesFailure recognizes self-authenticating failure output for
+// runners whose output may be filtered through a pipe. In that pipeline shape
+// the shell status belongs to tail/head/grep rather than the test runner, so a
+// zero status cannot erase a visible terminal unittest FAILED summary. Generic
+// runners have no comparable output contract and rely on the process status.
+func runnerOutputProvesFailure(runner testRunnerKind, output string) bool {
+	if runner != testRunnerDjango {
+		return false
+	}
+	matches := djangoRanTestsPattern.FindAllStringSubmatchIndex(output, -1)
+	if len(matches) == 0 {
+		return false
+	}
+	last := matches[len(matches)-1]
+	count, err := strconv.Atoi(output[last[2]:last[3]])
+	if err != nil || count == 0 {
+		return false
+	}
+	tail := output[last[1]:]
+	ok := djangoTestsOKPattern.FindStringIndex(tail)
+	failed := djangoTestsFailedPattern.FindStringIndex(tail)
+	return failed != nil && (ok == nil || failed[0] < ok[0])
 }
 
 // goEmptyRunOutputTail returns the output following the first explicit Go

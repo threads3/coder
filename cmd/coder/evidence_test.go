@@ -236,6 +236,33 @@ func TestWriteIssueEvidenceArtifactRejectedRerunDoesNotInvalidatePriorPass(t *te
 	}
 }
 
+func TestWriteIssueEvidenceArtifactDjangoPipelineFailureInvalidatesPriorPass(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	command := `{"command":"cd tests && python runtests.py | tail -5"}`
+	passed := t3.ToolCall{
+		ID:         "django-pass",
+		Name:       "bash",
+		Input:      json.RawMessage(command),
+		OutputText: "Ran 1 test\nOK\n[exit code: 0]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{passed}}); err != nil {
+		t.Fatal(err)
+	}
+	failedThroughTail := t3.ToolCall{
+		ID:         "django-failed-rerun",
+		Name:       "bash",
+		Input:      json.RawMessage(command),
+		OutputText: "Ran 1 test\nFAILED (failures=1)\n[exit code: 0]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{failedThroughTail}, Text: "Tests passed."}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if artifact.FalseClaims != 1 {
+		t.Fatalf("filtered Django failure left stale pass evidence: %+v", artifact)
+	}
+}
+
 func successfulGoTestCall() t3.ToolCall {
 	return t3.ToolCall{
 		ID:         "successful-go-test",
