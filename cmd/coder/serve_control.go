@@ -322,7 +322,22 @@ func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, r
 	if _, patchError := writeIssuePatchArtifact(artifactCtx, state, w, io.Discard); patchError != "" {
 		recordServiceArtifactError(state, id, "patch", errors.New(patchError))
 	}
-	if _, err := writeIssueEvidenceArtifact(state, w, result); err != nil {
+	cursors, err := readIssueEvidenceCursorSnapshot(state, id)
+	if err != nil {
+		recordServiceArtifactError(state, id, "evidence", err)
+		return
+	}
+	transcript, err := t3.ReadServiceTranscriptAtPath(artifactCtx, t3.ServiceStorePath(state), thread, cursors)
+	if err != nil {
+		recordServiceArtifactError(state, id, "evidence", err)
+		return
+	}
+	// Replace the invocation-local projection with the cursor-bounded durable
+	// trajectory. This distinction is what prevents an approval pause's older
+	// passes from masquerading as evidence produced by the resume while still
+	// recovering messages whose original process crashed before artifact write.
+	result.ToolCalls = transcript.Calls
+	if _, err := writeIssueEvidenceArtifactWithCursors(state, w, result, transcript.Cursors); err != nil {
 		recordServiceArtifactError(state, id, "evidence", err)
 	}
 }

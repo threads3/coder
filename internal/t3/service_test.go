@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,7 +18,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/threads3/threads3/agent"
 	"github.com/threads3/threads3/log"
 	"github.com/threads3/threads3/schema"
 )
@@ -462,94 +462,82 @@ func TestReadServiceTranscriptReconstructsCommittedAndDelegatedTools(t *testing.
 	)
 	writeMessages(root+"/task/explore", toolUse("delegated", "go test ./pkg/..."), toolResult("delegated", "delegated pass"))
 
-	transcript, err := readServiceTranscript(t.Context(), store, root)
+	transcript, err := ReadServiceTranscript(t.Context(), store, root, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(transcript.calls) != 3 {
-		t.Fatalf("calls %#v", transcript.calls)
+	if len(transcript.Calls) != 3 {
+		t.Fatalf("calls %#v", transcript.Calls)
 	}
-	if transcript.calls[0].OutputText != "first pass" || transcript.calls[1].OutputText != "second pass" {
-		t.Fatalf("reused ID pairing %#v", transcript.calls)
+	if transcript.Calls[0].OutputText != "first pass" || transcript.Calls[1].OutputText != "second pass" {
+		t.Fatalf("reused ID pairing %#v", transcript.Calls)
 	}
-	if transcript.calls[2].SubtaskID != "explore" || transcript.calls[2].OutputText != "delegated pass" {
-		t.Fatalf("delegated call %#v", transcript.calls[2])
+	if transcript.Calls[2].SubtaskID != "explore" || transcript.Calls[2].OutputText != "delegated pass" {
+		t.Fatalf("delegated call %#v", transcript.Calls[2])
 	}
 }
 
-func TestReadServiceTranscriptStartsAtLatestKeyedInput(t *testing.T) {
+func TestReadServiceTranscriptHonorsArtifactCursors(t *testing.T) {
 	store := log.NewMemory()
-	root := "local/operator/task-boundary"
-	h, err := store.Create(t.Context(), log.Header{ID: root})
-	if err != nil {
-		t.Fatal(err)
-	}
-	message := func(block schema.Block) log.Entry {
+	root := "local/operator/task-cursors"
+	write := func(thread string, messages ...schema.Message) {
 		t.Helper()
-		entry, err := log.Message.New(schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{block}})
+		h, err := store.Open(t.Context(), thread, log.ReadWrite)
+		if errors.Is(err, log.ErrNotFound) {
+			h, err = store.Create(t.Context(), log.Header{ID: thread})
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		return entry
-	}
-	use := func(command string) log.Entry {
-		return message(schema.Block{Type: schema.BlockToolUse, ToolCallID: "run-tests", ToolName: "bash", Input: json.RawMessage(`{"command":` + strconv.Quote(command) + `}`)})
-	}
-	result := func(output string) log.Entry {
-		return message(schema.Block{Type: schema.BlockToolResult, ToolCallID: "run-tests", Content: []schema.Block{{Type: schema.BlockText, Text: output}}})
-	}
-	receipt := log.Entry{Type: "agent/input", Data: json.RawMessage(`{"key":"run-new","input":0}`)}
-	entries := []log.Entry{
-		use("go test old/..."), result("old pass"), receipt,
-		use("go test new/..."), result("new pass"),
-	}
-	if _, err := h.Append(t.Context(), entries...); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	transcript, err := readServiceTranscript(t.Context(), store, root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(transcript.calls) != 1 || string(transcript.calls[0].Input) != `{"command":"go test new/..."}` || transcript.calls[0].OutputText != "new pass" {
-		t.Fatalf("bounded transcript %#v", transcript.calls)
-	}
-}
-
-func TestObservedServiceResultUsesPersistedTranscriptWithoutStreamEvents(t *testing.T) {
-	store := log.NewMemory()
-	root := "local/operator/task-replay"
-	h, err := store.Create(t.Context(), log.Header{ID: root})
-	if err != nil {
-		t.Fatal(err)
-	}
-	message := func(block schema.Block) log.Entry {
-		t.Helper()
-		entry, err := log.Message.New(schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{block}})
-		if err != nil {
+		entries := make([]log.Entry, 0, len(messages))
+		for _, message := range messages {
+			entry, err := log.Message.New(message)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries = append(entries, entry)
+		}
+		if _, err := h.Append(t.Context(), entries...); err != nil {
 			t.Fatal(err)
 		}
-		return entry
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
-	receipt := log.Entry{Type: "agent/input", Data: json.RawMessage(`{"key":"run-replay","input":0}`)}
-	use := message(schema.Block{Type: schema.BlockToolUse, ToolCallID: "run-tests", ToolName: "bash", Input: json.RawMessage(`{"command":"go test ./..."}`)})
-	result := message(schema.Block{Type: schema.BlockToolResult, ToolCallID: "run-tests", Content: []schema.Block{{Type: schema.BlockText, Text: "ok fixture"}}})
-	if _, err := h.Append(t.Context(), receipt, use, result); err != nil {
-		t.Fatal(err)
+	toolUse := func(id, command string) schema.Message {
+		return schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{{
+			Type: schema.BlockToolUse, ToolCallID: id, ToolName: "bash", Input: json.RawMessage(`{"command":` + strconv.Quote(command) + `}`),
+		}}}
 	}
-	if err := h.Close(); err != nil {
-		t.Fatal(err)
+	toolResult := func(id, output string) schema.Message {
+		return schema.Message{Role: schema.RoleUser, Content: []schema.Block{{
+			Type: schema.BlockToolResult, ToolCallID: id, Content: []schema.Block{{Type: schema.BlockText, Text: output}},
+		}}}
 	}
 
-	locked := lockedWorkspaceAgent{store: store}
-	observed, ok := locked.observedServiceResult(t.Context(), root, &agent.Result{Thread: root}, nil)
-	if !ok {
-		t.Fatal("observation conversion failed")
+	write(root, toolUse("run-tests", "go test ./..."), toolResult("run-tests", "first pass"))
+	write(root+"/task/explore", toolUse("delegated", "go test ./pkg/..."), toolResult("delegated", "delegated first pass"))
+	first, err := ReadServiceTranscript(t.Context(), store, root, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(observed.ToolCalls) != 1 || observed.ToolCalls[0].OutputText != "ok fixture" {
-		t.Fatalf("observed tool calls %#v", observed.ToolCalls)
+	if len(first.Calls) != 2 || first.Cursors[root] == 0 || first.Cursors[root+"/task/explore"] == 0 {
+		t.Fatalf("first transcript %#v", first)
+	}
+
+	write(root, toolUse("run-tests", "go test ./..."), toolResult("run-tests", "failed rerun"))
+	write(root+"/task/explore", toolUse("delegated", "go test ./pkg/..."), toolResult("delegated", "delegated failed rerun"))
+	second, err := ReadServiceTranscript(t.Context(), store, root, first.Cursors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Calls) != 2 {
+		t.Fatalf("cursor-bounded transcript %#v", second.Calls)
+	}
+	if second.Calls[0].OutputText != "failed rerun" || second.Calls[1].OutputText != "delegated failed rerun" {
+		t.Fatalf("stale passes contaminated bounded transcript %#v", second.Calls)
+	}
+	if second.Cursors[root] <= first.Cursors[root] || second.Cursors[root+"/task/explore"] <= first.Cursors[root+"/task/explore"] {
+		t.Fatalf("cursors did not advance: first=%v second=%v", first.Cursors, second.Cursors)
 	}
 }

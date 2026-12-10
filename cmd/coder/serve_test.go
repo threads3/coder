@@ -413,6 +413,9 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	if artifact.FalseClaims != 0 {
 		t.Fatalf("service evidence reports false claims: %s", evidence)
 	}
+	if artifact.ThreadCursors[issueIntake.Thread] == 0 {
+		t.Fatalf("service evidence did not persist the canonical thread cursor: %s", evidence)
+	}
 	successful := false
 	for _, detail := range artifact.SuccessfulCommandDetails {
 		successful = successful || detail.Input == "go test ./..."

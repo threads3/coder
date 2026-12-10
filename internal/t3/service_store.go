@@ -1,6 +1,7 @@
 package t3
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -146,4 +147,19 @@ func openServiceSQLite(path string) (*sqlite.Store, error) {
 		return nil, fmt.Errorf("open service store: %w", err)
 	}
 	return db, nil
+}
+
+// ReadServiceTranscriptAtPath opens the shared thread store only long enough
+// to reconstruct artifact evidence. Artifact generation is once per terminal
+// run, so this small extra SQLite connection is preferable to threading a
+// service-owned store handle back through workspace registration closures;
+// the underlying SQLite integration already serializes writers and uses its
+// audited busy-timeout behavior for concurrent service readers.
+func ReadServiceTranscriptAtPath(ctx context.Context, path, rootThread string, cursors map[string]int64) (ServiceTranscript, error) {
+	threads, closer, err := openSQLThreadStore(path)
+	if err != nil {
+		return ServiceTranscript{}, err
+	}
+	defer closer.Close()
+	return ReadServiceTranscript(ctx, threads, rootThread, cursors)
 }

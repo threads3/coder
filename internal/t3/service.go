@@ -20,13 +20,6 @@ import (
 	"github.com/threads3/threads3/x/serve"
 )
 
-// agentInputReceiptEntryType mirrors agent's internal durable input receipt.
-// The type itself is intentionally not exported by the framework because it is
-// an execution-control record, but its position in the public append-only log
-// is stable and already drives exactly-once keyed input recovery. The service
-// uses only the entry position, not undocumented payload fields.
-const agentInputReceiptEntryType = "agent/input"
-
 const (
 	serviceTenant = "local"
 	serviceUser   = "operator"
@@ -153,7 +146,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	if f.a != nil && f.key == key {
 		a := f.a
 		f.mu.Unlock()
-		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe, store: f.store}, nil
+		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe}, nil
 	}
 	f.mu.Unlock()
 
@@ -173,7 +166,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 		a := f.a
 		f.mu.Unlock()
 		_ = built.Close()
-		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe, store: f.store}, nil
+		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe}, nil
 	}
 	if f.a != nil {
 		// Do not close a superseded agent immediately: an operation that already
@@ -183,7 +176,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	}
 	f.a, f.key = built, key
 	f.mu.Unlock()
-	return lockedWorkspaceAgent{Agent: built, lock: f.lock, observe: f.observe, store: f.store}, nil
+	return lockedWorkspaceAgent{Agent: built, lock: f.lock, observe: f.observe}, nil
 }
 
 func (f *workspaceAgentFactory) close() error {
@@ -210,7 +203,6 @@ type lockedWorkspaceAgent struct {
 	serve.Agent
 	lock    func(context.Context) (func() error, error)
 	observe func(context.Context, string, Result)
-	store   log.Store
 }
 
 func (a lockedWorkspaceAgent) acquireLock(ctx context.Context) (func() error, error) {
@@ -245,29 +237,31 @@ func (a lockedWorkspaceAgent) withLock(ctx context.Context, run func() error) er
 	return errors.Join(runErr, unlock())
 }
 
-func (a lockedWorkspaceAgent) Invoke(ctx context.Context, thread string, in agent.Input) (*agent.Result, error) {
-	// Consume the streaming form even though x/serve's queue API asks for the
-	// synchronous result. The events are the only complete in-flight source of
-	// committed tool-use/tool-result pairs; Result.Messages is a compacted
-	// model-visible projection and can legitimately omit the evidence that
-	// coder's issue artifacts must preserve. The stream wrapper still owns the
-	// workspace lock and terminal observation hook.
-	return consumeServiceStream(ctx, a.Stream(ctx, thread, in))
+func (a lockedWorkspaceAgent) Invoke(ctx context.Context, thread string, in agent.Input) (result *agent.Result, err error) {
+	err = a.withLock(ctx, func() error {
+		var runErr error
+		result, runErr = a.Agent.Invoke(ctx, thread, in)
+		a.observeResult(ctx, thread, result)
+		return runErr
+	})
+	return result, err
 }
 
-func (a lockedWorkspaceAgent) Resume(ctx context.Context, thread string, answers map[string]any) (*agent.Result, error) {
-	return consumeServiceStream(ctx, a.ResumeStream(ctx, thread, answers))
+func (a lockedWorkspaceAgent) Resume(ctx context.Context, thread string, answers map[string]any) (result *agent.Result, err error) {
+	err = a.withLock(ctx, func() error {
+		var runErr error
+		result, runErr = a.Agent.Resume(ctx, thread, answers)
+		a.observeResult(ctx, thread, result)
+		return runErr
+	})
+	return result, err
 }
 
 func (a lockedWorkspaceAgent) Reconcile(ctx context.Context, thread, key string, verdict durable.Verdict) (result *agent.Result, err error) {
 	err = a.withLock(ctx, func() error {
 		var runErr error
 		result, runErr = a.Agent.Reconcile(ctx, thread, key, verdict)
-		if result != nil && a.observe != nil {
-			if observed, ok := a.observedServiceResult(ctx, thread, result, nil); ok {
-				a.observe(ctx, thread, observed)
-			}
-		}
+		a.observeResult(ctx, thread, result)
 		return runErr
 	})
 	return result, err
@@ -317,16 +311,12 @@ func (a lockedWorkspaceAgent) lockedStream(ctx context.Context, thread string, s
 			yield(agent.Event{}, err)
 			return
 		}
-		transcript := newTranscript()
 		var observed Result
 		terminal := false
 		stopped := false
 		for event, err := range start() {
-			if event.Kind == agent.EventMessage && event.Message != nil {
-				transcript.observe(event)
-			}
 			if event.Kind == agent.EventResult && event.Result != nil {
-				observed, terminal = a.observedServiceResult(ctx, thread, event.Result, transcript)
+				observed, terminal = observedServiceResult(event.Result)
 			}
 			if !yield(event, err) {
 				stopped = true
@@ -355,14 +345,12 @@ func (a lockedWorkspaceAgent) lockedStream(ctx context.Context, thread string, s
 }
 
 // observedServiceResult converts the framework result into coder's product
-// result and attaches the durable committed tool trajectory for the canonical
-// service thread. Reading the thread log is essential for service recovery:
-// after a process restart, replay correctly does not re-emit messages that were
-// already committed, and reconciled continuations never passed through the
-// original stream. The live stream transcript remains a fallback for stores
-// that cannot be reread, while durable child threads under /task/ and /async/
-// preserve delegated evidence without relying on process-local event forwarding.
-func (a lockedWorkspaceAgent) observedServiceResult(ctx context.Context, thread string, r *agent.Result, streamTranscript *transcript) (Result, bool) {
+// result. Tool evidence is intentionally not gathered from the live stream or
+// guessed from logical input boundaries here: the product artifact hook rereads
+// only log entries after the cursor stored in its last successfully written
+// artifact, which is the only boundary that remains correct across approvals,
+// queue replay, reconcile, and unkeyed streaming follow-ups.
+func observedServiceResult(r *agent.Result) (Result, bool) {
 	result, err := finish(r, func(Event) error { return nil })
 	if err != nil {
 		return Result{}, false
@@ -371,34 +359,38 @@ func (a lockedWorkspaceAgent) observedServiceResult(ctx context.Context, thread 
 		usage := *r.Usage
 		result.Usage = &usage
 	}
-	transcript := streamTranscript
-	if a.store != nil {
-		// Cancellation is the normal terminal state of an operator-cancelled
-		// run, not a reason to discard evidence that is already durable. Bound
-		// the independent read so artifact extraction cannot indefinitely hold
-		// the workspace execution lock on a stuck store either.
-		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		persisted, readErr := readServiceTranscript(readCtx, a.store, thread)
-		cancel()
-		if readErr == nil {
-			transcript = persisted
-		}
-	}
-	if transcript != nil {
-		result.ToolCalls = append([]ToolCall(nil), transcript.calls...)
-	}
 	return result, true
 }
 
-// readServiceTranscript reconstructs every committed tool-use/result pair in
-// one service thread and its delegated child threads. Messages are read in
-// store order within each thread; transcript.observe pairs repeated provider
-// call IDs by ordered use/result matching, so evidence remains correct across
-// multiple invocations in one durable thread.
-func readServiceTranscript(ctx context.Context, store log.Store, rootThread string) (*transcript, error) {
+func (a lockedWorkspaceAgent) observeResult(ctx context.Context, thread string, r *agent.Result) {
+	if r == nil || a.observe == nil {
+		return
+	}
+	if observed, ok := observedServiceResult(r); ok {
+		a.observe(ctx, thread, observed)
+	}
+}
+
+// ServiceTranscript is one cursor-respecting reconstruction of committed tool
+// evidence. Cursors map thread IDs to the next unread log sequence; they are
+// artifact metadata rather than framework execution state, so a crash before
+// the artifact write naturally causes the same entries to be reconstructed
+// again while a successful write is never double-counted as a fresh rerun.
+type ServiceTranscript struct {
+	Calls   []ToolCall
+	Cursors map[string]int64
+}
+
+// ReadServiceTranscript reconstructs newly committed tool-use/result pairs in
+// one service thread and its delegated child threads. Messages are read in log
+// order within each thread; transcript.observe pairs repeated provider call IDs
+// by ordered use/result matching. Child threads are limited to the durable
+// /task/ and /async/ namespaces under the canonical root rather than any
+// operator-created sibling thread.
+func ReadServiceTranscript(ctx context.Context, store log.Store, rootThread string, cursors map[string]int64) (ServiceTranscript, error) {
 	infos, err := store.List(ctx)
 	if err != nil {
-		return nil, err
+		return ServiceTranscript{}, err
 	}
 	ids := []string{rootThread}
 	var children []string
@@ -415,57 +407,42 @@ func readServiceTranscript(ctx context.Context, store log.Store, rootThread stri
 	ids = append(ids, children...)
 
 	transcript := newTranscript()
+	next := make(map[string]int64, len(ids))
 	for _, id := range ids {
 		h, err := store.Open(ctx, id, log.ReadOnly)
 		if errors.Is(err, log.ErrNotFound) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return ServiceTranscript{}, err
 		}
 		entries, readErr := log.All(ctx, h)
 		closeErr := h.Close()
 		if readErr != nil {
-			return nil, readErr
+			return ServiceTranscript{}, readErr
 		}
 		if closeErr != nil {
-			return nil, closeErr
+			return ServiceTranscript{}, closeErr
+		}
+		start := cursors[id]
+		if start < 0 || start > int64(len(entries)) {
+			return ServiceTranscript{}, fmt.Errorf("service transcript cursor for %s is outside the durable log", id)
 		}
 		task := delegatedServiceTaskID(rootThread, id)
-		for _, entry := range entries[serviceTranscriptStart(entries):] {
+		for _, entry := range entries[start:] {
 			if entry.Type != log.Message.Name() {
 				continue
 			}
 			message, err := log.Message.Decode(entry)
 			if err != nil {
-				return nil, err
+				return ServiceTranscript{}, err
 			}
 			cp := message
 			transcript.observe(agent.Event{Kind: agent.EventMessage, Task: task, Message: &cp})
 		}
+		next[id] = int64(len(entries))
 	}
-	return transcript, nil
-}
-
-// serviceTranscriptStart selects the messages belonging to the latest logical
-// input. Queue workers assign every run an idempotency key, and agent records
-// the matching receipt as internal "agent/input" metadata. Approval resumes,
-// retries after a service restart and outcome-unknown reconciliation all belong
-// to that same logical input even though they do not append another user
-// message. Older inputs stay out of the current invocation trajectory: the
-// evidence artifact already merges across invocation boundaries, and replaying
-// all historical claims as if they were new would erase the distinction between
-// truthful resume evidence and historical unsupported claims. Child threads do
-// not necessarily use keyed service inputs, so they fall back to their complete
-// per-task history.
-func serviceTranscriptStart(entries []log.Entry) int {
-	start := 0
-	for i, entry := range entries {
-		if entry.Type == agentInputReceiptEntryType {
-			start = i + 1
-		}
-	}
-	return start
+	return ServiceTranscript{Calls: append([]ToolCall(nil), transcript.calls...), Cursors: next}, nil
 }
 
 func delegatedServiceThread(rootThread, id string) bool {
@@ -480,28 +457,6 @@ func delegatedServiceTaskID(rootThread, id string) string {
 		return rest
 	}
 	return ""
-}
-
-// consumeServiceStream drains a locked stream back into the synchronous agent
-// result required by x/serve's queue worker. It deliberately consumes events
-// after the terminal result as well: lockedStream can still report a lease
-// release failure, and abandoning the iterator early would skip that cleanup
-// path.
-func consumeServiceStream(ctx context.Context, stream iter.Seq2[agent.Event, error]) (*agent.Result, error) {
-	var result *agent.Result
-	var streamErr error
-	for event, err := range stream {
-		if event.Kind == agent.EventResult && event.Result != nil {
-			result = event.Result
-		}
-		if err != nil {
-			streamErr = errors.Join(streamErr, err)
-		}
-	}
-	if result == nil && streamErr == nil {
-		streamErr = errors.New("threads3 stream ended without a result")
-	}
-	return result, streamErr
 }
 
 // NewService registers every workspace agent on one shared x/serve kernel.
