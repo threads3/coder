@@ -186,6 +186,39 @@ func TestExtractPatchAllowsNonUTF8UnchangedFilename(t *testing.T) {
 	}
 }
 
+func TestWritePatchArtifactRejectsEditedNonUTF8Filename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot round-trip arbitrary non-UTF-8 byte filenames")
+	}
+	source, _ := createPatchSourceRepo(t)
+	name := string(append([]byte{'r', 'a', 'w', 0xff}, ".txt"...))
+	if err := os.WriteFile(filepath.Join(source, name), []byte("unchanged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, source, "add", "--", name)
+	runPatchGitTest(t, source, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "add non-UTF8 filename")
+	base := strings.TrimSpace(runPatchGitTest(t, source, "rev-parse", "HEAD"))
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	runPatchGitTest(t, "", "clone", "--no-hardlinks", "--", source, checkout)
+	runPatchGitTest(t, checkout, "checkout", "--detach", base)
+	if err := os.WriteFile(filepath.Join(checkout, name), []byte("edited\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	state := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(state, "tasks", "task-abc123"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w := Workspace{ID: "task-abc123", Path: checkout, Base: base}
+	_, err := WritePatchArtifact(t.Context(), state, w)
+	if err == nil || !strings.Contains(err.Error(), "non-UTF-8") {
+		t.Fatalf("non-UTF-8 artifact error %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(state, "tasks", "task-abc123", "patch.diff")); !os.IsNotExist(statErr) {
+		t.Fatalf("corruptible patch artifact was written, stat error %v", statErr)
+	}
+}
+
 func TestExtractPatchPreservesStagedExecutableBit(t *testing.T) {
 	source, base := createPatchSourceRepo(t)
 	checkout := filepath.Join(t.TempDir(), "checkout")
@@ -310,6 +343,49 @@ func TestExtractPatchAllowsSubmoduleReplacement(t *testing.T) {
 	runPatchGitTest(t, checkout, "rm", "-q", "--cached", "-r", "deps/child")
 	runPatchGitTest(t, checkout, "add", "deps/child/replacement.py")
 	assertReplacementPatch("staged")
+}
+
+func TestExtractPatchIgnoresVirtualenvInsideUninitializedSubmodule(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	runPatchGitTest(t, root, "init", "-q", child)
+	if err := os.WriteFile(filepath.Join(child, "sample.txt"), []byte("child\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, child, "add", "sample.txt")
+	runPatchGitTest(t, child, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "child")
+
+	source, _ := createPatchSourceRepo(t)
+	runPatchGitTest(t, source, "-c", "protocol.file.allow=always", "submodule", "add", "-q", child, "deps/child")
+	runPatchGitTest(t, source, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "add submodule")
+	base := strings.TrimSpace(runPatchGitTest(t, source, "rev-parse", "HEAD"))
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	runPatchGitTest(t, "", "clone", "--no-hardlinks", "--", source, checkout)
+	runPatchGitTest(t, checkout, "checkout", "--detach", base)
+
+	// Dependency installation sometimes creates an environment inside a path
+	// that happens to be an uninitialized submodule. That disposable content is
+	// not evidence that the task intentionally replaced the submodule.
+	venv := filepath.Join(checkout, "deps", "child", ".venv")
+	if err := os.MkdirAll(venv, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(venv, "pyvenv.cfg"), []byte("home = python\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(venv, "generated.py"), []byte("generated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patch, files, _, err := ExtractPatch(t.Context(), checkout, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(patch, "deleted file mode 160000") {
+		t.Fatalf("generated virtualenv caused false submodule deletion:\n%s", patch)
+	}
+	if patch != "" || len(files) != 0 {
+		t.Fatalf("generated-only submodule content produced patch %q files %+v", patch, files)
+	}
 }
 
 func TestExtractPatchRejectsNewEmbeddedGitlink(t *testing.T) {

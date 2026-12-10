@@ -2,7 +2,9 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -193,6 +195,37 @@ func unsupportedSubmoduleEditsIn(ctx context.Context, dir, prefix string, active
 	return unsupported, nil
 }
 
+var errReplacementSourceFound = errors.New("replacement source found")
+
+// replacementContainsSource reports whether an ordinary-directory replacement
+// contains anything other than recognizable disposable Python environments.
+// The scan mirrors the patch-hygiene rule instead of guessing from directory
+// names: a pyvenv.cfg marker makes its containing directory disposable, while
+// every file outside such a marked tree is potential source. Recognition is
+// needed before touching the private index; otherwise a virtualenv accidentally
+// created inside an uninitialized submodule would be hidden by hygiene
+// filtering while the gitlink deletion it triggered remained in the patch.
+func replacementContainsSource(root string) (bool, error) {
+	err := filepath.WalkDir(root, func(current string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			if _, err := os.Lstat(filepath.Join(current, "pyvenv.cfg")); err == nil {
+				return filepath.SkipDir
+			} else if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		}
+		return errReplacementSourceFound
+	})
+	if errors.Is(err, errReplacementSourceFound) {
+		return true, nil
+	}
+	return false, err
+}
+
 // prepareSubmoduleReplacements normalizes unstaged replacements in the private
 // index. While a gitlink remains in the index, Git refuses to look through that
 // path for ordinary replacement files, so a directory substitution that the
@@ -239,7 +272,13 @@ func prepareSubmoduleReplacements(ctx context.Context, dir, index string) error 
 			if readErr != nil && !os.IsNotExist(readErr) {
 				return readErr
 			}
-			replacement = readErr == nil && len(entries) != 0
+			if readErr == nil && len(entries) != 0 {
+				hasSource, scanErr := replacementContainsSource(fullPath)
+				if scanErr != nil {
+					return fmt.Errorf("inspect replacement content for submodule %s: %w", link.Path, scanErr)
+				}
+				replacement = hasSource
+			}
 		} else if err != nil {
 			return err
 		}
