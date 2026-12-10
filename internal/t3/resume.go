@@ -79,6 +79,12 @@ func (s *session) Resume(ctx context.Context, thread, raw string, emit func(Even
 		if err != nil {
 			return Result{}, err
 		}
+		if !ready && len(state.awaits) != 0 {
+			// Unknown pending checkpoints are not safe to bypass with an empty-input
+			// stream. The recognized approval and turn-limit keys were decoded above;
+			// anything else must wait for an adapter version which understands it.
+			return Result{Status: Blocked, Reason: "no_pending_approval"}, nil
+		}
 		if !ready {
 			// Cancellation or process loss can leave an invocation with no durable
 			// approval await even though it has not reached the input loop again.
