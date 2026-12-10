@@ -466,6 +466,7 @@ func TestShellEvidenceRunsInBaselineAttributesFinalTestDirectory(t *testing.T) {
 		{"cd option end baseline", "cd -- ../baseline && pytest -q", true},
 		{"pushd baseline", "pushd ../baseline && pytest -q", true},
 		{"pushd baseline then popd workspace", "pushd ../baseline && pytest -q; popd && pytest -q", false},
+		{"pushd baseline then popd option end workspace", "pushd ../baseline && popd -- && pytest -q", false},
 		{"unittest start directory equals baseline", "python -m unittest discover --start-directory=../baseline/tests", true},
 		{"baseline pipeline after earlier workspace test", "pytest -q; cd /out/cases/example/baseline && pytest -q | tail -5", true},
 	}

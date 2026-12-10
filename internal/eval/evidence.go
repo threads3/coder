@@ -190,7 +190,10 @@ func scanShellEvidenceCall(call *syntax.CallExpr, state *shellEvidenceScan, base
 		}
 		return true
 	case "popd":
-		if len(args) > 1 {
+		// `popd --` is the same stack pop with an explicit option terminator.
+		// Numeric rotations remain unsupported because their result depends on
+		// indexing shell state rather than on the static command text alone.
+		if len(args) > 2 || (len(args) == 2 && (!args[1].static || args[1].value != "--")) {
 			return false
 		}
 		if len(state.cwdStack) > 0 {
