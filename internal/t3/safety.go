@@ -170,26 +170,34 @@ func builtinSensitiveFilePermissions(workdir string) []deep.Permission {
 	}
 }
 
+type sensitiveScan struct {
+	files       []string
+	blockedDirs []string
+}
+
 // sensitiveWorkspaceFiles scans the checkout for existing files whose names
 // match coder's built-in credential heuristics. Shell commands cannot pause for
 // filesystem approval, so existing matches are hidden from the OS sandbox
 // instead. Dependency and VCS directories are skipped for the same reason the
 // search tools skip them: they are not project-authored configuration and make
 // the scan proportional to dependency size rather than repository size.
-func sensitiveWorkspaceFiles(root string) ([]string, error) {
+//
+// A directory that cannot be listed is reported separately rather than merely
+// skipped. Unix execute-without-read directories can still let a shell open a
+// known filename inside them, so treating "unscannable" as "empty" would create
+// a credential-shaped hole in the shell layer. Startup remains non-blocking:
+// the caller hides that directory instead of aborting the whole task.
+func sensitiveWorkspaceFiles(root string) (sensitiveScan, error) {
 	ignored := map[string]bool{}
 	for _, dir := range backend.IgnoredDirs {
 		ignored[dir] = true
 	}
-	var out []string
+	var scan sensitiveScan
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			// The scan is a best-effort shell hardening layer, not the primary
-			// permission boundary. A directory the owner cannot read must not
-			// prevent even a read-only plan session from starting; the operating
-			// system already applies that same access check to shell commands.
 			if errors.Is(err, fs.ErrPermission) && path != root {
 				if entry != nil && entry.IsDir() {
+					scan.blockedDirs = append(scan.blockedDirs, path)
 					return filepath.SkipDir
 				}
 				return nil
@@ -207,11 +215,11 @@ func sensitiveWorkspaceFiles(root string) ([]string, error) {
 			return err
 		}
 		if safety.SensitiveWorkspaceFile(rel) {
-			out = append(out, path)
+			scan.files = append(scan.files, path)
 		}
 		return nil
 	})
-	return out, err
+	return scan, err
 }
 
 // permissionPatternMatches mirrors deep's filesystem permission matching. The
@@ -360,14 +368,20 @@ func installSafetyPolicy(env *code.Environment, raw json.RawMessage) ([]deep.Per
 	if err != nil {
 		return nil, fmt.Errorf("scan workspace credential files: %w", err)
 	}
-	for _, sensitivePath := range sensitive {
-		virtual := filepath.ToSlash(sensitivePath)
+	hideFromShell := func(path string) {
+		virtual := filepath.ToSlash(path)
 		if !firstMatchAllows(permissions, deep.OpRead, virtual) {
-			env.Sandbox.DenyRead = appendUnique(env.Sandbox.DenyRead, sensitivePath)
+			env.Sandbox.DenyRead = appendUnique(env.Sandbox.DenyRead, path)
 		}
 		if !firstMatchAllows(permissions, deep.OpWrite, virtual) {
-			env.Sandbox.DenyWrite = appendUnique(env.Sandbox.DenyWrite, sensitivePath)
+			env.Sandbox.DenyWrite = appendUnique(env.Sandbox.DenyWrite, path)
 		}
+	}
+	for _, sensitivePath := range sensitive.files {
+		hideFromShell(sensitivePath)
+	}
+	for _, blockedDir := range sensitive.blockedDirs {
+		hideFromShell(blockedDir)
 	}
 	return permissions, nil
 }

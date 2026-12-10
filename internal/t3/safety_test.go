@@ -284,10 +284,13 @@ func TestUnreadableWorkspaceDirectoryDoesNotBlockReadOnlyStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
-	safetyFixture(t, workdir, nil, "plan", func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+	s := safetyFixture(t, workdir, nil, "plan", func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
 		t.Error("model invocation is unexpected for startup construction")
 		http.Error(w, "unexpected", http.StatusBadRequest)
 	})
+	if !slicesContains(s.a.Env.Sandbox.DenyRead, locked) || !slicesContains(s.a.Env.Sandbox.DenyWrite, locked) {
+		t.Fatalf("unscannable directory was not hidden fail-closed: read=%v write=%v", s.a.Env.Sandbox.DenyRead, s.a.Env.Sandbox.DenyWrite)
+	}
 }
 
 func slicesContains(values []string, want string) bool {
