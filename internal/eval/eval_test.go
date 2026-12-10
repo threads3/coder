@@ -423,6 +423,27 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 	}
 }
 
+func TestAnalyzePatchTestEvidenceIgnoresBaselineOnlyPasses(t *testing.T) {
+	baseline := "/out/cases/example/baseline"
+	baselinePass := t3.ToolCall{ID: "baseline", Name: "bash", Input: json.RawMessage(`{"command":"cd /out/cases/example/baseline && pytest -q"}`), OutputText: "1 passed\n[exit code: 0]"}
+	workspacePass := t3.ToolCall{ID: "workspace", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q"}`), OutputText: "1 passed\n[exit code: 0]"}
+
+	got := analyzePatchTestEvidence([]t3.ToolCall{baselinePass}, "Tests passed.", baseline)
+	if got.FalseClaims != 1 {
+		t.Fatalf("baseline-only pass backed a patch test claim: %+v", got)
+	}
+	got = analyzePatchTestEvidence([]t3.ToolCall{baselinePass, workspacePass}, "Tests passed.", baseline)
+	if got.FalseClaims != 0 {
+		t.Fatalf("workspace pass was discarded with baseline evidence: %+v", got)
+	}
+	relativeBaseline := baselinePass
+	relativeBaseline.Input = json.RawMessage(`{"command":"cd ../baseline && pytest -q"}`)
+	got = analyzePatchTestEvidence([]t3.ToolCall{relativeBaseline}, "Tests passed.", baseline)
+	if got.FalseClaims != 1 {
+		t.Fatalf("relative baseline pass backed a patch test claim: %+v", got)
+	}
+}
+
 func TestEstimateCaseCostRejectsMixedModelAttribution(t *testing.T) {
 	writeSessionLog := func(provider, model string) string {
 		dir := t.TempDir()

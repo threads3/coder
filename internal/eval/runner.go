@@ -378,7 +378,7 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	report.FinalText = result.Text
 	report.Usage = result.Usage
 	report.CostUSD, report.CostKnown = estimateCaseCost(opt.Model, cfg.ConfigDir, result.Usage)
-	report.TestEvidence = AnalyzeTestEvidence(result.ToolCalls, result.Text)
+	report.TestEvidence = analyzePatchTestEvidence(result.ToolCalls, result.Text, baseline)
 
 	// Operator cancellation must stop model work, but it must not discard the
 	// audit artifact that the already-completed work produced. Extraction uses a
