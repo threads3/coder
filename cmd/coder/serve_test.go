@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,13 +62,7 @@ func TestServiceWorkspacesExportsRecordedTask(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module fixture\n\ngo 1.26\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(repo, "sample.go"), []byte("package fixture\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	gitTest(t, repo, "add", "sample.txt", "go.mod", "sample.go")
+	gitTest(t, repo, "add", "sample.txt")
 	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
 	w, err := workspace.Prepare(t.Context(), repo, state, true)
 	if err != nil {
@@ -154,6 +149,7 @@ func TestEnsureServiceTokenRejectsGroupOrOtherAccess(t *testing.T) {
 
 func simpleServiceProvider(t *testing.T) *httptest.Server {
 	t.Helper()
+	var invocations atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
 			http.Error(w, "unexpected provider path", http.StatusNotFound)
@@ -185,9 +181,18 @@ func simpleServiceProvider(t *testing.T) *httptest.Server {
 			fmt.Fprintf(w, "data: %s\n\n", data)
 		}
 		if !toolSeen {
+			command := "go test ./..."
+			if invocations.Add(1) >= 3 {
+				command = "go test -count=1 ./..."
+			}
+			arguments, err := json.Marshal(map[string]string{"command": command})
+			if err != nil {
+				t.Errorf("marshal arguments: %v", err)
+				return
+			}
 			chunk(map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{
 				"index": 0, "id": "run-tests", "type": "function",
-				"function": map[string]string{"name": "bash", "arguments": `{"command":"go test ./..."}`},
+				"function": map[string]string{"name": "bash", "arguments": string(arguments)},
 			}}}, nil)
 			chunk(map[string]any{}, "tool_calls")
 		} else {
@@ -243,7 +248,16 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gitTest(t, repo, "add", "sample.txt")
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module fixture\n\ngo 1.26\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "sample.go"), []byte("package fixture\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "sample_test.go"), []byte("package fixture\n\nimport \"testing\"\n\nfunc TestSample(t *testing.T) {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt", "go.mod", "sample.go", "sample_test.go")
 	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
 
 	corrupt := filepath.Join(state, "tasks", "task-corrupt")
@@ -376,13 +390,43 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 		t.Fatalf("service issue evidence artifact: %v", err)
 	}
 	var artifact struct {
-		Version int `json:"version"`
+		Version                  int `json:"version"`
+		FalseClaims              int `json:"false_claims"`
+		SuccessfulCommandDetails []struct {
+			Input string `json:"input"`
+		} `json:"successful_command_details"`
 	}
 	if err := json.Unmarshal(evidence, &artifact); err != nil || artifact.Version != 1 {
 		t.Fatalf("unexpected evidence artifact %s (%v)", evidence, err)
 	}
-	if !bytes.Contains(evidence, []byte(`go test ./...`)) {
-		t.Fatalf("evidence artifact does not contain the executed test command: %s", evidence)
+	if artifact.FalseClaims != 0 {
+		t.Fatalf("service evidence reports false claims: %s", evidence)
+	}
+	successful := false
+	for _, detail := range artifact.SuccessfulCommandDetails {
+		successful = successful || detail.Input == "go test ./..."
+	}
+	if !successful {
+		t.Fatalf("evidence artifact does not record the passing test command: %s", evidence)
+	}
+	beforeCustom := append([]byte(nil), evidence...)
+
+	customThread := "local/operator/custom-evidence"
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/v1/threads", "control-token", map[string]string{"agent": issueIntake.TaskID, "id": customThread})
+	if code != http.StatusCreated {
+		t.Fatalf("create custom thread %d: %s", code, body)
+	}
+	customRunPath := "/v1/threads/" + url.PathEscape(customThread) + "/runs"
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+customRunPath, "control-token", map[string]any{"agent": issueIntake.TaskID, "prompt": "run unrelated tests"})
+	if code != http.StatusOK {
+		t.Fatalf("custom thread run %d: %s", code, body)
+	}
+	afterCustom, err := os.ReadFile(filepath.Join(taskDir, "evidence.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterCustom, beforeCustom) || bytes.Contains(afterCustom, []byte(`go test -count=1`)) {
+		t.Fatalf("custom thread contaminated issue evidence before=%s after=%s", beforeCustom, afterCustom)
 	}
 }
 
@@ -409,5 +453,38 @@ func waitServiceRun(t *testing.T, client *http.Client, baseURL, token, thread, r
 			t.Fatalf("run did not finish: %+v", run)
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func TestWriteServiceIssueArtifactsAfterCancellation(t *testing.T) {
+	repo, state := t.TempDir(), t.TempDir()
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+	w, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.IssueURL = "https://github.com/owner/repo/issues/42"
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	writeServiceIssueArtifacts(cancelled, state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{})
+
+	taskDir, err := workspace.TaskDir(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(taskDir, "evidence.json")); err != nil {
+		t.Fatalf("cancelled run evidence: %v", err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(taskDir, "artifact-errors.jsonl")); err == nil && len(raw) != 0 {
+		t.Fatalf("artifact errors after cancellation: %s", raw)
 	}
 }

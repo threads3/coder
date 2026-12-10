@@ -280,8 +280,8 @@ func serviceWorkspaceFor(ctx context.Context, state, id string) (t3.ServiceWorks
 		Reload: func(ctx context.Context) (t3.Config, error) {
 			return serviceWorkspaceConfig(ctx, state, id)
 		},
-		ObserveRun: func(ctx context.Context, _ string, result t3.Result) {
-			writeServiceIssueArtifacts(ctx, state, id, result)
+		ObserveRun: func(ctx context.Context, thread string, result t3.Result) {
+			writeServiceIssueArtifacts(ctx, state, id, thread, result)
 		},
 	}, nil
 }
@@ -297,8 +297,21 @@ type serviceArtifactError struct {
 // because the model's durable result is already authoritative; artifact I/O
 // failures are appended to a local diagnostic file instead of rewriting the
 // run outcome or causing a replay loop.
-func writeServiceIssueArtifacts(ctx context.Context, state, id string, result t3.Result) {
-	w, err := workspace.Open(ctx, state, id)
+func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, result t3.Result) {
+	if thread != t3.ServiceThreadID(id) {
+		// Workspace agents can also serve operator-created REST threads. Those
+		// threads are not the issue's canonical execution history, so merging
+		// their commands would misrepresent unrelated work as verification for
+		// the issue patch.
+		return
+	}
+	// Operators cancel runs precisely when they still need a trustworthy local
+	// review artifact. Artifact generation therefore gets a bounded
+	// cancellation-independent context; without it the first Git metadata read
+	// would fail immediately with the invocation's already-cancelled context.
+	artifactCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	w, err := workspace.Open(artifactCtx, state, id)
 	if err != nil {
 		recordServiceArtifactError(state, id, "open", err)
 		return
@@ -306,7 +319,7 @@ func writeServiceIssueArtifacts(ctx context.Context, state, id string, result t3
 	if w.IssueURL == "" {
 		return
 	}
-	if _, patchError := writeIssuePatchArtifact(ctx, state, w, io.Discard); patchError != "" {
+	if _, patchError := writeIssuePatchArtifact(artifactCtx, state, w, io.Discard); patchError != "" {
 		recordServiceArtifactError(state, id, "patch", errors.New(patchError))
 	}
 	if _, err := writeIssueEvidenceArtifact(state, w, result); err != nil {
