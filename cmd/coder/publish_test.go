@@ -81,6 +81,8 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	var branchHead atomic.Value
 	branchHead.Store("")
 	var pullRequestOpen atomic.Bool
+	var baseRef atomic.Value
+	baseRef.Store("main")
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		rw.Header().Set("Content-Type", "application/json")
 		switch {
@@ -92,9 +94,10 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 				return
 			}
 			head, _ := branchHead.Load().(string)
+			base, _ := baseRef.Load().(string)
 			_ = json.NewEncoder(rw).Encode([]map[string]any{{
 				"number": 33, "html_url": "https://github.com/acme/project/pull/33", "draft": true,
-				"head": map[string]string{"sha": head},
+				"head": map[string]string{"sha": head}, "base": map[string]string{"ref": base},
 			}})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/project/git/ref/heads/"):
 			head, _ := branchHead.Load().(string)
@@ -115,6 +118,7 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 			_ = json.NewEncoder(rw).Encode(map[string]any{
 				"number": 33, "html_url": "https://github.com/acme/project/pull/33", "draft": true,
 				"head": map[string]string{"sha": "0000000000000000000000000000000000000000"},
+				"base": map[string]string{"ref": "main"},
 			})
 		case r.Method == http.MethodPatch && r.URL.Path == "/repos/acme/project/pulls/33":
 			if err := json.NewDecoder(r.Body).Decode(&patchPayload); err != nil {
@@ -282,6 +286,7 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "tasks", w.ID, "workspace.json"), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	baseRef.Store("release")
 	stdout.Reset()
 	stderr.Reset()
 	if code := run(t.Context(), []string{"task", "publish", w.ID, "--yes", "--update"}, &stdout, &stderr); code != 0 {
@@ -291,8 +296,8 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &recovered); err != nil {
 		t.Fatalf("interrupted update recovery output %q: %v", &stdout, err)
 	}
-	if recovered.Commit != updated.Commit {
-		t.Fatalf("interrupted update recovery did not adopt remote commit: %+v", recovered)
+	if recovered.Commit != updated.Commit || recovered.Base != "release" {
+		t.Fatalf("interrupted update recovery did not preserve remote commit/base: %+v", recovered)
 	}
 	if got := gitTest(t, root, "--git-dir", remote, "rev-parse", "refs/heads/"+out.Branch); got != updated.Commit {
 		t.Fatalf("interrupted update recovery moved remote branch: %s", got)

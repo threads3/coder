@@ -359,6 +359,9 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 	if pr.HeadSHA != "" && !strings.EqualFold(pr.HeadSHA, branchSHA) {
 		return fmt.Errorf("pull request head %s does not match remote branch head %s; refusing to update", pr.HeadSHA, branchSHA)
 	}
+	if pr.Base == "" {
+		return errors.New("GitHub pull request response did not include its base branch; refusing to update")
+	}
 
 	commit, cleanup, err := materializeReviewedPatch(ctx, state, w)
 	if err != nil {
@@ -417,7 +420,7 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 	}
 	out := publishOutput{
 		TaskID: w.ID, PullRequest: pr.HTMLURL, Branch: branch, Commit: commit,
-		Base: target.repo.DefaultBranch, Issue: w.IssueURL, Draft: pr.Draft,
+		Base: pr.Base, Issue: w.IssueURL, Draft: pr.Draft,
 		PublishedAt: w.PublishedAt, Updated: true, UpdatedAt: &updatedAt,
 	}
 	applyPublishEvidenceOutput(&out, evidence, evidenceErr)

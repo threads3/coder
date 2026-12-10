@@ -101,6 +101,7 @@ type PullRequest struct {
 	Number  int
 	HTMLURL string
 	HeadSHA string
+	Base    string
 	Draft   bool
 }
 
@@ -111,10 +112,13 @@ type pullRequestResponse struct {
 	Head    struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
+	Base struct {
+		Ref string `json:"ref"`
+	} `json:"base"`
 }
 
 func (p pullRequestResponse) pullRequest() PullRequest {
-	return PullRequest{Number: p.Number, HTMLURL: p.HTMLURL, HeadSHA: p.Head.SHA, Draft: p.Draft}
+	return PullRequest{Number: p.Number, HTMLURL: p.HTMLURL, HeadSHA: p.Head.SHA, Base: p.Base.Ref, Draft: p.Draft}
 }
 
 // PullRequestInput is the user-visible pull-request metadata coder writes.
