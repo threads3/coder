@@ -112,8 +112,8 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 }
 
 func taskConfig(state string, w workspace.Workspace) t3.Config {
-	return t3.Config{Workdir: w.Path, ConfigDir: filepath.Join(state, "threads3"), Model: w.Model,
-		ApprovalMode: w.ApprovalMode, GitCommonDir: w.GitCommonDir,
+	cfg := t3.Config{Workdir: w.Path, ConfigDir: filepath.Join(state, "threads3"), Model: w.Model,
+		ApprovalMode: w.ApprovalMode, GitCommonDir: w.GitCommonDir, AgentName: w.ID,
 		Budget: t3.Budget{
 			MaxTurns:        w.BudgetMaxTurns,
 			MaxInputTokens:  w.BudgetMaxInputTokens,
@@ -128,4 +128,12 @@ func taskConfig(state string, w workspace.Workspace) t3.Config {
 		SandboxNetwork:   w.SandboxNetwork,
 		SandboxReadRoots: append([]string(nil), w.SandboxReadRoots...),
 		Policy:           append(json.RawMessage(nil), w.Policy...)}
+	if w.SessionBackend == workspace.SessionBackendSharedSQL {
+		// Resume and revision processes reopen the same service database rather
+		// than inheriting a store object. The backend marker in workspace.json is
+		// what prevents a pre-service JSONL thread from being sought in SQL (or a
+		// shared SQL thread in the legacy per-project directory).
+		cfg.SessionStorePath = t3.ServiceStorePath(state)
+	}
+	return cfg
 }

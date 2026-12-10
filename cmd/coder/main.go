@@ -46,6 +46,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "eval" {
 		return evalCommand(ctx, args[1:], stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "serve" {
+		return serveCommand(ctx, args[1:], stdout, stderr)
+	}
 	flags := flag.NewFlagSet("coder", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	prompt := flags.String("p", "", "run a single prompt without the terminal UI")
@@ -122,7 +125,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(err)
 	}
 	defer unlock()
-	w.Thread, w.Model, w.ApprovalMode = w.ID, resolvedModel, *mode
+	w.SessionBackend = workspace.SessionBackendSharedSQL
+	w.Thread, w.Model, w.ApprovalMode = t3.ServiceThreadID(w.ID), resolvedModel, *mode
 	w.BudgetMaxTurns, w.BudgetMaxInputTokens, w.BudgetMaxOutputTokens = budget.MaxTurns, budget.MaxInputTokens, budget.MaxOutputTokens
 	w.BudgetMaxDuration, w.BudgetMaxCostUSD = budget.MaxDuration, budget.MaxCostUSD
 	w.FallbackModels = append([]string(nil), fallbackModels...)

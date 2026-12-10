@@ -1,0 +1,414 @@
+package t3
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/threads3/threads3/log"
+)
+
+// TestServiceRunUsesSharedSQLStoreAndWorkspaceLock exercises the product
+// boundary end to end without a provider: REST thread creation, metadata
+// binding, queued execution, workspace locking and SQL persistence must all
+// agree. The provider fixture is an httptest OpenAI-compatible endpoint, so
+// the test remains offline and credential-free.
+func TestServiceRunUsesSharedSQLStoreAndWorkspaceLock(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.Error(w, "unexpected provider path", http.StatusNotFound)
+			return
+		}
+		var req modelRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		sseReply(w, map[string]any{"content": "service response"}, "stop")
+	}))
+	defer provider.Close()
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	workdir := t.TempDir()
+	storePath := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	store, err := OpenServiceStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockCount, unlockCount atomic.Int32
+	lockFn := func(ctx context.Context) (func() error, error) {
+		lockCount.Add(1)
+		return func() error {
+			unlockCount.Add(1)
+			return nil
+		}, nil
+	}
+	service, err := NewService(ServiceConfig{Store: store, Workers: 1, Token: "test-token"}, []ServiceWorkspace{{
+		Name: "task-service",
+		Config: Config{
+			Workdir: workdir, ConfigDir: t.TempDir(), Model: "openai:fixture", ApprovalMode: "auto",
+		},
+		Lock: lockFn,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := httptest.NewServer(service.Handler())
+	defer api.Close()
+
+	request := func(method, path string, body any, token string) (int, []byte) {
+		t.Helper()
+		var reader *bytes.Reader
+		if body == nil {
+			reader = bytes.NewReader(nil)
+		} else {
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader = bytes.NewReader(raw)
+		}
+		req, err := http.NewRequestWithContext(t.Context(), method, api.URL+path, reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := api.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, raw
+	}
+
+	if code, _ := request("GET", "/v1/agents", nil, ""); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated agents status = %d", code)
+	}
+	code, body := request("POST", "/v1/threads", map[string]string{"agent": "task-service"}, "test-token")
+	if code != http.StatusCreated {
+		t.Fatalf("create thread %d: %s", code, body)
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil || !strings.HasPrefix(created.ID, "local/operator/") {
+		t.Fatalf("created thread %q err=%v", created.ID, err)
+	}
+	runPath := "/v1/threads/" + url.PathEscape(created.ID) + "/runs"
+	code, body = request("POST", runPath, map[string]any{"agent": "task-service", "prompt": "say hello"}, "test-token")
+	if code != http.StatusOK {
+		t.Fatalf("run %d: %s", code, body)
+	}
+	var run struct {
+		Status string `json:"status"`
+		Error  string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &run); err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != "done" || run.Error != "" {
+		t.Fatalf("run result %+v body=%s", run, body)
+	}
+	if lockCount.Load() != 1 || unlockCount.Load() != 1 {
+		t.Fatalf("workspace lock/unlock = %d/%d", lockCount.Load(), unlockCount.Load())
+	}
+	info, err := store.Threads.Stat(t.Context(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Header.Meta["workdir"] != workdir || info.Header.Meta["agent"] != "task-service" {
+		t.Fatalf("thread metadata %#v", info.Header.Meta)
+	}
+	if err := service.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen the database as a standalone CLI process would. The exact thread
+	// must survive service shutdown rather than being process-local runtime
+	// state, and it must still carry the workspace binding checked by x/code.
+	reopened, closeStore, err := openSQLThreadStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeStore.Close()
+	info, err = reopened.Stat(t.Context(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Header.Meta["workdir"] != workdir {
+		t.Fatalf("reopened metadata %#v", info.Header.Meta)
+	}
+}
+
+// TestStandaloneSessionStorePathRoundTrip covers the CLI half of the same
+// migration: a task record can name the shared SQL database by path, and a
+// later process can reopen exactly that database without a service-owned
+// store object. This is what makes resume/revise safe after the original CLI
+// process exits.
+func TestStandaloneSessionStorePathRoundTrip(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		sseReply(w, map[string]any{"content": "standalone response"}, "stop")
+	}))
+	defer provider.Close()
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	storePath := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	workdir := t.TempDir()
+	cfg := Config{
+		Workdir: workdir, ConfigDir: t.TempDir(), Model: "openai:fixture", ApprovalMode: "auto",
+		SessionStorePath: storePath,
+	}
+	session, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	thread := ServiceThreadID("task-standalone")
+	result, err := session.Run(t.Context(), thread, "answer briefly", func(Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != Completed {
+		t.Fatalf("status %q reason %q", result.Status, result.Reason)
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, closeStore, err := openSQLThreadStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeStore.Close()
+	info, err := reopened.Stat(t.Context(), thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Header.Meta["workdir"] != workdir {
+		t.Fatalf("metadata %#v", info.Header.Meta)
+	}
+}
+
+// TestServiceCanContinueCLIStartedSharedThread is the migration invariant that
+// motivated the shared store: a headless CLI process may start a task thread,
+// exit, and the service can continue that exact thread because the workspace's
+// durable agent identity, workspace binding and SQL log all agree.
+func TestServiceCanContinueCLIStartedSharedThread(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		sseReply(w, map[string]any{"content": "continued"}, "stop")
+	}))
+	defer provider.Close()
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	storePath := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	workdir := t.TempDir()
+	configDir := t.TempDir()
+	thread := ServiceThreadID("task-shared")
+	cli, err := Open(Config{
+		Workdir: workdir, ConfigDir: configDir, Model: "openai:fixture", ApprovalMode: "auto",
+		AgentName: "task-shared", SessionStorePath: storePath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := cli.Run(t.Context(), thread, "start", func(Event) error { return nil })
+	if err != nil || result.Status != Completed {
+		t.Fatalf("cli result %+v err=%v", result, err)
+	}
+	if err := cli.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := OpenServiceStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, Workers: 1, Token: "test-token"}, []ServiceWorkspace{{
+		Name: "task-shared",
+		Config: Config{
+			Workdir: workdir, ConfigDir: configDir, Model: "openai:fixture", ApprovalMode: "auto", AgentName: "task-shared",
+		},
+		Lock: func(context.Context) (func() error, error) { return func() error { return nil }, nil },
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	raw, _ := json.Marshal(map[string]any{"agent": "task-shared", "prompt": "continue"})
+	req := httptest.NewRequest("POST", "/v1/threads/"+url.PathEscape(thread)+"/runs", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer test-token")
+	w := httptest.NewRecorder()
+	service.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"done"`) {
+		t.Fatalf("service continuation %d: %s", w.Code, w.Body)
+	}
+}
+
+// TestWorkspaceFactoryRebuildsWhenApprovalModeTightens proves that a persisted
+// operator policy change is honored by the next service operation even though
+// workspace agents are otherwise cached for process-manager continuity.
+func TestWorkspaceFactoryRebuildsWhenApprovalModeTightens(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "fixture")
+	mode := "auto"
+	base := Config{
+		Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:fixture", ApprovalMode: mode,
+	}
+	factory := &workspaceAgentFactory{
+		cfg:  base,
+		name: "task-dynamic",
+		lock: func(context.Context) (func() error, error) { return func() error { return nil }, nil },
+		reload: func(context.Context) (Config, error) {
+			next := base
+			next.ApprovalMode = mode
+			return next, nil
+		},
+		store: log.NewMemory(),
+	}
+	if _, err := factory.build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	first := factory.a
+	mode = "plan"
+	if _, err := factory.build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if factory.a == first {
+		t.Fatal("tightened approval mode reused the stale workspace agent")
+	}
+	if len(factory.retired) != 1 || factory.retired[0] != first {
+		t.Fatalf("retired agents = %#v", factory.retired)
+	}
+	if err := factory.close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRestoreCheckpointScansPausedServiceThreads reproduces the service-only
+// rollback hazard: REST can create a second thread in the same workspace while
+// the task record still names the CLI thread. Restore must see that paused
+// service conversation before discarding checkout edits.
+func TestRestoreCheckpointScansPausedServiceThreads(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		sseTool(w, "service-write", "write_file", `{"path":"changed.txt","content":"changed"}`)
+	}))
+	defer provider.Close()
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	workdir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = workdir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+	checkpoint, err := CreateCheckpoint(t.Context(), workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{
+		Workdir: workdir, ConfigDir: t.TempDir(), Model: "openai:fixture", ApprovalMode: "ask",
+		AgentName: "task-service", SessionStorePath: filepath.Join(t.TempDir(), "sessions", "service", "coder.db"),
+	}
+	session, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	serviceThread := "local/operator/rest-thread"
+	result, err := session.Run(t.Context(), serviceThread, "write a file", func(Event) error { return nil })
+	if err != nil || result.Status != NeedsApproval {
+		t.Fatalf("service thread result %+v err=%v", result, err)
+	}
+
+	err = RestoreCheckpoint(t.Context(), cfg, ServiceThreadID("task-service"), checkpoint)
+	if err == nil || !strings.Contains(err.Error(), "waiting for an answer") {
+		t.Fatalf("restore error = %v", err)
+	}
+}
+
+// TestWorkspaceLockContentionWaits reproduces the queued-worker case in which
+// another coder process holds the checkout when a service run starts. The run
+// must wait for execution instead of being acknowledged as a terminal failure
+// without ever touching the workspace.
+func TestWorkspaceLockContentionWaits(t *testing.T) {
+	var calls atomic.Int32
+	locked := lockedWorkspaceAgent{lock: func(context.Context) (func() error, error) {
+		if calls.Add(1) == 1 {
+			return nil, fmt.Errorf("task is in use: %w", log.ErrAlreadyOwned)
+		}
+		return func() error { return nil }, nil
+	}}
+	ran := false
+	if err := locked.withLock(t.Context(), func() error { ran = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !ran || calls.Load() != 2 {
+		t.Fatalf("ran=%v lock calls=%d", ran, calls.Load())
+	}
+}
+
+func TestOpenServiceStoreAllowsSymlinkedStateRoot(t *testing.T) {
+	real := t.TempDir()
+	linkParent := t.TempDir()
+	link := filepath.Join(linkParent, "coder-home")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenServiceStore(filepath.Join(link, "threads3", "sessions", "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(real, "threads3", "sessions", "service", "coder.db")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenServiceStoreRejectsSessionsSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "threads3"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "threads3", "sessions")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenServiceStore(filepath.Join(root, "threads3", "sessions", "service", "coder.db")); err == nil ||
+		!strings.Contains(err.Error(), "must not relocate") {
+		t.Fatalf("err %v", err)
+	}
+}

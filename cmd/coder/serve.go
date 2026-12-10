@@ -1,0 +1,286 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/workspace"
+)
+
+// serveCommand runs coder's single-operator worker service. v0 intentionally
+// serves existing task workspaces rather than creating tasks itself: GitHub
+// intake, task placement and the web console are later product slices. The
+// important boundary proven here is that CLI and REST workers share one SQL
+// thread log and one durable queue without weakening workspace execution
+// isolation.
+func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("coder serve", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	addr := flags.String("addr", "127.0.0.1:7788", "loopback listen address")
+	workers := flags.Int("workers", 4, "queued run workers")
+	tokenFile := flags.String("token-file", "", "operator bearer token file (default: <state>/threads3/sessions/service/operator-token)")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	fail := func(err error) int { return commandError(ctx, stderr, err) }
+	if flags.NArg() != 0 || *workers <= 0 {
+		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--token-file <path>]"))
+	}
+	if err := validateLoopbackAddr(*addr); err != nil {
+		return fail(err)
+	}
+	state, err := workspace.StateDir()
+	if err != nil {
+		return fail(err)
+	}
+	if *tokenFile == "" {
+		*tokenFile = filepath.Join(state, "threads3", "sessions", "service", "operator-token")
+	}
+	workspaces, warnings := serviceWorkspaces(ctx, state)
+	token, err := ensureServiceToken(*tokenFile)
+	if err != nil {
+		return fail(err)
+	}
+	if err := validateServiceTokenLocation(*tokenFile, workspaces); err != nil {
+		return fail(err)
+	}
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		return fail(err)
+	}
+	for _, warning := range warnings {
+		fmt.Fprintln(stderr, "coder serve:", warning)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: *workers, Token: token}, workspaces)
+	if err != nil {
+		return fail(err)
+	}
+	listener, err := net.Listen("tcp", *addr)
+	if err != nil {
+		_ = service.Close()
+		return fail(err)
+	}
+	server := &http.Server{
+		Handler:           service.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+	fmt.Fprintf(stderr, "coder service listening on http://%s (%d workspace agents; token file %s)\n", listener.Addr(), len(workspaces), *tokenFile)
+	var runErr error
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		runErr = server.Shutdown(shutdownCtx)
+		cancel()
+		if runErr != nil {
+			// Shutdown can expire while a streaming request or queued invocation is
+			// still unwinding. Closing the listener/connections lets Service.Close
+			// cancel the durable workers rather than waiting forever for HTTP.
+			_ = server.Close()
+		}
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			runErr = err
+		}
+	}
+	closeErr := service.Close()
+	if err := errors.Join(runErr, closeErr); err != nil && ctx.Err() == nil {
+		return fail(err)
+	}
+	if closeErr != nil {
+		return fail(closeErr)
+	}
+	if ctx.Err() != nil {
+		return exitCode(t3.Cancelled)
+	}
+	return 0
+}
+
+// validateServiceTokenLocation keeps the service control-plane credential out
+// of every exported checkout. File tools are workspace-confined rather than
+// shell-policy-confined, so accepting a custom token file inside a workspace
+// would let the model read operator credentials through an ordinary read_file
+// call even though the default sessions subtree is hidden from shell commands.
+func validateServiceTokenLocation(path string, workspaces []t3.ServiceWorkspace) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return fmt.Errorf("resolve service token file: %w", err)
+	}
+	for _, workspace := range workspaces {
+		root := workspace.Config.Workdir
+		if root == "" {
+			continue
+		}
+		if canonical, err := filepath.EvalSymlinks(root); err == nil {
+			root = canonical
+		}
+		if resolved == root {
+			return fmt.Errorf("service token file %q must not be inside exported workspace %q", abs, root)
+		}
+		if rel, err := filepath.Rel(root, resolved); err == nil && filepath.IsLocal(rel) {
+			return fmt.Errorf("service token file %q must not be inside exported workspace %q", abs, root)
+		}
+	}
+	return nil
+}
+
+// validateLoopbackAddr keeps v0's bearer-token HTTP transport off physical
+// networks. Remote service access needs TLS/OIDC or a reverse proxy design;
+// accepting a token alone on an unencrypted wildcard listener would expose
+// both the token and full workspace execution capability.
+func validateLoopbackAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid listen address: %w", err)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return errors.New("coder serve v0 only supports loopback listen addresses")
+	}
+	return nil
+}
+
+// serviceWorkspaces validates and exports every recorded task workspace. The
+// service does not take task locks at registration time: a workspace is locked
+// only for the lifetime of one invocation, so a paused approval does not block
+// later CLI inspection or the approval resume that unblocks it.
+func serviceWorkspaces(ctx context.Context, state string) ([]t3.ServiceWorkspace, []error) {
+	items, err := workspace.List(state)
+	if err != nil {
+		return nil, []error{err}
+	}
+	out := make([]t3.ServiceWorkspace, 0, len(items))
+	var warnings []error
+	for _, item := range items {
+		cfg, err := serviceWorkspaceConfig(ctx, state, item.ID)
+		if err != nil {
+			warnings = append(warnings, fmt.Errorf("skip %s: %w", item.ID, err))
+			continue
+		}
+		id := item.ID
+		out = append(out, t3.ServiceWorkspace{
+			Name:   id,
+			Config: cfg,
+			Lock: func(ctx context.Context) (func() error, error) {
+				return workspace.Lock(ctx, state, id)
+			},
+			Reload: func(ctx context.Context) (t3.Config, error) {
+				return serviceWorkspaceConfig(ctx, state, id)
+			},
+		})
+	}
+	return out, warnings
+}
+
+// serviceWorkspaceConfig reads the current durable task settings for one
+// exported workspace. It is used both for startup registration and for the
+// per-operation reload hook, so an operator tightening the persisted approval
+// mode takes effect before the next service invocation rather than only after
+// a service restart.
+func serviceWorkspaceConfig(ctx context.Context, state, id string) (t3.Config, error) {
+	w, err := workspace.Open(ctx, state, id)
+	if err != nil {
+		return t3.Config{}, err
+	}
+	if w.Model == "" || w.ApprovalMode == "" {
+		return t3.Config{}, errors.New("task does not have recorded session settings")
+	}
+	cfg := taskConfig(state, w)
+	// The service injects its already-open shared store object. Clearing the
+	// standalone reopen path is not merely an optimization: it makes accidental
+	// ownership of two SQLite connections by one agent explicit instead of
+	// creating avoidable write contention.
+	cfg.SessionStorePath = ""
+	return cfg, nil
+}
+
+// ensureServiceToken reads or creates the local operator credential. The token
+// itself is never printed: shell history and service logs must not become the
+// secret store. The state file is mode 0600 and replacement is atomic so a
+// crash cannot leave a partially written credential that sometimes
+// authenticates and sometimes does not.
+func ensureServiceToken(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if info, err := os.Lstat(abs); err == nil {
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("service token file %q is not a regular file", abs)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			return "", fmt.Errorf("service token file %q must not be readable or writable by group/other users", abs)
+		}
+		raw, err := os.ReadFile(abs)
+		if err != nil {
+			return "", err
+		}
+		token := strings.TrimSpace(string(raw))
+		if len(token) < 32 {
+			return "", errors.New("service token file is too short; replace it with at least 32 random characters")
+		}
+		return token, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
+		return "", err
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(raw[:])
+	tmp, err := os.CreateTemp(filepath.Dir(abs), ".service-token-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if _, err := tmp.WriteString(token + "\n"); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpName, abs); err != nil {
+		return "", err
+	}
+	if dir, err := os.Open(filepath.Dir(abs)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
+	return token, nil
+}

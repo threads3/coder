@@ -3,6 +3,7 @@ package t3
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"math"
@@ -14,6 +15,7 @@ import (
 	"github.com/threads3/threads3/agent"
 	"github.com/threads3/threads3/deep"
 	"github.com/threads3/threads3/integrations/model/provider"
+	"github.com/threads3/threads3/log"
 	"github.com/threads3/threads3/model"
 	"github.com/threads3/threads3/model/router"
 	"github.com/threads3/threads3/policy"
@@ -67,6 +69,13 @@ func (b Budget) framework() (deep.BudgetConfig, bool) {
 
 type Config struct {
 	Workdir, ConfigDir, Model, ApprovalMode, GitCommonDir string
+	// AgentName is the durable service identity written to newly created
+	// top-level threads. Ordinary CLI sessions keep the empty default "coder";
+	// task-backed configs use the task ID so a thread started by the CLI can
+	// later be run by the service agent registered under the same workspace
+	// identity. This is not a display label: x/serve uses the metadata to keep
+	// one thread attached to one workspace agent.
+	AgentName string
 	// Budget applies to each top-level run. The framework's parent-thread
 	// accounting includes usage rolled up from synchronous sub-agent results,
 	// so delegation cannot bypass the configured turn, token, duration or cost
@@ -111,7 +120,18 @@ type Config struct {
 	// Policy is the exact merged safety-policy snapshot for this task. It is
 	// raw JSON because durable task records must round-trip the launch-time
 	// policy without coupling internal/workspace to framework types.
-	Policy               json.RawMessage
+	Policy json.RawMessage
+	// SessionStore is an explicitly opened shared durable thread store. Service
+	// workers inject one process-wide store here so REST projections, approvals
+	// and the coding agent execution writes all use the same log backend. The
+	// store remains owned by the service, not by an individual agent or session.
+	SessionStore log.Store
+	// SessionStorePath is the SQLite database used by standalone CLI processes
+	// for tasks recorded with the shared-service backend. It is a path rather
+	// than a store object because resume/revise commands reconstruct the adapter
+	// in a new process. Empty keeps the legacy per-project JSONL backend for
+	// task records created before service support.
+	SessionStorePath     string
 	OnThreadChange       func(string) error
 	OnApprovalModeChange func(string) error
 }
@@ -189,10 +209,11 @@ type Session interface {
 }
 
 type session struct {
-	a     *code.Agent
-	cfg   Config
-	model string
-	mode  code.ApprovalMode
+	a          *code.Agent
+	cfg        Config
+	model      string
+	mode       code.ApprovalMode
+	closeStore func() error
 }
 
 func ValidateApprovalMode(s string) error {
@@ -233,8 +254,18 @@ func Open(cfg Config) (Session, error) {
 			return nil, fmt.Errorf("safety shadow root %q must be absolute", root)
 		}
 	}
-	s := &session{cfg: cfg, mode: mode}
+	store, closeStore, err := configuredThreadStore(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if store != nil {
+		cfg.SessionStore = store
+	}
+	s := &session{cfg: cfg, mode: mode, closeStore: closeStore}
 	if _, err := s.rebuild(cfg.Model); err != nil {
+		if closeStore != nil {
+			_ = closeStore()
+		}
 		return nil, err
 	}
 	return s, nil
@@ -245,11 +276,32 @@ func (s *session) rebuild(spec string) (*code.Agent, error) {
 }
 
 func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Agent, error) {
+	a, err := buildCodingAgent(s.cfg, spec, mode)
+	if err != nil {
+		return nil, err
+	}
+	if mode != s.mode && s.cfg.OnApprovalModeChange != nil {
+		if err := s.cfg.OnApprovalModeChange(string(mode)); err != nil {
+			_ = a.Close()
+			return nil, fmt.Errorf("persist approval mode: %w", err)
+		}
+	}
+	if s.a != nil {
+		_ = s.a.Close()
+	}
+	s.a, s.model, s.mode = a, spec, mode
+	return a, nil
+}
+
+// buildCodingAgent constructs the workspace-bound coding agent without
+// installing it in an interactive session. The service worker path uses the
+// same construction so shell policy, fallback models, read-only delegation and
+// budget middleware cannot diverge between CLI and REST execution.
+func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Agent, error) {
 	m, err := provider.Open(spec)
 	if err != nil {
 		return nil, err
 	}
-	cfg := s.cfg
 	var middleware []agent.Middleware
 	if budget, enabled := cfg.Budget.framework(); enabled {
 		middleware = append(middleware, deep.Budget(budget))
@@ -308,8 +360,13 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 		{Tool: "web_search", Decision: policy.DecisionDeny},
 	}
 	rules = append(rules, toolRules...)
+	name := cfg.AgentName
+	if name == "" {
+		name = "coder"
+	}
 	coding := code.Config{
-		Name: "coder", Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
+		Name: name, Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
+		SessionStore:     cfg.SessionStore,
 		Rules:            rules,
 		SandboxNetwork:   cfg.SandboxNetwork,
 		SandboxReadRoots: append([]string(nil), cfg.SandboxReadRoots...),
@@ -347,16 +404,6 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 	if err != nil {
 		return nil, err
 	}
-	if mode != s.mode && cfg.OnApprovalModeChange != nil {
-		if err := cfg.OnApprovalModeChange(string(mode)); err != nil {
-			_ = a.Close()
-			return nil, fmt.Errorf("persist approval mode: %w", err)
-		}
-	}
-	if s.a != nil {
-		_ = s.a.Close()
-	}
-	s.a, s.model, s.mode = a, spec, mode
 	return a, nil
 }
 
@@ -388,7 +435,16 @@ func (s gitMetadataSandbox) Wrap(ctx context.Context, spec sandbox.Spec, argv []
 	return s.Sandbox.Wrap(ctx, spec, argv)
 }
 
-func (s *session) Close() error { return s.a.Close() }
+func (s *session) Close() error {
+	var err error
+	if s.a != nil {
+		err = s.a.Close()
+	}
+	if s.closeStore != nil {
+		err = errors.Join(err, s.closeStore())
+	}
+	return err
+}
 
 func (s *session) interactiveConfig(thread string) tui.Config {
 	return tui.Config{

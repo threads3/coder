@@ -53,6 +53,24 @@ coder task cleanup <task-id>
 
 审批模式为 `plan`（只读）、`ask`（默认）、`auto` 和 `yolo`。使用启动参数 `--approve-mode` 选择；支持记录审批决定的会话可在交互界面使用 `/approve-mode <mode>` 切换。新模式保存在任务记录中，只影响尚未决定的工具调用，不改写既有审批结果。旧会话仍可查询模式，但不能切换。只对信任的本地仓库运行；worktree 不是沙箱。shell 网络默认关闭，模型 API 仍需连接所选提供商。
 
+### 本地 service/worker v0
+
+```sh
+coder serve --addr 127.0.0.1:7788 --workers 4
+```
+
+`coder serve` 把启动时已记录的任务 workspace 暴露为 REST/SSE worker agent，agent 名就是任务 ID。新任务使用共享 SQLite durable thread store 和 SQL queue，因此 CLI 的 `resume`/`revise` 与 service worker 查看、恢复的是同一份线程日志；REST 创建的 thread 会绑定精确 workspace，缺绑定的共享线程会拒绝执行。每次实际执行仍持有该 workspace 的本地 coder 锁，避免 service 与 CLI 同时修改同一 checkout。
+
+服务只监听 loopback，并要求 operator bearer token。token 默认在 `$CODER_HOME/threads3/sessions/service/operator-token`（或常规状态目录下的 `operator-token`），权限为 `0600`，不会打印到终端。最小调用示例：
+
+```sh
+TOKEN=$(cat "$CODER_HOME/threads3/sessions/service/operator-token")
+curl -sS -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") -H 'Content-Type: application/json' \
+  -d '{"agent":"<task-id>"}' http://127.0.0.1:7788/v1/threads
+```
+
+`-H @<(...)` 让 curl 从进程替换生成的文件读取 header，避免 bearer token 作为进程参数短暂暴露给其他本地用户。返回的 thread ID 包含 `/`，后续 URL 必须作为一个路径段进行 percent-encoding（`/` 写成 `%2F`）。v0 不创建任务、不迁移旧 JSONL 会话、不提供 Web UI 或多租户远程访问；启动后新增任务需要重启 service 才会注册。完整边界见 [docs/m5-service-worker-v0.md](docs/m5-service-worker-v0.md)。
+
 ### 编码安全策略
 
 coder 默认叠加两类内置保护。第一类是敏感文件保护：`.env`（`.env.example`、`.env.sample`、`.env.template` 除外）、常见私钥/证书容器（如 `*.pem`、`*.key`、`*.p12`、`*.pfx`）、`.netrc`、`.npmrc`、`.pypirc`、`.git-credentials`、`.aws/credentials`、`.kube/config` 和 `.docker/config.json` 在文件工具中需要显式批准后才能读写；这些审批可在交互界面回答，也可用 `coder resume --answers` 在非交互流程中回答。启动时已经存在的匹配文件还会在 shell 沙箱中隐藏读写。第二类是宿主凭据保护：`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.azure`、`~/.kube`、`~/.docker`、`~/.config/gcloud`、`~/.config/gh` 等标准凭据位置会对 shell 隐藏读写，避免 `cat ~/.ssh/id_rsa` 这类命令把宿主密钥带入模型上下文。危险 Git 丢弃命令和沙箱外执行仍按原有分类策略审批；web 工具在 coder 中始终拒绝。

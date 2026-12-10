@@ -13,6 +13,10 @@ import (
 	"time"
 )
 
+// SessionBackendSharedSQL marks tasks whose durable conversation lives in the
+// single-host service SQL database rather than a per-project JSONL directory.
+const SessionBackendSharedSQL = "shared-sql"
+
 // Workspace identifies a task's checkout and its starting revision.
 type Workspace struct {
 	ID           string `json:"task_id"`
@@ -22,9 +26,17 @@ type Workspace struct {
 	InPlace      bool   `json:"in_place"`
 	GitCommonDir string `json:"git_common_dir,omitempty"`
 	Thread       string `json:"thread_id,omitempty"`
-	Model        string `json:"model,omitempty"`
-	ApprovalMode string `json:"approval_mode,omitempty"`
-	Checkpoint   string `json:"checkpoint_id,omitempty"`
+	// SessionBackend records which durable thread backend this task was
+	// launched against. Empty means the original per-project JSONL layout and is
+	// kept for pre-service task records; shared-sql means the service database
+	// under the coder state directory. The marker is essential migration
+	// metadata: opening an old JSONL thread through the SQL service store (or
+	// the reverse) would look like a missing conversation rather than a backend
+	// mismatch.
+	SessionBackend string `json:"session_backend,omitempty"`
+	Model          string `json:"model,omitempty"`
+	ApprovalMode   string `json:"approval_mode,omitempty"`
+	Checkpoint     string `json:"checkpoint_id,omitempty"`
 	// Budget and fallback settings are launch-time product policy. They must
 	// live in the durable task record rather than only in the first CLI process:
 	// coder resume reconstructs the session in a new process and would otherwise
