@@ -386,6 +386,23 @@ func TestExtractPatchIgnoresVirtualenvInsideUninitializedSubmodule(t *testing.T)
 	if patch != "" || len(files) != 0 {
 		t.Fatalf("generated-only submodule content produced patch %q files %+v", patch, files)
 	}
+
+	// When pyvenv.cfg is at the replacement root, generated files and possible
+	// replacement source share one inseparable tree. Extraction must fail closed
+	// rather than silently keeping the gitlink and dropping that source.
+	if err := os.RemoveAll(venv); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "deps", "child", "pyvenv.cfg"), []byte("home = python\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "deps", "child", "fix.py"), []byte("source\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := ExtractPatch(t.Context(), checkout, base); err == nil ||
+		!strings.Contains(err.Error(), "itself a virtualenv") {
+		t.Fatalf("root virtualenv replacement error %v", err)
+	}
 }
 
 func TestExtractPatchAllowsIgnoredFileReplacingSubmodule(t *testing.T) {

@@ -268,6 +268,16 @@ func prepareSubmoduleReplacements(ctx context.Context, dir, index string) error 
 		if !info.IsDir() {
 			replacement = true
 		} else if _, err := os.Lstat(filepath.Join(fullPath, ".git")); os.IsNotExist(err) {
+			if _, err := os.Lstat(filepath.Join(fullPath, "pyvenv.cfg")); err == nil {
+				// A pyvenv.cfg at the replacement root makes the whole directory a
+				// Python environment. Unlike a nested `.venv`, there is no lossless
+				// boundary between generated environment files and source the task may
+				// deliberately have placed beside them. Keeping the gitlink would omit
+				// that source, while excluding the root would drop it, so fail closed.
+				return fmt.Errorf("submodule %s was replaced by a directory that is itself a virtualenv; move the environment outside the checkout or remove it before extracting the patch", link.Path)
+			} else if err != nil && !os.IsNotExist(err) {
+				return err
+			}
 			entries, readErr := os.ReadDir(fullPath)
 			if readErr != nil && !os.IsNotExist(readErr) {
 				return readErr
