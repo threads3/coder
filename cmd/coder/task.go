@@ -79,6 +79,8 @@ func taskConfig(state string, w workspace.Workspace) t3.Config {
 		// Copy the task-owned slice into every reconstructed adapter config. The
 		// adapter also copies it, but keeping this boundary clean prevents a
 		// resumed process from sharing mutable backing arrays across workspaces.
-		FallbackModels: append([]string(nil), w.FallbackModels...),
-		Policy:         append(json.RawMessage(nil), w.Policy...)}
+		FallbackModels:   append([]string(nil), w.FallbackModels...),
+		SandboxNetwork:   w.SandboxNetwork,
+		SandboxReadRoots: append([]string(nil), w.SandboxReadRoots...),
+		Policy:           append(json.RawMessage(nil), w.Policy...)}
 }

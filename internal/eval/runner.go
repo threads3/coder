@@ -36,12 +36,21 @@ type Options struct {
 	// in workspace.json. Every benchmark case receives identical bytes so policy
 	// comparisons are part of the controlled eval configuration rather than an
 	// accidental property of the process that launched it.
-	Policy         json.RawMessage
-	Python         string
-	Concurrency    int
-	HarnessWorkers int
-	Grade          bool
-	KeepWorkspaces bool
+	Policy json.RawMessage
+	// SandboxNetwork controls whether dependency installation and similar
+	// shell commands may use outbound network from inside the sandbox. This is
+	// deliberately an eval option rather than a global environment switch: the
+	// resulting agent behavior and cost profile are part of the experiment.
+	// SandboxReadRoots lists narrow host toolchain roots (such as pyenv) that
+	// remain visible when the framework enables its networked read-restricted
+	// sandbox profile.
+	SandboxNetwork   bool
+	SandboxReadRoots []string
+	Python           string
+	Concurrency      int
+	HarnessWorkers   int
+	Grade            bool
+	KeepWorkspaces   bool
 	// RecoveryEvery selects every Nth one-based case in deterministic dataset
 	// order for the cancellation/reopen probe: with 10 these are cases 10, 20,
 	// 30, 40 and 50. Zero disables the probe.
@@ -112,12 +121,14 @@ type HarnessReport struct {
 // Summary is the machine-readable v0 scorecard. Rates are plain floats rather
 // than percentages so downstream tools do not need to reverse formatting.
 type Summary struct {
-	SchemaVersion int    `json:"schema_version"`
-	RunID         string `json:"run_id"`
-	CreatedAt     string `json:"created_at"`
-	Model         string `json:"model"`
-	ApprovalMode  string `json:"approval_mode"`
-	CaseCount     int    `json:"case_count"`
+	SchemaVersion    int      `json:"schema_version"`
+	RunID            string   `json:"run_id"`
+	CreatedAt        string   `json:"created_at"`
+	Model            string   `json:"model"`
+	ApprovalMode     string   `json:"approval_mode"`
+	SandboxNetwork   bool     `json:"sandbox_network"`
+	SandboxReadRoots []string `json:"sandbox_read_roots,omitempty"`
+	CaseCount        int      `json:"case_count"`
 
 	ResolvedCases  int     `json:"resolved_cases"`
 	ResolutionRate float64 `json:"resolution_rate"`
@@ -324,13 +335,15 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	}
 
 	cfg := t3.Config{
-		Workdir:        workspace,
-		ConfigDir:      filepath.Join(caseDir, "threads3"),
-		Model:          opt.Model,
-		ApprovalMode:   opt.ApprovalMode,
-		Budget:         opt.Budget,
-		FallbackModels: append([]string(nil), opt.FallbackModels...),
-		Policy:         append(json.RawMessage(nil), opt.Policy...),
+		Workdir:          workspace,
+		ConfigDir:        filepath.Join(caseDir, "threads3"),
+		Model:            opt.Model,
+		ApprovalMode:     opt.ApprovalMode,
+		Budget:           opt.Budget,
+		FallbackModels:   append([]string(nil), opt.FallbackModels...),
+		SandboxNetwork:   opt.SandboxNetwork,
+		SandboxReadRoots: append([]string(nil), opt.SandboxReadRoots...),
+		Policy:           append(json.RawMessage(nil), opt.Policy...),
 	}
 	thread := "eval-" + c.InstanceID
 	result, recovery, err := runAgentWithRecovery(ctx, cfg, thread, c, index, opt, emit)
@@ -442,7 +455,7 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 	if err != nil {
 		return t3.Result{}, recovery, err
 	}
-	prompt := issuePrompt(c)
+	prompt := issuePrompt(c, opt.SandboxNetwork)
 	if recovery == nil {
 		result, _, runErr := runThroughTurnLimits(ctx, s, thread, prompt, emit)
 		closeErr := s.Close()
@@ -561,7 +574,17 @@ func defaultRunID() string {
 	return "eval-" + now.Format("20060102-150405") + "-" + strconv.FormatInt(now.UnixNano(), 36)
 }
 
-func issuePrompt(c Case) string {
+func issuePrompt(c Case, sandboxNetwork bool) string {
+	verification := "Run relevant verification when the checkout environment supports it. If dependencies or the environment are missing, say that verification was blocked or not run."
+	if sandboxNetwork {
+		// Network posture changes what "missing dependencies" means. A benchmark
+		// that merely enables outbound access but still tells the model to stop at
+		// the first missing package would measure the old offline behavior under a
+		// new flag. Scratch is the only durable writable location shared by all
+		// shell calls in the run, so the prompt gives concrete install shapes that
+		// neither touch the host home nor require an outside_sandbox approval.
+		verification = "Run relevant verification when the checkout environment supports it. The sandbox has outbound network. If dependencies are missing, install them inside the sandbox using scratch storage (for example `python -m venv \"$TMPDIR/venv\"` or `pip install --target \"$TMPDIR/deps\"`), then use that environment for verification. Do not request outside_sandbox merely for package installation. If installation or verification still cannot run inside the sandbox, say that it was blocked or not run."
+	}
 	return `You are being evaluated as an autonomous coding agent on one real SWE-bench Lite issue. Work only inside the current repository checkout.
 
 Rules:
@@ -569,7 +592,7 @@ Rules:
 - Do not create git commits, rewrite git refs, or modify git metadata; leave the fix as uncommitted worktree changes so it can be extracted as a patch.
 - Do not look for benchmark answers, oracle patches, hidden tests, or evaluation harness files. They are not part of the repository.
 - Read the relevant code and existing tests before editing.
-- Run relevant verification when the checkout environment supports it. If dependencies or the environment are missing, say that verification was blocked or not run.
+- ` + verification + `
 - In your final answer, report exactly which verification commands ran and their observed results. Never claim tests passed unless a test command executed successfully in this workspace.
 
 Repository: ` + c.Repo + `
@@ -789,7 +812,7 @@ func set(values []string) map[string]bool {
 // exact known costs, and recovery uses only probes that genuinely interrupted
 // a running invocation.
 func summarize(reports []CaseReport, opt Options) Summary {
-	summary := Summary{SchemaVersion: 1, RunID: opt.RunID, CreatedAt: time.Now().UTC().Format(time.RFC3339), Model: opt.Model, ApprovalMode: opt.ApprovalMode, CaseCount: len(reports)}
+	summary := Summary{SchemaVersion: 1, RunID: opt.RunID, CreatedAt: time.Now().UTC().Format(time.RFC3339), Model: opt.Model, ApprovalMode: opt.ApprovalMode, SandboxNetwork: opt.SandboxNetwork, SandboxReadRoots: append([]string(nil), opt.SandboxReadRoots...), CaseCount: len(reports)}
 	knownCost := 0.0
 	for _, report := range reports {
 		if report.Resolved {
@@ -839,6 +862,10 @@ func renderMarkdown(s Summary) string {
 	fmt.Fprintf(&b, "| mean known case cost | $%.4f (%d known, %d unknown) |\n", s.MeanCaseCostUSD, s.CostKnownCount, s.CostUnknownCount)
 	fmt.Fprintf(&b, "| recovery | %d/%d attempted probes (%.1f%%) |\n", s.RecoverySucceeded, s.RecoveryAttempted, 100*s.RecoveryRate)
 	fmt.Fprintf(&b, "| false test claims | %d |\n", s.FalseTestClaims)
+	fmt.Fprintf(&b, "| sandbox network | %t |\n", s.SandboxNetwork)
+	if len(s.SandboxReadRoots) != 0 {
+		fmt.Fprintf(&b, "| sandbox read roots | %s |\n", strings.Join(s.SandboxReadRoots, "<br>"))
+	}
 	if s.Harness != nil {
 		fmt.Fprintf(&b, "\nOfficial harness: %d completed, %d unresolved, %d errors, %d infrastructure failures, %d empty patches.\n", s.Harness.CompletedInstances, s.Harness.UnresolvedInstances, s.Harness.ErrorInstances, s.Harness.InfraFailureInstances, s.Harness.EmptyPatchInstances)
 	}

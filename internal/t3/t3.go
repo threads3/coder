@@ -8,7 +8,6 @@ import (
 	"math"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -80,6 +79,18 @@ type Config struct {
 	// middleware: model-level failover preserves backup streaming deltas, and
 	// declarative sub-agents inheriting the main model receive the same chain.
 	FallbackModels []string
+	// SandboxNetwork allows sandboxed shell commands to use outbound network.
+	// The framework couples that capability with read-restricted subprocess
+	// filesystems and scrubs secret-looking inherited environment variables, so
+	// enabling it is suitable for controlled dependency installation without
+	// handing the model coder's model credentials or broad host reads.
+	// SandboxReadRoots grants narrow additional read-only toolchain/data roots
+	// that the restricted profile would otherwise hide (for example a pyenv
+	// installation outside the workspace). Keep both fields part of the durable
+	// eval configuration rather than ambient process state: two benchmark runs
+	// with different network posture must be distinguishable and reproducible.
+	SandboxNetwork   bool
+	SandboxReadRoots []string
 	// Policy is the exact merged safety-policy snapshot for this task. It is
 	// raw JSON because durable task records must round-trip the launch-time
 	// policy without coupling internal/workspace to framework types.
@@ -197,6 +208,7 @@ func Open(cfg Config) (Session, error) {
 	// model. Copy caller-owned slices once so later mutation of the original
 	// CLI/eval configuration cannot retroactively change a running session.
 	cfg.FallbackModels = append([]string(nil), cfg.FallbackModels...)
+	cfg.SandboxReadRoots = append([]string(nil), cfg.SandboxReadRoots...)
 	s := &session{cfg: cfg, mode: mode}
 	if _, err := s.rebuild(cfg.Model); err != nil {
 		return nil, err
@@ -274,10 +286,12 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 	rules = append(rules, toolRules...)
 	coding := code.Config{
 		Name: "coder", Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
-		Rules:        rules,
-		SystemPrompt: workflowPrompt,
-		Middleware:   middleware,
-		DeepOptions:  deepOptions,
+		Rules:            rules,
+		SandboxNetwork:   cfg.SandboxNetwork,
+		SandboxReadRoots: append([]string(nil), cfg.SandboxReadRoots...),
+		SystemPrompt:     workflowPrompt,
+		Middleware:       middleware,
+		DeepOptions:      deepOptions,
 	}
 	env, err := code.Prepare(coding)
 	if err != nil {
@@ -292,7 +306,16 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 	// permissions explicitly so rebuilding the agent cannot silently drop the
 	// safety filesystem rules when append allocates a new backing array.
 	coding.DeepOptions = deepOptions
-	if runtime.GOOS == "linux" && isWithin("/tmp", cfg.GitCommonDir) && !isWithin(env.Workdir, cfg.GitCommonDir) {
+	// A linked worktree keeps only a .git pointer inside the workspace; its
+	// object database and refs live in the source repository's common metadata
+	// directory. Fixed-argv git inspection is already intended to expose this
+	// repository's status/diff/log, and the decorator below adds the metadata
+	// root only to those git invocations rather than to arbitrary shell
+	// commands. The source repository's location therefore must not matter:
+	// restricting the grant to benchmark-style repositories under /tmp makes
+	// ordinary repositories under the user's home fail in exactly the same
+	// read-restricted networked sandbox.
+	if cfg.GitCommonDir != "" && !isWithin(env.Workdir, cfg.GitCommonDir) {
 		env.Sandbox.Impl = gitMetadataSandbox{Sandbox: env.Sandbox.ImplOrDefault(), path: cfg.GitCommonDir}
 	}
 	a, err := code.NewWithEnvironment(m, env, coding)
@@ -323,8 +346,18 @@ type gitMetadataSandbox struct {
 }
 
 func (s gitMetadataSandbox) Wrap(ctx context.Context, spec sandbox.Spec, argv []string) (*exec.Cmd, error) {
+	// Networked shells already use a read allowlist so arbitrary host files
+	// cannot be exfiltrated; the linked repository metadata root is a narrow
+	// addition to that existing posture. Offline inspection has no such
+	// exfiltration channel. It must keep the ordinary host read view because the
+	// git executable itself may live outside the small system-root list (for
+	// example in the Nix store), and making every offline git invocation
+	// read-restricted merely to reach metadata would break before git starts.
+	// The root is still appended in offline mode: bubblewrap's scratch tmpfs
+	// shadows host /tmp even when the rest of the host view is visible, and the
+	// framework now treats explicit ReadRoots as narrow exceptions to that
+	// shadow without turning on the broader restricted-read allowlist.
 	if len(argv) > 0 && argv[0] == "git" {
-		spec.RestrictReads = true
 		spec.ReadRoots = append(spec.ReadRoots[:len(spec.ReadRoots):len(spec.ReadRoots)], s.path)
 	}
 	return s.Sandbox.Wrap(ctx, spec, argv)

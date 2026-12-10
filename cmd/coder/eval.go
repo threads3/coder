@@ -40,6 +40,7 @@ func evalCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	runID := flags.String("run-id", "", "SWE-bench harness run id (default: generated)")
 	governance := addBudgetFlags(flags)
 	safetyFlags := addPolicyFlags(flags)
+	sandbox := addSandboxFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -66,6 +67,10 @@ func evalCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		return fail(err)
 	}
 	policySnapshot, err := safetyFlags.snapshot(state)
+	if err != nil {
+		return fail(err)
+	}
+	sandboxNetwork, sandboxReadRoots, err := sandbox.config()
 	if err != nil {
 		return fail(err)
 	}
@@ -99,20 +104,22 @@ func evalCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		}
 	}
 	summary, err := codereval.Run(ctx, cases, codereval.Options{
-		RunID:          *runID,
-		OutDir:         *out,
-		RepoCacheDir:   cache,
-		Model:          resolvedModel,
-		ApprovalMode:   *mode,
-		Budget:         budget,
-		FallbackModels: append([]string(nil), fallbackModels...),
-		Policy:         append(json.RawMessage(nil), policySnapshot...),
-		Python:         *python,
-		Concurrency:    *concurrency,
-		HarnessWorkers: *harnessWorkers,
-		Grade:          !*noGrade,
-		KeepWorkspaces: *keep,
-		RecoveryEvery:  *recoveryEvery,
+		RunID:            *runID,
+		OutDir:           *out,
+		RepoCacheDir:     cache,
+		Model:            resolvedModel,
+		ApprovalMode:     *mode,
+		Budget:           budget,
+		FallbackModels:   append([]string(nil), fallbackModels...),
+		Policy:           append(json.RawMessage(nil), policySnapshot...),
+		SandboxNetwork:   sandboxNetwork,
+		SandboxReadRoots: append([]string(nil), sandboxReadRoots...),
+		Python:           *python,
+		Concurrency:      *concurrency,
+		HarnessWorkers:   *harnessWorkers,
+		Grade:            !*noGrade,
+		KeepWorkspaces:   *keep,
+		RecoveryEvery:    *recoveryEvery,
 	})
 	// A harness failure is reported after artifacts were still written, so the
 	// summary path is useful output rather than information the user must infer.
