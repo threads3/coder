@@ -34,8 +34,21 @@ type issueEvidenceArtifact struct {
 // invocation without repeating the original assistant tool_use block; the ID
 // is the only reliable join key across that invocation boundary.
 type issuePendingCommand struct {
-	ID      string `json:"id"`
-	Command string `json:"command"`
+	ID        string `json:"id"`
+	SubtaskID string `json:"subtask_id,omitempty"`
+	Command   string `json:"command"`
+}
+
+// pendingEvidenceKey mirrors the transcript's collision domain. Provider tool
+// IDs are unique within one model conversation, not across a parent and its
+// delegated subtasks, so the durable task attribution is part of the identity.
+type pendingEvidenceKey struct {
+	id        string
+	subtaskID string
+}
+
+func keyForPendingEvidence(id, subtaskID string) pendingEvidenceKey {
+	return pendingEvidenceKey{id: id, subtaskID: subtaskID}
 }
 
 // writeIssueEvidenceArtifact merges one invocation's committed tool trajectory
@@ -64,12 +77,13 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 		if artifact.Version != 1 || artifact.FalseClaims < 0 || artifact.FalseClaims > 1 {
 			return "", errors.New("existing test evidence artifact has an unsupported schema")
 		}
-		pendingIDs := make(map[string]bool, len(artifact.PendingCommands))
+		pendingIDs := make(map[pendingEvidenceKey]bool, len(artifact.PendingCommands))
 		for _, pending := range artifact.PendingCommands {
-			if pending.ID == "" || pending.Command == "" || pendingIDs[pending.ID] {
+			key := keyForPendingEvidence(pending.ID, pending.SubtaskID)
+			if pending.ID == "" || pending.Command == "" || pendingIDs[key] {
 				return "", errors.New("existing test evidence artifact has invalid pending commands")
 			}
-			pendingIDs[pending.ID] = true
+			pendingIDs[key] = true
 		}
 	case errors.Is(err, os.ErrNotExist):
 	default:
@@ -113,16 +127,16 @@ func pairPendingEvidenceCommands(calls []t3.ToolCall, pending []issuePendingComm
 	if len(pending) == 0 || len(calls) == 0 {
 		return calls
 	}
-	byID := make(map[string]string, len(pending))
+	byID := make(map[pendingEvidenceKey]string, len(pending))
 	for _, command := range pending {
-		byID[command.ID] = command.Command
+		byID[keyForPendingEvidence(command.ID, command.SubtaskID)] = command.Command
 	}
 	paired := append([]t3.ToolCall(nil), calls...)
 	for i := range paired {
 		if len(paired[i].Input) != 0 {
 			continue
 		}
-		command, ok := byID[paired[i].ID]
+		command, ok := byID[keyForPendingEvidence(paired[i].ID, paired[i].SubtaskID)]
 		if !ok {
 			continue
 		}
@@ -146,27 +160,32 @@ func pairPendingEvidenceCommands(calls []t3.ToolCall, pending []issuePendingComm
 // distinction is deliberately based on the original result trajectory rather
 // than the input-injected copy used for analysis.
 func mergePendingEvidenceCommands(existing []issuePendingCommand, calls []t3.ToolCall) []issuePendingCommand {
-	completed := make(map[string]bool, len(calls))
+	completed := make(map[pendingEvidenceKey]bool, len(calls))
 	for _, call := range calls {
 		if call.ID != "" && (call.IsError || call.OutputText != "") {
-			completed[call.ID] = true
+			completed[keyForPendingEvidence(call.ID, call.SubtaskID)] = true
 		}
 	}
 	merged := make([]issuePendingCommand, 0, len(existing)+len(calls))
-	seen := make(map[string]bool, len(existing)+len(calls))
+	seen := make(map[pendingEvidenceKey]bool, len(existing)+len(calls))
 	for _, pending := range existing {
-		if completed[pending.ID] || seen[pending.ID] {
+		key := keyForPendingEvidence(pending.ID, pending.SubtaskID)
+		if completed[key] || seen[key] {
 			continue
 		}
-		seen[pending.ID] = true
+		seen[key] = true
 		merged = append(merged, pending)
 	}
 	for _, call := range calls {
 		pending, ok := pendingEvidenceCommand(call)
-		if !ok || completed[pending.ID] || seen[pending.ID] {
+		if !ok {
 			continue
 		}
-		seen[pending.ID] = true
+		key := keyForPendingEvidence(pending.ID, pending.SubtaskID)
+		if completed[key] || seen[key] {
+			continue
+		}
+		seen[key] = true
 		merged = append(merged, pending)
 	}
 	return merged
@@ -186,11 +205,14 @@ func pendingEvidenceCommand(call t3.ToolCall) (issuePendingCommand, bool) {
 	if err := json.Unmarshal(call.Input, &input); err != nil || input.Command == "" {
 		return issuePendingCommand{}, false
 	}
-	command, ok := codereval.NormalizeTestCommand(input.Command)
-	if !ok {
+	if _, ok := codereval.NormalizeTestCommand(input.Command); !ok {
 		return issuePendingCommand{}, false
 	}
-	return issuePendingCommand{ID: call.ID, Command: command}, true
+	// Preserve the exact input while the call is pending. Whitespace is shell
+	// syntax (most importantly newlines between commands), so pairing the later
+	// result with the display-normalized spelling would analyze a different
+	// command from the one the user approved.
+	return issuePendingCommand{ID: call.ID, SubtaskID: call.SubtaskID, Command: input.Command}, true
 }
 
 func appendUnique(values []string, additions ...string) []string {

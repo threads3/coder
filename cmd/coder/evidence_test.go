@@ -94,6 +94,53 @@ func TestWriteIssueEvidenceArtifactPairsApprovedTestResult(t *testing.T) {
 	}
 }
 
+func TestWriteIssueEvidenceArtifactPairsApprovedMultilineTest(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	pending := t3.ToolCall{
+		ID:    "approved-multiline-test",
+		Name:  "bash",
+		Input: json.RawMessage(`{"command":"cd tests\npytest -q"}`),
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{pending}}); err != nil {
+		t.Fatal(err)
+	}
+	resumedResult := t3.ToolCall{ID: "approved-multiline-test", OutputText: "1 passed\n[exit code: 0]"}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{resumedResult}, Text: "Tests passed."}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if len(artifact.SuccessfulCommands) != 1 || artifact.FalseClaims != 0 {
+		t.Fatalf("approved multiline test was not preserved: %+v", artifact)
+	}
+}
+
+func TestWriteIssueEvidenceArtifactDoesNotCompletePendingTestOnSubtaskCollision(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	pending := t3.ToolCall{
+		ID:    "shared-call-id",
+		Name:  "bash",
+		Input: json.RawMessage(`{"command":"pytest -q"}`),
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{pending}}); err != nil {
+		t.Fatal(err)
+	}
+	// Provider IDs are only scoped to one model conversation. A delegated task
+	// may reuse the parent's ID; its completion must not retire the parent's
+	// pending test before that test's own result arrives in a later invocation.
+	delegated := t3.ToolCall{ID: "shared-call-id", SubtaskID: "delegate-1", Name: "bash", OutputText: "unrelated\n[exit code: 1]"}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{delegated}}); err != nil {
+		t.Fatal(err)
+	}
+	resumedResult := t3.ToolCall{ID: "shared-call-id", OutputText: "1 passed\n[exit code: 0]"}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{resumedResult}, Text: "Tests passed."}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if len(artifact.SuccessfulCommands) != 1 || artifact.SuccessfulCommands[0] != "pytest -q" || artifact.FalseClaims != 0 {
+		t.Fatalf("subtask ID collision consumed the parent test evidence: %+v", artifact)
+	}
+}
+
 func TestWriteIssueEvidenceArtifactRecordsFalseClaim(t *testing.T) {
 	state, w, path := evidenceTestTask(t)
 	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{Text: "Tests passed."}); err != nil {
