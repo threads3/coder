@@ -111,3 +111,48 @@ func TestGetPullRequestStatusUsesBoundedReadOnlyEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestGetPullRequestStatusFetchesLatestFeedbackPage(t *testing.T) {
+	var requestPages []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		requestPages = append(requestPages, r.URL.String())
+		if r.URL.Path == "/repos/threads3/coder/pulls/12" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": 12, "head": map[string]string{"sha": "0123456789012345678901234567890123456789"}})
+			return
+		}
+		if r.URL.Path == "/repos/threads3/coder/commits/0123456789012345678901234567890123456789/check-runs" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 0, "check_runs": []map[string]any{}})
+			return
+		}
+		page := r.URL.Query().Get("page")
+		if page == "" || page == "1" {
+			lastURL := strings.Replace(r.URL.String(), "page=1", "page=2", 1)
+			w.Header().Set("Link", `<`+lastURL+`>; rel="next", <`+lastURL+`>; rel="last"`)
+		}
+		body := "older"
+		if page == "2" {
+			body = "newest"
+		}
+		user := map[string]string{"login": "reviewer"}
+		switch r.URL.Path {
+		case "/repos/threads3/coder/pulls/12/reviews":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"state": "COMMENTED", "body": body, "submitted_at": time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC), "user": user}})
+		case "/repos/threads3/coder/pulls/12/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"body": body, "created_at": time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC), "user": user}})
+		case "/repos/threads3/coder/issues/12/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"body": body, "created_at": time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC), "user": user}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	status, err := (Client{BaseURL: server.URL}).GetPullRequestStatus(t.Context(), Reference{Owner: "threads3", Repo: "coder", Number: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Reviews) != 2 || len(status.ReviewComments) != 2 || len(status.IssueComments) != 2 ||
+		status.Reviews[1].Body != "newest" || status.ReviewComments[1].Body != "newest" || status.IssueComments[1].Body != "newest" {
+		t.Fatalf("status did not combine the latest feedback pages: %+v\nrequests: %v", status, requestPages)
+	}
+}

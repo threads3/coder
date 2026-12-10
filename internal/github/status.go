@@ -1,7 +1,9 @@
 package github
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -199,9 +201,9 @@ func (c Client) GetPullRequestStatus(ctx context.Context, ref Reference) (PullRe
 	status.Checks = checks
 	status.ChecksTruncated = runs.TotalCount > len(runs.CheckRuns) || len(runs.CheckRuns) == statusFetchLimit
 
-	var reviews []pullReviewResponse
 	endpoint = fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews?per_page=%d", owner, repo, ref.Number, statusFetchLimit)
-	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &reviews, http.StatusOK); err != nil {
+	reviews, err := fetchStatusFeedback[pullReviewResponse](ctx, c, endpoint)
+	if err != nil {
 		return PullRequestStatus{}, fmt.Errorf("read pull request reviews: %w", err)
 	}
 	reviewItems := make([]PullRequestReview, 0, len(reviews))
@@ -214,9 +216,9 @@ func (c Client) GetPullRequestStatus(ctx context.Context, ref Reference) (PullRe
 	sort.SliceStable(reviewItems, func(i, j int) bool { return reviewItems[i].SubmittedAt.Before(reviewItems[j].SubmittedAt) })
 	status.Reviews, status.ReviewsTruncated = retainStatusItems(reviewItems)
 
-	var reviewComments []pullReviewCommentResponse
 	endpoint = fmt.Sprintf("/repos/%s/%s/pulls/%d/comments?per_page=%d", owner, repo, ref.Number, statusFetchLimit)
-	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &reviewComments, http.StatusOK); err != nil {
+	reviewComments, err := fetchStatusFeedback[pullReviewCommentResponse](ctx, c, endpoint)
+	if err != nil {
 		return PullRequestStatus{}, fmt.Errorf("read pull request review comments: %w", err)
 	}
 	reviewCommentItems := make([]PullRequestReviewComment, 0, len(reviewComments))
@@ -229,9 +231,9 @@ func (c Client) GetPullRequestStatus(ctx context.Context, ref Reference) (PullRe
 	sort.SliceStable(reviewCommentItems, func(i, j int) bool { return reviewCommentItems[i].CreatedAt.Before(reviewCommentItems[j].CreatedAt) })
 	status.ReviewComments, status.ReviewCommentsTruncated = retainStatusItems(reviewCommentItems)
 
-	var issueComments []commentResponse
 	endpoint = fmt.Sprintf("/repos/%s/%s/issues/%d/comments?per_page=%d", owner, repo, ref.Number, statusFetchLimit)
-	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &issueComments, http.StatusOK); err != nil {
+	issueComments, err := fetchStatusFeedback[commentResponse](ctx, c, endpoint)
+	if err != nil {
 		return PullRequestStatus{}, fmt.Errorf("read pull request conversation comments: %w", err)
 	}
 	issueCommentItems := make([]PullRequestIssueComment, 0, len(issueComments))
@@ -244,6 +246,95 @@ func (c Client) GetPullRequestStatus(ctx context.Context, ref Reference) (PullRe
 	sort.SliceStable(issueCommentItems, func(i, j int) bool { return issueCommentItems[i].CreatedAt.Before(issueCommentItems[j].CreatedAt) })
 	status.IssueComments, status.IssueCommentsTruncated = retainStatusItems(issueCommentItems)
 	return status, nil
+}
+
+// fetchStatusFeedback follows GitHub's rel="last" pagination link and then
+// walks backward far enough to retain a complete latest window. This matters
+// when the final page has fewer entries than the retention limit: returning
+// only that page would show one newest comment but erase the preceding
+// nineteen, while reading only page one would miss the newest feedback
+// entirely. Pages are prepended in ascending order; the later retention cap
+// still decides how much of this bounded window is exposed.
+func fetchStatusFeedback[T any](ctx context.Context, c Client, endpoint string) ([]T, error) {
+	first, err := statusPageEndpoint(endpoint, 1)
+	if err != nil {
+		return nil, err
+	}
+	firstBody, headers, err := c.doJSONResponse(ctx, http.MethodGet, first, nil, http.StatusOK)
+	if err != nil {
+		return nil, err
+	}
+	last := gitHubLastPage(headers.Get("Link"))
+	if last <= 1 {
+		var items []T
+		if err := json.NewDecoder(bytes.NewReader(firstBody)).Decode(&items); err != nil {
+			return nil, fmt.Errorf("decode GitHub API response: %w", err)
+		}
+		return items, nil
+	}
+
+	items := make([]T, 0, statusRetainLimit)
+	for page := last; page >= 1 && len(items) < statusRetainLimit; page-- {
+		body := firstBody
+		if page != 1 {
+			pageEndpoint, err := statusPageEndpoint(endpoint, page)
+			if err != nil {
+				return nil, err
+			}
+			body, _, err = c.doJSONResponse(ctx, http.MethodGet, pageEndpoint, nil, http.StatusOK)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var pageItems []T
+		if err := json.NewDecoder(bytes.NewReader(body)).Decode(&pageItems); err != nil {
+			return nil, fmt.Errorf("decode GitHub API response: %w", err)
+		}
+		items = append(pageItems, items...)
+	}
+	return items, nil
+}
+
+// statusPageEndpoint sets the page as a real query parameter. String
+// replacement is not safe here because the parameter name "page" is also a
+// suffix of "per_page"; replacing text would corrupt the page size rather than
+// follow GitHub's pagination link.
+func statusPageEndpoint(endpoint string, page int) (string, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "", fmt.Errorf("parse GitHub API endpoint: %w", err)
+	}
+	query := u.Query()
+	query.Set("page", strconv.Itoa(page))
+	u.RawQuery = query.Encode()
+	return u.String(), nil
+}
+
+// gitHubLastPage extracts the page number from a standard RFC 5988 Link
+// header. GitHub generates these URLs itself; a missing or malformed rel=last
+// entry means there is no later page to follow, not a reason to fail the whole
+// status read.
+func gitHubLastPage(linkHeader string) int {
+	for _, part := range strings.Split(linkHeader, ",") {
+		if !strings.Contains(part, `rel="last"`) {
+			continue
+		}
+		start := strings.Index(part, "<")
+		end := strings.Index(part, ">")
+		if start < 0 || end <= start+1 {
+			return 0
+		}
+		link, err := url.Parse(part[start+1 : end])
+		if err != nil {
+			return 0
+		}
+		page, err := strconv.Atoi(link.Query().Get("page"))
+		if err != nil {
+			return 0
+		}
+		return page
+	}
+	return 0
 }
 
 // retainStatusItems keeps the latest entries in API order. Reaching the fetch
