@@ -441,6 +441,13 @@ func TestEstimateCostUsesCatalogPricing(t *testing.T) {
 	if math.Abs(cost-0.00048) > 1e-9 {
 		t.Fatalf("deepseek cost %.8f", cost)
 	}
+	// Aggregate usage cannot price tiered models honestly: 120,000 input tokens
+	// may be one request above the tier threshold or two independent 60,000-token
+	// requests below it. Until eval carries per-call usage, the accurate result is
+	// unknown rather than a single blended tier applied to the whole case.
+	if _, known := estimateCost("anthropic:claude-haiku-5-5", &schema.Usage{InputTokens: 120000, OutputTokens: 1000, Known: true}); known {
+		t.Fatal("tiered cumulative usage unexpectedly produced a known cost")
+	}
 	if _, known := estimateCost("example:unknown", &schema.Usage{InputTokens: 1, Known: true}); known {
 		t.Fatal("unknown model unexpectedly produced a known cost")
 	}

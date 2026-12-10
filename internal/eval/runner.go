@@ -645,6 +645,14 @@ func estimateCost(spec string, usage *schema.Usage) (float64, bool) {
 	if !ok {
 		return 0, false
 	}
+	if len(entry.Price.Tiers) != 0 {
+		// Catalog tiers are defined per request, while agent.Result.Usage is a
+		// cumulative invocation total. The same total can legitimately represent
+		// one large request or several smaller requests in different tiers, so a
+		// single exact dollar figure is unknowable at this aggregation level.
+		// Report unknown rather than applying the crossed tier to every token.
+		return 0, false
+	}
 	return entry.Cost(*usage)
 }
 
