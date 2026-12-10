@@ -29,6 +29,12 @@ type issueEvidenceArtifact struct {
 	Claims                   []string                        `json:"claims,omitempty"`
 	FalseClaims              int                             `json:"false_claims"`
 	PendingCommands          []issuePendingCommand           `json:"pending_commands,omitempty"`
+	// ThreadCursors records the next unread durable log sequence for the
+	// canonical service thread and each delegated child thread. It is local
+	// artifact bookkeeping rather than model-visible evidence: advancing it
+	// only after the artifact write succeeds is what makes crash recovery
+	// exact instead of treating already-reviewed passes as fresh evidence.
+	ThreadCursors map[string]int64 `json:"thread_cursors,omitempty"`
 }
 
 // issuePendingCommand preserves the command half of a test shell call whose
@@ -62,6 +68,15 @@ func keyForPendingEvidence(id, subtaskID string) pendingEvidenceKey {
 // silent replacement would destroy the audit trail this artifact exists to
 // provide.
 func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.Result) (string, error) {
+	return writeIssueEvidenceArtifactWithCursors(state, w, result, nil)
+}
+
+// writeIssueEvidenceArtifactWithCursors is the service-aware form of the
+// artifact writer. A nil cursor map is the streaming CLI path: it has no
+// durable shared service log cursor to persist. A non-nil map is stored only
+// after the evidence merge succeeds, so interrupted service workers re-read
+// exactly the committed messages that never made it into the prior artifact.
+func writeIssueEvidenceArtifactWithCursors(state string, w workspace.Workspace, result t3.Result, threadCursors map[string]int64) (string, error) {
 	if w.IssueURL == "" {
 		return "", nil
 	}
@@ -133,6 +148,12 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 			if artifact.FalseClaims != 0 {
 				break
 			}
+		}
+	}
+	if threadCursors != nil {
+		artifact.ThreadCursors = make(map[string]int64, len(threadCursors))
+		for thread, cursor := range threadCursors {
+			artifact.ThreadCursors[thread] = cursor
 		}
 	}
 	artifact.GeneratedAt = time.Now().UTC()
@@ -208,6 +229,36 @@ func failedReruns(priorSuccessful []string, current codereval.TestEvidence) map[
 	return invalidated
 }
 
+// readIssueEvidenceCursorSnapshot reads only the artifact bookkeeping needed
+// before reconstructing service evidence. Corruption is returned before any
+// new merge starts so a damaged audit trail is never silently treated as an
+// empty cursor and replayed as fresh evidence.
+func readIssueEvidenceCursorSnapshot(state, id string) (map[string]int64, error) {
+	task, err := workspace.TaskDir(state, id)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(filepath.Join(task, "evidence.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]int64{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var artifact issueEvidenceArtifact
+	if err := json.Unmarshal(raw, &artifact); err != nil {
+		return nil, fmt.Errorf("existing test evidence artifact is corrupt: %w", err)
+	}
+	if err := validateIssueEvidenceArtifact(artifact); err != nil {
+		return nil, err
+	}
+	cursors := make(map[string]int64, len(artifact.ThreadCursors))
+	for thread, cursor := range artifact.ThreadCursors {
+		cursors[thread] = cursor
+	}
+	return cursors, nil
+}
+
 // validateIssueEvidenceArtifact rejects schema states which would make the
 // merge or recovery join ambiguous. It is shared by the writer and publish
 // reader so neither path silently treats a corrupted audit artifact as merely
@@ -215,6 +266,11 @@ func failedReruns(priorSuccessful []string, current codereval.TestEvidence) map[
 func validateIssueEvidenceArtifact(artifact issueEvidenceArtifact) error {
 	if artifact.Version != 1 || artifact.FalseClaims < 0 || artifact.FalseClaims > 1 {
 		return errors.New("existing test evidence artifact has an unsupported schema")
+	}
+	for thread, cursor := range artifact.ThreadCursors {
+		if thread == "" || cursor < 0 {
+			return errors.New("existing test evidence artifact has invalid thread cursors")
+		}
 	}
 	pendingIDs := make(map[pendingEvidenceKey]bool, len(artifact.PendingCommands))
 	for _, pending := range artifact.PendingCommands {

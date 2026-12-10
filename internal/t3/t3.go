@@ -478,11 +478,11 @@ func (s *session) InputReady(ctx context.Context, thread string) (bool, error) {
 
 type transcript struct {
 	calls []ToolCall
-	byID  map[string]int
+	byID  map[string][]int
 }
 
 func newTranscript() *transcript {
-	return &transcript{byID: map[string]int{}}
+	return &transcript{byID: map[string][]int{}}
 }
 
 // observe folds one committed message into the ordered tool trajectory.
@@ -500,17 +500,25 @@ func (t *transcript) observe(ev agent.Event) {
 	for _, b := range ev.Message.Content {
 		switch b.Type {
 		case schema.BlockToolUse:
-			t.byID[key(b.ToolCallID)] = len(t.calls)
+			t.byID[key(b.ToolCallID)] = append(t.byID[key(b.ToolCallID)], len(t.calls))
 			t.calls = append(t.calls, ToolCall{ID: b.ToolCallID, Name: b.ToolName, Input: append(json.RawMessage(nil), b.Input...), SubtaskID: ev.Task, Agent: ev.Agent})
 		case schema.BlockToolResult:
-			i, ok := t.byID[key(b.ToolCallID)]
-			if !ok {
+			// Providers only promise call-ID uniqueness within one model
+			// conversation. A durable thread can contain several invocations that
+			// reuse the same simple ID, so pair results with the most recent
+			// unmatched use in log order rather than treating the ID as globally
+			// unique across the whole thread.
+			unmatched := t.byID[key(b.ToolCallID)]
+			var i int
+			if len(unmatched) == 0 {
 				// A defensive placeholder keeps an unexpected result visible in order
 				// instead of silently dropping evidence because the use block was
 				// compacted away or arrived malformed.
-				t.byID[key(b.ToolCallID)] = len(t.calls)
+				i = len(t.calls)
 				t.calls = append(t.calls, ToolCall{ID: b.ToolCallID, SubtaskID: ev.Task, Agent: ev.Agent})
-				i = len(t.calls) - 1
+			} else {
+				i = unmatched[len(unmatched)-1]
+				t.byID[key(b.ToolCallID)] = unmatched[:len(unmatched)-1]
 			}
 			t.calls[i].IsError = b.IsError
 			t.calls[i].OutputText = schema.Text(b.Content)

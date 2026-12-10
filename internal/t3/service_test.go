@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,11 +13,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/threads3/threads3/log"
+	"github.com/threads3/threads3/schema"
 )
 
 // TestServiceRunUsesSharedSQLStoreAndWorkspaceLock exercises the product
@@ -410,5 +413,131 @@ func TestOpenServiceStoreRejectsSessionsSymlink(t *testing.T) {
 	if _, err := OpenServiceStore(filepath.Join(root, "threads3", "sessions", "service", "coder.db")); err == nil ||
 		!strings.Contains(err.Error(), "must not relocate") {
 		t.Fatalf("err %v", err)
+	}
+}
+
+func TestReadServiceTranscriptReconstructsCommittedAndDelegatedTools(t *testing.T) {
+	store := log.NewMemory()
+	root := "local/operator/task-evidence"
+	writeMessages := func(thread string, messages ...schema.Message) {
+		t.Helper()
+		h, err := store.Create(t.Context(), log.Header{ID: thread})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := make([]log.Entry, 0, len(messages))
+		for _, message := range messages {
+			entry, err := log.Message.New(message)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries = append(entries, entry)
+		}
+		if _, err := h.Append(t.Context(), entries...); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	toolUse := func(id, command string) schema.Message {
+		return schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{{
+			Type: schema.BlockToolUse, ToolCallID: id, ToolName: "bash", Input: json.RawMessage(`{"command":` + strconv.Quote(command) + `}`),
+		}}}
+	}
+	toolResult := func(id, output string) schema.Message {
+		return schema.Message{Role: schema.RoleUser, Content: []schema.Block{{
+			Type: schema.BlockToolResult, ToolCallID: id, Content: []schema.Block{{Type: schema.BlockText, Text: output}},
+		}}}
+	}
+
+	// Reusing one provider-style call ID across invocations is deliberate:
+	// ordered reconstruction must pair each result with its own use even when
+	// the ID is not globally unique in the durable thread.
+	writeMessages(root,
+		toolUse("run-tests", "go test ./..."),
+		toolResult("run-tests", "first pass"),
+		toolUse("run-tests", "go test ./..."),
+		toolResult("run-tests", "second pass"),
+	)
+	writeMessages(root+"/task/explore", toolUse("delegated", "go test ./pkg/..."), toolResult("delegated", "delegated pass"))
+
+	transcript, err := ReadServiceTranscript(t.Context(), store, root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(transcript.Calls) != 3 {
+		t.Fatalf("calls %#v", transcript.Calls)
+	}
+	if transcript.Calls[0].OutputText != "first pass" || transcript.Calls[1].OutputText != "second pass" {
+		t.Fatalf("reused ID pairing %#v", transcript.Calls)
+	}
+	if transcript.Calls[2].SubtaskID != "explore" || transcript.Calls[2].OutputText != "delegated pass" {
+		t.Fatalf("delegated call %#v", transcript.Calls[2])
+	}
+}
+
+func TestReadServiceTranscriptHonorsArtifactCursors(t *testing.T) {
+	store := log.NewMemory()
+	root := "local/operator/task-cursors"
+	write := func(thread string, messages ...schema.Message) {
+		t.Helper()
+		h, err := store.Open(t.Context(), thread, log.ReadWrite)
+		if errors.Is(err, log.ErrNotFound) {
+			h, err = store.Create(t.Context(), log.Header{ID: thread})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := make([]log.Entry, 0, len(messages))
+		for _, message := range messages {
+			entry, err := log.Message.New(message)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries = append(entries, entry)
+		}
+		if _, err := h.Append(t.Context(), entries...); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	toolUse := func(id, command string) schema.Message {
+		return schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{{
+			Type: schema.BlockToolUse, ToolCallID: id, ToolName: "bash", Input: json.RawMessage(`{"command":` + strconv.Quote(command) + `}`),
+		}}}
+	}
+	toolResult := func(id, output string) schema.Message {
+		return schema.Message{Role: schema.RoleUser, Content: []schema.Block{{
+			Type: schema.BlockToolResult, ToolCallID: id, Content: []schema.Block{{Type: schema.BlockText, Text: output}},
+		}}}
+	}
+
+	write(root, toolUse("run-tests", "go test ./..."), toolResult("run-tests", "first pass"))
+	write(root+"/task/explore", toolUse("delegated", "go test ./pkg/..."), toolResult("delegated", "delegated first pass"))
+	first, err := ReadServiceTranscript(t.Context(), store, root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Calls) != 2 || first.Cursors[root] == 0 || first.Cursors[root+"/task/explore"] == 0 {
+		t.Fatalf("first transcript %#v", first)
+	}
+
+	write(root, toolUse("run-tests", "go test ./..."), toolResult("run-tests", "failed rerun"))
+	write(root+"/task/explore", toolUse("delegated", "go test ./pkg/..."), toolResult("delegated", "delegated failed rerun"))
+	second, err := ReadServiceTranscript(t.Context(), store, root, first.Cursors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Calls) != 2 {
+		t.Fatalf("cursor-bounded transcript %#v", second.Calls)
+	}
+	if second.Calls[0].OutputText != "failed rerun" || second.Calls[1].OutputText != "delegated failed rerun" {
+		t.Fatalf("stale passes contaminated bounded transcript %#v", second.Calls)
+	}
+	if second.Cursors[root] <= first.Cursors[root] || second.Cursors[root+"/task/explore"] <= first.Cursors[root+"/task/explore"] {
+		t.Fatalf("cursors did not advance: first=%v second=%v", first.Cursors, second.Cursors)
 	}
 }

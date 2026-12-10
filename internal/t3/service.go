@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"iter"
 	"net/http"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/threads3/threads3/agent"
+	"github.com/threads3/threads3/deep"
 	"github.com/threads3/threads3/durable"
 	"github.com/threads3/threads3/log"
 	"github.com/threads3/threads3/schema"
@@ -41,6 +44,13 @@ type ServiceWorkspace struct {
 	// running; a long-lived worker must not execute new requests under the stale
 	// broader mode. Tests may leave it nil when Config is immutable.
 	Reload func(context.Context) (Config, error)
+	// ObserveRun receives a product-level result after a service invocation or
+	// approval resume reaches its terminal stream event. The hook runs while the
+	// workspace lock is still held, but intentionally has no error return:
+	// artifact-generation diagnostics must not rewrite an already durable model
+	// outcome into a queue failure. cmd/coder uses it for issue patch/evidence
+	// artifacts; tests may leave it nil.
+	ObserveRun func(context.Context, string, Result)
 }
 
 // ServiceConfig configures the single-operator service wrapper. Store is
@@ -61,17 +71,30 @@ type ServiceConfig struct {
 // internal/t3, preserving coder's rule that this package is the only x/*
 // boundary.
 type Service struct {
-	server    *serve.Server
-	store     *ServiceStore
-	factories []*workspaceAgentFactory
+	server   *serve.Server
+	registry *serve.Registry
+	store    *ServiceStore
+
+	bindingsMu  sync.RWMutex
+	bindings    map[string]string
+	factoriesMu sync.Mutex
+	factories   []*workspaceAgentFactory
+	lifecycleMu sync.Mutex
+	closed      bool
 }
 
+// ErrServiceWorkspaceExists reports a duplicate public workspace agent name.
+// Scan-based registration treats it as a benign already-registered result,
+// while duplicate startup configuration remains an error.
+var ErrServiceWorkspaceExists = errors.New("service workspace agent already registered")
+
 type workspaceAgentFactory struct {
-	cfg    Config
-	name   string
-	lock   func(context.Context) (func() error, error)
-	reload func(context.Context) (Config, error)
-	store  log.Store
+	cfg     Config
+	name    string
+	lock    func(context.Context) (func() error, error)
+	reload  func(context.Context) (Config, error)
+	observe func(context.Context, string, Result)
+	store   log.Store
 
 	mu      sync.Mutex
 	key     string
@@ -123,7 +146,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	if f.a != nil && f.key == key {
 		a := f.a
 		f.mu.Unlock()
-		return lockedWorkspaceAgent{Agent: a, lock: f.lock}, nil
+		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe}, nil
 	}
 	f.mu.Unlock()
 
@@ -143,7 +166,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 		a := f.a
 		f.mu.Unlock()
 		_ = built.Close()
-		return lockedWorkspaceAgent{Agent: a, lock: f.lock}, nil
+		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe}, nil
 	}
 	if f.a != nil {
 		// Do not close a superseded agent immediately: an operation that already
@@ -153,7 +176,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	}
 	f.a, f.key = built, key
 	f.mu.Unlock()
-	return lockedWorkspaceAgent{Agent: built, lock: f.lock}, nil
+	return lockedWorkspaceAgent{Agent: built, lock: f.lock, observe: f.observe}, nil
 }
 
 func (f *workspaceAgentFactory) close() error {
@@ -178,7 +201,8 @@ func (f *workspaceAgentFactory) close() error {
 // without pushing product policy into the framework kernel.
 type lockedWorkspaceAgent struct {
 	serve.Agent
-	lock func(context.Context) (func() error, error)
+	lock    func(context.Context) (func() error, error)
+	observe func(context.Context, string, Result)
 }
 
 func (a lockedWorkspaceAgent) acquireLock(ctx context.Context) (func() error, error) {
@@ -217,6 +241,7 @@ func (a lockedWorkspaceAgent) Invoke(ctx context.Context, thread string, in agen
 	err = a.withLock(ctx, func() error {
 		var runErr error
 		result, runErr = a.Agent.Invoke(ctx, thread, in)
+		a.observeResult(ctx, thread, result)
 		return runErr
 	})
 	return result, err
@@ -226,6 +251,7 @@ func (a lockedWorkspaceAgent) Resume(ctx context.Context, thread string, answers
 	err = a.withLock(ctx, func() error {
 		var runErr error
 		result, runErr = a.Agent.Resume(ctx, thread, answers)
+		a.observeResult(ctx, thread, result)
 		return runErr
 	})
 	return result, err
@@ -235,6 +261,7 @@ func (a lockedWorkspaceAgent) Reconcile(ctx context.Context, thread, key string,
 	err = a.withLock(ctx, func() error {
 		var runErr error
 		result, runErr = a.Agent.Reconcile(ctx, thread, key, verdict)
+		a.observeResult(ctx, thread, result)
 		return runErr
 	})
 	return result, err
@@ -250,25 +277,25 @@ func (a lockedWorkspaceAgent) Steer(ctx context.Context, thread string, msgs ...
 }
 
 func (a lockedWorkspaceAgent) Stream(ctx context.Context, thread string, in agent.Input) iter.Seq2[agent.Event, error] {
-	return a.lockedStream(ctx, func() iter.Seq2[agent.Event, error] {
+	return a.lockedStream(ctx, thread, func() iter.Seq2[agent.Event, error] {
 		return a.Agent.Stream(ctx, thread, in)
 	})
 }
 
 func (a lockedWorkspaceAgent) StreamFrom(ctx context.Context, thread string, in agent.Input, from int64) iter.Seq2[agent.Event, error] {
-	return a.lockedStream(ctx, func() iter.Seq2[agent.Event, error] {
+	return a.lockedStream(ctx, thread, func() iter.Seq2[agent.Event, error] {
 		return a.Agent.StreamFrom(ctx, thread, in, from)
 	})
 }
 
 func (a lockedWorkspaceAgent) ResumeStream(ctx context.Context, thread string, answers map[string]any) iter.Seq2[agent.Event, error] {
-	return a.lockedStream(ctx, func() iter.Seq2[agent.Event, error] {
+	return a.lockedStream(ctx, thread, func() iter.Seq2[agent.Event, error] {
 		return a.Agent.ResumeStream(ctx, thread, answers)
 	})
 }
 
 func (a lockedWorkspaceAgent) ResumeStreamFrom(ctx context.Context, thread string, answers map[string]any, from int64) iter.Seq2[agent.Event, error] {
-	return a.lockedStream(ctx, func() iter.Seq2[agent.Event, error] {
+	return a.lockedStream(ctx, thread, func() iter.Seq2[agent.Event, error] {
 		return a.Agent.ResumeStreamFrom(ctx, thread, answers, from)
 	})
 }
@@ -277,19 +304,34 @@ func (a lockedWorkspaceAgent) ResumeStreamFrom(ctx context.Context, thread strin
 // iterator, not merely until the iterator object is constructed. Releasing at
 // construction would leave almost all shell/file execution unprotected because
 // agent streams are lazy.
-func (a lockedWorkspaceAgent) lockedStream(ctx context.Context, start func() iter.Seq2[agent.Event, error]) iter.Seq2[agent.Event, error] {
+func (a lockedWorkspaceAgent) lockedStream(ctx context.Context, thread string, start func() iter.Seq2[agent.Event, error]) iter.Seq2[agent.Event, error] {
 	return func(yield func(agent.Event, error) bool) {
 		unlock, err := a.acquireLock(ctx)
 		if err != nil {
 			yield(agent.Event{}, err)
 			return
 		}
+		var observed Result
+		terminal := false
 		stopped := false
 		for event, err := range start() {
+			if event.Kind == agent.EventResult && event.Result != nil {
+				observed, terminal = observedServiceResult(event.Result)
+			}
 			if !yield(event, err) {
 				stopped = true
 				break
 			}
+		}
+		// Product artifacts are part of the workspace-critical section: extracting
+		// a patch while another CLI operation mutates the same checkout would make
+		// the review artifact race the very execution it describes. The hook is
+		// deliberately best-effort. Patch extraction applies its own short
+		// cancellation-independent deadline inside the product hook, while the hook
+		// as a whole still observes worker cancellation instead of hanging the queue
+		// lease on unrelated Git metadata operations.
+		if !stopped && terminal && a.observe != nil {
+			a.observe(ctx, thread, observed)
 		}
 		unlockErr := unlock()
 		if !stopped && unlockErr != nil {
@@ -302,6 +344,121 @@ func (a lockedWorkspaceAgent) lockedStream(ctx context.Context, start func() ite
 	}
 }
 
+// observedServiceResult converts the framework result into coder's product
+// result. Tool evidence is intentionally not gathered from the live stream or
+// guessed from logical input boundaries here: the product artifact hook rereads
+// only log entries after the cursor stored in its last successfully written
+// artifact, which is the only boundary that remains correct across approvals,
+// queue replay, reconcile, and unkeyed streaming follow-ups.
+func observedServiceResult(r *agent.Result) (Result, bool) {
+	result, err := finish(r, func(Event) error { return nil })
+	if err != nil {
+		return Result{}, false
+	}
+	if r.Usage != nil {
+		usage := *r.Usage
+		result.Usage = &usage
+	}
+	return result, true
+}
+
+func (a lockedWorkspaceAgent) observeResult(ctx context.Context, thread string, r *agent.Result) {
+	if r == nil || a.observe == nil {
+		return
+	}
+	if observed, ok := observedServiceResult(r); ok {
+		a.observe(ctx, thread, observed)
+	}
+}
+
+// ServiceTranscript is one cursor-respecting reconstruction of committed tool
+// evidence. Cursors map thread IDs to the next unread log sequence; they are
+// artifact metadata rather than framework execution state, so a crash before
+// the artifact write naturally causes the same entries to be reconstructed
+// again while a successful write is never double-counted as a fresh rerun.
+type ServiceTranscript struct {
+	Calls   []ToolCall
+	Cursors map[string]int64
+}
+
+// ReadServiceTranscript reconstructs newly committed tool-use/result pairs in
+// one service thread and its delegated child threads. Messages are read in log
+// order within each thread; transcript.observe pairs repeated provider call IDs
+// by ordered use/result matching. Child threads are limited to the durable
+// /task/ and /async/ namespaces under the canonical root rather than any
+// operator-created sibling thread.
+func ReadServiceTranscript(ctx context.Context, store log.Store, rootThread string, cursors map[string]int64) (ServiceTranscript, error) {
+	infos, err := store.List(ctx)
+	if err != nil {
+		return ServiceTranscript{}, err
+	}
+	ids := []string{rootThread}
+	var children []string
+	for _, info := range infos {
+		id := info.Header.ID
+		if id == rootThread {
+			continue
+		}
+		if delegatedServiceThread(rootThread, id) {
+			children = append(children, id)
+		}
+	}
+	sort.Strings(children)
+	ids = append(ids, children...)
+
+	transcript := newTranscript()
+	next := make(map[string]int64, len(ids))
+	for _, id := range ids {
+		h, err := store.Open(ctx, id, log.ReadOnly)
+		if errors.Is(err, log.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return ServiceTranscript{}, err
+		}
+		entries, readErr := log.All(ctx, h)
+		closeErr := h.Close()
+		if readErr != nil {
+			return ServiceTranscript{}, readErr
+		}
+		if closeErr != nil {
+			return ServiceTranscript{}, closeErr
+		}
+		start := cursors[id]
+		if start < 0 || start > int64(len(entries)) {
+			return ServiceTranscript{}, fmt.Errorf("service transcript cursor for %s is outside the durable log", id)
+		}
+		task := delegatedServiceTaskID(rootThread, id)
+		for _, entry := range entries[start:] {
+			if entry.Type != log.Message.Name() {
+				continue
+			}
+			message, err := log.Message.Decode(entry)
+			if err != nil {
+				return ServiceTranscript{}, err
+			}
+			cp := message
+			transcript.observe(agent.Event{Kind: agent.EventMessage, Task: task, Message: &cp})
+		}
+		next[id] = int64(len(entries))
+	}
+	return ServiceTranscript{Calls: append([]ToolCall(nil), transcript.calls...), Cursors: next}, nil
+}
+
+func delegatedServiceThread(rootThread, id string) bool {
+	return strings.HasPrefix(id, rootThread+"/task/") || strings.HasPrefix(id, rootThread+"/async/")
+}
+
+func delegatedServiceTaskID(rootThread, id string) string {
+	if rest, ok := strings.CutPrefix(id, rootThread+"/task/"); ok {
+		return rest
+	}
+	if rest, ok := strings.CutPrefix(id, rootThread+"/async/"); ok {
+		return rest
+	}
+	return ""
+}
+
 // NewService registers every workspace agent on one shared x/serve kernel.
 // Agent construction is lazy because opening a provider model can perform
 // provider-specific validation or external setup; listing the service catalog
@@ -312,49 +469,25 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 	if cfg.Store == nil {
 		return nil, errors.New("service store is required")
 	}
+	service := &Service{
+		registry: serve.NewRegistry(),
+		store:    cfg.Store,
+		bindings: map[string]string{},
+	}
 	fail := func(err error) (*Service, error) {
-		_ = cfg.Store.Close()
+		_ = service.Close()
 		return nil, err
 	}
 	if cfg.Token == "" {
 		return fail(errors.New("service bearer token is required"))
 	}
-	registry := serve.NewRegistry()
-	bindings := map[string]string{}
-	factories := make([]*workspaceAgentFactory, 0, len(workspaces))
 	for _, workspace := range workspaces {
-		if workspace.Name == "" {
-			return fail(errors.New("service workspace agent name is required"))
+		if err := service.RegisterWorkspace(workspace); err != nil {
+			return fail(err)
 		}
-		if _, exists := bindings[workspace.Name]; exists {
-			return fail(fmt.Errorf("duplicate service workspace agent %q", workspace.Name))
-		}
-		agentCfg := workspace.Config
-		if agentCfg.Workdir == "" {
-			return fail(fmt.Errorf("service workspace %q has no workdir", workspace.Name))
-		}
-		if agentCfg.SessionStorePath != "" {
-			return fail(fmt.Errorf("service workspace %q must use the service store object, not a private store path", workspace.Name))
-		}
-		// Every workspace agent writes to the same SQL log as the service
-		// kernel. x/code still receives the shared store explicitly; this is
-		// what turns on its fail-closed validation for untagged threads rather
-		// than treating missing workspace metadata as legacy terminal state.
-		agentCfg.SessionStore = cfg.Store.Threads
-		if workspace.Lock == nil {
-			return fail(fmt.Errorf("service workspace %q has no execution lock", workspace.Name))
-		}
-		factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, store: cfg.Store.Threads}
-		factories = append(factories, factory)
-		bindings[workspace.Name] = agentCfg.Workdir
-		registry.RegisterInfo(serve.AgentInfo{
-			Name:         workspace.Name,
-			Description:  "coder workspace " + agentCfg.Workdir,
-			Capabilities: []string{"coding", "workspace"},
-		}, factory.build)
 	}
 	server, err := serve.New(serve.Config{
-		Agents:  registry,
+		Agents:  service.registry,
 		Store:   cfg.Store.Threads,
 		Queue:   cfg.Store.Queue,
 		Workers: cfg.Workers,
@@ -368,7 +501,9 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 			Scopes: []string{serve.ScopeAdmin},
 		}}),
 		ThreadMetadata: func(_ context.Context, agentName, threadID string) (map[string]string, error) {
-			workdir, ok := bindings[agentName]
+			service.bindingsMu.RLock()
+			workdir, ok := service.bindings[agentName]
+			service.bindingsMu.RUnlock()
 			if !ok {
 				return nil, fmt.Errorf("service workspace agent %q is not registered", agentName)
 			}
@@ -385,7 +520,66 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 	if err != nil {
 		return fail(err)
 	}
-	return &Service{server: server, store: cfg.Store, factories: factories}, nil
+	service.server = server
+	return service, nil
+}
+
+// RegisterWorkspace atomically adds one workspace agent to the service catalog
+// and thread-binding table. Dynamic intake uses the same validation as startup
+// registration; replacing an existing agent in place would make in-flight and
+// queued threads ambiguous, so duplicates fail closed instead.
+func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closed {
+		return errors.New("service is closed")
+	}
+	if workspace.Name == "" {
+		return errors.New("service workspace agent name is required")
+	}
+	agentCfg := workspace.Config
+	if agentCfg.Workdir == "" {
+		return fmt.Errorf("service workspace %q has no workdir", workspace.Name)
+	}
+	if agentCfg.SessionStorePath != "" {
+		return fmt.Errorf("service workspace %q must use the service store object, not a private store path", workspace.Name)
+	}
+	if workspace.Lock == nil {
+		return fmt.Errorf("service workspace %q has no execution lock", workspace.Name)
+	}
+	// Every workspace agent writes to the same SQL log as the service kernel.
+	// x/code still receives the shared store explicitly; this is what turns on
+	// its fail-closed validation for untagged threads rather than treating
+	// missing workspace metadata as legacy terminal state.
+	agentCfg.SessionStore = s.store.Threads
+	factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, observe: workspace.ObserveRun, store: s.store.Threads}
+
+	s.bindingsMu.Lock()
+	if _, exists := s.bindings[workspace.Name]; exists {
+		s.bindingsMu.Unlock()
+		return fmt.Errorf("%s: %w", workspace.Name, ErrServiceWorkspaceExists)
+	}
+	s.registry.RegisterInfo(serve.AgentInfo{
+		Name:         workspace.Name,
+		Description:  "coder workspace " + agentCfg.Workdir,
+		Capabilities: []string{"coding", "workspace"},
+	}, factory.build)
+	s.bindings[workspace.Name] = agentCfg.Workdir
+	s.bindingsMu.Unlock()
+
+	s.factoriesMu.Lock()
+	s.factories = append(s.factories, factory)
+	s.factoriesMu.Unlock()
+	return nil
+}
+
+// EnqueuePrompt queues new user input for a registered workspace agent under
+// coder's fixed single-operator identity. Keeping this behind internal/t3
+// prevents cmd/coder from importing x/serve or reconstructing framework input
+// identity semantics while still letting the product intake API use the same
+// durable queue as REST-created runs.
+func (s *Service) EnqueuePrompt(ctx context.Context, agentName, thread, prompt string) (string, error) {
+	return s.server.EnqueueRunAs(ctx, serviceTenant, serviceUser, agentName, thread, deep.UserMessages(deep.UserText(prompt)))
 }
 
 // Handler returns the authenticated REST/SSE handler. cmd/coder owns the
@@ -399,11 +593,17 @@ func (s *Service) Handler() http.Handler {
 // deliberate: agents must outlive worker cancellation so no invocation loses
 // its store or process manager while unwinding.
 func (s *Service) Close() error {
+	s.lifecycleMu.Lock()
+	s.closed = true
+	s.lifecycleMu.Unlock()
 	var err error
 	if s.server != nil {
 		err = s.server.Close()
 	}
-	for _, factory := range s.factories {
+	s.factoriesMu.Lock()
+	factories := append([]*workspaceAgentFactory(nil), s.factories...)
+	s.factoriesMu.Unlock()
+	for _, factory := range factories {
 		err = errors.Join(err, factory.close())
 	}
 	if s.store != nil {

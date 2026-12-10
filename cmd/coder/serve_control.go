@@ -1,0 +1,388 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	codergithub "github.com/threads3/coder/internal/github"
+	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/workspace"
+)
+
+// serviceControl exposes coder's product-level task operations beside the
+// framework-native x/serve REST API. These endpoints are deliberately small
+// and explicit: they do not implement a web console, automatic issue polling,
+// or multi-tenant identity. They let a local operator register work created
+// after startup and submit one reviewed intake request without restarting the
+// worker process.
+type serviceControl struct {
+	state     string
+	service   *t3.Service
+	launch    taskLaunchSettings
+	tokenFile string
+}
+
+type serviceIntakeRequest struct {
+	Repo         string `json:"repo"`
+	Prompt       string `json:"prompt,omitempty"`
+	IssueURL     string `json:"issue_url,omitempty"`
+	Model        string `json:"model,omitempty"`
+	ApprovalMode string `json:"approval_mode,omitempty"`
+	InPlace      bool   `json:"in_place,omitempty"`
+}
+
+type serviceIntakeResponse struct {
+	TaskID            string `json:"task_id"`
+	Agent             string `json:"agent"`
+	Thread            string `json:"thread"`
+	RunID             string `json:"run_id"`
+	Workspace         string `json:"workspace"`
+	Model             string `json:"model"`
+	ApprovalMode      string `json:"approval_mode"`
+	Status            string `json:"status"`
+	CheckpointWarning string `json:"checkpoint_warning,omitempty"`
+}
+
+type serviceScanResponse struct {
+	Scanned    int      `json:"scanned"`
+	Registered int      `json:"registered"`
+	Warnings   []string `json:"warnings,omitempty"`
+}
+
+// handler installs the control plane under /coder/ and leaves every other
+// path to the framework service. The product endpoints share the same bearer
+// credential as x/serve but authenticate independently because the outer mux
+// cannot rely on the inner adapter routing accidentally matching first.
+func (c serviceControl) handler(token string, framework http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/coder/v1/tasks/intake", operatorAuth(token, http.HandlerFunc(c.intake)))
+	mux.Handle("/coder/v1/tasks/scan", operatorAuth(token, http.HandlerFunc(c.scan)))
+	mux.Handle("/", framework)
+	return mux
+}
+
+func operatorAuth(token string, next http.Handler) http.Handler {
+	expected := "Bearer " + token
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := r.Header.Get("Authorization")
+		if len(got) != len(expected) || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="coder"`)
+			writeServiceError(w, http.StatusUnauthorized, errors.New("missing or invalid operator bearer token"))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeServiceError(w http.ResponseWriter, status int, err error) {
+	writeServiceJSON(w, status, map[string]string{"error": err.Error()})
+}
+
+func writeServiceJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func decodeServiceJSON(w http.ResponseWriter, r *http.Request, value any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("decode JSON request: %w", err))
+		return false
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		writeServiceError(w, http.StatusBadRequest, errors.New("JSON request must contain one object"))
+		return false
+	}
+	return true
+}
+
+// scan is the explicit dynamic-registration boundary for tasks created by a
+// separate CLI process while the service is running. Registration itself is
+// cheap and idempotent; invalid task records remain warnings rather than
+// disabling unrelated workspaces.
+func (c serviceControl) scan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("scan requires POST"))
+		return
+	}
+	registered, scanned, warnings := scanServiceWorkspaces(r.Context(), c.state, c.service, c.tokenFile)
+	out := serviceScanResponse{Scanned: scanned, Registered: registered}
+	for _, warning := range warnings {
+		out.Warnings = append(out.Warnings, warning.Error())
+	}
+	writeServiceJSON(w, http.StatusOK, out)
+}
+
+// intake creates one task workspace, persists the same launch snapshot used
+// by the CLI, registers its workspace agent dynamically, and queues the first
+// durable run. The request is synchronous only through queue admission: model
+// execution remains asynchronous and recoverable through the service run API.
+func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("intake requires POST"))
+		return
+	}
+	var request serviceIntakeRequest
+	if !decodeServiceJSON(w, r, &request) {
+		return
+	}
+	repo := strings.TrimSpace(request.Repo)
+	prompt := request.Prompt
+	issueURL := strings.TrimSpace(request.IssueURL)
+	switch {
+	case repo == "":
+		writeServiceError(w, http.StatusBadRequest, errors.New("repo is required"))
+		return
+	case !filepath.IsAbs(repo):
+		writeServiceError(w, http.StatusBadRequest, errors.New("repo must be an absolute path"))
+		return
+	case strings.TrimSpace(prompt) == "" && issueURL == "":
+		writeServiceError(w, http.StatusBadRequest, errors.New("prompt or issue_url is required"))
+		return
+	case strings.TrimSpace(prompt) != "" && issueURL != "":
+		writeServiceError(w, http.StatusBadRequest, errors.New("pass either prompt or issue_url, not both"))
+		return
+	}
+
+	launch := c.launch
+	modelSpec := strings.TrimSpace(request.Model)
+	if modelSpec == "" {
+		modelSpec = launch.Model
+	}
+	resolvedModel, err := t3.ResolveModel(modelSpec)
+	if err != nil {
+		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("model: %w", err))
+		return
+	}
+	launch.Model = resolvedModel
+	if strings.TrimSpace(request.ApprovalMode) != "" {
+		launch.ApprovalMode = strings.TrimSpace(request.ApprovalMode)
+	}
+	if err := t3.ValidateApprovalMode(launch.ApprovalMode); err != nil {
+		writeServiceError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	var issue codergithub.Issue
+	if issueURL != "" {
+		issue, err = fetchGitHubIssue(r.Context(), issueURL)
+		if err != nil {
+			writeServiceError(w, http.StatusBadGateway, fmt.Errorf("fetch issue: %w", err))
+			return
+		}
+		prompt = codergithub.IssuePrompt(issue)
+	}
+
+	taskWorkspace, err := workspace.Prepare(r.Context(), repo, c.state, request.InPlace)
+	if err != nil {
+		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("prepare workspace: %w", err))
+		return
+	}
+	taskWorkspace.SessionBackend = workspace.SessionBackendSharedSQL
+	checkpointErr := launch.apply(r.Context(), &taskWorkspace)
+	if issue.Reference.Number != 0 {
+		taskWorkspace.IssueURL = issue.HTMLURL
+		if taskWorkspace.IssueURL == "" {
+			taskWorkspace.IssueURL = issueURL
+		}
+		taskWorkspace.IssueRepository = issue.Reference.Repository()
+		taskWorkspace.IssueNumber = issue.Reference.Number
+		taskWorkspace.IssueTitle = issue.Title
+	}
+	if err := taskWorkspace.Save(c.state); err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("save task record: %w", err))
+		return
+	}
+	exported, err := serviceWorkspaceFor(r.Context(), c.state, taskWorkspace.ID)
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("build workspace agent: %w", err))
+		return
+	}
+	// Intake itself only records metadata and admits queue work; it must not
+	// take the checkout execution lock. In particular, an in-place intake can
+	// safely queue behind another active task in the same checkout because the
+	// service worker acquires and retries that lock when execution actually
+	// starts. Rejecting intake merely because that lock is currently held would turn durable
+	// queueing back into a local startup race.
+	if err := validateDynamicServiceToken(c.tokenFile, exported); err != nil {
+		writeServiceError(w, http.StatusConflict, err)
+		return
+	}
+	if err := c.service.RegisterWorkspace(exported); err != nil && !errors.Is(err, t3.ErrServiceWorkspaceExists) {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("register workspace agent: %w", err))
+		return
+	}
+	// A concurrent scan may have registered this exact task after workspace.json
+	// was saved but before intake reached registration. That duplicate is benign:
+	// task IDs are unique, the worktree binding is immutable, and the factory's
+	// reload hook rereads the same launch snapshot. Treating it as a conflict
+	// would leave a registered workspace whose first prompt was never queued.
+	runID, err := c.service.EnqueuePrompt(r.Context(), taskWorkspace.ID, taskWorkspace.Thread, prompt)
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("queue intake run for task %s: %w", taskWorkspace.ID, err))
+		return
+	}
+	response := serviceIntakeResponse{
+		TaskID:       taskWorkspace.ID,
+		Agent:        taskWorkspace.ID,
+		Thread:       taskWorkspace.Thread,
+		RunID:        runID,
+		Workspace:    taskWorkspace.Path,
+		Model:        launch.Model,
+		ApprovalMode: launch.ApprovalMode,
+		Status:       "queued",
+	}
+	if checkpointErr != nil {
+		response.CheckpointWarning = checkpointErr.Error()
+	}
+	writeServiceJSON(w, http.StatusCreated, response)
+}
+
+// validateDynamicServiceToken repeats startup's credential-location invariant
+// for a workspace that did not exist when the listener started. This matters
+// most for in-place intake: a custom token file inside that checkout would
+// otherwise become readable by the very agent the token authorizes.
+func validateDynamicServiceToken(tokenFile string, exported t3.ServiceWorkspace) error {
+	if tokenFile == "" {
+		return nil
+	}
+	return validateServiceTokenLocation(tokenFile, []t3.ServiceWorkspace{exported})
+}
+
+// serviceWorkspaceFor builds one exported workspace with the same lock and
+// reload closures used by startup scanning. The ID is copied into a local
+// variable before either closure is created so later loop iteration cannot
+// mutate the target of a registered service agent.
+func serviceWorkspaceFor(ctx context.Context, state, id string) (t3.ServiceWorkspace, error) {
+	cfg, err := serviceWorkspaceConfig(ctx, state, id)
+	if err != nil {
+		return t3.ServiceWorkspace{}, err
+	}
+	return t3.ServiceWorkspace{
+		Name:   id,
+		Config: cfg,
+		Lock: func(ctx context.Context) (func() error, error) {
+			return workspace.Lock(ctx, state, id)
+		},
+		Reload: func(ctx context.Context) (t3.Config, error) {
+			return serviceWorkspaceConfig(ctx, state, id)
+		},
+		ObserveRun: func(ctx context.Context, thread string, result t3.Result) {
+			writeServiceIssueArtifacts(ctx, state, id, thread, result)
+		},
+	}, nil
+}
+
+type serviceArtifactError struct {
+	Time  time.Time `json:"time"`
+	Kind  string    `json:"kind"`
+	Error string    `json:"error"`
+}
+
+// writeServiceIssueArtifacts gives service-started issue tasks the same local
+// review artifacts as headless CLI runs. The hook is intentionally best-effort
+// because the model's durable result is already authoritative; artifact I/O
+// failures are appended to a local diagnostic file instead of rewriting the
+// run outcome or causing a replay loop.
+func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, result t3.Result) {
+	if thread != t3.ServiceThreadID(id) {
+		// Workspace agents can also serve operator-created REST threads. Those
+		// threads are not the issue's canonical execution history, so merging
+		// their commands would misrepresent unrelated work as verification for
+		// the issue patch.
+		return
+	}
+	// Operators cancel runs precisely when they still need a trustworthy local
+	// review artifact. Artifact generation therefore gets a bounded
+	// cancellation-independent context; without it the first Git metadata read
+	// would fail immediately with the invocation's already-cancelled context.
+	artifactCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	w, err := workspace.Open(artifactCtx, state, id)
+	if err != nil {
+		recordServiceArtifactError(state, id, "open", err)
+		return
+	}
+	if w.IssueURL == "" {
+		return
+	}
+	if _, patchError := writeIssuePatchArtifact(artifactCtx, state, w, io.Discard); patchError != "" {
+		recordServiceArtifactError(state, id, "patch", errors.New(patchError))
+	}
+	cursors, err := readIssueEvidenceCursorSnapshot(state, id)
+	if err != nil {
+		recordServiceArtifactError(state, id, "evidence", err)
+		return
+	}
+	transcript, err := t3.ReadServiceTranscriptAtPath(artifactCtx, t3.ServiceStorePath(state), thread, cursors)
+	if err != nil {
+		recordServiceArtifactError(state, id, "evidence", err)
+		return
+	}
+	// Replace the invocation-local projection with the cursor-bounded durable
+	// trajectory. This distinction is what prevents an approval pause's older
+	// passes from masquerading as evidence produced by the resume while still
+	// recovering messages whose original process crashed before artifact write.
+	result.ToolCalls = transcript.Calls
+	if _, err := writeIssueEvidenceArtifactWithCursors(state, w, result, transcript.Cursors); err != nil {
+		recordServiceArtifactError(state, id, "evidence", err)
+	}
+}
+
+func recordServiceArtifactError(state, id, kind string, artifactErr error) {
+	if artifactErr == nil {
+		return
+	}
+	task, err := workspace.TaskDir(state, id)
+	if err != nil {
+		return
+	}
+	file, err := os.OpenFile(filepath.Join(task, "artifact-errors.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	_ = json.NewEncoder(file).Encode(serviceArtifactError{Time: time.Now().UTC(), Kind: kind, Error: artifactErr.Error()})
+}
+
+// scanServiceWorkspaces reports every candidate record as scanned, including
+// records later skipped as invalid. Operators need that denominator to tell
+// "nothing new on disk" apart from "records exist but could not be exported".
+func scanServiceWorkspaces(ctx context.Context, state string, service *t3.Service, tokenFile string) (registered, scanned int, warnings []error) {
+	items, listWarnings := workspace.ListPartial(state)
+	warnings = append(warnings, listWarnings...)
+	scanned = len(items) + len(listWarnings)
+	for _, item := range items {
+		exported, err := serviceWorkspaceFor(ctx, state, item.ID)
+		if err != nil {
+			warnings = append(warnings, fmt.Errorf("skip %s: %w", item.ID, err))
+			continue
+		}
+		if err := validateDynamicServiceToken(tokenFile, exported); err != nil {
+			warnings = append(warnings, fmt.Errorf("skip %s: %w", item.ID, err))
+			continue
+		}
+		if err := service.RegisterWorkspace(exported); err != nil {
+			if errors.Is(err, t3.ErrServiceWorkspaceExists) {
+				continue
+			}
+			warnings = append(warnings, fmt.Errorf("register %s: %w", item.ID, err))
+			continue
+		}
+		registered++
+	}
+	return registered, scanned, warnings
+}

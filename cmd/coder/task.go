@@ -65,6 +65,12 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		}
 		raw, err := os.ReadFile(filepath.Join(task, "evidence.json"))
 		if err != nil {
+			errorLog := filepath.Join(task, "artifact-errors.jsonl")
+			if errors.Is(err, os.ErrNotExist) {
+				if diagnostic, readErr := os.ReadFile(errorLog); readErr == nil && len(diagnostic) != 0 {
+					return fmt.Errorf("read test evidence artifact: %w; service artifact errors recorded in %s", err, errorLog)
+				}
+			}
 			return fmt.Errorf("read test evidence artifact: %w", err)
 		}
 		_, err = stdout.Write(raw)
