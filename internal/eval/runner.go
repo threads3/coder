@@ -393,25 +393,24 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 // absent.
 const maxTurnLimitContinuations = 10
 
-func runThroughTurnLimits(ctx context.Context, s t3.Session, thread, prompt string, emit func(t3.Event) error) (t3.Result, error) {
+func runThroughTurnLimits(ctx context.Context, s t3.Session, thread, prompt string, emit func(t3.Event) error) (t3.Result, int, error) {
 	result, err := s.Run(ctx, thread, prompt, emit)
-	return continueThroughTurnLimits(ctx, s, thread, result, err, emit)
+	return continueThroughTurnLimits(ctx, s, thread, result, 0, err, emit)
 }
 
 // continueThroughTurnLimits resumes any already-started invocation paused at
 // turn checkpoints. It is shared by ordinary runs and reopened recovery probes:
 // a checkpoint proves durable recovery, but it is not completion, so grading
 // must still wait for the original issue input to finish.
-func continueThroughTurnLimits(ctx context.Context, s t3.Session, thread string, result t3.Result, err error, emit func(t3.Event) error) (t3.Result, error) {
-	continuations := 0
+func continueThroughTurnLimits(ctx context.Context, s t3.Session, thread string, result t3.Result, continuations int, err error, emit func(t3.Event) error) (t3.Result, int, error) {
 	for err == nil && result.Status == t3.Blocked && result.Reason == "turn_limit" && result.TurnLimitKey != "" {
 		if continuations >= maxTurnLimitContinuations {
-			return result, nil
+			return result, continuations, nil
 		}
 		continuations++
 		answers, marshalErr := json.Marshal(map[string]bool{result.TurnLimitKey: true})
 		if marshalErr != nil {
-			return result, marshalErr
+			return result, continuations, marshalErr
 		}
 		next, resumeErr := s.Resume(ctx, thread, string(answers), emit)
 		// Usage and tool evidence are additive across the checkpoint boundary.
@@ -426,7 +425,7 @@ func continueThroughTurnLimits(ctx context.Context, s t3.Session, thread string,
 		}
 		err = resumeErr
 	}
-	return result, err
+	return result, continuations, err
 }
 
 // runAgentWithRecovery executes the primary prompt. For selected cases it also
@@ -445,7 +444,7 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 	}
 	prompt := issuePrompt(c)
 	if recovery == nil {
-		result, runErr := runThroughTurnLimits(ctx, s, thread, prompt, emit)
+		result, _, runErr := runThroughTurnLimits(ctx, s, thread, prompt, emit)
 		closeErr := s.Close()
 		return result, nil, errors.Join(runErr, closeErr)
 	}
@@ -466,7 +465,7 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 		}
 		return emit(ev)
 	}
-	first, firstErr := runThroughTurnLimits(runCtx, s, thread, prompt, wrappedEmit)
+	first, firstContinuations, firstErr := runThroughTurnLimits(runCtx, s, thread, prompt, wrappedEmit)
 	firstCloseErr := s.Close()
 	if !injected {
 		recovery.Reason = "no successful write-like tool call occurred before the run ended"
@@ -500,7 +499,7 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 	// squeezed in.
 	interrupted, interruptedErr := reopened.Continue(ctx, thread, emit)
 	hitTurnLimit := interrupted.Status == t3.Blocked && interrupted.Reason == "turn_limit" && interrupted.TurnLimitKey != ""
-	interrupted, interruptedErr = continueThroughTurnLimits(ctx, reopened, thread, interrupted, interruptedErr, emit)
+	interrupted, _, interruptedErr = continueThroughTurnLimits(ctx, reopened, thread, interrupted, firstContinuations, interruptedErr, emit)
 	if interruptedErr == nil {
 		switch interrupted.Status {
 		case t3.NeedsApproval:

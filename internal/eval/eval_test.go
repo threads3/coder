@@ -849,21 +849,33 @@ func (s *turnLimitSession) Close() error { return nil }
 
 func TestRunThroughTurnLimitsResumesCheckpoint(t *testing.T) {
 	s := &turnLimitSession{}
-	result, err := runThroughTurnLimits(t.Context(), s, "thread", "prompt", func(t3.Event) error { return nil })
+	result, continuations, err := runThroughTurnLimits(t.Context(), s, "thread", "prompt", func(t3.Event) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.Status != t3.Completed || result.Text != "finished after the checkpoint" {
 		t.Fatalf("result %+v, want completed final segment", result)
 	}
-	if s.resumes != 1 {
-		t.Fatalf("resumes = %d, want 1", s.resumes)
+	if s.resumes != 1 || continuations != 1 {
+		t.Fatalf("resumes = %d continuations = %d, want 1 and 1", s.resumes, continuations)
 	}
 	if result.Usage == nil || result.Usage.InputTokens != 300 || result.Usage.OutputTokens != 50 {
 		t.Fatalf("usage %+v was not accumulated across the checkpoint", result.Usage)
 	}
 	if len(result.ToolCalls) != 2 || result.ToolCalls[0].ID != "before" || result.ToolCalls[1].ID != "after" {
 		t.Fatalf("tool calls %+v were not accumulated in order", result.ToolCalls)
+	}
+}
+
+func TestContinueThroughTurnLimitsHonorsCaseCap(t *testing.T) {
+	s := &turnLimitSession{}
+	paused := t3.Result{Status: t3.Blocked, Reason: "turn_limit", TurnLimitKey: "agent/turn-limit/0/50", MaxTurns: 50}
+	result, continuations, err := continueThroughTurnLimits(t.Context(), s, "thread", paused, maxTurnLimitContinuations, nil, func(t3.Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != t3.Blocked || continuations != maxTurnLimitContinuations || s.resumes != 0 {
+		t.Fatalf("result %+v continuations=%d resumes=%d, want cap preserved without another resume", result, continuations, s.resumes)
 	}
 }
 
