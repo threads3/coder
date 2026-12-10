@@ -76,11 +76,16 @@ type CaseReport struct {
 }
 
 // RecoveryCaseReport records whether the cancellation/reopen probe was part
-// of this case and whether the resumed run completed.
+// of this case and whether the resumed invocation reached a durable boundary.
+// Boundary is "input" when the original turn completed and the thread is ready
+// for a new prompt, or "approval" when it safely paused on a durable approval
+// request. Both are successful recovery outcomes: requiring the whole issue to
+// complete would conflate policy friction with loss of durable execution state.
 type RecoveryCaseReport struct {
 	Selected  bool   `json:"selected"`
 	Attempted bool   `json:"attempted"`
 	Success   bool   `json:"success"`
+	Boundary  string `json:"boundary,omitempty"`
 	Reason    string `json:"reason,omitempty"`
 }
 
@@ -441,25 +446,40 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 		return first, recovery, errors.Join(firstErr, firstCloseErr, err)
 	}
 	// A canceled coding-agent turn is not immediately waiting for input: the
-	// interrupted invocation must first be driven to its input boundary with an
-	// empty-input stream. No replacement prompt is needed here. The original
-	// issue input is already durable, and recovery means that same work reaches
-	// completion rather than that a new user instruction can be squeezed in.
+	// interrupted invocation must first be driven forward with an empty-input
+	// stream. No replacement prompt is needed here. The original issue input is
+	// already durable, and recovery means that same work reaches a durable input
+	// or approval boundary rather than that a new user instruction can be
+	// squeezed in.
 	interrupted, interruptedErr := reopened.Continue(ctx, thread, emit)
 	if interruptedErr == nil {
-		var ready bool
-		ready, interruptedErr = reopened.InputReady(ctx, thread)
-		if interruptedErr == nil && !ready {
-			interruptedErr = errors.New("interrupted invocation did not reach the input boundary")
+		switch interrupted.Status {
+		case t3.NeedsApproval:
+			// A durable approval await is itself a valid pause boundary. In the
+			// default auto benchmark the agent often needs approval precisely
+			// because it is asking to install missing dependencies outside the
+			// sandbox; treating that security decision as a recovery failure
+			// would hide the distinction the probe is meant to measure.
+			recovery.Boundary = "approval"
+		default:
+			var ready bool
+			ready, interruptedErr = reopened.InputReady(ctx, thread)
+			if interruptedErr == nil {
+				if !ready {
+					interruptedErr = errors.New("interrupted invocation did not reach a durable input or approval boundary")
+				} else {
+					recovery.Boundary = "input"
+				}
+			}
 		}
 	}
 	interruptedCloseErr := reopened.Close()
 	combined := interrupted
 	combined.ToolCalls = append(append([]t3.ToolCall(nil), first.ToolCalls...), interrupted.ToolCalls...)
 	combined.Usage = combineUsage(first.Usage, interrupted.Usage)
-	recovery.Success = interruptedErr == nil && interrupted.Status == t3.Completed
+	recovery.Success = interruptedErr == nil && recovery.Boundary != ""
 	if !recovery.Success {
-		recovery.Reason = "interrupted invocation did not complete after reopen"
+		recovery.Reason = "interrupted invocation did not reach a durable boundary after reopen"
 	}
 	if firstErr != nil && !errors.Is(firstErr, context.Canceled) {
 		interruptedErr = errors.Join(firstErr, interruptedErr)

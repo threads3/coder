@@ -508,6 +508,75 @@ func TestRunOfflineInjectsRecoveryAndWritesArtifacts(t *testing.T) {
 	}
 }
 
+func TestRecoveryProbeClassifiesDurableBoundaries(t *testing.T) {
+	tests := []struct {
+		name          string
+		status        t3.Status
+		inputReady    bool
+		wantSuccess   bool
+		wantBoundary  string
+		wantRunStatus t3.Status
+	}{
+		{
+			name:          "approval pause is successful recovery",
+			status:        t3.NeedsApproval,
+			inputReady:    false,
+			wantSuccess:   true,
+			wantBoundary:  "approval",
+			wantRunStatus: t3.NeedsApproval,
+		},
+		{
+			name:          "completed turn requires input boundary",
+			status:        t3.Completed,
+			inputReady:    false,
+			wantSuccess:   false,
+			wantBoundary:  "",
+			wantRunStatus: t3.Completed,
+		},
+		{
+			name:          "completed input boundary remains successful",
+			status:        t3.Completed,
+			inputReady:    true,
+			wantSuccess:   true,
+			wantBoundary:  "input",
+			wantRunStatus: t3.Completed,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			source, base := createSourceRepo(t)
+			c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "fix the bug", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
+			factory := &fakeSessionFactory{runs: map[string]int{}, continueStatus: tc.status, continueInputReady: tc.inputReady}
+			summary, err := Run(context.Background(), []Case{c}, Options{
+				RunID:         "test-recovery-boundary",
+				OutDir:        filepath.Join(t.TempDir(), "out"),
+				RepoCacheDir:  filepath.Join(t.TempDir(), "cache"),
+				Model:         "openai:gpt-5",
+				ApprovalMode:  "auto",
+				Grade:         false,
+				RecoveryEvery: 1,
+				OpenSession:   factory.open,
+			})
+			// Case-level recovery errors are recorded in the report rather than
+			// aborting the whole benchmark, so Run itself should remain error-free
+			// even for the negative boundary fixture.
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := summary.CaseReports[0]
+			if report.Recovery == nil || !report.Recovery.Attempted {
+				t.Fatalf("recovery probe was not attempted: %+v", report.Recovery)
+			}
+			if report.Recovery.Success != tc.wantSuccess || report.Recovery.Boundary != tc.wantBoundary {
+				t.Fatalf("recovery boundary %+v, want success=%v boundary=%q", report.Recovery, tc.wantSuccess, tc.wantBoundary)
+			}
+			if report.Status != tc.wantRunStatus {
+				t.Fatalf("run status %q, want %q (report %+v)", report.Status, tc.wantRunStatus, report)
+			}
+		})
+	}
+}
+
 func TestNoGradeDoesNotRequirePython(t *testing.T) {
 	source, base := createSourceRepo(t)
 	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "x", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
@@ -713,6 +782,11 @@ func (s *cancelingSession) Close() error { return nil }
 type fakeSessionFactory struct {
 	mu   sync.Mutex
 	runs map[string]int
+	// continueStatus and continueInputReady let focused tests emulate the two
+	// durable boundaries a real reopened agent can reach. The zero values keep
+	// the original happy-path fixture: a completed turn at an input boundary.
+	continueStatus     t3.Status
+	continueInputReady bool
 }
 
 type fakeSession struct {
@@ -765,15 +839,24 @@ func (s *fakeSession) Continue(context.Context, string, func(t3.Event) error) (t
 	// usage, or test evidence during aggregation.
 	writeCall := t3.ToolCall{ID: "write-1", Name: "write_file", Input: json.RawMessage(`{"path":"pkg/fix.py"}`)}
 	bashCall := t3.ToolCall{ID: "test-1", Name: "bash", Input: json.RawMessage(`{"command":"pytest tests/test_fix.py"}`), OutputText: "1 passed\n[exit code: 0]"}
+	status := s.factory.continueStatus
+	if status == "" {
+		status = t3.Completed
+	}
 	return t3.Result{
-		Status:    t3.Completed,
+		Status:    status,
 		Text:      "Implemented the fix. Tests passed.",
 		Usage:     &schema.Usage{InputTokens: 800, OutputTokens: 400, Known: true},
 		ToolCalls: []t3.ToolCall{writeCall, bashCall},
 	}, nil
 }
 
-func (s *fakeSession) InputReady(context.Context, string) (bool, error) { return true, nil }
+func (s *fakeSession) InputReady(context.Context, string) (bool, error) {
+	if s.factory.continueStatus == "" {
+		return true, nil
+	}
+	return s.factory.continueInputReady, nil
+}
 
 func (s *fakeSession) Resume(context.Context, string, string, func(t3.Event) error) (t3.Result, error) {
 	return t3.Result{}, errors.New("resume is outside this fake")
