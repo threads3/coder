@@ -87,7 +87,9 @@ curl -sS -X POST -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") \
   http://127.0.0.1:7788/coder/v1/tasks/intake
 ```
 
-intake 返回 `task_id`、agent、thread、`run_id` 和 workspace；API 只等待 durable queue admission，不等待模型完成。issue intake 的 service worker 会像 headless CLI 一样在运行/审批恢复终态写入 patch 和测试证据 artifact。v0 不自动轮询 issue、不迁移旧 JSONL 会话、不提供 Web UI 或多租户远程访问。完整边界见 [docs/m5-service-worker-v0.md](docs/m5-service-worker-v0.md)。
+intake 返回 `task_id`、agent、thread、`run_id` 和 workspace；API 只等待 durable queue admission，不等待模型完成。issue intake 的 service worker 会像 headless CLI 一样在运行/审批恢复终态写入 patch 和测试证据 artifact。
+
+浏览器打开 `http://127.0.0.1:7788/coder/console/` 可使用单 operator Web 控制台 v0。静态页面本身不含任务数据；首次使用需粘贴 operator token，token 只保存在当前浏览器标签页的 session storage。控制台可以列出/扫描任务、显式 intake、查看线程状态/待审批项和 patch/evidence artifact 摘要或内容；审批回答仍由 CLI/TUI 完成。它通过 `/coder/v1` 和 x/serve REST API 工作，不直接读 SQLite，也不绕过审批。v0 不做自动轮询 issue、流式 transcript 视图、run 取消/修订表单、迁移旧 JSONL 会话或多租户远程访问。完整边界见 [docs/m5-service-worker-v0.md](docs/m5-service-worker-v0.md)。
 
 ### 编码安全策略
 

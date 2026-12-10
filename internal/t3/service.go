@@ -582,6 +582,15 @@ func (s *Service) EnqueuePrompt(ctx context.Context, agentName, thread, prompt s
 	return s.server.EnqueueRunAs(ctx, serviceTenant, serviceUser, agentName, thread, deep.UserMessages(deep.UserText(prompt)))
 }
 
+// WorkspaceRegistered reports whether a task agent is currently visible to the
+// framework registry. The console uses this operational fact to distinguish a
+// task record that merely exists on disk from one the running service can
+// actually execute; it does not probe or construct the underlying agent.
+func (s *Service) WorkspaceRegistered(name string) bool {
+	_, ok := s.registry.Factory(name)
+	return ok
+}
+
 // Handler returns the authenticated REST/SSE handler. cmd/coder owns the
 // network listener and shutdown lifecycle.
 func (s *Service) Handler() http.Handler {
