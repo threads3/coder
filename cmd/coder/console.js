@@ -266,6 +266,12 @@ async function submitIntake(event) {
   if (!body.model) delete body.model;
   if (!body.approval_mode) delete body.approval_mode;
   const result = $('intakeResult');
+  const submit = form.querySelector('button[type="submit"]');
+  // Intake creates durable workspace state before it returns, so there is no
+  // client-side idempotency key that can make a second concurrent POST cheap
+  // or invisible. Disable the one submit control for the duration of the
+  // admission request instead of letting a double-click create two tasks.
+  submit.disabled = true;
   try {
     const out = await api('/coder/v1/tasks/intake', { method: 'POST', body });
     result.classList.remove('hidden');
@@ -276,6 +282,8 @@ async function submitIntake(event) {
     if (out.task_id) selectTask(out.task_id);
   } catch (err) {
     setMessage(err.message);
+  } finally {
+    submit.disabled = false;
   }
 }
 
