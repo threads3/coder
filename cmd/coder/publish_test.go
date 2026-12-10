@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	codereval "github.com/threads3/coder/internal/eval"
 	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
@@ -187,7 +188,8 @@ func TestPublishBodyEvidenceDataMinimization(t *testing.T) {
 		Artifact: issueEvidenceArtifact{
 			Version: 1, GeneratedAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
 			AttemptedCommands: []string{"pytest -q"}, SuccessfulCommands: []string{"pytest -q"},
-			Claims: []string{"Tests passed."},
+			SuccessfulCommandDetails: []codereval.TestCommandEvidence{{Display: "pytest -q", Input: "pytest -q"}},
+			Claims:                   []string{"Tests passed."},
 		},
 	}
 	omitted := publishBody(w, info, false)
@@ -201,6 +203,27 @@ func TestPublishBodyEvidenceDataMinimization(t *testing.T) {
 	missing := publishBody(w, nil, true)
 	if !strings.Contains(missing, "No readable local evidence artifact") {
 		t.Fatalf("missing evidence was not explicit in publish body:\n%s", missing)
+	}
+}
+
+func TestPublishBodyPreservesExactMultilineEvidenceCommand(t *testing.T) {
+	state, w, _ := evidenceTestTask(t)
+	call := t3.ToolCall{
+		ID:         "multiline-pass",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"cd tests\npytest -q"}`),
+		OutputText: "1 passed\n[exit code: 0]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{call}}); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := loadPublishEvidence(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := publishBody(w, evidence, true)
+	if !strings.Contains(body, "cd tests\npytest -q") || strings.Contains(body, "cd tests pytest -q") {
+		t.Fatalf("publish body did not preserve exact shell separators:\n%s", body)
 	}
 }
 

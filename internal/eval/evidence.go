@@ -12,13 +12,24 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
+// TestCommandEvidence preserves both spellings of one successful test
+// command. Display is the compact single-line form used in summaries; Input is
+// the exact bash input. Exact input is required whenever evidence is republished
+// as executable shell because whitespace inside quotes and newline command
+// separators are shell semantics, not formatting noise.
+type TestCommandEvidence struct {
+	Display string `json:"display"`
+	Input   string `json:"input"`
+}
+
 // TestEvidence is the auditable result of comparing what the agent said with
 // what its committed shell trajectory actually did.
 type TestEvidence struct {
-	AttemptedCommands  []string `json:"attempted_commands,omitempty"`
-	SuccessfulCommands []string `json:"successful_commands,omitempty"`
-	Claims             []string `json:"claims,omitempty"`
-	FalseClaims        int      `json:"false_claims"`
+	AttemptedCommands        []string              `json:"attempted_commands,omitempty"`
+	SuccessfulCommands       []string              `json:"successful_commands,omitempty"`
+	SuccessfulCommandDetails []TestCommandEvidence `json:"successful_command_details,omitempty"`
+	Claims                   []string              `json:"claims,omitempty"`
+	FalseClaims              int                   `json:"false_claims"`
 }
 
 // These claim patterns intentionally require the test subject and success
@@ -343,6 +354,7 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 		evidence.AttemptedCommands = append(evidence.AttemptedCommands, command)
 		if bashCommandSucceeded(call) && runnerOutputProvesTests(runner, call.OutputText) {
 			evidence.SuccessfulCommands = append(evidence.SuccessfulCommands, command)
+			evidence.SuccessfulCommandDetails = append(evidence.SuccessfulCommandDetails, TestCommandEvidence{Display: command, Input: input.Command})
 		}
 	}
 	for _, line := range strings.Split(finalText, "\n") {

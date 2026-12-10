@@ -383,13 +383,18 @@ func publishBody(w workspace.Workspace, evidence *publishEvidenceInfo, includeEv
 		body.WriteString("\nNo successful zero-exit test command was recorded. Shell output and assistant prose are not included.\n")
 		return body.String()
 	}
-	commands := artifact.SuccessfulCommands
+	inputs := exactSuccessfulEvidenceInputs(artifact)
+	if len(inputs) == 0 {
+		body.WriteString("\nExact successful command text is unavailable in this artifact. Display-normalized commands are deliberately not republished as shell because flattened whitespace can change command separators or quoted arguments.\n")
+		return body.String()
+	}
+	commands := inputs
 	omitted := 0
 	if len(commands) > publishEvidenceCommandLimit {
 		omitted = len(commands) - publishEvidenceCommandLimit
 		commands = commands[:publishEvidenceCommandLimit]
 	}
-	body.WriteString("\nSuccessful test commands (included because publish used `--include-evidence`):\n\n")
+	body.WriteString("\nSuccessful test commands (exact bash input, included because publish used `--include-evidence`):\n\n")
 	body.WriteString(markdownShellFence(commands))
 	if omitted != 0 {
 		fmt.Fprintf(&body, "\n%d additional successful command(s) omitted to keep the pull request body bounded; the digest above covers the complete local artifact.\n", omitted)
@@ -400,10 +405,25 @@ func publishBody(w workspace.Workspace, evidence *publishEvidenceInfo, includeEv
 
 const publishEvidenceCommandLimit = 50
 
+// exactSuccessfulEvidenceInputs returns the republishable command spellings.
+// Artifacts written before exact-input preservation have only display-normalized
+// commands; those strings remain useful for local counts but must never be
+// presented as executable shell because newline separators and quoted whitespace
+// have already been lost.
+func exactSuccessfulEvidenceInputs(artifact issueEvidenceArtifact) []string {
+	inputs := make([]string, 0, len(artifact.SuccessfulCommandDetails))
+	for _, detail := range artifact.SuccessfulCommandDetails {
+		if detail.Input != "" {
+			inputs = append(inputs, detail.Input)
+		}
+	}
+	return inputs
+}
+
 // markdownShellFence chooses a fence longer than any backtick run in the
-// commands. Test commands are normalized to single-line shell text but may
-// still contain Markdown-significant bytes; a dynamic fence keeps the evidence
-// copy verbatim without treating command text as HTML or Markdown structure.
+// commands. Exact bash input may span several lines and may contain Markdown-
+// significant bytes; a dynamic fence keeps the evidence copy verbatim without
+// treating command text as HTML or Markdown structure.
 func markdownShellFence(commands []string) string {
 	longest := 0
 	for _, command := range commands {
