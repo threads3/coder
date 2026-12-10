@@ -105,3 +105,23 @@ func TestEnsureServiceTokenRejectsNonRegularFile(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+func TestValidateServiceTokenLocationRejectsExportedWorkspace(t *testing.T) {
+	workdir := t.TempDir()
+	outside := t.TempDir()
+	inside := filepath.Join(workdir, "operator-token")
+	if err := os.WriteFile(inside, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workspaces := []t3.ServiceWorkspace{{Name: "task-token", Config: t3.Config{Workdir: workdir}}}
+	if err := validateServiceTokenLocation(inside, workspaces); err == nil || !strings.Contains(err.Error(), "must not be inside") {
+		t.Fatalf("inside token err %v", err)
+	}
+	outsideToken := filepath.Join(outside, "operator-token")
+	if err := os.WriteFile(outsideToken, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateServiceTokenLocation(outsideToken, workspaces); err != nil {
+		t.Fatalf("outside token err %v", err)
+	}
+}

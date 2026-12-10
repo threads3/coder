@@ -51,15 +51,18 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if *tokenFile == "" {
 		*tokenFile = filepath.Join(state, "threads3", "sessions", "service", "operator-token")
 	}
+	workspaces, warnings := serviceWorkspaces(ctx, state)
 	token, err := ensureServiceToken(*tokenFile)
 	if err != nil {
+		return fail(err)
+	}
+	if err := validateServiceTokenLocation(*tokenFile, workspaces); err != nil {
 		return fail(err)
 	}
 	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
 	if err != nil {
 		return fail(err)
 	}
-	workspaces, warnings := serviceWorkspaces(ctx, state)
 	for _, warning := range warnings {
 		fmt.Fprintln(stderr, "coder serve:", warning)
 	}
@@ -107,6 +110,38 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return exitCode(t3.Cancelled)
 	}
 	return 0
+}
+
+// validateServiceTokenLocation keeps the service control-plane credential out
+// of every exported checkout. File tools are workspace-confined rather than
+// shell-policy-confined, so accepting a custom token file inside a workspace
+// would let the model read operator credentials through an ordinary read_file
+// call even though the default sessions subtree is hidden from shell commands.
+func validateServiceTokenLocation(path string, workspaces []t3.ServiceWorkspace) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return fmt.Errorf("resolve service token file: %w", err)
+	}
+	for _, workspace := range workspaces {
+		root := workspace.Config.Workdir
+		if root == "" {
+			continue
+		}
+		if canonical, err := filepath.EvalSymlinks(root); err == nil {
+			root = canonical
+		}
+		if resolved == root {
+			return fmt.Errorf("service token file %q must not be inside exported workspace %q", abs, root)
+		}
+		if rel, err := filepath.Rel(root, resolved); err == nil && filepath.IsLocal(rel) {
+			return fmt.Errorf("service token file %q must not be inside exported workspace %q", abs, root)
+		}
+	}
+	return nil
 }
 
 // validateLoopbackAddr keeps v0's bearer-token HTTP transport off physical
