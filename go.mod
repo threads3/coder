@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	charm.land/bubbletea/v2 v2.2.0
-	github.com/threads3/threads3 v0.4.1-0.20261210075335-97c7196c37e5
+	github.com/threads3/threads3 v0.4.1-0.20261210085440-a166f3a5d96f
 	mvdan.cc/sh/v3 v3.14.1
 )
 
