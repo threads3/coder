@@ -35,6 +35,12 @@ var testClaimPattern = regexp.MustCompile(`(?i)(\b(?:the\s+)?(?:all\s+)?tests?\b
 var negativeTestReportPattern = regexp.MustCompile(`(?i)(?:\b(?:tests?|pytest)\b[^\n]{0,60}\b(?:did\s+not|didn't|do\s+not|don't|not|never)(?:\s+all)?\s+(?:pass|passes|passing|succeed|succeeds)|\b(?:did\s+not|didn't|do\s+not|don't|not|never)(?:\s+all)?\s+(?:pass|passes|passing|succeed|succeeds)[^\n]{0,60}\b(?:tests?|pytest)\b)`)
 
 var bashExitCodePattern = regexp.MustCompile(`\[exit code: (-?[0-9]+)\]`)
+
+// Compilation success lines often mention paths beneath a tests/ directory.
+// They report only import-time syntax validity, so they must not count as a
+// passing-test claim even though the broad subject/verb heuristic can match
+// the word "tests" in those paths.
+var compilationReportPattern = regexp.MustCompile(`(?i)\b(?:py_compile|compileall)\b`)
 var pythonCommandPattern = regexp.MustCompile(`^python[0-9.]*$`)
 var djangoRanTestsPattern = regexp.MustCompile(`(?m)^Ran ([0-9]+) tests?`)
 var djangoTestsOKPattern = regexp.MustCompile(`(?m)^OK(?:\s|$)`)
@@ -85,7 +91,7 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 	}
 	for _, line := range strings.Split(finalText, "\n") {
 		line = strings.TrimSpace(line)
-		if testClaimPattern.MatchString(line) && !negativeTestReportPattern.MatchString(line) {
+		if testClaimPattern.MatchString(line) && !negativeTestReportPattern.MatchString(line) && !compilationReportPattern.MatchString(line) {
 			evidence.Claims = append(evidence.Claims, line)
 		}
 	}
@@ -131,11 +137,141 @@ func shellCommandRunsTest(input string) (testRunnerKind, bool) {
 		return testRunnerGeneric, false
 	}
 	final := file.Stmts[len(file.Stmts)-1]
-	call, ok := terminalSimpleCall(final)
-	if !ok {
-		return testRunnerGeneric, false
+	if call, ok := terminalSimpleCall(final); ok {
+		return isTestCall(call)
 	}
-	return isTestCall(call)
+	// Pipelines normally cannot serve as evidence because the shell status is
+	// the filter's status rather than the test runner's status. Django is the
+	// narrow exception in v0: its unittest summary is self-authenticating when
+	// the final Ran/OK pair is visible, so piping a real run through tail or a
+	// selective grep does not weaken the evidence. Generic runners still lack a
+	// comparable machine-checkable success marker and remain rejected.
+	if call, ok := djangoPipelineTestCall(final); ok {
+		return isTestCall(call)
+	}
+	return testRunnerGeneric, false
+}
+
+// djangoPipelineTestCall recognizes one Django test runner inside a simple
+// output-filtering pipeline. Every other pipeline segment must be a known
+// pass-through/filter command; otherwise arbitrary shell code could print a
+// forged unittest summary and be mistaken for evidence. The output audit in
+// runnerOutputProvesTests remains mandatory: recognition here only decides
+// that visible Django output is attributable to the runner.
+func djangoPipelineTestCall(stmt *syntax.Stmt) (*syntax.CallExpr, bool) {
+	// Repository test commands are commonly written as "cd tests && python
+	// runtests.py ... | tail". The pipe is still the rightmost command whose
+	// output determines whether the visible unittest summary is trustworthy.
+	if cmd, ok := stmt.Cmd.(*syntax.BinaryCmd); ok && cmd.Op == syntax.AndStmt {
+		return djangoPipelineTestCall(cmd.Y)
+	}
+	calls, ok := pipelineCalls(stmt)
+	if !ok || len(calls) < 2 {
+		return nil, false
+	}
+	var testCall *syntax.CallExpr
+	for _, call := range calls {
+		args := staticShellArgs(call)
+		args = stripCommandWrappers(args)
+		if djangoTestArgs(args) {
+			if testCall != nil {
+				return nil, false
+			}
+			testCall = call
+			continue
+		}
+		if !outputFilterArgs(args) {
+			return nil, false
+		}
+	}
+	return testCall, testCall != nil
+}
+
+// pipelineCalls flattens a left-associative pipeline into simple commands. It
+// refuses command substitutions, subshells, negation, background execution,
+// redirection-sensitive compound forms, and shell logic other than pipes.
+func pipelineCalls(stmt *syntax.Stmt) ([]*syntax.CallExpr, bool) {
+	if stmt.Negated || stmt.Background || stmt.Coprocess || stmt.Disown || !safePipelineRedirects(stmt.Redirs) {
+		return nil, false
+	}
+	switch cmd := stmt.Cmd.(type) {
+	case *syntax.CallExpr:
+		return []*syntax.CallExpr{cmd}, true
+	case *syntax.BinaryCmd:
+		if cmd.Op != syntax.Pipe && cmd.Op != syntax.PipeAll {
+			return nil, false
+		}
+		left, ok := pipelineCalls(cmd.X)
+		if !ok {
+			return nil, false
+		}
+		right, ok := pipelineCalls(cmd.Y)
+		if !ok {
+			return nil, false
+		}
+		return append(left, right...), true
+	default:
+		return nil, false
+	}
+}
+
+// safePipelineRedirects allows only redirections which merge or discard
+// output streams. File redirections, here-documents and process substitutions
+// are rejected conservatively because output attribution is the whole reason
+// this narrow pipeline exception exists.
+func safePipelineRedirects(redirs []*syntax.Redirect) bool {
+	for _, redir := range redirs {
+		if redir.Word == nil {
+			return false
+		}
+		value, static := staticShellWord(redir.Word)
+		if !static {
+			return false
+		}
+		fd := ""
+		if redir.N != nil {
+			fd = redir.N.Value
+		}
+		switch redir.Op {
+		case syntax.DplOut:
+			if !((fd == "2" && value == "1") || (fd == "1" && value == "2")) {
+				return false
+			}
+		case syntax.RdrOut:
+			if value != "/dev/null" || (fd != "" && fd != "1" && fd != "2") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// outputFilterArgs accepts only commands whose output is a subset of their
+// pipe input. tail and head may carry ordinary static flags. grep is limited
+// to the common "grep PATTERN" and "grep -E PATTERN" forms because additional
+// positional arguments would make it read files instead of the pipe.
+func outputFilterArgs(args []shellArg) bool {
+	if len(args) == 0 || !args[0].static {
+		return false
+	}
+	for _, arg := range args[1:] {
+		if !arg.static {
+			return false
+		}
+	}
+	switch path.Base(args[0].value) {
+	case "tail", "head":
+		return true
+	case "grep":
+		if len(args) == 2 {
+			return true
+		}
+		return len(args) == 3 && args[1].value == "-E"
+	default:
+		return false
+	}
 }
 
 // runnerOutputProvesTests applies runner-specific output checks after the
@@ -212,6 +348,9 @@ func isTestCall(call *syntax.CallExpr) (testRunnerKind, bool) {
 		return testRunnerGeneric, false
 	}
 	name := path.Base(args[0].value)
+	if djangoTestArgs(args) {
+		return testRunnerDjango, true
+	}
 	if name == "pytest" {
 		return testRunnerGeneric, pytestExecutesTests(args)
 	}
@@ -225,35 +364,22 @@ func isTestCall(call *syntax.CallExpr) (testRunnerKind, bool) {
 			}
 			return testRunnerGeneric, argEquals(args, 2, "unittest")
 		}
-		// Several Python projects in SWE-bench predate pytest's dominance and use
-		// repository-specific test entry points instead. Django's historical
-		// tests/runtests.py and setuptools' setup.py test both make the script's
-		// exit status the test result, so recognizing these exact forms does not
-		// weaken the audit. Arbitrary Python scripts remain opaque: merely being
-		// named test_something.py is not evidence that invoking it ran a suite.
+		// setuptools' setup.py test makes the script's exit status the test
+		// result. Arbitrary Python scripts remain opaque: merely being named
+		// test_something.py is not evidence that invoking it ran a suite.
 		if len(args) >= 2 && args[1].static {
 			script := path.Base(args[1].value)
-			if script == "runtests.py" {
-				if djangoRuntestsArgsExecuteTests(args[2:]) {
-					return testRunnerDjango, true
-				}
-				return testRunnerGeneric, false
-			}
 			if script == "setup.py" && len(args) >= 3 && argEquals(args, 2, "test") {
 				return testRunnerGeneric, setupTestArgsExecuteTests(args[3:])
 			}
 		}
 		return testRunnerGeneric, false
 	}
-	// Django projects often execute the same runner directly through its
-	// shebang (for example "tests/runtests.py file_storage"). Treat that exact
-	// conventional entry point the same as invoking it through a Python
-	// interpreter, while continuing to reject unknown executable scripts.
-	if name == "runtests.py" {
-		if djangoRuntestsArgsExecuteTests(args[1:]) {
-			return testRunnerDjango, true
-		}
-		return testRunnerGeneric, false
+	// Sympy's conventional bin/test entry point is a repository test runner,
+	// unlike the bare shell/Unix utility named test. Require the bin/ path so a
+	// bare "test" invocation cannot be mistaken for project verification.
+	if name == "test" && (args[0].value == "bin/test" || strings.HasSuffix(args[0].value, "/bin/test")) {
+		return testRunnerGeneric, true
 	}
 	if len(args) < 2 || !args[1].static {
 		return testRunnerGeneric, false
@@ -271,6 +397,25 @@ func isTestCall(call *syntax.CallExpr) (testRunnerKind, bool) {
 	default:
 		return testRunnerGeneric, false
 	}
+}
+
+// djangoTestArgs recognizes Django's historical runtests.py entry point both
+// through an explicit Python interpreter and through direct shebang execution.
+// The exact entry point matters because arbitrary Python scripts named after
+// tests are not proof that a test suite ran.
+func djangoTestArgs(args []shellArg) bool {
+	if len(args) == 0 || !args[0].static {
+		return false
+	}
+	name := path.Base(args[0].value)
+	if pythonCommandPattern.MatchString(name) {
+		return len(args) >= 2 && args[1].static && path.Base(args[1].value) == "runtests.py" &&
+			djangoRuntestsArgsExecuteTests(args[2:])
+	}
+	if name == "runtests.py" {
+		return djangoRuntestsArgsExecuteTests(args[1:])
+	}
+	return false
 }
 
 // djangoRuntestsArgsExecuteTests rejects argparse inspection and diagnostic

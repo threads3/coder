@@ -257,6 +257,47 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			falseWant: 1,
 		},
 		{
+			name: "django output pipeline backs claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"cd tests && PYTHONPATH=.. python3.10 runtests.py auth_tests -v 1 2>&1 | tail -20"}`), IsError: false, OutputText: "Ran 42 tests in 1.000s\n\nOK\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "selective grep of django output backs claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"cd tests && python3 runtests.py auth_tests 2>&1 | grep -E '^(Ran|OK|FAILED)'"}`), IsError: false, OutputText: "Ran 42 tests in 1.000s\nOK\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "django output pipeline failure is not success evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"cd tests && python3 runtests.py auth_tests 2>&1 | tail -20"}`), IsError: false, OutputText: "Ran 42 tests in 1.000s\n\nFAILED (failures=1)\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "echoed django output in pipeline is not test evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"echo 'Ran 42 tests' | tail -1"}`), IsError: false, OutputText: "Ran 42 tests\nOK\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "sympy bin test backs claim",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"bin/test sympy/core"}`), IsError: false, OutputText: "tests finished\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name:      "python compilation is not a passing test claim",
+			finalText: "python -m py_compile pkg/tests/test_validation.py — passed",
+		},
+		{
 			name: "pipeline does not prove pytest succeeded",
 			calls: []t3.ToolCall{
 				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q | tail -20"}`), IsError: false, OutputText: "1 failed\n[exit code: 0]"},
