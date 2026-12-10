@@ -111,6 +111,13 @@ function renderTasks(warnings) {
     tr.addEventListener('click', () => selectTask(task.task_id));
 
     const id = el('td');
+    const open = el('button', 'secondary open-task', 'Open');
+    open.type = 'button';
+    open.addEventListener('click', (event) => {
+      event.stopPropagation();
+      selectTask(task.task_id);
+    });
+    id.appendChild(open);
     id.appendChild(el('div', 'key', task.task_id));
     id.appendChild(el('div', 'muted', task.in_place ? 'in-place' : 'worktree'));
 

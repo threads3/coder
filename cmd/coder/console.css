@@ -30,6 +30,11 @@ button {
 }
 button:disabled { opacity: .5; cursor: not-allowed; }
 button.secondary { background: #e2e8f0; color: #172033; }
+button.open-task {
+  padding: .22rem .48rem;
+  margin-bottom: .25rem;
+  font-size: .78rem;
+}
 button.danger { background: #b91c1c; }
 input, textarea, select {
   width: 100%;
