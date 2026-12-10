@@ -1,0 +1,113 @@
+package github
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParsePullRequestURL(t *testing.T) {
+	ref, err := ParsePullRequestURL("https://github.com/threads3/coder/pull/123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref.Owner != "threads3" || ref.Repo != "coder" || ref.Number != 123 {
+		t.Fatalf("unexpected reference %+v", ref)
+	}
+	for _, raw := range []string{
+		"http://github.com/threads3/coder/pull/123",
+		"https://github.com/threads3/coder/issues/123",
+		"https://github.com/threads3/coder/pull/123?comment=1",
+		"https://github.com/threads3/coder/pull/0",
+		"https://evil.example/threads3/coder/pull/123",
+		"https://github.com/thread%2Fevil/coder/pull/123",
+	} {
+		if _, err := ParsePullRequestURL(raw); err == nil {
+			t.Errorf("accepted invalid pull request URL %q", raw)
+		}
+	}
+}
+
+func TestGetPullRequestStatusUsesBoundedReadOnlyEndpoints(t *testing.T) {
+	var sawAuth string
+	var methods []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuth = r.Header.Get("Authorization")
+		methods = append(methods, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodGet {
+			http.Error(w, "status must be read-only", http.StatusMethodNotAllowed)
+			return
+		}
+		wantsBoundedPage := r.URL.Path != "/repos/threads3/coder/pulls/12"
+		hasBoundedPage := r.URL.Query().Get("per_page") == "100"
+		if hasBoundedPage != wantsBoundedPage {
+			http.Error(w, "missing bounded page size", http.StatusBadRequest)
+			return
+		}
+		switch r.URL.Path {
+		case "/repos/threads3/coder/pulls/12":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 12, "title": "Fix cache", "html_url": "https://github.com/threads3/coder/pull/12",
+				"state": "open", "draft": false, "merged": false,
+				"created_at": time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), "updated_at": time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC),
+				"head": map[string]string{"sha": "0123456789012345678901234567890123456789"},
+			})
+		case "/repos/threads3/coder/commits/0123456789012345678901234567890123456789/check-runs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total_count": 2,
+				"check_runs": []map[string]any{
+					{"name": "verify", "status": "completed", "conclusion": "success", "html_url": "check"},
+					{"name": "review", "status": "in_progress", "html_url": "review-check"},
+				},
+			})
+		case "/repos/threads3/coder/pulls/12/reviews":
+			reviews := make([]map[string]any, 0, 25)
+			for i := 0; i < 25; i++ {
+				reviews = append(reviews, map[string]any{
+					"state": "COMMENTED", "body": fmt.Sprintf("review-%02d", i), "html_url": "review",
+					"submitted_at": time.Date(2026, 1, 3, i, 0, 0, 0, time.UTC), "user": map[string]string{"login": "reviewer"},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(reviews)
+		case "/repos/threads3/coder/pulls/12/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"body": "inline", "html_url": "inline", "path": "cmd/coder/status.go", "line": 42,
+				"created_at": time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC), "user": map[string]string{"login": "reviewer"},
+			}})
+		case "/repos/threads3/coder/issues/12/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"body": "conversation", "html_url": "conversation",
+				"created_at": time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC), "user": map[string]string{"login": "maintainer"},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	status, err := (Client{BaseURL: server.URL, Token: "offline-test-token"}).GetPullRequestStatus(t.Context(), Reference{Owner: "threads3", Repo: "coder", Number: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sawAuth != "Bearer offline-test-token" {
+		t.Fatalf("authorization header %q", sawAuth)
+	}
+	if status.HeadSHA != "0123456789012345678901234567890123456789" || len(status.Checks) != 2 {
+		t.Fatalf("unexpected pull request status %+v", status)
+	}
+	if len(status.Reviews) != 20 || !status.ReviewsTruncated || status.Reviews[0].Body != "review-05" {
+		t.Fatalf("latest bounded reviews incorrect: %+v", status.Reviews)
+	}
+	if len(status.ReviewComments) != 1 || status.ReviewComments[0].Path != "cmd/coder/status.go" || len(status.IssueComments) != 1 {
+		t.Fatalf("feedback comments incorrect: %+v", status)
+	}
+	for _, method := range methods {
+		if !strings.HasPrefix(method, http.MethodGet+" ") {
+			t.Fatalf("status used a write method: %v", methods)
+		}
+	}
+}

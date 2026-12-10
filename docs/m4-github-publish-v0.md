@@ -44,6 +44,6 @@ publish 不直接在原任务 worktree 中 `git add` 或 commit。它先重新�
 ## 后续不属于本切片
 
 - fork 仓库 head 语法、企业版、多 host、GraphQL。
-- 自动评论 issue、同步 CI/review、自动 merge。
+- 自动评论 issue、自动 merge；手动只读 `coder task status` 的 CI/review 拉取由 `docs/m4-github-status-v0.md` 补充。
 - 交互式选择分支名或 PR 正文编辑器。
 - 把测试证据作为 PR 的强结构化机器校验；证据呈现的数据最小化设计由 `docs/m4-publish-evidence-v0.md` 补充，仍不替用户声称验证结果。
