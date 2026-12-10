@@ -135,6 +135,29 @@ func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 	}
 }
 
+func TestExtractPatchIgnoresDisplayConfiguration(t *testing.T) {
+	source, base := createPatchSourceRepo(t)
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	runPatchGitTest(t, "", "clone", "--no-hardlinks", "--", source, checkout)
+	runPatchGitTest(t, checkout, "checkout", "--detach", base)
+	if err := os.WriteFile(filepath.Join(checkout, "pkg", "fix.py"), []byte("fixed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// These settings are legitimate terminal preferences but destructive patch
+	// formats: noprefix removes a/ and b/, while color output inserts terminal
+	// control bytes into what git apply expects to be plain text.
+	runPatchGitTest(t, checkout, "config", "diff.noprefix", "true")
+	runPatchGitTest(t, checkout, "config", "color.diff", "always")
+
+	patch, _, _, err := ExtractPatch(t.Context(), checkout, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(patch, "diff --git a/pkg/fix.py b/pkg/fix.py") || strings.Contains(patch, "\x1b[") {
+		t.Fatalf("display configuration corrupted patch:\n%q", patch)
+	}
+}
+
 func TestExtractPatchRejectsAgentCreatedCommit(t *testing.T) {
 	source, base := createPatchSourceRepo(t)
 	checkout := filepath.Join(t.TempDir(), "checkout")

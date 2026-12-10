@@ -99,7 +99,10 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 		// contain fnmatch metacharacters.
 		pathspecs := []string{"."}
 		pathspecs = append(pathspecs, artifactPathspecs...)
-		diffArgs := []string{"diff", "--binary", "--full-index", "--no-ext-diff", "HEAD", "--"}
+		// Patch artifacts are machine input for git apply, not terminal output.
+		// Explicitly pin color, text conversion, and path prefixes so a user's
+		// display-oriented Git configuration cannot corrupt the serialized diff.
+		diffArgs := []string{"diff", "--binary", "--full-index", "--no-ext-diff", "--no-color", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--"}
 		diffArgs = append(diffArgs, pathspecs...)
 		patch, err = gitIndexedRaw(ctx, dir, index, diffArgs...)
 		if err != nil {
