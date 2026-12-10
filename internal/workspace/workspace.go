@@ -179,7 +179,20 @@ func (w Workspace) save(task string) error {
 	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), filepath.Join(task, "workspace.json"))
+	if err := os.Rename(f.Name(), filepath.Join(task, "workspace.json")); err != nil {
+		return err
+	}
+	// Rename alone does not guarantee that the new directory entry survives a
+	// host crash. Publication recovery depends on pre-push metadata being
+	// durable before the outward write, so sync the containing directory as the
+	// final half of the atomic file replacement.
+	dir, err := os.Open(task)
+	if err != nil {
+		return err
+	}
+	syncErr := dir.Sync()
+	closeErr := dir.Close()
+	return errors.Join(syncErr, closeErr)
 }
 
 func resolvePath(path string) (string, error) {
