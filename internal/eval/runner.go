@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/threads3/coder/internal/t3"
+	t3model "github.com/threads3/threads3/model"
 	"github.com/threads3/threads3/model/catalog"
 	"github.com/threads3/threads3/schema"
 )
@@ -643,7 +644,20 @@ func estimateCost(spec string, usage *schema.Usage) (float64, bool) {
 	// for example DeepSeek cache reads are priced far below its generic rate.
 	entry, ok := catalog.DefaultCatalog().Lookup(spec)
 	if !ok {
-		return 0, false
+		// The catalog is the preferred source, but provider preset aliases can be
+		// older than the generated catalog IDs (notably anthropic:claude-sonnet-4-5).
+		// The broad fallback table is less precise than a catalog hit, yet it is
+		// still the best available estimate for those aliases. Keep it behind the
+		// catalog so provider-qualified cache prices such as DeepSeek's remain exact.
+		providerName, modelName, found := strings.Cut(spec, ":")
+		if !found {
+			providerName, modelName = "", spec
+		}
+		pricing, ok := t3model.DefaultPricing().Lookup(t3model.Info{Provider: providerName, Model: modelName})
+		if !ok || len(pricing.Tiers) != 0 {
+			return 0, false
+		}
+		return pricing.Cost(*usage)
 	}
 	if len(entry.Price.Tiers) != 0 {
 		// Catalog tiers are defined per request, while agent.Result.Usage is a

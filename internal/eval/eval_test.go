@@ -448,6 +448,17 @@ func TestEstimateCostUsesCatalogPricing(t *testing.T) {
 	if _, known := estimateCost("anthropic:claude-haiku-5-5", &schema.Usage{InputTokens: 120000, OutputTokens: 1000, Known: true}); known {
 		t.Fatal("tiered cumulative usage unexpectedly produced a known cost")
 	}
+	// The provider preset's default Anthropic alias predates the generated
+	// catalog's newest IDs. Until the alias itself is versioned, eval should keep
+	// using the broader fallback price table rather than dropping all cost
+	// evidence for the default configuration.
+	cost, known = estimateCost("anthropic:claude-sonnet-4-5", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
+	if !known {
+		t.Fatal("cost unknown for fallback-priced default Anthropic model")
+	}
+	if math.Abs(cost-0.0105) > 1e-9 {
+		t.Fatalf("fallback anthropic cost %.8f", cost)
+	}
 	if _, known := estimateCost("example:unknown", &schema.Usage{InputTokens: 1, Known: true}); known {
 		t.Fatal("unknown model unexpectedly produced a known cost")
 	}
