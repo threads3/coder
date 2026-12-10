@@ -175,25 +175,14 @@ func TestExploreSubAgentIsRegisteredReadOnly(t *testing.T) {
 	}
 }
 
-// TestNetworkedGitInspectionReadsNonTempRepositoryMetadata reproduces the
-// default-product topology that matters outside benchmark temporary
-// directories: the user's original repository lives somewhere such as their
-// home directory, while coder edits a linked worktree. Networked sandboxes
-// deliberately restrict host reads, so fixed-argv git inspection needs an
-// explicit grant for that repository's common metadata directory. The grant
-// must not depend on the repository happening to live under /tmp.
-func TestNetworkedGitInspectionReadsNonTempRepositoryMetadata(t *testing.T) {
-	if runtime.GOOS != "linux" || !sandbox.Default().Available() {
-		t.Skip("linux sandbox unavailable")
-	}
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git unavailable")
-	}
-
-	// /var/tmp is intentionally outside /tmp: using t.TempDir for the source
-	// repository would accidentally satisfy the old benchmark-only special
-	// case and fail to reproduce the linked-worktree failure seen for normal
-	// repositories under a user's home directory.
+// prepareNonTempLinkedWorktree creates a source repository outside /tmp and
+// a linked worktree in the test's ordinary temporary tree. /var/tmp is
+// intentional: using t.TempDir for the source would accidentally satisfy the
+// old benchmark-only /tmp special case and fail to reproduce repositories in
+// a user's home directory. The helper returns the worktree and its absolute
+// common Git metadata directory.
+func prepareNonTempLinkedWorktree(t *testing.T) (string, string) {
+	t.Helper()
 	source, err := os.MkdirTemp("/var/tmp", "coder-git-source-")
 	if err != nil {
 		t.Skipf("/var/tmp is not writable: %v", err)
@@ -224,6 +213,25 @@ func TestNetworkedGitInspectionReadsNonTempRepositoryMetadata(t *testing.T) {
 	if !strings.HasPrefix(common, source) {
 		t.Fatalf("test setup did not create linked metadata outside the worktree: %q", common)
 	}
+	return worktree, common
+}
+
+// TestNetworkedGitInspectionReadsNonTempRepositoryMetadata reproduces the
+// default-product topology that matters outside benchmark temporary
+// directories: the user's original repository lives somewhere such as their
+// home directory, while coder edits a linked worktree. Networked sandboxes
+// deliberately restrict host reads, so fixed-argv git inspection needs an
+// explicit grant for that repository's common metadata directory. The grant
+// must not depend on the repository happening to live under /tmp.
+func TestNetworkedGitInspectionReadsNonTempRepositoryMetadata(t *testing.T) {
+	if runtime.GOOS != "linux" || !sandbox.Default().Available() {
+		t.Skip("linux sandbox unavailable")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+
+	worktree, common := prepareNonTempLinkedWorktree(t)
 
 	toolTexts := func(req modelRequest) []string {
 		var out []string
@@ -299,6 +307,104 @@ func TestNetworkedGitInspectionReadsNonTempRepositoryMetadata(t *testing.T) {
 	}
 	if requests.Load() != 3 || !sawBranch.Load() || !shellDenied.Load() {
 		t.Fatalf("requests=%d sawBranch=%v shellDenied=%v", requests.Load(), sawBranch.Load(), shellDenied.Load())
+	}
+}
+
+// TestOfflineGitInspectionDoesNotRestrictToolchainReads reproduces a Nix-style
+// installation: the git executable itself lives outside the small set of
+// system roots used by a read-restricted bubblewrap namespace. Offline
+// inspection has no network-exfiltration reason to narrow host reads, so the
+// linked-worktree metadata decorator must not impose that restricted view on
+// an otherwise unrestricted offline task.
+func TestOfflineGitInspectionDoesNotRestrictToolchainReads(t *testing.T) {
+	if runtime.GOOS != "linux" || !sandbox.Default().Available() {
+		t.Skip("linux sandbox unavailable")
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git unavailable")
+	}
+	worktree, common := prepareNonTempLinkedWorktree(t)
+
+	// A shim outside /usr, /bin, /lib and /opt stands in for a Nix store or
+	// another user-managed toolchain installation. It delegates to the real git
+	// binary, so the test exercises sandbox path visibility rather than reusing
+	// the host's normally visible /usr/bin/git by accident.
+	toolchain, err := os.MkdirTemp("/var/tmp", "coder-git-toolchain-")
+	if err != nil {
+		t.Skipf("/var/tmp is not writable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(toolchain) })
+	shim := filepath.Join(toolchain, "git")
+	if err := os.WriteFile(shim, []byte("#!/bin/sh\nexec "+realGit+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Keep system bin directories out of PATH so the test cannot silently fall
+	// back to /usr/bin/git. bwrap itself still has to be discoverable before it
+	// creates the namespace, so expose only that launcher beside the shim.
+	bwrapPath, err := exec.LookPath("bwrap")
+	if err != nil {
+		t.Skip("bwrap unavailable")
+	}
+	if err := os.Symlink(bwrapPath, filepath.Join(toolchain, "bwrap")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", toolchain)
+
+	var requests atomic.Int32
+	var sawBranch atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req modelRequest
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid fixture request")
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch requests.Add(1) {
+		case 1:
+			sseTool(w, "inspect-git", "git_status", `{}`)
+		case 2:
+			var outputs []string
+			for _, message := range req.Messages {
+				if message.Role != "tool" {
+					continue
+				}
+				var text string
+				if err := json.Unmarshal(message.Content, &text); err == nil {
+					outputs = append(outputs, text)
+					if strings.Contains(text, "## coder-test") {
+						sawBranch.Store(true)
+					}
+				}
+			}
+			if !sawBranch.Load() {
+				t.Errorf("offline git_status output: %#v", outputs)
+			}
+			sseReply(w, map[string]any{"content": "done"}, "stop")
+		default:
+			t.Error("unexpected extra model request")
+			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	session, err := Open(Config{
+		Workdir: worktree, ConfigDir: t.TempDir(), Model: "openai:initial",
+		ApprovalMode: "auto", GitCommonDir: common,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	result, err := session.Run(t.Context(), "offline-linked-worktree", "Inspect git status", func(Event) error { return nil })
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if requests.Load() != 2 || !sawBranch.Load() {
+		t.Fatalf("requests=%d sawBranch=%v", requests.Load(), sawBranch.Load())
 	}
 }
 

@@ -340,8 +340,18 @@ type gitMetadataSandbox struct {
 }
 
 func (s gitMetadataSandbox) Wrap(ctx context.Context, spec sandbox.Spec, argv []string) (*exec.Cmd, error) {
+	// Networked shells already use a read allowlist so arbitrary host files
+	// cannot be exfiltrated; the linked repository metadata root is a narrow
+	// addition to that existing posture. Offline inspection has no such
+	// exfiltration channel. It must keep the ordinary host read view because the
+	// git executable itself may live outside the small system-root list (for
+	// example in the Nix store), and making every offline git invocation
+	// read-restricted merely to reach metadata would break before git starts.
+	// The root is still appended in offline mode: bubblewrap's scratch tmpfs
+	// shadows host /tmp even when the rest of the host view is visible, and the
+	// framework now treats explicit ReadRoots as narrow exceptions to that
+	// shadow without turning on the broader restricted-read allowlist.
 	if len(argv) > 0 && argv[0] == "git" {
-		spec.RestrictReads = true
 		spec.ReadRoots = append(spec.ReadRoots[:len(spec.ReadRoots):len(spec.ReadRoots)], s.path)
 	}
 	return s.Sandbox.Wrap(ctx, spec, argv)
