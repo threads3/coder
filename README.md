@@ -65,11 +65,11 @@ coder serve --addr 127.0.0.1:7788 --workers 4
 
 ```sh
 TOKEN=$(cat "$CODER_HOME/threads3/sessions/service/operator-token")
-curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -sS -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") -H 'Content-Type: application/json' \
   -d '{"agent":"<task-id>"}' http://127.0.0.1:7788/v1/threads
 ```
 
-返回的 thread ID 包含 `/`，后续 URL 必须作为一个路径段进行 percent-encoding（`/` 写成 `%2F`）。v0 不创建任务、不迁移旧 JSONL 会话、不提供 Web UI 或多租户远程访问；启动后新增任务需要重启 service 才会注册。完整边界见 [docs/m5-service-worker-v0.md](docs/m5-service-worker-v0.md)。
+`-H @<(...)` 让 curl 从进程替换生成的文件读取 header，避免 bearer token 作为进程参数短暂暴露给其他本地用户。返回的 thread ID 包含 `/`，后续 URL 必须作为一个路径段进行 percent-encoding（`/` 写成 `%2F`）。v0 不创建任务、不迁移旧 JSONL 会话、不提供 Web UI 或多租户远程访问；启动后新增任务需要重启 service 才会注册。完整边界见 [docs/m5-service-worker-v0.md](docs/m5-service-worker-v0.md)。
 
 ### 编码安全策略
 
