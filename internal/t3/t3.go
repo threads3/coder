@@ -140,6 +140,12 @@ type Result struct {
 	Status Status
 	Text   string
 	Reason string
+	// TurnLimitKey and MaxTurns describe the framework's durable continuation
+	// checkpoint when Reason is "turn_limit". They are internal adapter metadata
+	// rather than approval requests: the answer is a boolean resume decision,
+	// not a deep.Decision for a tool call.
+	TurnLimitKey string
+	MaxTurns     int
 	// Usage is the provider-reported consumption of this invocation. It is
 	// copied from the durable agent result rather than reconstructed from
 	// streaming events, so memoized replay does not charge tokens twice.
@@ -520,6 +526,17 @@ func emitMessage(ev agent.Event, emit func(Event) error) error {
 
 func finish(r *agent.Result, emit func(Event) error) (Result, error) {
 	result := Result{Status: Blocked, Text: r.Text()}
+	for _, p := range r.Pending {
+		if !strings.HasPrefix(p.Key, "agent/turn-limit/") {
+			continue
+		}
+		var prompt agent.TurnLimitPrompt
+		if err := json.Unmarshal(p.Prompt, &prompt); err == nil {
+			result.Reason = "turn_limit"
+			result.TurnLimitKey = p.Key
+			result.MaxTurns = prompt.MaxTurns
+		}
+	}
 	switch r.Status {
 	case agent.StatusReady:
 		switch {
