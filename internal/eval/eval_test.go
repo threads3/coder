@@ -460,6 +460,11 @@ func TestEstimateCaseCostRejectsMixedModelAttribution(t *testing.T) {
 	if _, known := estimateCaseCost("openai:gpt-5-nano", writeSessionLog("openai", "gpt-5-nano-2025-08-07"), usage); !known {
 		t.Fatal("dated OpenAI deployment snapshot was misclassified as mixed-model usage")
 	}
+	// The alias direction is asymmetric: an undated primary may be served by its
+	// dated deployment, but a differently dated snapshot is not the pinned primary.
+	if _, known := estimateCaseCost("openai:gpt-5-nano-2025-08-07", writeSessionLog("openai", "gpt-5-nano-2025-09-01"), usage); known {
+		t.Fatal("different dated OpenAI snapshots were incorrectly treated as the same pinned model")
+	}
 }
 
 func TestEstimateCaseCostHandlesGlobMetacharactersInOutputPath(t *testing.T) {

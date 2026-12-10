@@ -740,9 +740,7 @@ func sessionLogFileHasNonprimaryModel(path, primaryProvider, primaryModel string
 			if message.Role != "assistant" || message.Provider == "" || message.Model == "" {
 				continue
 			}
-			primaryAttribution := canonicalCostModelSpec(primaryProvider, primaryModel)
-			messageAttribution := canonicalCostModelSpec(message.Provider, message.Model)
-			if !strings.EqualFold(messageAttribution, primaryAttribution) {
+			if !sameCostModelAttribution(primaryProvider, primaryModel, message.Provider, message.Model) {
 				return true, nil
 			}
 		}
@@ -800,16 +798,22 @@ func estimateCost(spec string, usage *schema.Usage) (float64, bool) {
 	return entry.Cost(*usage)
 }
 
-// canonicalCostModelSpec normalizes the provider-specific spellings that are
-// equivalent for cost attribution. It deliberately remains narrow: exact model
-// IDs stay distinct, while OpenAI dated deployment snapshots fold to the same
-// undated model family used by the pricing catalog.
-func canonicalCostModelSpec(providerName, modelName string) string {
-	spec := providerName + ":" + modelName
-	if alias, ok := openAIDatedDeploymentAlias(spec); ok {
-		return alias
+// sameCostModelAttribution compares concrete message attribution with the
+// requested primary. OpenAI's dated deployment spelling is an alias only in
+// one direction: an undated primary may be served by a dated deployment of
+// that same model, while two different dated snapshots remain distinct pinned
+// models and must not hide failover merely because they share a family prefix.
+func sameCostModelAttribution(primaryProvider, primaryModel, messageProvider, messageModel string) bool {
+	primarySpec := primaryProvider + ":" + primaryModel
+	messageSpec := messageProvider + ":" + messageModel
+	if strings.EqualFold(primarySpec, messageSpec) {
+		return true
 	}
-	return spec
+	if _, primaryIsDated := openAIDatedDeploymentAlias(primarySpec); primaryIsDated {
+		return false
+	}
+	messageAlias, messageIsDated := openAIDatedDeploymentAlias(messageSpec)
+	return messageIsDated && strings.EqualFold(messageAlias, primarySpec)
 }
 
 // openAIDatedDeploymentAlias maps OpenAI's dated deployment IDs such as
