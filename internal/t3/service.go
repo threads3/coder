@@ -7,6 +7,7 @@ import (
 	"iter"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/threads3/threads3/agent"
 	"github.com/threads3/threads3/durable"
@@ -180,8 +181,28 @@ type lockedWorkspaceAgent struct {
 	lock func(context.Context) (func() error, error)
 }
 
+func (a lockedWorkspaceAgent) acquireLock(ctx context.Context) (func() error, error) {
+	for {
+		unlock, err := a.lock(ctx)
+		if !errors.Is(err, log.ErrAlreadyOwned) {
+			return unlock, err
+		}
+		// x/serve has already accepted this run into its durable queue. Returning
+		// lock contention immediately would terminal-fail work that was never
+		// executed; waiting preserves the queue's at-least-once contract. The
+		// worker context still responds to run cancellation and service shutdown.
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 func (a lockedWorkspaceAgent) withLock(ctx context.Context, run func() error) error {
-	unlock, err := a.lock(ctx)
+	unlock, err := a.acquireLock(ctx)
 	if err != nil {
 		return err
 	}
@@ -258,7 +279,7 @@ func (a lockedWorkspaceAgent) ResumeStreamFrom(ctx context.Context, thread strin
 // agent streams are lazy.
 func (a lockedWorkspaceAgent) lockedStream(ctx context.Context, start func() iter.Seq2[agent.Event, error]) iter.Seq2[agent.Event, error] {
 	return func(yield func(agent.Event, error) bool) {
-		unlock, err := a.lock(ctx)
+		unlock, err := a.acquireLock(ctx)
 		if err != nil {
 			yield(agent.Event{}, err)
 			return

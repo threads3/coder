@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -353,5 +354,26 @@ func TestRestoreCheckpointScansPausedServiceThreads(t *testing.T) {
 	err = RestoreCheckpoint(t.Context(), cfg, ServiceThreadID("task-service"), checkpoint)
 	if err == nil || !strings.Contains(err.Error(), "waiting for an answer") {
 		t.Fatalf("restore error = %v", err)
+	}
+}
+
+// TestWorkspaceLockContentionWaits reproduces the queued-worker case in which
+// another coder process holds the checkout when a service run starts. The run
+// must wait for execution instead of being acknowledged as a terminal failure
+// without ever touching the workspace.
+func TestWorkspaceLockContentionWaits(t *testing.T) {
+	var calls atomic.Int32
+	locked := lockedWorkspaceAgent{lock: func(context.Context) (func() error, error) {
+		if calls.Add(1) == 1 {
+			return nil, fmt.Errorf("task is in use: %w", log.ErrAlreadyOwned)
+		}
+		return func() error { return nil }, nil
+	}}
+	ran := false
+	if err := locked.withLock(t.Context(), func() error { ran = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !ran || calls.Load() != 2 {
+		t.Fatalf("ran=%v lock calls=%d", ran, calls.Load())
 	}
 }
