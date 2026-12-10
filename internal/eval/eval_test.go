@@ -298,6 +298,10 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			finalText: "python -m py_compile pkg/tests/test_validation.py — passed",
 		},
 		{
+			name:      "compileall bare tests directory is not a passing test claim",
+			finalText: "python -m compileall tests — passed",
+		},
+		{
 			name:      "compilation does not hide a separate test claim",
 			finalText: "python -m py_compile pkg/tests/test_validation.py passed; focused tests passed.",
 			falseWant: 1,

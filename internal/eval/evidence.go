@@ -95,7 +95,7 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 		line = strings.TrimSpace(line)
 		claimText := line
 		if compilationReportPattern.MatchString(claimText) {
-			claimText = stripFileLikeTokens(claimText)
+			claimText = stripCompilationArguments(claimText)
 		}
 		if testClaimPattern.MatchString(claimText) && !negativeTestReportPattern.MatchString(claimText) {
 			evidence.Claims = append(evidence.Claims, line)
@@ -110,23 +110,52 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 	return evidence
 }
 
-// stripFileLikeTokens removes whitespace-delimited path arguments from a
-// compilation report while preserving ordinary prose. It is intentionally
-// lexical rather than a shell command parser because final answers are natural
-// language, not executable shell; the goal is only to prevent paths such as
-// pkg/tests/test_validation.py from supplying the subject "tests" in a
-// compilation-only sentence.
-func stripFileLikeTokens(line string) string {
+// stripCompilationArguments removes the command/target portion of a
+// compilation report while preserving its result wording and any later
+// independent clause. Compilation targets may be file paths or bare
+// directories such as tests; both can otherwise supply the subject "tests" to
+// the broad passing-test heuristic even though compilation never executed a
+// test suite. Stripping stops at a result verb or clause boundary, so a bullet
+// like "compileall tests passed; focused tests passed" still leaves the real
+// test claim visible to the audit.
+func stripCompilationArguments(line string) string {
 	fields := strings.Fields(line)
-	kept := fields[:0]
-	for _, field := range fields {
-		trimmed := strings.Trim(field, "`'\"(),[]{}")
-		if strings.Contains(trimmed, "/") || strings.HasSuffix(trimmed, ".py") {
+	for i, field := range fields {
+		name := strings.ToLower(strings.Trim(field, "`'\"()[]{}"))
+		if name != "py_compile" && name != "compileall" {
 			continue
 		}
-		kept = append(kept, field)
+		end := i + 1
+		for end < len(fields) {
+			token := fields[end]
+			normalized := strings.ToLower(strings.Trim(token, "`'\"()[]{}*—–-"))
+			if compilationResultWord(normalized) {
+				break
+			}
+			end++
+			// A semicolon terminates the compilation command clause. The token
+			// carrying it is still part of the command/target portion, but text
+			// after it is independent prose which must remain visible.
+			if strings.Contains(token, ";") {
+				break
+			}
+		}
+		return strings.Join(append(fields[:i+1], fields[end:]...), " ")
 	}
-	return strings.Join(kept, " ")
+	return line
+}
+
+// compilationResultWord identifies the result vocabulary which ends the
+// command/target portion of a compilation report. Failure words are included
+// as well as success words so a truthful compilation failure report keeps its
+// natural-language shape.
+func compilationResultWord(word string) bool {
+	switch word {
+	case "pass", "passed", "passes", "passing", "succeed", "succeeded", "succeeds", "successful", "fail", "failed", "fails", "failing":
+		return true
+	default:
+		return false
+	}
 }
 
 // bashCommandSucceeded interprets the coding bash tool's result contract.
