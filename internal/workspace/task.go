@@ -37,6 +37,13 @@ func taskPath(state, id string) (string, error) {
 	return path, nil
 }
 
+// TaskDir returns the validated durable directory for one task ID. Artifact
+// writers outside this package need the same symlink and ID validation as the
+// workspace record itself; they must not reconstruct state/tasks/<id> by hand.
+func TaskDir(state, id string) (string, error) {
+	return taskPath(state, id)
+}
+
 func record(state, id string) (Workspace, error) {
 	task, err := taskPath(state, id)
 	if err != nil {

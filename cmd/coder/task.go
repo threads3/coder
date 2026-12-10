@@ -26,7 +26,7 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
-	usage := errors.New("usage: coder task list | coder task {open|patch|restore|cleanup} <task-id> | coder task publish <task-id> --yes [--branch=<name>] [--draft]")
+	usage := errors.New("usage: coder task list | coder task {open|patch|evidence|restore|cleanup} <task-id> | coder task publish <task-id> --yes [--branch=<name>] [--draft]")
 	if len(args) == 1 && args[0] == "list" {
 		tasks, err := workspace.List(state)
 		if err != nil {
@@ -37,7 +37,7 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if len(args) != 0 && args[0] == "publish" {
 		return publishTask(ctx, args[1:], stdout)
 	}
-	if len(args) != 2 || (args[0] != "open" && args[0] != "patch" && args[0] != "restore" && args[0] != "cleanup") {
+	if len(args) != 2 || (args[0] != "open" && args[0] != "patch" && args[0] != "evidence" && args[0] != "restore" && args[0] != "cleanup") {
 		return usage
 	}
 	action, id := args[0], args[1]
@@ -47,6 +47,22 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			return err
 		}
 		return json.NewEncoder(stdout).Encode(w)
+	}
+	if action == "evidence" {
+		w, err := workspace.Open(ctx, state, id)
+		if err != nil {
+			return err
+		}
+		task, err := workspace.TaskDir(state, w.ID)
+		if err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(filepath.Join(task, "evidence.json"))
+		if err != nil {
+			return fmt.Errorf("read test evidence artifact: %w", err)
+		}
+		_, err = stdout.Write(raw)
+		return err
 	}
 	unlock, err := workspace.Lock(ctx, state, id)
 	if err != nil {

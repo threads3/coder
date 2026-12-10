@@ -151,6 +151,40 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			falseWant: 1,
 		},
 		{
+			name: "empty go test filter is not test evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"go test -run '^$' ./pkg"}`), IsError: false, OutputText: "testing: warning: no tests to run\nPASS\nok  example/pkg 0.003s\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "verbose go pass alongside empty package remains evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"go test -v ./..."}`), IsError: false, OutputText: "testing: warning: no tests to run\n--- PASS: TestReal (0.00s)\nPASS\nok  example/pkg 0.003s\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "go json pass survives another empty package",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"go test -json ./..."}`), IsError: false, OutputText: "{\"Action\":\"output\",\"Package\":\"example/empty\",\"Output\":\"testing: warning: no tests to run\\n\"}\n{\"Action\":\"pass\",\"Package\":\"example/real\",\"Test\":\"TestReal\",\"Elapsed\":0.01}\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+		},
+		{
+			name: "go json pass from earlier failed run is not evidence for final empty run",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"go test -json ./...; go test -json -run '^$' ./empty"}`), IsError: false, OutputText: `{"Action":"pass","Package":"example/real","Test":"TestEarlier","Elapsed":0.01}
+{"Action":"fail","Package":"example/real","Test":"TestBroken","Elapsed":0.02}
+{"Action":"output","Package":"example/empty","Output":"testing: warning: no tests to run\\n"}
+{"Action":"pass","Package":"example/empty","Elapsed":0.01}
+[exit code: 0]`},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
 			name: "python setup test backs claim",
 			calls: []t3.ToolCall{
 				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"python setup.py test"}`), IsError: false, OutputText: "OK\n[exit code: 0]"},

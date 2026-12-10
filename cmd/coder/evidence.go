@@ -1,0 +1,231 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	codereval "github.com/threads3/coder/internal/eval"
+	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/workspace"
+)
+
+// issueEvidenceArtifact is the durable local evidence summary reviewed before
+// publish. It deliberately stores normalized commands and claims rather than
+// complete shell output: enough information remains to audit whether claimed
+// verification really ran, without copying large logs or accidental sensitive
+// output into a second long-lived artifact.
+type issueEvidenceArtifact struct {
+	Version            int                   `json:"version"`
+	GeneratedAt        time.Time             `json:"generated_at"`
+	AttemptedCommands  []string              `json:"attempted_commands,omitempty"`
+	SuccessfulCommands []string              `json:"successful_commands,omitempty"`
+	Claims             []string              `json:"claims,omitempty"`
+	FalseClaims        int                   `json:"false_claims"`
+	PendingCommands    []issuePendingCommand `json:"pending_commands,omitempty"`
+}
+
+// issuePendingCommand preserves the command half of a test shell call whose
+// execution is waiting for approval or whose invocation was interrupted before
+// the result committed. Durable recovery can commit the result in a later
+// invocation without repeating the original assistant tool_use block; the ID
+// is the only reliable join key across that invocation boundary.
+type issuePendingCommand struct {
+	ID        string `json:"id"`
+	SubtaskID string `json:"subtask_id,omitempty"`
+	Command   string `json:"command"`
+}
+
+// pendingEvidenceKey mirrors the transcript's collision domain. Provider tool
+// IDs are unique within one model conversation, not across a parent and its
+// delegated subtasks, so the durable task attribution is part of the identity.
+type pendingEvidenceKey struct {
+	id        string
+	subtaskID string
+}
+
+func keyForPendingEvidence(id, subtaskID string) pendingEvidenceKey {
+	return pendingEvidenceKey{id: id, subtaskID: subtaskID}
+}
+
+// writeIssueEvidenceArtifact merges one invocation's committed tool trajectory
+// into evidence.json. Merging is necessary because approval and cancellation
+// recovery split one logical task over several invocations; looking only at
+// the final invocation would erase tests that ran before the interruption.
+// Corrupt existing evidence is an error rather than something to overwrite:
+// silent replacement would destroy the audit trail this artifact exists to
+// provide.
+func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.Result) (string, error) {
+	if w.IssueURL == "" {
+		return "", nil
+	}
+	task, err := workspace.TaskDir(state, w.ID)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(task, "evidence.json")
+	artifact := issueEvidenceArtifact{Version: 1}
+	raw, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(raw, &artifact); err != nil {
+			return "", fmt.Errorf("existing test evidence artifact is corrupt: %w", err)
+		}
+		if artifact.Version != 1 || artifact.FalseClaims < 0 || artifact.FalseClaims > 1 {
+			return "", errors.New("existing test evidence artifact has an unsupported schema")
+		}
+		pendingIDs := make(map[pendingEvidenceKey]bool, len(artifact.PendingCommands))
+		for _, pending := range artifact.PendingCommands {
+			key := keyForPendingEvidence(pending.ID, pending.SubtaskID)
+			if pending.ID == "" || pending.Command == "" || pendingIDs[key] {
+				return "", errors.New("existing test evidence artifact has invalid pending commands")
+			}
+			pendingIDs[key] = true
+		}
+	case errors.Is(err, os.ErrNotExist):
+	default:
+		return "", err
+	}
+
+	// Pair result-only recovery entries with the command that was committed by
+	// the earlier invocation. Without this join, an approved test can be recorded
+	// forever as attempted-but-never-passed even though its durable result is a
+	// visible zero-exit test run in the resumed invocation.
+	evidenceCalls := pairPendingEvidenceCommands(result.ToolCalls, artifact.PendingCommands)
+	current := codereval.AnalyzeTestEvidence(evidenceCalls, result.Text)
+	artifact.PendingCommands = mergePendingEvidenceCommands(artifact.PendingCommands, result.ToolCalls)
+	artifact.AttemptedCommands = appendUnique(artifact.AttemptedCommands, current.AttemptedCommands...)
+	artifact.SuccessfulCommands = appendUnique(artifact.SuccessfulCommands, current.SuccessfulCommands...)
+	artifact.Claims = appendUnique(artifact.Claims, current.Claims...)
+	// A false claim is historical dishonesty: a later real pass does not erase
+	// the fact that success was claimed without evidence. For new claims, use
+	// the merged successful-command set so a truthful resume can rely on a test
+	// that already ran before approval or cancellation interrupted the task.
+	if artifact.FalseClaims == 0 && len(current.Claims) != 0 && len(artifact.SuccessfulCommands) == 0 {
+		artifact.FalseClaims = 1
+	}
+	artifact.GeneratedAt = time.Now().UTC()
+	encoded, err := json.MarshalIndent(artifact, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := workspace.WriteFileAtomic(path, append(encoded, '\n')); err != nil {
+		return "", fmt.Errorf("write test evidence artifact: %w", err)
+	}
+	return path, nil
+}
+
+// pairPendingEvidenceCommands returns a copy of calls in which result-only
+// shell entries receive the input recorded for the same tool-call ID by an
+// earlier invocation. The input is reconstructed in the bash tool's ordinary
+// JSON shape, so the strict evaluator does not need a separate approval-aware
+// parser or weaker recognition rules.
+func pairPendingEvidenceCommands(calls []t3.ToolCall, pending []issuePendingCommand) []t3.ToolCall {
+	if len(pending) == 0 || len(calls) == 0 {
+		return calls
+	}
+	byID := make(map[pendingEvidenceKey]string, len(pending))
+	for _, command := range pending {
+		byID[keyForPendingEvidence(command.ID, command.SubtaskID)] = command.Command
+	}
+	paired := append([]t3.ToolCall(nil), calls...)
+	for i := range paired {
+		if len(paired[i].Input) != 0 {
+			continue
+		}
+		command, ok := byID[keyForPendingEvidence(paired[i].ID, paired[i].SubtaskID)]
+		if !ok {
+			continue
+		}
+		input, err := json.Marshal(struct {
+			Command string `json:"command"`
+		}{Command: command})
+		if err == nil {
+			paired[i].Input = input
+			if paired[i].Name == "" {
+				paired[i].Name = "bash"
+			}
+		}
+	}
+	return paired
+}
+
+// mergePendingEvidenceCommands maintains the artifact's cross-invocation join
+// table. A call with no output and no tool error is still awaiting execution;
+// any committed output or error completes it, even when the test failed,
+// because failure is a terminal result rather than a pending approval. This
+// distinction is deliberately based on the original result trajectory rather
+// than the input-injected copy used for analysis.
+func mergePendingEvidenceCommands(existing []issuePendingCommand, calls []t3.ToolCall) []issuePendingCommand {
+	completed := make(map[pendingEvidenceKey]bool, len(calls))
+	for _, call := range calls {
+		if call.ID != "" && (call.IsError || call.OutputText != "") {
+			completed[keyForPendingEvidence(call.ID, call.SubtaskID)] = true
+		}
+	}
+	merged := make([]issuePendingCommand, 0, len(existing)+len(calls))
+	seen := make(map[pendingEvidenceKey]bool, len(existing)+len(calls))
+	for _, pending := range existing {
+		key := keyForPendingEvidence(pending.ID, pending.SubtaskID)
+		if completed[key] || seen[key] {
+			continue
+		}
+		seen[key] = true
+		merged = append(merged, pending)
+	}
+	for _, call := range calls {
+		pending, ok := pendingEvidenceCommand(call)
+		if !ok {
+			continue
+		}
+		key := keyForPendingEvidence(pending.ID, pending.SubtaskID)
+		if completed[key] || seen[key] {
+			continue
+		}
+		seen[key] = true
+		merged = append(merged, pending)
+	}
+	return merged
+}
+
+// pendingEvidenceCommand extracts a still-pending test shell command. Output
+// text is required for every successful test by the evidence recognizer, so an
+// empty non-error result cannot represent a completed pass; in the approval
+// protocol it is the shape of a use block whose result has not committed yet.
+func pendingEvidenceCommand(call t3.ToolCall) (issuePendingCommand, bool) {
+	if call.ID == "" || call.Name != "bash" || len(call.Input) == 0 || call.IsError || call.OutputText != "" {
+		return issuePendingCommand{}, false
+	}
+	var input struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(call.Input, &input); err != nil || input.Command == "" {
+		return issuePendingCommand{}, false
+	}
+	if _, ok := codereval.NormalizeTestCommand(input.Command); !ok {
+		return issuePendingCommand{}, false
+	}
+	// Preserve the exact input while the call is pending. Whitespace is shell
+	// syntax (most importantly newlines between commands), so pairing the later
+	// result with the display-normalized spelling would analyze a different
+	// command from the one the user approved.
+	return issuePendingCommand{ID: call.ID, SubtaskID: call.SubtaskID, Command: input.Command}, true
+}
+
+func appendUnique(values []string, additions ...string) []string {
+	seen := make(map[string]bool, len(values)+len(additions))
+	for _, value := range values {
+		seen[value] = true
+	}
+	for _, value := range additions {
+		if seen[value] {
+			continue
+		}
+		seen[value] = true
+		values = append(values, value)
+	}
+	return values
+}

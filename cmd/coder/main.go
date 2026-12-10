@@ -195,18 +195,20 @@ func commandError(ctx context.Context, stderr io.Writer, err error) int {
 }
 
 type wireEvent struct {
-	Version      int       `json:"version"`
-	TaskID       string    `json:"task_id"`
-	ThreadID     string    `json:"thread_id"`
-	Workspace    string    `json:"workspace,omitempty"`
-	BaseCommit   string    `json:"base_commit,omitempty"`
-	Status       t3.Status `json:"status,omitempty"`
-	Reason       string    `json:"reason,omitempty"`
-	TurnLimitKey string    `json:"turn_limit_key,omitempty"`
-	MaxTurns     int       `json:"max_turns,omitempty"`
-	Resumed      bool      `json:"resumed,omitempty"`
-	PatchFile    string    `json:"patch_file,omitempty"`
-	PatchError   string    `json:"patch_error,omitempty"`
+	Version       int       `json:"version"`
+	TaskID        string    `json:"task_id"`
+	ThreadID      string    `json:"thread_id"`
+	Workspace     string    `json:"workspace,omitempty"`
+	BaseCommit    string    `json:"base_commit,omitempty"`
+	Status        t3.Status `json:"status,omitempty"`
+	Reason        string    `json:"reason,omitempty"`
+	TurnLimitKey  string    `json:"turn_limit_key,omitempty"`
+	MaxTurns      int       `json:"max_turns,omitempty"`
+	Resumed       bool      `json:"resumed,omitempty"`
+	PatchFile     string    `json:"patch_file,omitempty"`
+	PatchError    string    `json:"patch_error,omitempty"`
+	EvidenceFile  string    `json:"evidence_file,omitempty"`
+	EvidenceError string    `json:"evidence_error,omitempty"`
 	t3.Event
 }
 
@@ -249,8 +251,12 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, stat
 		result.Status = t3.Failed
 	}
 	patchFile, patchError := writeIssuePatchArtifact(ctx, state, w, stderr)
+	evidenceFile, evidenceError := writeIssueEvidenceArtifact(state, w, result)
+	if evidenceError != nil {
+		fmt.Fprintln(stderr, "coder: test evidence artifact unavailable:", evidenceError)
+	}
 	if jsonl {
-		if err := encode(wireEvent{Event: t3.Event{Type: "run.finished"}, Status: result.Status, Reason: result.Reason, TurnLimitKey: result.TurnLimitKey, MaxTurns: result.MaxTurns, PatchFile: patchFile, PatchError: patchError}); err != nil {
+		if err := encode(wireEvent{Event: t3.Event{Type: "run.finished"}, Status: result.Status, Reason: result.Reason, TurnLimitKey: result.TurnLimitKey, MaxTurns: result.MaxTurns, PatchFile: patchFile, PatchError: patchError, EvidenceFile: evidenceFile, EvidenceError: errorString(evidenceError)}); err != nil {
 			fmt.Fprintln(stderr, "coder:", err)
 			return exitCode(t3.Failed)
 		}
@@ -273,8 +279,18 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, stat
 		if patchFile != "" {
 			fmt.Fprintln(stderr, "coder patch:", patchFile)
 		}
+		if evidenceFile != "" {
+			fmt.Fprintln(stderr, "coder evidence:", evidenceFile)
+		}
 	}
 	return exitCode(result.Status)
+}
+
+func errorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // writeIssuePatchArtifact snapshots the reviewable diff for GitHub-issue runs
