@@ -198,6 +198,98 @@ func TestSafetyInstallHidesCredentialPathsFromShellSandbox(t *testing.T) {
 	}
 }
 
+func TestSensitiveFileRulesTreatWorkspaceNameAsLiteral(t *testing.T) {
+	base := t.TempDir()
+	workdir := filepath.Join(base, "repo[x]")
+	if err := os.Mkdir(workdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, ".env"), []byte("TOKEN=fixture\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := safetyFixture(t, workdir, nil, "auto", func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		sseTool(w, "read-env", "read_file", `{"path":".env"}`)
+	})
+	result, err := s.Run(t.Context(), "safety-glob-workdir", "inspect the environment", func(Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != NeedsApproval {
+		t.Fatalf("status = %s, want needs_approval; workspace glob metacharacters disabled the sensitive-file rule", result.Status)
+	}
+}
+
+func TestShellCompilationDoesNotLetBroadAllowExposeProtectedChild(t *testing.T) {
+	workdir := t.TempDir()
+	fixtures := filepath.Join(workdir, "fixtures")
+	if err := os.MkdirAll(fixtures, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	envFile := filepath.Join(fixtures, ".env")
+	if err := os.WriteFile(envFile, []byte("TOKEN=fixture\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The more specific ask intentionally comes first, so file tools pause for
+	// the child even though a later broad rule allows the parent. Shell sandbox
+	// compilation must not turn that broad parent into a read exception that
+	// re-binds the protected child underneath it.
+	policy := json.RawMessage(`{"version":1,"file_rules":[
+		{"decision":"ask","operations":["read"],"paths":["fixtures/.env"]},
+		{"decision":"allow","operations":["read"],"paths":["fixtures/**"]}
+	]}`)
+	s := safetyFixture(t, workdir, policy, "auto", func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		t.Error("model invocation is unexpected for sandbox construction")
+		http.Error(w, "unexpected", http.StatusBadRequest)
+	})
+	if slicesContains(s.a.Env.Sandbox.AllowRead, fixtures) {
+		t.Fatalf("broad allow became a shell read exception over a protected child: %v", s.a.Env.Sandbox.AllowRead)
+	}
+	if !slicesContains(s.a.Env.Sandbox.DenyRead, envFile) {
+		t.Fatalf("protected child missing from shell read denials: %v", s.a.Env.Sandbox.DenyRead)
+	}
+}
+
+func TestFileDenyOmitsAutomaticRepositoryInstructions(t *testing.T) {
+	workdir := t.TempDir()
+	marker := "automatic-context-secret-marker"
+	if err := os.WriteFile(filepath.Join(workdir, "AGENTS.md"), []byte(marker+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := json.RawMessage(`{"version":1,"file_rules":[{"decision":"deny","operations":["read"],"paths":["AGENTS.md"]}]}`)
+	s := safetyFixture(t, workdir, policy, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		if strings.Contains(requestText(req), marker) {
+			t.Errorf("denied repository instructions reached the automatic prompt")
+		}
+		sseReply(w, map[string]any{"content": "finished"}, "stop")
+	})
+	result, err := s.Run(t.Context(), "safety-context-deny", "answer without reading files", func(Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != Completed {
+		t.Fatalf("status = %s, want completed (reason %q)", result.Status, result.Reason)
+	}
+}
+
+func TestUnreadableWorkspaceDirectoryDoesNotBlockReadOnlyStartup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read permission-bit directories")
+	}
+	workdir := t.TempDir()
+	locked := filepath.Join(workdir, "locked")
+	if err := os.Mkdir(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	safetyFixture(t, workdir, nil, "plan", func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		t.Error("model invocation is unexpected for startup construction")
+		http.Error(w, "unexpected", http.StatusBadRequest)
+	})
+}
+
 func slicesContains(values []string, want string) bool {
 	for _, value := range values {
 		if value == want {

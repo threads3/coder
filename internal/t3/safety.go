@@ -2,6 +2,7 @@ package t3
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -51,12 +52,29 @@ func toolPolicyRules(p safety.Policy) ([]policy.Rule, error) {
 	return out, nil
 }
 
+// escapeGlobLiteral quotes the glob metacharacters in one literal path. User
+// policy paths are intentional globs, but the workspace root is not: a checkout
+// named "repo[x]" or "a*b" must not change the meaning of every security rule
+// constructed under it. The framework's matcher is slash-path based, so this
+// escaping is portable across supported operating systems.
+func escapeGlobLiteral(literal string) string {
+	var out strings.Builder
+	for _, r := range literal {
+		switch r {
+		case '\\', '*', '?', '[':
+			out.WriteByte('\\')
+		}
+		out.WriteRune(r)
+	}
+	return out.String()
+}
+
 // workspacePermissionPattern maps a workspace-relative policy glob onto the
 // absolute virtual path used by deep's workspace backend. The model-facing
 // coding dialect hides this distinction, but permission evaluation happens on
 // backend paths after relative input has been joined to the workdir.
 func workspacePermissionPattern(workdir, rel string) string {
-	root := strings.TrimSuffix(filepath.ToSlash(filepath.Clean(workdir)), "/")
+	root := strings.TrimSuffix(escapeGlobLiteral(filepath.ToSlash(filepath.Clean(workdir))), "/")
 	rel = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel))), "./")
 	return root + "/" + rel
 }
@@ -166,6 +184,16 @@ func sensitiveWorkspaceFiles(root string) ([]string, error) {
 	var out []string
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
+			// The scan is a best-effort shell hardening layer, not the primary
+			// permission boundary. A directory the owner cannot read must not
+			// prevent even a read-only plan session from starting; the operating
+			// system already applies that same access check to shell commands.
+			if errors.Is(err, fs.ErrPermission) && path != root {
+				if entry != nil && entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			return err
 		}
 		if entry.IsDir() {
@@ -200,21 +228,59 @@ func permissionPatternMatches(pattern, p string) bool {
 	return coding.MatchGlob(strings.TrimPrefix(pattern, "/"), strings.TrimPrefix(p, "/"))
 }
 
-// firstMatchAllows applies the first-match rule for one operation. It returns
-// false when no rule matches: callers use it only to decide whether an explicit
-// allow suppresses shell hiding, so unknown outcomes must fail closed.
-func firstMatchAllows(rules []deep.Permission, op deep.Operation, p string) bool {
+type permissionVerdict int
+
+const (
+	permissionNoMatch permissionVerdict = iota
+	permissionAllow
+	permissionAskOrDeny
+)
+
+// firstPermissionVerdict applies the filesystem rules' first-match semantics
+// for one operation. Unlike the boolean helpers built around it, this keeps
+// "no rule matched" distinct from an explicit allow: automatic startup context
+// uses the framework's default-allow behavior, while shell hiding must fail
+// closed unless an explicit rule allows the exact operation.
+func firstPermissionVerdict(rules []deep.Permission, op deep.Operation, p string) permissionVerdict {
 	for _, rule := range rules {
 		if !slices.Contains(rule.Operations, op) {
 			continue
 		}
 		for _, pattern := range rule.Paths {
 			if permissionPatternMatches(pattern, p) {
-				return !rule.Deny && !rule.Ask
+				if rule.Deny || rule.Ask {
+					return permissionAskOrDeny
+				}
+				return permissionAllow
 			}
 		}
 	}
-	return false
+	return permissionNoMatch
+}
+
+// firstMatchAllows reports whether the first matching rule explicitly allows
+// the operation. No match is false because shell hiding must fail closed.
+func firstMatchAllows(rules []deep.Permission, op deep.Operation, p string) bool {
+	return firstPermissionVerdict(rules, op, p) == permissionAllow
+}
+
+// filterAutomaticContext removes repository instruction files that the task's
+// file rules do not allow to be read. These files are loaded into the prompt by
+// x/code before any model or file-tool call, so a permission gate inside the
+// tool cannot protect them. Startup cannot pause for a human answer either;
+// ask and deny therefore both mean omit the file, while the framework's
+// default-allow behavior is preserved when no rule matches.
+func filterAutomaticContext(env *code.Environment, rules []deep.Permission) {
+	if len(env.ContextFiles) == 0 {
+		return
+	}
+	kept := make([]string, 0, len(env.ContextFiles))
+	for _, path := range env.ContextFiles {
+		if firstPermissionVerdict(rules, deep.OpRead, filepath.ToSlash(path)) != permissionAskOrDeny {
+			kept = append(kept, path)
+		}
+	}
+	env.ContextFiles = kept
 }
 
 // hostCredentialPaths returns standard per-user credential locations that a
@@ -267,11 +333,21 @@ func installSafetyPolicy(env *code.Environment, raw json.RawMessage) ([]deep.Per
 		return nil, err
 	}
 	permissions := append(append([]deep.Permission(nil), userPermissions...), builtinSensitiveFilePermissions(env.Workdir)...)
-	// Only user rules are compiled into shell path rules here. Built-in
-	// sensitive-file handling uses the scan below so that an explicit first-match
-	// user allow can suppress shell hiding for a trusted fixture; compiling the
-	// built-in exact-path ask rules too would make that override impossible.
-	shell, _ := deep.ShellRules(userPermissions)
+	filterAutomaticContext(env, permissions)
+	// Only restrictive user rules are compiled into shell path rules here. An
+	// allow rule cannot be represented as an exception without risking a broad
+	// parent re-bind that exposes a separately protected child in bubblewrap;
+	// shell enforcement therefore remains stricter than the file tools in that
+	// overlapping-rule case. Built-in sensitive-file handling uses the scan
+	// below so that an explicit first-match user allow can still suppress shell
+	// hiding for a trusted fixture.
+	var restrictive []deep.Permission
+	for _, rule := range userPermissions {
+		if rule.Deny || rule.Ask {
+			restrictive = append(restrictive, rule)
+		}
+	}
+	shell, _ := deep.ShellRules(restrictive)
 	env.Sandbox.DenyRead = appendUnique(env.Sandbox.DenyRead, shell.DenyRead...)
 	env.Sandbox.AllowRead = appendUnique(env.Sandbox.AllowRead, shell.AllowRead...)
 	env.Sandbox.DenyWrite = appendUnique(env.Sandbox.DenyWrite, shell.DenyWrite...)
