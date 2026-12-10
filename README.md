@@ -59,7 +59,7 @@ coder task cleanup <task-id>
 coder serve --addr 127.0.0.1:7788 --workers 4
 ```
 
-`coder serve` 把启动时已记录的任务 workspace 暴露为 REST/SSE worker agent，agent 名就是任务 ID。新任务使用共享 SQLite durable thread store 和 SQL queue，因此 CLI 的 `resume`/`revise` 与 service worker 查看、恢复的是同一份线程日志；REST 创建的 thread 会绑定精确 workspace，缺绑定的共享线程会拒绝执行。每次实际执行仍持有该 workspace 的本地 coder 锁，避免 service 与 CLI 同时修改同一 checkout。
+`coder serve` 把已记录的任务 workspace 暴露为 REST/SSE worker agent，agent 名就是任务 ID；启动时先扫描一次，之后可用 `POST /coder/v1/tasks/scan` 显式注册启动后新增的任务。新任务使用共享 SQLite durable thread store 和 SQL queue，因此 CLI 的 `resume`/`revise` 与 service worker 查看、恢复的是同一份线程日志；REST 创建的 thread 会绑定精确 workspace，缺绑定的共享线程会拒绝执行。每次实际执行仍持有该 workspace 的本地 coder 锁，避免 service 与 CLI 同时修改同一 checkout。`coder serve` 也接受 `--model`、`--approve-mode`、预算/fallback、`--policy`、`--sandbox-network` 和 `--sandbox-read-root`；这些值是 service intake 创建新任务时的默认启动快照。
 
 服务只监听 loopback，并要求 operator bearer token。token 默认在 `$CODER_HOME/threads3/sessions/service/operator-token`（或常规状态目录下的 `operator-token`），权限为 `0600`，不会打印到终端。最小调用示例：
 
@@ -69,7 +69,25 @@ curl -sS -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") -H 'Content-Type: a
   -d '{"agent":"<task-id>"}' http://127.0.0.1:7788/v1/threads
 ```
 
-`-H @<(...)` 让 curl 从进程替换生成的文件读取 header，避免 bearer token 作为进程参数短暂暴露给其他本地用户。返回的 thread ID 包含 `/`，后续 URL 必须作为一个路径段进行 percent-encoding（`/` 写成 `%2F`）。v0 不创建任务、不迁移旧 JSONL 会话、不提供 Web UI 或多租户远程访问；启动后新增任务需要重启 service 才会注册。完整边界见 [docs/m5-service-worker-v0.md](docs/m5-service-worker-v0.md)。
+`-H @<(...)` 让 curl 从进程替换生成的文件读取 header，避免 bearer token 作为进程参数短暂暴露给其他本地用户。返回的 thread ID 包含 `/`，后续 URL 必须作为一个路径段进行 percent-encoding（`/` 写成 `%2F`）。
+
+动态注册启动后由 CLI 创建的任务：
+
+```sh
+curl -sS -X POST -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") \
+  http://127.0.0.1:7788/coder/v1/tasks/scan
+```
+
+也可以直接创建并入队一个任务（`prompt` 或 `issue_url` 二选一）：
+
+```sh
+curl -sS -X POST -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") \
+  -H 'Content-Type: application/json' \
+  -d '{"repo":"/absolute/path/to/repo","prompt":"fix the bug","model":"deepseek:deepseek-flash","approval_mode":"auto"}' \
+  http://127.0.0.1:7788/coder/v1/tasks/intake
+```
+
+intake 返回 `task_id`、agent、thread、`run_id` 和 workspace；API 只等待 durable queue admission，不等待模型完成。v0 不自动轮询 issue、不迁移旧 JSONL 会话、不提供 Web UI 或多租户远程访问。完整边界见 [docs/m5-service-worker-v0.md](docs/m5-service-worker-v0.md)。
 
 ### 编码安全策略
 

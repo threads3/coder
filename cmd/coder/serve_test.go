@@ -1,11 +1,21 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
@@ -133,5 +143,212 @@ func TestEnsureServiceTokenRejectsGroupOrOtherAccess(t *testing.T) {
 	}
 	if _, err := ensureServiceToken(path); err == nil || !strings.Contains(err.Error(), "group/other") {
 		t.Fatalf("err %v", err)
+	}
+}
+
+func simpleServiceProvider(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.Error(w, "unexpected provider path", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		chunk := func(delta map[string]any, finish any) {
+			data, err := json.Marshal(map[string]any{
+				"id": "service-fixture", "model": "coder-fixture",
+				"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}},
+			})
+			if err != nil {
+				t.Errorf("marshal SSE: %v", err)
+				return
+			}
+			fmt.Fprintf(w, "data: %s\n\n", data)
+		}
+		chunk(map[string]any{"role": "assistant", "content": "service intake complete"}, nil)
+		chunk(map[string]any{}, "stop")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func serviceControlRequest(t *testing.T, client *http.Client, method, rawURL, token string, body any) (int, []byte) {
+	t.Helper()
+	var reader *bytes.Reader
+	if body == nil {
+		reader = bytes.NewReader(nil)
+	} else {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), method, rawURL, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, raw
+}
+
+func TestServiceControlScanAndIntake(t *testing.T) {
+	provider := simpleServiceProvider(t)
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	t.Setenv("THREADS3_OPENAI_API", "chat")
+
+	repo, state := t.TempDir(), t.TempDir()
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+	existing, err := workspace.Prepare(t.Context(), repo, state, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing.SessionBackend = workspace.SessionBackendSharedSQL
+	existing.Thread = t3.ServiceThreadID(existing.ID)
+	existing.Model = "openai:coder-fixture"
+	existing.ApprovalMode = "auto"
+	if err := existing.Save(state); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: 1, Token: "control-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	control := serviceControl{
+		state:   state,
+		service: service,
+		launch: taskLaunchSettings{
+			Model:          "openai:coder-fixture",
+			ApprovalMode:   "auto",
+			Budget:         t3.Budget{MaxTurns: 7, MaxCostUSD: 0.25},
+			FallbackModels: []string{"openai:fallback-fixture"},
+			SandboxNetwork: true,
+		},
+	}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/scan", "", nil); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated scan %d: %s", code, body)
+	}
+	code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/scan", "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("scan %d: %s", code, body)
+	}
+	var scan serviceScanResponse
+	if err := json.Unmarshal(body, &scan); err != nil {
+		t.Fatal(err)
+	}
+	if scan.Scanned != 1 || scan.Registered != 1 || len(scan.Warnings) != 0 {
+		t.Fatalf("scan response %+v", scan)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/scan", "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("rescan %d: %s", code, body)
+	}
+	if err := json.Unmarshal(body, &scan); err != nil {
+		t.Fatal(err)
+	}
+	if scan.Scanned != 1 || scan.Registered != 0 {
+		t.Fatalf("idempotent scan response %+v", scan)
+	}
+
+	intakeBody := map[string]any{
+		"repo": repo, "prompt": "inspect sample.txt", "model": "openai:coder-fixture", "approval_mode": "auto",
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", intakeBody)
+	if code != http.StatusCreated {
+		t.Fatalf("intake %d: %s", code, body)
+	}
+	var intake serviceIntakeResponse
+	if err := json.Unmarshal(body, &intake); err != nil {
+		t.Fatal(err)
+	}
+	if intake.TaskID == "" || intake.Agent != intake.TaskID || intake.Thread != t3.ServiceThreadID(intake.TaskID) || intake.RunID == "" || intake.Status != "queued" {
+		t.Fatalf("intake response %+v", intake)
+	}
+	created, err := workspace.Open(t.Context(), state, intake.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Model != "openai:coder-fixture" || created.ApprovalMode != "auto" || created.SessionBackend != workspace.SessionBackendSharedSQL || created.Thread != intake.Thread ||
+		created.BudgetMaxTurns != 7 || created.BudgetMaxCostUSD != 0.25 || len(created.FallbackModels) != 1 || created.FallbackModels[0] != "openai:fallback-fixture" || !created.SandboxNetwork {
+		t.Fatalf("created workspace record %+v", created)
+	}
+
+	oldFetch := fetchGitHubIssue
+	fetchGitHubIssue = func(context.Context, string) (codergithub.Issue, error) {
+		return codergithub.Issue{
+			Reference: codergithub.Reference{Owner: "owner", Repo: "repo", Number: 42},
+			Title:     "fixture issue",
+			Body:      "fix the fixture",
+			HTMLURL:   "https://github.com/owner/repo/issues/42",
+		}, nil
+	}
+	defer func() { fetchGitHubIssue = oldFetch }()
+	issueBody := map[string]any{"repo": repo, "issue_url": "https://github.com/owner/repo/issues/42"}
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", issueBody)
+	if code != http.StatusCreated {
+		t.Fatalf("issue intake %d: %s", code, body)
+	}
+	var issueIntake serviceIntakeResponse
+	if err := json.Unmarshal(body, &issueIntake); err != nil {
+		t.Fatal(err)
+	}
+	issueTask, err := workspace.Open(t.Context(), state, issueIntake.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issueTask.IssueRepository != "owner/repo" || issueTask.IssueNumber != 42 || issueTask.IssueTitle != "fixture issue" || issueTask.IssueURL != "https://github.com/owner/repo/issues/42" {
+		t.Fatalf("issue metadata %+v", issueTask)
+	}
+
+	runURL := api.URL + "/v1/threads/" + url.PathEscape(intake.Thread) + "/runs/" + intake.RunID
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		code, body = serviceControlRequest(t, api.Client(), "GET", runURL, "control-token", nil)
+		if code != http.StatusOK {
+			t.Fatalf("run state %d: %s", code, body)
+		}
+		var run struct {
+			Status string `json:"status"`
+			Error  string `json:"error"`
+		}
+		if err := json.Unmarshal(body, &run); err != nil {
+			t.Fatal(err)
+		}
+		if run.Status == "done" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run did not finish: %+v", run)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }

@@ -31,6 +31,11 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	addr := flags.String("addr", "127.0.0.1:7788", "loopback listen address")
 	workers := flags.Int("workers", 4, "queued run workers")
 	tokenFile := flags.String("token-file", "", "operator bearer token file (default: <state>/threads3/sessions/service/operator-token)")
+	model := flags.String("model", "", "default intake model in provider:name form")
+	mode := flags.String("approve-mode", "ask", "default intake approval mode: plan, ask, auto, or yolo")
+	governance := addBudgetFlags(flags)
+	safetyFlags := addPolicyFlags(flags)
+	sandbox := addSandboxFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -39,7 +44,10 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	fail := func(err error) int { return commandError(ctx, stderr, err) }
 	if flags.NArg() != 0 || *workers <= 0 {
-		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--token-file <path>]"))
+		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--token-file <path>] [--model provider:name] [--approve-mode mode] [run governance flags]"))
+	}
+	if err := t3.ValidateApprovalMode(*mode); err != nil {
+		return fail(err)
 	}
 	if err := validateLoopbackAddr(*addr); err != nil {
 		return fail(err)
@@ -47,6 +55,27 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	state, err := workspace.StateDir()
 	if err != nil {
 		return fail(err)
+	}
+	budget, fallbackModels, err := governance.config()
+	if err != nil {
+		return fail(err)
+	}
+	policySnapshot, err := safetyFlags.snapshot(state)
+	if err != nil {
+		return fail(err)
+	}
+	sandboxNetwork, sandboxReadRoots, err := sandbox.config()
+	if err != nil {
+		return fail(err)
+	}
+	launch := taskLaunchSettings{
+		Model:            *model,
+		ApprovalMode:     *mode,
+		Budget:           budget,
+		FallbackModels:   fallbackModels,
+		SandboxNetwork:   sandboxNetwork,
+		SandboxReadRoots: sandboxReadRoots,
+		Policy:           policySnapshot,
 	}
 	if *tokenFile == "" {
 		*tokenFile = filepath.Join(state, "threads3", "sessions", "service", "operator-token")
@@ -75,8 +104,9 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		_ = service.Close()
 		return fail(err)
 	}
+	control := serviceControl{state: state, service: service, launch: launch}
 	server := &http.Server{
-		Handler:           service.Handler(),
+		Handler:           control.handler(token, service.Handler()),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	serveErr := make(chan error, 1)
@@ -175,22 +205,12 @@ func serviceWorkspaces(ctx context.Context, state string) ([]t3.ServiceWorkspace
 	out := make([]t3.ServiceWorkspace, 0, len(items))
 	var warnings []error
 	for _, item := range items {
-		cfg, err := serviceWorkspaceConfig(ctx, state, item.ID)
+		exported, err := serviceWorkspaceFor(ctx, state, item.ID)
 		if err != nil {
 			warnings = append(warnings, fmt.Errorf("skip %s: %w", item.ID, err))
 			continue
 		}
-		id := item.ID
-		out = append(out, t3.ServiceWorkspace{
-			Name:   id,
-			Config: cfg,
-			Lock: func(ctx context.Context) (func() error, error) {
-				return workspace.Lock(ctx, state, id)
-			},
-			Reload: func(ctx context.Context) (t3.Config, error) {
-				return serviceWorkspaceConfig(ctx, state, id)
-			},
-		})
+		out = append(out, exported)
 	}
 	return out, warnings
 }

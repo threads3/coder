@@ -126,13 +126,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	defer unlock()
 	w.SessionBackend = workspace.SessionBackendSharedSQL
-	w.Thread, w.Model, w.ApprovalMode = t3.ServiceThreadID(w.ID), resolvedModel, *mode
-	w.BudgetMaxTurns, w.BudgetMaxInputTokens, w.BudgetMaxOutputTokens = budget.MaxTurns, budget.MaxInputTokens, budget.MaxOutputTokens
-	w.BudgetMaxDuration, w.BudgetMaxCostUSD = budget.MaxDuration, budget.MaxCostUSD
-	w.FallbackModels = append([]string(nil), fallbackModels...)
-	w.SandboxNetwork = sandboxNetwork
-	w.SandboxReadRoots = append([]string(nil), sandboxReadRoots...)
-	w.Policy = append(json.RawMessage(nil), policySnapshot...)
+	launch := taskLaunchSettings{
+		Model:            resolvedModel,
+		ApprovalMode:     *mode,
+		Budget:           budget,
+		FallbackModels:   fallbackModels,
+		SandboxNetwork:   sandboxNetwork,
+		SandboxReadRoots: sandboxReadRoots,
+		Policy:           policySnapshot,
+	}
+	checkpointErr := launch.apply(ctx, &w)
 	if issue.Reference.Number != 0 {
 		w.IssueURL = issue.HTMLURL
 		if w.IssueURL == "" {
@@ -142,12 +145,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		w.IssueNumber = issue.Reference.Number
 		w.IssueTitle = issue.Title
 	}
-	w.Checkpoint, err = t3.CreateCheckpoint(ctx, w.Path)
-	if err != nil {
+	if checkpointErr != nil {
 		if ctx.Err() != nil {
-			return fail(err)
+			return fail(checkpointErr)
 		}
-		fmt.Fprintln(stderr, "coder: task checkpoint unavailable:", err)
+		fmt.Fprintln(stderr, "coder: task checkpoint unavailable:", checkpointErr)
 	}
 	if err := w.Save(state); err != nil {
 		return fail(err)

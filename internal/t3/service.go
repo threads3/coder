@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/threads3/threads3/agent"
+	"github.com/threads3/threads3/deep"
 	"github.com/threads3/threads3/durable"
 	"github.com/threads3/threads3/log"
 	"github.com/threads3/threads3/schema"
@@ -61,10 +62,22 @@ type ServiceConfig struct {
 // internal/t3, preserving coder's rule that this package is the only x/*
 // boundary.
 type Service struct {
-	server    *serve.Server
-	store     *ServiceStore
-	factories []*workspaceAgentFactory
+	server   *serve.Server
+	registry *serve.Registry
+	store    *ServiceStore
+
+	bindingsMu  sync.RWMutex
+	bindings    map[string]string
+	factoriesMu sync.Mutex
+	factories   []*workspaceAgentFactory
+	lifecycleMu sync.Mutex
+	closed      bool
 }
+
+// ErrServiceWorkspaceExists reports a duplicate public workspace agent name.
+// Scan-based registration treats it as a benign already-registered result,
+// while duplicate startup configuration remains an error.
+var ErrServiceWorkspaceExists = errors.New("service workspace agent already registered")
 
 type workspaceAgentFactory struct {
 	cfg    Config
@@ -312,49 +325,25 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 	if cfg.Store == nil {
 		return nil, errors.New("service store is required")
 	}
+	service := &Service{
+		registry: serve.NewRegistry(),
+		store:    cfg.Store,
+		bindings: map[string]string{},
+	}
 	fail := func(err error) (*Service, error) {
-		_ = cfg.Store.Close()
+		_ = service.Close()
 		return nil, err
 	}
 	if cfg.Token == "" {
 		return fail(errors.New("service bearer token is required"))
 	}
-	registry := serve.NewRegistry()
-	bindings := map[string]string{}
-	factories := make([]*workspaceAgentFactory, 0, len(workspaces))
 	for _, workspace := range workspaces {
-		if workspace.Name == "" {
-			return fail(errors.New("service workspace agent name is required"))
+		if err := service.RegisterWorkspace(workspace); err != nil {
+			return fail(err)
 		}
-		if _, exists := bindings[workspace.Name]; exists {
-			return fail(fmt.Errorf("duplicate service workspace agent %q", workspace.Name))
-		}
-		agentCfg := workspace.Config
-		if agentCfg.Workdir == "" {
-			return fail(fmt.Errorf("service workspace %q has no workdir", workspace.Name))
-		}
-		if agentCfg.SessionStorePath != "" {
-			return fail(fmt.Errorf("service workspace %q must use the service store object, not a private store path", workspace.Name))
-		}
-		// Every workspace agent writes to the same SQL log as the service
-		// kernel. x/code still receives the shared store explicitly; this is
-		// what turns on its fail-closed validation for untagged threads rather
-		// than treating missing workspace metadata as legacy terminal state.
-		agentCfg.SessionStore = cfg.Store.Threads
-		if workspace.Lock == nil {
-			return fail(fmt.Errorf("service workspace %q has no execution lock", workspace.Name))
-		}
-		factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, store: cfg.Store.Threads}
-		factories = append(factories, factory)
-		bindings[workspace.Name] = agentCfg.Workdir
-		registry.RegisterInfo(serve.AgentInfo{
-			Name:         workspace.Name,
-			Description:  "coder workspace " + agentCfg.Workdir,
-			Capabilities: []string{"coding", "workspace"},
-		}, factory.build)
 	}
 	server, err := serve.New(serve.Config{
-		Agents:  registry,
+		Agents:  service.registry,
 		Store:   cfg.Store.Threads,
 		Queue:   cfg.Store.Queue,
 		Workers: cfg.Workers,
@@ -368,7 +357,9 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 			Scopes: []string{serve.ScopeAdmin},
 		}}),
 		ThreadMetadata: func(_ context.Context, agentName, threadID string) (map[string]string, error) {
-			workdir, ok := bindings[agentName]
+			service.bindingsMu.RLock()
+			workdir, ok := service.bindings[agentName]
+			service.bindingsMu.RUnlock()
 			if !ok {
 				return nil, fmt.Errorf("service workspace agent %q is not registered", agentName)
 			}
@@ -385,7 +376,66 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 	if err != nil {
 		return fail(err)
 	}
-	return &Service{server: server, store: cfg.Store, factories: factories}, nil
+	service.server = server
+	return service, nil
+}
+
+// RegisterWorkspace atomically adds one workspace agent to the service catalog
+// and thread-binding table. Dynamic intake uses the same validation as startup
+// registration; replacing an existing agent in place would make in-flight and
+// queued threads ambiguous, so duplicates fail closed instead.
+func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closed {
+		return errors.New("service is closed")
+	}
+	if workspace.Name == "" {
+		return errors.New("service workspace agent name is required")
+	}
+	agentCfg := workspace.Config
+	if agentCfg.Workdir == "" {
+		return fmt.Errorf("service workspace %q has no workdir", workspace.Name)
+	}
+	if agentCfg.SessionStorePath != "" {
+		return fmt.Errorf("service workspace %q must use the service store object, not a private store path", workspace.Name)
+	}
+	if workspace.Lock == nil {
+		return fmt.Errorf("service workspace %q has no execution lock", workspace.Name)
+	}
+	// Every workspace agent writes to the same SQL log as the service kernel.
+	// x/code still receives the shared store explicitly; this is what turns on
+	// its fail-closed validation for untagged threads rather than treating
+	// missing workspace metadata as legacy terminal state.
+	agentCfg.SessionStore = s.store.Threads
+	factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, store: s.store.Threads}
+
+	s.bindingsMu.Lock()
+	if _, exists := s.bindings[workspace.Name]; exists {
+		s.bindingsMu.Unlock()
+		return fmt.Errorf("%s: %w", workspace.Name, ErrServiceWorkspaceExists)
+	}
+	s.registry.RegisterInfo(serve.AgentInfo{
+		Name:         workspace.Name,
+		Description:  "coder workspace " + agentCfg.Workdir,
+		Capabilities: []string{"coding", "workspace"},
+	}, factory.build)
+	s.bindings[workspace.Name] = agentCfg.Workdir
+	s.bindingsMu.Unlock()
+
+	s.factoriesMu.Lock()
+	s.factories = append(s.factories, factory)
+	s.factoriesMu.Unlock()
+	return nil
+}
+
+// EnqueuePrompt queues new user input for a registered workspace agent under
+// coder's fixed single-operator identity. Keeping this behind internal/t3
+// prevents cmd/coder from importing x/serve or reconstructing framework input
+// identity semantics while still letting the product intake API use the same
+// durable queue as REST-created runs.
+func (s *Service) EnqueuePrompt(ctx context.Context, agentName, thread, prompt string) (string, error) {
+	return s.server.EnqueueRunAs(ctx, serviceTenant, serviceUser, agentName, thread, deep.UserMessages(deep.UserText(prompt)))
 }
 
 // Handler returns the authenticated REST/SSE handler. cmd/coder owns the
@@ -399,11 +449,17 @@ func (s *Service) Handler() http.Handler {
 // deliberate: agents must outlive worker cancellation so no invocation loses
 // its store or process manager while unwinding.
 func (s *Service) Close() error {
+	s.lifecycleMu.Lock()
+	s.closed = true
+	s.lifecycleMu.Unlock()
 	var err error
 	if s.server != nil {
 		err = s.server.Close()
 	}
-	for _, factory := range s.factories {
+	s.factoriesMu.Lock()
+	factories := append([]*workspaceAgentFactory(nil), s.factories...)
+	s.factoriesMu.Unlock()
+	for _, factory := range factories {
 		err = errors.Join(err, factory.close())
 	}
 	if s.store != nil {
