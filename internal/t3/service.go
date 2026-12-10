@@ -42,6 +42,13 @@ type ServiceWorkspace struct {
 	// running; a long-lived worker must not execute new requests under the stale
 	// broader mode. Tests may leave it nil when Config is immutable.
 	Reload func(context.Context) (Config, error)
+	// ObserveRun receives a product-level result after a service invocation or
+	// approval resume reaches its terminal stream event. The hook runs while the
+	// workspace lock is still held, but intentionally has no error return:
+	// artifact-generation diagnostics must not rewrite an already durable model
+	// outcome into a queue failure. cmd/coder uses it for issue patch/evidence
+	// artifacts; tests may leave it nil.
+	ObserveRun func(context.Context, string, Result)
 }
 
 // ServiceConfig configures the single-operator service wrapper. Store is
@@ -80,11 +87,12 @@ type Service struct {
 var ErrServiceWorkspaceExists = errors.New("service workspace agent already registered")
 
 type workspaceAgentFactory struct {
-	cfg    Config
-	name   string
-	lock   func(context.Context) (func() error, error)
-	reload func(context.Context) (Config, error)
-	store  log.Store
+	cfg     Config
+	name    string
+	lock    func(context.Context) (func() error, error)
+	reload  func(context.Context) (Config, error)
+	observe func(context.Context, string, Result)
+	store   log.Store
 
 	mu      sync.Mutex
 	key     string
@@ -136,7 +144,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	if f.a != nil && f.key == key {
 		a := f.a
 		f.mu.Unlock()
-		return lockedWorkspaceAgent{Agent: a, lock: f.lock}, nil
+		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe}, nil
 	}
 	f.mu.Unlock()
 
@@ -156,7 +164,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 		a := f.a
 		f.mu.Unlock()
 		_ = built.Close()
-		return lockedWorkspaceAgent{Agent: a, lock: f.lock}, nil
+		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe}, nil
 	}
 	if f.a != nil {
 		// Do not close a superseded agent immediately: an operation that already
@@ -166,7 +174,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	}
 	f.a, f.key = built, key
 	f.mu.Unlock()
-	return lockedWorkspaceAgent{Agent: built, lock: f.lock}, nil
+	return lockedWorkspaceAgent{Agent: built, lock: f.lock, observe: f.observe}, nil
 }
 
 func (f *workspaceAgentFactory) close() error {
@@ -191,7 +199,8 @@ func (f *workspaceAgentFactory) close() error {
 // without pushing product policy into the framework kernel.
 type lockedWorkspaceAgent struct {
 	serve.Agent
-	lock func(context.Context) (func() error, error)
+	lock    func(context.Context) (func() error, error)
+	observe func(context.Context, string, Result)
 }
 
 func (a lockedWorkspaceAgent) acquireLock(ctx context.Context) (func() error, error) {
@@ -226,28 +235,29 @@ func (a lockedWorkspaceAgent) withLock(ctx context.Context, run func() error) er
 	return errors.Join(runErr, unlock())
 }
 
-func (a lockedWorkspaceAgent) Invoke(ctx context.Context, thread string, in agent.Input) (result *agent.Result, err error) {
-	err = a.withLock(ctx, func() error {
-		var runErr error
-		result, runErr = a.Agent.Invoke(ctx, thread, in)
-		return runErr
-	})
-	return result, err
+func (a lockedWorkspaceAgent) Invoke(ctx context.Context, thread string, in agent.Input) (*agent.Result, error) {
+	// Consume the streaming form even though x/serve's queue API asks for the
+	// synchronous result. The events are the only complete in-flight source of
+	// committed tool-use/tool-result pairs; Result.Messages is a compacted
+	// model-visible projection and can legitimately omit the evidence that
+	// coder's issue artifacts must preserve. The stream wrapper still owns the
+	// workspace lock and terminal observation hook.
+	return consumeServiceStream(ctx, a.Stream(ctx, thread, in))
 }
 
-func (a lockedWorkspaceAgent) Resume(ctx context.Context, thread string, answers map[string]any) (result *agent.Result, err error) {
-	err = a.withLock(ctx, func() error {
-		var runErr error
-		result, runErr = a.Agent.Resume(ctx, thread, answers)
-		return runErr
-	})
-	return result, err
+func (a lockedWorkspaceAgent) Resume(ctx context.Context, thread string, answers map[string]any) (*agent.Result, error) {
+	return consumeServiceStream(ctx, a.ResumeStream(ctx, thread, answers))
 }
 
 func (a lockedWorkspaceAgent) Reconcile(ctx context.Context, thread, key string, verdict durable.Verdict) (result *agent.Result, err error) {
 	err = a.withLock(ctx, func() error {
 		var runErr error
 		result, runErr = a.Agent.Reconcile(ctx, thread, key, verdict)
+		if result != nil && a.observe != nil {
+			if observed, ok := observedServiceResult(result, nil); ok {
+				a.observe(ctx, thread, observed)
+			}
+		}
 		return runErr
 	})
 	return result, err
@@ -263,25 +273,25 @@ func (a lockedWorkspaceAgent) Steer(ctx context.Context, thread string, msgs ...
 }
 
 func (a lockedWorkspaceAgent) Stream(ctx context.Context, thread string, in agent.Input) iter.Seq2[agent.Event, error] {
-	return a.lockedStream(ctx, func() iter.Seq2[agent.Event, error] {
+	return a.lockedStream(ctx, thread, func() iter.Seq2[agent.Event, error] {
 		return a.Agent.Stream(ctx, thread, in)
 	})
 }
 
 func (a lockedWorkspaceAgent) StreamFrom(ctx context.Context, thread string, in agent.Input, from int64) iter.Seq2[agent.Event, error] {
-	return a.lockedStream(ctx, func() iter.Seq2[agent.Event, error] {
+	return a.lockedStream(ctx, thread, func() iter.Seq2[agent.Event, error] {
 		return a.Agent.StreamFrom(ctx, thread, in, from)
 	})
 }
 
 func (a lockedWorkspaceAgent) ResumeStream(ctx context.Context, thread string, answers map[string]any) iter.Seq2[agent.Event, error] {
-	return a.lockedStream(ctx, func() iter.Seq2[agent.Event, error] {
+	return a.lockedStream(ctx, thread, func() iter.Seq2[agent.Event, error] {
 		return a.Agent.ResumeStream(ctx, thread, answers)
 	})
 }
 
 func (a lockedWorkspaceAgent) ResumeStreamFrom(ctx context.Context, thread string, answers map[string]any, from int64) iter.Seq2[agent.Event, error] {
-	return a.lockedStream(ctx, func() iter.Seq2[agent.Event, error] {
+	return a.lockedStream(ctx, thread, func() iter.Seq2[agent.Event, error] {
 		return a.Agent.ResumeStreamFrom(ctx, thread, answers, from)
 	})
 }
@@ -290,19 +300,38 @@ func (a lockedWorkspaceAgent) ResumeStreamFrom(ctx context.Context, thread strin
 // iterator, not merely until the iterator object is constructed. Releasing at
 // construction would leave almost all shell/file execution unprotected because
 // agent streams are lazy.
-func (a lockedWorkspaceAgent) lockedStream(ctx context.Context, start func() iter.Seq2[agent.Event, error]) iter.Seq2[agent.Event, error] {
+func (a lockedWorkspaceAgent) lockedStream(ctx context.Context, thread string, start func() iter.Seq2[agent.Event, error]) iter.Seq2[agent.Event, error] {
 	return func(yield func(agent.Event, error) bool) {
 		unlock, err := a.acquireLock(ctx)
 		if err != nil {
 			yield(agent.Event{}, err)
 			return
 		}
+		transcript := newTranscript()
+		var observed Result
+		terminal := false
 		stopped := false
 		for event, err := range start() {
+			if event.Kind == agent.EventMessage && event.Message != nil {
+				transcript.observe(event)
+			}
+			if event.Kind == agent.EventResult && event.Result != nil {
+				observed, terminal = observedServiceResult(event.Result, transcript)
+			}
 			if !yield(event, err) {
 				stopped = true
 				break
 			}
+		}
+		// Product artifacts are part of the workspace-critical section: extracting
+		// a patch while another CLI operation mutates the same checkout would make
+		// the review artifact race the very execution it describes. The hook is
+		// deliberately best-effort. Patch extraction applies its own short
+		// cancellation-independent deadline inside the product hook, while the hook
+		// as a whole still observes worker cancellation instead of hanging the queue
+		// lease on unrelated Git metadata operations.
+		if !stopped && terminal && a.observe != nil {
+			a.observe(ctx, thread, observed)
 		}
 		unlockErr := unlock()
 		if !stopped && unlockErr != nil {
@@ -313,6 +342,48 @@ func (a lockedWorkspaceAgent) lockedStream(ctx context.Context, start func() ite
 			yield(agent.Event{}, unlockErr)
 		}
 	}
+}
+
+// observedServiceResult converts the framework result into coder's product
+// result and attaches the committed tool trajectory observed in the stream.
+// finish is reused rather than duplicating approval/turn-limit status mapping;
+// its event emission is a no-op here because x/serve already forwards the
+// original agent events to its own clients.
+func observedServiceResult(r *agent.Result, transcript *transcript) (Result, bool) {
+	result, err := finish(r, func(Event) error { return nil })
+	if err != nil {
+		return Result{}, false
+	}
+	if r.Usage != nil {
+		usage := *r.Usage
+		result.Usage = &usage
+	}
+	if transcript != nil {
+		result.ToolCalls = append([]ToolCall(nil), transcript.calls...)
+	}
+	return result, true
+}
+
+// consumeServiceStream drains a locked stream back into the synchronous agent
+// result required by x/serve's queue worker. It deliberately consumes events
+// after the terminal result as well: lockedStream can still report a lease
+// release failure, and abandoning the iterator early would skip that cleanup
+// path.
+func consumeServiceStream(ctx context.Context, stream iter.Seq2[agent.Event, error]) (*agent.Result, error) {
+	var result *agent.Result
+	var streamErr error
+	for event, err := range stream {
+		if event.Kind == agent.EventResult && event.Result != nil {
+			result = event.Result
+		}
+		if err != nil {
+			streamErr = errors.Join(streamErr, err)
+		}
+	}
+	if result == nil && streamErr == nil {
+		streamErr = errors.New("threads3 stream ended without a result")
+	}
+	return result, streamErr
 }
 
 // NewService registers every workspace agent on one shared x/serve kernel.
@@ -408,7 +479,7 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	// its fail-closed validation for untagged threads rather than treating
 	// missing workspace metadata as legacy terminal state.
 	agentCfg.SessionStore = s.store.Threads
-	factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, store: s.store.Threads}
+	factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, observe: workspace.ObserveRun, store: s.store.Threads}
 
 	s.bindingsMu.Lock()
 	if _, exists := s.bindings[workspace.Name]; exists {

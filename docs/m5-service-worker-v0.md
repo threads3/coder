@@ -70,6 +70,8 @@ operator token 默认是：
 
 成功响应为 `201`，包含 `task_id`、`agent`、`thread`、`run_id`、`workspace`、`model`、`approval_mode` 和 `status: queued`；checkpoint 捕获失败不会阻止任务入队，但会以 `checkpoint_warning` 返回。API 只同步等待 durable queue admission，不等待模型执行完成；执行状态仍通过 x/serve 的 run/thread API 查询。若 queue admission 失败，workspace 和注册记录可能仍然存在以便操作员恢复，错误响应会包含对应任务上下文；不会假装执行已经开始。
 
+service worker 在每次 invocation 或审批 resume 到达终态时，仍在 workspace 锁内为 issue 任务生成 `patch.diff`/`patch.json` 并合并 `evidence.json`；证据来自 committed tool-use/tool-result 事件而不是 `Result.Messages` 的压缩投影。artifact 写入失败不会把已经完成的模型运行改写为队列失败，而是追加到任务目录的 `artifact-errors.jsonl`；`coder task evidence` 在 evidence 缺失时会指出该诊断文件。
+
 两个产品端点与 `/v1` 使用同一个 operator bearer token，但在产品 mux 层独立验证。这样即使未来调整 x/serve 适配器路由，也不会意外出现未认证的任务创建入口。v0 不做自动 issue polling、批量 intake、Web UI 或多租户身份映射。
 
 ## 线程和主体模型

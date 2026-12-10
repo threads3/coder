@@ -104,7 +104,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		_ = service.Close()
 		return fail(err)
 	}
-	control := serviceControl{state: state, service: service, launch: launch}
+	control := serviceControl{state: state, service: service, launch: launch, tokenFile: *tokenFile}
 	server := &http.Server{
 		Handler:           control.handler(token, service.Handler()),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -198,12 +198,8 @@ func validateLoopbackAddr(addr string) error {
 // only for the lifetime of one invocation, so a paused approval does not block
 // later CLI inspection or the approval resume that unblocks it.
 func serviceWorkspaces(ctx context.Context, state string) ([]t3.ServiceWorkspace, []error) {
-	items, err := workspace.List(state)
-	if err != nil {
-		return nil, []error{err}
-	}
+	items, warnings := workspace.ListPartial(state)
 	out := make([]t3.ServiceWorkspace, 0, len(items))
-	var warnings []error
 	for _, item := range items {
 		exported, err := serviceWorkspaceFor(ctx, state, item.ID)
 		if err != nil {

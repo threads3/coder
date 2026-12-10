@@ -106,10 +106,15 @@ func Open(ctx context.Context, state, id string) (Workspace, error) {
 	return w, nil
 }
 
-func List(state string) ([]Workspace, error) {
+// ListPartial returns every valid task record plus one warning per malformed
+// candidate. Service registration uses this tolerant form because operator
+// recovery depends on the healthy majority remaining visible even when one
+// task directory is corrupt; interactive task listing keeps the strict List
+// behavior below so corruption is not silently hidden.
+func ListPartial(state string) ([]Workspace, []error) {
 	state, err := resolvePath(state)
 	if err != nil {
-		return nil, err
+		return nil, []error{err}
 	}
 	items, err := os.ReadDir(filepath.Join(state, "tasks"))
 	tasks := []Workspace{}
@@ -117,8 +122,9 @@ func List(state string) ([]Workspace, error) {
 		return tasks, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, []error{err}
 	}
+	var warnings []error
 	for _, item := range items {
 		if !item.IsDir() || !strings.HasPrefix(item.Name(), "task-") {
 			continue
@@ -128,9 +134,18 @@ func List(state string) ([]Workspace, error) {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", item.Name(), err)
+			warnings = append(warnings, fmt.Errorf("%s: %w", item.Name(), err))
+			continue
 		}
 		tasks = append(tasks, w)
+	}
+	return tasks, warnings
+}
+
+func List(state string) ([]Workspace, error) {
+	tasks, warnings := ListPartial(state)
+	if len(warnings) != 0 {
+		return nil, warnings[0]
 	}
 	return tasks, nil
 }

@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
@@ -23,9 +25,10 @@ import (
 // after startup and submit one reviewed intake request without restarting the
 // worker process.
 type serviceControl struct {
-	state   string
-	service *t3.Service
-	launch  taskLaunchSettings
+	state     string
+	service   *t3.Service
+	launch    taskLaunchSettings
+	tokenFile string
 }
 
 type serviceIntakeRequest struct {
@@ -115,7 +118,7 @@ func (c serviceControl) scan(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("scan requires POST"))
 		return
 	}
-	registered, scanned, warnings := scanServiceWorkspaces(r.Context(), c.state, c.service)
+	registered, scanned, warnings := scanServiceWorkspaces(r.Context(), c.state, c.service, c.tokenFile)
 	out := serviceScanResponse{Scanned: scanned, Registered: registered}
 	for _, warning := range warnings {
 		out.Warnings = append(out.Warnings, warning.Error())
@@ -212,16 +215,21 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	// take the checkout execution lock. In particular, an in-place intake can
 	// safely queue behind another active task in the same checkout because the
 	// service worker acquires and retries that lock when execution actually
-	// starts. Rejecting here would turn durable queueing back into a local
-	// startup race.
-	if err := c.service.RegisterWorkspace(exported); err != nil {
-		status := http.StatusInternalServerError
-		if errors.Is(err, t3.ErrServiceWorkspaceExists) {
-			status = http.StatusConflict
-		}
-		writeServiceError(w, status, fmt.Errorf("register workspace agent: %w", err))
+	// starts. Rejecting intake merely because that lock is currently held would turn durable
+	// queueing back into a local startup race.
+	if err := validateDynamicServiceToken(c.tokenFile, exported); err != nil {
+		writeServiceError(w, http.StatusConflict, err)
 		return
 	}
+	if err := c.service.RegisterWorkspace(exported); err != nil && !errors.Is(err, t3.ErrServiceWorkspaceExists) {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("register workspace agent: %w", err))
+		return
+	}
+	// A concurrent scan may have registered this exact task after workspace.json
+	// was saved but before intake reached registration. That duplicate is benign:
+	// task IDs are unique, the worktree binding is immutable, and the factory's
+	// reload hook rereads the same launch snapshot. Treating it as a conflict
+	// would leave a registered workspace whose first prompt was never queued.
 	runID, err := c.service.EnqueuePrompt(r.Context(), taskWorkspace.ID, taskWorkspace.Thread, prompt)
 	if err != nil {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("queue intake run for task %s: %w", taskWorkspace.ID, err))
@@ -243,6 +251,17 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	writeServiceJSON(w, http.StatusCreated, response)
 }
 
+// validateDynamicServiceToken repeats startup's credential-location invariant
+// for a workspace that did not exist when the listener started. This matters
+// most for in-place intake: a custom token file inside that checkout would
+// otherwise become readable by the very agent the token authorizes.
+func validateDynamicServiceToken(tokenFile string, exported t3.ServiceWorkspace) error {
+	if tokenFile == "" {
+		return nil
+	}
+	return validateServiceTokenLocation(tokenFile, []t3.ServiceWorkspace{exported})
+}
+
 // serviceWorkspaceFor builds one exported workspace with the same lock and
 // reload closures used by startup scanning. The ID is copied into a local
 // variable before either closure is created so later loop iteration cannot
@@ -261,21 +280,70 @@ func serviceWorkspaceFor(ctx context.Context, state, id string) (t3.ServiceWorks
 		Reload: func(ctx context.Context) (t3.Config, error) {
 			return serviceWorkspaceConfig(ctx, state, id)
 		},
+		ObserveRun: func(ctx context.Context, _ string, result t3.Result) {
+			writeServiceIssueArtifacts(ctx, state, id, result)
+		},
 	}, nil
+}
+
+type serviceArtifactError struct {
+	Time  time.Time `json:"time"`
+	Kind  string    `json:"kind"`
+	Error string    `json:"error"`
+}
+
+// writeServiceIssueArtifacts gives service-started issue tasks the same local
+// review artifacts as headless CLI runs. The hook is intentionally best-effort
+// because the model's durable result is already authoritative; artifact I/O
+// failures are appended to a local diagnostic file instead of rewriting the
+// run outcome or causing a replay loop.
+func writeServiceIssueArtifacts(ctx context.Context, state, id string, result t3.Result) {
+	w, err := workspace.Open(ctx, state, id)
+	if err != nil {
+		recordServiceArtifactError(state, id, "open", err)
+		return
+	}
+	if w.IssueURL == "" {
+		return
+	}
+	if _, patchError := writeIssuePatchArtifact(ctx, state, w, io.Discard); patchError != "" {
+		recordServiceArtifactError(state, id, "patch", errors.New(patchError))
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, result); err != nil {
+		recordServiceArtifactError(state, id, "evidence", err)
+	}
+}
+
+func recordServiceArtifactError(state, id, kind string, artifactErr error) {
+	if artifactErr == nil {
+		return
+	}
+	task, err := workspace.TaskDir(state, id)
+	if err != nil {
+		return
+	}
+	file, err := os.OpenFile(filepath.Join(task, "artifact-errors.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	_ = json.NewEncoder(file).Encode(serviceArtifactError{Time: time.Now().UTC(), Kind: kind, Error: artifactErr.Error()})
 }
 
 // scanServiceWorkspaces reports every candidate record as scanned, including
 // records later skipped as invalid. Operators need that denominator to tell
 // "nothing new on disk" apart from "records exist but could not be exported".
-func scanServiceWorkspaces(ctx context.Context, state string, service *t3.Service) (registered, scanned int, warnings []error) {
-	items, err := workspace.List(state)
-	if err != nil {
-		return 0, 0, []error{err}
-	}
-	scanned = len(items)
+func scanServiceWorkspaces(ctx context.Context, state string, service *t3.Service, tokenFile string) (registered, scanned int, warnings []error) {
+	items, listWarnings := workspace.ListPartial(state)
+	warnings = append(warnings, listWarnings...)
+	scanned = len(items) + len(listWarnings)
 	for _, item := range items {
 		exported, err := serviceWorkspaceFor(ctx, state, item.ID)
 		if err != nil {
+			warnings = append(warnings, fmt.Errorf("skip %s: %w", item.ID, err))
+			continue
+		}
+		if err := validateDynamicServiceToken(tokenFile, exported); err != nil {
 			warnings = append(warnings, fmt.Errorf("skip %s: %w", item.ID, err))
 			continue
 		}

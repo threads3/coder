@@ -61,7 +61,13 @@ func TestServiceWorkspacesExportsRecordedTask(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gitTest(t, repo, "add", "sample.txt")
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module fixture\n\ngo 1.26\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "sample.go"), []byte("package fixture\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt", "go.mod", "sample.go")
 	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
 	w, err := workspace.Prepare(t.Context(), repo, state, true)
 	if err != nil {
@@ -153,6 +159,19 @@ func simpleServiceProvider(t *testing.T) *httptest.Server {
 			http.Error(w, "unexpected provider path", http.StatusNotFound)
 			return
 		}
+		var req struct {
+			Messages []struct {
+				Role string `json:"role"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		toolSeen := false
+		for _, message := range req.Messages {
+			toolSeen = toolSeen || message.Role == "tool"
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		chunk := func(delta map[string]any, finish any) {
 			data, err := json.Marshal(map[string]any{
@@ -165,8 +184,16 @@ func simpleServiceProvider(t *testing.T) *httptest.Server {
 			}
 			fmt.Fprintf(w, "data: %s\n\n", data)
 		}
-		chunk(map[string]any{"role": "assistant", "content": "service intake complete"}, nil)
-		chunk(map[string]any{}, "stop")
+		if !toolSeen {
+			chunk(map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{
+				"index": 0, "id": "run-tests", "type": "function",
+				"function": map[string]string{"name": "bash", "arguments": `{"command":"go test ./..."}`},
+			}}}, nil)
+			chunk(map[string]any{}, "tool_calls")
+		} else {
+			chunk(map[string]any{"role": "assistant", "content": "Tests passed."}, nil)
+			chunk(map[string]any{}, "stop")
+		}
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	t.Cleanup(server.Close)
@@ -219,6 +246,14 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	gitTest(t, repo, "add", "sample.txt")
 	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
 
+	corrupt := filepath.Join(state, "tasks", "task-corrupt")
+	if err := os.MkdirAll(corrupt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corrupt, "workspace.json"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	existing, err := workspace.Prepare(t.Context(), repo, state, true)
 	if err != nil {
 		t.Fatal(err)
@@ -265,7 +300,7 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	if err := json.Unmarshal(body, &scan); err != nil {
 		t.Fatal(err)
 	}
-	if scan.Scanned != 1 || scan.Registered != 1 || len(scan.Warnings) != 0 {
+	if scan.Scanned != 2 || scan.Registered != 1 || len(scan.Warnings) != 1 {
 		t.Fatalf("scan response %+v", scan)
 	}
 	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/scan", "control-token", nil)
@@ -275,7 +310,7 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	if err := json.Unmarshal(body, &scan); err != nil {
 		t.Fatal(err)
 	}
-	if scan.Scanned != 1 || scan.Registered != 0 {
+	if scan.Scanned != 2 || scan.Registered != 0 || len(scan.Warnings) != 1 {
 		t.Fatalf("idempotent scan response %+v", scan)
 	}
 
@@ -329,10 +364,34 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 		t.Fatalf("issue metadata %+v", issueTask)
 	}
 
-	runURL := api.URL + "/v1/threads/" + url.PathEscape(intake.Thread) + "/runs/" + intake.RunID
+	waitServiceRun(t, api.Client(), api.URL, "control-token", intake.Thread, intake.RunID)
+	waitServiceRun(t, api.Client(), api.URL, "control-token", issueIntake.Thread, issueIntake.RunID)
+
+	taskDir, err := workspace.TaskDir(state, issueIntake.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := os.ReadFile(filepath.Join(taskDir, "evidence.json"))
+	if err != nil {
+		t.Fatalf("service issue evidence artifact: %v", err)
+	}
+	var artifact struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(evidence, &artifact); err != nil || artifact.Version != 1 {
+		t.Fatalf("unexpected evidence artifact %s (%v)", evidence, err)
+	}
+	if !bytes.Contains(evidence, []byte(`go test ./...`)) {
+		t.Fatalf("evidence artifact does not contain the executed test command: %s", evidence)
+	}
+}
+
+func waitServiceRun(t *testing.T, client *http.Client, baseURL, token, thread, runID string) {
+	t.Helper()
+	runURL := baseURL + "/v1/threads/" + url.PathEscape(thread) + "/runs/" + runID
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		code, body = serviceControlRequest(t, api.Client(), "GET", runURL, "control-token", nil)
+		code, body := serviceControlRequest(t, client, "GET", runURL, token, nil)
 		if code != http.StatusOK {
 			t.Fatalf("run state %d: %s", code, body)
 		}
@@ -344,7 +403,7 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 			t.Fatal(err)
 		}
 		if run.Status == "done" {
-			break
+			return
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("run did not finish: %+v", run)
