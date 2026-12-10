@@ -308,8 +308,8 @@ func applyPublishEvidenceOutput(out *publishOutput, evidence *publishEvidenceInf
 	}
 	out.Evidence = &publishEvidenceOutput{
 		File: evidence.File, SHA256: evidence.SHA256,
-		AttemptedCommands:  len(evidence.Artifact.AttemptedCommands),
-		SuccessfulCommands: len(evidence.Artifact.SuccessfulCommands),
+		AttemptedCommands:  attemptedEvidenceCount(evidence.Artifact),
+		SuccessfulCommands: successfulEvidenceCount(evidence.Artifact),
 		Claims:             len(evidence.Artifact.Claims), FalseClaims: evidence.Artifact.FalseClaims,
 		GeneratedAt: evidence.Artifact.GeneratedAt,
 	}
