@@ -181,6 +181,22 @@ func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
 	}
 }
 
+func TestPublishOutputCountsExactEvidenceCommands(t *testing.T) {
+	inputOne := "pytest -q 'tests/test_one.py  '"
+	inputTwo := "pytest -q 'tests/test_one.py   '"
+	display := "pytest -q 'tests/test_one.py '"
+	artifact := issueEvidenceArtifact{
+		Version: 1, GeneratedAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+		AttemptedCommands: []string{display}, SuccessfulCommands: []string{display},
+		SuccessfulCommandDetails: []codereval.TestCommandEvidence{{Display: display, Input: inputOne}, {Display: display, Input: inputTwo}},
+	}
+	out := publishOutput{}
+	applyPublishEvidenceOutput(&out, &publishEvidenceInfo{Artifact: artifact}, nil)
+	if out.Evidence == nil || out.Evidence.AttemptedCommands != 2 || out.Evidence.SuccessfulCommands != 2 {
+		t.Fatalf("local publish evidence output undercounted exact commands: %+v", out.Evidence)
+	}
+}
+
 func TestPublishBodyEvidenceDataMinimization(t *testing.T) {
 	w := workspace.Workspace{ID: "task-evidence", IssueURL: "https://github.com/acme/project/issues/7"}
 	info := &publishEvidenceInfo{
