@@ -35,7 +35,11 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 		return "", nil, nil, fmt.Errorf("list unfiltered final diff files: %w", err)
 	}
 	allFiles := splitNUL(allFilesOutput)
-	artifactRoots := virtualenvArtifactRoots(allFiles)
+	ignoredMarkersOutput, err := gitOutput(ctx, dir, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", "pyvenv.cfg", "**/pyvenv.cfg")
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("list ignored virtualenv markers: %w", err)
+	}
+	artifactRoots := virtualenvArtifactRoots(append(allFiles, splitNUL(ignoredMarkersOutput)...))
 	artifactPathspecs, artifactRootsToExclude, err := virtualenvArtifactExclusions(ctx, dir, artifactRoots)
 	if err != nil {
 		return "", nil, nil, err
@@ -69,6 +73,9 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 // pyvenv.cfg marker in files that would otherwise enter the prediction patch.
 // Deriving candidates from the HEAD-relative diff avoids a recursive scan of
 // large dependency trees and handles staged and unstaged environments alike.
+// The caller also supplies ignored pyvenv.cfg paths: a repository may ignore
+// only that marker while leaving dependency files unignored, and the marker is
+// still the strongest evidence that those files form a disposable environment.
 // A root-level pyvenv.cfg means the agent created an environment in the
 // checkout itself; that layout cannot be separated from the source tree without
 // guessing, so it is intentionally left intact rather than risking source loss.

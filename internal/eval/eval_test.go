@@ -1312,7 +1312,10 @@ func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(source, "venv", "module.py"), []byte("source = False\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runGitTest(t, source, "add", "venv/pyvenv.cfg", "venv/module.py")
+	if err := os.WriteFile(filepath.Join(source, ".gitignore"), []byte("pyvenv.cfg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, source, "add", "-f", ".gitignore", "venv/pyvenv.cfg", "venv/module.py")
 	runGitTest(t, source, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "tracked venv source")
 	base := strings.TrimSpace(runGitTest(t, source, "rev-parse", "HEAD"))
 	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, CloneURL: source, ProblemStatement: "x"}
@@ -1337,7 +1340,22 @@ func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 	// Staging without committing must not bypass hygiene: even though the issue
 	// prompt forbids git metadata changes, extraction is the last line of defense
 	// and treats a staged but HEAD-absent environment the same as an untracked one.
-	runGitTest(t, checkout, "add", ".venv-staged/pyvenv.cfg", ".venv-staged/bin/pip")
+	runGitTest(t, checkout, "add", "-f", ".venv-staged/pyvenv.cfg", ".venv-staged/bin/pip")
+
+	// The marker itself may be ignored while generated dependencies remain
+	// unignored. The ignored-marker scan must still classify the directory as a
+	// virtualenv; otherwise one narrow ignore rule reintroduces the original
+	// dependency pollution.
+	ignoredEnv := filepath.Join(checkout, ".venv-ignored")
+	if err := os.MkdirAll(filepath.Join(ignoredEnv, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ignoredEnv, "pyvenv.cfg"), []byte("home = python\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ignoredEnv, "bin", "pip"), []byte("generated\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	// The tracked venv-shaped source directory must remain patchable even though
 	// it contains pyvenv.cfg; only newly generated untracked files inside it are
@@ -1359,14 +1377,14 @@ func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 	if !strings.Contains(patch, "pkg/fix.py") || !strings.Contains(patch, "venv/module.py") {
 		t.Fatalf("patch missing source files:\n%s", patch)
 	}
-	if strings.Contains(patch, ".venv-py39") || strings.Contains(patch, ".venv-x[y]") || strings.Contains(patch, ".venv-staged") || strings.Contains(patch, "pkg/.venv") {
+	if strings.Contains(patch, ".venv-py39") || strings.Contains(patch, ".venv-x[y]") || strings.Contains(patch, ".venv-staged") || strings.Contains(patch, "pkg/.venv") || strings.Contains(patch, ".venv-ignored") {
 		t.Fatalf("patch contains generated virtualenv artifacts:\n%s", patch)
 	}
 	joinedFiles := strings.Join(files, "\n")
-	if strings.Contains(joinedFiles, ".venv-py39") || strings.Contains(joinedFiles, ".venv-x[y]") || strings.Contains(joinedFiles, ".venv-staged") || strings.Contains(joinedFiles, "pkg/.venv") {
+	if strings.Contains(joinedFiles, ".venv-py39") || strings.Contains(joinedFiles, ".venv-x[y]") || strings.Contains(joinedFiles, ".venv-staged") || strings.Contains(joinedFiles, "pkg/.venv") || strings.Contains(joinedFiles, ".venv-ignored") {
 		t.Fatalf("model files contain generated virtualenv artifacts: %+v", files)
 	}
-	if len(excluded) != 8 {
+	if len(excluded) != 6 {
 		t.Fatalf("excluded artifact files %+v", excluded)
 	}
 }
