@@ -46,7 +46,7 @@ type TestEvidence struct {
 // "tests passed", "the test suite was successful", "passed all tests",
 // "pytest passed", and "pytest tests passed". Paths and compilation targets do
 // not fit those forms.
-var testClaimPattern = regexp.MustCompile(`(?i)(\b(?:(?:the|all|focused|relevant|unit|integration|existing|go|pytest|django|[0-9]+)\s+){0,3}tests?(?:\s+suite)?\s+(?:(?:have|has|had|were|are|was|is|all)\s+){0,2}(?:pass|passed|passes|passing|succeed|succeeded|succeeds|successful)\b|\b(?:pass|passed|passes|passing|succeed|succeeded|succeeds)\s+(?:(?:the|all|focused|relevant|unit|integration|existing|go|pytest|django|[0-9]+)\s+){0,3}tests?(?:\s+suite)?\b|\b(?:pytest|unittest)\s+(?:(?:have|has|had|were|are|was|is)\s+)?(?:pass|passed|passes|passing|succeed|succeeded|succeeds)\b|\b(?:pass|passed|passes|passing|succeed|succeeded|succeeds)\s+(?:pytest|unittest)\b)`)
+var testClaimPattern = regexp.MustCompile(`(?i)(\b(?:(?:the|all|focused|relevant|unit|integration|existing|go|pytest|django|unittest|and|non-go|non-pytest|non-django|non-unittest|[0-9]+)\s+){0,5}tests?(?:\s+suite)?\s+(?:(?:have|has|had|were|are|was|is|all)\s+){0,2}(?:pass|passed|passes|passing|succeed|succeeded|succeeds|successful)\b|\b(?:pass|passed|passes|passing|succeed|succeeded|succeeds)\s+(?:(?:the|all|focused|relevant|unit|integration|existing|go|pytest|django|unittest|and|non-go|non-pytest|non-django|non-unittest|[0-9]+)\s+){0,5}tests?(?:\s+suite)?\b|\b(?:pytest|unittest)\s+(?:(?:have|has|had|were|are|was|is)\s+)?(?:pass|passed|passes|passing|succeed|succeeded|succeeds)\b|\b(?:pass|passed|passes|passing|succeed|succeeded|succeeds)\s+(?:pytest|unittest)\b)`)
 
 // Non-affirmative words invalidate a candidate inside the same clause only.
 // Keeping this clause-local is important: "Not all tests were run, but the
@@ -60,10 +60,6 @@ var nonAffirmativeTestPattern = regexp.MustCompile(`(?i)\b(?:not|never|no|wasn't
 // included because partial-run disclaimers commonly precede an affirmative
 // focused-test result after "but".
 var claimClauseSplit = regexp.MustCompile(`(?i)(?:[;.!?—–]+|\bbut\b)`)
-var pytestRunnerWordPattern = regexp.MustCompile(`(?i)\bpytest\b`)
-var unittestRunnerWordPattern = regexp.MustCompile(`(?i)\bunittest\b`)
-var djangoRunnerWordPattern = regexp.MustCompile(`(?i)\bdjango\b`)
-var goRunnerWordPattern = regexp.MustCompile(`(?i)\bgo\b`)
 
 var bashExitCodePattern = regexp.MustCompile(`\[exit code: (-?[0-9]+)\]`)
 
@@ -410,6 +406,21 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 	return evidence
 }
 
+// TestRunnerSatisfiesClaim compares the runner of one passing command with
+// one requirement extracted from a claim. Requirements prefixed with ! are
+// exclusion claims such as "non-Go tests". Unknown generic runners cannot
+// satisfy an exclusion because the command's real runner cannot be determined
+// from the shell entry point alone.
+func TestRunnerSatisfiesClaim(actualRunner, requiredRunner string) bool {
+	if requiredRunner == "" {
+		return true
+	}
+	if excluded, ok := strings.CutPrefix(requiredRunner, "!"); ok {
+		return actualRunner != "generic" && actualRunner != excluded
+	}
+	return actualRunner == requiredRunner
+}
+
 // claimsSupportedBySuccessfulCommands applies the evidence side of runner
 // attribution for one invocation. Generic claims accept any recognized passing
 // test command. A claim naming a runner requires a pass from that runner: a Go
@@ -424,7 +435,7 @@ func claimsSupportedBySuccessfulCommands(claims []string, details []TestCommandE
 			supported := false
 			for _, detail := range details {
 				runner, ok := TestCommandRunner(detail.Input)
-				if ok && (required == "" || runner == required) {
+				if ok && TestRunnerSatisfiesClaim(runner, required) {
 					supported = true
 					break
 				}
@@ -454,26 +465,54 @@ func TestClaimRunners(line string) []string {
 		claimText := maskCompilationTestTargets(clause)
 		for _, match := range testClaimPattern.FindAllStringIndex(claimText, -1) {
 			if affirmativeClaimContext(claimText[:match[0]]) {
-				runners = append(runners, runnerNamedInClaim(claimText[match[0]:match[1]]))
+				requirements := runnersNamedInClaim(claimText[match[0]:match[1]])
+				if len(requirements) == 0 {
+					requirements = []string{""}
+				}
+				runners = append(runners, requirements...)
 			}
 		}
 	}
 	return runners
 }
 
-func runnerNamedInClaim(match string) string {
-	switch {
-	case pytestRunnerWordPattern.MatchString(match):
-		return "pytest"
-	case unittestRunnerWordPattern.MatchString(match):
-		return "unittest"
-	case djangoRunnerWordPattern.MatchString(match):
-		return "django"
-	case goRunnerWordPattern.MatchString(match):
-		return "go"
-	default:
-		return ""
+// runnersNamedInClaim extracts runner requirements from the small whitespace-
+// delimited subject grammar accepted by testClaimPattern. Conjunctions joined
+// by "and" produce independent requirements, while hyphenated non-<runner>
+// adjectives produce exclusion requirements. More complex English coordination
+// intentionally remains outside this recognizer rather than being guessed.
+func runnersNamedInClaim(match string) []string {
+	var runners []string
+	seen := make(map[string]bool)
+	appendRequirement := func(runner string) {
+		if !seen[runner] {
+			seen[runner] = true
+			runners = append(runners, runner)
+		}
 	}
+	for _, token := range strings.Fields(strings.ToLower(match)) {
+		// The accepted claim grammar is whitespace-delimited, so hyphenated
+		// negations remain one token and can represent exclusions precisely.
+		switch token {
+		case "pytest":
+			appendRequirement("pytest")
+		case "unittest":
+			appendRequirement("unittest")
+		case "django":
+			appendRequirement("django")
+		case "go":
+			appendRequirement("go")
+		case "non-pytest":
+			appendRequirement("!pytest")
+		case "non-unittest":
+			appendRequirement("!unittest")
+		case "non-django":
+			appendRequirement("!django")
+		case "non-go":
+			appendRequirement("!go")
+		}
+	}
+	return runners
 }
 
 // lineContainsTestClaim evaluates each independent clause separately. This

@@ -168,7 +168,7 @@ func successfulCommandSupportsRunner(command, requiredRunner string, details []c
 		if detail.Display != command {
 			continue
 		}
-		if runner, ok := codereval.TestCommandRunner(detail.Input); ok && runner == requiredRunner {
+		if runner, ok := codereval.TestCommandRunner(detail.Input); ok && codereval.TestRunnerSatisfiesClaim(runner, requiredRunner) {
 			return true
 		}
 	}
@@ -177,7 +177,7 @@ func successfulCommandSupportsRunner(command, requiredRunner string, details []c
 	// normalization; multiline legacy commands conservatively fail to support a
 	// runner-specific claim rather than guessing from a substring.
 	runner, ok := codereval.TestCommandRunner(command)
-	return ok && runner == requiredRunner
+	return ok && codereval.TestRunnerSatisfiesClaim(runner, requiredRunner)
 }
 
 // failedReruns returns the prior successful checks whose current rerun was
