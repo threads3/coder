@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,7 +148,6 @@ func TestEnsureServiceTokenRejectsGroupOrOtherAccess(t *testing.T) {
 
 func simpleServiceProvider(t *testing.T) *httptest.Server {
 	t.Helper()
-	var invocations atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
 			http.Error(w, "unexpected provider path", http.StatusNotFound)
@@ -157,7 +155,8 @@ func simpleServiceProvider(t *testing.T) *httptest.Server {
 		}
 		var req struct {
 			Messages []struct {
-				Role string `json:"role"`
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
 			} `json:"messages"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -165,9 +164,20 @@ func simpleServiceProvider(t *testing.T) *httptest.Server {
 			return
 		}
 		toolSeen := false
+		var promptText strings.Builder
 		for _, message := range req.Messages {
 			toolSeen = toolSeen || message.Role == "tool"
+			if message.Role != "user" {
+				continue
+			}
+			var text string
+			if json.Unmarshal(message.Content, &text) == nil {
+				promptText.WriteString(text)
+			} else {
+				promptText.Write(message.Content)
+			}
 		}
+		prompt := promptText.String()
 		w.Header().Set("Content-Type", "text/event-stream")
 		chunk := func(delta map[string]any, finish any) {
 			data, err := json.Marshal(map[string]any{
@@ -180,9 +190,9 @@ func simpleServiceProvider(t *testing.T) *httptest.Server {
 			}
 			fmt.Fprintf(w, "data: %s\n\n", data)
 		}
-		if !toolSeen {
+		if !toolSeen && !strings.Contains(prompt, "inspect sample.txt") {
 			command := "go test ./..."
-			if invocations.Add(1) >= 3 {
+			if strings.Contains(prompt, "CUSTOM_EVIDENCE_THREAD") {
 				command = "go test -count=1 ./..."
 			}
 			arguments, err := json.Marshal(map[string]string{"command": command})
@@ -395,6 +405,7 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 		SuccessfulCommandDetails []struct {
 			Input string `json:"input"`
 		} `json:"successful_command_details"`
+		ThreadCursors map[string]int64 `json:"thread_cursors"`
 	}
 	if err := json.Unmarshal(evidence, &artifact); err != nil || artifact.Version != 1 {
 		t.Fatalf("unexpected evidence artifact %s (%v)", evidence, err)
@@ -417,7 +428,7 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 		t.Fatalf("create custom thread %d: %s", code, body)
 	}
 	customRunPath := "/v1/threads/" + url.PathEscape(customThread) + "/runs"
-	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+customRunPath, "control-token", map[string]any{"agent": issueIntake.TaskID, "prompt": "run unrelated tests"})
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+customRunPath, "control-token", map[string]any{"agent": issueIntake.TaskID, "prompt": "CUSTOM_EVIDENCE_THREAD run tests"})
 	if code != http.StatusOK {
 		t.Fatalf("custom thread run %d: %s", code, body)
 	}
@@ -433,7 +444,10 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 func waitServiceRun(t *testing.T, client *http.Client, baseURL, token, thread, runID string) {
 	t.Helper()
 	runURL := baseURL + "/v1/threads/" + url.PathEscape(thread) + "/runs/" + runID
-	deadline := time.Now().Add(10 * time.Second)
+	// The offline fixture executes a real `go test` inside each disposable
+	// worktree. Cold CI build caches can make that first compilation cross the
+	// ordinary sub-second service boundary even though the worker is healthy.
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		code, body := serviceControlRequest(t, client, "GET", runURL, token, nil)
 		if code != http.StatusOK {
