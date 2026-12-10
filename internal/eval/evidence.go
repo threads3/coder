@@ -651,15 +651,15 @@ func outputFilterArgs(args []shellArg) bool {
 // prevents empty label selections, argparse help output, and diagnostic modes
 // from being represented as successful test execution. Go reports an empty
 // -run filter as a warning but still exits zero, so that explicit empty-run
-// marker invalidates the evidence unless verbose output also proves that at
-// least one test in the same invocation passed.
+// marker invalidates the evidence unless verbose or JSON output also proves
+// that at least one test in the same invocation passed.
 func runnerOutputProvesTests(runner testRunnerKind, output string) bool {
 	switch runner {
 	case testRunnerGeneric:
 		return true
 	case testRunnerGo:
 		if strings.Contains(output, "testing: warning: no tests to run") || strings.Contains(output, "[no tests to run]") {
-			return goVerbosePassPattern.MatchString(output)
+			return goOutputHasPassedTest(output)
 		}
 		return true
 	}
@@ -682,6 +682,32 @@ func runnerOutputProvesTests(runner testRunnerKind, output string) bool {
 	ok := djangoTestsOKPattern.FindStringIndex(tail)
 	failed := djangoTestsFailedPattern.FindStringIndex(tail)
 	return ok != nil && (failed == nil || ok[0] < failed[0])
+}
+
+// goOutputHasPassedTest recognizes positive per-test evidence in both Go
+// output dialects. Plain verbose mode prints indented --- PASS lines, while
+// `go test -json` emits one JSON event per line with a nonempty Test field on
+// the pass event. Package-level pass events are deliberately insufficient:
+// they do not prove that any test function ran when another package in the
+// same invocation printed an empty-run warning.
+func goOutputHasPassedTest(output string) bool {
+	if goVerbosePassPattern.MatchString(output) {
+		return true
+	}
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var event struct {
+			Action string `json:"Action"`
+			Test   string `json:"Test"`
+		}
+		if err := json.Unmarshal([]byte(line), &event); err == nil && event.Action == "pass" && event.Test != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // terminalSimpleCall finds the simple command that determines a statement's
