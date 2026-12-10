@@ -231,6 +231,53 @@ func TestExtractPatchRejectsUnrepresentableSubmoduleEdits(t *testing.T) {
 	}
 }
 
+func TestExtractPatchAllowsSubmoduleReplacement(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	runPatchGitTest(t, root, "init", "-q", child)
+	if err := os.WriteFile(filepath.Join(child, "sample.txt"), []byte("child\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, child, "add", "sample.txt")
+	runPatchGitTest(t, child, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "child")
+
+	source, _ := createPatchSourceRepo(t)
+	runPatchGitTest(t, source, "-c", "protocol.file.allow=always", "submodule", "add", "-q", child, "deps/child")
+	runPatchGitTest(t, source, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "add submodule")
+	base := strings.TrimSpace(runPatchGitTest(t, source, "rev-parse", "HEAD"))
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	runPatchGitTest(t, "", "clone", "--no-hardlinks", "--", source, checkout)
+	runPatchGitTest(t, checkout, "checkout", "--detach", base)
+	runPatchGitTest(t, checkout, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "deps/child")
+
+	// Replacing a submodule with ordinary source is representable: the patch
+	// removes the gitlink and adds the replacement files. The leftover nested
+	// .git directory is not part of that logical replacement, so remove the
+	// whole checkout before creating ordinary files, then stage the type change.
+	if err := os.RemoveAll(filepath.Join(checkout, "deps", "child")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(checkout, "deps", "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "deps", "child", "replacement.py"), []byte("replacement\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, checkout, "rm", "-q", "--cached", "-r", "deps/child")
+	runPatchGitTest(t, checkout, "add", "deps/child/replacement.py")
+
+	patch, files, _, err := ExtractPatch(t.Context(), checkout, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(patch, "deleted file mode 160000") || !strings.Contains(patch, "replacement.py") {
+		t.Fatalf("submodule replacement missing from patch:\n%s", patch)
+	}
+	if len(files) == 0 {
+		t.Fatal("submodule replacement produced an empty file list")
+	}
+}
+
 func TestExtractPatchRejectsNewEmbeddedGitlink(t *testing.T) {
 	source, base := createPatchSourceRepo(t)
 	checkout := filepath.Join(t.TempDir(), "checkout")

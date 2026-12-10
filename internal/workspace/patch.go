@@ -65,7 +65,15 @@ type headGitlink struct {
 // every clean checkout. Failing extraction is deliberately safer than emitting
 // a plausible-looking patch that silently omits part of the fix.
 func unsupportedSubmoduleEdits(ctx context.Context, dir, index string) ([]string, error) {
-	unsupported, err := unsupportedSubmoduleEditsIn(ctx, dir, "")
+	current, err := indexGitlinks(ctx, dir, index)
+	if err != nil {
+		return nil, err
+	}
+	active := map[string]bool{}
+	for _, link := range current {
+		active[link.Path] = true
+	}
+	unsupported, err := unsupportedSubmoduleEditsIn(ctx, dir, "", active)
 	if err != nil {
 		return nil, err
 	}
@@ -84,10 +92,6 @@ func unsupportedSubmoduleEdits(ctx context.Context, dir, index string) ([]string
 	for _, link := range links {
 		head[link.Path] = true
 	}
-	current, err := indexGitlinks(ctx, dir, index)
-	if err != nil {
-		return nil, err
-	}
 	for _, link := range current {
 		if !head[link.Path] {
 			unsupported = append(unsupported, link.Path+" (new submodule gitlink cannot be transported)")
@@ -96,7 +100,7 @@ func unsupportedSubmoduleEdits(ctx context.Context, dir, index string) ([]string
 	return unsupported, nil
 }
 
-func unsupportedSubmoduleEditsIn(ctx context.Context, dir, prefix string) ([]string, error) {
+func unsupportedSubmoduleEditsIn(ctx context.Context, dir, prefix string, active map[string]bool) ([]string, error) {
 	links, err := headGitlinks(ctx, dir)
 	if err != nil {
 		return nil, err
@@ -110,6 +114,13 @@ func unsupportedSubmoduleEditsIn(ctx context.Context, dir, prefix string) ([]str
 		}
 	}
 	for _, link := range links {
+		// A gitlink absent from the ephemeral index has already been removed or
+		// replaced. That type change is itself representable in the superproject
+		// patch, so any leftover initialized checkout is just worktree residue and
+		// must not turn a valid replacement into an export error.
+		if active != nil && !active[link.Path] {
+			continue
+		}
 		local, err := filepath.Localize(link.Path)
 		if err != nil {
 			return nil, fmt.Errorf("invalid submodule path %q: %w", link.Path, err)
@@ -125,20 +136,17 @@ func unsupportedSubmoduleEditsIn(ctx context.Context, dir, prefix string) ([]str
 			}
 			return nil, statErr
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			add(fullPath, "submodule path was replaced by a symlink")
+		if !info.IsDir() {
+			// A regular file or symlink at the gitlink path is a replacement, not
+			// submodule content. Ordinary type-change diff entries represent it.
 			continue
 		}
 		if _, err := os.Lstat(filepath.Join(subdir, ".git")); err != nil {
 			if os.IsNotExist(err) {
-				entries, readErr := os.ReadDir(subdir)
-				if readErr == nil && len(entries) == 0 {
-					continue
-				}
-				if readErr != nil && !os.IsNotExist(readErr) {
-					return nil, readErr
-				}
-				add(fullPath, "submodule path is occupied but not initialized")
+				// A directory without nested Git metadata is ordinary replacement
+				// content (or a never-initialized empty submodule). Its files are
+				// captured by normal untracked-file handling, so nothing here is
+				// inherently unrepresentable.
 				continue
 			}
 			return nil, err
@@ -157,7 +165,7 @@ func unsupportedSubmoduleEditsIn(ctx context.Context, dir, prefix string) ([]str
 		if status != "" {
 			add(fullPath, "submodule worktree contains uncommitted edits")
 		}
-		nested, err := unsupportedSubmoduleEditsIn(ctx, subdir, fullPath)
+		nested, err := unsupportedSubmoduleEditsIn(ctx, subdir, fullPath, nil)
 		if err != nil {
 			return nil, err
 		}
