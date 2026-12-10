@@ -58,6 +58,14 @@ type Workspace struct {
 	IssueRepository string `json:"issue_repository,omitempty"`
 	IssueNumber     int    `json:"issue_number,omitempty"`
 	IssueTitle      string `json:"issue_title,omitempty"`
+	// Publication metadata is written only after the operator explicitly runs
+	// task publish. It makes retries idempotent and leaves a durable audit trail
+	// without storing any credential. PublishedCommit is the exact commit whose
+	// tree was materialized from the reviewed patch artifact.
+	PublishedURL    string    `json:"published_url,omitempty"`
+	PublishedBranch string    `json:"published_branch,omitempty"`
+	PublishedCommit string    `json:"published_commit,omitempty"`
+	PublishedAt     time.Time `json:"published_at,omitempty"`
 }
 
 func StateDir() (string, error) {
