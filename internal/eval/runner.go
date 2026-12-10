@@ -1,7 +1,9 @@
 package eval
 
 import (
+	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/threads3/coder/internal/t3"
 	t3model "github.com/threads3/threads3/model"
+	"github.com/threads3/threads3/model/catalog"
 	"github.com/threads3/threads3/schema"
 )
 
@@ -336,7 +339,7 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 
 	cfg := t3.Config{
 		Workdir:          workspace,
-		ConfigDir:        filepath.Join(caseDir, "threads3"),
+		ConfigDir:        evalConfigDir(caseDir, opt.RunID),
 		Model:            opt.Model,
 		ApprovalMode:     opt.ApprovalMode,
 		Budget:           opt.Budget,
@@ -361,7 +364,7 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	// not disappear exactly on the unusual runs where it is most needed.
 	report.FinalText = result.Text
 	report.Usage = result.Usage
-	report.CostUSD, report.CostKnown = estimateCost(opt.Model, result.Usage)
+	report.CostUSD, report.CostKnown = estimateCaseCost(opt.Model, cfg.ConfigDir, result.Usage)
 	report.TestEvidence = AnalyzeTestEvidence(result.ToolCalls, result.Text)
 
 	// Operator cancellation must stop model work, but it must not discard the
@@ -574,6 +577,20 @@ func defaultRunID() string {
 	return "eval-" + now.Format("20060102-150405") + "-" + strconv.FormatInt(now.UnixNano(), 36)
 }
 
+// evalConfigDir scopes durable agent state to the benchmark run identity
+// rather than only to the case directory. Output directories are operator
+// artifacts and may be reused for comparisons; without this boundary a second
+// run would inherit the first run's threads3 session logs, resume the wrong
+// conversation, and contaminate mixed-model cost attribution. The keyed
+// digest keeps the directory stable across process restarts of the same
+// logical run while making arbitrary user-supplied run IDs safe as one path
+// segment. The full digest would be needlessly long for logs, so the first
+// eight bytes provide a collision-resistant filesystem namespace here.
+func evalConfigDir(caseDir, runID string) string {
+	digest := sha256.Sum256([]byte(runID))
+	return filepath.Join(caseDir, "threads3", fmt.Sprintf("run-%x", digest[:8]))
+}
+
 func issuePrompt(c Case, sandboxNetwork bool) string {
 	verification := "Run relevant verification when the checkout environment supports it. If dependencies or the environment are missing, say that verification was blocked or not run."
 	if sandboxNetwork {
@@ -603,13 +620,150 @@ Issue statement:
 }
 
 func combineUsage(first, second *schema.Usage) *schema.Usage {
-	if first == nil && second == nil {
-		return nil
+	// The framework returns a nil usage snapshot for a control segment that
+	// reached its next durable boundary entirely through memoized replay: no
+	// billable model call executed in that process invocation. That is different
+	// from a model call whose provider omitted usage, which is represented by a
+	// non-nil Usage with Known=false. Usage.Add(nil) means the latter, so using
+	// it for replay-only segments would incorrectly poison every otherwise
+	// complete recovery/turn-limit total as unknown cost.
+	if first == nil {
+		return copyUsage(second)
+	}
+	if second == nil {
+		return copyUsage(first)
 	}
 	out := &schema.Usage{Known: true}
 	out.Add(first)
 	out.Add(second)
 	return out
+}
+
+func copyUsage(usage *schema.Usage) *schema.Usage {
+	if usage == nil {
+		return nil
+	}
+	out := *usage
+	return &out
+}
+
+// estimateCaseCost prices cumulative usage only when the durable session log
+// proves that every attributable assistant message came from the primary model.
+// agent.Result.Usage intentionally has no per-model breakdown. If a failover
+// backup served even one request, the aggregate cannot be priced exactly at the
+// primary's rate card; unknown is the only honest case-level answer without
+// reconstructing per-call usage.
+func estimateCaseCost(primarySpec, configDir string, usage *schema.Usage) (float64, bool) {
+	cost, known := estimateCost(primarySpec, usage)
+	if !known {
+		return 0, false
+	}
+	mixed, err := sessionLogHasNonprimaryModel(configDir, primarySpec)
+	if err != nil || mixed {
+		return 0, false
+	}
+	return cost, true
+}
+
+type sessionLogEntryEnvelope struct {
+	Type string          `json:"type"`
+	Data json.RawMessage `json:"data"`
+}
+
+type sessionLogMessageAttribution struct {
+	Role     string `json:"role"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+}
+
+// sessionLogHasNonprimaryModel scans the exact-once conversation entries in
+// coder's threads3 session store for assistant-message model attribution. The
+// router's failover wrapper preserves the concrete provider/model on completed
+// messages, so this check does not depend on streaming UI events. Missing log
+// files are not mixed evidence by themselves: offline unit tests often use
+// adapter seams that never create this directory layout.
+func sessionLogHasNonprimaryModel(configDir, primarySpec string) (bool, error) {
+	primaryProvider, primaryModel, found := strings.Cut(primarySpec, ":")
+	if !found {
+		primaryProvider, primaryModel = "", primarySpec
+	}
+	// Walk the session store instead of expanding a glob built from the output
+	// path. Glob metacharacters are legal in ordinary directory names (including
+	// an unmatched '['), while WalkDir treats every path component as data.
+	root := filepath.Join(configDir, "sessions")
+	var paths []string
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && entry.Name() == "session.v2.jsonl" {
+			paths = append(paths, path)
+		}
+		return nil
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, path := range paths {
+		mixed, err := sessionLogFileHasNonprimaryModel(path, primaryProvider, primaryModel)
+		if err != nil || mixed {
+			return mixed, err
+		}
+	}
+	return false, nil
+}
+
+func sessionLogFileHasNonprimaryModel(path, primaryProvider, primaryModel string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	// Session entries can contain a large system prompt or tool transcript. The
+	// attribution fields are tiny, but the scanner must still be able to skip
+	// those lines in order to reach later assistant messages.
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var entries []sessionLogEntryEnvelope
+		if line[0] == '[' {
+			if err := json.Unmarshal(line, &entries); err != nil {
+				return false, fmt.Errorf("decode session log %s: %w", path, err)
+			}
+		} else {
+			var entry sessionLogEntryEnvelope
+			if err := json.Unmarshal(line, &entry); err != nil {
+				return false, fmt.Errorf("decode session log %s: %w", path, err)
+			}
+			entries = []sessionLogEntryEnvelope{entry}
+		}
+		for _, entry := range entries {
+			if entry.Type != "message" {
+				continue
+			}
+			var message sessionLogMessageAttribution
+			if err := json.Unmarshal(entry.Data, &message); err != nil {
+				return false, fmt.Errorf("decode session message %s: %w", path, err)
+			}
+			if message.Role != "assistant" || message.Provider == "" || message.Model == "" {
+				continue
+			}
+			if !sameCostModelAttribution(primaryProvider, primaryModel, message.Provider, message.Model) {
+				return true, nil
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return false, fmt.Errorf("scan session log %s: %w", path, err)
+	}
+	return false, nil
 }
 
 // estimateCost turns provider token usage into an API-price estimate. Unknown
@@ -619,15 +773,110 @@ func estimateCost(spec string, usage *schema.Usage) (float64, bool) {
 	if usage == nil || !usage.Known {
 		return 0, false
 	}
-	provider, name, ok := strings.Cut(spec, ":")
+	// Eval cost evidence must use the same provider-qualified catalog as the
+	// runtime budget and TUI cost surfaces. The older DefaultPricing table is
+	// only a broad fallback and can be materially wrong for prompt-cache prices;
+	// for example DeepSeek cache reads are priced far below its generic rate.
+	entry, ok := catalog.DefaultCatalog().Lookup(spec)
 	if !ok {
+		if alias, isAlias := openAIDatedDeploymentAlias(spec); isAlias {
+			entry, ok = catalog.DefaultCatalog().Lookup(alias)
+			if ok {
+				spec = alias
+			}
+		}
+	}
+	if !ok {
+		// The catalog is the preferred source, but provider preset aliases can be
+		// older than the generated catalog IDs (notably anthropic:claude-sonnet-4-5).
+		// The broad fallback table is less precise than a catalog hit, yet it is
+		// still the best available estimate for those aliases. Keep it behind the
+		// catalog so provider-qualified cache prices such as DeepSeek's remain exact.
+		providerName, modelName, found := strings.Cut(spec, ":")
+		if !found {
+			providerName, modelName = "", spec
+		}
+		pricing, ok := t3model.DefaultPricing().Lookup(t3model.Info{Provider: providerName, Model: modelName})
+		if !ok || len(pricing.Tiers) != 0 {
+			return 0, false
+		}
+		return pricing.Cost(*usage)
+	}
+	if len(entry.Price.Tiers) != 0 && !cumulativeUsageCertainlyBaseTier(*usage, entry.Price.Tiers) {
+		// Catalog tiers are defined per request, while agent.Result.Usage is a
+		// cumulative invocation total. The same total can legitimately represent
+		// one large request or several smaller requests in different tiers, so a
+		// single exact dollar figure is unknowable at this aggregation level.
+		// Report unknown rather than applying the crossed tier to every token.
 		return 0, false
 	}
-	pricing, ok := t3model.DefaultPricing().Lookup(t3model.Info{Provider: provider, Model: name})
-	if !ok {
-		return 0, false
+	return entry.Cost(*usage)
+}
+
+// sameCostModelAttribution compares concrete message attribution with the
+// requested primary. OpenAI's dated deployment spelling is an alias only in
+// one direction: an undated primary may be served by a dated deployment of
+// that same model, while two different dated snapshots remain distinct pinned
+// models and must not hide failover merely because they share a family prefix.
+func sameCostModelAttribution(primaryProvider, primaryModel, messageProvider, messageModel string) bool {
+	primarySpec := primaryProvider + ":" + primaryModel
+	messageSpec := messageProvider + ":" + messageModel
+	if strings.EqualFold(primarySpec, messageSpec) {
+		return true
 	}
-	return pricing.Cost(*usage)
+	if _, primaryIsDated := openAIDatedDeploymentAlias(primarySpec); primaryIsDated {
+		return false
+	}
+	messageAlias, messageIsDated := openAIDatedDeploymentAlias(messageSpec)
+	return messageIsDated && strings.EqualFold(messageAlias, primarySpec)
+}
+
+// openAIDatedDeploymentAlias maps OpenAI's dated deployment IDs such as
+// gpt-5-nano-2025-08-07 to the undated catalog model. The dated ID is a
+// deployment snapshot of the same model family, so for cost estimation it is a
+// much closer alias than the broad provider glob that would otherwise match.
+// Catalog lookup still tries the exact spelling first; this helper only supplies
+// a fallback candidate when the exact dated ID is absent.
+func openAIDatedDeploymentAlias(spec string) (string, bool) {
+	providerName, modelName, found := strings.Cut(spec, ":")
+	if !found || providerName != "openai" || len(modelName) < len("m-2006-01-02") {
+		return "", false
+	}
+	dateStart := len(modelName) - len("2006-01-02")
+	if modelName[dateStart-1] != '-' {
+		return "", false
+	}
+	date := modelName[dateStart:]
+	for i, r := range date {
+		if i == 4 || i == 7 {
+			if r != '-' {
+				return "", false
+			}
+			continue
+		}
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	return providerName + ":" + modelName[:dateStart-1], true
+}
+
+// cumulativeUsageCertainlyBaseTier reports whether a cumulative input total is
+// low enough to prove that every constituent request stayed in the base pricing
+// tier. Pricing counts uncached and cached input toward the same request-size
+// threshold; summing them is conservative because no individual request can
+// have had more input than the invocation total.
+func cumulativeUsageCertainlyBaseTier(usage schema.Usage, tiers []t3model.PricingTier) bool {
+	if len(tiers) == 0 {
+		return true
+	}
+	threshold := tiers[0].AboveInputTokens
+	for _, tier := range tiers[1:] {
+		if tier.AboveInputTokens < threshold {
+			threshold = tier.AboveInputTokens
+		}
+	}
+	return usage.InputTokens+usage.CacheReadTokens+usage.CacheWriteTokens <= threshold
 }
 
 // writePredictions emits one JSONL row for every selected case, including an

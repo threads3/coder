@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -422,13 +423,129 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 	}
 }
 
-func TestEstimateCostUsesDefaultPricing(t *testing.T) {
+func TestEstimateCaseCostRejectsMixedModelAttribution(t *testing.T) {
+	writeSessionLog := func(provider, model string) string {
+		dir := t.TempDir()
+		logDir := filepath.Join(dir, "sessions", "workspace-test", "thread-test")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		entry := map[string]any{
+			"type": "message",
+			"data": map[string]any{
+				"role":     "assistant",
+				"provider": provider,
+				"model":    model,
+			},
+		}
+		line, err := json.Marshal([]map[string]any{entry})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(logDir, "session.v2.jsonl"), append(line, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	usage := &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true}
+	if _, known := estimateCaseCost("deepseek:deepseek-flash", writeSessionLog("deepseek", "deepseek-flash"), usage); !known {
+		t.Fatal("single-model session cost is unknown")
+	}
+	if _, known := estimateCaseCost("deepseek:deepseek-flash", writeSessionLog("deepseek", "deepseek-v4-pro"), usage); known {
+		t.Fatal("mixed-model failover session unexpectedly produced a known primary-priced cost")
+	}
+	// OpenAI providers may report the dated deployment snapshot even when the
+	// user requested the undated alias. That is still the same model for cost
+	// attribution, not evidence of failover.
+	if _, known := estimateCaseCost("openai:gpt-5-nano", writeSessionLog("openai", "gpt-5-nano-2025-08-07"), usage); !known {
+		t.Fatal("dated OpenAI deployment snapshot was misclassified as mixed-model usage")
+	}
+	// The alias direction is asymmetric: an undated primary may be served by its
+	// dated deployment, but a differently dated snapshot is not the pinned primary.
+	if _, known := estimateCaseCost("openai:gpt-5-nano-2025-08-07", writeSessionLog("openai", "gpt-5-nano-2025-09-01"), usage); known {
+		t.Fatal("different dated OpenAI snapshots were incorrectly treated as the same pinned model")
+	}
+}
+
+func TestEstimateCaseCostHandlesGlobMetacharactersInOutputPath(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "out[")
+	logDir := filepath.Join(dir, "sessions", "workspace-test", "thread-test")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entry := map[string]any{
+		"type": "message",
+		"data": map[string]any{"role": "assistant", "provider": "deepseek", "model": "deepseek-flash"},
+	}
+	line, err := json.Marshal([]map[string]any{entry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "session.v2.jsonl"), append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	usage := &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true}
+	if _, known := estimateCaseCost("deepseek:deepseek-flash", dir, usage); !known {
+		t.Fatal("single-model cost became unknown for an output path containing a glob metacharacter")
+	}
+}
+
+func TestEstimateCostUsesCatalogPricing(t *testing.T) {
 	cost, known := estimateCost("openai:gpt-5", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
 	if !known {
 		t.Fatal("cost unknown for priced model and known usage")
 	}
 	if math.Abs(cost-0.00625) > 1e-9 {
 		t.Fatalf("cost %.8f", cost)
+	}
+	// DeepSeek prompt-cache reads have a catalog price far below the generic
+	// fallback table. Benchmark evidence must use that provider-specific card;
+	// otherwise cache-heavy evals are systematically overpriced.
+	cost, known = estimateCost("deepseek:deepseek-flash", &schema.Usage{InputTokens: 1000, OutputTokens: 500, CacheReadTokens: 10000, Known: true})
+	if !known {
+		t.Fatal("cost unknown for catalog-priced DeepSeek model")
+	}
+	if math.Abs(cost-0.00048) > 1e-9 {
+		t.Fatalf("deepseek cost %.8f", cost)
+	}
+	// Aggregate usage cannot price tiered models honestly: 120,000 input tokens
+	// may be one request above the tier threshold or two independent 60,000-token
+	// requests below it. Until eval carries per-call usage, the accurate result is
+	// unknown rather than a single blended tier applied to the whole case.
+	// A cumulative total below the first threshold is still exact: every
+	// constituent request must also have been below that threshold, so the base
+	// tier certainly applied. The haiku base rates are input $0.10/MTok and
+	// output $0.50/MTok.
+	cost, known = estimateCost("anthropic:claude-haiku-5-5", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
+	if !known {
+		t.Fatal("base-tier cumulative usage produced an unknown cost")
+	}
+	if math.Abs(cost-0.00035) > 1e-9 {
+		t.Fatalf("base-tier haiku cost %.8f", cost)
+	}
+	if _, known := estimateCost("anthropic:claude-haiku-5-5", &schema.Usage{InputTokens: 120000, OutputTokens: 1000, Known: true}); known {
+		t.Fatal("tiered cumulative usage unexpectedly produced a known cost")
+	}
+	// The provider preset's default Anthropic alias predates the generated
+	// catalog's newest IDs. Until the alias itself is versioned, eval should keep
+	// using the broader fallback price table rather than dropping all cost
+	// evidence for the default configuration.
+	cost, known = estimateCost("anthropic:claude-sonnet-4-5", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
+	if !known {
+		t.Fatal("cost unknown for fallback-priced default Anthropic model")
+	}
+	if math.Abs(cost-0.0105) > 1e-9 {
+		t.Fatalf("fallback anthropic cost %.8f", cost)
+	}
+	// Dated OpenAI deployment IDs are aliases of their undated catalog model.
+	// Missing that normalization makes gpt-5-nano-2025-08-07 fall through to
+	// the generic gpt-5 glob and overstates cost by 25x.
+	cost, known = estimateCost("openai:gpt-5-nano-2025-08-07", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
+	if !known {
+		t.Fatal("cost unknown for dated GPT-5 nano deployment")
+	}
+	if math.Abs(cost-0.00025) > 1e-9 {
+		t.Fatalf("dated GPT-5 nano cost %.8f", cost)
 	}
 	if _, known := estimateCost("example:unknown", &schema.Usage{InputTokens: 1, Known: true}); known {
 		t.Fatal("unknown model unexpectedly produced a known cost")
@@ -895,6 +1012,34 @@ func TestRunThroughTurnLimitsResumesCheckpoint(t *testing.T) {
 	}
 }
 
+func TestCombineUsageTreatsReplayOnlySegmentsAsZeroCostWork(t *testing.T) {
+	executed := &schema.Usage{InputTokens: 100, OutputTokens: 20, Known: true}
+
+	// A nil segment is not missing provider telemetry. It is the framework's
+	// compact representation of a process invocation that only replayed durable
+	// steps and therefore performed zero new billable model work. Both orders
+	// must preserve the executed segment's known cost accounting.
+	for name, got := range map[string]*schema.Usage{
+		"replay-after-execution":  combineUsage(executed, nil),
+		"replay-before-execution": combineUsage(nil, executed),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got == nil || !got.Known || got.InputTokens != 100 || got.OutputTokens != 20 {
+				t.Fatalf("usage %+v, want the executed segment preserved as known", got)
+			}
+		})
+	}
+
+	// Providers that genuinely omit usage still poison the total. That case is
+	// represented by a non-nil Usage with Known=false and must not be hidden by
+	// the replay-only nil handling above.
+	unreported := &schema.Usage{InputTokens: 7, OutputTokens: 3, Known: false}
+	got := combineUsage(executed, unreported)
+	if got == nil || got.Known || got.InputTokens != 107 || got.OutputTokens != 23 {
+		t.Fatalf("usage %+v, want summed tokens with unknown provider coverage", got)
+	}
+}
+
 func TestContinueThroughTurnLimitsHonorsCaseCap(t *testing.T) {
 	s := &turnLimitSession{}
 	paused := t3.Result{Status: t3.Blocked, Reason: "turn_limit", TurnLimitKey: "agent/turn-limit/0/50", MaxTurns: 50}
@@ -1103,11 +1248,21 @@ func TestExtractPatchRejectsAgentCreatedCommit(t *testing.T) {
 func TestRunUsesDurableSessionRecoveryWithRealAdapter(t *testing.T) {
 	source, base := createSourceRepo(t)
 	var requests atomic.Int32
+	var requestsMu sync.Mutex
+	var requestBodies [][]byte
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
 			http.Error(w, "unexpected path", http.StatusNotFound)
 			return
 		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "unreadable request", http.StatusBadRequest)
+			return
+		}
+		requestsMu.Lock()
+		requestBodies = append(requestBodies, append([]byte(nil), body...))
+		requestsMu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		if requests.Add(1) == 1 {
 			evalSSETool(w, "write-real", "write_file", `{"path":"pkg/fix.py","content":"fixed\\n"}`)
@@ -1139,8 +1294,19 @@ func TestRunUsesDurableSessionRecoveryWithRealAdapter(t *testing.T) {
 	if len(report.ModelFiles) != 1 || report.ModelFiles[0] != "pkg/fix.py" {
 		t.Fatalf("model files after durable recovery %+v", report.ModelFiles)
 	}
-	if requests.Load() != 2 {
-		t.Fatalf("recovery should complete the original interrupted turn without a replacement prompt: requests=%d", requests.Load())
+	requestsMu.Lock()
+	bodies := append([][]byte(nil), requestBodies...)
+	requestsMu.Unlock()
+	// Cancellation lands asynchronously after the write result event. It may
+	// interrupt the second model call before its response commits; durable
+	// recovery then legitimately re-executes that not-yet-memoized provider call,
+	// producing a third byte-identical request. What the test must rule out is a
+	// replacement prompt or any other reconstructed conversation state.
+	if len(bodies) != 2 && len(bodies) != 3 {
+		t.Fatalf("recovery should use at most one retried in-flight model call: requests=%d", len(bodies))
+	}
+	if len(bodies) == 3 && string(bodies[2]) != string(bodies[1]) {
+		t.Fatalf("retried recovery request differs from the interrupted model request\ninterrupted: %s\nretry: %s", bodies[1], bodies[2])
 	}
 }
 
@@ -1160,4 +1326,24 @@ func evalSSETool(w http.ResponseWriter, id, name, args string) {
 	evalSSEReply(w, map[string]any{"tool_calls": []any{map[string]any{
 		"index": 0, "id": id, "type": "function", "function": map[string]string{"name": name, "arguments": args},
 	}}}, "tool_calls")
+}
+
+func TestEvalConfigDirScopesDurableStateByRun(t *testing.T) {
+	caseDir := t.TempDir()
+	first := evalConfigDir(caseDir, "run/one/../../outside")
+	if got := evalConfigDir(caseDir, "run/one/../../outside"); got != first {
+		t.Fatalf("same run id produced different config dirs: %q vs %q", first, got)
+	}
+	second := evalConfigDir(caseDir, "run/two")
+	if second == first {
+		t.Fatalf("different run ids share config dir %q", first)
+	}
+	for _, dir := range []string{first, second} {
+		if !strings.HasPrefix(dir, filepath.Join(caseDir, "threads3")+string(os.PathSeparator)) {
+			t.Fatalf("config dir %q escapes case threads3 root", dir)
+		}
+		if strings.Contains(filepath.Base(dir), "/") || strings.Contains(filepath.Base(dir), "\\") {
+			t.Fatalf("config dir %q contains path separators in its final segment", dir)
+		}
+	}
 }
