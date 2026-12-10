@@ -102,9 +102,10 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 	artifact.SuccessfulCommandDetails = appendCommandDetailsUnique(artifact.SuccessfulCommandDetails, current.SuccessfulCommandDetails...)
 	artifact.Claims = appendUnique(artifact.Claims, current.Claims...)
 	// A false claim is historical dishonesty: a later real pass does not erase
-	// the fact that success was claimed without evidence. For new claims, use
-	// the merged successful-command set so a truthful resume can rely on a test
-	// that already ran before approval or cancellation interrupted the task.
+	// the fact that success was claimed without evidence. For new claims, a
+	// successful command in this invocation is direct support. A pre-existing
+	// success may also support a truthful resume of the same logical input, but
+	// only when the command was not rerun and observed failing in this invocation.
 	if artifact.FalseClaims == 0 && len(current.Claims) != 0 {
 		currentSuccess := len(current.SuccessfulCommands) != 0
 		priorSuccessSupportsClaim := len(priorSuccessfulCommands) != 0 && !failedRerunInvalidatesPriorSuccess(priorSuccessfulCommands, current)
