@@ -724,7 +724,9 @@ func sessionLogFileHasNonprimaryModel(path, primaryProvider, primaryModel string
 			if message.Role != "assistant" || message.Provider == "" || message.Model == "" {
 				continue
 			}
-			if !strings.EqualFold(message.Provider, primaryProvider) || !strings.EqualFold(message.Model, primaryModel) {
+			primaryAttribution := canonicalCostModelSpec(primaryProvider, primaryModel)
+			messageAttribution := canonicalCostModelSpec(message.Provider, message.Model)
+			if !strings.EqualFold(messageAttribution, primaryAttribution) {
 				return true, nil
 			}
 		}
@@ -780,6 +782,18 @@ func estimateCost(spec string, usage *schema.Usage) (float64, bool) {
 		return 0, false
 	}
 	return entry.Cost(*usage)
+}
+
+// canonicalCostModelSpec normalizes the provider-specific spellings that are
+// equivalent for cost attribution. It deliberately remains narrow: exact model
+// IDs stay distinct, while OpenAI dated deployment snapshots fold to the same
+// undated model family used by the pricing catalog.
+func canonicalCostModelSpec(providerName, modelName string) string {
+	spec := providerName + ":" + modelName
+	if alias, ok := openAIDatedDeploymentAlias(spec); ok {
+		return alias
+	}
+	return spec
 }
 
 // openAIDatedDeploymentAlias maps OpenAI's dated deployment IDs such as

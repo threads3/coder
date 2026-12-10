@@ -424,7 +424,7 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 }
 
 func TestEstimateCaseCostRejectsMixedModelAttribution(t *testing.T) {
-	writeSessionLog := func(model string) string {
+	writeSessionLog := func(provider, model string) string {
 		dir := t.TempDir()
 		logDir := filepath.Join(dir, "sessions", "workspace-test", "thread-test")
 		if err := os.MkdirAll(logDir, 0o755); err != nil {
@@ -434,7 +434,7 @@ func TestEstimateCaseCostRejectsMixedModelAttribution(t *testing.T) {
 			"type": "message",
 			"data": map[string]any{
 				"role":     "assistant",
-				"provider": "deepseek",
+				"provider": provider,
 				"model":    model,
 			},
 		}
@@ -448,11 +448,17 @@ func TestEstimateCaseCostRejectsMixedModelAttribution(t *testing.T) {
 		return dir
 	}
 	usage := &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true}
-	if _, known := estimateCaseCost("deepseek:deepseek-flash", writeSessionLog("deepseek-flash"), usage); !known {
+	if _, known := estimateCaseCost("deepseek:deepseek-flash", writeSessionLog("deepseek", "deepseek-flash"), usage); !known {
 		t.Fatal("single-model session cost is unknown")
 	}
-	if _, known := estimateCaseCost("deepseek:deepseek-flash", writeSessionLog("deepseek-v4-pro"), usage); known {
+	if _, known := estimateCaseCost("deepseek:deepseek-flash", writeSessionLog("deepseek", "deepseek-v4-pro"), usage); known {
 		t.Fatal("mixed-model failover session unexpectedly produced a known primary-priced cost")
+	}
+	// OpenAI providers may report the dated deployment snapshot even when the
+	// user requested the undated alias. That is still the same model for cost
+	// attribution, not evidence of failover.
+	if _, known := estimateCaseCost("openai:gpt-5-nano", writeSessionLog("openai", "gpt-5-nano-2025-08-07"), usage); !known {
+		t.Fatal("dated OpenAI deployment snapshot was misclassified as mixed-model usage")
 	}
 }
 
