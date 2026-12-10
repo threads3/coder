@@ -200,22 +200,35 @@ func TestSafetyInstallHidesCredentialPathsFromShellSandbox(t *testing.T) {
 
 func TestSensitiveFileRulesTreatWorkspaceNameAsLiteral(t *testing.T) {
 	base := t.TempDir()
-	workdir := filepath.Join(base, "repo[x]")
-	if err := os.Mkdir(workdir, 0o755); err != nil {
-		t.Fatal(err)
+	// Workspace names are attacker-controlled input to glob permission rules in
+	// the sense that a repository may be cloned into any directory. Both glob
+	// metacharacters and Unix backslashes must therefore remain literal when the
+	// rule reaches file-tool matching and shell sandbox compilation.
+	cases := []struct{ name, thread string }{
+		{"repo[x]", "safety-glob-workdir-brackets"},
+		{`repo\name`, "safety-glob-workdir-backslash"},
 	}
-	if err := os.WriteFile(filepath.Join(workdir, ".env"), []byte("TOKEN=fixture\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s := safetyFixture(t, workdir, nil, "auto", func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
-		sseTool(w, "read-env", "read_file", `{"path":".env"}`)
-	})
-	result, err := s.Run(t.Context(), "safety-glob-workdir", "inspect the environment", func(Event) error { return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Status != NeedsApproval {
-		t.Fatalf("status = %s, want needs_approval; workspace glob metacharacters disabled the sensitive-file rule", result.Status)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name := tc.name
+			workdir := filepath.Join(base, name)
+			if err := os.Mkdir(workdir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(workdir, ".env"), []byte("TOKEN=fixture\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			s := safetyFixture(t, workdir, nil, "auto", func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+				sseTool(w, "read-env", "read_file", `{"path":".env"}`)
+			})
+			result, err := s.Run(t.Context(), tc.thread, "inspect the environment", func(Event) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Status != NeedsApproval {
+				t.Fatalf("status = %s, want needs_approval; workspace glob metacharacters disabled the sensitive-file rule", result.Status)
+			}
+		})
 	}
 }
 
