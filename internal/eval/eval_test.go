@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -1131,11 +1132,21 @@ func TestExtractPatchRejectsAgentCreatedCommit(t *testing.T) {
 func TestRunUsesDurableSessionRecoveryWithRealAdapter(t *testing.T) {
 	source, base := createSourceRepo(t)
 	var requests atomic.Int32
+	var requestsMu sync.Mutex
+	var requestBodies [][]byte
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
 			http.Error(w, "unexpected path", http.StatusNotFound)
 			return
 		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "unreadable request", http.StatusBadRequest)
+			return
+		}
+		requestsMu.Lock()
+		requestBodies = append(requestBodies, append([]byte(nil), body...))
+		requestsMu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		if requests.Add(1) == 1 {
 			evalSSETool(w, "write-real", "write_file", `{"path":"pkg/fix.py","content":"fixed\\n"}`)
@@ -1167,8 +1178,19 @@ func TestRunUsesDurableSessionRecoveryWithRealAdapter(t *testing.T) {
 	if len(report.ModelFiles) != 1 || report.ModelFiles[0] != "pkg/fix.py" {
 		t.Fatalf("model files after durable recovery %+v", report.ModelFiles)
 	}
-	if requests.Load() != 2 {
-		t.Fatalf("recovery should complete the original interrupted turn without a replacement prompt: requests=%d", requests.Load())
+	requestsMu.Lock()
+	bodies := append([][]byte(nil), requestBodies...)
+	requestsMu.Unlock()
+	// Cancellation lands asynchronously after the write result event. It may
+	// interrupt the second model call before its response commits; durable
+	// recovery then legitimately re-executes that not-yet-memoized provider call,
+	// producing a third byte-identical request. What the test must rule out is a
+	// replacement prompt or any other reconstructed conversation state.
+	if len(bodies) != 2 && len(bodies) != 3 {
+		t.Fatalf("recovery should use at most one retried in-flight model call: requests=%d", len(bodies))
+	}
+	if len(bodies) == 3 && string(bodies[2]) != string(bodies[1]) {
+		t.Fatalf("retried recovery request differs from the interrupted model request\ninterrupted: %s\nretry: %s", bodies[1], bodies[2])
 	}
 }
 
