@@ -29,7 +29,7 @@ coder --issue https://github.com/owner/repo/issues/123 --output jsonl
 
 运行结束时，issue 任务会在任务目录写入 `patch.diff` 和 `patch.json`；JSONL 的 `run.finished` 事件带 `patch_file`。补丁表示相对启动 commit 的 staged、unstaged 和 untracked 修改；提取使用临时 Git index，不会把 untracked 文件变成真实 index 里的 intent-to-add。完全未跟踪的 virtualenv 依赖目录会按卫生规则排除，排除清单在 `patch.json` 中审计；如果 virtualenv 的 `pyvenv.cfg` 直接位于 submodule 替换目录根部，生成环境和替换源码无法无损分离，提取会明确报错；initialized submodule 内的编辑或新嵌入仓库无法用单个 superproject patch 无损传输，提取会明确报错；被修改的非 UTF-8 文件名也无法在 `patch.json` 中无损编码，同样会明确报错而不是写出损坏的清单。设计边界见 [docs/m4-github-intake-v0.md](docs/m4-github-intake-v0.md)。
 
-同一运行或恢复结束时还会原子写入 `evidence.json`，JSONL 的 `run.finished` 事件带 `evidence_file`。它复用评测的严格识别器，根据 committed shell 工具轨迹记录 `attempted_commands`、`successful_commands`、测试通过 `claims` 和 `false_claims`；助手自述永远不是证据。证据会跨审批/取消后的恢复合并，历史虚假声明不会因后来测试通过而抹掉。审批中的测试命令通过 `pending_commands` 的 `(subtask_id, tool-call ID)` 映射和恢复后的结果配对；这只是关联状态，不是额外执行证据。Go 空 `-run` 过滤的零退出输出不会单独算作成功；`go test -json` 需要 per-test pass 事件。artifact 只保存规范化命令和声明，不保存完整输出；v0 也不会把原始命令上传到 PR 正文。设计边界见 [docs/m4-issue-evidence-v0.md](docs/m4-issue-evidence-v0.md)。
+同一运行或恢复结束时还会原子写入 `evidence.json`，JSONL 的 `run.finished` 事件带 `evidence_file`。它复用评测的严格识别器，根据 committed shell 工具轨迹记录 `attempted_commands`、`successful_commands`、测试通过 `claims` 和 `false_claims`；助手自述永远不是证据，明确命名 runner 的通过声明必须由同一 runner 的真实通过支持。证据会跨审批/取消后的恢复合并，历史虚假声明不会因后来测试通过而抹掉。审批中的测试命令通过 `pending_commands` 的 `(subtask_id, tool-call ID)` 映射和恢复后的结果配对；这只是关联状态，不是额外执行证据。Go 空 `-run` 过滤的零退出输出不会单独算作成功；`go test -json` 需要 per-test pass 事件。artifact 只保存规范化命令和声明，不保存完整输出；v0 也不会把原始命令上传到 PR 正文。设计边界见 [docs/m4-issue-evidence-v0.md](docs/m4-issue-evidence-v0.md)。
 
 ### 管理任务
 
