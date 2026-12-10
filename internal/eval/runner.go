@@ -603,13 +603,31 @@ Issue statement:
 }
 
 func combineUsage(first, second *schema.Usage) *schema.Usage {
-	if first == nil && second == nil {
-		return nil
+	// The framework returns a nil usage snapshot for a control segment that
+	// reached its next durable boundary entirely through memoized replay: no
+	// billable model call executed in that process invocation. That is different
+	// from a model call whose provider omitted usage, which is represented by a
+	// non-nil Usage with Known=false. Usage.Add(nil) means the latter, so using
+	// it for replay-only segments would incorrectly poison every otherwise
+	// complete recovery/turn-limit total as unknown cost.
+	if first == nil {
+		return copyUsage(second)
+	}
+	if second == nil {
+		return copyUsage(first)
 	}
 	out := &schema.Usage{Known: true}
 	out.Add(first)
 	out.Add(second)
 	return out
+}
+
+func copyUsage(usage *schema.Usage) *schema.Usage {
+	if usage == nil {
+		return nil
+	}
+	out := *usage
+	return &out
 }
 
 // estimateCost turns provider token usage into an API-price estimate. Unknown

@@ -895,6 +895,34 @@ func TestRunThroughTurnLimitsResumesCheckpoint(t *testing.T) {
 	}
 }
 
+func TestCombineUsageTreatsReplayOnlySegmentsAsZeroCostWork(t *testing.T) {
+	executed := &schema.Usage{InputTokens: 100, OutputTokens: 20, Known: true}
+
+	// A nil segment is not missing provider telemetry. It is the framework's
+	// compact representation of a process invocation that only replayed durable
+	// steps and therefore performed zero new billable model work. Both orders
+	// must preserve the executed segment's known cost accounting.
+	for name, got := range map[string]*schema.Usage{
+		"replay-after-execution":  combineUsage(executed, nil),
+		"replay-before-execution": combineUsage(nil, executed),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got == nil || !got.Known || got.InputTokens != 100 || got.OutputTokens != 20 {
+				t.Fatalf("usage %+v, want the executed segment preserved as known", got)
+			}
+		})
+	}
+
+	// Providers that genuinely omit usage still poison the total. That case is
+	// represented by a non-nil Usage with Known=false and must not be hidden by
+	// the replay-only nil handling above.
+	unreported := &schema.Usage{InputTokens: 7, OutputTokens: 3, Known: false}
+	got := combineUsage(executed, unreported)
+	if got == nil || got.Known || got.InputTokens != 107 || got.OutputTokens != 23 {
+		t.Fatalf("usage %+v, want summed tokens with unknown provider coverage", got)
+	}
+}
+
 func TestContinueThroughTurnLimitsHonorsCaseCap(t *testing.T) {
 	s := &turnLimitSession{}
 	paused := t3.Result{Status: t3.Blocked, Reason: "turn_limit", TurnLimitKey: "agent/turn-limit/0/50", MaxTurns: 50}
