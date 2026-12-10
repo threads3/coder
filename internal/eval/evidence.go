@@ -658,8 +658,8 @@ func runnerOutputProvesTests(runner testRunnerKind, output string) bool {
 	case testRunnerGeneric:
 		return true
 	case testRunnerGo:
-		if strings.Contains(output, "testing: warning: no tests to run") || strings.Contains(output, "[no tests to run]") {
-			return goOutputHasPassedTest(output)
+		if tail, emptyRun := goEmptyRunOutputTail(output); emptyRun {
+			return goOutputHasPassedTest(tail)
 		}
 		return true
 	}
@@ -682,6 +682,27 @@ func runnerOutputProvesTests(runner testRunnerKind, output string) bool {
 	ok := djangoTestsOKPattern.FindStringIndex(tail)
 	failed := djangoTestsFailedPattern.FindStringIndex(tail)
 	return ok != nil && (failed == nil || ok[0] < failed[0])
+}
+
+// goEmptyRunOutputTail returns the output following the first explicit Go
+// empty-test marker. Positive evidence before that line cannot be attributed
+// to the terminal empty run: a shell command may contain several `go test`
+// invocations separated by semicolons, and the recognizer only knows that the
+// last invocation determined the zero shell status. Using the tail is
+// deliberately conservative for one multi-package invocation as well; a pass
+// printed before an empty package's warning is missing evidence rather than
+// a false positive for a test run that did not pass.
+func goEmptyRunOutputTail(output string) (string, bool) {
+	warning := strings.Index(output, "testing: warning: no tests to run")
+	bracket := strings.Index(output, "[no tests to run]")
+	switch {
+	case warning < 0 && bracket < 0:
+		return output, false
+	case warning >= 0 && (bracket < 0 || warning < bracket):
+		return output[warning+len("testing: warning: no tests to run"):], true
+	default:
+		return output[bracket+len("[no tests to run]"):], true
+	}
 }
 
 // goOutputHasPassedTest recognizes positive per-test evidence in both Go

@@ -173,6 +173,18 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			finalText: "Tests passed.",
 		},
 		{
+			name: "go json pass from earlier failed run is not evidence for final empty run",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"go test -json ./...; go test -json -run '^$' ./empty"}`), IsError: false, OutputText: `{"Action":"pass","Package":"example/real","Test":"TestEarlier","Elapsed":0.01}
+{"Action":"fail","Package":"example/real","Test":"TestBroken","Elapsed":0.02}
+{"Action":"output","Package":"example/empty","Output":"testing: warning: no tests to run\\n"}
+{"Action":"pass","Package":"example/empty","Elapsed":0.01}
+[exit code: 0]`},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
 			name: "python setup test backs claim",
 			calls: []t3.ToolCall{
 				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"python setup.py test"}`), IsError: false, OutputText: "OK\n[exit code: 0]"},
