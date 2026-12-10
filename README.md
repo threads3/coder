@@ -60,7 +60,7 @@ coder 默认叠加两类内置保护。第一类是敏感文件保护：`.env`�
 
 显式 allow 不能放开 coder 对 web 工具的硬拒绝。shell 和固定参数 Git 检查工具不会继承名称中含 KEY、TOKEN、SECRET、PASSWORD、CREDENTIAL 或 AUTH 等片段的宿主环境变量，因此模型提供商凭据不会默认出现在沙箱命令里；临时文件统一使用每个 agent 实例私有的 `TMPDIR`，并在最终关闭时清理。Linux bubblewrap 还有两个底层边界：对尚不存在的单个文件施加写拒绝无法阻止创建它（目录级 `/**` 规则不受影响）；用 `/dev/null` 隐藏已跟踪的敏感文件会让沙箱内的 `git status` 把该文件显示为已修改，尽管宿主工作区没有被改动。
 
-启动命令和 `coder eval` 还支持 `--sandbox-network`，允许沙箱内 shell 使用出站网络安装依赖；网络化沙箱会同时收紧宿主机可读范围，避免联网命令把任意宿主文件带出。宿主工具链如果在工作区之外（例如 pyenv），用可重复的 `--sandbox-read-root /absolute/path` 显式授予只读访问。普通任务的网络设置和读根会写入 `workspace.json`，`coder resume` 继续使用启动时的同一份隔离语义。
+启动命令和 `coder eval` 还支持 `--sandbox-network`，允许沙箱内 shell 使用出站网络安装依赖；网络化沙箱会同时收紧宿主机可读范围，避免联网命令把任意宿主文件带出。宿主工具链如果在工作区之外（例如 pyenv），用可重复的 `--sandbox-read-root /absolute/path` 显式授予只读访问；评测 prompt 会要求 agent 把依赖安装到 `$TMPDIR` 内的 venv/target，而不是申请 `outside_sandbox`。普通任务的网络设置和读根会写入 `workspace.json`，`coder resume` 继续使用启动时的同一份隔离语义。
 
 ### 运行预算和模型回退
 

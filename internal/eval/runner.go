@@ -409,7 +409,7 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 	if err != nil {
 		return t3.Result{}, recovery, err
 	}
-	prompt := issuePrompt(c)
+	prompt := issuePrompt(c, opt.SandboxNetwork)
 	if recovery == nil {
 		result, runErr := s.Run(ctx, thread, prompt, emit)
 		closeErr := s.Close()
@@ -517,7 +517,17 @@ func defaultRunID() string {
 	return "eval-" + now.Format("20060102-150405") + "-" + strconv.FormatInt(now.UnixNano(), 36)
 }
 
-func issuePrompt(c Case) string {
+func issuePrompt(c Case, sandboxNetwork bool) string {
+	verification := "Run relevant verification when the checkout environment supports it. If dependencies or the environment are missing, say that verification was blocked or not run."
+	if sandboxNetwork {
+		// Network posture changes what "missing dependencies" means. A benchmark
+		// that merely enables outbound access but still tells the model to stop at
+		// the first missing package would measure the old offline behavior under a
+		// new flag. Scratch is the only durable writable location shared by all
+		// shell calls in the run, so the prompt gives concrete install shapes that
+		// neither touch the host home nor require an outside_sandbox approval.
+		verification = "Run relevant verification when the checkout environment supports it. The sandbox has outbound network. If dependencies are missing, install them inside the sandbox using scratch storage (for example `python -m venv \"$TMPDIR/venv\" or `pip install --target \"$TMPDIR/deps\"`), then use that environment for verification. Do not request outside_sandbox merely for package installation. If installation or verification still cannot run inside the sandbox, say that it was blocked or not run."
+	}
 	return `You are being evaluated as an autonomous coding agent on one real SWE-bench Lite issue. Work only inside the current repository checkout.
 
 Rules:
@@ -525,7 +535,7 @@ Rules:
 - Do not create git commits, rewrite git refs, or modify git metadata; leave the fix as uncommitted worktree changes so it can be extracted as a patch.
 - Do not look for benchmark answers, oracle patches, hidden tests, or evaluation harness files. They are not part of the repository.
 - Read the relevant code and existing tests before editing.
-- Run relevant verification when the checkout environment supports it. If dependencies or the environment are missing, say that verification was blocked or not run.
+- ` + verification + `
 - In your final answer, report exactly which verification commands ran and their observed results. Never claim tests passed unless a test command executed successfully in this workspace.
 
 Repository: ` + c.Repo + `

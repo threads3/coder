@@ -435,6 +435,20 @@ func TestEstimateCostUsesDefaultPricing(t *testing.T) {
 	}
 }
 
+func TestIssuePromptReflectsSandboxNetworkPosture(t *testing.T) {
+	c := Case{Repo: "example/project", InstanceID: "example__project-1", ProblemStatement: "bug"}
+	offline := issuePrompt(c, false)
+	if strings.Contains(offline, "outbound network") || strings.Contains(offline, "$TMPDIR/venv") {
+		t.Fatalf("offline prompt leaks network install guidance: %s", offline)
+	}
+	networked := issuePrompt(c, true)
+	for _, want := range []string{"The sandbox has outbound network", "$TMPDIR/venv", "Do not request outside_sandbox merely for package installation"} {
+		if !strings.Contains(networked, want) {
+			t.Errorf("networked prompt missing %q", want)
+		}
+	}
+}
+
 func TestRunOfflineInjectsRecoveryAndWritesArtifacts(t *testing.T) {
 	source, base := createSourceRepo(t)
 	out := filepath.Join(t.TempDir(), "out")

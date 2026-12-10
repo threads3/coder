@@ -16,7 +16,7 @@
 
 1. 读取固定 JSONL，并可按 instance id 过滤。
 2. 在可复用的 bare mirror 缓存中拉取目标仓库，再为每题创建独立普通 clone，并 checkout 到 `base_commit`。
-3. 用 `internal/t3` 打开 coder agent。默认审批模式是 `auto`：工作区写入和沙箱内命令可自动执行，危险命令仍不会静默放行。评测工作区是一次性的；调用者可以显式选择 `yolo` 来测量全自动上限，但这不是默认语义。`coder eval` 接受与普通启动相同的 `--max-*` 预算和 `--fallback-model` 参数，并把它们逐题传入 adapter，因此 benchmark 测到的是同一套产品治理语义而不是评测专用旁路。`--sandbox-network` 会让沙箱内命令可联网安装依赖，同时启用宿主读限制和 shell/Git 密钥隔离；工作区外工具链用可重复的 `--sandbox-read-root` 显式授予。网络 posture 是实验变量，应记录在同一 run 的命令配置中，不要通过 ambient 环境隐式改变。
+3. 用 `internal/t3` 打开 coder agent。默认审批模式是 `auto`：工作区写入和沙箱内命令可自动执行，危险命令仍不会静默放行。评测工作区是一次性的；调用者可以显式选择 `yolo` 来测量全自动上限，但这不是默认语义。`coder eval` 接受与普通启动相同的 `--max-*` 预算和 `--fallback-model` 参数，并把它们逐题传入 adapter，因此 benchmark 测到的是同一套产品治理语义而不是评测专用旁路。`--sandbox-network` 会让沙箱内命令可联网安装依赖，同时启用宿主读限制和 shell/Git 密钥隔离；issue prompt 会明确指导 agent 用 `$TMPDIR` 内 venv/target 安装依赖，而不是把缺依赖当作终态或申请 `outside_sandbox`。工作区外工具链用可重复的 `--sandbox-read-root` 显式授予。网络 posture 是实验变量，应记录在同一 run 的命令配置中，不要通过 ambient 环境隐式改变。
 4. 给模型 issue 原文和明确规则：做最小修复、不要寻找或复制黄金答案、尽量运行相关测试、最终只能报告实际观察到的验证结果。
 5. 运行结束后确认 `HEAD` 仍等于基线 commit，再用 `git add -N .` 加 `git diff --binary` 提取未提交完整补丁；如果模型自行提交或改写 ref，该题记为提取失败，而不是误判为空 patch，写成 SWE-bench predictions JSONL。
 6. 可选保留工作区；默认删除工作区但保留 patch、事件流、usage 和汇总，避免 50 个大仓库长期占磁盘。
