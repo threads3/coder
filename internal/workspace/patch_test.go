@@ -388,6 +388,44 @@ func TestExtractPatchIgnoresVirtualenvInsideUninitializedSubmodule(t *testing.T)
 	}
 }
 
+func TestExtractPatchAllowsIgnoredFileReplacingSubmodule(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	runPatchGitTest(t, root, "init", "-q", child)
+	if err := os.WriteFile(filepath.Join(child, "sample.txt"), []byte("child\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, child, "add", "sample.txt")
+	runPatchGitTest(t, child, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "child")
+
+	source, _ := createPatchSourceRepo(t)
+	runPatchGitTest(t, source, "-c", "protocol.file.allow=always", "submodule", "add", "-q", child, "deps/child")
+	if err := os.WriteFile(filepath.Join(source, ".gitignore"), []byte("/deps/child\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, source, "add", ".gitignore")
+	runPatchGitTest(t, source, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "track submodule and ignore path")
+	base := strings.TrimSpace(runPatchGitTest(t, source, "rev-parse", "HEAD"))
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	runPatchGitTest(t, "", "clone", "--no-hardlinks", "--", source, checkout)
+	runPatchGitTest(t, checkout, "checkout", "--detach", base)
+	runPatchGitTest(t, checkout, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "deps/child")
+
+	if err := os.RemoveAll(filepath.Join(checkout, "deps", "child")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "deps", "child"), []byte("ordinary replacement\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patch, _, _, err := ExtractPatch(t.Context(), checkout, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(patch, "deleted file mode 160000") || !strings.Contains(patch, "ordinary replacement") {
+		t.Fatalf("ignored file replacement missing from patch:\n%s", patch)
+	}
+}
+
 func TestExtractPatchRejectsNewEmbeddedGitlink(t *testing.T) {
 	source, base := createPatchSourceRepo(t)
 	checkout := filepath.Join(t.TempDir(), "checkout")

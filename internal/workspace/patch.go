@@ -289,7 +289,16 @@ func prepareSubmoduleReplacements(ctx context.Context, dir, index string) error 
 		if _, err := gitIndexedRaw(ctx, dir, index, "rm", "-q", "--cached", "-r", "--ignore-unmatch", "--", literal); err != nil {
 			return fmt.Errorf("stage replacement of submodule %s in private index: %w", link.Path, err)
 		}
-		if _, err := gitIndexedRaw(ctx, dir, index, "add", "-N", "--", literal); err != nil {
+		addArgs := []string{"add", "-N"}
+		if !info.IsDir() {
+			// An ignored file or symlink that replaces a tracked gitlink is still
+			// part of the tracked type change. Force only this exact non-directory
+			// replacement; directories remain subject to normal ignore rules so
+			// generated caches do not enter the patch wholesale.
+			addArgs = append(addArgs, "-f")
+		}
+		addArgs = append(addArgs, "--", literal)
+		if _, err := gitIndexedRaw(ctx, dir, index, addArgs...); err != nil {
 			return fmt.Errorf("register replacement files for submodule %s: %w", link.Path, err)
 		}
 	}
