@@ -174,3 +174,24 @@ func TestWriteIssueEvidenceArtifactRejectsCorruptArtifact(t *testing.T) {
 		t.Fatalf("corrupt artifact was overwritten: %q (%v)", raw, readErr)
 	}
 }
+
+func TestWriteIssueEvidenceArtifactFailedRerunInvalidatesPriorPass(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{successfulPytestCall()}}); err != nil {
+		t.Fatal(err)
+	}
+	failedRerun := t3.ToolCall{
+		ID:         "test-revision-failure",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"pytest -q"}`),
+		IsError:    true,
+		OutputText: "1 failed\n[exit code: 1]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{failedRerun}, Text: "Tests passed."}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if artifact.FalseClaims != 1 {
+		t.Fatalf("failed revision rerun still masked a false pass claim: %+v", artifact)
+	}
+}

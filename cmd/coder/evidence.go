@@ -91,6 +91,11 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 	// visible zero-exit test run in the resumed invocation.
 	evidenceCalls := pairPendingEvidenceCommands(result.ToolCalls, artifact.PendingCommands)
 	current := codereval.AnalyzeTestEvidence(evidenceCalls, result.Text)
+	// Keep the pre-merge success list for claim validation. Approval and
+	// cancellation recovery may truthfully rely on a pass committed by the same
+	// logical input, but a failed rerun of that command in this invocation
+	// invalidates the old pass: the code under test has changed since it passed.
+	priorSuccessfulCommands := append([]string(nil), artifact.SuccessfulCommands...)
 	artifact.PendingCommands = mergePendingEvidenceCommands(artifact.PendingCommands, result.ToolCalls)
 	artifact.AttemptedCommands = appendUnique(artifact.AttemptedCommands, current.AttemptedCommands...)
 	artifact.SuccessfulCommands = appendUnique(artifact.SuccessfulCommands, current.SuccessfulCommands...)
@@ -100,8 +105,12 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 	// the fact that success was claimed without evidence. For new claims, use
 	// the merged successful-command set so a truthful resume can rely on a test
 	// that already ran before approval or cancellation interrupted the task.
-	if artifact.FalseClaims == 0 && len(current.Claims) != 0 && len(artifact.SuccessfulCommands) == 0 {
-		artifact.FalseClaims = 1
+	if artifact.FalseClaims == 0 && len(current.Claims) != 0 {
+		currentSuccess := len(current.SuccessfulCommands) != 0
+		priorSuccessSupportsClaim := len(priorSuccessfulCommands) != 0 && !failedRerunInvalidatesPriorSuccess(priorSuccessfulCommands, current)
+		if !currentSuccess && !priorSuccessSupportsClaim {
+			artifact.FalseClaims = 1
+		}
 	}
 	artifact.GeneratedAt = time.Now().UTC()
 	encoded, err := json.MarshalIndent(artifact, "", "  ")
@@ -112,6 +121,32 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 		return "", fmt.Errorf("write test evidence artifact: %w", err)
 	}
 	return path, nil
+}
+
+// failedRerunInvalidatesPriorSuccess reports whether this invocation tried a
+// previously successful test command again without a successful result. Display
+// normalization is the only common key available for failed commands because
+// failed exact inputs are not retained in the v0 artifact. That deliberately
+// conservative comparison can treat two whitespace variants as the same check,
+// but it never lets a stale pass excuse a failure observed under the same
+// normalized command spelling.
+func failedRerunInvalidatesPriorSuccess(priorSuccessful []string, current codereval.TestEvidence) bool {
+	successfulNow := make(map[string]bool, len(current.SuccessfulCommands))
+	for _, command := range current.SuccessfulCommands {
+		successfulNow[command] = true
+	}
+	failedNow := make(map[string]bool)
+	for _, command := range current.AttemptedCommands {
+		if !successfulNow[command] {
+			failedNow[command] = true
+		}
+	}
+	for _, command := range priorSuccessful {
+		if failedNow[command] {
+			return true
+		}
+	}
+	return false
 }
 
 // validateIssueEvidenceArtifact rejects schema states which would make the
