@@ -460,6 +460,7 @@ func TestShellEvidenceRunsInBaselineAttributesFinalTestDirectory(t *testing.T) {
 	}{
 		{"baseline only", "cd /out/cases/example/baseline && pytest -q", true},
 		{"baseline then workspace", "cd /out/cases/example/baseline && pytest -q; cd /out/cases/example/workspace && pytest -q", false},
+		{"baseline then workspace one chain", "cd /out/cases/example/baseline && pytest -q && cd ../workspace && pytest -q", false},
 		{"workspace then baseline", "cd /out/cases/example/workspace && pytest -q; cd /out/cases/example/baseline && pytest -q", true},
 		{"relative baseline", "cd ../baseline && pytest -q", true},
 		{"baseline pipeline after earlier workspace test", "pytest -q; cd /out/cases/example/baseline && pytest -q | tail -5", true},

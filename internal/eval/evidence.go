@@ -96,9 +96,9 @@ func analyzePatchTestEvidence(calls []t3.ToolCall, finalText, workspace, baselin
 // can already trust: simple commands, && chains and pipelines. A cd in an &&
 // chain affects later commands in the same shell, while pipeline segments run
 // in independent subshells and therefore do not change the shell cwd. Dynamic
-// or unsupported shell structure returns false; those commands are already
-// rejected by shellCommandRunsTest rather than silently counted as workspace
-// evidence.
+// or unsupported shell structure falls back to the conservative raw-path check:
+// if the input mentions baseline but its directory flow cannot be understood,
+// the command is not allowed to prove a patched-workspace pass.
 func shellEvidenceRunsInBaseline(input, workspace, baseline string) bool {
 	file, err := syntax.NewParser().Parse(strings.NewReader(input), "")
 	if err != nil || len(file.Stmts) == 0 {
@@ -107,7 +107,11 @@ func shellEvidenceRunsInBaseline(input, workspace, baseline string) bool {
 	state := shellEvidenceScan{cwd: filepath.Clean(workspace)}
 	for _, stmt := range file.Stmts {
 		if !scanShellEvidenceStmt(stmt, &state, workspace, baseline) {
-			return false
+			// Unsupported shell elsewhere in the input must not turn a possible
+			// baseline run into positive patch evidence. Keep the conservative raw-path
+			// fallback for those cases while retaining precise attribution for the
+			// ordinary comparison commands this audit is meant to understand.
+			return strings.Contains(input, baseline) || strings.Contains(input, "../baseline")
 		}
 	}
 	return state.sawTest && state.testInBaseline
@@ -125,8 +129,7 @@ func scanShellEvidenceStmt(stmt *syntax.Stmt, state *shellEvidenceScan, workspac
 	}
 	switch cmd := stmt.Cmd.(type) {
 	case *syntax.CallExpr:
-		scanShellEvidenceCall(cmd, state, baseline)
-		return true
+		return scanShellEvidenceCall(cmd, state, baseline)
 	case *syntax.BinaryCmd:
 		switch cmd.Op {
 		case syntax.AndStmt:
@@ -155,21 +158,24 @@ func scanShellEvidenceStmt(stmt *syntax.Stmt, state *shellEvidenceScan, workspac
 	}
 }
 
-func scanShellEvidenceCall(call *syntax.CallExpr, state *shellEvidenceScan, baseline string) {
+func scanShellEvidenceCall(call *syntax.CallExpr, state *shellEvidenceScan, baseline string) bool {
 	args := staticShellArgs(call)
 	if len(args) == 0 || !args[0].static {
-		return
+		return true
 	}
 	if path.Base(args[0].value) == "cd" {
-		if len(args) >= 2 && args[1].static {
+		if len(args) >= 2 {
+			if !args[1].static {
+				return false
+			}
 			state.cwd = resolveShellEvidencePath(state.cwd, args[1].value)
-		} else if len(args) == 1 {
+		} else {
 			state.cwd = ""
 		}
-		return
+		return true
 	}
 	if _, runsTests := isTestCall(call); !runsTests {
-		return
+		return true
 	}
 	inBaseline := pathWithinShellRoot(state.cwd, baseline)
 	stripped := stripCommandWrappers(args)
@@ -186,6 +192,7 @@ func scanShellEvidenceCall(call *syntax.CallExpr, state *shellEvidenceScan, base
 	}
 	state.sawTest = true
 	state.testInBaseline = inBaseline
+	return true
 }
 
 func resolveShellEvidencePath(cwd, value string) string {
