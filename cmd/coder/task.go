@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 
 	"github.com/threads3/coder/internal/t3"
@@ -13,19 +14,19 @@ import (
 )
 
 func taskCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	err := manageTask(ctx, args, stdout)
+	err := manageTask(ctx, args, stdout, stderr)
 	if err != nil {
 		return commandError(ctx, stderr, err)
 	}
 	return 0
 }
 
-func manageTask(ctx context.Context, args []string, stdout io.Writer) error {
+func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	state, err := workspace.StateDir()
 	if err != nil {
 		return err
 	}
-	usage := errors.New("usage: coder task list | coder task {open|restore|cleanup} <task-id>")
+	usage := errors.New("usage: coder task list | coder task {open|patch|restore|cleanup} <task-id>")
 	if len(args) == 1 && args[0] == "list" {
 		tasks, err := workspace.List(state)
 		if err != nil {
@@ -33,7 +34,7 @@ func manageTask(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		return json.NewEncoder(stdout).Encode(tasks)
 	}
-	if len(args) != 2 || (args[0] != "open" && args[0] != "restore" && args[0] != "cleanup") {
+	if len(args) != 2 || (args[0] != "open" && args[0] != "patch" && args[0] != "restore" && args[0] != "cleanup") {
 		return usage
 	}
 	action, id := args[0], args[1]
@@ -51,6 +52,25 @@ func manageTask(ctx context.Context, args []string, stdout io.Writer) error {
 	defer unlock()
 	if action == "cleanup" {
 		return workspace.Cleanup(ctx, state, id)
+	}
+	if action == "patch" {
+		w, err := workspace.Open(ctx, state, id)
+		if err != nil {
+			return err
+		}
+		artifact, err := workspace.WritePatchArtifact(ctx, state, w)
+		if err != nil {
+			return err
+		}
+		if len(artifact.ExcludedFiles) != 0 {
+			fmt.Fprintf(stderr, "coder: omitted %d generated dependency files from patch; see %s\n", len(artifact.ExcludedFiles), artifact.MetadataPath)
+		}
+		patch, err := os.ReadFile(artifact.Path)
+		if err != nil {
+			return err
+		}
+		_, err = stdout.Write(patch)
+		return err
 	}
 	w, err := workspace.Open(ctx, state, id)
 	if err != nil {

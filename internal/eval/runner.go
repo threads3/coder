@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/threads3/coder/internal/t3"
+	coderworkspace "github.com/threads3/coder/internal/workspace"
 	t3model "github.com/threads3/threads3/model"
 	"github.com/threads3/threads3/model/catalog"
 	"github.com/threads3/threads3/schema"
@@ -386,7 +387,7 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	// short independent deadline so a canceled benchmark still serializes the
 	// final diff instead of deleting the checkout before anyone can inspect it.
 	extractCtx, stopExtraction := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	patch, files, excludedFiles, patchErr := ExtractPatch(extractCtx, workspace, c.BaseCommit)
+	patch, files, excludedFiles, patchErr := coderworkspace.ExtractPatch(extractCtx, workspace, c.BaseCommit)
 	stopExtraction()
 	if patchErr != nil {
 		report.Error = joinMessage(report.Error, "extract patch: "+patchErr.Error())

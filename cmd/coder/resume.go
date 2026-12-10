@@ -53,7 +53,7 @@ func resumeCommand(ctx context.Context, args []string, stdout, stderr io.Writer)
 	if w.Thread == "" || w.ApprovalMode == "" || w.Model == "" {
 		return fail(errors.New("task does not have recorded session settings"))
 	}
-	return runHeadless(ctx, w, taskConfig(state, w), *output == "jsonl", *answers != "", stdout, stderr, func(s t3.Session, emit func(t3.Event) error) (t3.Result, error) {
+	return runHeadless(ctx, w, taskConfig(state, w), state, *output == "jsonl", *answers != "", stdout, stderr, func(s t3.Session, emit func(t3.Event) error) (t3.Result, error) {
 		return s.Resume(ctx, w.Thread, *answers, emit)
 	})
 }

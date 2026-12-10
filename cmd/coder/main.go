@@ -11,10 +11,23 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
+	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
+
+// fetchGitHubIssue is a function variable solely so CLI tests can substitute
+// the network boundary with a local fixture. Production uses the small GitHub
+// client directly; task records and prompts never receive its token.
+var fetchGitHubIssue = func(ctx context.Context, rawURL string) (codergithub.Issue, error) {
+	ref, err := codergithub.ParseIssueURL(rawURL)
+	if err != nil {
+		return codergithub.Issue{}, err
+	}
+	return codergithub.ClientFromEnv().FetchIssue(ctx, ref)
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -36,6 +49,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("coder", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	prompt := flags.String("p", "", "run a single prompt without the terminal UI")
+	issueURL := flags.String("issue", "", "run a GitHub issue URL headlessly (https://github.com/owner/repo/issues/N)")
 	model := flags.String("model", "", "model in provider:name form (default: provider from environment)")
 	mode := flags.String("approve-mode", "ask", "approval mode: plan, ask, auto, or yolo")
 	output := flags.String("output", "text", "headless output format: text or jsonl")
@@ -53,12 +67,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return commandError(ctx, stderr, err)
 	}
 	headless := false
-	flags.Visit(func(f *flag.Flag) { headless = headless || f.Name == "p" })
-	if flags.NArg() != 0 || headless && strings.TrimSpace(*prompt) == "" {
-		return fail(errors.New("pass a non-empty prompt with -p; positional arguments are not accepted"))
+	flags.Visit(func(f *flag.Flag) { headless = headless || f.Name == "p" || f.Name == "issue" })
+	if flags.NArg() != 0 || headless && strings.TrimSpace(*prompt) == "" && strings.TrimSpace(*issueURL) == "" {
+		return fail(errors.New("pass a non-empty prompt with -p or an issue URL with --issue; positional arguments are not accepted"))
+	}
+	if strings.TrimSpace(*prompt) != "" && strings.TrimSpace(*issueURL) != "" {
+		return fail(errors.New("pass either -p or --issue, not both"))
 	}
 	if *output != "text" && (*output != "jsonl" || !headless) {
-		return fail(errors.New("--output accepts text, or jsonl with -p"))
+		return fail(errors.New("--output accepts text, or jsonl with -p/--issue"))
 	}
 	if err := t3.ValidateApprovalMode(*mode); err != nil {
 		return fail(err)
@@ -70,6 +87,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	budget, fallbackModels, err := governance.config()
 	if err != nil {
 		return fail(err)
+	}
+	input := *prompt
+	var issue codergithub.Issue
+	if strings.TrimSpace(*issueURL) != "" {
+		issue, err = fetchGitHubIssue(ctx, *issueURL)
+		if err != nil {
+			return fail(err)
+		}
+		input = codergithub.IssuePrompt(issue)
 	}
 	dir, err := os.Getwd()
 	if err != nil {
@@ -103,6 +129,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	w.SandboxNetwork = sandboxNetwork
 	w.SandboxReadRoots = append([]string(nil), sandboxReadRoots...)
 	w.Policy = append(json.RawMessage(nil), policySnapshot...)
+	if issue.Reference.Number != 0 {
+		w.IssueURL = issue.HTMLURL
+		if w.IssueURL == "" {
+			w.IssueURL = strings.TrimSpace(*issueURL)
+		}
+		w.IssueRepository = issue.Reference.Repository()
+		w.IssueNumber = issue.Reference.Number
+		w.IssueTitle = issue.Title
+	}
 	w.Checkpoint, err = t3.CreateCheckpoint(ctx, w.Path)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -115,8 +150,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	cfg := taskConfig(state, w)
 	if headless {
-		return runHeadless(ctx, w, cfg, *output == "jsonl", false, stdout, stderr, func(s t3.Session, emit func(t3.Event) error) (t3.Result, error) {
-			return s.Run(ctx, w.Thread, *prompt, emit)
+		return runHeadless(ctx, w, cfg, state, *output == "jsonl", false, stdout, stderr, func(s t3.Session, emit func(t3.Event) error) (t3.Result, error) {
+			return s.Run(ctx, w.Thread, input, emit)
 		})
 	}
 	fmt.Fprintln(stderr, "coder workspace:", w.Path)
@@ -170,10 +205,12 @@ type wireEvent struct {
 	TurnLimitKey string    `json:"turn_limit_key,omitempty"`
 	MaxTurns     int       `json:"max_turns,omitempty"`
 	Resumed      bool      `json:"resumed,omitempty"`
+	PatchFile    string    `json:"patch_file,omitempty"`
+	PatchError   string    `json:"patch_error,omitempty"`
 	t3.Event
 }
 
-func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, jsonl, resumed bool, stdout, stderr io.Writer, invoke func(t3.Session, func(t3.Event) error) (t3.Result, error)) int {
+func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, state string, jsonl, resumed bool, stdout, stderr io.Writer, invoke func(t3.Session, func(t3.Event) error) (t3.Result, error)) int {
 	enc := json.NewEncoder(stdout)
 	encode := func(ev wireEvent) error {
 		ev.Version, ev.TaskID, ev.ThreadID = 1, w.ID, w.Thread
@@ -211,8 +248,9 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, json
 		fmt.Fprintln(stderr, "coder:", err)
 		result.Status = t3.Failed
 	}
+	patchFile, patchError := writeIssuePatchArtifact(ctx, state, w, stderr)
 	if jsonl {
-		if err := encode(wireEvent{Event: t3.Event{Type: "run.finished"}, Status: result.Status, Reason: result.Reason, TurnLimitKey: result.TurnLimitKey, MaxTurns: result.MaxTurns}); err != nil {
+		if err := encode(wireEvent{Event: t3.Event{Type: "run.finished"}, Status: result.Status, Reason: result.Reason, TurnLimitKey: result.TurnLimitKey, MaxTurns: result.MaxTurns, PatchFile: patchFile, PatchError: patchError}); err != nil {
 			fmt.Fprintln(stderr, "coder:", err)
 			return exitCode(t3.Failed)
 		}
@@ -232,8 +270,32 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, json
 		if result.TurnLimitKey != "" {
 			fmt.Fprintf(stderr, "coder: turn checkpoint %s (max_turns=%d)\n", result.TurnLimitKey, result.MaxTurns)
 		}
+		if patchFile != "" {
+			fmt.Fprintln(stderr, "coder patch:", patchFile)
+		}
 	}
 	return exitCode(result.Status)
+}
+
+// writeIssuePatchArtifact snapshots the reviewable diff for GitHub-issue runs
+// even when the model pauses for approval or cancellation. Extraction gets a
+// short cancellation-independent deadline for the same reason as evaluation:
+// losing the evidence artifact merely because the operator interrupted the
+// model would defeat pause/resume auditability. Extraction failures are
+// diagnostics rather than a new run failure; the durable events remain the
+// primary record of why the run itself ended.
+func writeIssuePatchArtifact(ctx context.Context, state string, w workspace.Workspace, stderr io.Writer) (string, string) {
+	if w.IssueURL == "" {
+		return "", ""
+	}
+	extractCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	artifact, err := workspace.WritePatchArtifact(extractCtx, state, w)
+	stop()
+	if err != nil {
+		fmt.Fprintln(stderr, "coder: patch artifact unavailable:", err)
+		return "", err.Error()
+	}
+	return artifact.Path, ""
 }
 
 func exitCode(status t3.Status) int {

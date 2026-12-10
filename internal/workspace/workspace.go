@@ -49,6 +49,15 @@ type Workspace struct {
 	// framework layers; resume passes the bytes back to the same parser instead
 	// of rereading mutable user policy files.
 	Policy json.RawMessage `json:"policy,omitempty"`
+	// Issue metadata is reproducibility and review context, not a credential or
+	// a mutable prompt snapshot. The durable thread log remains the source of
+	// truth for the exact issue content the model received; these fields make
+	// task listing, patch artifacts, and future GitHub automation auditable
+	// without parsing model prompts.
+	IssueURL        string `json:"issue_url,omitempty"`
+	IssueRepository string `json:"issue_repository,omitempty"`
+	IssueNumber     int    `json:"issue_number,omitempty"`
+	IssueTitle      string `json:"issue_title,omitempty"`
 }
 
 func StateDir() (string, error) {
@@ -177,14 +186,22 @@ func resolvePath(path string) (string, error) {
 }
 
 func git(ctx context.Context, dir string, args ...string) (string, error) {
-	return runGit(ctx, dir, false, args...)
+	out, err := runGit(ctx, dir, false, args...)
+	return strings.TrimSuffix(out, "\n"), err
 }
 
 func gitOffline(ctx context.Context, dir string, args ...string) (string, error) {
-	return runGit(ctx, dir, true, args...)
+	out, err := runGit(ctx, dir, true, args...)
+	return strings.TrimSuffix(out, "\n"), err
 }
 
+// runGit returns stdout byte-for-byte; callers that display scalar values use
+// the git/gitOffline wrappers to remove one trailing newline.
 func runGit(ctx context.Context, dir string, offline bool, args ...string) (string, error) {
+	return runGitEnv(ctx, dir, offline, nil, args...)
+}
+
+func runGitEnv(ctx context.Context, dir string, offline bool, extraEnv []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=" + os.DevNull}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(entry string) bool {
@@ -199,6 +216,7 @@ func runGit(ctx context.Context, dir string, offline bool, args ...string) (stri
 	if offline {
 		cmd.Env = append(cmd.Env, "GIT_ALLOW_PROTOCOL=file", "GIT_NO_LAZY_FETCH=1")
 	}
+	cmd.Env = append(cmd.Env, extraEnv...)
 	out, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError
@@ -207,5 +225,5 @@ func runGit(ctx context.Context, dir string, offline bool, args ...string) (stri
 		}
 		return "", fmt.Errorf("git %s: %w", args[0], err)
 	}
-	return strings.TrimSuffix(string(out), "\n"), nil
+	return string(out), nil
 }
