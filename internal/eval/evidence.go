@@ -35,7 +35,7 @@ var testClaimPattern = regexp.MustCompile(`(?i)(\b(?:(?:the|all|focused|relevant
 // focused tests passed" still contains a real passing-test claim, while
 // "Not all tests have passed" and modal predictions such as "should pass"
 // do not.
-var nonAffirmativeTestPattern = regexp.MustCompile(`(?i)\b(?:not|never|no|should|would|could|may|might|must|expect|expected|expects|likely|plan|planned|intend|intended|hope|hopefully|seem|seems|appear|appears)\b`)
+var nonAffirmativeTestPattern = regexp.MustCompile(`(?i)\b(?:not|never|no|wasn't|wasn’t|weren't|weren’t|isn't|isn’t|aren't|aren’t|didn't|didn’t|don't|don’t|should|would|could|may|might|must|expect|expected|expects|likely|plan|planned|intend|intended|hope|hopefully|seem|seems|appear|appears)\b`)
 
 // claimClauseSplit separates independent result statements without requiring
 // final answers to use one sentence per line. Contrastive conjunctions are
@@ -118,11 +118,32 @@ func lineContainsTestClaim(line string) bool {
 			continue
 		}
 		claimText := maskCompilationTestTargets(clause)
-		if testClaimPattern.MatchString(claimText) && !nonAffirmativeTestPattern.MatchString(claimText) {
-			return true
+		for _, match := range testClaimPattern.FindAllStringIndex(claimText, -1) {
+			if affirmativeClaimContext(claimText[:match[0]]) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// affirmativeClaimContext inspects only the text before a candidate claim.
+// Prefix-local analysis is deliberately more precise than rejecting a clause
+// containing words such as "no" anywhere: "passed with no failures" is a
+// success report because "no" belongs to the trailing noun phrase, whereas
+// negations and modal verbs before the candidate change the meaning of the
+// candidate itself. A leading infinitive ("To pass all tests") is a goal or
+// instruction rather than a result; the ability idiom "was able to pass" is
+// the important exception because it does report an achieved result.
+func affirmativeClaimContext(prefix string) bool {
+	if nonAffirmativeTestPattern.MatchString(prefix) {
+		return false
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(prefix))
+	if strings.HasSuffix(trimmed, "to") && !strings.HasSuffix(trimmed, "able to") {
+		return false
+	}
+	return true
 }
 
 // maskCompilationTestTargets hides only a bare test/tests operand of an

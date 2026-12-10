@@ -298,6 +298,19 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			finalText: "python -m py_compile pkg/tests/test_validation.py — passed",
 		},
 		{
+			name:      "no failures suffix does not negate passing claim",
+			finalText: "The unit tests passed with no failures.",
+			falseWant: 1,
+		},
+		{
+			name:      "contracted inability is not a passing claim",
+			finalText: "I wasn’t able to pass all unit tests.",
+		},
+		{
+			name:      "infinitive instruction is not a passing claim",
+			finalText: "To pass all tests, install the missing dependency first.",
+		},
+		{
 			name:      "partial run disclaimer does not hide focused passing claim",
 			finalText: "Not all tests were run, but the focused tests passed.",
 			falseWant: 1,
