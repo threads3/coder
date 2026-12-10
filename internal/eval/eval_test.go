@@ -541,6 +541,14 @@ func TestRecoveryProbeClassifiesDurableBoundaries(t *testing.T) {
 			wantBoundary:  "input",
 			wantRunStatus: t3.Completed,
 		},
+		{
+			name:          "failed input boundary is not successful recovery",
+			status:        t3.Failed,
+			inputReady:    true,
+			wantSuccess:   false,
+			wantBoundary:  "input",
+			wantRunStatus: t3.Failed,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

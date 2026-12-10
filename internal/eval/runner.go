@@ -477,9 +477,18 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 	combined := interrupted
 	combined.ToolCalls = append(append([]t3.ToolCall(nil), first.ToolCalls...), interrupted.ToolCalls...)
 	combined.Usage = combineUsage(first.Usage, interrupted.Usage)
-	recovery.Success = interruptedErr == nil && recovery.Boundary != ""
+	// Reaching an input boundary is only half of the evidence: the original
+	// turn also has to finish successfully there. A max-token/refusal failure
+	// can leave the thread ready for new input, but counting that as recovery
+	// would make an unsuccessful resumed piece of work look healthy merely
+	// because the agent process reopened correctly.
+	recovery.Success = interruptedErr == nil && (recovery.Boundary == "approval" || recovery.Boundary == "input" && interrupted.Status == t3.Completed)
 	if !recovery.Success {
-		recovery.Reason = "interrupted invocation did not reach a durable boundary after reopen"
+		if interruptedErr == nil && recovery.Boundary != "" {
+			recovery.Reason = fmt.Sprintf("interrupted invocation reached %s boundary but ended with status %q", recovery.Boundary, interrupted.Status)
+		} else {
+			recovery.Reason = "interrupted invocation did not reach a durable boundary after reopen"
+		}
 	}
 	if firstErr != nil && !errors.Is(firstErr, context.Canceled) {
 		interruptedErr = errors.Join(firstErr, interruptedErr)
