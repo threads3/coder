@@ -19,16 +19,27 @@ coder -p "阅读 README，指出安装步骤中的不明确之处" --model opena
 
 主仓库如果是 partial clone，创建 worktree 时 Git 可能会从已配置的远端获取缺失对象。已初始化的子模块仅使用源工作区的本地 Git 数据检出到记录的提交（包括嵌套子模块）；未初始化的子模块保持未初始化，不会从远端下载。
 
+### 从 GitHub issue 运行
+
+```sh
+coder --issue https://github.com/owner/repo/issues/123 --output jsonl
+```
+
+`--issue` 是非交互输入，不能和 `-p` 同时使用。coder 会读取 issue 标题、正文和最近评论，把它们作为 untrusted task data 组成任务 prompt；公开仓库无需凭据，私有仓库从 `GITHUB_TOKEN` 或 `GH_TOKEN` 读取 token（不要放到命令行）。任务记录只保存 issue URL、仓库、编号和标题，不保存 token。issue 模式禁止模型创建 commit/branch/tag/PR，最终改动保持未提交，以便提取审查补丁。
+
+运行结束时，issue 任务会在任务目录写入 `patch.diff` 和 `patch.json`；JSONL 的 `run.finished` 事件带 `patch_file`。补丁表示相对启动 commit 的 staged、unstaged 和 untracked 修改；提取使用临时 Git index，不会把 untracked 文件变成真实 index 里的 intent-to-add。完全未跟踪的 virtualenv 依赖目录会按卫生规则排除，排除清单在 `patch.json` 中审计。设计边界见 [docs/m4-github-intake-v0.md](docs/m4-github-intake-v0.md)。
+
 ### 管理任务
 
 ```sh
 coder task list
 coder task open <task-id>
+coder task patch <task-id>
 coder task restore <task-id>
 coder task cleanup <task-id>
 ```
 
-`list` 和 `open` 输出 JSON；可在源仓库之外运行，使用创建任务时的状态目录。任务记录保存活动线程、初始提交、模型名、审批模式和启动前的 checkpoint（如可用），不保存模型凭据。交互模式下，`/fork` 会更新任务的活动线程，之后 `coder resume` 和 `coder task restore` 都使用该线程；仍可用 `/undo` 恢复单轮 checkpoint。
+`list` 和 `open` 输出 JSON；可在源仓库之外运行，使用创建任务时的状态目录。任务记录保存活动线程、初始提交、模型名、审批模式和启动前的 checkpoint（如可用），不保存模型凭据。`patch` 把当前未提交审查补丁写到 stdout，同时刷新任务目录中的 `patch.diff`/`patch.json`；可用 shell 重定向保存副本。交互模式下，`/fork` 会更新任务的活动线程，之后 `coder resume` 和 `coder task restore` 都使用该线程；仍可用 `/undo` 恢复单轮 checkpoint。
 
 `restore` 会将独立 worktree 的已跟踪文件、暂存区和普通未跟踪文件恢复到任务启动时，不回退对话或外部副作用，不触碰忽略文件。恢复前请保存后续改动。有待回答审批或待对账副作用时拒绝恢复；`--in-place` 任务不提供此命令。子模块或 sparse checkout 等不支持 checkpoint 的情况会告警，但仍可运行。 `cleanup` 不删除会话日志；对独立 worktree，仅在没有变更、忽略文件或额外提交且 Git 允许非强制删除时清理。`--in-place` 只清理任务记录，不删除原工作区。
 
@@ -86,7 +97,7 @@ shell 工具支持 `run_in_background`：后台构建、测试或开发服务器
 
 ## 非交互输出
 
-`--output jsonl` 每行输出一个对象，包含 `version: 1`、`type`、`task_id`、`thread_id`。工作区准备成功后，事件依次覆盖启动（`run.started`）、已提交的助手消息与工具调用/结果（`message`、`tool.call`、`tool.result`）、待审批请求（`approval.needed`）和结束（`run.finished`）。工具事件用 `tool_call_id` 关联，不包含原始参数或输出。诊断输出走 stderr。
+`--output jsonl` 每行输出一个对象，包含 `version: 1`、`type`、`task_id`、`thread_id`。GitHub issue 任务的 `run.finished` 还可包含 `patch_file`；提取失败时包含 `patch_error`。工作区准备成功后，事件依次覆盖启动（`run.started`）、已提交的助手消息与工具调用/结果（`message`、`tool.call`、`tool.result`）、待审批请求（`approval.needed`）和结束（`run.finished`）。工具事件用 `tool_call_id` 关联，不包含原始参数或输出。诊断输出走 stderr。
 
 子智能体的消息和工具事件包含可选的 `subtask_id`（父线程的委派工具调用 ID）及 `agent`（产生事件的智能体名称）；`thread_id` 仍指当前运行的父线程。在同一子任务内用 `tool_call_id` 关联工具事件。
 

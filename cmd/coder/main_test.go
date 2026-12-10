@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
@@ -215,6 +216,94 @@ func TestHeadlessCLI(t *testing.T) {
 	}
 }
 
+func TestHeadlessGitHubIssueRunWritesPatchArtifact(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	repo, state := t.TempDir(), t.TempDir()
+	t.Setenv("CODER_HOME", state)
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+	server, _ := fixture(t, "write_file", `{"path":"sample.txt","content":"fixed"}`)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	t.Setenv("THREADS3_OPENAI_API", "chat")
+	oldFetch := fetchGitHubIssue
+	defer func() { fetchGitHubIssue = oldFetch }()
+	var fetchedURL string
+	fetchGitHubIssue = func(context.Context, string) (codergithub.Issue, error) {
+		fetchedURL = "called"
+		return codergithub.Issue{
+			Reference: codergithub.Reference{Owner: "threads3", Repo: "coder", Number: 42},
+			Title:     "Fix sample",
+			Body:      "Replace broken with fixed.",
+			HTMLURL:   "https://github.com/threads3/coder/issues/42",
+		}, nil
+	}
+	t.Chdir(repo)
+	var stdout, stderr bytes.Buffer
+	code := run(ctx, []string{
+		"--issue", "https://github.com/threads3/coder/issues/42",
+		"--model", "openai:coder-fixture", "--approve-mode", "auto", "--output", "jsonl",
+	}, &stdout, &stderr)
+	if code != 0 || fetchedURL == "" {
+		t.Fatalf("issue run exit=%d fetched=%q\nstdout:%s\nstderr:%s", code, fetchedURL, &stdout, &stderr)
+	}
+	lines := bytes.Split(bytes.TrimSpace(stdout.Bytes()), []byte("\n"))
+	var finish wireEvent
+	if err := json.Unmarshal(lines[len(lines)-1], &finish); err != nil {
+		t.Fatal(err)
+	}
+	if finish.PatchFile == "" {
+		t.Fatalf("run.finished missing patch_file: %s", lines[len(lines)-1])
+	}
+	patch, err := os.ReadFile(finish.PatchFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(patch), "fixed") || !strings.Contains(string(patch), "diff --git a/sample.txt b/sample.txt") {
+		t.Fatalf("patch artifact missing edit:\n%s", patch)
+	}
+	metadata, err := os.ReadFile(filepath.Join(filepath.Dir(finish.PatchFile), "patch.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(metadata, []byte(`"files"`)) || !bytes.Contains(metadata, []byte(`"sample.txt"`)) {
+		t.Fatalf("patch metadata missing file list: %s", metadata)
+	}
+	var record workspace.Workspace
+	raw, err := os.ReadFile(filepath.Join(state, "tasks", finish.TaskID, "workspace.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.IssueRepository != "threads3/coder" || record.IssueNumber != 42 || record.IssueTitle != "Fix sample" {
+		t.Fatalf("issue metadata not persisted: %s", raw)
+	}
+}
+
+func TestIssueFlagValidation(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"-p", "x", "--issue", "https://github.com/o/r/issues/1"}, &stdout, &stderr); code != 1 ||
+		!strings.Contains(stderr.String(), "either -p or --issue") {
+		t.Fatalf("conflicting input exit=%d stderr=%s", code, &stderr)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	if code := run(t.Context(), []string{"--issue", "https://github.com/o/r/pull/1", "--model", "openai:fixture"}, &stdout, &stderr); code != 1 ||
+		!strings.Contains(stderr.String(), "issues/<number>") {
+		t.Fatalf("invalid issue URL exit=%d stderr=%s", code, &stderr)
+	}
+}
+
 func TestWireEventIncludesTurnCheckpoint(t *testing.T) {
 	encoded, err := json.Marshal(wireEvent{
 		Event:        t3.Event{Type: "run.finished"},
@@ -350,6 +439,31 @@ func TestTaskLifecycle(t *testing.T) {
 	write(w.Path, "protected.txt", "ignored before restore")
 	gitTest(t, w.Path, "check-ignore", "--", "protected.txt")
 	command(1, "cleanup", w.ID)
+	gitTest(t, w.Path, "update-index", "--split-index")
+	indexPath := gitTest(t, w.Path, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	indexBefore, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := string(command(0, "patch", w.ID))
+	for _, want := range []string{"diff --git a/sample.txt b/sample.txt", "unstaged", "diff --git a/extra.txt b/extra.txt", "protected.txt\n"} {
+		if !strings.Contains(patch, want) {
+			t.Fatalf("task patch missing %q:\n%s", want, patch)
+		}
+	}
+	if strings.Contains(patch, "diff --git a/protected.txt b/protected.txt") {
+		t.Fatalf("ignored file entered task patch:\n%s", patch)
+	}
+	indexAfter, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(indexBefore, indexAfter) {
+		t.Fatal("task patch mutated the real Git index")
+	}
+	if _, err := os.Stat(filepath.Join(state, "tasks", w.ID, "patch.diff")); err != nil {
+		t.Fatalf("canonical patch artifact missing: %v", err)
+	}
 	command(0, "restore", w.ID)
 	protected := filepath.Join(w.Path, "protected.txt")
 	if got, err := os.ReadFile(protected); err != nil || string(got) != "ignored before restore" {

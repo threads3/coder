@@ -1,0 +1,143 @@
+package workspace
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func createPatchSourceRepo(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	runPatchGitTest(t, dir, "init", "-q")
+	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pkg", "fix.py"), []byte("broken\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, dir, "add", ".")
+	runPatchGitTest(t, dir, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "initial")
+	base := strings.TrimSpace(runPatchGitTest(t, dir, "rev-parse", "HEAD"))
+	return dir, base
+}
+
+func runPatchGitTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return string(out)
+}
+
+func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
+	source, _ := createPatchSourceRepo(t)
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	// Make one root-level virtualenv-shaped directory tracked source. A later
+	// generated bin/pip file inside it must be excluded without discarding edits
+	// to the tracked module merely because the directory contains pyvenv.cfg.
+	if err := os.MkdirAll(filepath.Join(source, "venv"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "venv", "pyvenv.cfg"), []byte("home = python\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "venv", "module.py"), []byte("source = False\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, ".gitignore"), []byte("pyvenv.cfg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, source, "add", "-f", ".gitignore", "venv/pyvenv.cfg", "venv/module.py")
+	runPatchGitTest(t, source, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "tracked venv source")
+	base := strings.TrimSpace(runPatchGitTest(t, source, "rev-parse", "HEAD"))
+	runPatchGitTest(t, "", "clone", "--no-hardlinks", "--", source, checkout)
+	runPatchGitTest(t, checkout, "checkout", "--detach", base)
+	if err := os.WriteFile(filepath.Join(checkout, "pkg", "fix.py"), []byte("fixed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{".venv-py39", ".venv-x[y]", ".venv-staged", "pkg/.venv"} {
+		binDir := filepath.Join(checkout, root, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(checkout, root, "pyvenv.cfg"), []byte("home = python\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "pip"), []byte("generated\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Staging without committing must not bypass hygiene: even though the issue
+	// prompt forbids git metadata changes, extraction is the last line of defense
+	// and treats a staged but HEAD-absent environment the same as an untracked one.
+	runPatchGitTest(t, checkout, "add", "-f", ".venv-staged/pyvenv.cfg", ".venv-staged/bin/pip")
+
+	// The marker itself may be ignored while generated dependencies remain
+	// unignored. The ignored-marker scan must still classify the directory as a
+	// virtualenv; otherwise one narrow ignore rule reintroduces the original
+	// dependency pollution.
+	ignoredEnv := filepath.Join(checkout, ".venv-ignored")
+	if err := os.MkdirAll(filepath.Join(ignoredEnv, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ignoredEnv, "pyvenv.cfg"), []byte("home = python\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ignoredEnv, "bin", "pip"), []byte("generated\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// The tracked venv-shaped source directory must remain patchable even though
+	// it contains pyvenv.cfg; only newly generated untracked files inside it are
+	// artifact noise.
+	if err := os.WriteFile(filepath.Join(checkout, "venv", "module.py"), []byte("source = True\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(checkout, "venv", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "venv", "bin", "pip"), []byte("generated\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	patch, files, excluded, err := ExtractPatch(t.Context(), checkout, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(patch, "pkg/fix.py") || !strings.Contains(patch, "venv/module.py") {
+		t.Fatalf("patch missing source files:\n%s", patch)
+	}
+	if strings.Contains(patch, ".venv-py39") || strings.Contains(patch, ".venv-x[y]") || strings.Contains(patch, ".venv-staged") || strings.Contains(patch, "pkg/.venv") || strings.Contains(patch, ".venv-ignored") {
+		t.Fatalf("patch contains generated virtualenv artifacts:\n%s", patch)
+	}
+	joinedFiles := strings.Join(files, "\n")
+	if strings.Contains(joinedFiles, ".venv-py39") || strings.Contains(joinedFiles, ".venv-x[y]") || strings.Contains(joinedFiles, ".venv-staged") || strings.Contains(joinedFiles, "pkg/.venv") || strings.Contains(joinedFiles, ".venv-ignored") {
+		t.Fatalf("model files contain generated virtualenv artifacts: %+v", files)
+	}
+	if len(excluded) != 6 {
+		t.Fatalf("excluded artifact files %+v", excluded)
+	}
+}
+
+func TestExtractPatchRejectsAgentCreatedCommit(t *testing.T) {
+	source, base := createPatchSourceRepo(t)
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	runPatchGitTest(t, "", "clone", "--no-hardlinks", "--", source, checkout)
+	runPatchGitTest(t, checkout, "checkout", "--detach", base)
+	if err := os.WriteFile(filepath.Join(checkout, "pkg", "fix.py"), []byte("fixed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, checkout, "add", ".")
+	runPatchGitTest(t, checkout, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "agent commit")
+	if _, _, _, err := ExtractPatch(t.Context(), checkout, base); err == nil || !strings.Contains(err.Error(), "uncommitted worktree changes") {
+		t.Fatalf("ExtractPatch committed HEAD error %v", err)
+	}
+}
