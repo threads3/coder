@@ -298,6 +298,27 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			finalText: "python -m py_compile pkg/tests/test_validation.py — passed",
 		},
 		{
+			name:      "compilation does not hide a separate test claim",
+			finalText: "python -m py_compile pkg/tests/test_validation.py passed; focused tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "tail reading a file is not django output evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"tests/runtests.py auth_tests | tail test.log"}`), IsError: false, OutputText: "Ran 42 tests in 1.000s\nOK\n[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
+			name: "system test utility is not project test evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"/usr/bin/test -f pkg/fix.py"}`), IsError: false, OutputText: "[exit code: 0]"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
 			name: "pipeline does not prove pytest succeeded",
 			calls: []t3.ToolCall{
 				{ID: "b", Name: "bash", Input: json.RawMessage(`{"command":"pytest -q | tail -20"}`), IsError: false, OutputText: "1 failed\n[exit code: 0]"},

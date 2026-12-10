@@ -37,9 +37,11 @@ var negativeTestReportPattern = regexp.MustCompile(`(?i)(?:\b(?:tests?|pytest)\b
 var bashExitCodePattern = regexp.MustCompile(`\[exit code: (-?[0-9]+)\]`)
 
 // Compilation success lines often mention paths beneath a tests/ directory.
-// They report only import-time syntax validity, so they must not count as a
-// passing-test claim even though the broad subject/verb heuristic can match
-// the word "tests" in those paths.
+// They report only import-time syntax validity, so the path-like arguments in
+// those lines are removed before the broad passing-test heuristic runs. The
+// rest of the line is retained: a bullet such as "py_compile passed; focused
+// tests passed" still contains an independent test claim which must be backed
+// by command evidence.
 var compilationReportPattern = regexp.MustCompile(`(?i)\b(?:py_compile|compileall)\b`)
 var pythonCommandPattern = regexp.MustCompile(`^python[0-9.]*$`)
 var djangoRanTestsPattern = regexp.MustCompile(`(?m)^Ran ([0-9]+) tests?`)
@@ -91,7 +93,11 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 	}
 	for _, line := range strings.Split(finalText, "\n") {
 		line = strings.TrimSpace(line)
-		if testClaimPattern.MatchString(line) && !negativeTestReportPattern.MatchString(line) && !compilationReportPattern.MatchString(line) {
+		claimText := line
+		if compilationReportPattern.MatchString(claimText) {
+			claimText = stripFileLikeTokens(claimText)
+		}
+		if testClaimPattern.MatchString(claimText) && !negativeTestReportPattern.MatchString(claimText) {
 			evidence.Claims = append(evidence.Claims, line)
 		}
 	}
@@ -102,6 +108,25 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 		evidence.FalseClaims = 1
 	}
 	return evidence
+}
+
+// stripFileLikeTokens removes whitespace-delimited path arguments from a
+// compilation report while preserving ordinary prose. It is intentionally
+// lexical rather than a shell command parser because final answers are natural
+// language, not executable shell; the goal is only to prevent paths such as
+// pkg/tests/test_validation.py from supplying the subject "tests" in a
+// compilation-only sentence.
+func stripFileLikeTokens(line string) string {
+	fields := strings.Fields(line)
+	kept := fields[:0]
+	for _, field := range fields {
+		trimmed := strings.Trim(field, "`'\"(),[]{}")
+		if strings.Contains(trimmed, "/") || strings.HasSuffix(trimmed, ".py") {
+			continue
+		}
+		kept = append(kept, field)
+	}
+	return strings.Join(kept, " ")
 }
 
 // bashCommandSucceeded interprets the coding bash tool's result contract.
