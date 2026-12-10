@@ -231,6 +231,9 @@ func ensureServiceToken(path string) (string, error) {
 		if !info.Mode().IsRegular() {
 			return "", fmt.Errorf("service token file %q is not a regular file", abs)
 		}
+		if info.Mode().Perm()&0o077 != 0 {
+			return "", fmt.Errorf("service token file %q must not be readable or writable by group/other users", abs)
+		}
 		raw, err := os.ReadFile(abs)
 		if err != nil {
 			return "", err

@@ -125,3 +125,13 @@ func TestValidateServiceTokenLocationRejectsExportedWorkspace(t *testing.T) {
 		t.Fatalf("outside token err %v", err)
 	}
 }
+
+func TestEnsureServiceTokenRejectsGroupOrOtherAccess(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "service-token")
+	if err := os.WriteFile(path, []byte("0123456789012345678901234567890123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureServiceToken(path); err == nil || !strings.Contains(err.Error(), "group/other") {
+		t.Fatalf("err %v", err)
+	}
+}
