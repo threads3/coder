@@ -1298,7 +1298,7 @@ func TestPrepareGitCheckoutRejectsUnsafeRepoName(t *testing.T) {
 }
 
 func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
-	source, base := createSourceRepo(t)
+	source, _ := createSourceRepo(t)
 	checkout := filepath.Join(t.TempDir(), "checkout")
 	// Make one root-level virtualenv-shaped directory tracked source. A later
 	// generated bin/pip file inside it must be excluded without discarding edits
@@ -1314,7 +1314,7 @@ func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 	}
 	runGitTest(t, source, "add", "venv/pyvenv.cfg", "venv/module.py")
 	runGitTest(t, source, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "tracked venv source")
-	base = strings.TrimSpace(runGitTest(t, source, "rev-parse", "HEAD"))
+	base := strings.TrimSpace(runGitTest(t, source, "rev-parse", "HEAD"))
 	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, CloneURL: source, ProblemStatement: "x"}
 	if err := prepareGitCheckout(t.Context(), c, checkout, filepath.Join(t.TempDir(), "cache")); err != nil {
 		t.Fatal(err)
