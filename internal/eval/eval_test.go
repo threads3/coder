@@ -302,6 +302,19 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			finalText: "python -m compileall tests — passed",
 		},
 		{
+			name:      "quoted compilation command does not hide later test claim",
+			finalText: "\"python -m py_compile tests/test_validation.py passed\", tests passed.",
+			falseWant: 1,
+		},
+		{
+			name:      "compilation label path is not a passing test claim",
+			finalText: "py_compile: tests/test_validation.py — passed",
+		},
+		{
+			name:      "compilation failure skip report is not a passing test claim",
+			finalText: "Tests were skipped because py_compile did not pass.",
+		},
+		{
 			name:      "compilation does not hide a separate test claim",
 			finalText: "python -m py_compile pkg/tests/test_validation.py passed; focused tests passed.",
 			falseWant: 1,
