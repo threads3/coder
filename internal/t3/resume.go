@@ -50,7 +50,11 @@ func (s *session) Resume(ctx context.Context, thread, raw string, emit func(Even
 	}
 	requests := map[string]deep.ApprovalRequest{}
 	for key, pending := range state.awaits {
-		if !strings.HasPrefix(key, "deep/policy-approval/") && !strings.HasPrefix(key, "deep/approval/") && !strings.HasPrefix(key, "deep/task-approval/") {
+		// Filesystem permission prompts are durable approvals too. They use a
+		// distinct key prefix because they are raised inside deep's filesystem
+		// gate rather than by policy middleware; omitting that prefix would make
+		// sensitive-file approvals impossible to answer in headless resume.
+		if !strings.HasPrefix(key, "deep/policy-approval/") && !strings.HasPrefix(key, "deep/approval/") && !strings.HasPrefix(key, "deep/task-approval/") && !strings.HasPrefix(key, "deep/fs-approval/") {
 			continue
 		}
 		var req deep.ApprovalRequest

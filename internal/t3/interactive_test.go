@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,23 @@ import (
 	"github.com/threads3/coder/internal/workspace"
 	"github.com/threads3/threads3/log"
 )
+
+var ansiStylePattern = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// compactInteractiveView removes terminal styling and fixed-width row padding,
+// then joins physical rows without inserting whitespace. The soft-wrapping
+// viewport may split a logical approval line in the middle of a word, so
+// strings.Fields would incorrectly invent spaces that were never in the tool
+// arguments. Tests use this only for content assertions, never for layout
+// assertions where physical wrapping itself is significant.
+func compactInteractiveView(view string) string {
+	plain := ansiStylePattern.ReplaceAllString(view, "")
+	lines := strings.Split(plain, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " ")
+	}
+	return strings.Join(lines, "")
+}
 
 type modelRequest struct {
 	Model    string `json:"model"`
@@ -256,12 +274,12 @@ func TestInteractiveHelpLeavesConversationTextIntact(t *testing.T) {
 	m, cmd = submitInteractive(m, "Preview a write")
 	m = drainInteractive(t, m, cmd)
 	m, _ = submitInteractive(m, "/help")
-	view := m.View().Content
+	view := compactInteractiveView(m.View().Content)
 	for _, want := range []string{
 		"Prompt: " + original,
 		"Reply: " + original,
-		"  + " + original,
-		"approval required: write_file {\"content\":\"" + original,
+		"+ " + original,
+		"approval required: write_file policy requires approval for write_file {\"content\":\"" + original,
 		"/model [spec] /compact /cost /approve-mode [plan|ask|auto|yolo] /undo /tree /fork [id]",
 	} {
 		if !strings.Contains(view, want) {
@@ -409,7 +427,12 @@ func TestInteractiveApprovalModeDoesNotChangeReplay(t *testing.T) {
 			m, cmd = submitInteractive(m, "Reply with text only")
 			m = drainInteractive(t, m, cmd)
 			checkFile("after attempted switch and replay")
-			if view := m.View().Content; !strings.Contains(view, "New text only.") || strings.Contains(view, " approval ") {
+			view := m.View().Content
+			wantApprovals := 0
+			if test.reject {
+				wantApprovals = 1
+			}
+			if !strings.Contains(view, "New text only.") || strings.Count(view, "approval required:") != wantApprovals {
 				t.Errorf("text-only turn did not finish without another approval: %q", view)
 			}
 			m, cmd = submitInteractive(m, "Do a new write")

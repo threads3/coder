@@ -32,6 +32,11 @@ type Options struct {
 	// independent eval invocations in one process cannot affect one another.
 	Budget         t3.Budget
 	FallbackModels []string
+	// Policy is the same canonical safety-policy snapshot a normal task stores
+	// in workspace.json. Every benchmark case receives identical bytes so policy
+	// comparisons are part of the controlled eval configuration rather than an
+	// accidental property of the process that launched it.
+	Policy         json.RawMessage
 	Python         string
 	Concurrency    int
 	HarnessWorkers int
@@ -320,6 +325,7 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 		ApprovalMode:   opt.ApprovalMode,
 		Budget:         opt.Budget,
 		FallbackModels: append([]string(nil), opt.FallbackModels...),
+		Policy:         append(json.RawMessage(nil), opt.Policy...),
 	}
 	thread := "eval-" + c.InstanceID
 	result, recovery, err := runAgentWithRecovery(ctx, cfg, thread, c, index, opt, emit)

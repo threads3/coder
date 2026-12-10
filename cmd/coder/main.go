@@ -41,6 +41,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	output := flags.String("output", "text", "headless output format: text or jsonl")
 	inPlace := flags.Bool("in-place", false, "use the current Git checkout instead of a new worktree")
 	governance := addBudgetFlags(flags)
+	safetyFlags := addPolicyFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -77,6 +78,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
+	policySnapshot, err := safetyFlags.snapshot(state)
+	if err != nil {
+		return fail(err)
+	}
 	w, err := workspace.Prepare(ctx, dir, state, *inPlace)
 	if err != nil {
 		return fail(err)
@@ -90,6 +95,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	w.BudgetMaxTurns, w.BudgetMaxInputTokens, w.BudgetMaxOutputTokens = budget.MaxTurns, budget.MaxInputTokens, budget.MaxOutputTokens
 	w.BudgetMaxDuration, w.BudgetMaxCostUSD = budget.MaxDuration, budget.MaxCostUSD
 	w.FallbackModels = append([]string(nil), fallbackModels...)
+	w.Policy = append(json.RawMessage(nil), policySnapshot...)
 	w.Checkpoint, err = t3.CreateCheckpoint(ctx, w.Path)
 	if err != nil {
 		if ctx.Err() != nil {

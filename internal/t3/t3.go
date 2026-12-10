@@ -79,7 +79,11 @@ type Config struct {
 	// They are composed into the concrete model object rather than installed as
 	// middleware: model-level failover preserves backup streaming deltas, and
 	// declarative sub-agents inheriting the main model receive the same chain.
-	FallbackModels       []string
+	FallbackModels []string
+	// Policy is the exact merged safety-policy snapshot for this task. It is
+	// raw JSON because durable task records must round-trip the launch-time
+	// policy without coupling internal/workspace to framework types.
+	Policy               json.RawMessage
 	OnThreadChange       func(string) error
 	OnApprovalModeChange func(string) error
 }
@@ -230,6 +234,14 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 	// multi-file edit tool; the pinned threads3 version executes those patches
 	// with snapshot-based rollback when a backend operation fails.
 	fileTools := append(append([]string(nil), deep.FileTools...), deep.ToolApplyPatch)
+	safetyPolicy, err := loadSafetyPolicy(cfg.Policy)
+	if err != nil {
+		return nil, err
+	}
+	toolRules, err := toolPolicyRules(safetyPolicy)
+	if err != nil {
+		return nil, err
+	}
 	deepOptions := []deep.Option{
 		deep.WithFileTools(fileTools...),
 		// The exploration specialist is part of coder's product workflow:
@@ -249,12 +261,14 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 			ReadOnly: true,
 		}),
 	}
+	rules := []policy.Rule{
+		{Tool: "web_fetch", Decision: policy.DecisionDeny},
+		{Tool: "web_search", Decision: policy.DecisionDeny},
+	}
+	rules = append(rules, toolRules...)
 	coding := code.Config{
 		Name: "coder", Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
-		Rules: []policy.Rule{
-			{Tool: "web_fetch", Decision: policy.DecisionDeny},
-			{Tool: "web_search", Decision: policy.DecisionDeny},
-		},
+		Rules:        rules,
 		SystemPrompt: workflowPrompt,
 		Middleware:   middleware,
 		DeepOptions:  deepOptions,
@@ -263,6 +277,15 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 	if err != nil {
 		return nil, err
 	}
+	permissions, err := installSafetyPolicy(env, cfg.Policy)
+	if err != nil {
+		return nil, err
+	}
+	deepOptions = append(deepOptions, deep.WithPermissions(permissions...))
+	// Config captured the earlier slice header by value; publish the appended
+	// permissions explicitly so rebuilding the agent cannot silently drop the
+	// safety filesystem rules when append allocates a new backing array.
+	coding.DeepOptions = deepOptions
 	if runtime.GOOS == "linux" && isWithin("/tmp", cfg.GitCommonDir) && !isWithin(env.Workdir, cfg.GitCommonDir) {
 		env.Sandbox.Impl = gitMetadataSandbox{Sandbox: env.Sandbox.ImplOrDefault(), path: cfg.GitCommonDir}
 	}
