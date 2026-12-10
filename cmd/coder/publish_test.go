@@ -283,7 +283,7 @@ func TestPublishBodyCountsExactSuccessfulEvidenceCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := publishBody(w, evidence, true)
-	if !strings.Contains(body, "Successful zero-exit test commands: `2`") {
+	if !strings.Contains(body, "Successful zero-exit test commands: `2`") || !strings.Contains(body, "Test-looking commands attempted: `2`") {
 		t.Fatalf("publish body undercounted distinct exact commands:\n%s", body)
 	}
 }

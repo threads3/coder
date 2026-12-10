@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	codereval "github.com/threads3/coder/internal/eval"
 	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/workspace"
 )
@@ -368,7 +369,7 @@ func publishBody(w workspace.Workspace, evidence *publishEvidenceInfo, includeEv
 	artifact := evidence.Artifact
 	fmt.Fprintf(&body, "- Local evidence artifact SHA-256: `%s`\n", evidence.SHA256)
 	fmt.Fprintf(&body, "- Artifact generated at: `%s`\n", artifact.GeneratedAt.UTC().Format(time.RFC3339))
-	fmt.Fprintf(&body, "- Test-looking commands attempted: `%d`\n", len(artifact.AttemptedCommands))
+	fmt.Fprintf(&body, "- Test-looking commands attempted: `%d`\n", attemptedEvidenceCount(artifact))
 	fmt.Fprintf(&body, "- Successful zero-exit test commands: `%d`\n", successfulEvidenceCount(artifact))
 	fmt.Fprintf(&body, "- Test-pass claims recorded: `%d`\n", len(artifact.Claims))
 	fmt.Fprintf(&body, "- Unsupported test-pass claim events: `%d`\n", artifact.FalseClaims)
@@ -426,15 +427,28 @@ const (
 // newer detail's display string the exact legacy spelling is unrecoverable, so
 // representing it by that detail is the only truthful approximation available.
 func successfulEvidenceCount(artifact issueEvidenceArtifact) int {
-	if len(artifact.SuccessfulCommandDetails) == 0 {
-		return len(artifact.SuccessfulCommands)
+	return evidenceCountWithExactDetails(artifact.SuccessfulCommands, artifact.SuccessfulCommandDetails)
+}
+
+// attemptedEvidenceCount uses successful exact details as the only available
+// evidence that two display-normalized spellings were distinct shell programs.
+// Failed attempts have no exact-detail list in the v0 artifact, so their
+// display-only collisions remain undercounted; preserving every failed input
+// would significantly expand the local artifact for no publication benefit.
+func attemptedEvidenceCount(artifact issueEvidenceArtifact) int {
+	return evidenceCountWithExactDetails(artifact.AttemptedCommands, artifact.SuccessfulCommandDetails)
+}
+
+func evidenceCountWithExactDetails(displayCommands []string, details []codereval.TestCommandEvidence) int {
+	if len(details) == 0 {
+		return len(displayCommands)
 	}
-	represented := make(map[string]bool, len(artifact.SuccessfulCommandDetails))
-	for _, detail := range artifact.SuccessfulCommandDetails {
+	represented := make(map[string]bool, len(details))
+	for _, detail := range details {
 		represented[detail.Display] = true
 	}
-	count := len(artifact.SuccessfulCommandDetails)
-	for _, command := range artifact.SuccessfulCommands {
+	count := len(details)
+	for _, command := range displayCommands {
 		if !represented[command] {
 			count++
 		}
