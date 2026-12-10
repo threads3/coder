@@ -3,6 +3,7 @@ package eval
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -338,7 +339,7 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 
 	cfg := t3.Config{
 		Workdir:          workspace,
-		ConfigDir:        filepath.Join(caseDir, "threads3"),
+		ConfigDir:        evalConfigDir(caseDir, opt.RunID),
 		Model:            opt.Model,
 		ApprovalMode:     opt.ApprovalMode,
 		Budget:           opt.Budget,
@@ -574,6 +575,20 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 func defaultRunID() string {
 	now := time.Now().UTC()
 	return "eval-" + now.Format("20060102-150405") + "-" + strconv.FormatInt(now.UnixNano(), 36)
+}
+
+// evalConfigDir scopes durable agent state to the benchmark run identity
+// rather than only to the case directory. Output directories are operator
+// artifacts and may be reused for comparisons; without this boundary a second
+// run would inherit the first run's threads3 session logs, resume the wrong
+// conversation, and contaminate mixed-model cost attribution. The keyed
+// digest keeps the directory stable across process restarts of the same
+// logical run while making arbitrary user-supplied run IDs safe as one path
+// segment. The full digest would be needlessly long for logs, so the first
+// eight bytes provide a collision-resistant filesystem namespace here.
+func evalConfigDir(caseDir, runID string) string {
+	digest := sha256.Sum256([]byte(runID))
+	return filepath.Join(caseDir, "threads3", fmt.Sprintf("run-%x", digest[:8]))
 }
 
 func issuePrompt(c Case, sandboxNetwork bool) string {

@@ -1327,3 +1327,23 @@ func evalSSETool(w http.ResponseWriter, id, name, args string) {
 		"index": 0, "id": id, "type": "function", "function": map[string]string{"name": name, "arguments": args},
 	}}}, "tool_calls")
 }
+
+func TestEvalConfigDirScopesDurableStateByRun(t *testing.T) {
+	caseDir := t.TempDir()
+	first := evalConfigDir(caseDir, "run/one/../../outside")
+	if got := evalConfigDir(caseDir, "run/one/../../outside"); got != first {
+		t.Fatalf("same run id produced different config dirs: %q vs %q", first, got)
+	}
+	second := evalConfigDir(caseDir, "run/two")
+	if second == first {
+		t.Fatalf("different run ids share config dir %q", first)
+	}
+	for _, dir := range []string{first, second} {
+		if !strings.HasPrefix(dir, filepath.Join(caseDir, "threads3")+string(os.PathSeparator)) {
+			t.Fatalf("config dir %q escapes case threads3 root", dir)
+		}
+		if strings.Contains(filepath.Base(dir), "/") || strings.Contains(filepath.Base(dir), "\\") {
+			t.Fatalf("config dir %q contains path separators in its final segment", dir)
+		}
+	}
+}
