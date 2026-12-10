@@ -659,7 +659,7 @@ func estimateCost(spec string, usage *schema.Usage) (float64, bool) {
 		}
 		return pricing.Cost(*usage)
 	}
-	if len(entry.Price.Tiers) != 0 {
+	if len(entry.Price.Tiers) != 0 && !cumulativeUsageCertainlyBaseTier(*usage, entry.Price.Tiers) {
 		// Catalog tiers are defined per request, while agent.Result.Usage is a
 		// cumulative invocation total. The same total can legitimately represent
 		// one large request or several smaller requests in different tiers, so a
@@ -668,6 +668,24 @@ func estimateCost(spec string, usage *schema.Usage) (float64, bool) {
 		return 0, false
 	}
 	return entry.Cost(*usage)
+}
+
+// cumulativeUsageCertainlyBaseTier reports whether a cumulative input total is
+// low enough to prove that every constituent request stayed in the base pricing
+// tier. Pricing counts uncached and cached input toward the same request-size
+// threshold; summing them is conservative because no individual request can
+// have had more input than the invocation total.
+func cumulativeUsageCertainlyBaseTier(usage schema.Usage, tiers []t3model.PricingTier) bool {
+	if len(tiers) == 0 {
+		return true
+	}
+	threshold := tiers[0].AboveInputTokens
+	for _, tier := range tiers[1:] {
+		if tier.AboveInputTokens < threshold {
+			threshold = tier.AboveInputTokens
+		}
+	}
+	return usage.InputTokens+usage.CacheReadTokens+usage.CacheWriteTokens <= threshold
 }
 
 // writePredictions emits one JSONL row for every selected case, including an

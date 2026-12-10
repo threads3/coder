@@ -445,6 +445,17 @@ func TestEstimateCostUsesCatalogPricing(t *testing.T) {
 	// may be one request above the tier threshold or two independent 60,000-token
 	// requests below it. Until eval carries per-call usage, the accurate result is
 	// unknown rather than a single blended tier applied to the whole case.
+	// A cumulative total below the first threshold is still exact: every
+	// constituent request must also have been below that threshold, so the base
+	// tier certainly applied. The haiku base rates are input $0.10/MTok and
+	// output $0.50/MTok.
+	cost, known = estimateCost("anthropic:claude-haiku-5-5", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
+	if !known {
+		t.Fatal("base-tier cumulative usage produced an unknown cost")
+	}
+	if math.Abs(cost-0.00035) > 1e-9 {
+		t.Fatalf("base-tier haiku cost %.8f", cost)
+	}
 	if _, known := estimateCost("anthropic:claude-haiku-5-5", &schema.Usage{InputTokens: 120000, OutputTokens: 1000, Known: true}); known {
 		t.Fatal("tiered cumulative usage unexpectedly produced a known cost")
 	}
