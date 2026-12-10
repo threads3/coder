@@ -27,7 +27,7 @@
 - 提取使用临时 Git index 副本执行 `git add -N`：补丁能表示 untracked 文件，但不会把 intent-to-add 写回真实 index。也就是说读取 artifact 不应改变任务本身的 Git 状态。
 - 完全未被 HEAD 跟踪、带 `pyvenv.cfg` 的 virtualenv 目录仍按 coder#19 的卫生规则排除；排除清单写入 `patch.json` 的 `excluded_files`。混合 tracked 源码的目录不做猜测性过滤，宁可保留噪声也不丢真实修复。
 - `patch.json` 记录生成时间、是否为空、文件清单、排除文件和 base commit；patch 内容本体固定在 `patch.diff`。
-- initialized submodule 内的未提交内容或 submodule HEAD 变化不能用单个 superproject patch 无损传输；当前提取会明确报错，而不是输出看似成功但漏掉子模块修复的补丁。
+- initialized submodule 内的未提交内容、submodule HEAD 变化或新嵌入仓库不能用单个 superproject patch 无损传输；当前提取会明确报错，而不是输出看似成功但漏掉子模块修复的补丁。
 - `run.finished` JSONL 对 issue 任务增加 `patch_file`；提取失败时增加 `patch_error`。文本模式把 artifact 路径写到 stderr，避免污染 stdout 中的模型回答。
 
 ## 后续不属于本切片
