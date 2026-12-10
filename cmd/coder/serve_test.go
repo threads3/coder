@@ -73,8 +73,19 @@ func TestServiceWorkspacesExportsRecordedTask(t *testing.T) {
 		t.Fatalf("workspaces %#v", workspaces)
 	}
 	got := workspaces[0]
-	if got.Name != w.ID || got.Lock == nil || got.Config.SessionStorePath != "" || got.Config.Workdir != w.Path || got.Config.AgentName != w.ID {
+	if got.Name != w.ID || got.Lock == nil || got.Reload == nil || got.Config.SessionStorePath != "" || got.Config.Workdir != w.Path || got.Config.AgentName != w.ID {
 		t.Fatalf("workspace export %+v", got)
+	}
+	w.ApprovalMode = "plan"
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := got.Reload(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ApprovalMode != "plan" {
+		t.Fatalf("reloaded approval mode %q", reloaded.ApprovalMode)
 	}
 	unlock, err := got.Lock(t.Context())
 	if err != nil {

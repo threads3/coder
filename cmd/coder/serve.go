@@ -140,21 +140,11 @@ func serviceWorkspaces(ctx context.Context, state string) ([]t3.ServiceWorkspace
 	out := make([]t3.ServiceWorkspace, 0, len(items))
 	var warnings []error
 	for _, item := range items {
-		w, err := workspace.Open(ctx, state, item.ID)
+		cfg, err := serviceWorkspaceConfig(ctx, state, item.ID)
 		if err != nil {
 			warnings = append(warnings, fmt.Errorf("skip %s: %w", item.ID, err))
 			continue
 		}
-		if w.Model == "" || w.ApprovalMode == "" {
-			warnings = append(warnings, fmt.Errorf("skip %s: task does not have recorded session settings", item.ID))
-			continue
-		}
-		cfg := taskConfig(state, w)
-		// The service injects its already-open shared store object. Clearing the
-		// standalone reopen path is not merely an optimization: it makes accidental
-		// ownership of two SQLite connections by one agent explicit instead of
-		// creating avoidable write contention.
-		cfg.SessionStorePath = ""
 		id := item.ID
 		out = append(out, t3.ServiceWorkspace{
 			Name:   id,
@@ -162,9 +152,34 @@ func serviceWorkspaces(ctx context.Context, state string) ([]t3.ServiceWorkspace
 			Lock: func(ctx context.Context) (func() error, error) {
 				return workspace.Lock(ctx, state, id)
 			},
+			Reload: func(ctx context.Context) (t3.Config, error) {
+				return serviceWorkspaceConfig(ctx, state, id)
+			},
 		})
 	}
 	return out, warnings
+}
+
+// serviceWorkspaceConfig reads the current durable task settings for one
+// exported workspace. It is used both for startup registration and for the
+// per-operation reload hook, so an operator tightening the persisted approval
+// mode takes effect before the next service invocation rather than only after
+// a service restart.
+func serviceWorkspaceConfig(ctx context.Context, state, id string) (t3.Config, error) {
+	w, err := workspace.Open(ctx, state, id)
+	if err != nil {
+		return t3.Config{}, err
+	}
+	if w.Model == "" || w.ApprovalMode == "" {
+		return t3.Config{}, errors.New("task does not have recorded session settings")
+	}
+	cfg := taskConfig(state, w)
+	// The service injects its already-open shared store object. Clearing the
+	// standalone reopen path is not merely an optimization: it makes accidental
+	// ownership of two SQLite connections by one agent explicit instead of
+	// creating avoidable write contention.
+	cfg.SessionStorePath = ""
+	return cfg, nil
 }
 
 // ensureServiceToken reads or creates the local operator credential. The token

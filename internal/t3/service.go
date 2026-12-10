@@ -10,6 +10,7 @@ import (
 
 	"github.com/threads3/threads3/agent"
 	"github.com/threads3/threads3/durable"
+	"github.com/threads3/threads3/log"
 	"github.com/threads3/threads3/schema"
 	"github.com/threads3/threads3/x/code"
 	"github.com/threads3/threads3/x/serve"
@@ -33,6 +34,12 @@ type ServiceWorkspace struct {
 	// operation: a run paused for approval releases it, allowing the operator's
 	// approval resume to enter the same workspace.
 	Lock func(context.Context) (func() error, error)
+	// Reload rereads the workspace's durable launch settings before a service
+	// operation uses the agent. cmd/coder installs this hook because interactive
+	// operators can tighten the persisted approval mode while the service is
+	// running; a long-lived worker must not execute new requests under the stale
+	// broader mode. Tests may leave it nil when Config is immutable.
+	Reload func(context.Context) (Config, error)
 }
 
 // ServiceConfig configures the single-operator service wrapper. Store is
@@ -59,34 +66,108 @@ type Service struct {
 }
 
 type workspaceAgentFactory struct {
-	cfg  Config
-	name string
-	lock func(context.Context) (func() error, error)
-	once sync.Once
-	a    *code.Agent
-	err  error
+	cfg    Config
+	name   string
+	lock   func(context.Context) (func() error, error)
+	reload func(context.Context) (Config, error)
+	store  log.Store
+
+	mu      sync.Mutex
+	key     string
+	a       *code.Agent
+	retired []*code.Agent
 }
 
-func (f *workspaceAgentFactory) build(context.Context) (serve.Agent, error) {
-	f.once.Do(func() {
-		mode, err := code.ParseApprovalMode(f.cfg.ApprovalMode)
+// workspaceConfig resolves the config revision for one service operation.
+// Static tests can use the immutable launch config, while the real CLI host
+// rereads workspace.json. The service store is always injected here rather
+// than trusting a reloaded record: workspace.json is operator-owned durable
+// metadata, but service architecture requires one authoritative thread store.
+func (f *workspaceAgentFactory) workspaceConfig(ctx context.Context) (Config, error) {
+	cfg := f.cfg
+	if f.reload != nil {
+		reloaded, err := f.reload(ctx)
 		if err != nil {
-			f.err = err
-			return
+			return Config{}, err
 		}
-		f.a, f.err = buildCodingAgent(f.cfg, f.cfg.Model, mode)
-	})
-	if f.err != nil {
-		return nil, f.err
+		cfg = reloaded
 	}
-	return lockedWorkspaceAgent{Agent: f.a, lock: f.lock}, nil
+	if cfg.Workdir == "" {
+		return Config{}, fmt.Errorf("service workspace %q has no workdir", f.name)
+	}
+	if cfg.SessionStorePath != "" {
+		return Config{}, fmt.Errorf("service workspace %q must use the service store object, not a private store path", f.name)
+	}
+	cfg.SessionStore = f.store
+	return cfg, nil
+}
+
+// configRevision identifies the operator-controlled agent construction inputs
+// that may change while the service is running. Today the persisted mutable
+// input is ApprovalMode; Model is included because both are durable session
+// settings and rebuilding on either change keeps the comparison honest if a
+// future /model persistence path is added. Launch-time policy, budget and
+// workspace bindings are immutable by product design.
+func configRevision(cfg Config) string {
+	return cfg.Model + "\x00" + cfg.ApprovalMode
+}
+
+func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) {
+	cfg, err := f.workspaceConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	key := configRevision(cfg)
+	f.mu.Lock()
+	if f.a != nil && f.key == key {
+		a := f.a
+		f.mu.Unlock()
+		return lockedWorkspaceAgent{Agent: a, lock: f.lock}, nil
+	}
+	f.mu.Unlock()
+
+	mode, err := code.ParseApprovalMode(cfg.ApprovalMode)
+	if err != nil {
+		return nil, err
+	}
+	built, err := buildCodingAgent(cfg, cfg.Model, mode)
+	if err != nil {
+		return nil, err
+	}
+
+	f.mu.Lock()
+	if f.a != nil && f.key == key {
+		// A concurrent operation won the construction race. Keep the older live
+		// agent rather than closing it underneath its in-flight invocation.
+		a := f.a
+		f.mu.Unlock()
+		_ = built.Close()
+		return lockedWorkspaceAgent{Agent: a, lock: f.lock}, nil
+	}
+	if f.a != nil {
+		// Do not close a superseded agent immediately: an operation that already
+		// received it may still be unwinding. Retire it until service shutdown;
+		// new operations nevertheless use the tightened/current construction.
+		f.retired = append(f.retired, f.a)
+	}
+	f.a, f.key = built, key
+	f.mu.Unlock()
+	return lockedWorkspaceAgent{Agent: built, lock: f.lock}, nil
 }
 
 func (f *workspaceAgentFactory) close() error {
-	if f.a == nil {
-		return nil
+	f.mu.Lock()
+	agents := append([]*code.Agent(nil), f.retired...)
+	if f.a != nil {
+		agents = append(agents, f.a)
 	}
-	return f.a.Close()
+	f.retired, f.a, f.key = nil, nil, ""
+	f.mu.Unlock()
+	var err error
+	for _, a := range agents {
+		err = errors.Join(err, a.Close())
+	}
+	return err
 }
 
 // lockedWorkspaceAgent applies the product's per-checkout execution lock at
@@ -242,7 +323,7 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 		if workspace.Lock == nil {
 			return fail(fmt.Errorf("service workspace %q has no execution lock", workspace.Name))
 		}
-		factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock}
+		factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, store: cfg.Store.Threads}
 		factories = append(factories, factory)
 		bindings[workspace.Name] = agentCfg.Workdir
 		registry.RegisterInfo(serve.AgentInfo{

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/threads3/threads3/log"
 )
 
 // TestServiceRunUsesSharedSQLStoreAndWorkspaceLock exercises the product
@@ -261,5 +263,44 @@ func TestServiceCanContinueCLIStartedSharedThread(t *testing.T) {
 	service.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"done"`) {
 		t.Fatalf("service continuation %d: %s", w.Code, w.Body)
+	}
+}
+
+// TestWorkspaceFactoryRebuildsWhenApprovalModeTightens proves that a persisted
+// operator policy change is honored by the next service operation even though
+// workspace agents are otherwise cached for process-manager continuity.
+func TestWorkspaceFactoryRebuildsWhenApprovalModeTightens(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "fixture")
+	mode := "auto"
+	base := Config{
+		Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:fixture", ApprovalMode: mode,
+	}
+	factory := &workspaceAgentFactory{
+		cfg:  base,
+		name: "task-dynamic",
+		lock: func(context.Context) (func() error, error) { return func() error { return nil }, nil },
+		reload: func(context.Context) (Config, error) {
+			next := base
+			next.ApprovalMode = mode
+			return next, nil
+		},
+		store: log.NewMemory(),
+	}
+	if _, err := factory.build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	first := factory.a
+	mode = "plan"
+	if _, err := factory.build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if factory.a == first {
+		t.Fatal("tightened approval mode reused the stale workspace agent")
+	}
+	if len(factory.retired) != 1 || factory.retired[0] != first {
+		t.Fatalf("retired agents = %#v", factory.retired)
+	}
+	if err := factory.close(); err != nil {
+		t.Fatal(err)
 	}
 }
