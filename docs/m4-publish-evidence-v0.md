@@ -23,5 +23,5 @@
 ## 非目标
 
 - 不把 evidence 变成 merge gate、status check 或机器可验证证明。
-- 不自动评论 issue、不同步 CI/review、不自动 merge。
+- 不自动评论 issue、不自动 merge；手动只读 `coder task status` 的 CI/review 拉取由 `docs/m4-github-status-v0.md` 补充。
 - 不尝试自动识别并脱敏命令中的所有敏感信息；这正是默认不上传命令文本的原因。

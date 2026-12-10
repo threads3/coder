@@ -32,7 +32,7 @@
 
 ## 后续不属于本切片
 
-- 自动创建分支、push、PR、issue 评论或状态同步。
-- GitHub Enterprise、多 host、GraphQL、review comment/CI 查询。
+- 自动创建分支、push、PR、issue 评论或自动状态同步；手动只读 `coder task status` 的 CI/review 拉取由 `docs/m4-github-status-v0.md` 补充。
+- GitHub Enterprise、多 host、GraphQL review-thread resolution 查询。
 - webhook/轮询触发的托管 worker；这是 M5 方向。
 - issue 内容增量刷新。当前 durable thread 保留启动时确切输入；resume 不静默改变任务需求。

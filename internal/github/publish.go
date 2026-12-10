@@ -207,6 +207,22 @@ func (e *StatusError) Error() string {
 // process memory and request headers only; errors include the API response
 // body, never the Authorization header or token value.
 func (c Client) doJSON(ctx context.Context, method, endpoint string, input, output any, expected ...int) error {
+	body, _, err := c.doJSONResponse(ctx, method, endpoint, input, expected...)
+	if err != nil || output == nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	if err := decoder.Decode(output); err != nil {
+		return fmt.Errorf("decode GitHub API response: %w", err)
+	}
+	return nil
+}
+
+// doJSONResponse keeps response headers available to pagination-aware callers
+// while preserving the single credential and error-handling boundary. Response
+// bodies remain capped; a too-large successful payload fails at decode time
+// rather than being silently accepted as complete data.
+func (c Client) doJSONResponse(ctx context.Context, method, endpoint string, input any, expected ...int) ([]byte, http.Header, error) {
 	if strings.TrimSpace(c.BaseURL) == "" {
 		c.BaseURL = defaultBaseURL
 	}
@@ -218,14 +234,14 @@ func (c Client) doJSON(ctx context.Context, method, endpoint string, input, outp
 	if input != nil {
 		raw, err := json.Marshal(input)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		body = bytes.NewReader(raw)
 	}
 	fullURL := strings.TrimRight(c.BaseURL, "/") + endpoint
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
@@ -237,7 +253,7 @@ func (c Client) doJSON(ctx context.Context, method, endpoint string, input, outp
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("GitHub API request: %w", err)
+		return nil, nil, fmt.Errorf("GitHub API request: %w", err)
 	}
 	defer resp.Body.Close()
 	ok := false
@@ -249,15 +265,11 @@ func (c Client) doJSON(ctx context.Context, method, endpoint string, input, outp
 	}
 	if !ok {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return &StatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+		return nil, resp.Header, &StatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body))}
 	}
-	if output == nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, resp.Header, fmt.Errorf("read GitHub API response: %w", err)
 	}
-	decoder := json.NewDecoder(io.LimitReader(resp.Body, 4<<20))
-	if err := decoder.Decode(output); err != nil {
-		return fmt.Errorf("decode GitHub API response: %w", err)
-	}
-	return nil
+	return responseBody, resp.Header, nil
 }
