@@ -184,7 +184,6 @@ func TestWriteIssueEvidenceArtifactFailedRerunInvalidatesPriorPass(t *testing.T)
 		ID:         "test-revision-failure",
 		Name:       "bash",
 		Input:      json.RawMessage(`{"command":"pytest -q"}`),
-		IsError:    true,
 		OutputText: "1 failed\n[exit code: 1]",
 	}
 	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{failedRerun}, Text: "Tests passed."}); err != nil {
@@ -213,6 +212,27 @@ func TestWriteIssueEvidenceArtifactFailedRerunKeepsUnrelatedPriorPass(t *testing
 	artifact := readIssueEvidence(t, path)
 	if artifact.FalseClaims != 0 {
 		t.Fatalf("one failed rerun discredited an unrelated passing check: %+v", artifact)
+	}
+}
+
+func TestWriteIssueEvidenceArtifactRejectedRerunDoesNotInvalidatePriorPass(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{successfulPytestCall()}}); err != nil {
+		t.Fatal(err)
+	}
+	rejectedRerun := t3.ToolCall{
+		ID:         "test-revision-rejected",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"pytest -q"}`),
+		IsError:    true,
+		OutputText: "tool call rejected",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{rejectedRerun}, Text: "Tests passed."}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if artifact.FalseClaims != 0 {
+		t.Fatalf("rejected rerun was treated as an observed test failure: %+v", artifact)
 	}
 }
 

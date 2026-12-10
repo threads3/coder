@@ -131,20 +131,21 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 	return path, nil
 }
 
-// failedReruns returns the prior successful checks whose current rerun did
-// not succeed. Display normalization is the only common key available for
+// failedReruns returns the prior successful checks whose current rerun was
+// observed failing. Display normalization is the only common key available for
 // failed commands because failed exact inputs are not retained in the v0
 // artifact. That deliberately conservative comparison can treat two whitespace
 // variants as the same check, but invalidation remains per command: a failed
 // pytest rerun discredits pytest's stale pass, not an unrelated passing Go
-// suite.
+// suite. Rejected or otherwise unexecuted calls never enter FailedCommands, so
+// declining a rerun cannot erase the evidence of the earlier real pass.
 func failedReruns(priorSuccessful []string, current codereval.TestEvidence) map[string]bool {
 	successfulNow := make(map[string]bool, len(current.SuccessfulCommands))
 	for _, command := range current.SuccessfulCommands {
 		successfulNow[command] = true
 	}
-	failedNow := make(map[string]bool)
-	for _, command := range current.AttemptedCommands {
+	failedNow := make(map[string]bool, len(current.FailedCommands))
+	for _, command := range current.FailedCommands {
 		if !successfulNow[command] {
 			failedNow[command] = true
 		}

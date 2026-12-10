@@ -25,7 +25,12 @@ type TestCommandEvidence struct {
 // TestEvidence is the auditable result of comparing what the agent said with
 // what its committed shell trajectory actually did.
 type TestEvidence struct {
-	AttemptedCommands        []string              `json:"attempted_commands,omitempty"`
+	AttemptedCommands []string `json:"attempted_commands,omitempty"`
+	// FailedCommands is narrower than "attempted but not successful". A command
+	// enters this list only when the shell really executed it and the process
+	// exited nonzero. Rejected or otherwise unexecuted tool calls are absent:
+	// they are missing evidence, not observations of failing tests.
+	FailedCommands           []string              `json:"failed_commands,omitempty"`
 	SuccessfulCommands       []string              `json:"successful_commands,omitempty"`
 	SuccessfulCommandDetails []TestCommandEvidence `json:"successful_command_details,omitempty"`
 	Claims                   []string              `json:"claims,omitempty"`
@@ -355,6 +360,8 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 		if bashCommandSucceeded(call) && runnerOutputProvesTests(runner, call.OutputText) {
 			evidence.SuccessfulCommands = append(evidence.SuccessfulCommands, command)
 			evidence.SuccessfulCommandDetails = append(evidence.SuccessfulCommandDetails, TestCommandEvidence{Display: command, Input: input.Command})
+		} else if bashCommandFailed(call) {
+			evidence.FailedCommands = append(evidence.FailedCommands, command)
 		}
 	}
 	for _, line := range strings.Split(finalText, "\n") {
@@ -487,6 +494,17 @@ func bashCommandSucceeded(call t3.ToolCall) bool {
 	}
 	matches := bashExitCodePattern.FindAllStringSubmatch(call.OutputText, -1)
 	return len(matches) != 0 && matches[len(matches)-1][1] == "0"
+}
+
+// bashCommandFailed distinguishes an observed nonzero test process from a
+// tool-level failure. Approval rejection and policy denial use IsError and do
+// not execute the shell command, so they must not be audited as test failures.
+func bashCommandFailed(call t3.ToolCall) bool {
+	if call.IsError {
+		return false
+	}
+	matches := bashExitCodePattern.FindAllStringSubmatch(call.OutputText, -1)
+	return len(matches) != 0 && matches[len(matches)-1][1] != "0"
 }
 
 // shellCommandRunsTest reports whether the final command whose status becomes
