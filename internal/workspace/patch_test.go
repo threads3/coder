@@ -18,6 +18,9 @@ func createPatchSourceRepo(t *testing.T) (string, string) {
 	if err := os.WriteFile(filepath.Join(dir, "pkg", "fix.py"), []byte("broken\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "tool.sh"), []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	runPatchGitTest(t, dir, "add", ".")
 	runPatchGitTest(t, dir, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "initial")
 	base := strings.TrimSpace(runPatchGitTest(t, dir, "rev-parse", "HEAD"))
@@ -61,6 +64,11 @@ func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 	runPatchGitTest(t, "", "clone", "--no-hardlinks", "--", source, checkout)
 	runPatchGitTest(t, checkout, "checkout", "--detach", base)
 	if err := os.WriteFile(filepath.Join(checkout, "pkg", "fix.py"), []byte("fixed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Permission changes are part of the source fix just like content changes;
+	// extraction must not normalize them away as checkout noise.
+	if err := os.Chmod(filepath.Join(checkout, "tool.sh"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	for _, root := range []string{".venv-py39", ".venv-x[y]", ".venv-staged", "pkg/.venv"} {
@@ -112,7 +120,7 @@ func TestExtractPatchExcludesVirtualenvArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(patch, "pkg/fix.py") || !strings.Contains(patch, "venv/module.py") {
+	if !strings.Contains(patch, "pkg/fix.py") || !strings.Contains(patch, "venv/module.py") || !strings.Contains(patch, "new mode 100755") {
 		t.Fatalf("patch missing source files:\n%s", patch)
 	}
 	if strings.Contains(patch, ".venv-py39") || strings.Contains(patch, ".venv-x[y]") || strings.Contains(patch, ".venv-staged") || strings.Contains(patch, "pkg/.venv") || strings.Contains(patch, ".venv-ignored") {

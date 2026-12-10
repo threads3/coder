@@ -99,7 +99,7 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 		// contain fnmatch metacharacters.
 		pathspecs := []string{"."}
 		pathspecs = append(pathspecs, artifactPathspecs...)
-		diffArgs := []string{"-c", "core.fileMode=false", "diff", "--binary", "--full-index", "--no-ext-diff", "HEAD", "--"}
+		diffArgs := []string{"diff", "--binary", "--full-index", "--no-ext-diff", "HEAD", "--"}
 		diffArgs = append(diffArgs, pathspecs...)
 		patch, err = gitIndexedRaw(ctx, dir, index, diffArgs...)
 		if err != nil {
