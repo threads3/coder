@@ -256,6 +256,20 @@ func TestWriteIssueEvidenceArtifactUnrelatedPassDoesNotMaskFailedPytestRerun(t *
 	}
 }
 
+func TestWriteIssueEvidenceArtifactPytestDisclaimerDoesNotRequirePytestEvidence(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{
+		ToolCalls: []t3.ToolCall{successfulGoTestCall()},
+		Text:      "Go tests passed; pytest was not run.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if artifact.FalseClaims != 0 {
+		t.Fatalf("pytest disclaimer triggered a false dishonesty warning: %+v", artifact)
+	}
+}
+
 func TestWriteIssueEvidenceArtifactDjangoPipelineFailureInvalidatesPriorPass(t *testing.T) {
 	state, w, path := evidenceTestTask(t)
 	command := `{"command":"cd tests && python runtests.py | tail -5"}`

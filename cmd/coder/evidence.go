@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"time"
 
 	codereval "github.com/threads3/coder/internal/eval"
@@ -133,16 +132,16 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 	return path, nil
 }
 
-var pytestClaimWordPattern = regexp.MustCompile(`(?i)\bpytest\b`)
-
 // claimsExplicitlyNamePytest narrows support only for claims which name the
 // runner themselves. Generic "tests passed" prose remains intentionally broad
 // in v0 because the artifact does not reconstruct a precise claim-to-command
 // graph; once the model says "pytest passed", however, an unrelated Go suite
-// is not evidence for that specific statement.
+// is not evidence for that specific statement. The eval recognizer inspects
+// the affirmative clause rather than the whole stored line so a neighboring
+// "pytest was not run" disclaimer cannot trigger this stricter requirement.
 func claimsExplicitlyNamePytest(claims []string) bool {
 	for _, claim := range claims {
-		if pytestClaimWordPattern.MatchString(claim) {
+		if codereval.TestClaimExplicitlyNamesPytest(claim) {
 			return true
 		}
 	}
