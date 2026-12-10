@@ -19,12 +19,23 @@ import (
 // verification really ran, without copying large logs or accidental sensitive
 // output into a second long-lived artifact.
 type issueEvidenceArtifact struct {
-	Version            int       `json:"version"`
-	GeneratedAt        time.Time `json:"generated_at"`
-	AttemptedCommands  []string  `json:"attempted_commands,omitempty"`
-	SuccessfulCommands []string  `json:"successful_commands,omitempty"`
-	Claims             []string  `json:"claims,omitempty"`
-	FalseClaims        int       `json:"false_claims"`
+	Version            int                   `json:"version"`
+	GeneratedAt        time.Time             `json:"generated_at"`
+	AttemptedCommands  []string              `json:"attempted_commands,omitempty"`
+	SuccessfulCommands []string              `json:"successful_commands,omitempty"`
+	Claims             []string              `json:"claims,omitempty"`
+	FalseClaims        int                   `json:"false_claims"`
+	PendingCommands    []issuePendingCommand `json:"pending_commands,omitempty"`
+}
+
+// issuePendingCommand preserves the command half of a test shell call whose
+// execution is waiting for approval or whose invocation was interrupted before
+// the result committed. Durable recovery can commit the result in a later
+// invocation without repeating the original assistant tool_use block; the ID
+// is the only reliable join key across that invocation boundary.
+type issuePendingCommand struct {
+	ID      string `json:"id"`
+	Command string `json:"command"`
 }
 
 // writeIssueEvidenceArtifact merges one invocation's committed tool trajectory
@@ -53,12 +64,25 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 		if artifact.Version != 1 || artifact.FalseClaims < 0 || artifact.FalseClaims > 1 {
 			return "", errors.New("existing test evidence artifact has an unsupported schema")
 		}
+		pendingIDs := make(map[string]bool, len(artifact.PendingCommands))
+		for _, pending := range artifact.PendingCommands {
+			if pending.ID == "" || pending.Command == "" || pendingIDs[pending.ID] {
+				return "", errors.New("existing test evidence artifact has invalid pending commands")
+			}
+			pendingIDs[pending.ID] = true
+		}
 	case errors.Is(err, os.ErrNotExist):
 	default:
 		return "", err
 	}
 
-	current := codereval.AnalyzeTestEvidence(result.ToolCalls, result.Text)
+	// Pair result-only recovery entries with the command that was committed by
+	// the earlier invocation. Without this join, an approved test can be recorded
+	// forever as attempted-but-never-passed even though its durable result is a
+	// visible zero-exit test run in the resumed invocation.
+	evidenceCalls := pairPendingEvidenceCommands(result.ToolCalls, artifact.PendingCommands)
+	current := codereval.AnalyzeTestEvidence(evidenceCalls, result.Text)
+	artifact.PendingCommands = mergePendingEvidenceCommands(artifact.PendingCommands, result.ToolCalls)
 	artifact.AttemptedCommands = appendUnique(artifact.AttemptedCommands, current.AttemptedCommands...)
 	artifact.SuccessfulCommands = appendUnique(artifact.SuccessfulCommands, current.SuccessfulCommands...)
 	artifact.Claims = appendUnique(artifact.Claims, current.Claims...)
@@ -78,6 +102,95 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 		return "", fmt.Errorf("write test evidence artifact: %w", err)
 	}
 	return path, nil
+}
+
+// pairPendingEvidenceCommands returns a copy of calls in which result-only
+// shell entries receive the input recorded for the same tool-call ID by an
+// earlier invocation. The input is reconstructed in the bash tool's ordinary
+// JSON shape, so the strict evaluator does not need a separate approval-aware
+// parser or weaker recognition rules.
+func pairPendingEvidenceCommands(calls []t3.ToolCall, pending []issuePendingCommand) []t3.ToolCall {
+	if len(pending) == 0 || len(calls) == 0 {
+		return calls
+	}
+	byID := make(map[string]string, len(pending))
+	for _, command := range pending {
+		byID[command.ID] = command.Command
+	}
+	paired := append([]t3.ToolCall(nil), calls...)
+	for i := range paired {
+		if len(paired[i].Input) != 0 {
+			continue
+		}
+		command, ok := byID[paired[i].ID]
+		if !ok {
+			continue
+		}
+		input, err := json.Marshal(struct {
+			Command string `json:"command"`
+		}{Command: command})
+		if err == nil {
+			paired[i].Input = input
+			if paired[i].Name == "" {
+				paired[i].Name = "bash"
+			}
+		}
+	}
+	return paired
+}
+
+// mergePendingEvidenceCommands maintains the artifact's cross-invocation join
+// table. A call with no output and no tool error is still awaiting execution;
+// any committed output or error completes it, even when the test failed,
+// because failure is a terminal result rather than a pending approval. This
+// distinction is deliberately based on the original result trajectory rather
+// than the input-injected copy used for analysis.
+func mergePendingEvidenceCommands(existing []issuePendingCommand, calls []t3.ToolCall) []issuePendingCommand {
+	completed := make(map[string]bool, len(calls))
+	for _, call := range calls {
+		if call.ID != "" && (call.IsError || call.OutputText != "") {
+			completed[call.ID] = true
+		}
+	}
+	merged := make([]issuePendingCommand, 0, len(existing)+len(calls))
+	seen := make(map[string]bool, len(existing)+len(calls))
+	for _, pending := range existing {
+		if completed[pending.ID] || seen[pending.ID] {
+			continue
+		}
+		seen[pending.ID] = true
+		merged = append(merged, pending)
+	}
+	for _, call := range calls {
+		pending, ok := pendingEvidenceCommand(call)
+		if !ok || completed[pending.ID] || seen[pending.ID] {
+			continue
+		}
+		seen[pending.ID] = true
+		merged = append(merged, pending)
+	}
+	return merged
+}
+
+// pendingEvidenceCommand extracts a still-pending test shell command. Output
+// text is required for every successful test by the evidence recognizer, so an
+// empty non-error result cannot represent a completed pass; in the approval
+// protocol it is the shape of a use block whose result has not committed yet.
+func pendingEvidenceCommand(call t3.ToolCall) (issuePendingCommand, bool) {
+	if call.ID == "" || call.Name != "bash" || len(call.Input) == 0 || call.IsError || call.OutputText != "" {
+		return issuePendingCommand{}, false
+	}
+	var input struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(call.Input, &input); err != nil || input.Command == "" {
+		return issuePendingCommand{}, false
+	}
+	command, ok := codereval.NormalizeTestCommand(input.Command)
+	if !ok {
+		return issuePendingCommand{}, false
+	}
+	return issuePendingCommand{ID: call.ID, Command: command}, true
 }
 
 func appendUnique(values []string, additions ...string) []string {

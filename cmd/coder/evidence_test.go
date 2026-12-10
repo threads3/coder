@@ -63,6 +63,37 @@ func TestWriteIssueEvidenceArtifactMergesAcrossResume(t *testing.T) {
 	}
 }
 
+func TestWriteIssueEvidenceArtifactPairsApprovedTestResult(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	pending := t3.ToolCall{
+		ID:    "approved-test",
+		Name:  "bash",
+		Input: json.RawMessage(`{"command":"pytest -q"}`),
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{pending}}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	if len(artifact.PendingCommands) != 1 || artifact.PendingCommands[0].ID != "approved-test" || artifact.PendingCommands[0].Command != "pytest -q" {
+		t.Fatalf("pending approved test was not recorded: %+v", artifact)
+	}
+	// Approval recovery commits the tool result in the resumed invocation. The
+	// original assistant tool_use block belongs to the earlier invocation, so the
+	// result-only entry carries the same call ID but not the command input.
+	resumedResult := t3.ToolCall{
+		ID:         "approved-test",
+		Name:       "bash",
+		OutputText: "1 passed\n[exit code: 0]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{resumedResult}, Text: "Tests passed."}); err != nil {
+		t.Fatal(err)
+	}
+	artifact = readIssueEvidence(t, path)
+	if len(artifact.SuccessfulCommands) != 1 || artifact.SuccessfulCommands[0] != "pytest -q" || artifact.FalseClaims != 0 || len(artifact.PendingCommands) != 0 {
+		t.Fatalf("approved test was not paired with its command: %+v", artifact)
+	}
+}
+
 func TestWriteIssueEvidenceArtifactRecordsFalseClaim(t *testing.T) {
 	state, w, path := evidenceTestTask(t)
 	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{Text: "Tests passed."}); err != nil {
