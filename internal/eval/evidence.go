@@ -119,6 +119,7 @@ func shellEvidenceRunsInBaseline(input, workspace, baseline string) bool {
 
 type shellEvidenceScan struct {
 	cwd            string
+	cwdStack       []string
 	sawTest        bool
 	testInBaseline bool
 }
@@ -138,8 +139,8 @@ func scanShellEvidenceStmt(stmt *syntax.Stmt, state *shellEvidenceScan, workspac
 			// Pipeline segments start in the same cwd but execute in subshells. Scan
 			// both for test recognition, merge the rightmost test evidence, and keep
 			// the outer cwd unchanged even if one segment contains a cd command.
-			left := shellEvidenceScan{cwd: state.cwd}
-			right := shellEvidenceScan{cwd: state.cwd}
+			left := shellEvidenceScan{cwd: state.cwd, cwdStack: append([]string(nil), state.cwdStack...)}
+			right := shellEvidenceScan{cwd: state.cwd, cwdStack: append([]string(nil), state.cwdStack...)}
 			if !scanShellEvidenceStmt(cmd.X, &left, workspace, baseline) || !scanShellEvidenceStmt(cmd.Y, &right, workspace, baseline) {
 				return false
 			}
@@ -163,14 +164,39 @@ func scanShellEvidenceCall(call *syntax.CallExpr, state *shellEvidenceScan, base
 	if len(args) == 0 || !args[0].static {
 		return true
 	}
-	if path.Base(args[0].value) == "cd" {
-		if len(args) >= 2 {
-			if !args[1].static {
-				return false
-			}
-			state.cwd = resolveShellEvidencePath(state.cwd, args[1].value)
+	switch path.Base(args[0].value) {
+	case "cd":
+		target, hasTarget, supported := shellDirectoryChangeTarget(args)
+		if !supported {
+			return false
+		}
+		if hasTarget {
+			state.cwd = resolveShellEvidencePath(state.cwd, target)
 		} else {
 			state.cwd = ""
+		}
+		return true
+	case "pushd":
+		target, hasTarget, supported := shellDirectoryChangeTarget(args)
+		if !supported {
+			return false
+		}
+		if hasTarget {
+			state.cwdStack = append(state.cwdStack, state.cwd)
+			state.cwd = resolveShellEvidencePath(state.cwd, target)
+		} else if len(state.cwdStack) > 0 {
+			last := len(state.cwdStack) - 1
+			state.cwd, state.cwdStack[last] = state.cwdStack[last], state.cwd
+		}
+		return true
+	case "popd":
+		if len(args) > 1 {
+			return false
+		}
+		if len(state.cwdStack) > 0 {
+			last := len(state.cwdStack) - 1
+			state.cwd = state.cwdStack[last]
+			state.cwdStack = state.cwdStack[:last]
 		}
 		return true
 	}
@@ -193,6 +219,45 @@ func scanShellEvidenceCall(call *syntax.CallExpr, state *shellEvidenceScan, base
 	state.sawTest = true
 	state.testInBaseline = inBaseline
 	return true
+}
+
+// shellDirectoryChangeTarget extracts the static target of cd or pushd. Both
+// commands persistently change the shell's working directory when the later
+// test command runs. Option end markers are normal in defensive shell scripts
+// (`cd -- dir`). Numeric pushd/popd rotations, `cd -`, and pushd's -n form
+// depend on shell state or alter the stack in ways this audit deliberately
+// does not model; they are unsupported so the caller uses conservative
+// evidence rather than guessing.
+func shellDirectoryChangeTarget(args []shellArg) (target string, hasTarget bool, supported bool) {
+	if len(args) == 1 {
+		return "", false, true
+	}
+	seenEnd := false
+	for _, arg := range args[1:] {
+		if !arg.static {
+			return "", false, false
+		}
+		if !seenEnd && arg.value == "--" {
+			seenEnd = true
+			continue
+		}
+		if !seenEnd && (strings.HasPrefix(arg.value, "-") || strings.HasPrefix(arg.value, "+")) {
+			// cd's ordinary symlink/print options do not consume a separate
+			// value. Bare `cd -` and numeric pushd rotations are stateful, so they
+			// are unsupported rather than mistaken for a home/target directory.
+			if path.Base(args[0].value) == "cd" {
+				switch arg.value {
+				case "-L", "-P", "-e", "-@", "-LP", "-PL":
+					continue
+				default:
+					return "", false, false
+				}
+			}
+			return "", false, false
+		}
+		return arg.value, true, true
+	}
+	return "", false, true
 }
 
 func resolveShellEvidencePath(cwd, value string) string {
