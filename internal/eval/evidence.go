@@ -288,6 +288,17 @@ func outputFilterArgs(args []shellArg) bool {
 	}
 	switch path.Base(args[0].value) {
 	case "tail", "head":
+		// A filename operand makes tail/head read that file instead of the pipe,
+		// so visible output would be saved text rather than evidence from the
+		// current test process. The accepted forms are intentionally narrower
+		// than the full util-linux option grammar: compact flags such as -20 and
+		// --lines=20 pass, while separate option values are rejected rather than
+		// risk misclassifying a filename as an option value.
+		for _, arg := range args[1:] {
+			if !strings.HasPrefix(arg.value, "-") || arg.value == "--" {
+				return false
+			}
+		}
 		return true
 	case "grep":
 		if len(args) == 2 {
