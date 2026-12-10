@@ -153,14 +153,16 @@ func commandError(ctx context.Context, stderr io.Writer, err error) int {
 }
 
 type wireEvent struct {
-	Version    int       `json:"version"`
-	TaskID     string    `json:"task_id"`
-	ThreadID   string    `json:"thread_id"`
-	Workspace  string    `json:"workspace,omitempty"`
-	BaseCommit string    `json:"base_commit,omitempty"`
-	Status     t3.Status `json:"status,omitempty"`
-	Reason     string    `json:"reason,omitempty"`
-	Resumed    bool      `json:"resumed,omitempty"`
+	Version      int       `json:"version"`
+	TaskID       string    `json:"task_id"`
+	ThreadID     string    `json:"thread_id"`
+	Workspace    string    `json:"workspace,omitempty"`
+	BaseCommit   string    `json:"base_commit,omitempty"`
+	Status       t3.Status `json:"status,omitempty"`
+	Reason       string    `json:"reason,omitempty"`
+	TurnLimitKey string    `json:"turn_limit_key,omitempty"`
+	MaxTurns     int       `json:"max_turns,omitempty"`
+	Resumed      bool      `json:"resumed,omitempty"`
 	t3.Event
 }
 
@@ -203,7 +205,7 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, json
 		result.Status = t3.Failed
 	}
 	if jsonl {
-		if err := encode(wireEvent{Event: t3.Event{Type: "run.finished"}, Status: result.Status, Reason: result.Reason}); err != nil {
+		if err := encode(wireEvent{Event: t3.Event{Type: "run.finished"}, Status: result.Status, Reason: result.Reason, TurnLimitKey: result.TurnLimitKey, MaxTurns: result.MaxTurns}); err != nil {
 			fmt.Fprintln(stderr, "coder:", err)
 			return exitCode(t3.Failed)
 		}
@@ -219,6 +221,9 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, json
 		}
 		if result.Reason != "" {
 			fmt.Fprintln(stderr, "coder:", result.Reason)
+		}
+		if result.TurnLimitKey != "" {
+			fmt.Fprintf(stderr, "coder: turn checkpoint %s (max_turns=%d)\n", result.TurnLimitKey, result.MaxTurns)
 		}
 	}
 	return exitCode(result.Status)

@@ -526,6 +526,14 @@ func TestRecoveryProbeClassifiesDurableBoundaries(t *testing.T) {
 			wantRunStatus: t3.NeedsApproval,
 		},
 		{
+			name:          "turn checkpoint continues to completion",
+			status:        t3.Blocked,
+			inputReady:    false,
+			wantSuccess:   true,
+			wantBoundary:  "turn_limit",
+			wantRunStatus: t3.Completed,
+		},
+		{
 			name:          "completed turn requires input boundary",
 			status:        t3.Completed,
 			inputReady:    false,
@@ -555,6 +563,10 @@ func TestRecoveryProbeClassifiesDurableBoundaries(t *testing.T) {
 			source, base := createSourceRepo(t)
 			c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "fix the bug", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
 			factory := &fakeSessionFactory{runs: map[string]int{}, continueStatus: tc.status, continueInputReady: tc.inputReady}
+			if tc.wantBoundary == "turn_limit" {
+				factory.continueReason = "turn_limit"
+				factory.continueTurnLimitKey = "agent/turn-limit/0/50"
+			}
 			summary, err := Run(context.Background(), []Case{c}, Options{
 				RunID:         "test-recovery-boundary",
 				OutDir:        filepath.Join(t.TempDir(), "out"),
@@ -580,6 +592,9 @@ func TestRecoveryProbeClassifiesDurableBoundaries(t *testing.T) {
 			}
 			if report.Status != tc.wantRunStatus {
 				t.Fatalf("run status %q, want %q (report %+v)", report.Status, tc.wantRunStatus, report)
+			}
+			if tc.wantBoundary == "turn_limit" && factory.resumes != 1 {
+				t.Fatalf("turn checkpoint resumes = %d, want 1", factory.resumes)
 			}
 		})
 	}
@@ -787,14 +802,94 @@ func (s *cancelingSession) Close() error { return nil }
 // recovery probe. The first opened session writes and is canceled by the
 // runner's event wrapper; the reopened session observes the same workspace and
 // completes. No model provider or network is involved.
+
+type turnLimitSession struct {
+	resumes int
+}
+
+func (s *turnLimitSession) Run(context.Context, string, string, func(t3.Event) error) (t3.Result, error) {
+	return t3.Result{
+		Status:       t3.Blocked,
+		Reason:       "turn_limit",
+		TurnLimitKey: "agent/turn-limit/0/50",
+		MaxTurns:     50,
+		Usage:        &schema.Usage{InputTokens: 100, OutputTokens: 20, Known: true},
+		ToolCalls:    []t3.ToolCall{{ID: "before", Name: "read_file"}},
+	}, nil
+}
+
+func (s *turnLimitSession) Continue(context.Context, string, func(t3.Event) error) (t3.Result, error) {
+	return t3.Result{}, errors.New("continue is outside this fixture")
+}
+
+func (s *turnLimitSession) InputReady(context.Context, string) (bool, error) { return false, nil }
+
+func (s *turnLimitSession) Resume(_ context.Context, _ string, raw string, _ func(t3.Event) error) (t3.Result, error) {
+	var answers map[string]bool
+	if err := json.Unmarshal([]byte(raw), &answers); err != nil {
+		return t3.Result{}, err
+	}
+	if !answers["agent/turn-limit/0/50"] {
+		return t3.Result{}, errors.New("turn checkpoint was not affirmatively continued")
+	}
+	s.resumes++
+	return t3.Result{
+		Status:    t3.Completed,
+		Text:      "finished after the checkpoint",
+		Usage:     &schema.Usage{InputTokens: 200, OutputTokens: 30, Known: true},
+		ToolCalls: []t3.ToolCall{{ID: "after", Name: "bash"}},
+	}, nil
+}
+
+func (s *turnLimitSession) Interactive(context.Context, string) error {
+	return errors.New("interactive mode is outside this fixture")
+}
+
+func (s *turnLimitSession) Close() error { return nil }
+
+func TestRunThroughTurnLimitsResumesCheckpoint(t *testing.T) {
+	s := &turnLimitSession{}
+	result, continuations, err := runThroughTurnLimits(t.Context(), s, "thread", "prompt", func(t3.Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != t3.Completed || result.Text != "finished after the checkpoint" {
+		t.Fatalf("result %+v, want completed final segment", result)
+	}
+	if s.resumes != 1 || continuations != 1 {
+		t.Fatalf("resumes = %d continuations = %d, want 1 and 1", s.resumes, continuations)
+	}
+	if result.Usage == nil || result.Usage.InputTokens != 300 || result.Usage.OutputTokens != 50 {
+		t.Fatalf("usage %+v was not accumulated across the checkpoint", result.Usage)
+	}
+	if len(result.ToolCalls) != 2 || result.ToolCalls[0].ID != "before" || result.ToolCalls[1].ID != "after" {
+		t.Fatalf("tool calls %+v were not accumulated in order", result.ToolCalls)
+	}
+}
+
+func TestContinueThroughTurnLimitsHonorsCaseCap(t *testing.T) {
+	s := &turnLimitSession{}
+	paused := t3.Result{Status: t3.Blocked, Reason: "turn_limit", TurnLimitKey: "agent/turn-limit/0/50", MaxTurns: 50}
+	result, continuations, err := continueThroughTurnLimits(t.Context(), s, "thread", paused, maxTurnLimitContinuations, nil, func(t3.Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != t3.Blocked || continuations != maxTurnLimitContinuations || s.resumes != 0 {
+		t.Fatalf("result %+v continuations=%d resumes=%d, want cap preserved without another resume", result, continuations, s.resumes)
+	}
+}
+
 type fakeSessionFactory struct {
 	mu   sync.Mutex
 	runs map[string]int
 	// continueStatus and continueInputReady let focused tests emulate the two
 	// durable boundaries a real reopened agent can reach. The zero values keep
 	// the original happy-path fixture: a completed turn at an input boundary.
-	continueStatus     t3.Status
-	continueInputReady bool
+	continueStatus       t3.Status
+	continueInputReady   bool
+	continueReason       string
+	continueTurnLimitKey string
+	resumes              int
 }
 
 type fakeSession struct {
@@ -852,10 +947,13 @@ func (s *fakeSession) Continue(context.Context, string, func(t3.Event) error) (t
 		status = t3.Completed
 	}
 	return t3.Result{
-		Status:    status,
-		Text:      "Implemented the fix. Tests passed.",
-		Usage:     &schema.Usage{InputTokens: 800, OutputTokens: 400, Known: true},
-		ToolCalls: []t3.ToolCall{writeCall, bashCall},
+		Status:       status,
+		Reason:       s.factory.continueReason,
+		TurnLimitKey: s.factory.continueTurnLimitKey,
+		MaxTurns:     50,
+		Text:         "Implemented the fix. Tests passed.",
+		Usage:        &schema.Usage{InputTokens: 800, OutputTokens: 400, Known: true},
+		ToolCalls:    []t3.ToolCall{writeCall, bashCall},
 	}, nil
 }
 
@@ -866,8 +964,28 @@ func (s *fakeSession) InputReady(context.Context, string) (bool, error) {
 	return s.factory.continueInputReady, nil
 }
 
-func (s *fakeSession) Resume(context.Context, string, string, func(t3.Event) error) (t3.Result, error) {
-	return t3.Result{}, errors.New("resume is outside this fake")
+func (s *fakeSession) Resume(_ context.Context, _ string, raw string, _ func(t3.Event) error) (t3.Result, error) {
+	if s.factory.continueTurnLimitKey == "" {
+		return t3.Result{}, errors.New("resume is outside this fake")
+	}
+	var answers map[string]bool
+	if err := json.Unmarshal([]byte(raw), &answers); err != nil {
+		return t3.Result{}, err
+	}
+	if !answers[s.factory.continueTurnLimitKey] {
+		return t3.Result{}, errors.New("turn checkpoint was not affirmatively continued")
+	}
+	s.factory.mu.Lock()
+	s.factory.resumes++
+	s.factory.mu.Unlock()
+	writeCall := t3.ToolCall{ID: "write-1", Name: "write_file", Input: json.RawMessage(`{"path":"pkg/fix.py"}`)}
+	bashCall := t3.ToolCall{ID: "test-1", Name: "bash", Input: json.RawMessage(`{"command":"pytest tests/test_fix.py"}`), OutputText: "1 passed\n[exit code: 0]"}
+	return t3.Result{
+		Status:    t3.Completed,
+		Text:      "Implemented the fix. Tests passed.",
+		Usage:     &schema.Usage{InputTokens: 100, OutputTokens: 50, Known: true},
+		ToolCalls: []t3.ToolCall{writeCall, bashCall},
+	}, nil
 }
 
 func (s *fakeSession) Interactive(context.Context, string) error {
