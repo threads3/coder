@@ -193,6 +193,28 @@ func TestExtractPatchRejectsUnrepresentableSubmoduleEdits(t *testing.T) {
 	}
 }
 
+func TestExtractPatchRejectsNewEmbeddedGitlink(t *testing.T) {
+	source, base := createPatchSourceRepo(t)
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	runPatchGitTest(t, "", "clone", "--no-hardlinks", "--", source, checkout)
+	runPatchGitTest(t, checkout, "checkout", "--detach", base)
+	embedded := filepath.Join(checkout, "embedded")
+	runPatchGitTest(t, checkout, "init", "-q", embedded)
+	if err := os.WriteFile(filepath.Join(embedded, "sample.txt"), []byte("embedded\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, embedded, "add", "sample.txt")
+	runPatchGitTest(t, embedded, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "embedded")
+
+	// `git add -N` itself notices an embedded repository and records an
+	// intent-to-add gitlink. Extraction must reject that untransportable object
+	// instead of serializing an empty or unresolvable gitlink into the artifact.
+	if _, _, _, err := ExtractPatch(t.Context(), checkout, base); err == nil ||
+		!strings.Contains(err.Error(), "embedded") || !strings.Contains(err.Error(), "new submodule gitlink") {
+		t.Fatalf("embedded gitlink rejection error %v", err)
+	}
+}
+
 func TestExtractPatchRejectsAgentCreatedCommit(t *testing.T) {
 	source, base := createPatchSourceRepo(t)
 	checkout := filepath.Join(t.TempDir(), "checkout")

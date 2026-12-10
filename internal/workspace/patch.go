@@ -64,8 +64,36 @@ type headGitlink struct {
 // submodule's uncommitted file diffs in a way that git apply can reproduce in
 // every clean checkout. Failing extraction is deliberately safer than emitting
 // a plausible-looking patch that silently omits part of the fix.
-func unsupportedSubmoduleEdits(ctx context.Context, dir string) ([]string, error) {
-	return unsupportedSubmoduleEditsIn(ctx, dir, "")
+func unsupportedSubmoduleEdits(ctx context.Context, dir, index string) ([]string, error) {
+	unsupported, err := unsupportedSubmoduleEditsIn(ctx, dir, "")
+	if err != nil {
+		return nil, err
+	}
+	// A submodule first added after the base commit is absent from the HEAD
+	// tree by definition. Even when Git can serialize the new gitlink, the
+	// referenced commit object is not part of the patch, so a clean consumer
+	// cannot necessarily resolve it. Treat every newly introduced root-level
+	// gitlink as unsupported rather than only the ones that happen to look
+	// dirty. Nested additions still dirty their containing submodule and are
+	// rejected through that parent.
+	head := map[string]bool{}
+	links, err := headGitlinks(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, link := range links {
+		head[link.Path] = true
+	}
+	current, err := indexGitlinks(ctx, dir, index)
+	if err != nil {
+		return nil, err
+	}
+	for _, link := range current {
+		if !head[link.Path] {
+			unsupported = append(unsupported, link.Path+" (new submodule gitlink cannot be transported)")
+		}
+	}
+	return unsupported, nil
 }
 
 func unsupportedSubmoduleEditsIn(ctx context.Context, dir, prefix string) ([]string, error) {
@@ -138,6 +166,28 @@ func unsupportedSubmoduleEditsIn(ctx context.Context, dir, prefix string) ([]str
 	return unsupported, nil
 }
 
+func indexGitlinks(ctx context.Context, dir, index string) ([]headGitlink, error) {
+	output, err := gitIndexedRaw(ctx, dir, index, "ls-files", "--stage", "-z")
+	if err != nil {
+		return nil, fmt.Errorf("list index submodule gitlinks: %w", err)
+	}
+	var links []headGitlink
+	for entry := range strings.SplitSeq(output, "\x00") {
+		if entry == "" {
+			continue
+		}
+		meta, name, ok := strings.Cut(entry, "\t")
+		if !ok {
+			return nil, fmt.Errorf("malformed ls-files entry %q", entry)
+		}
+		fields := strings.Fields(meta)
+		if len(fields) >= 2 && fields[0] == "160000" {
+			links = append(links, headGitlink{Path: name, OID: fields[1]})
+		}
+	}
+	return links, nil
+}
+
 // headGitlinks parses NUL-terminated ls-tree output rather than line-oriented
 // porcelain because submodule paths may contain spaces or other shell-hostile
 // bytes. The tree is repository content, so paths are additionally localized
@@ -185,15 +235,15 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 		if head != base {
 			return fmt.Errorf("final HEAD %s does not match base commit %s; patch artifacts must be extracted from uncommitted worktree changes", head, base)
 		}
-		unsupported, err := unsupportedSubmoduleEdits(ctx, dir)
+		if _, err := gitIndexedRaw(ctx, dir, index, "add", "-N", "."); err != nil {
+			return fmt.Errorf("register untracked files: %w", err)
+		}
+		unsupported, err := unsupportedSubmoduleEdits(ctx, dir, index)
 		if err != nil {
 			return err
 		}
 		if len(unsupported) != 0 {
 			return fmt.Errorf("submodule edits cannot be represented faithfully in one patch artifact: %s", strings.Join(unsupported, "; "))
-		}
-		if _, err := gitIndexedRaw(ctx, dir, index, "add", "-N", "."); err != nil {
-			return fmt.Errorf("register untracked files: %w", err)
 		}
 		allFilesOutput, err := gitIndexedRaw(ctx, dir, index, "diff", "--name-only", "-z", "HEAD", "--")
 		if err != nil {
