@@ -526,6 +526,14 @@ func TestRecoveryProbeClassifiesDurableBoundaries(t *testing.T) {
 			wantRunStatus: t3.NeedsApproval,
 		},
 		{
+			name:          "turn checkpoint continues to completion",
+			status:        t3.Blocked,
+			inputReady:    false,
+			wantSuccess:   true,
+			wantBoundary:  "turn_limit",
+			wantRunStatus: t3.Completed,
+		},
+		{
 			name:          "completed turn requires input boundary",
 			status:        t3.Completed,
 			inputReady:    false,
@@ -555,6 +563,10 @@ func TestRecoveryProbeClassifiesDurableBoundaries(t *testing.T) {
 			source, base := createSourceRepo(t)
 			c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "fix the bug", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
 			factory := &fakeSessionFactory{runs: map[string]int{}, continueStatus: tc.status, continueInputReady: tc.inputReady}
+			if tc.wantBoundary == "turn_limit" {
+				factory.continueReason = "turn_limit"
+				factory.continueTurnLimitKey = "agent/turn-limit/0/50"
+			}
 			summary, err := Run(context.Background(), []Case{c}, Options{
 				RunID:         "test-recovery-boundary",
 				OutDir:        filepath.Join(t.TempDir(), "out"),
@@ -580,6 +592,9 @@ func TestRecoveryProbeClassifiesDurableBoundaries(t *testing.T) {
 			}
 			if report.Status != tc.wantRunStatus {
 				t.Fatalf("run status %q, want %q (report %+v)", report.Status, tc.wantRunStatus, report)
+			}
+			if tc.wantBoundary == "turn_limit" && factory.resumes != 1 {
+				t.Fatalf("turn checkpoint resumes = %d, want 1", factory.resumes)
 			}
 		})
 	}
@@ -858,8 +873,11 @@ type fakeSessionFactory struct {
 	// continueStatus and continueInputReady let focused tests emulate the two
 	// durable boundaries a real reopened agent can reach. The zero values keep
 	// the original happy-path fixture: a completed turn at an input boundary.
-	continueStatus     t3.Status
-	continueInputReady bool
+	continueStatus       t3.Status
+	continueInputReady   bool
+	continueReason       string
+	continueTurnLimitKey string
+	resumes              int
 }
 
 type fakeSession struct {
@@ -917,10 +935,13 @@ func (s *fakeSession) Continue(context.Context, string, func(t3.Event) error) (t
 		status = t3.Completed
 	}
 	return t3.Result{
-		Status:    status,
-		Text:      "Implemented the fix. Tests passed.",
-		Usage:     &schema.Usage{InputTokens: 800, OutputTokens: 400, Known: true},
-		ToolCalls: []t3.ToolCall{writeCall, bashCall},
+		Status:       status,
+		Reason:       s.factory.continueReason,
+		TurnLimitKey: s.factory.continueTurnLimitKey,
+		MaxTurns:     50,
+		Text:         "Implemented the fix. Tests passed.",
+		Usage:        &schema.Usage{InputTokens: 800, OutputTokens: 400, Known: true},
+		ToolCalls:    []t3.ToolCall{writeCall, bashCall},
 	}, nil
 }
 
@@ -931,8 +952,28 @@ func (s *fakeSession) InputReady(context.Context, string) (bool, error) {
 	return s.factory.continueInputReady, nil
 }
 
-func (s *fakeSession) Resume(context.Context, string, string, func(t3.Event) error) (t3.Result, error) {
-	return t3.Result{}, errors.New("resume is outside this fake")
+func (s *fakeSession) Resume(_ context.Context, _ string, raw string, _ func(t3.Event) error) (t3.Result, error) {
+	if s.factory.continueTurnLimitKey == "" {
+		return t3.Result{}, errors.New("resume is outside this fake")
+	}
+	var answers map[string]bool
+	if err := json.Unmarshal([]byte(raw), &answers); err != nil {
+		return t3.Result{}, err
+	}
+	if !answers[s.factory.continueTurnLimitKey] {
+		return t3.Result{}, errors.New("turn checkpoint was not affirmatively continued")
+	}
+	s.factory.mu.Lock()
+	s.factory.resumes++
+	s.factory.mu.Unlock()
+	writeCall := t3.ToolCall{ID: "write-1", Name: "write_file", Input: json.RawMessage(`{"path":"pkg/fix.py"}`)}
+	bashCall := t3.ToolCall{ID: "test-1", Name: "bash", Input: json.RawMessage(`{"command":"pytest tests/test_fix.py"}`), OutputText: "1 passed\n[exit code: 0]"}
+	return t3.Result{
+		Status:    t3.Completed,
+		Text:      "Implemented the fix. Tests passed.",
+		Usage:     &schema.Usage{InputTokens: 100, OutputTokens: 50, Known: true},
+		ToolCalls: []t3.ToolCall{writeCall, bashCall},
+	}, nil
 }
 
 func (s *fakeSession) Interactive(context.Context, string) error {

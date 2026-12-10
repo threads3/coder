@@ -395,6 +395,14 @@ const maxTurnLimitContinuations = 10
 
 func runThroughTurnLimits(ctx context.Context, s t3.Session, thread, prompt string, emit func(t3.Event) error) (t3.Result, error) {
 	result, err := s.Run(ctx, thread, prompt, emit)
+	return continueThroughTurnLimits(ctx, s, thread, result, err, emit)
+}
+
+// continueThroughTurnLimits resumes any already-started invocation paused at
+// turn checkpoints. It is shared by ordinary runs and reopened recovery probes:
+// a checkpoint proves durable recovery, but it is not completion, so grading
+// must still wait for the original issue input to finish.
+func continueThroughTurnLimits(ctx context.Context, s t3.Session, thread string, result t3.Result, err error, emit func(t3.Event) error) (t3.Result, error) {
 	continuations := 0
 	for err == nil && result.Status == t3.Blocked && result.Reason == "turn_limit" && result.TurnLimitKey != "" {
 		if continuations >= maxTurnLimitContinuations {
@@ -491,6 +499,8 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 	// or approval boundary rather than that a new user instruction can be
 	// squeezed in.
 	interrupted, interruptedErr := reopened.Continue(ctx, thread, emit)
+	hitTurnLimit := interrupted.Status == t3.Blocked && interrupted.Reason == "turn_limit" && interrupted.TurnLimitKey != ""
+	interrupted, interruptedErr = continueThroughTurnLimits(ctx, reopened, thread, interrupted, interruptedErr, emit)
 	if interruptedErr == nil {
 		switch interrupted.Status {
 		case t3.NeedsApproval:
@@ -500,13 +510,14 @@ func runAgentWithRecovery(ctx context.Context, cfg t3.Config, thread string, c C
 			// sandbox; treating that security decision as a recovery failure
 			// would hide the distinction the probe is meant to measure.
 			recovery.Boundary = "approval"
-		case t3.Blocked:
-			// A framework turn checkpoint is also a durable pause boundary: the
-			// interrupted invocation survived process reopen and is waiting on a
-			// serializable continuation decision rather than on in-memory state.
-			if interrupted.Reason == "turn_limit" {
-				recovery.Boundary = "turn_limit"
-			}
+		}
+		// A framework turn checkpoint is also a durable pause boundary: the
+		// interrupted invocation survived process reopen and waited on a
+		// serializable continuation decision rather than on in-memory state. The
+		// checkpoint is then answered so grading can wait for completion, but the
+		// boundary itself remains valid recovery evidence.
+		if hitTurnLimit {
+			recovery.Boundary = "turn_limit"
 		}
 		if recovery.Boundary == "" {
 			var ready bool
