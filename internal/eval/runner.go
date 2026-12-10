@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -362,7 +363,7 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	// not disappear exactly on the unusual runs where it is most needed.
 	report.FinalText = result.Text
 	report.Usage = result.Usage
-	report.CostUSD, report.CostKnown = estimateCost(opt.Model, result.Usage)
+	report.CostUSD, report.CostKnown = estimateCaseCost(opt.Model, cfg.ConfigDir, result.Usage)
 	report.TestEvidence = AnalyzeTestEvidence(result.ToolCalls, result.Text)
 
 	// Operator cancellation must stop model work, but it must not discard the
@@ -629,6 +630,109 @@ func copyUsage(usage *schema.Usage) *schema.Usage {
 	}
 	out := *usage
 	return &out
+}
+
+// estimateCaseCost prices cumulative usage only when the durable session log
+// proves that every attributable assistant message came from the primary model.
+// agent.Result.Usage intentionally has no per-model breakdown. If a failover
+// backup served even one request, the aggregate cannot be priced exactly at the
+// primary's rate card; unknown is the only honest case-level answer without
+// reconstructing per-call usage.
+func estimateCaseCost(primarySpec, configDir string, usage *schema.Usage) (float64, bool) {
+	cost, known := estimateCost(primarySpec, usage)
+	if !known {
+		return 0, false
+	}
+	mixed, err := sessionLogHasNonprimaryModel(configDir, primarySpec)
+	if err != nil || mixed {
+		return 0, false
+	}
+	return cost, true
+}
+
+type sessionLogEntryEnvelope struct {
+	Type string          `json:"type"`
+	Data json.RawMessage `json:"data"`
+}
+
+type sessionLogMessageAttribution struct {
+	Role     string `json:"role"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+}
+
+// sessionLogHasNonprimaryModel scans the exact-once conversation entries in
+// coder's threads3 session store for assistant-message model attribution. The
+// router's failover wrapper preserves the concrete provider/model on completed
+// messages, so this check does not depend on streaming UI events. Missing log
+// files are not mixed evidence by themselves: offline unit tests often use
+// adapter seams that never create this directory layout.
+func sessionLogHasNonprimaryModel(configDir, primarySpec string) (bool, error) {
+	primaryProvider, primaryModel, found := strings.Cut(primarySpec, ":")
+	if !found {
+		primaryProvider, primaryModel = "", primarySpec
+	}
+	paths, err := filepath.Glob(filepath.Join(configDir, "sessions", "*", "*", "session.v2.jsonl"))
+	if err != nil {
+		return false, err
+	}
+	for _, path := range paths {
+		mixed, err := sessionLogFileHasNonprimaryModel(path, primaryProvider, primaryModel)
+		if err != nil || mixed {
+			return mixed, err
+		}
+	}
+	return false, nil
+}
+
+func sessionLogFileHasNonprimaryModel(path, primaryProvider, primaryModel string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	// Session entries can contain a large system prompt or tool transcript. The
+	// attribution fields are tiny, but the scanner must still be able to skip
+	// those lines in order to reach later assistant messages.
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var entries []sessionLogEntryEnvelope
+		if line[0] == '[' {
+			if err := json.Unmarshal(line, &entries); err != nil {
+				return false, fmt.Errorf("decode session log %s: %w", path, err)
+			}
+		} else {
+			var entry sessionLogEntryEnvelope
+			if err := json.Unmarshal(line, &entry); err != nil {
+				return false, fmt.Errorf("decode session log %s: %w", path, err)
+			}
+			entries = []sessionLogEntryEnvelope{entry}
+		}
+		for _, entry := range entries {
+			if entry.Type != "message" {
+				continue
+			}
+			var message sessionLogMessageAttribution
+			if err := json.Unmarshal(entry.Data, &message); err != nil {
+				return false, fmt.Errorf("decode session message %s: %w", path, err)
+			}
+			if message.Role != "assistant" || message.Provider == "" || message.Model == "" {
+				continue
+			}
+			if !strings.EqualFold(message.Provider, primaryProvider) || !strings.EqualFold(message.Model, primaryModel) {
+				return true, nil
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return false, fmt.Errorf("scan session log %s: %w", path, err)
+	}
+	return false, nil
 }
 
 // estimateCost turns provider token usage into an API-price estimate. Unknown

@@ -423,6 +423,39 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 	}
 }
 
+func TestEstimateCaseCostRejectsMixedModelAttribution(t *testing.T) {
+	writeSessionLog := func(model string) string {
+		dir := t.TempDir()
+		logDir := filepath.Join(dir, "sessions", "workspace-test", "thread-test")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		entry := map[string]any{
+			"type": "message",
+			"data": map[string]any{
+				"role":     "assistant",
+				"provider": "deepseek",
+				"model":    model,
+			},
+		}
+		line, err := json.Marshal([]map[string]any{entry})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(logDir, "session.v2.jsonl"), append(line, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	usage := &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true}
+	if _, known := estimateCaseCost("deepseek:deepseek-flash", writeSessionLog("deepseek-flash"), usage); !known {
+		t.Fatal("single-model session cost is unknown")
+	}
+	if _, known := estimateCaseCost("deepseek:deepseek-flash", writeSessionLog("deepseek-v4-pro"), usage); known {
+		t.Fatal("mixed-model failover session unexpectedly produced a known primary-priced cost")
+	}
+}
+
 func TestEstimateCostUsesCatalogPricing(t *testing.T) {
 	cost, known := estimateCost("openai:gpt-5", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
 	if !known {
