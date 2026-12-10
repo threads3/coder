@@ -526,7 +526,7 @@ func issuePrompt(c Case, sandboxNetwork bool) string {
 		// new flag. Scratch is the only durable writable location shared by all
 		// shell calls in the run, so the prompt gives concrete install shapes that
 		// neither touch the host home nor require an outside_sandbox approval.
-		verification = "Run relevant verification when the checkout environment supports it. The sandbox has outbound network. If dependencies are missing, install them inside the sandbox using scratch storage (for example `python -m venv \"$TMPDIR/venv\" or `pip install --target \"$TMPDIR/deps\"`), then use that environment for verification. Do not request outside_sandbox merely for package installation. If installation or verification still cannot run inside the sandbox, say that it was blocked or not run."
+		verification = "Run relevant verification when the checkout environment supports it. The sandbox has outbound network. If dependencies are missing, install them inside the sandbox using scratch storage (for example `python -m venv \"$TMPDIR/venv\"` or `pip install --target \"$TMPDIR/deps\"`), then use that environment for verification. Do not request outside_sandbox merely for package installation. If installation or verification still cannot run inside the sandbox, say that it was blocked or not run."
 	}
 	return `You are being evaluated as an autonomous coding agent on one real SWE-bench Lite issue. Work only inside the current repository checkout.
 
