@@ -158,6 +158,41 @@ func TestExtractPatchIgnoresDisplayConfiguration(t *testing.T) {
 	}
 }
 
+func TestExtractPatchRejectsUnrepresentableSubmoduleEdits(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	runPatchGitTest(t, root, "init", "-q", child)
+	if err := os.WriteFile(filepath.Join(child, "sample.txt"), []byte("child\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, child, "add", "sample.txt")
+	runPatchGitTest(t, child, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "child")
+
+	source, _ := createPatchSourceRepo(t)
+	runPatchGitTest(t, source, "-c", "protocol.file.allow=always", "submodule", "add", "-q", child, "deps/child")
+	runPatchGitTest(t, source, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "add submodule")
+	base := strings.TrimSpace(runPatchGitTest(t, source, "rev-parse", "HEAD"))
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	runPatchGitTest(t, "", "clone", "--no-hardlinks", "--", source, checkout)
+	runPatchGitTest(t, checkout, "checkout", "--detach", base)
+
+	// An empty, uninitialized submodule directory is not itself patch damage:
+	// removal/type-change patches can still be represented, and forcing every
+	// consumer to initialize submodules merely to export source edits would be
+	// needless coupling.
+	if _, _, _, err := ExtractPatch(t.Context(), checkout, base); err != nil {
+		t.Fatalf("uninitialized clean submodule rejected: %v", err)
+	}
+	runPatchGitTest(t, checkout, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "deps/child")
+	if err := os.WriteFile(filepath.Join(checkout, "deps", "child", "sample.txt"), []byte("edited\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := ExtractPatch(t.Context(), checkout, base); err == nil ||
+		!strings.Contains(err.Error(), "deps/child") || !strings.Contains(err.Error(), "uncommitted edits") {
+		t.Fatalf("submodule edit rejection error %v", err)
+	}
+}
+
 func TestExtractPatchRejectsAgentCreatedCommit(t *testing.T) {
 	source, base := createPatchSourceRepo(t)
 	checkout := filepath.Join(t.TempDir(), "checkout")

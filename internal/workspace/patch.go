@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -52,6 +53,117 @@ func gitIndexedRaw(ctx context.Context, dir, index string, args ...string) (stri
 	return runGitEnv(ctx, dir, false, []string{"GIT_INDEX_FILE=" + index}, args...)
 }
 
+type headGitlink struct {
+	Path string
+	OID  string
+}
+
+// unsupportedSubmoduleEdits identifies initialized submodule work that a
+// single superproject patch cannot faithfully transport. Git can represent a
+// gitlink change, but it cannot embed the submodule commit objects or the
+// submodule's uncommitted file diffs in a way that git apply can reproduce in
+// every clean checkout. Failing extraction is deliberately safer than emitting
+// a plausible-looking patch that silently omits part of the fix.
+func unsupportedSubmoduleEdits(ctx context.Context, dir string) ([]string, error) {
+	return unsupportedSubmoduleEditsIn(ctx, dir, "")
+}
+
+func unsupportedSubmoduleEditsIn(ctx context.Context, dir, prefix string) ([]string, error) {
+	links, err := headGitlinks(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	var unsupported []string
+	seen := map[string]bool{}
+	add := func(path, reason string) {
+		if !seen[path] {
+			unsupported = append(unsupported, path+" ("+reason+")")
+			seen[path] = true
+		}
+	}
+	for _, link := range links {
+		local, err := filepath.Localize(link.Path)
+		if err != nil {
+			return nil, fmt.Errorf("invalid submodule path %q: %w", link.Path, err)
+		}
+		fullPath := path.Join(prefix, link.Path)
+		subdir := filepath.Join(dir, local)
+		info, statErr := os.Lstat(subdir)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				// An uninitialized or intentionally removed submodule does not by
+				// itself create unrepresentable file edits.
+				continue
+			}
+			return nil, statErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			add(fullPath, "submodule path was replaced by a symlink")
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(subdir, ".git")); err != nil {
+			if os.IsNotExist(err) {
+				entries, readErr := os.ReadDir(subdir)
+				if readErr == nil && len(entries) == 0 {
+					continue
+				}
+				if readErr != nil && !os.IsNotExist(readErr) {
+					return nil, readErr
+				}
+				add(fullPath, "submodule path is occupied but not initialized")
+				continue
+			}
+			return nil, err
+		}
+		head, err := git(ctx, subdir, "rev-parse", "HEAD")
+		if err != nil {
+			return nil, fmt.Errorf("resolve submodule %s HEAD: %w", fullPath, err)
+		}
+		if head != link.OID {
+			add(fullPath, "submodule HEAD differs from the recorded gitlink")
+		}
+		status, err := git(ctx, subdir, "status", "--porcelain=v1", "--untracked-files=all")
+		if err != nil {
+			return nil, fmt.Errorf("inspect submodule %s: %w", fullPath, err)
+		}
+		if status != "" {
+			add(fullPath, "submodule worktree contains uncommitted edits")
+		}
+		nested, err := unsupportedSubmoduleEditsIn(ctx, subdir, fullPath)
+		if err != nil {
+			return nil, err
+		}
+		unsupported = append(unsupported, nested...)
+	}
+	return unsupported, nil
+}
+
+// headGitlinks parses NUL-terminated ls-tree output rather than line-oriented
+// porcelain because submodule paths may contain spaces or other shell-hostile
+// bytes. The tree is repository content, so paths are additionally localized
+// before ever being used as host filesystem paths.
+func headGitlinks(ctx context.Context, dir string) ([]headGitlink, error) {
+	output, err := git(ctx, dir, "ls-tree", "-rz", "HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("list submodule gitlinks: %w", err)
+	}
+	var links []headGitlink
+	for entry := range strings.SplitSeq(output, "\x00") {
+		if entry == "" {
+			continue
+		}
+		meta, name, ok := strings.Cut(entry, "\t")
+		if !ok {
+			return nil, fmt.Errorf("malformed ls-tree entry %q", entry)
+		}
+		fields := strings.Fields(meta)
+		if len(fields) >= 3 && fields[0] == "160000" {
+			links = append(links, headGitlink{Path: name, OID: fields[2]})
+		}
+	}
+	return links, nil
+}
+
 // ExtractPatch converts the checkout state into a reviewable patch artifact.
 // The HEAD guard is part of the correctness contract: a model-created commit
 // must never collapse the diff to empty and be mistaken for "no patch".
@@ -72,6 +184,13 @@ func ExtractPatch(ctx context.Context, dir, base string) (string, []string, []st
 		head := strings.TrimSpace(rawHead)
 		if head != base {
 			return fmt.Errorf("final HEAD %s does not match base commit %s; patch artifacts must be extracted from uncommitted worktree changes", head, base)
+		}
+		unsupported, err := unsupportedSubmoduleEdits(ctx, dir)
+		if err != nil {
+			return err
+		}
+		if len(unsupported) != 0 {
+			return fmt.Errorf("submodule edits cannot be represented faithfully in one patch artifact: %s", strings.Join(unsupported, "; "))
 		}
 		if _, err := gitIndexedRaw(ctx, dir, index, "add", "-N", "."); err != nil {
 			return fmt.Errorf("register untracked files: %w", err)
