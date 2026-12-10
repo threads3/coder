@@ -423,13 +423,23 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 	}
 }
 
-func TestEstimateCostUsesDefaultPricing(t *testing.T) {
+func TestEstimateCostUsesCatalogPricing(t *testing.T) {
 	cost, known := estimateCost("openai:gpt-5", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
 	if !known {
 		t.Fatal("cost unknown for priced model and known usage")
 	}
 	if math.Abs(cost-0.00625) > 1e-9 {
 		t.Fatalf("cost %.8f", cost)
+	}
+	// DeepSeek prompt-cache reads have a catalog price far below the generic
+	// fallback table. Benchmark evidence must use that provider-specific card;
+	// otherwise cache-heavy evals are systematically overpriced.
+	cost, known = estimateCost("deepseek:deepseek-flash", &schema.Usage{InputTokens: 1000, OutputTokens: 500, CacheReadTokens: 10000, Known: true})
+	if !known {
+		t.Fatal("cost unknown for catalog-priced DeepSeek model")
+	}
+	if math.Abs(cost-0.00048) > 1e-9 {
+		t.Fatalf("deepseek cost %.8f", cost)
 	}
 	if _, known := estimateCost("example:unknown", &schema.Usage{InputTokens: 1, Known: true}); known {
 		t.Fatal("unknown model unexpectedly produced a known cost")

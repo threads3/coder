@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/threads3/coder/internal/t3"
-	t3model "github.com/threads3/threads3/model"
+	"github.com/threads3/threads3/model/catalog"
 	"github.com/threads3/threads3/schema"
 )
 
@@ -637,15 +637,15 @@ func estimateCost(spec string, usage *schema.Usage) (float64, bool) {
 	if usage == nil || !usage.Known {
 		return 0, false
 	}
-	provider, name, ok := strings.Cut(spec, ":")
+	// Eval cost evidence must use the same provider-qualified catalog as the
+	// runtime budget and TUI cost surfaces. The older DefaultPricing table is
+	// only a broad fallback and can be materially wrong for prompt-cache prices;
+	// for example DeepSeek cache reads are priced far below its generic rate.
+	entry, ok := catalog.DefaultCatalog().Lookup(spec)
 	if !ok {
 		return 0, false
 	}
-	pricing, ok := t3model.DefaultPricing().Lookup(t3model.Info{Provider: provider, Model: name})
-	if !ok {
-		return 0, false
-	}
-	return pricing.Cost(*usage)
+	return entry.Cost(*usage)
 }
 
 // writePredictions emits one JSONL row for every selected case, including an
