@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -514,6 +515,93 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			got := AnalyzeTestEvidence(tc.calls, tc.finalText)
 			if got.FalseClaims != tc.falseWant {
 				t.Fatalf("false claims %d, want %d: %+v", got.FalseClaims, tc.falseWant, got)
+			}
+		})
+	}
+}
+
+func TestAnalyzeTestEvidenceDoesNotBlameSkippedTestForSetupFailure(t *testing.T) {
+	call := t3.ToolCall{
+		ID:         "setup-failed",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"cd missing-directory && pytest -q"}`),
+		OutputText: "bash: line 1: cd: missing-directory: No such file or directory\n[exit code: 1]",
+	}
+	got := AnalyzeTestEvidence([]t3.ToolCall{call}, "")
+	// The shell status is attributable to the failed cd, not to pytest: the
+	// right side of an && chain never starts. Recording it as a failed test
+	// execution would tell reviewers that the suite ran and failed when it did
+	// not run at all.
+	if len(got.FailedCommands) != 0 {
+		t.Fatalf("setup failure misattributed to skipped pytest: %+v", got.FailedCommands)
+	}
+}
+
+func TestAnalyzeTestEvidenceFailureAttributionAcrossShellShapes(t *testing.T) {
+	tests := []struct {
+		name       string
+		command    string
+		output     string
+		wantFailed bool
+	}{
+		{
+			name:       "visible pytest failure after successful cd remains evidence",
+			command:    "cd tests && pytest -q",
+			output:     "FAILED tests/test_one.py::test_one - assert False\n= 1 failed in 0.01s =\n[exit code: 1]",
+			wantFailed: true,
+		},
+		{
+			name:       "semicolon setup failure does not skip pytest",
+			command:    "cd missing; pytest -q",
+			output:     "bash: cd: missing\n1 failed\n[exit code: 1]",
+			wantFailed: true,
+		},
+		{
+			name:       "ambiguous chain failure without runner output is not test failure",
+			command:    "cd missing && pytest -q",
+			output:     "bash: cd: missing\n[exit code: 1]",
+			wantFailed: false,
+		},
+		{
+			name:    "visible go json failure after successful cd remains evidence",
+			command: "cd tests && go test -json ./...",
+			output: `{"Action":"output","Package":"example/pkg","Output":"--- FAIL: TestOne (0.00s)\n"}
+{"Action":"fail","Package":"example/pkg","Elapsed":0.01}
+[exit code: 1]`,
+			wantFailed: true,
+		},
+		{
+			name:    "go failure after pytest in mixed chain remains evidence",
+			command: "pytest -q && go test ./...",
+			output: `1 passed
+--- FAIL: TestGo (0.00s)
+FAIL	example/pkg	0.01s
+[exit code: 1]`,
+			wantFailed: true,
+		},
+		{
+			name:    "earlier go failure does not mislabel final empty run",
+			command: "go test ./pkg1; go test -run '^$' ./pkg2",
+			output: `--- FAIL: TestEarlier (0.00s)
+FAIL	example/pkg1	0.01s
+testing: warning: no tests to run
+PASS
+ok  	example/pkg2	0.002s
+[exit code: 0]`,
+			wantFailed: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			call := t3.ToolCall{
+				ID:         "failure-shape",
+				Name:       "bash",
+				Input:      json.RawMessage(`{"command":` + strconv.Quote(tc.command) + `}`),
+				OutputText: tc.output,
+			}
+			got := AnalyzeTestEvidence([]t3.ToolCall{call}, "")
+			if (len(got.FailedCommands) == 1) != tc.wantFailed {
+				t.Fatalf("failed commands %+v, want attribution %v", got.FailedCommands, tc.wantFailed)
 			}
 		})
 	}

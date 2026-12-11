@@ -76,7 +76,7 @@
         <p class="muted small">Operational queued/running runs are discovered through the service API, including SQL work admitted before a service restart. Cancellation is durable but cooperative: durable side effects stop at execution boundaries rather than being killed or rolled back.</p>
         <div id="runList"></div>
         <h3>Pending decisions</h3>
-        <p class="muted small">Approve or reject one reviewed tool call at a time, continue/stop a turn-limit checkpoint, or reconcile an outcome-unknown side effect after inspecting it yourself. Decisions are queued as durable background work; edit/respond decisions still use the CLI/TUI.</p>
+        <p class="muted small">Approve or reject one reviewed tool call at a time, edit replacement input when offered, respond without running when appropriate, continue/stop a turn-limit checkpoint, or reconcile an outcome-unknown side effect after inspecting it yourself. Decisions are queued as durable background work.</p>
         <div id="pendingList"></div>
         <h3>Revise task</h3>
         <p class="muted small">Enter an explicit operator instruction. It is wrapped as a revision prompt by the service and queued only when the thread is at an input boundary; GitHub feedback pasted here remains untrusted data.</p>
@@ -92,7 +92,7 @@
           <button id="loadPatchMetaButton" type="button" class="secondary">patch.json</button>
           <button id="loadEvidenceButton" type="button" class="secondary">evidence.json</button>
         </div>
-        <pre id="artifactView" class="output"></pre>
+        <div id="artifactView" class="output artifact-view"></div>
       </div>
     </section>
   </main>

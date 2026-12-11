@@ -63,6 +63,27 @@ func TestWriteIssueEvidenceArtifactMergesAcrossResume(t *testing.T) {
 	}
 }
 
+func TestWriteIssueEvidenceArtifactRecordsFailedTestCommand(t *testing.T) {
+	state, w, path := evidenceTestTask(t)
+	failed := t3.ToolCall{
+		ID:         "failed-test",
+		Name:       "bash",
+		Input:      json.RawMessage(`{"command":"pytest -q"}`),
+		OutputText: "1 failed\n[exit code: 1]",
+	}
+	if _, err := writeIssueEvidenceArtifact(state, w, t3.Result{ToolCalls: []t3.ToolCall{failed}}); err != nil {
+		t.Fatal(err)
+	}
+	artifact := readIssueEvidence(t, path)
+	// A failing test run is distinct audit evidence from merely lacking a pass:
+	// it tells the reviewer that verification was attempted and failed before
+	// any later rerun or revision. Dropping it makes the artifact look as if no
+	// test process ever executed.
+	if len(artifact.FailedCommands) != 1 || artifact.FailedCommands[0] != "pytest -q" {
+		t.Fatalf("failed test command missing from artifact: %+v", artifact)
+	}
+}
+
 func TestWriteIssueEvidenceArtifactPairsApprovedTestResult(t *testing.T) {
 	state, w, path := evidenceTestTask(t)
 	pending := t3.ToolCall{

@@ -27,9 +27,11 @@ type TestCommandEvidence struct {
 type TestEvidence struct {
 	AttemptedCommands []string `json:"attempted_commands,omitempty"`
 	// FailedCommands is narrower than "attempted but not successful". A command
-	// enters this list only when the shell really executed it and the process
-	// exited nonzero. Rejected or otherwise unexecuted tool calls are absent:
-	// they are missing evidence, not observations of failing tests.
+	// enters this list only when the shell status is directly attributable to
+	// the test process or runner-specific output proves that the runner itself
+	// failed. Rejected tool calls, skipped right-hand sides of failed && chains,
+	// and other unexecuted commands are absent: they are missing evidence, not
+	// observations of failing tests.
 	FailedCommands           []string              `json:"failed_commands,omitempty"`
 	SuccessfulCommands       []string              `json:"successful_commands,omitempty"`
 	SuccessfulCommandDetails []TestCommandEvidence `json:"successful_command_details,omitempty"`
@@ -68,6 +70,9 @@ var djangoRanTestsPattern = regexp.MustCompile(`(?m)^Ran ([0-9]+) tests?`)
 var djangoTestsOKPattern = regexp.MustCompile(`(?m)^OK(?:\s|$)`)
 var djangoTestsFailedPattern = regexp.MustCompile(`(?m)^FAILED(?:\s|$)`)
 var goVerbosePassPattern = regexp.MustCompile(`(?m)^\s*--- PASS:`)
+var pytestFailureOutputPattern = regexp.MustCompile(`(?m)(?:^FAILED\s+\S+|^=+\s*[0-9]+\s+(?:failed|errors?)\b|Interrupted: .*error during collection)`)
+var goFailureOutputPattern = regexp.MustCompile(`(?m)(?:^\s*--- FAIL:|^FAIL(?:\s|$))`)
+var unittestFailureOutputPattern = regexp.MustCompile(`(?m)^FAILED(?:\s|\()`)
 
 // testRunnerKind identifies runners whose zero exit status is not, by itself,
 // enough evidence that tests executed. Most supported runners fail nonzero for
@@ -397,7 +402,7 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 		if bashCommandSucceeded(call) && runnerOutputProvesTests(runner, call.OutputText) {
 			evidence.SuccessfulCommands = append(evidence.SuccessfulCommands, command)
 			evidence.SuccessfulCommandDetails = append(evidence.SuccessfulCommandDetails, TestCommandEvidence{Display: command, Input: input.Command})
-		} else if bashCommandFailed(call) || runnerOutputProvesFailure(runner, call.OutputText) {
+		} else if testFailureIsAttributedToRunner(input.Command, runner, call) {
 			evidence.FailedCommands = append(evidence.FailedCommands, command)
 		}
 	}
@@ -860,12 +865,91 @@ func runnerOutputProvesTests(runner testRunnerKind, output string) bool {
 	return ok != nil && (failed == nil || ok[0] < failed[0])
 }
 
+// recognizedRunnerInvocationCount conservatively counts visible invocations of
+// one runner family in the parsed shell input. It is used only to decide
+// whether runner output can be attributed to one terminal invocation. Dead
+// code and command substitutions are counted too; that over-count is safe
+// because it only makes the audit fall back to direct exit-status attribution.
+// Other runner families do not make output ownership ambiguous: pytest output
+// cannot be mistaken for Go package failure output.
+func recognizedRunnerInvocationCount(input string, runner testRunnerKind) int {
+	file, err := syntax.NewParser().Parse(strings.NewReader(input), "")
+	if err != nil {
+		return 0
+	}
+	count := 0
+	syntax.Walk(file, func(node syntax.Node) bool {
+		call, ok := node.(*syntax.CallExpr)
+		if !ok {
+			return true
+		}
+		if kind, runsTests := isTestCall(call); runsTests && kind == runner {
+			count++
+		}
+		return true
+	})
+	return count
+}
+
+// testFailureIsAttributedToRunner distinguishes a nonzero test process from a
+// test-shaped shell command whose runner never started. A bare terminal test
+// command owns the shell's exit status even when earlier newline/semicolon
+// commands exist, because those earlier commands do not skip it. In an &&
+// chain, however, setup failure short-circuits the rightmost pytest/go test
+// command while still producing a nonzero shell status; without visible
+// runner-specific failure output, the conservative audit treats the test as
+// missing evidence rather than as an observed test failure.
+func testFailureIsAttributedToRunner(input string, runner testRunnerKind, call t3.ToolCall) bool {
+	if runnerOutputProvesFailure(input, runner, call.OutputText) {
+		return true
+	}
+	return bashCommandFailed(call) && shellFailureAttributableToTerminalCommand(input)
+}
+
+// shellFailureAttributableToTerminalCommand reports whether a nonzero shell
+// status must belong to the terminal simple command. It intentionally returns
+// false for every && chain, even though zero-status success evidence for the
+// same shape is sound. Success proves every left side succeeded and therefore
+// proves the rightmost test ran; failure does not identify which side failed.
+func shellFailureAttributableToTerminalCommand(input string) bool {
+	file, err := syntax.NewParser().Parse(strings.NewReader(input), "")
+	if err != nil || len(file.Stmts) == 0 {
+		return false
+	}
+	final := file.Stmts[len(file.Stmts)-1]
+	if final.Negated || final.Background || final.Coprocess || final.Disown {
+		return false
+	}
+	_, simple := final.Cmd.(*syntax.CallExpr)
+	return simple
+}
+
 // runnerOutputProvesFailure recognizes self-authenticating failure output for
-// runners whose output may be filtered through a pipe. In that pipeline shape
-// the shell status belongs to tail/head/grep rather than the test runner, so a
-// zero status cannot erase a visible terminal unittest FAILED summary. Generic
-// runners have no comparable output contract and rely on the process status.
-func runnerOutputProvesFailure(runner testRunnerKind, output string) bool {
+// runners whose output may be filtered through a pipe or whose shell status is
+// ambiguous because an && setup command can fail before the runner starts.
+// Django's count-aware check remains the strictest form because its pipelines
+// are accepted as evidence only when the terminal unittest summary is visible.
+// Pytest, Go, and unittest have ordinary machine-readable failure markers;
+// generic runners have no comparable output contract and rely on direct shell
+// status attribution.
+func runnerOutputProvesFailure(input string, runner testRunnerKind, output string) bool {
+	switch runner {
+	case testRunnerPytest:
+		return pytestFailureOutputPattern.MatchString(output)
+	case testRunnerGo:
+		// Go output is package-oriented rather than delimited by process invocation.
+		// When one shell input contains several go test commands, an earlier FAIL
+		// line must not be attributed to the terminal empty run merely because
+		// that final run determines the shell status. JSON/plain output is used
+		// only when exactly one visible go test invocation can own it; otherwise
+		// direct exit-status attribution remains the conservative fallback.
+		if recognizedRunnerInvocationCount(input, testRunnerGo) != 1 {
+			return false
+		}
+		return goOutputProvesFailure(output)
+	case testRunnerUnittest:
+		return unittestFailureOutputPattern.MatchString(output)
+	}
 	if runner != testRunnerDjango {
 		return false
 	}
@@ -882,6 +966,33 @@ func runnerOutputProvesFailure(runner testRunnerKind, output string) bool {
 	ok := djangoTestsOKPattern.FindStringIndex(tail)
 	failed := djangoTestsFailedPattern.FindStringIndex(tail)
 	return failed != nil && (ok == nil || failed[0] < ok[0])
+}
+
+// goOutputProvesFailure recognizes failure in both Go output dialects. Plain
+// output uses the package-level FAIL and per-test --- FAIL markers. In JSON
+// mode those markers may be embedded inside Output strings or absent entirely,
+// so the authoritative signal is the structured fail action emitted for a
+// package or test. Lines which are not JSON events remain inert output.
+func goOutputProvesFailure(output string) bool {
+	if goFailureOutputPattern.MatchString(output) {
+		return true
+	}
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var event struct {
+			Action  string `json:"Action"`
+			Package string `json:"Package"`
+			Test    string `json:"Test"`
+		}
+		if err := json.Unmarshal([]byte(line), &event); err == nil && event.Action == "fail" &&
+			(event.Package != "" || event.Test != "") {
+			return true
+		}
+	}
+	return false
 }
 
 // goEmptyRunOutputTail returns the output following the first explicit Go

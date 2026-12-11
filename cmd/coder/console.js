@@ -1040,6 +1040,173 @@ function renderArtifactSummary(artifacts) {
   box.style.whiteSpace = 'pre-wrap';
 }
 
+function appendArtifactNotice(view, text) {
+  view.appendChild(el('div', 'artifact-notice', text));
+}
+
+function renderRawArtifact(view, text) {
+  // Raw fallback is intentionally still available for patch metadata and for
+  // malformed/truncated JSON. textContent keeps artifact bytes inert even when
+  // a diff or shell output contains markup-looking text.
+  const pre = el('pre', 'artifact-raw', text || '(empty artifact)');
+  view.appendChild(pre);
+}
+
+function renderPatchArtifact(view, text) {
+  const files = [];
+  let current = null;
+  for (const line of text.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      current = { header: line, lines: [] };
+      files.push(current);
+      continue;
+    }
+    if (!current) {
+      // coder-generated patches are git unified diffs. A different preamble is
+      // not an error, but this renderer should not pretend it understood it.
+      if (line.trim() !== '') return false;
+      continue;
+    }
+    current.lines.push(line);
+  }
+  if (files.length === 0) return false;
+
+  for (const file of files) {
+    const section = el('section', 'diff-file');
+    section.appendChild(el('div', 'diff-file-header', file.header));
+    const body = el('pre', 'diff-body');
+    for (const line of file.lines) {
+      let kind = 'diff-context';
+      if (line.startsWith('@@')) kind = 'diff-hunk';
+      else if (line.startsWith('+') && !line.startsWith('+++')) kind = 'diff-add';
+      else if (line.startsWith('-') && !line.startsWith('---')) kind = 'diff-del';
+      else if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('---') || line.startsWith('+++') || line.startsWith('\\')) kind = 'diff-meta';
+      // Rows are block-level rather than newline-terminated; adding both would
+      // render a blank visual line after every diff row.
+      const row = el('span', kind, line);
+      body.appendChild(row);
+    }
+    section.appendChild(body);
+    view.appendChild(section);
+  }
+  return true;
+}
+
+function evidenceCount(value) {
+  return Array.isArray(value) ? value.length : 0;
+}
+
+function appendEvidenceMetric(box, label, value, className) {
+  const item = el('div', 'evidence-metric ' + (className || ''));
+  item.appendChild(el('div', 'evidence-metric-value', String(value)));
+  item.appendChild(el('div', 'evidence-metric-label', label));
+  box.appendChild(item);
+}
+
+function evidenceCommandText(value) {
+  if (typeof value === 'string') return value;
+  if (value && typeof value.command === 'string') return value.command;
+  return JSON.stringify(value);
+}
+
+function appendEvidenceCommandSection(view, title, commands, className) {
+  if (!Array.isArray(commands) || commands.length === 0) return;
+  const section = el('section', 'evidence-section');
+  section.appendChild(el('h4', '', title + ' (' + commands.length + ')'));
+  for (const command of commands) {
+    section.appendChild(el('pre', 'evidence-command ' + (className || ''), evidenceCommandText(command)));
+  }
+  view.appendChild(section);
+}
+
+function appendEvidenceTextSection(view, title, values, className) {
+  if (!Array.isArray(values) || values.length === 0) return;
+  const section = el('section', 'evidence-section');
+  section.appendChild(el('h4', '', title + ' (' + values.length + ')'));
+  const list = el('ul', 'evidence-list ' + (className || ''));
+  for (const value of values) list.appendChild(el('li', '', String(value)));
+  section.appendChild(list);
+  view.appendChild(section);
+}
+
+function renderEvidenceArtifact(view, text) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (_) {
+    return false;
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+
+  const summary = el('div', 'evidence-summary');
+  appendEvidenceMetric(summary, 'attempted', evidenceCount(data.attempted_commands));
+  appendEvidenceMetric(summary, 'successful', evidenceCount(data.successful_commands) || evidenceCount(data.successful_command_details));
+  appendEvidenceMetric(summary, 'failed', evidenceCount(data.failed_commands));
+  appendEvidenceMetric(summary, 'pending', evidenceCount(data.pending_commands));
+  appendEvidenceMetric(summary, 'false claims', data.false_claims || 0, data.false_claims ? 'bad' : 'good');
+  view.appendChild(summary);
+  if (data.false_claims) {
+    view.appendChild(el('div', 'evidence-warning', 'The final answer claimed test success without matching executed test evidence. Review the commands and claims before publishing.'));
+  }
+  if (data.generated_at) view.appendChild(el('div', 'artifact-meta', 'generated at ' + data.generated_at));
+
+  const details = Array.isArray(data.successful_command_details) ? data.successful_command_details : [];
+  if (details.length !== 0) {
+    const section = el('section', 'evidence-section');
+    section.appendChild(el('h4', '', 'successful exact commands (' + details.length + ')'));
+    for (const detail of details) {
+      const command = detail && detail.input ? detail.input : evidenceCommandText(detail);
+      section.appendChild(el('pre', 'evidence-command success', command));
+      if (detail && detail.display && detail.display !== command) {
+        section.appendChild(el('div', 'artifact-meta', 'display: ' + detail.display));
+      }
+    }
+    view.appendChild(section);
+  } else {
+    appendEvidenceCommandSection(view, 'successful commands', data.successful_commands, 'success');
+  }
+  if (details.length !== 0 && Array.isArray(data.successful_commands)) {
+    // Artifacts merge evidence across revisions. Older passes can have only the
+    // display-normalized command while newer passes carry exact bash input;
+    // rendering only the detailed subset would hide those older passes even
+    // though they remain part of the artifact's audit evidence.
+    const detailedDisplays = new Set(details.map((detail) => detail && detail.display).filter(Boolean));
+    const legacySuccesses = data.successful_commands.filter((command) => !detailedDisplays.has(command));
+    appendEvidenceCommandSection(view, 'successful commands without exact input', legacySuccesses, 'success legacy');
+  }
+  appendEvidenceCommandSection(view, 'attempted commands', data.attempted_commands, '');
+  appendEvidenceCommandSection(view, 'failed commands', data.failed_commands, 'failed');
+  appendEvidenceCommandSection(view, 'pending approval commands', data.pending_commands, 'pending');
+  appendEvidenceTextSection(view, 'test success claims', data.claims, data.false_claims ? 'bad' : '');
+  // Structured rendering is a review aid, not a lossy replacement for the
+  // artifact. Keep the exact loaded JSON available in a collapsed section so
+  // audit-only fields such as version and thread cursors remain inspectable.
+  const rawDetails = el('details', 'artifact-raw-details');
+  rawDetails.appendChild(el('summary', '', 'raw evidence JSON'));
+  rawDetails.appendChild(el('pre', 'artifact-raw', text));
+  view.appendChild(rawDetails);
+  return true;
+}
+
+function renderArtifact(name, text, truncated) {
+  const view = $('artifactView');
+  view.textContent = '';
+  if (truncated) {
+    appendArtifactNotice(view, 'truncated in console; use the task artifact file for the complete content');
+  }
+  try {
+    if (name === 'patch.diff' && renderPatchArtifact(view, text)) return;
+    if (name === 'evidence.json' && renderEvidenceArtifact(view, text)) return;
+  } catch (_) {
+    // Artifact content is operator-reviewed data, not trusted markup or a
+    // guaranteed schema. A renderer edge case must never hide the underlying
+    // bytes, so fall through to the inert raw representation.
+    view.textContent = '';
+    if (truncated) appendArtifactNotice(view, 'truncated in console; use the task artifact file for the complete content');
+  }
+  renderRawArtifact(view, text);
+}
+
 async function loadArtifact(name) {
   const detail = state.selectedDetail;
   if (!detail) return;
@@ -1059,8 +1226,9 @@ async function loadArtifact(name) {
       throw new Error(message);
     }
     let text = await response.text();
-    if (text.length > 200000) text = text.slice(0, 200000) + '\n… truncated in console; use the task artifact file for the complete content …\n';
-    view.textContent = text || '(empty artifact)';
+    const truncated = text.length > 200000;
+    if (truncated) text = text.slice(0, 200000);
+    renderArtifact(name, text, truncated);
   } catch (err) {
     view.textContent = err.message;
   }

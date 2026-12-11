@@ -21,9 +21,16 @@ import (
 // input beside the display-normalized spelling because whitespace is shell
 // semantics when evidence is republished.
 type issueEvidenceArtifact struct {
-	Version                  int                             `json:"version"`
-	GeneratedAt              time.Time                       `json:"generated_at"`
-	AttemptedCommands        []string                        `json:"attempted_commands,omitempty"`
+	Version           int       `json:"version"`
+	GeneratedAt       time.Time `json:"generated_at"`
+	AttemptedCommands []string  `json:"attempted_commands,omitempty"`
+	// FailedCommands preserves observed nonzero test executions. They are audit
+	// evidence in their own right rather than merely the absence of a pass: a
+	// reviewer must be able to distinguish "never ran" from "ran and failed"
+	// when evaluating later claims or a revised patch. The evaluator excludes
+	// test-shaped commands whose runner never started, such as the skipped
+	// right-hand side of a failed && setup chain.
+	FailedCommands           []string                        `json:"failed_commands,omitempty"`
 	SuccessfulCommands       []string                        `json:"successful_commands,omitempty"`
 	SuccessfulCommandDetails []codereval.TestCommandEvidence `json:"successful_command_details,omitempty"`
 	Claims                   []string                        `json:"claims,omitempty"`
@@ -113,6 +120,7 @@ func writeIssueEvidenceArtifactWithCursors(state string, w workspace.Workspace, 
 	priorSuccessfulCommands := append([]string(nil), artifact.SuccessfulCommands...)
 	artifact.PendingCommands = mergePendingEvidenceCommands(artifact.PendingCommands, result.ToolCalls)
 	artifact.AttemptedCommands = appendUnique(artifact.AttemptedCommands, current.AttemptedCommands...)
+	artifact.FailedCommands = appendUnique(artifact.FailedCommands, current.FailedCommands...)
 	artifact.SuccessfulCommands = appendUnique(artifact.SuccessfulCommands, current.SuccessfulCommands...)
 	artifact.SuccessfulCommandDetails = appendCommandDetailsUnique(artifact.SuccessfulCommandDetails, current.SuccessfulCommandDetails...)
 	artifact.Claims = appendUnique(artifact.Claims, current.Claims...)
