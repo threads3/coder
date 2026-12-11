@@ -1,0 +1,90 @@
+package t3
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/threads3/threads3/tool"
+	codingtools "github.com/threads3/threads3/tools/coding"
+	"github.com/threads3/threads3/x/code"
+)
+
+// TestRestoreCheckpointBlocksManagedBackgroundProcess reproduces the rollback
+// hazard unique to supervised background bash: the durable turn can be finished
+// while a process it legitimately started continues writing in the worktree.
+// Restore must fail closed until that lease is terminal, then become usable
+// again instead of treating the lease as permanent corruption.
+func TestRestoreCheckpointBlocksManagedBackgroundProcess(t *testing.T) {
+	if !codingtools.BackgroundProcessesSupported() {
+		t.Skip("managed background processes unsupported")
+	}
+	workdir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = workdir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+	checkpoint, err := CreateCheckpoint(t.Context(), workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, "rollback.txt"), []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{Workdir: workdir, ConfigDir: t.TempDir(), ApprovalMode: "ask"}
+	env, err := code.Prepare(code.Config{Workdir: workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: code.ModeAsk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	processDir := filepath.Join(env.SessionDir, "processes")
+	mgr, err := codingtools.NewProcessManager(processDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close() }()
+	if _, _, err := mgr.Starter("run-restore").Start(t.Context(), tool.ProcessSpec{Command: "sleep 30"}); err != nil {
+		t.Fatal(err)
+	}
+
+	err = RestoreCheckpoint(t.Context(), cfg, "missing-thread", checkpoint)
+	if !errors.Is(err, ErrRestoreActiveProcesses) {
+		t.Fatalf("restore with live background process error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, "rollback.txt")); err != nil {
+		t.Fatalf("blocked restore still mutated worktree: %v", err)
+	}
+
+	if err := mgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		count, err := codingtools.CountActiveProcesses(processDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("background lease remained active after close: count=%d", count)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := RestoreCheckpoint(t.Context(), cfg, "missing-thread", checkpoint); err != nil {
+		t.Fatalf("restore after background process exit: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, "rollback.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rollback.txt after restore: %v", err)
+	}
+}

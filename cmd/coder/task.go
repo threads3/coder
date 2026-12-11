@@ -110,9 +110,13 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if w.InPlace || w.Checkpoint == "" || w.Thread == "" {
 		return errors.New("task restore requires an isolated worktree and a recorded checkpoint")
 	}
-	if err := t3.RestoreCheckpoint(ctx, taskConfig(state, w), w.Thread, w.Checkpoint); err != nil {
+	if err := t3.RestoreCheckpoint(ctx, taskConfig(state, w), w.Thread, w.Checkpoint, t3.ServiceStorePath(state)); err != nil {
 		return err
 	}
+	// CLI and console restore share the same current-artifact invariant. The
+	// rollback has already happened at this point, so artifact failure is a
+	// warning rather than a reason to pretend the filesystem operation failed.
+	writeCurrentPatchArtifact(ctx, state, w, stderr)
 	_, err = fmt.Fprintln(stdout, w.Checkpoint)
 	return err
 }

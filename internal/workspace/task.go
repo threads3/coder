@@ -158,6 +158,14 @@ func (w Workspace) Save(state string) error {
 	return w.save(path)
 }
 
+// LockInUse reports the expected contention outcome of Lock. Control-plane
+// callers use it to distinguish another live operation (a retryable conflict)
+// from corrupted or unavailable lock storage (an internal error) without
+// matching user-facing prose.
+func LockInUse(err error) bool {
+	return errors.Is(err, log.ErrAlreadyOwned)
+}
+
 // Lock serializes coder operations with a crash-released local file lock.
 func Lock(ctx context.Context, state, id string) (func() error, error) {
 	task, err := taskPath(state, id)

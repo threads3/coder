@@ -40,6 +40,7 @@ type serviceTaskSummary struct {
 	IssueNumber     int       `json:"issue_number,omitempty"`
 	IssueTitle      string    `json:"issue_title,omitempty"`
 	PublishedURL    string    `json:"published_url,omitempty"`
+	Checkpoint      string    `json:"checkpoint_id,omitempty"`
 	Registered      bool      `json:"registered"`
 	PublishedAt     time.Time `json:"published_at,omitempty"`
 }
@@ -139,6 +140,7 @@ func summarizeServiceTask(w workspace.Workspace, registered bool) serviceTaskSum
 		IssueNumber:     w.IssueNumber,
 		IssueTitle:      w.IssueTitle,
 		PublishedURL:    w.PublishedURL,
+		Checkpoint:      w.Checkpoint,
 		Registered:      registered,
 		PublishedAt:     w.PublishedAt,
 	}

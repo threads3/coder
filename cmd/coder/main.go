@@ -302,17 +302,18 @@ func errorString(err error) string {
 	return err.Error()
 }
 
-// writeIssuePatchArtifact snapshots the reviewable diff for GitHub-issue runs
-// even when the model pauses for approval or cancellation. Extraction gets a
-// short cancellation-independent deadline for the same reason as evaluation:
-// losing the evidence artifact merely because the operator interrupted the
-// model would defeat pause/resume auditability. Extraction failures are
-// diagnostics rather than a new run failure; the durable events remain the
-// primary record of why the run itself ended.
-func writeIssuePatchArtifact(ctx context.Context, state string, w workspace.Workspace, stderr io.Writer) (string, string) {
-	if w.IssueURL == "" {
-		return "", ""
-	}
+// writeCurrentPatchArtifact snapshots the current reviewable workspace diff.
+// Extraction gets a short cancellation-independent deadline for the same
+// reason as evaluation artifact writes: losing the artifact merely because
+// the operator interrupted the model or disconnected a browser would defeat
+// pause/resume/undo auditability. Extraction failures are diagnostics rather
+// than a new execution failure; durable events remain the primary record.
+//
+// The helper deliberately does not require an issue URL. Restore and explicit
+// `task patch` both make patch.diff part of the review surface, and leaving a
+// stale pre-rollback diff would be worse than recording an explicitly empty
+// current patch.
+func writeCurrentPatchArtifact(ctx context.Context, state string, w workspace.Workspace, stderr io.Writer) (string, string) {
 	extractCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	artifact, err := workspace.WritePatchArtifact(extractCtx, state, w)
 	stop()
@@ -321,6 +322,17 @@ func writeIssuePatchArtifact(ctx context.Context, state string, w workspace.Work
 		return "", err.Error()
 	}
 	return artifact.Path, ""
+}
+
+// writeIssuePatchArtifact is the post-run automatic artifact path. Routine
+// model runs only pay for patch extraction on GitHub-issue tasks; explicit
+// patch/restore operations call writeCurrentPatchArtifact directly because
+// the operator has already made the current diff reviewable.
+func writeIssuePatchArtifact(ctx context.Context, state string, w workspace.Workspace, stderr io.Writer) (string, string) {
+	if w.IssueURL == "" {
+		return "", ""
+	}
+	return writeCurrentPatchArtifact(ctx, state, w, stderr)
 }
 
 func exitCode(status t3.Status) int {

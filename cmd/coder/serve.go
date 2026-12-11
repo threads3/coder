@@ -112,7 +112,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		_ = service.Close()
 		return fail(err)
 	}
-	control := serviceControl{state: state, service: service, launch: launch, tokenFile: *tokenFile}
+	control := serviceControl{state: state, service: service, launch: launch, tokenFile: *tokenFile, restoreOps: newServiceRestoreTracker()}
 	server := &http.Server{
 		Handler:           control.handler(token, service.Handler()),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -127,6 +127,11 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	var runErr error
 	select {
 	case <-ctx.Done():
+		// Close the restore gate before HTTP shutdown starts. A request goroutine
+		// that is already inside rollback is counted to completion; one that is
+		// scheduled only after this point rejects before mutation, so waiting
+		// below cannot race a brand-new rollback.
+		control.closeRestoresForShutdown()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		runErr = server.Shutdown(shutdownCtx)
 		cancel()
@@ -137,10 +142,19 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			_ = server.Close()
 		}
 	case err := <-serveErr:
+		control.closeRestoresForShutdown()
 		if !errors.Is(err, http.ErrServerClosed) {
 			runErr = err
 		}
 	}
+	// The five-second HTTP shutdown deadline protects ordinary long-lived
+	// streaming connections. It is not a safe rollback deadline: after that
+	// timeout server.Close can stop the listener while an already accepted
+	// restore continues on its cancellation-independent context. Wait for those
+	// restorations before closing the SQL service store or returning from main;
+	// process exit in the middle of Git/file restoration is exactly the partial
+	// rollback this endpoint exists to prevent.
+	control.waitRestores()
 	closeErr := service.Close()
 	if err := errors.Join(runErr, closeErr); err != nil && ctx.Err() == nil {
 		return fail(err)

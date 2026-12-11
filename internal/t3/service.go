@@ -651,6 +651,45 @@ func (s *Service) InputReady(ctx context.Context, thread string) (bool, error) {
 	return false, nil
 }
 
+// ServiceRunSummary is the product-owned copy of one operational run row.
+// internal/t3 is coder's only x/serve boundary, so control endpoints receive
+// this small summary instead of exposing framework types through the product
+// API surface. Error is operational context only; the durable thread log and
+// effect audit remain authoritative execution history.
+type ServiceRunSummary struct {
+	ID     string
+	Agent  string
+	Thread string
+	Status string
+	Error  string
+}
+
+// RunsForAgent exposes the framework's cross-thread operational run discovery
+// without leaking x/serve types into cmd/coder. Destructive workspace controls
+// use this as a fail-closed preflight because queue-first work can exist before
+// its thread log does. The result is still not an execution reservation: the
+// caller must hold the workspace lock while it rechecks and mutates files.
+func (s *Service) RunsForAgent(ctx context.Context, agentName string) ([]ServiceRunSummary, error) {
+	if agentName == "" {
+		return nil, errors.New("service agent name is required")
+	}
+	runs, err := s.server.RunsForAgent(ctx, agentName)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ServiceRunSummary, 0, len(runs))
+	for _, run := range runs {
+		out = append(out, ServiceRunSummary{
+			ID:     run.ID,
+			Agent:  run.Agent,
+			Thread: run.Thread,
+			Status: run.Status,
+			Error:  run.Error,
+		})
+	}
+	return out, nil
+}
+
 // WorkspaceRegistered reports whether a task agent is currently visible to the
 // framework registry. The console uses this operational fact to distinguish a
 // task record that merely exists on disk from one the running service can
