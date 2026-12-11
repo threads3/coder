@@ -359,7 +359,9 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 	unlockErr := unlock()
 	if err := errors.Join(restoreErr, unlockErr); err != nil {
 		status := http.StatusInternalServerError
-		if restoreConflict(restoreErr) {
+		if errors.Is(restoreErr, t3.ErrRestoreCheckpointNotFound) {
+			status = http.StatusBadRequest
+		} else if restoreConflict(restoreErr) {
 			status = http.StatusConflict
 		}
 		writeServiceError(w, status, err)

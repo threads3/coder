@@ -1054,6 +1054,17 @@ func TestServiceControlRestoreCheckpoint(t *testing.T) {
 	if err != nil || string(raw) != "agent edit" {
 		t.Fatalf("wrong checkpoint mutated workspace contents=%q err=%v", raw, err)
 	}
+	// A well-formed checkpoint from another task is not a restore target in
+	// this worktree. The request must fail before coder snapshots anything:
+	// otherwise every operator typo would create a confusing safety checkpoint
+	// and audit entry for a rollback that never began.
+	code, body = serviceControlRequest(t, api.Client(), "POST", restoreURL, "control-token", map[string]string{"checkpoint": "000000000000000000000000"})
+	if code != http.StatusBadRequest {
+		t.Fatalf("unresolved checkpoint restore %d: %s", code, body)
+	}
+	if history, err := workspace.ReadRestoreAudit(state, item.ID); err != nil || len(history) != 0 {
+		t.Fatalf("unresolved checkpoint created restore audit %+v err=%v", history, err)
+	}
 	code, body = serviceControlRequest(t, api.Client(), "POST", restoreURL, "control-token", map[string]string{"checkpoint": item.Checkpoint})
 	if code != http.StatusOK {
 		t.Fatalf("restore %d: %s", code, body)
