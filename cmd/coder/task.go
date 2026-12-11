@@ -113,11 +113,11 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	target := w.Checkpoint
 	if len(args) == 3 {
-		var err error
-		target, err = restoreTargetCheckpoint(state, w, args[2])
-		if err != nil {
-			return err
-		}
+		// The checkpoint ID is explicit operator input, not something the audit
+		// needs to authorize. Restricting recovery to audited IDs would make the
+		// backup useless exactly when a crash or audit-write failure lost the
+		// entry; UndoCheckpoint still validates the ID and ref before mutation.
+		target = args[2]
 	}
 	restored, err := t3.RestoreCheckpoint(ctx, taskConfig(state, w), w.Thread, target, t3.ServiceStorePath(state))
 	if err != nil {
@@ -143,27 +143,6 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return err
 	}
 	return nil
-}
-
-// restoreTargetCheckpoint keeps explicit recovery inside the task's audited
-// checkpoint graph. The operator may name the original checkpoint or any
-// checkpoint that previously participated in this task's restore history
-// (including a pre-restore safety checkpoint), but not an arbitrary ref-shaped
-// string merely because it happens to exist in the repository.
-func restoreTargetCheckpoint(state string, w workspace.Workspace, requested string) (string, error) {
-	if requested == w.Checkpoint {
-		return requested, nil
-	}
-	history, err := workspace.ReadRestoreAudit(state, w.ID)
-	if err != nil {
-		return "", fmt.Errorf("read restore audit before recovery: %w", err)
-	}
-	for _, entry := range history {
-		if requested == entry.Checkpoint || requested == entry.SafetyCheckpoint {
-			return requested, nil
-		}
-	}
-	return "", errors.New("checkpoint is not part of this task's restore audit")
 }
 
 func taskConfig(state string, w workspace.Workspace) t3.Config {

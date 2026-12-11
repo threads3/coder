@@ -517,10 +517,16 @@ func TestTaskLifecycle(t *testing.T) {
 	}
 	// The audit entry is actionable rather than informational: naming the
 	// pre-restore safety checkpoint explicitly restores the worktree state that
-	// the first rollback discarded. Arbitrary unaudited checkpoint strings remain
-	// rejected even though checkpoint refs live in the same repository.
-	command(1, "restore", w.ID, "not-an-audited-checkpoint")
-	command(0, "restore", w.ID, history[0].SafetyCheckpoint)
+	// the first rollback discarded. Recovery must also work when the audit file
+	// itself was lost after a crash; the checkpoint ref is the durable backup and
+	// the audit is only its discovery view.
+	safetyCheckpoint := history[0].SafetyCheckpoint
+	auditPath := filepath.Join(state, "tasks", w.ID, "restore-history.jsonl")
+	if err := os.Remove(auditPath); err != nil {
+		t.Fatal(err)
+	}
+	command(1, "restore", w.ID, "not-a-checkpoint")
+	command(0, "restore", w.ID, safetyCheckpoint)
 	if got, err := os.ReadFile(filepath.Join(w.Path, "sample.txt")); err != nil || string(got) != "unstaged" {
 		t.Fatalf("safety checkpoint restored sample.txt %q err=%v", got, err)
 	}
@@ -528,7 +534,7 @@ func TestTaskLifecycle(t *testing.T) {
 		t.Fatalf("safety checkpoint restored extra.txt %q err=%v", got, err)
 	}
 	history, err = workspace.ReadRestoreAudit(state, w.ID)
-	if err != nil || len(history) != 2 || history[1].Checkpoint != history[0].SafetyCheckpoint || history[1].Status != "restored" {
+	if err != nil || len(history) != 1 || history[0].Checkpoint != safetyCheckpoint || history[0].Status != "restored" {
 		t.Fatalf("restore audit after safety recovery %+v err=%v", history, err)
 	}
 	// Return to the task's original clean checkpoint before exercising cleanup;

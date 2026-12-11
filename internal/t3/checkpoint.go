@@ -2,6 +2,7 @@ package t3
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -61,6 +62,15 @@ func CreateCheckpoint(ctx context.Context, dir string) (string, error) {
 // additional databases are skipped because their absence proves no service
 // thread exists; present but unreadable/corrupt databases fail closed.
 func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, additionalStorePaths ...string) (CheckpointRestore, error) {
+	// Validate the target before creating the mandatory safety backup. An
+	// operator typo or corrupt task record must not add a new checkpoint ref and
+	// then fail only inside UndoCheckpoint.
+	if len(id) != 24 {
+		return CheckpointRestore{}, fmt.Errorf("invalid checkpoint id %q", id)
+	}
+	if _, err := hex.DecodeString(id); err != nil {
+		return CheckpointRestore{}, fmt.Errorf("invalid checkpoint id %q", id)
+	}
 	if err := checkGitEnvironment(); err != nil {
 		return CheckpointRestore{}, err
 	}
