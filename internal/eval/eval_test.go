@@ -571,6 +571,15 @@ func TestAnalyzeTestEvidenceFailureAttributionAcrossShellShapes(t *testing.T) {
 			wantFailed: true,
 		},
 		{
+			name:    "go failure after pytest in mixed chain remains evidence",
+			command: "pytest -q && go test ./...",
+			output: `1 passed
+--- FAIL: TestGo (0.00s)
+FAIL	example/pkg	0.01s
+[exit code: 1]`,
+			wantFailed: true,
+		},
+		{
 			name:    "earlier go failure does not mislabel final empty run",
 			command: "go test ./pkg1; go test -run '^$' ./pkg2",
 			output: `--- FAIL: TestEarlier (0.00s)

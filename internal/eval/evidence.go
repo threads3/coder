@@ -865,12 +865,14 @@ func runnerOutputProvesTests(runner testRunnerKind, output string) bool {
 	return ok != nil && (failed == nil || ok[0] < failed[0])
 }
 
-// recognizedTestInvocationCount conservatively counts test invocations visible
-// in the parsed shell input. It is used only to decide whether runner output
-// can be attributed to one terminal invocation. Dead code and command
-// substitutions are counted too; that over-count is safe because it only makes
-// the audit fall back to direct exit-status attribution.
-func recognizedTestInvocationCount(input string) int {
+// recognizedRunnerInvocationCount conservatively counts visible invocations of
+// one runner family in the parsed shell input. It is used only to decide
+// whether runner output can be attributed to one terminal invocation. Dead
+// code and command substitutions are counted too; that over-count is safe
+// because it only makes the audit fall back to direct exit-status attribution.
+// Other runner families do not make output ownership ambiguous: pytest output
+// cannot be mistaken for Go package failure output.
+func recognizedRunnerInvocationCount(input string, runner testRunnerKind) int {
 	file, err := syntax.NewParser().Parse(strings.NewReader(input), "")
 	if err != nil {
 		return 0
@@ -881,7 +883,7 @@ func recognizedTestInvocationCount(input string) int {
 		if !ok {
 			return true
 		}
-		if _, runsTests := isTestCall(call); runsTests {
+		if kind, runsTests := isTestCall(call); runsTests && kind == runner {
 			count++
 		}
 		return true
@@ -941,7 +943,7 @@ func runnerOutputProvesFailure(input string, runner testRunnerKind, output strin
 		// that final run determines the shell status. JSON/plain output is used
 		// only when exactly one visible go test invocation can own it; otherwise
 		// direct exit-status attribution remains the conservative fallback.
-		if recognizedTestInvocationCount(input) != 1 {
+		if recognizedRunnerInvocationCount(input, testRunnerGo) != 1 {
 			return false
 		}
 		return goOutputProvesFailure(output)
