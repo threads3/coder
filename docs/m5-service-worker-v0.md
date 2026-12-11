@@ -6,7 +6,7 @@
 
 当前实现：
 
-- 新增 `coder serve`，在 loopback 地址提供 threads3 原生 REST/SSE 内核和 coder 产品级任务控制 API。`--workers` 为正数时 service 内嵌执行；显式 `--workers 0` 会把该进程固定为纯控制面，仍负责认证、注册、intake/admission、控制台和运行查询/取消，但不消费队列，并拒绝会在请求上下文本地执行 coding agent 的 streaming run/resume、非后台 resume 和 outcome reconcile。
+- 新增 `coder serve`，在 loopback 地址提供 threads3 原生 REST/SSE 内核和 coder 产品级任务控制 API。`--workers` 为正数时 service 内嵌执行；显式 `--workers 0` 会把该进程固定为纯控制面，仍负责认证、注册、intake/admission、控制台和运行查询/取消，但不消费队列，并拒绝会在请求上下文本地执行 coding agent 的 streaming run/resume、非后台 resume 和非后台 outcome reconcile；后台 reconcile 是 durable admission，可由独立 worker 执行。
 - 新增 `coder worker`，不开放 HTTP 控制面，只在同一共享 SQL queue 上运行 worker，并周期性扫描任务记录注册 workspace agent；同一宿主机可运行多个独立 worker 进程组成小型 worker 池，也可以承接 `--workers 0` 控制面提交的 durable queue work。
 - 新启动任务记录在共享 SQLite thread store 中；`coder resume`、`coder task revise` 和 service worker 可以使用同一份会话日志。
 - service 使用同一个 SQLite 数据库中的 durable SQL queue；worker 崩溃后未确认的队列项可以重新租用，线程写所有权由 SQL lease 跨进程保护。
@@ -16,7 +16,7 @@
 - 服务要求本地 operator bearer token；token 只写入 `operator-token` 文件，不打印到终端。
 - 支持显式动态注册：`POST /coder/v1/tasks/scan` 扫描启动后由 CLI 创建的任务并注册为 workspace agent，无需重启 service。
 - 支持显式任务 intake：`POST /coder/v1/tasks/intake` 输入绝对 repo 路径和 prompt/issue URL，创建 workspace、持久化与 CLI 相同的启动快照、动态注册 agent，并把首个 prompt 放入 durable SQL queue。
-- 新增 `/coder/console/` 单 operator Web 控制台 v0：任务列表/scan/intake、线程状态、运行发现和 durable 取消、逐项 approve/reject 审批、turn-limit continue/stop、显式 revision prompt 和 patch/evidence artifact 查看全部通过认证 API 完成。
+- 新增 `/coder/console/` 单 operator Web 控制台 v0：任务列表/scan/intake、线程状态、运行发现和 durable 取消、逐项 approve/reject 审批、turn-limit continue/stop、显式 revision prompt、人工 outcome-unknown reconcile verdict 和 patch/evidence artifact 查看全部通过认证 API 完成。
 
 ## 明确非目标
 
@@ -26,7 +26,7 @@ v0 仍不是完整托管 worker 池：
 - 只支持单宿主 SQLite/loopback。`coder worker` 的“池”是同一宿主机上的多进程扩展，不是多机放置；跨机 worker 调度、TLS/OIDC、多租户 quota 和远程 sandbox 是后续切片。
 - 服务启动后创建的**已有任务之外的旧 JSONL 会话不会迁移**。`workspace.json` 空 `session_backend` 表示 legacy per-project JSONL；新任务写入 `session_backend: shared-sql`。legacy workspace 仍可被 service 用于新 thread，但旧 thread 不会出现在 SQL store 中。
 - service 控制面的动态扫描仍是显式 API 操作；service 本身不做后台 watcher。独立 `coder worker` 为了发现并执行新 intake 的队列项，会按 `--scan-interval` 在本地任务记录上周期性扫描，但扫描只注册 agent，不会自行创建输入或绕过 queue admission。
-- `coder serve` 不替换人工发布/审批边界；REST approve/reconcile 只是同一 durable approval 机制的服务入口。
+- `coder serve` 不替换人工发布/审批边界；REST approve/reconcile 只是同一 durable approval/audit 机制的服务入口，控制台不会替 operator 推断 outcome-unknown verdict。
 
 ## 存储布局
 
@@ -87,7 +87,7 @@ scan/intake 两个写端点和控制台读端点都与 `/v1` 使用同一个 ope
 - `GET /coder/v1/tasks/{id}/artifacts/{patch.diff,patch.json,evidence.json}`：只暴露三个明确 review artifact，不是通用文件 API。
 - `POST /coder/v1/tasks/{id}/revise`：在线程处于 input boundary 时，把显式 operator revision prompt 包装后放入 durable queue；非 ready、未注册或空 prompt 会被明确拒绝。
 
-控制台现在可以逐项回答 `approve`/`reject` 审批。按钮仍然只是调用认证后的框架接口 `POST /v1/threads/{id}/resume`，并始终使用 `background: true`：HTTP 请求只等待 durable queue admission 并返回 run id，真正写审批答案和继续 workflow 都由 service worker 执行。因此刷新或关闭浏览器不会把长任务执行绑定到请求生命周期；同一答案在 SQL queue 重试时由 threads3 的 durable resume 精确去重。控制台一次只构造一个叶子审批的答案；delegated task envelope 会展开嵌套审批，但不会用一次点击批量批准所有子调用。`edit`、`respond` 和 outcome-unknown reconcile 仍明确留给 CLI/TUI 或后续专门界面，避免在 v0 中伪造复杂决策。turn-limit checkpoint 不是工具审批，控制台显示为独立的 continue/stop 决策并发送 durable boolean answer；`continue` 只购买一个新的有界 turn block，`stop` 只放弃当前 input，不改变后续输入或工具审批策略。控制台还提供显式 revision 表单，但它调用产品端点 `POST /coder/v1/tasks/{id}/revise`，而不是直接调用通用 run API：服务端先确认线程处于 input boundary，再把 operator 文本包装成 coder 的 revision prompt，确保粘贴的 GitHub review/issue 内容仍是不可信数据。线程状态来自 `GET /v1/threads/{id}` 的框架投影，因此显示的是 durable thread 的 ready/running/paused/outcome_unknown 状态，而不是独立的任务状态机。
+控制台现在可以逐项回答 `approve`/`reject` 审批。按钮仍然只是调用认证后的框架接口 `POST /v1/threads/{id}/resume`，并始终使用 `background: true`：HTTP 请求只等待 durable queue admission 并返回 run id，真正写审批答案和继续 workflow 都由 service worker 执行。因此刷新或关闭浏览器不会把长任务执行绑定到请求生命周期；同一答案在 SQL queue 重试时由 threads3 的 durable resume 精确去重。控制台一次只构造一个叶子审批的答案；delegated task envelope 会展开嵌套审批，但不会用一次点击批量批准所有子调用。`edit` 和 `respond` 仍明确留给 CLI/TUI 或后续专门界面，避免在 v0 中伪造复杂决策。outcome-unknown 副作用有独立的 applied/rerun 控制：控制台展示框架投影中的 effect payload（包括该 effect 启动时的原始工具输入/命令）和精确 `effect_id`，operator 必须自行检查 workspace/外部系统后选择 “Effect happened” 或 “Effect did not happen”，可填写 audit note 和可选 result JSON。控制台从不根据文件是否存在、命令文本或模型输出猜测 verdict；`applied` 表示该次副作用已发生且不会重跑，`not-applied` 会重跑该次副作用。请求始终使用 `background: true`，并携带精确 `effect_id` 与按 `(thread,key,effect_id)` 确定的 `write_id`：浏览器刷新或 admission 响应丢失后的手动重试会重放同一个逻辑 verdict，而 rerun 产生的新 attempt 不会被旧 verdict 误答。result JSON 在浏览器中只做形状校验，不会经 JavaScript 对象往返序列化，因此大整数数字写法仍原样进入 threads3 的精确 JSON 队列。turn-limit checkpoint 不是工具审批，控制台显示为独立的 continue/stop 决策并发送 durable boolean answer；`continue` 只购买一个新的有界 turn block，`stop` 只放弃当前 input，不改变后续输入或工具审批策略。控制台还提供显式 revision 表单，但它调用产品端点 `POST /coder/v1/tasks/{id}/revise`，而不是直接调用通用 run API：服务端先确认线程处于 input boundary，再把 operator 文本包装成 coder 的 revision prompt，确保粘贴的 GitHub review/issue 内容仍是不可信数据。线程状态来自 `GET /v1/threads/{id}` 的框架投影，因此显示的是 durable thread 的 ready/running/paused/outcome_unknown 状态，而不是独立的任务状态机。
 
 任务详情页还用 `GET /v1/threads/{id}/runs` 展示有界 operational run 摘要，并对 `queued`/`running` run 提供显式确认的 Cancel 按钮。按钮只调用框架原生 `DELETE /v1/threads/{id}/runs/{run}`：服务端先验证 run 属于该 thread，再同时处理本地执行取消和 SQL queue 的 durable cancel 记录；控制台不读取数据库、不猜测 run ID，也不把取消伪装成撤销。这个列表在 service 重启后仍能发现早前 admission 留下的 SQL queued/running 工作，包括 thread log 尚未创建的 queue-first intake。取消是协作式的：已经开始的 durable side effect 不会被杀掉或回滚，而是在执行边界停止；terminal run 不提供取消按钮。
 
@@ -122,6 +122,6 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 
 ## 后续切片建议
 
-1. 控制台后续：流式 transcript/SSE、outcome-unknown reconcile 操作和富 diff/evidence 视图，仍复用 REST/SSE 和 coder 控制 API。
+1. 控制台后续：流式 transcript/SSE、edit/respond 审批决策和富 diff/evidence 视图，仍复用 REST/SSE 和 coder 控制 API。
 2. 跨机 worker 放置：在共享 queue 上增加 workspace-aware placement，而不是把单宿主多进程池误认为远程执行能力。
 3. TLS/OIDC 或多租户 principal 后再开放非 loopback listener。

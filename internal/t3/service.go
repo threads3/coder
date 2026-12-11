@@ -670,13 +670,14 @@ func (s *Service) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Several x/serve operations are synchronous request-context work by
 		// design: streaming runs/resumes, non-background approval resumes, and
-		// outcome reconciliation. That is appropriate for an embedded service but
-		// would punch a hole through coder's explicit split-plane mode: the
-		// control plane would still construct a coding agent and run shell tools
-		// merely because the caller chose one of those compatibility shapes.
-		// Durable queue admission remains available for runs and background
-		// resumes, so reject only non-distributable execution and keep thread,
-		// approval projection, polling and cancellation operations intact.
+		// non-background outcome reconciliation. That is appropriate for an
+		// embedded service but would punch a hole through coder's explicit
+		// split-plane mode: the control plane would still construct a coding
+		// agent and run shell tools merely because the caller chose one of those
+		// compatibility shapes. Durable queue admission remains available for
+		// runs, background resumes and background reconciles, so reject only
+		// non-distributable execution and keep thread, approval projection,
+		// polling and cancellation operations intact.
 		if controlPlaneExecutionEndpoint(r) != "" {
 			// Authenticate before resume classification can inspect up to the
 			// bounded JSON body. Otherwise even a rejected request would give an
@@ -689,7 +690,7 @@ func (s *Service) Handler() http.Handler {
 			if controlPlaneDirectExecution(r) {
 				message := "control-plane service does not execute coding workflows in request context; submit background work to independent coder worker processes"
 				if controlPlaneExecutionEndpoint(r) == "reconcile" {
-					message = "control-plane service does not reconcile outcome-unknown effects because reconciliation continues execution in request context"
+					message = "control-plane service does not reconcile outcome-unknown effects in request context; submit a background reconcile to independent coder worker processes"
 				}
 				http.Error(w, message, http.StatusConflict)
 				return
@@ -762,37 +763,43 @@ func controlPlaneDirectExecution(r *http.Request) bool {
 		// shell tools immediately after the answer is written. When background
 		// is set, stream=true is not an execution bypass either: x/serve rejects
 		// that mutually exclusive combination before invoking the agent.
-		return !resumeRequestsBackground(r)
+		return !backgroundFlagInRequest(r)
 	case "reconcile":
-		// There is currently no distributed/background reconcile endpoint in
-		// x/serve. Rejecting it keeps outcome reconciliation explicitly with the
-		// worker-capable CLI/TUI path instead of letting the control plane adopt
-		// execution merely because an operator resolved a verdict.
-		return true
+		// Reconcile has the same two lifecycle shapes as resume after the
+		// framework's queued-reconcile slice: a compatibility request without
+		// background=true writes the verdict and continues the workflow in the
+		// HTTP request, while background admission leaves the composite
+		// verdict-write-plus-continuation in the shared durable queue. Only the
+		// latter may cross coder's split control plane.
+		return !backgroundFlagInRequest(r)
 	default:
 		return false
 	}
 }
 
-const controlPlaneResumeBodyLimit = 4 << 20
+const controlPlaneBackgroundBodyLimit = 4 << 20
 
-func resumeRequestsBackground(r *http.Request) bool {
+// backgroundFlagInRequest recognizes the framework's two interchangeable
+// background spellings for durable resume/reconcile admission. It reads only a
+// bounded copy and restores the exact bytes because this middleware is a
+// routing guard, not the request decoder: x/serve must still enforce the real
+// schema and size limits on the operator's original body.
+func backgroundFlagInRequest(r *http.Request) bool {
 	if r.URL.Query().Get("background") == "true" {
 		return true
 	}
 	if r.Body == nil {
 		return false
 	}
-	// The body field is part of x/serve's public resume API (the console uses
-	// it), so a query-only product check would reject valid durable admissions.
-	// Inspect a bounded copy, then restore the exact bytes for the framework's
-	// own decoder. Bodies larger than x/serve's 4 MiB request limit cannot lead
-	// to execution even when passed through; treating them as non-background is
-	// fail-closed and avoids unbounded middleware memory use.
-	body, err := io.ReadAll(io.LimitReader(r.Body, controlPlaneResumeBodyLimit+1))
+	// A query-only product check would reject valid durable admissions because
+	// the console sends background in JSON. Bodies larger than x/serve's 4 MiB
+	// request limit cannot lead to execution even when passed through; treating
+	// them as non-background is fail-closed and avoids unbounded middleware
+	// memory use.
+	body, err := io.ReadAll(io.LimitReader(r.Body, controlPlaneBackgroundBodyLimit+1))
 	_ = r.Body.Close()
 	r.Body = io.NopCloser(bytes.NewReader(body))
-	if err != nil || len(body) > controlPlaneResumeBodyLimit {
+	if err != nil || len(body) > controlPlaneBackgroundBodyLimit {
 		return false
 	}
 	var request struct {
@@ -801,7 +808,7 @@ func resumeRequestsBackground(r *http.Request) bool {
 	// Decode only the first JSON object, matching x/serve's decoder instead of
 	// inventing a stricter whole-body contract in this security guard. Trailing
 	// bytes remain the framework decoder's responsibility after the exact body
-	// is restored; they cannot turn a synchronous resume into a background one
+	// is restored; they cannot turn synchronous execution into background work
 	// here because only the object x/serve actually interprets is inspected.
 	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&request); err != nil {
 		return false

@@ -11,6 +11,8 @@ const state = {
   refreshTimer: 0,
   refreshing: false,
   answeringApproval: false,
+  reconcilingEffect: false,
+  reconcileDrafts: new Map(),
   queueingRevision: false,
 };
 
@@ -34,7 +36,10 @@ async function api(path, options = {}) {
   }
   const headers = { Authorization: 'Bearer ' + state.token };
   let body;
-  if (options.body !== undefined) {
+  if (options.bodyText !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = options.bodyText;
+  } else if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(options.body);
   }
@@ -158,7 +163,14 @@ async function selectTask(id) {
   // refresh of the same detail view and must not erase the draft.
   state.selectedDetail = null;
   $('artifactView').textContent = '';
-  if (selectionChanged) $('revisionPrompt').value = '';
+  if (selectionChanged) {
+    $('revisionPrompt').value = '';
+    // Operator-authored verdict notes can contain sensitive observations. Keep
+    // them only while the operator is still looking at the same task, exactly
+    // like the revision draft, rather than accumulating hidden form state as
+    // they move through the console.
+    state.reconcileDrafts.clear();
+  }
   renderDetail();
   renderTasks([]);
   await refreshDetail(true);
@@ -356,6 +368,167 @@ async function queueTurnLimitDecision(threadID, key, again) {
   await queueResumeAnswers(threadID, answers, again ? 'turn continuation' : 'input stop');
 }
 
+function outcomeUnknownDraftKey(threadID, item) {
+  return threadID + '\n' + (item.key || '') + '\n' + (item.effect_id || '');
+}
+
+function outcomeUnknownWriteID(threadID, item) {
+  // When the framework projection supplies the exact started-effect entry,
+  // make the write ID deterministic for that one attempt. A browser retry
+  // after an uncertain admission response then replays the same logical write
+  // instead of creating a second conflicting verdict ID. A rerun creates a
+  // new effect ID and therefore a new write ID, so this cannot silently decide
+  // an outcome the operator never inspected. Legacy projections without an
+  // effect ID get a random write rather than risking collision across rerun
+  // attempts of the same key.
+  if (item.effect_id) return 'console:' + JSON.stringify([threadID, item.key || '', item.effect_id]);
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') return 'console:' + window.crypto.randomUUID();
+  return 'console:' + Date.now() + ':' + Math.random().toString(16).slice(2);
+}
+
+function parseReconcileResult(text) {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return null;
+  try {
+    const value = JSON.parse(trimmed);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('result must be a JSON object using the framework tool result or outcome envelope shape');
+    }
+  } catch (err) {
+    if (err instanceof SyntaxError) throw new Error('result must be valid JSON: ' + err.message);
+    throw err;
+  }
+  // Return the original trimmed text rather than the parsed value. JavaScript
+  // numbers cannot represent every valid JSON integer exactly, while threads3
+  // deliberately preserves those spellings in queued verdicts. The parse above
+  // is only client-side shape validation; the wire body below splices this raw
+  // object text so large integers and middleware entry digits reach the SQL
+  // queue unchanged.
+  return trimmed;
+}
+
+function jsonMember(name, value) {
+  return JSON.stringify(name) + ':' + JSON.stringify(value);
+}
+
+function reconcileRequestBody(key, verdict, rawResult) {
+  const verdictMembers = [
+    jsonMember('applied', verdict.applied),
+    jsonMember('note', verdict.note),
+    jsonMember('write_id', verdict.write_id),
+  ];
+  if (verdict.effect_id) verdictMembers.push(jsonMember('effect_id', verdict.effect_id));
+  // rawResult has already been validated as one JSON object. Concatenating it
+  // here is safe because JSON members are self-delimiting; it is also necessary
+  // because serializing the parsed JavaScript value would silently round large
+  // integer lexemes before the framework's exact-number pipeline ever saw them.
+  if (rawResult !== null) verdictMembers.push(JSON.stringify('result') + ':' + rawResult);
+  return '{' + jsonMember('key', key) + ',"background":true,"verdict":{' + verdictMembers.join(',') + '}}';
+}
+
+function setReconcileButtonsDisabled(disabled) {
+  for (const button of document.querySelectorAll('button[data-reconcile]')) {
+    button.disabled = disabled;
+  }
+}
+
+async function queueReconcileVerdict(threadID, item, applied, note, resultText) {
+  if (!threadID || state.reconcilingEffect) return;
+  let result;
+  try {
+    result = parseReconcileResult(resultText);
+  } catch (err) {
+    setMessage(err.message);
+    return;
+  }
+  if (!applied && result !== null) {
+    // A rerun verdict intentionally discards the hypothetical outcome and
+    // executes the effect again. Accepting result JSON there would write
+    // plausible-looking but unused evidence into the immutable audit entry;
+    // rejecting it keeps the operator's two choices semantically distinct.
+    setMessage('result JSON is only meaningful when the effect happened; remove it before choosing rerun');
+    return;
+  }
+  const consequence = applied
+    ? 'The workflow will trust your verdict and continue without re-executing this side effect.'
+    : 'The workflow will re-execute this side effect; choose this only when you know the first attempt did not take effect.';
+  if (!window.confirm('Reconcile ' + (item.key || 'effect') + ' as ' + (applied ? 'applied' : 'not applied') + '?\n\n' + consequence)) return;
+
+  const draftKey = outcomeUnknownDraftKey(threadID, item);
+  state.reconcilingEffect = true;
+  setReconcileButtonsDisabled(true);
+  try {
+    const verdict = {
+      applied,
+      note: note || '',
+      write_id: outcomeUnknownWriteID(threadID, item),
+    };
+    if (item.effect_id) verdict.effect_id = item.effect_id;
+    const out = await api('/v1/threads/' + encodeURIComponent(threadID) + '/reconcile', {
+      method: 'POST',
+      bodyText: reconcileRequestBody(item.key || '', verdict, result),
+    });
+    // As with approval resume, the response is admission only. The worker owns
+    // the immutable audit write plus continuation, so browser lifetime cannot
+    // strand the workflow between those two durable operations.
+    state.reconcileDrafts.delete(draftKey);
+    setMessage('reconcile verdict queued in background run ' + (out.run || '(unknown)') + '; refresh will show the result', false);
+    await refreshDetail(false);
+  } catch (err) {
+    setMessage(err.message);
+  } finally {
+    state.reconcilingEffect = false;
+    setReconcileButtonsDisabled(false);
+  }
+}
+
+function renderOutcomeUnknown(card, item, threadID) {
+  card.appendChild(el('div', 'key', item.key || ''));
+  card.appendChild(el('div', 'approval-title', 'Outcome-unknown side effect'));
+  card.appendChild(el('pre', 'json-preview', JSON.stringify({ effect: item.effect, effect_id: item.effect_id }, null, 2)));
+  card.appendChild(el('div', 'muted small',
+    'Inspect the workspace or external system yourself before choosing. The console never infers whether the side effect happened; an applied verdict is immutable audit input, while not-applied permits one rerun.'));
+
+  const draftKey = outcomeUnknownDraftKey(threadID, item);
+  const draft = state.reconcileDrafts.get(draftKey) || { note: '', result: '' };
+  const rememberDraft = () => {
+    if (!note.value && !result.value) state.reconcileDrafts.delete(draftKey);
+    else state.reconcileDrafts.set(draftKey, { note: note.value, result: result.value });
+  };
+
+  const noteLabel = el('label', '', 'Audit note (optional)');
+  const note = el('textarea');
+  note.rows = 2;
+  note.placeholder = 'What did you observe that justifies this verdict?';
+  note.value = draft.note;
+  note.addEventListener('input', rememberDraft);
+  noteLabel.appendChild(note);
+  card.appendChild(noteLabel);
+
+  const resultLabel = el('label', '', 'Result JSON (optional; omitting it replays an empty outcome)');
+  const result = el('textarea');
+  result.rows = 4;
+  result.placeholder = 'Applied verdict only, for example {"Content":[{"type":"text","text":"..."}],"IsError":false} or an outcome envelope {"result":{...},"entries":[...]}.';
+  result.value = draft.result;
+  result.addEventListener('input', rememberDraft);
+  resultLabel.appendChild(result);
+  card.appendChild(resultLabel);
+
+  const actions = el('div', 'row approval-actions');
+  const appliedButton = el('button', '', 'Effect happened');
+  appliedButton.type = 'button';
+  appliedButton.dataset.reconcile = 'applied';
+  appliedButton.disabled = state.reconcilingEffect;
+  appliedButton.addEventListener('click', () => queueReconcileVerdict(threadID, item, true, note.value, result.value));
+  const rerunButton = el('button', 'danger', 'Effect did not happen');
+  rerunButton.type = 'button';
+  rerunButton.dataset.reconcile = 'rerun';
+  rerunButton.disabled = state.reconcilingEffect;
+  rerunButton.addEventListener('click', () => queueReconcileVerdict(threadID, item, false, note.value, result.value));
+  actions.append(appliedButton, rerunButton);
+  card.appendChild(actions);
+}
+
 function cancelableRun(run) {
   return run && (run.status === 'queued' || run.status === 'running');
 }
@@ -460,11 +633,12 @@ function renderPending(pending) {
       stop.addEventListener('click', () => queueTurnLimitDecision(detail.thread_id || '', item.key, false));
       actions.append(cont, stop);
       card.appendChild(actions);
+    } else if (item.unknown) {
+      renderOutcomeUnknown(card, item, detail.thread_id || '');
     } else {
       card.appendChild(el('div', 'key', item.key || ''));
       const preview = el('pre', 'json-preview', JSON.stringify(item.prompt || item.effect || item, null, 2));
       card.appendChild(preview);
-      if (item.unknown) card.appendChild(el('div', 'muted small', 'Outcome-unknown effects must be reconciled explicitly; the console does not guess verdicts.'));
     }
     box.appendChild(card);
   }

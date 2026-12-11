@@ -594,6 +594,9 @@ func TestControlPlaneDirectExecutionClassification(t *testing.T) {
 		{name: "query background resume", method: http.MethodPost, path: "/v1/threads/thread/resume?background=true", body: `{"answers":{}}`},
 		{name: "malformed resume", method: http.MethodPost, path: "/v1/threads/thread/resume", body: `{"background":true`, direct: true},
 		{name: "reconcile", method: http.MethodPost, path: "/v1/threads/thread/reconcile", body: `{"key":"effect","verdict":{"applied":true}}`, direct: true},
+		{name: "body background reconcile", method: http.MethodPost, path: "/v1/threads/thread/reconcile", body: `{"key":"effect","background":true,"verdict":{"applied":true}}`},
+		{name: "query background reconcile", method: http.MethodPost, path: "/v1/threads/thread/reconcile?background=true", body: `{"key":"effect","verdict":{"applied":true}}`},
+		{name: "malformed reconcile", method: http.MethodPost, path: "/v1/threads/thread/reconcile", body: `{"background":true`, direct: true},
 		{name: "read request", method: http.MethodGet, path: "/v1/threads/thread/resume", body: `{"answers":{}}`},
 	}
 	for _, test := range tests {
