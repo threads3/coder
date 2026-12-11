@@ -919,6 +919,18 @@ func TestServiceConsoleBackgroundReconcile(t *testing.T) {
 		t.Fatalf("outcome-unknown projection %+v: %s", projection, body)
 	}
 	pending := projection.Pending[0]
+	// The console renders this effect object verbatim as the operator's review
+	// context. A bare tool/call_id pair would not explain which shell side
+	// effect must be inspected, so the framework projection must carry the
+	// exact assistant tool input captured when this effect started.
+	var effectReview struct {
+		Input struct {
+			Command string `json:"command"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal(pending.Effect, &effectReview); err != nil || effectReview.Input.Command != "printf started > blocked.txt" {
+		t.Fatalf("outcome review input missing shell command: %s (err=%v)", pending.Effect, err)
+	}
 
 	// Submit exactly the console's durable contract: verdict data and the exact
 	// effect attempt are immutable admission input, while a worker owns both the
