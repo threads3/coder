@@ -76,7 +76,7 @@ operator token 默认是：
 
 service worker 在每次 invocation、审批 resume 或 outcome-unknown reconcile 到达终态时，仍在 workspace 锁内为 issue 任务生成 `patch.diff`/`patch.json` 并合并 `evidence.json`。证据从共享 durable thread log 重建 committed tool-use/tool-result（包括 `/task/`、`/async/` 子线程），并用 artifact 中持久化的 thread cursor 精确限定“上次成功写入证据之后”的新消息；因此审批前后的证据不会互相伪装成新结果，进程重启或 reconcile 也不会丢失已提交但尚未写 artifact 的消息。operator 另建的 REST thread 不会混入 issue 证据。operator 取消运行时，artifact 提取使用有上限的取消独立上下文。artifact 写入失败不会把已经完成的模型运行改写为队列失败，而是追加到任务目录的 `artifact-errors.jsonl`；`coder task evidence` 在 evidence 缺失时会指出该诊断文件。
 
-scan/intake 两个写端点和控制台读端点都与 `/v1` 使用同一个 operator bearer token，但在产品 mux 层独立验证。这样即使未来调整 x/serve 适配器路由，也不会意外出现未认证的任务创建入口。`coder worker` 不监听 HTTP，也不读取或创建 operator token；它只持有进程内随机凭证来满足嵌入式 x/serve kernel 的构造边界。`--token-file` 仅用于重复 service scan 的凭证位置校验，防止包含控制面 token 的 in-place workspace 被 worker 自动注册；worker 不读取 token 内容，但要求该路径已经存在，避免把未来才会创建的凭证位置误判为安全。v0 不做自动 issue polling、批量 intake、服务端 SSE transcript 推送或多租户身份映射。
+scan/intake 两个写端点和控制台读端点都与 `/v1` 使用同一个 operator bearer token，但在产品 mux 层独立验证。这样即使未来调整 x/serve 适配器路由，也不会意外出现未认证的任务创建入口。`coder worker` 不监听 HTTP，也不读取或创建 operator token；它只持有进程内随机凭证来满足嵌入式 x/serve kernel 的构造边界。`--token-file` 仅用于重复 service scan 的凭证位置校验，防止包含控制面 token 的 in-place workspace 被 worker 自动注册；worker 不读取 token 内容，但要求该路径已经存在，避免把未来才会创建的凭证位置误判为安全。v0 不做自动 issue polling、批量 intake 或多租户身份映射。
 
 ## Web 控制台 v0
 
@@ -97,7 +97,7 @@ restore 还保留任务目录内的 artifact 历史：safety checkpoint 创建�
 
 控制台详情页的 Restore checkpoint 按钮调用上述产品 restore 端点，而不是直接操作 Git 或 SQLite。按钮只在非 in-place 且存在记录 checkpoint 时可用，并需要浏览器确认；服务端返回 conflict 时，操作员应先等待或取消对应 queued/running run；若冲突来自 managed background process，应先等待该进程退出或通过后续 agent turn 显式停止它。控制台把主按钮或审计行中的精确 checkpoint 作为显式目标提交；这不是权限门槛，因为同一 operator 已通过 CLI 拥有相同恢复能力，但它防止一键默认动作代替人工选择。service 成功后响应也携带新的 pre-restore safety checkpoint；控制台审计视图展示目标、safety checkpoint、状态、警告和每条记录的 before/after artifact 按钮（按钮标题含审计 digest），历史 patch/evidence 复用同一结构化渲染但来自 immutable snapshot；控制台还为每条有 safety checkpoint 的记录提供 “Recover pre-restore state” 按钮，反向恢复同样走服务端预检、强制备份和审计追加。该操作不是 admission lock：rollback 第二次检查后新 admitted 的运行会被 workspace 锁排在 rollback 完成之后执行，真正防止交叉写文件的是同一执行锁。若操作员已经打开 `patch.diff`/`patch.json`，成功后控制台会重新加载该 artifact；若服务端报告 artifact 刷新失败，控制台会清空可能过期的字节而不是继续展示 rollback 前 diff。
 
-控制台详情页还提供实时 transcript：它通过认证后的 `GET /v1/threads/{id}/entries` 读取有界 recent tail（首屏最多 400 条、增量每批最多 500 条），按不可变 entry 的 parent 链重建当前 active branch，并渲染 user/assistant/injected 消息、tool use 和 tool result。这里有意不直接读 SQLite，也不把 execution entries 解释成另一个状态机。x/serve 现有 invocation SSE 只能跟随请求上下文里的新 run，不能观察独立 worker 正在执行的 durable background run；因此 v0 使用 3 秒级 bounded polling。刷新或断线后 cursor 从 entries API 恢复，fork/branch 通过 parent 链重新投影；大文本和 tool input/output 只在视觉上截断；浏览器 JSON 投影不是字节级 forensic export，完整精确内容仍以 durable entries API/CLI 为准。transcript 可包含敏感命令和输出，只保存在当前浏览器内存和当前任务选择中，切换任务或清除 token 会丢弃缓存。
+控制台详情页还提供实时 transcript：它先通过认证后的 `GET /v1/threads/{id}/entries` 读取有界 recent tail（首屏最多 400 条），随后优先连接 `GET /v1/threads/{id}/entries/stream`。该 SSE 是服务端对 authoritative durable log 的 follower，可以观察独立 worker 正在执行的 durable background run；浏览器 `EventSource` 不能携带 Authorization header，因此控制台使用自定义 fetch stream 解析 SSE，并用 immutable entry `Seq` 作为断线恢复 cursor。控制台仍按不可变 entry 的 parent 链重建 active branch，并渲染 user/assistant/injected 消息、tool use 和 tool result；它有意不直接读 SQLite，也不把 execution entries 解释成另一个状态机。若旧部署没有该端点、连接失败或首次 tail 尚未建立，有界 entries polling 作为兼容/故障回退；较慢的详情刷新仍用于 reconcile run/artifact 等非 entry 投影。fork/branch 通过 parent 链重新投影；大文本和 tool input/output 只在视觉上截断；浏览器 JSON 投影不是字节级 forensic export，完整精确内容仍以 durable entries API/CLI 为准。transcript 可包含敏感命令和输出，只保存在当前浏览器内存和当前任务选择中，切换任务或清除 token 会丢弃缓存并关闭流。
 
 任务详情页还用 `GET /v1/threads/{id}/runs` 展示有界 operational run 摘要，并对 `queued`/`running` run 提供显式确认的 Cancel 按钮。按钮只调用框架原生 `DELETE /v1/threads/{id}/runs/{run}`：服务端先验证 run 属于该 thread，再同时处理本地执行取消和 SQL queue 的 durable cancel 记录；控制台不读取数据库、不猜测 run ID，也不把取消伪装成撤销。这个列表在 service 重启后仍能发现早前 admission 留下的 SQL queued/running 工作，包括 thread log 尚未创建的 queue-first intake。取消是协作式的：已经开始的 durable side effect 不会被杀掉或回滚，而是在执行边界停止；terminal run 不提供取消按钮。
 
@@ -132,6 +132,5 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 
 ## 后续切片建议
 
-1. 控制台后续：服务端 SSE/通知总线，仍复用 REST/SSE 和 coder 控制 API。
-2. 跨机 worker 放置：在共享 queue 上增加 workspace-aware placement，而不是把单宿主多进程池误认为远程执行能力。
-3. TLS/OIDC 或多租户 principal 后再开放非 loopback listener。
+1. 跨机 worker 放置：在共享 queue 上增加 workspace-aware placement，而不是把单宿主多进程池误认为远程执行能力。
+2. TLS/OIDC 或多租户 principal 后再开放非 loopback listener。
