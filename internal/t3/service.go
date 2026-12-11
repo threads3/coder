@@ -2,6 +2,7 @@ package t3
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"iter"
@@ -57,8 +58,21 @@ type ServiceWorkspace struct {
 // required and ownership transfers to NewService: it is closed even when
 // service construction fails, so callers must not close it separately.
 type ServiceConfig struct {
-	Store   *ServiceStore
+	Store *ServiceStore
+	// Workers is forwarded to the embedded x/serve kernel. In normal service
+	// and `coder worker` processes it is positive and controls local queue
+	// execution. A zero value without DisableWorkers still means the framework
+	// default because ServiceConfig is a plain Go struct and cannot distinguish
+	// omission from an explicit zero.
 	Workers int
+	// DisableWorkers explicitly makes the service control-plane-only. This is
+	// the product boundary used by `coder serve --workers 0`: the process may
+	// authenticate console/API requests, register workspaces, create threads,
+	// validate admission, and write shared SQL queue rows, but execution is
+	// reserved for independent worker processes opening the same ServiceStore.
+	// The flag is separate from Workers so accidentally omitting Workers cannot
+	// silently stop execution in an existing single-process deployment.
+	DisableWorkers bool
 	// Token is the local operator bearer token. coder intentionally has no
 	// unauthenticated service mode: the API can execute shell commands in every
 	// exported workspace, so even a loopback listener must require proof that
@@ -74,6 +88,16 @@ type Service struct {
 	server   *serve.Server
 	registry *serve.Registry
 	store    *ServiceStore
+	// controlPlaneOnly records the explicit zero-worker product mode. x/serve
+	// uses the same flag to stop queue consumers; coder additionally needs it
+	// at the HTTP edge because framework stream=true requests intentionally
+	// execute in request context rather than entering the distributable queue.
+	controlPlaneOnly bool
+	// token is retained only to authenticate the small control-plane streaming
+	// rejection before x/serve routing. Normal requests still authenticate and
+	// authorize inside the framework server; duplicating the bearer check here
+	// prevents the rejection itself from becoming an unauthenticated oracle.
+	token string
 
 	bindingsMu  sync.RWMutex
 	bindings    map[string]string
@@ -476,9 +500,11 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 		return nil, errors.New("service store is required")
 	}
 	service := &Service{
-		registry: serve.NewRegistry(),
-		store:    cfg.Store,
-		bindings: map[string]string{},
+		registry:         serve.NewRegistry(),
+		store:            cfg.Store,
+		controlPlaneOnly: cfg.DisableWorkers,
+		token:            cfg.Token,
+		bindings:         map[string]string{},
 	}
 	fail := func(err error) (*Service, error) {
 		_ = service.Close()
@@ -493,10 +519,11 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 		}
 	}
 	server, err := serve.New(serve.Config{
-		Agents:  service.registry,
-		Store:   cfg.Store.Threads,
-		Queue:   cfg.Store.Queue,
-		Workers: cfg.Workers,
+		Agents:         service.registry,
+		Store:          cfg.Store.Threads,
+		Queue:          cfg.Store.Queue,
+		Workers:        cfg.Workers,
+		DisableWorkers: cfg.DisableWorkers,
 		// v0 exposes only the native REST/SSE kernel. Compatibility adapters
 		// (Responses, AG-UI, A2A, JSON-RPC) are additional protocol risk and do
 		// not add worker-pool semantics needed by coder's first service slice.
@@ -632,7 +659,45 @@ func (s *Service) WorkspaceRegistered(name string) bool {
 // Handler returns the authenticated REST/SSE handler. cmd/coder owns the
 // network listener and shutdown lifecycle.
 func (s *Service) Handler() http.Handler {
-	return s.server.Handler()
+	handler := s.server.Handler()
+	if !s.controlPlaneOnly {
+		return handler
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// x/serve stream=true execution is synchronous request-context work by
+		// design. That is appropriate for an embedded service but would punch a
+		// hole through coder's explicit split-plane mode: the control plane would
+		// still construct a coding agent and run shell tools merely because the
+		// caller chose streaming. Queue admission remains available in background
+		// mode, so reject only the non-distributable execution shape and keep all
+		// thread, approval, polling and cancellation operations intact.
+		if controlPlaneStreamingExecution(r) {
+			if !validOperatorBearer(r, s.token) {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="coder"`)
+				http.Error(w, "missing or invalid operator bearer token", http.StatusUnauthorized)
+				return
+			}
+			http.Error(w, "control-plane service does not execute streaming runs; submit background work to independent coder worker processes", http.StatusConflict)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+}
+
+func validOperatorBearer(r *http.Request, token string) bool {
+	expected := "Bearer " + token
+	got := r.Header.Get("Authorization")
+	return len(got) == len(expected) && subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+}
+
+func controlPlaneStreamingExecution(r *http.Request) bool {
+	if r.Method != http.MethodPost || r.URL.Query().Get("stream") != "true" {
+		return false
+	}
+	if !strings.HasPrefix(r.URL.Path, "/v1/threads/") {
+		return false
+	}
+	return strings.HasSuffix(r.URL.Path, "/runs") || strings.HasSuffix(r.URL.Path, "/resume")
 }
 
 // Close stops accepting queued work, cancels active runs through x/serve, then

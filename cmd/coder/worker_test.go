@@ -220,6 +220,87 @@ func TestIndependentWorkerServicesShareSQLQueue(t *testing.T) {
 	waitServiceRun(t, api.Client(), api.URL, "worker-a-token", second.Thread, secondRun)
 }
 
+func TestControlPlaneServiceLeavesExecutionToWorker(t *testing.T) {
+	started := make(chan string, 4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	provider := blockingPoolProvider(t, started, release)
+	t.Cleanup(provider.Close)
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	t.Setenv("THREADS3_OPENAI_API", "chat")
+
+	state := t.TempDir()
+	task := prepareWorkerPoolTask(t, initWorkerPoolRepo(t), state)
+	workspaces, warnings := serviceWorkspaces(t.Context(), state)
+	if len(warnings) != 0 || len(workspaces) != 1 {
+		t.Fatalf("workspace export workspaces=%d warnings=%v", len(workspaces), warnings)
+	}
+	openService := func(token string, workers int, disable bool) *t3.Service {
+		store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+		if err != nil {
+			t.Fatal(err)
+		}
+		service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: workers, DisableWorkers: disable, Token: token}, workspaces)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return service
+	}
+	control := openService("control-token", 0, true)
+	defer control.Close()
+	api := httptest.NewServer(control.Handler())
+	defer api.Close()
+
+	// Queue-free streaming execution would still construct the coding agent in
+	// the control-plane process because x/serve intentionally runs stream=true
+	// requests in request context. The product split-plane mode must close that
+	// bypass rather than claiming workers are exclusive while leaving one HTTP
+	// execution path behind.
+	for _, path := range []string{"/v1/threads/thread/runs?stream=true", "/v1/threads/thread/resume?stream=true"} {
+		code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+path, "control-token", map[string]any{"prompt": "stream"})
+		if code != http.StatusConflict || !strings.Contains(string(body), "independent coder worker") {
+			t.Fatalf("streaming control-plane execution %s: code=%d body=%s", path, code, body)
+		}
+		code, _ = serviceControlRequest(t, api.Client(), "POST", api.URL+path, "", map[string]any{"prompt": "stream"})
+		if code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated streaming rejection %s: code=%d", path, code)
+		}
+	}
+
+	prompt := "CONTROLPLANECASE_" + task.ID
+	runID, err := control.EnqueuePrompt(t.Context(), task.ID, task.Thread, prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Admission is deliberately still successful on the control plane: the
+	// shared SQL row is the handoff to execution workers. If zero accidentally
+	// selects the framework default instead of disabling consumers, one of
+	// those hidden workers reaches the blocking provider within this pause.
+	select {
+	case raw := <-started:
+		t.Fatalf("control-plane service executed the run itself: %s", raw)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	worker := openService("execution-worker-token", 1, false)
+	defer worker.Close()
+	select {
+	case raw := <-started:
+		if !strings.Contains(raw, prompt) {
+			t.Fatalf("worker started an unexpected request: %s", raw)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("independent worker did not claim the control-plane run")
+	}
+	releaseOnce.Do(func() { close(release) })
+	// Poll through the control-plane API rather than the worker. Operational
+	// visibility is part of the split-plane contract: the operator must not
+	// need to know which worker process terminalized the durable row.
+	waitServiceRun(t, api.Client(), api.URL, "control-token", task.Thread, runID)
+}
+
 func TestWorkerCommandRejectsInvalidArguments(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := workerCommand(context.Background(), []string{"--workers", "0"}, &stdout, &stderr); code == 0 {

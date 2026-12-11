@@ -33,6 +33,35 @@ func TestValidateLoopbackAddr(t *testing.T) {
 	}
 }
 
+func TestServeCommandControlPlaneWorkerFlag(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("CODER_HOME", state)
+	ctx, cancel := context.WithCancel(context.Background())
+	// Cancel before startup so the command exercises flag parsing, service
+	// construction and listener setup without leaving a test HTTP server alive.
+	cancel()
+	var stdout, stderr bytes.Buffer
+	code := serveCommand(ctx, []string{"--addr", "127.0.0.1:0", "--workers", "0"}, &stdout, &stderr)
+	if strings.Contains(stderr.String(), "usage:") {
+		t.Fatalf("zero control-plane workers rejected as usage error: %s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "control-plane only") {
+		t.Fatalf("startup output did not disclose control-plane mode: %s", stderr.String())
+	}
+	if code != 130 {
+		t.Fatalf("pre-cancelled service exit code %d, want cancellation code 130", code)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := serveCommand(context.Background(), []string{"--workers", "-1"}, &stdout, &stderr); code == 0 || !strings.Contains(stderr.String(), "usage:") {
+		t.Fatalf("negative workers code=%d stderr=%q", code, stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("serve usage wrote stdout: %q", stdout.String())
+	}
+}
+
 func TestEnsureServiceTokenRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "service-token")
 	first, err := ensureServiceToken(path)
