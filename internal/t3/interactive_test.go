@@ -139,6 +139,22 @@ func testInteractiveModel(t *testing.T, s *session, thread string) tea.Model {
 	return m
 }
 
+func TestInteractiveThreadUsesServiceAgentName(t *testing.T) {
+	fixture := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		sseReply(w, map[string]any{"content": "unused"}, "stop")
+	})
+	fixture.cfg.AgentName = "task-terminal"
+	thread := ServiceThreadID("task-terminal")
+	_ = testInteractiveModel(t, fixture, thread)
+	info, err := fixture.a.Env.Store.Stat(t.Context(), thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Header.Meta["agent"] != "task-terminal" {
+		t.Fatalf("interactive thread agent metadata = %q", info.Header.Meta["agent"])
+	}
+}
+
 func TestInteractiveForkPersistsTaskThread(t *testing.T) {
 	var requests atomic.Int32
 	fixture := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
