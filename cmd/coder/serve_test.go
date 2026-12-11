@@ -1384,6 +1384,11 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	if code != http.StatusOK || !bytes.Contains(body, []byte("coder console")) {
 		t.Fatalf("console page %d: %s", code, body)
 	}
+	for _, fragment := range []string{"edit replacement input when offered", "respond without running when appropriate", `id="artifactView" class="output artifact-view"`} {
+		if !bytes.Contains(body, []byte(fragment)) {
+			t.Fatalf("console page lost fragment %q", fragment)
+		}
+	}
 	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/console/console.js", "", nil)
 	if code != http.StatusOK || !bytes.Contains(body, []byte("coder-console-token")) {
 		t.Fatalf("console asset %d: %s", code, body)
@@ -1393,11 +1398,21 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	// recursively constructed approval answers plus background queue admission
 	// for both resume and reconcile. The executable halves of those contracts
 	// are covered by the service intake and reconcile integration tests.
-	for _, fragment := range []string{"function decisionAnswersRaw", "approvalResumeBody", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList", "function renderTranscript", "record.threadID", "function activeTranscriptBranch", "/entries?from=", "transcriptTimer", "tool_use", "tool_result", "pendingRenderKey", "detailRefreshInFlight", "approvalDrafts", "queueApprovalEdit", "queueApprovalRespond", "Replacement args JSON", "Respond without running", "function renderOutcomeUnknown", "function queueReconcileVerdict", "function reconcileRequestBody", "bodyText", "effect_id", "write_id", "reconcileDrafts", "Effect happened", "Effect did not happen"} {
+	for _, fragment := range []string{"function decisionAnswersRaw", "approvalResumeBody", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList", "function renderTranscript", "record.threadID", "function activeTranscriptBranch", "/entries?from=", "transcriptTimer", "tool_use", "tool_result", "pendingRenderKey", "detailRefreshInFlight", "approvalDrafts", "queueApprovalEdit", "queueApprovalRespond", "Replacement args JSON", "Respond without running", "function renderOutcomeUnknown", "function queueReconcileVerdict", "function reconcileRequestBody", "bodyText", "effect_id", "write_id", "reconcileDrafts", "Effect happened", "Effect did not happen", "function renderPatchArtifact", "function renderEvidenceArtifact", "function renderArtifact", "diff-file-header", "diff-add", "diff-del", "successful exact commands", "pending approval commands", "raw evidence JSON", "artifact-raw-details"} {
 		if !bytes.Contains(body, []byte(fragment)) {
 			t.Fatalf("console asset lost approval fragment %q", fragment)
 		}
 	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/console/console.css", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("console css %d: %s", code, body)
+	}
+	for _, fragment := range []string{".diff-file", ".diff-add", ".diff-del", ".evidence-summary", ".evidence-command", ".evidence-warning"} {
+		if !bytes.Contains(body, []byte(fragment)) {
+			t.Fatalf("console css lost fragment %q", fragment)
+		}
+	}
+
 	if code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks", "", nil); code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated task list %d: %s", code, body)
 	}
