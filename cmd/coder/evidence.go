@@ -27,7 +27,9 @@ type issueEvidenceArtifact struct {
 	// FailedCommands preserves observed nonzero test executions. They are audit
 	// evidence in their own right rather than merely the absence of a pass: a
 	// reviewer must be able to distinguish "never ran" from "ran and failed"
-	// when evaluating later claims or a revised patch.
+	// when evaluating later claims or a revised patch. The evaluator excludes
+	// test-shaped commands whose runner never started, such as the skipped
+	// right-hand side of a failed && setup chain.
 	FailedCommands           []string                        `json:"failed_commands,omitempty"`
 	SuccessfulCommands       []string                        `json:"successful_commands,omitempty"`
 	SuccessfulCommandDetails []codereval.TestCommandEvidence `json:"successful_command_details,omitempty"`
