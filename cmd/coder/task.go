@@ -110,7 +110,7 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if w.InPlace || w.Checkpoint == "" || w.Thread == "" {
 		return errors.New("task restore requires an isolated worktree and a recorded checkpoint")
 	}
-	if err := t3.RestoreCheckpoint(ctx, taskConfig(state, w), w.Thread, w.Checkpoint); err != nil {
+	if err := t3.RestoreCheckpoint(ctx, taskConfig(state, w), w.Thread, w.Checkpoint, t3.ServiceStorePath(state)); err != nil {
 		return err
 	}
 	// CLI and console restore share the same current-artifact invariant. The

@@ -386,7 +386,15 @@ func TestRestoreCheckpointScansPausedServiceThreads(t *testing.T) {
 		t.Fatalf("service thread result %+v err=%v", result, err)
 	}
 
-	err = RestoreCheckpoint(t.Context(), cfg, ServiceThreadID("task-service"), checkpoint)
+	// Reproduce the pre-service task-record split: the record still selects the
+	// legacy per-project JSONL backend, while service threads for the same
+	// workspace live in the shared SQL database. Restore receives that database
+	// as an additional inspection path and must not treat the empty JSONL view
+	// as proof that no approval is pending.
+	restoreCfg := cfg
+	restoreCfg.SessionStorePath = ""
+	serviceStorePath := cfg.SessionStorePath
+	err = RestoreCheckpoint(t.Context(), restoreCfg, ServiceThreadID("task-service"), checkpoint, serviceStorePath)
 	if err == nil || !strings.Contains(err.Error(), "waiting for an answer") {
 		t.Fatalf("restore error = %v", err)
 	}

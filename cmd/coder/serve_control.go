@@ -217,7 +217,7 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 			return serviceActiveRunsError(active)
 		}
 		cfg := taskConfig(c.state, item)
-		if err := t3.RestoreCheckpoint(opCtx, cfg, item.Thread, item.Checkpoint); err != nil {
+		if err := t3.RestoreCheckpoint(opCtx, cfg, item.Thread, item.Checkpoint, t3.ServiceStorePath(c.state)); err != nil {
 			return err
 		}
 		// patch.diff is defined as the current reviewable workspace diff, not an

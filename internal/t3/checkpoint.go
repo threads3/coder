@@ -41,7 +41,16 @@ func CreateCheckpoint(ctx context.Context, dir string) (string, error) {
 	return cp.ID, nil
 }
 
-func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string) error {
+// RestoreCheckpoint rolls back a task checkout only after inspecting every
+// durable thread backend that could still explain writes to that checkout.
+// additionalStorePaths exists for pre-service task records: their original CLI
+// history lives in the legacy per-project JSONL store, while any later service
+// conversation for the same workspace lives in the shared SQL database. The
+// CLI and console pass the service database path explicitly so this function
+// does not have to infer product state-directory layout from Config. Missing
+// additional databases are skipped because their absence proves no service
+// thread exists; present but unreadable/corrupt databases fail closed.
+func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, additionalStorePaths ...string) error {
 	if err := checkGitEnvironment(); err != nil {
 		return err
 	}
@@ -60,9 +69,42 @@ func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string) error
 	if err != nil {
 		return err
 	}
-	states, err := restoreThreadStates(ctx, env.Store, cfg.Workdir, thread, store != nil)
-	if err != nil {
-		return err
+	type storeView struct {
+		store  log.Store
+		shared bool
+		close  func() error
+	}
+	views := []storeView{{store: env.Store, shared: store != nil}}
+	for _, path := range additionalStorePaths {
+		if path == "" {
+			continue
+		}
+		if cfg.SessionStorePath != "" && filepath.Clean(path) == filepath.Clean(cfg.SessionStorePath) {
+			continue
+		}
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("inspect additional session store %q: %w", path, err)
+		}
+		additional, closer, err := openSQLThreadStore(path)
+		if err != nil {
+			return fmt.Errorf("open additional session store %q: %w", path, err)
+		}
+		views = append(views, storeView{store: additional, shared: true, close: closer.Close})
+	}
+	for _, view := range views[1:] {
+		if view.close != nil {
+			defer view.close()
+		}
+	}
+	var states []threadState
+	for _, view := range views {
+		viewStates, err := restoreThreadStates(ctx, view.store, cfg.Workdir, thread, view.shared)
+		if err != nil {
+			return err
+		}
+		states = append(states, viewStates...)
 	}
 	for _, state := range states {
 		if len(state.effects) != 0 {
