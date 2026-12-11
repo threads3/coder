@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
+	"github.com/threads3/threads3/log"
 )
 
 func TestValidateLoopbackAddr(t *testing.T) {
@@ -227,7 +229,18 @@ func simpleServiceProvider(t *testing.T) *httptest.Server {
 			}
 			fmt.Fprintf(w, "data: %s\n\n", data)
 		}
-		if !toolSeen && strings.Contains(prompt, "WRITE_SAMPLE") {
+		if !toolSeen && strings.Contains(prompt, "RECORD_EFFECT") {
+			arguments, err := json.Marshal(map[string]string{"command": "printf started > blocked.txt"})
+			if err != nil {
+				t.Errorf("marshal record arguments: %v", err)
+				return
+			}
+			chunk(map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{
+				"index": 0, "id": "record-effect", "type": "function",
+				"function": map[string]string{"name": "bash", "arguments": string(arguments)},
+			}}}, nil)
+			chunk(map[string]any{}, "tool_calls")
+		} else if !toolSeen && strings.Contains(prompt, "WRITE_SAMPLE") {
 			arguments, err := json.Marshal(map[string]string{"path": "sample.txt", "content": "approved by console"})
 			if err != nil {
 				t.Errorf("marshal write arguments: %v", err)
@@ -727,6 +740,253 @@ func TestServiceConsoleRunCancellation(t *testing.T) {
 	waitServiceRunListStatus(t, api.Client(), api.URL, "control-token", intake.Thread, intake.RunID, "cancelled")
 }
 
+// copyThreadPrefixThroughFirstEffect copies a real execution prefix whose leaf
+// is the first started non-idempotent effect. The test uses this to construct
+// the same durable state a crash would leave behind without killing the test
+// process: every execution/hash-chain entry before the effect is genuine, and
+// no finish or later replay entry is present. Copying a prefix is valid because
+// log entries do not embed their thread ID; the target thread still receives
+// its own workspace-binding metadata when it is created.
+func copyThreadPrefixThroughFirstEffect(ctx context.Context, store log.Store, source, target string) error {
+	sourceHandle, err := store.Open(ctx, source, log.ReadOnly)
+	if err != nil {
+		return err
+	}
+	entries, readErr := log.All(ctx, sourceHandle)
+	closeErr := sourceHandle.Close()
+	if readErr != nil {
+		return readErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	cut := -1
+	for i, entry := range entries {
+		if !log.Effect.Is(entry) {
+			continue
+		}
+		data, err := log.Effect.Decode(entry)
+		if err != nil {
+			return err
+		}
+		if data.Phase == log.EffectPhaseStarted {
+			cut = i
+			break
+		}
+	}
+	if cut < 0 {
+		return fmt.Errorf("source thread %s has no started effect", source)
+	}
+
+	targetHandle, err := store.Open(ctx, target, log.ReadWrite)
+	if err != nil {
+		return err
+	}
+	existing, err := log.All(ctx, targetHandle)
+	if err != nil {
+		_ = targetHandle.Close()
+		return err
+	}
+	if len(existing) != 0 {
+		_ = targetHandle.Close()
+		return fmt.Errorf("target thread %s is not empty", target)
+	}
+	_, appendErr := targetHandle.Append(ctx, entries[:cut+1]...)
+	closeErr = targetHandle.Close()
+	return errors.Join(appendErr, closeErr)
+}
+
+func TestServiceConsoleBackgroundReconcile(t *testing.T) {
+	provider := simpleServiceProvider(t)
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	t.Setenv("THREADS3_OPENAI_API", "chat")
+
+	repo, state := t.TempDir(), t.TempDir()
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+	// Register an issue-backed workspace without queueing its initial issue run.
+	// The canonical thread is constructed below in a controlled outcome-unknown
+	// state; a real unrelated intake run would make that state ambiguous.
+	item, err := workspace.Prepare(t.Context(), repo, state, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.Model = "openai:coder-fixture"
+	item.ApprovalMode = "auto"
+	item.SessionBackend = workspace.SessionBackendSharedSQL
+	item.Thread = t3.ServiceThreadID(item.ID)
+	item.IssueURL = "https://github.com/owner/repo/issues/43"
+	item.IssueRepository = "owner/repo"
+	item.IssueNumber = 43
+	item.IssueTitle = "reconcile fixture"
+	if err := item.Save(state); err != nil {
+		t.Fatal(err)
+	}
+
+	// This store is a read/write test witness used only to copy the genuine
+	// crash-shaped prefix. Services open their own connections below, matching
+	// the independent control-plane/worker processes whose behavior is under
+	// test rather than sharing one in-process SQLite handle.
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	workspaces, warnings := serviceWorkspaces(t.Context(), state)
+	if len(warnings) != 0 || len(workspaces) != 1 {
+		t.Fatalf("workspace export workspaces=%d warnings=%v", len(workspaces), warnings)
+	}
+	openService := func(token string, workers int, disable bool) *t3.Service {
+		store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+		if err != nil {
+			t.Fatal(err)
+		}
+		service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: workers, DisableWorkers: disable, Token: token}, workspaces)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return service
+	}
+	// Keep admission and execution in separate service objects exactly as in a
+	// `coder serve --workers 0` plus independent `coder worker` deployment. The
+	// control plane must accept only durable background reconcile admission;
+	// the worker must be the process that writes the verdict and continues the
+	// coding workflow.
+	controlService := openService("control-token", 0, true)
+	defer controlService.Close()
+	workerService := openService("worker-token", 1, false)
+	defer workerService.Close()
+	control := serviceControl{
+		state:   state,
+		service: controlService,
+		launch: taskLaunchSettings{
+			Model:        "openai:coder-fixture",
+			ApprovalMode: "auto",
+		},
+	}
+	api := httptest.NewServer(control.handler("control-token", controlService.Handler()))
+	defer api.Close()
+
+	// Execute one real bash effect in a temporary source thread. The effect
+	// finishes there, but copying only the entries through its started record
+	// yields a genuine crash-shaped prefix: valid input/model/workflow history
+	// followed by an outcome-unknown durable effect. This avoids making the
+	// outcome depend on killing the test process at exactly the right instant.
+	sourceThread := "local/operator/source-reconcile"
+	code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/v1/threads", "control-token", map[string]string{"agent": item.ID, "id": sourceThread})
+	if code != http.StatusCreated {
+		t.Fatalf("create source thread %d: %s", code, body)
+	}
+	sourceRunPath := "/v1/threads/" + url.PathEscape(sourceThread) + "/runs"
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+sourceRunPath, "control-token", map[string]any{"agent": item.ID, "prompt": "RECORD_EFFECT reconcile source"})
+	if code != http.StatusOK {
+		t.Fatalf("source run %d: %s", code, body)
+	}
+
+	canonicalThread := item.Thread
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/v1/threads", "control-token", map[string]string{"agent": item.ID, "id": canonicalThread})
+	if code != http.StatusCreated {
+		t.Fatalf("create canonical thread %d: %s", code, body)
+	}
+	if err := copyThreadPrefixThroughFirstEffect(t.Context(), store.Threads, sourceThread, canonicalThread); err != nil {
+		t.Fatalf("copy crash-shaped effect prefix: %v", err)
+	}
+
+	threadURL := api.URL + "/v1/threads/" + url.PathEscape(canonicalThread)
+	code, body = serviceControlRequest(t, api.Client(), "GET", threadURL, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("outcome-unknown thread %d: %s", code, body)
+	}
+	var projection struct {
+		Status  string `json:"status"`
+		Pending []struct {
+			Key      string          `json:"key"`
+			Unknown  bool            `json:"unknown"`
+			Effect   json.RawMessage `json:"effect"`
+			EffectID string          `json:"effect_id"`
+		} `json:"pending"`
+	}
+	if err := json.Unmarshal(body, &projection); err != nil {
+		t.Fatal(err)
+	}
+	if projection.Status != "outcome_unknown" || len(projection.Pending) != 1 || !projection.Pending[0].Unknown || projection.Pending[0].EffectID == "" || len(projection.Pending[0].Effect) == 0 {
+		t.Fatalf("outcome-unknown projection %+v: %s", projection, body)
+	}
+	pending := projection.Pending[0]
+
+	// Submit exactly the console's durable contract: verdict data and the exact
+	// effect attempt are immutable admission input, while a worker owns both the
+	// audit write and the potentially long continuation. The result uses the
+	// tool.Result wire spelling understood by threads3; the note is audit-only.
+	reconcileBody := map[string]any{
+		"key":        pending.Key,
+		"background": true,
+		"verdict": map[string]any{
+			"applied":   true,
+			"effect_id": pending.EffectID,
+			"write_id":  "console-test-reconcile-write",
+			"note":      "test observed blocked.txt from the recorded shell effect",
+			"result": map[string]any{
+				"Content": []any{map[string]any{"type": "text", "text": "operator reconciled shell output"}},
+				"IsError": false,
+			},
+		},
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", threadURL+"/reconcile", "control-token", reconcileBody)
+	if code != http.StatusAccepted {
+		t.Fatalf("background reconcile %d: %s", code, body)
+	}
+	var admitted struct {
+		Run string `json:"run"`
+	}
+	if err := json.Unmarshal(body, &admitted); err != nil || admitted.Run == "" {
+		t.Fatalf("reconcile admission %s (%v)", body, err)
+	}
+	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", canonicalThread, admitted.Run, "done")
+
+	code, body = serviceControlRequest(t, api.Client(), "GET", threadURL, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("post-reconcile thread %d: %s", code, body)
+	}
+	projection = struct {
+		Status  string `json:"status"`
+		Pending []struct {
+			Key      string          `json:"key"`
+			Unknown  bool            `json:"unknown"`
+			Effect   json.RawMessage `json:"effect"`
+			EffectID string          `json:"effect_id"`
+		} `json:"pending"`
+	}{}
+	if err := json.Unmarshal(body, &projection); err != nil {
+		t.Fatal(err)
+	}
+	if projection.Status != "ready" || len(projection.Pending) != 0 {
+		t.Fatalf("post-reconcile projection %+v: %s", projection, body)
+	}
+
+	// Reconcile passes through the same locked workspace agent wrapper as an
+	// ordinary run. That wrapper is what regenerates the issue patch/evidence
+	// artifacts after the continuation reaches its terminal result; if it were
+	// bypassed, the review artifact would still omit the reconciled side effect.
+	taskDir, err := workspace.TaskDir(state, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch, err := os.ReadFile(filepath.Join(taskDir, "patch.diff"))
+	if err != nil {
+		t.Fatalf("reconciled issue patch artifact: %v", err)
+	}
+	if !bytes.Contains(patch, []byte("blocked.txt")) {
+		t.Fatalf("reconciled side effect missing from patch artifact: %s", patch)
+	}
+}
+
 func TestWriteServiceIssueArtifactsAfterCancellation(t *testing.T) {
 	repo, state := t.TempDir(), t.TempDir()
 	gitTest(t, repo, "init", "-q")
@@ -817,11 +1077,12 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	if code != http.StatusOK || !bytes.Contains(body, []byte("coder-console-token")) {
 		t.Fatalf("console asset %d: %s", code, body)
 	}
-	// The approval UI is static presentation code, so this test cannot execute
-	// its browser event handlers here. Pin the durable contract it must use:
-	// one recursively constructed answer and background queue admission. The
-	// executable half of that contract is covered by the service intake test.
-	for _, fragment := range []string{"function decisionAnswers", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList"} {
+	// The decision UI is static presentation code, so this test cannot execute
+	// its browser event handlers here. Pin the durable contracts it must use:
+	// recursively constructed approval answers plus background queue admission
+	// for both resume and reconcile. The executable halves of those contracts
+	// are covered by the service intake and reconcile integration tests.
+	for _, fragment := range []string{"function decisionAnswers", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList", "function renderOutcomeUnknown", "function queueReconcileVerdict", "function reconcileRequestBody", "bodyText", "effect_id", "write_id", "reconcileDrafts", "Effect happened", "Effect did not happen"} {
 		if !bytes.Contains(body, []byte(fragment)) {
 			t.Fatalf("console asset lost approval fragment %q", fragment)
 		}
