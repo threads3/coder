@@ -70,8 +70,12 @@ github.com/santhosh-tekuri/jsonschema/v6 v6.0.2 h1:KRzFb2m7YtdldCEkzs6KqmJw4nqEV
 github.com/santhosh-tekuri/jsonschema/v6 v6.0.2/go.mod h1:JXeL+ps8p7/KNMjDQk3TCwPpBy0wYklyWTfbkIzdIFU=
 github.com/threads3/threads3 v0.4.1-0.20261211005039-1dc8fda514fc h1:CRgC4L4J/mSio4jFbu00GU9eF7ZAReEaZkmxb8yBrSc=
 github.com/threads3/threads3 v0.4.1-0.20261211005039-1dc8fda514fc/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
+github.com/threads3/threads3 v0.4.1-0.20261211024234-38e4f8b4765b h1:AVDcG/bVWPnfUdZE4weHhneNefY9gUuWhh/oqPI68ak=
+github.com/threads3/threads3 v0.4.1-0.20261211024234-38e4f8b4765b/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
 github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261211005039-1dc8fda514fc h1:d3V2fm5IwqGXri2kloer+2etkzMLasFg0Aetayp9pjs=
 github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261211005039-1dc8fda514fc/go.mod h1:wUo+7DVvWzahBLRt4iv9+3j7tz1RQ94RpQx65HcKzRY=
+github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261211024234-38e4f8b4765b h1:ZS3r538iKc19wLZujM6q4Gt7+j4gS5ZSkwlIzaFKoxU=
+github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261211024234-38e4f8b4765b/go.mod h1:wUo+7DVvWzahBLRt4iv9+3j7tz1RQ94RpQx65HcKzRY=
 github.com/xo/terminfo v1.0.0 h1:2ZpYzqWzyyytjk3TP6aJVDhkMAkc99/1xKQdA3TDTBY=
 github.com/xo/terminfo v1.0.0/go.mod h1:RbqR21r5mrJuqunuUZ/Dhy/avygyECGrLceyNeo4LiM=
 github.com/yuin/goldmark v1.8.7 h1:XT/tNqCIbabh0ln675w4x3dv04kQBKi8NwYqi9IJaxI=

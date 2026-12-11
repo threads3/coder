@@ -15,7 +15,7 @@
 - 服务要求本地 operator bearer token；token 只写入 `operator-token` 文件，不打印到终端。
 - 支持显式动态注册：`POST /coder/v1/tasks/scan` 扫描启动后由 CLI 创建的任务并注册为 workspace agent，无需重启 service。
 - 支持显式任务 intake：`POST /coder/v1/tasks/intake` 输入绝对 repo 路径和 prompt/issue URL，创建 workspace、持久化与 CLI 相同的启动快照、动态注册 agent，并把首个 prompt 放入 durable SQL queue。
-- 新增 `/coder/console/` 单 operator Web 控制台 v0：任务列表/scan/intake、线程状态、逐项 approve/reject 审批、turn-limit continue/stop、显式 revision prompt 和 patch/evidence artifact 查看全部通过认证 API 完成。
+- 新增 `/coder/console/` 单 operator Web 控制台 v0：任务列表/scan/intake、线程状态、运行发现和 durable 取消、逐项 approve/reject 审批、turn-limit continue/stop、显式 revision prompt 和 patch/evidence artifact 查看全部通过认证 API 完成。
 
 ## 明确非目标
 
@@ -88,6 +88,8 @@ scan/intake 两个写端点和控制台读端点都与 `/v1` 使用同一个 ope
 
 控制台现在可以逐项回答 `approve`/`reject` 审批。按钮仍然只是调用认证后的框架接口 `POST /v1/threads/{id}/resume`，并始终使用 `background: true`：HTTP 请求只等待 durable queue admission 并返回 run id，真正写审批答案和继续 workflow 都由 service worker 执行。因此刷新或关闭浏览器不会把长任务执行绑定到请求生命周期；同一答案在 SQL queue 重试时由 threads3 的 durable resume 精确去重。控制台一次只构造一个叶子审批的答案；delegated task envelope 会展开嵌套审批，但不会用一次点击批量批准所有子调用。`edit`、`respond` 和 outcome-unknown reconcile 仍明确留给 CLI/TUI 或后续专门界面，避免在 v0 中伪造复杂决策。turn-limit checkpoint 不是工具审批，控制台显示为独立的 continue/stop 决策并发送 durable boolean answer；`continue` 只购买一个新的有界 turn block，`stop` 只放弃当前 input，不改变后续输入或工具审批策略。控制台还提供显式 revision 表单，但它调用产品端点 `POST /coder/v1/tasks/{id}/revise`，而不是直接调用通用 run API：服务端先确认线程处于 input boundary，再把 operator 文本包装成 coder 的 revision prompt，确保粘贴的 GitHub review/issue 内容仍是不可信数据。线程状态来自 `GET /v1/threads/{id}` 的框架投影，因此显示的是 durable thread 的 ready/running/paused/outcome_unknown 状态，而不是独立的任务状态机。
 
+任务详情页还用 `GET /v1/threads/{id}/runs` 展示有界 operational run 摘要，并对 `queued`/`running` run 提供显式确认的 Cancel 按钮。按钮只调用框架原生 `DELETE /v1/threads/{id}/runs/{run}`：服务端先验证 run 属于该 thread，再同时处理本地执行取消和 SQL queue 的 durable cancel 记录；控制台不读取数据库、不猜测 run ID，也不把取消伪装成撤销。这个列表在 service 重启后仍能发现早前 admission 留下的 SQL queued/running 工作，包括 thread log 尚未创建的 queue-first intake。取消是协作式的：已经开始的 durable side effect 不会被杀掉或回滚，而是在执行边界停止；terminal run 不提供取消按钮。
+
 ## 线程和主体模型
 
 v0 是单 operator 模型，固定主体为 `local/operator`。新 CLI 任务的 thread ID 形如：
@@ -119,6 +121,6 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 
 ## 后续切片建议
 
-1. 控制台后续：流式 transcript/SSE、run 取消、outcome-unknown reconcile 操作和富 diff/evidence 视图，仍复用 REST/SSE 和 coder 控制 API。
+1. 控制台后续：流式 transcript/SSE、outcome-unknown reconcile 操作和富 diff/evidence 视图，仍复用 REST/SSE 和 coder 控制 API。
 2. 多 worker 放置：在共享 queue 上增加 workspace-aware placement，而不是仅靠本地文件锁。
 3. TLS/OIDC 或多租户 principal 后再开放非 loopback listener。

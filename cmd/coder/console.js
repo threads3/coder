@@ -4,6 +4,8 @@ const state = {
   token: sessionStorage.getItem('coder-console-token') || '',
   tasks: [],
   statuses: new Map(),
+  runs: new Map(),
+  cancelingRuns: new Set(),
   selected: '',
   selectedDetail: null,
   refreshTimer: 0,
@@ -162,17 +164,32 @@ async function selectTask(id) {
   await refreshDetail(true);
 }
 
+async function refreshRuns(detail) {
+  if (!detail.thread_id) return;
+  try {
+    const data = await api('/v1/threads/' + encodeURIComponent(detail.thread_id) + '/runs');
+    state.runs.set(detail.task_id, { items: data.runs || [], error: '' });
+  } catch (err) {
+    // Keep the last successful operational view on a transient read failure.
+    // Replacing it with an empty list would momentarily hide exactly the active
+    // run an operator may need to cancel.
+    const previous = state.runs.get(detail.task_id) || { items: [] };
+    state.runs.set(detail.task_id, { items: previous.items || [], error: err.message });
+  }
+}
+
 async function refreshDetail(showErrors) {
   if (!state.selected) return;
   try {
     const detail = await api('/coder/v1/tasks/' + encodeURIComponent(state.selected));
     state.selectedDetail = detail;
-    renderDetail();
     if (detail.thread_id) {
-      const thread = await api('/v1/threads/' + encodeURIComponent(detail.thread_id));
-      state.statuses.set(detail.task_id, thread);
-      renderDetail();
+      // Thread projection and operational run discovery answer different
+      // questions: the thread may not exist yet for queue-first intake, while
+      // the run list is exactly the cancellation surface for that early work.
+      await Promise.all([refreshThreadStatus(detail), refreshRuns(detail)]);
     }
+    renderDetail();
   } catch (err) {
     if (showErrors) setMessage(err.message);
   }
@@ -203,6 +220,7 @@ function renderDetail() {
   metaRow(dl, 'published', detail.published_url);
   metaRow(dl, 'registered', detail.registered ? 'yes' : 'no');
 
+  renderRuns(state.runs.get(detail.task_id) || { items: [] });
   renderPending(thread.pending || []);
   renderArtifactSummary(detail.artifacts || {});
   updateRevisionControls();
@@ -336,6 +354,82 @@ async function queueTurnLimitDecision(threadID, key, again) {
   // abandons only the current input and returns the thread to its next input
   // boundary. Neither choice weakens tool approval policy for those turns.
   await queueResumeAnswers(threadID, answers, again ? 'turn continuation' : 'input stop');
+}
+
+function cancelableRun(run) {
+  return run && (run.status === 'queued' || run.status === 'running');
+}
+
+function runCancelKey(threadID, runID) {
+  return threadID + '\n' + runID;
+}
+
+function renderRuns(runsState) {
+  const box = $('runList');
+  box.textContent = '';
+  const detail = state.selectedDetail || {};
+  const items = runsState.items || [];
+  if (runsState.error) {
+    box.appendChild(el('div', 'muted small', 'run list refresh failed; showing the last successful view: ' + runsState.error));
+  }
+  if (!items.length) {
+    box.appendChild(el('div', 'empty', 'No operational runs visible.'));
+    return;
+  }
+  // Cancellation must not depend on a run happening to be near the end of an
+  // operational ordering. Render every cancellable row, then use the remaining
+  // small display budget for terminal context; many queued retries must never
+  // push another active row's cancel button out of the DOM. The API explicitly
+  // does not promise workflow chronology, so terminal rows are context only.
+  const active = items.filter(cancelableRun);
+  const terminal = items.filter((run) => !cancelableRun(run));
+  const terminalLimit = Math.max(0, 20 - active.length);
+  const visibleTerminal = terminal.slice(0, terminalLimit);
+  const visible = active.concat(visibleTerminal);
+  for (const run of visible) {
+    const row = el('div', 'run-row');
+    const main = el('div', 'run-main');
+    const title = el('div', 'run-title');
+    title.appendChild(statusBadge(run.status));
+    title.appendChild(el('span', 'key', run.id || '(missing run id)'));
+    main.appendChild(title);
+    if (run.error) main.appendChild(el('div', 'muted small', run.error));
+    row.appendChild(main);
+    if (cancelableRun(run)) {
+      const button = el('button', 'danger', 'Cancel');
+      button.type = 'button';
+      button.dataset.cancelRun = run.id || '';
+      button.disabled = state.cancelingRuns.has(runCancelKey(detail.thread_id || '', run.id || ''));
+      button.addEventListener('click', () => cancelRun(detail.thread_id || '', run.id || ''));
+      row.appendChild(button);
+    }
+    box.appendChild(row);
+  }
+  const hiddenTerminal = terminal.length - visibleTerminal.length;
+  if (hiddenTerminal > 0) {
+    box.appendChild(el('div', 'muted small', hiddenTerminal + ' additional terminal runs hidden.'));
+  }
+}
+
+async function cancelRun(threadID, runID) {
+  if (!threadID || !runID) return;
+  if (!window.confirm('Cancel run ' + runID + '? Durable side effects stop at execution boundaries; cancellation does not roll back completed work.')) return;
+  const key = runCancelKey(threadID, runID);
+  state.cancelingRuns.add(key);
+  renderDetail();
+  try {
+    // DELETE is the framework-native ownership-checked cancellation surface.
+    // The console does not infer or mutate queue rows itself; x/serve verifies
+    // that this run belongs to the selected thread before cancelling it.
+    await api('/v1/threads/' + encodeURIComponent(threadID) + '/runs/' + encodeURIComponent(runID), { method: 'DELETE' });
+    setMessage('cancellation requested for run ' + runID + '; refresh will show the terminal state', false);
+    await refreshDetail(false);
+  } catch (err) {
+    setMessage(err.message);
+  } finally {
+    state.cancelingRuns.delete(key);
+    renderDetail();
+  }
 }
 
 function renderPending(pending) {
@@ -527,6 +621,8 @@ function clearToken() {
   sessionStorage.removeItem('coder-console-token');
   state.tasks = [];
   state.statuses.clear();
+  state.runs.clear();
+  state.cancelingRuns.clear();
   state.selected = '';
   state.selectedDetail = null;
   renderTasks([]);
