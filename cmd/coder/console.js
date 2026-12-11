@@ -12,7 +12,7 @@ const state = {
   refreshTimer: 0,
   transcriptTimer: 0,
   refreshing: false,
-  detailRefreshing: false,
+  detailRefreshSeq: 0,
   answeringApproval: false,
   reconcilingEffect: false,
   reconcileDrafts: new Map(),
@@ -277,10 +277,17 @@ async function refreshTranscript(detail) {
 }
 
 async function refreshDetail(showErrors) {
-  if (!state.selected || state.detailRefreshing) return;
-  state.detailRefreshing = true;
+  if (!state.selected) return;
+  const taskID = state.selected;
+  const refreshSeq = ++state.detailRefreshSeq;
   try {
-    const detail = await api('/coder/v1/tasks/' + encodeURIComponent(state.selected));
+    const detail = await api('/coder/v1/tasks/' + encodeURIComponent(taskID));
+    // Selection can change while the detail/status/entries requests are in
+    // flight. Only the newest request for the still-selected task may replace
+    // the detail model; otherwise a slow response for the previous task would
+    // reappear under the new selection and point transcript polling at the
+    // wrong durable thread.
+    if (state.selected !== taskID || refreshSeq !== state.detailRefreshSeq) return;
     state.selectedDetail = detail;
     if (detail.thread_id) {
       // Thread projection and operational run discovery answer different
@@ -293,11 +300,12 @@ async function refreshDetail(showErrors) {
       // rendering never mutates thread or queue state.
       await refreshTranscript(detail);
     }
+    // The entries read is another suspension point, so selection freshness
+    // must be checked again immediately before replacing the visible detail.
+    if (state.selected !== taskID || refreshSeq !== state.detailRefreshSeq) return;
     renderDetail();
   } catch (err) {
-    if (showErrors) setMessage(err.message);
-  } finally {
-    state.detailRefreshing = false;
+    if (showErrors && state.selected === taskID && refreshSeq === state.detailRefreshSeq) setMessage(err.message);
   }
 }
 
