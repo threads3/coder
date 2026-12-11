@@ -166,7 +166,7 @@ func SnapshotRestoreArtifacts(state, id, safety, side string, names ...string) (
 }
 
 func copyRestoreArtifact(root *os.Root, safety, side, name string) (RestoreArtifactFile, bool, error) {
-	return copyRestoreArtifactWithSync(root, safety, side, name, (*os.File).Sync)
+	return copyRestoreArtifactWithSync(root, safety, side, name, syncRestoreArtifactDirectory)
 }
 
 func copyRestoreArtifactWithSync(root *os.Root, safety, side, name string, syncFile func(*os.File) error) (RestoreArtifactFile, bool, error) {
