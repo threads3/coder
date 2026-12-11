@@ -56,7 +56,7 @@ func TestRestoreCheckpointBlocksManagedBackgroundProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = RestoreCheckpoint(t.Context(), cfg, "missing-thread", checkpoint)
+	_, err = RestoreCheckpoint(t.Context(), cfg, "missing-thread", checkpoint)
 	if !errors.Is(err, ErrRestoreActiveProcesses) {
 		t.Fatalf("restore with live background process error = %v", err)
 	}
@@ -81,10 +81,22 @@ func TestRestoreCheckpointBlocksManagedBackgroundProcess(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if err := RestoreCheckpoint(t.Context(), cfg, "missing-thread", checkpoint); err != nil {
+	restored, err := RestoreCheckpoint(t.Context(), cfg, "missing-thread", checkpoint)
+	if err != nil {
 		t.Fatalf("restore after background process exit: %v", err)
+	}
+	if restored.Checkpoint != checkpoint || restored.SafetyCheckpoint == "" || restored.SafetyCheckpoint == checkpoint {
+		t.Fatalf("unexpected restore result %+v", restored)
 	}
 	if _, err := os.Stat(filepath.Join(workdir, "rollback.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rollback.txt after restore: %v", err)
+	}
+	// The backup is a real whole-worktree checkpoint, not merely an audit label:
+	// undoing it must bring back the uncommitted file that rollback discarded.
+	if err := code.UndoCheckpoint(t.Context(), workdir, restored.SafetyCheckpoint); err != nil {
+		t.Fatalf("undo to pre-restore safety checkpoint: %v", err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(workdir, "rollback.txt")); err != nil || string(raw) != "new" {
+		t.Fatalf("safety checkpoint did not recover pre-restore file: %q err=%v", raw, err)
 	}
 }

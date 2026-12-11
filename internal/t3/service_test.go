@@ -394,7 +394,7 @@ func TestRestoreCheckpointScansPausedServiceThreads(t *testing.T) {
 	restoreCfg := cfg
 	restoreCfg.SessionStorePath = ""
 	serviceStorePath := cfg.SessionStorePath
-	err = RestoreCheckpoint(t.Context(), restoreCfg, ServiceThreadID("task-service"), checkpoint, serviceStorePath)
+	_, err = RestoreCheckpoint(t.Context(), restoreCfg, ServiceThreadID("task-service"), checkpoint, serviceStorePath)
 	if err == nil || !strings.Contains(err.Error(), "waiting for an answer") {
 		t.Fatalf("restore error = %v", err)
 	}

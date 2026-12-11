@@ -77,7 +77,9 @@ type serviceArtifactsSummary struct {
 
 type serviceTaskDetailResponse struct {
 	serviceTaskSummary
-	Artifacts serviceArtifactsSummary `json:"artifacts"`
+	Artifacts           serviceArtifactsSummary       `json:"artifacts"`
+	RestoreHistory      []workspace.RestoreAuditEntry `json:"restore_history,omitempty"`
+	RestoreHistoryError string                        `json:"restore_history_error,omitempty"`
 }
 
 // installConsole registers the human console and its product read APIs. The
@@ -168,9 +170,16 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
 		return
 	}
+	history, historyErr := workspace.ReadRestoreAudit(c.state, id)
+	historyError := ""
+	if historyErr != nil {
+		historyError = historyErr.Error()
+	}
 	writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
-		serviceTaskSummary: summarizeServiceTask(item, c.service.WorkspaceRegistered(id)),
-		Artifacts:          readServiceArtifactSummary(c.state, id),
+		serviceTaskSummary:  summarizeServiceTask(item, c.service.WorkspaceRegistered(id)),
+		Artifacts:           readServiceArtifactSummary(c.state, id),
+		RestoreHistory:      history,
+		RestoreHistoryError: historyError,
 	})
 }
 

@@ -450,6 +450,28 @@ function metaRow(dl, name, value) {
   dl.appendChild(el('dd', '', String(value)));
 }
 
+function renderRestoreHistory(entries, historyError) {
+  const box = $('restoreHistory');
+  box.textContent = '';
+  if (historyError) {
+    box.appendChild(el('div', 'restore-entry failed', 'restore audit unavailable: ' + historyError));
+    return;
+  }
+  if (!entries.length) {
+    box.appendChild(el('div', 'muted small', 'No checkpoint restore has completed for this task.'));
+    return;
+  }
+  for (const entry of entries.slice().reverse()) {
+    const row = el('div', 'restore-entry ' + (entry.status === 'restored' ? '' : 'failed'));
+    row.appendChild(el('div', 'approval-title', (entry.status || 'unknown') + ' · ' + (entry.time || 'unknown time')));
+    row.appendChild(el('div', 'key', 'target checkpoint ' + entry.checkpoint));
+    row.appendChild(el('div', 'key', 'pre-restore safety checkpoint ' + entry.safety_checkpoint));
+    if (entry.error) row.appendChild(el('div', 'muted small', 'rollback error: ' + entry.error));
+    if (entry.artifact_warning) row.appendChild(el('div', 'muted small', 'artifact warning: ' + entry.artifact_warning));
+    box.appendChild(row);
+  }
+}
+
 function renderDetail() {
   const detail = state.selectedDetail;
   $('detailEmpty').classList.toggle('hidden', !!detail);
@@ -474,6 +496,7 @@ function renderDetail() {
   renderRuns(state.runs.get(detail.task_id) || { items: [] });
   renderPending(thread.pending || []);
   renderArtifactSummary(detail.artifacts || {});
+  renderRestoreHistory(detail.restore_history || [], detail.restore_history_error || '');
   updateRevisionControls();
   updateRestoreControls();
 }
@@ -1346,8 +1369,10 @@ async function restoreCheckpoint() {
       body: { checkpoint: detail.checkpoint_id },
     });
     let message = 'checkpoint restored';
+    if (out && out.safety_checkpoint) message += '; pre-restore safety checkpoint ' + out.safety_checkpoint;
     if (out && out.artifact_warning) message += '; patch artifact refresh warning: ' + out.artifact_warning;
-    setMessage(message, !!(out && out.artifact_warning));
+    if (out && out.audit_warning) message += '; restore audit warning: ' + out.audit_warning;
+    setMessage(message, !!(out && (out.artifact_warning || out.audit_warning)));
     // Restore rewrites patch.diff/patch.json on the server. If either artifact
     // is currently open, fetch it again before refreshing the surrounding task
     // projection; otherwise the console would keep displaying the pre-rollback

@@ -70,11 +70,12 @@
       <div id="detailContent" class="hidden">
         <dl id="detailMeta"></dl>
         <h3>Restore checkpoint</h3>
-        <p class="muted small">Rollback this task worktree to its recorded checkpoint. The service rejects restore while queued or running work—or a managed background process that may still write—is active; test evidence remains historical audit data, while the patch artifact is refreshed to the post-restore workspace state.</p>
+        <p class="muted small">Rollback this task worktree to its recorded checkpoint. The service first captures a safety checkpoint of the current worktree so the rollback itself has a recovery ref. It rejects restore while queued or running work—or a managed background process that may still write—is active; test evidence remains historical audit data, while the patch artifact is refreshed to the post-restore workspace state.</p>
         <div class="row">
           <button id="restoreButton" type="button" class="danger">Restore checkpoint</button>
           <span id="restoreHint" class="muted small"></span>
         </div>
+        <div id="restoreHistory"></div>
         <h3>Transcript</h3>
         <p class="muted small">Live view of the active branch's durable conversation messages and tool calls. It refreshes from the authenticated entries API in a bounded recent tail; full tool input/output may be sensitive, large entries are visually truncated, and browser JSON display is not a byte-exact forensic export.</p>
         <div id="transcriptList" class="transcript-list"></div>
