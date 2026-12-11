@@ -11,6 +11,11 @@ const state = {
   selectedDetail: null,
   refreshTimer: 0,
   transcriptTimer: 0,
+  // The console uses a custom authenticated SSE reader because the browser's
+  // EventSource API cannot attach the bearer-token Authorization header. Only
+  // the selected thread is followed; switching tasks or changing tokens is a
+  // trust boundary and deliberately closes the previous stream.
+  transcriptStream: null,
   refreshing: false,
   detailRefreshSeq: 0,
   detailRefreshInFlight: '',
@@ -177,6 +182,7 @@ async function selectTask(id) {
   // real task switch may discard it. Reopening the already selected task is a
   // refresh of the same detail view and must not erase the draft.
   state.selectedDetail = null;
+  if (selectionChanged) abortTranscriptStream();
   state.artifactSeq++;
   state.openArtifact = '';
   state.openArtifactTask = '';
@@ -255,31 +261,7 @@ async function refreshTranscript(detail) {
     const data = await api('/v1/threads/' + encodeURIComponent(detail.thread_id) +
       '/entries?from=' + encodeURIComponent(String(from)) + '&limit=' + transcriptBatchLimit);
     const batch = Array.isArray(data.entries) ? data.entries : [];
-    let entries = replace ? [] : record.items;
-    if (replace) {
-      record.truncated = from > 0;
-      record.nextFrom = from;
-    }
-    if (batch.length) {
-      const bySeq = new Map();
-      for (const entry of entries) bySeq.set(entry.seq, entry);
-      for (const entry of batch) bySeq.set(entry.seq, entry);
-      entries = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-      record.nextFrom = Math.max(record.nextFrom, batch[batch.length - 1].seq + 1);
-    }
-    // Entries are immutable, so keeping an incremental cache cannot mix two
-    // versions of one event. The active branch is reconstructed from these
-    // immutable parent links on every render, which also makes later forks
-    // visible without refetching the whole log.
-    if (entries.length > transcriptCacheEntries) {
-      // The live view is intentionally bounded even for a worker that runs
-      // for hours. Dropping the oldest immutable entries can make the first
-      // visible ancestor unavailable, which renderTranscript labels as a tail
-      // boundary; it never rewrites or guesses the missing history.
-      entries = entries.slice(entries.length - transcriptCacheEntries);
-      record.truncated = true;
-    }
-    record.items = entries;
+    mergeTranscriptEntries(record, batch, replace, from);
     record.error = '';
     record.loaded = true;
   } catch (err) {
@@ -288,6 +270,269 @@ async function refreshTranscript(detail) {
     record.error = err.message;
   } finally {
     record.fetching = false;
+  }
+}
+
+
+function mergeTranscriptEntries(record, batch, replace, from) {
+  let entries = replace ? [] : record.items;
+  if (replace) {
+    record.truncated = from > 0;
+    record.nextFrom = from;
+  }
+  const valid = [];
+  for (const entry of batch || []) {
+    // The stream parser and paged API both consume the same immutable entry
+    // shape. Ignoring malformed rows here prevents one corrupt frame from
+    // poisoning the cursor; valid later frames can still advance it.
+    if (entry && Number.isInteger(entry.seq) && entry.seq >= 0) valid.push(entry);
+  }
+  if (valid.length) {
+    const bySeq = new Map();
+    for (const entry of entries) bySeq.set(entry.seq, entry);
+    for (const entry of valid) bySeq.set(entry.seq, entry);
+    entries = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+    let highest = record.nextFrom - 1;
+    for (const entry of valid) highest = Math.max(highest, entry.seq);
+    record.nextFrom = Math.max(record.nextFrom, highest + 1);
+  }
+  // Entries are immutable, so keeping an incremental cache cannot mix two
+  // versions of one event. The active branch is reconstructed from these
+  // immutable parent links on every render, which also makes later forks
+  // visible without refetching the whole log.
+  if (entries.length > transcriptCacheEntries) {
+    // The live view is intentionally bounded even for a worker that runs
+    // for hours. Dropping the oldest immutable entries can make the first
+    // visible ancestor unavailable, which renderTranscript labels as a tail
+    // boundary; it never rewrites or guesses the missing history.
+    entries = entries.slice(entries.length - transcriptCacheEntries);
+    record.truncated = true;
+  }
+  record.items = entries;
+  return valid.length;
+}
+
+function abortTranscriptStream() {
+  const stream = state.transcriptStream;
+  if (!stream) return;
+  // Mutate and detach the record before aborting the fetch. Any asynchronous
+  // rejection that the abort causes then sees both the explicit flag and the
+  // changed state.transcriptStream owner, so it cannot schedule a retry for a
+  // task or token the operator has already left.
+  stream.aborted = true;
+  stream.connected = false;
+  stream.connecting = false;
+  if (stream.retryTimer) window.clearTimeout(stream.retryTimer);
+  stream.retryTimer = 0;
+  state.transcriptStream = null;
+  stream.controller.abort();
+}
+
+function ensureTranscriptStream(detail) {
+  if (!detail.thread_id) {
+    abortTranscriptStream();
+    return;
+  }
+  const current = state.transcriptStream;
+  if (current && current.taskID === detail.task_id && current.threadID === detail.thread_id) return;
+  abortTranscriptStream();
+  const record = transcriptRecord(detail.task_id, detail.thread_id);
+  if (!record.loaded) {
+    // The stream cursor is defined as the next contiguous log offset. Until
+    // the bounded initial entries page establishes that cursor, guessing zero
+    // could stream the entire lifetime of a long-running task through the
+    // browser. The fallback refresh timer retries the bounded page instead.
+    return;
+  }
+  const stream = {
+    taskID: detail.task_id,
+    threadID: detail.thread_id,
+    controller: new AbortController(),
+    aborted: false,
+    connected: false,
+    connecting: false,
+    unsupported: false,
+    retryTimer: 0,
+    retryDelay: 1000,
+    lastChunkAt: 0,
+    renderQueued: false,
+    detailRefreshQueued: false,
+  };
+  state.transcriptStream = stream;
+  connectTranscriptStream(stream);
+}
+
+function streamFailure(message, status, structured) {
+  const err = new Error(message);
+  err.status = status || 0;
+  err.structured = !!structured;
+  return err;
+}
+
+function consumeTranscriptStreamBuffer(stream, buffer) {
+  // SSE events are separated by a blank line. A regexp index is used instead
+  // of splitting the whole buffer so a partial final event remains buffered
+  // until the next network chunk completes it.
+  for (;;) {
+    const boundary = /\r?\n\r?\n/.exec(buffer);
+    if (!boundary) return buffer;
+    const block = buffer.slice(0, boundary.index);
+    buffer = buffer.slice(boundary.index + boundary[0].length);
+    processTranscriptStreamBlock(stream, block);
+  }
+}
+
+function processTranscriptStreamBlock(stream, block) {
+  let event = 'message';
+  const data = [];
+  for (const line of block.split(/\r?\n/)) {
+    if (!line || line.startsWith(':')) continue;
+    const colon = line.indexOf(':');
+    const field = colon < 0 ? line : line.slice(0, colon);
+    let value = colon < 0 ? '' : line.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') event = value;
+    else if (field === 'data') data.push(value);
+    // The server also emits `id` and `retry`. The id is identical to the
+    // immutable entry sequence already present in the JSON payload, while the
+    // fixed retry delay is owned by this custom reader; neither needs parsing.
+  }
+  if (!data.length) return;
+  const payload = data.join('\n');
+  if (event === 'error') {
+    let message = payload;
+    try {
+      const parsed = JSON.parse(payload);
+      if (parsed && parsed.error) message = parsed.error;
+    } catch (_) {}
+    throw streamFailure(message, 0);
+  }
+  if (event !== 'entry') return;
+  let entry;
+  try {
+    entry = JSON.parse(payload);
+  } catch (err) {
+    throw streamFailure('invalid transcript stream entry JSON: ' + err.message, 0);
+  }
+  ingestTranscriptStreamEntry(stream, entry);
+}
+
+function ingestTranscriptStreamEntry(stream, entry) {
+  const detail = state.selectedDetail;
+  if (state.transcriptStream !== stream || stream.aborted || state.selected !== stream.taskID ||
+    !detail || detail.task_id !== stream.taskID || detail.thread_id !== stream.threadID) return;
+  const record = transcriptRecord(stream.taskID, stream.threadID);
+  if (!mergeTranscriptEntries(record, [entry], false, 0)) return;
+  record.error = '';
+  record.loaded = true;
+  scheduleTranscriptStreamRender(stream);
+  scheduleTranscriptMetadataRefresh(stream);
+}
+
+function scheduleTranscriptStreamRender(stream) {
+  if (stream.renderQueued) return;
+  stream.renderQueued = true;
+  // A reconnect can replay a backlog one SSE frame at a time. Coalescing the
+  // DOM write avoids hundreds of synchronous transcript rebuilds while still
+  // making ordinary worker output appear almost immediately.
+  window.setTimeout(() => {
+    stream.renderQueued = false;
+    if (state.transcriptStream === stream && !stream.aborted && state.selected === stream.taskID) renderDetail();
+  }, 30);
+}
+
+function scheduleTranscriptMetadataRefresh(stream) {
+  if (stream.detailRefreshQueued) return;
+  stream.detailRefreshQueued = true;
+  // Entries are the notification that something changed; thread projection
+  // and operational runs are still separate read models. Refresh them on the
+  // same signal, throttled so a batch of execution entries does not produce a
+  // request for every frame.
+  window.setTimeout(async () => {
+    stream.detailRefreshQueued = false;
+    if (state.transcriptStream !== stream || stream.aborted || state.selected !== stream.taskID) return;
+    const detail = state.selectedDetail;
+    if (!detail || detail.task_id !== stream.taskID || detail.thread_id !== stream.threadID) return;
+    await Promise.all([refreshThreadStatus(detail), refreshRuns(detail)]);
+    if (state.transcriptStream === stream && !stream.aborted && state.selected === stream.taskID) renderDetail();
+  }, 250);
+}
+
+async function connectTranscriptStream(stream) {
+  if (state.transcriptStream !== stream || stream.aborted) return;
+  stream.connecting = true;
+  const record = transcriptRecord(stream.taskID, stream.threadID);
+  try {
+    if (!state.token) throw streamFailure('paste the operator token first', 0);
+    if (location.protocol === 'http:' && !loopbackHost()) {
+      throw streamFailure('refusing to send a bearer token over non-loopback plain HTTP', 0);
+    }
+    const path = '/v1/threads/' + encodeURIComponent(stream.threadID) +
+      '/entries/stream?from=' + encodeURIComponent(String(Math.max(0, record.nextFrom)));
+    const response = await fetch(path, {
+      headers: { Authorization: 'Bearer ' + state.token },
+      signal: stream.controller.signal,
+    });
+    if (!response.ok) {
+      let message = response.status + ' ' + response.statusText;
+      let structured = false;
+      try {
+        const data = await response.json();
+        structured = true;
+        if (data.error) message = data.error;
+      } catch (_) {}
+      throw streamFailure(message, response.status, structured);
+    }
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      throw streamFailure('browser does not expose the response stream reader', 0);
+    }
+
+    stream.connected = true;
+    stream.connecting = false;
+    stream.retryDelay = 1000;
+    stream.lastChunkAt = Date.now();
+    record.error = '';
+    scheduleTranscriptStreamRender(stream);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      // Heartbeats are comment-only frames, so any decoded chunk proves the
+      // follower is still moving through proxies as well as through the origin.
+      stream.lastChunkAt = Date.now();
+      buffer += decoder.decode(chunk.value, { stream: true });
+      buffer = consumeTranscriptStreamBuffer(stream, buffer);
+    }
+    buffer += decoder.decode();
+    consumeTranscriptStreamBuffer(stream, buffer);
+    throw streamFailure('entries stream closed', 0);
+  } catch (err) {
+    if (stream.aborted || err.name === 'AbortError' || state.transcriptStream !== stream) return;
+    stream.connected = false;
+    record.error = 'entries stream: ' + err.message;
+    scheduleTranscriptStreamRender(stream);
+    const missingEndpoint = (err.status === 404 && !err.structured) || err.status === 405 || err.status === 501;
+    if (err.status === 400 || err.status === 401 || err.status === 403 || missingEndpoint) {
+      // Older coder/threads3 pairs do not provide this endpoint; those return
+      // the router's plain 404/405 rather than x/serve's structured JSON error.
+      // A structured 404 can instead mean that a queue-first thread does not
+      // exist yet, so that case remains retryable. Invalid cursors (400) also
+      // cannot heal by reconnecting with the same cursor, and auth failures
+      // cannot heal until the operator replaces the token (which aborts this
+      // stream and creates a fresh one).
+      stream.unsupported = true;
+      return;
+    }
+    const delay = stream.retryDelay;
+    stream.retryDelay = Math.min(stream.retryDelay * 2, 10000);
+    stream.retryTimer = window.setTimeout(() => {
+      stream.retryTimer = 0;
+      if (state.transcriptStream === stream && !stream.aborted) connectTranscriptStream(stream);
+    }, delay);
+  } finally {
+    stream.connecting = false;
   }
 }
 
@@ -311,6 +556,11 @@ async function refreshDetail(showErrors) {
     // wrong durable thread.
     if (state.selected !== taskID || refreshSeq !== state.detailRefreshSeq) return;
     state.selectedDetail = detail;
+    // Workspace metadata can move the task to a fork before the entries
+    // request below finishes. Close the old thread's stream at this metadata
+    // boundary so a late frame cannot recreate the old transcript record and
+    // clobber the fork's cache while the first bounded page is still loading.
+    ensureTranscriptStream(detail);
     if (detail.thread_id) {
       // Thread projection and operational run discovery answer different
       // questions: the thread may not exist yet for queue-first intake, while
@@ -321,6 +571,9 @@ async function refreshDetail(showErrors) {
       // stale tail offset. The entries API is still only a read projection;
       // rendering never mutates thread or queue state.
       await refreshTranscript(detail);
+      ensureTranscriptStream(detail);
+    } else {
+      abortTranscriptStream();
     }
     // The entries read is another suspension point, so selection freshness
     // must be checked again immediately before replacing the visible detail.
@@ -1521,6 +1774,7 @@ async function submitRevision(event) {
 }
 
 function saveToken() {
+  abortTranscriptStream();
   state.token = $('tokenInput').value.trim();
   if (state.token) sessionStorage.setItem('coder-console-token', state.token);
   else sessionStorage.removeItem('coder-console-token');
@@ -1529,6 +1783,7 @@ function saveToken() {
 }
 
 function clearToken() {
+  abortTranscriptStream();
   state.token = '';
   sessionStorage.removeItem('coder-console-token');
   state.tasks = [];
@@ -1559,13 +1814,25 @@ function install() {
   renderTasks([]);
   if (state.token) refreshTasks();
   state.refreshTimer = window.setInterval(() => { if (state.token) refreshTasks(); }, 10000);
-  // The selected transcript needs a shorter cadence than the whole task list:
-  // this is the operator's live view of an active durable worker, while the
-  // global task scan remains comparatively cheap but less time-sensitive.
-  // x/serve's invocation SSE follows only request-context runs, so polling
-  // committed entries is the transport-independent way to observe independent
-  // worker processes through a zero-worker control plane.
-  state.transcriptTimer = window.setInterval(() => { if (state.token && state.selected) refreshDetail(false); }, 3000);
+  // The entries stream is the normal live notification path. Polling remains
+  // only as a compatibility and failure fallback: when the stream is absent,
+  // unsupported, disconnected, or still establishing its first connection the
+  // bounded entries read keeps an older deployment usable. Once SSE connects,
+  // entry frames themselves trigger the transcript and metadata refreshes.
+  state.transcriptTimer = window.setInterval(() => {
+    if (!state.token || !state.selected) return;
+    const stream = state.transcriptStream;
+    if (stream && stream.connected && stream.lastChunkAt && Date.now() - stream.lastChunkAt > 35000) {
+      // The server emits heartbeat comments while idle. Missing every frame
+      // for more than two heartbeat intervals means an intermediary or network
+      // path has made SSE useless even if TCP technically remains open; drop
+      // it so the bounded entries fallback and a fresh stream can recover.
+      abortTranscriptStream();
+      refreshDetail(false);
+      return;
+    }
+    if (!stream || (!stream.connected && !stream.connecting)) refreshDetail(false);
+  }, 3000);
 }
 
 install();
