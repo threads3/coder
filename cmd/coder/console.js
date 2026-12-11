@@ -5,14 +5,19 @@ const state = {
   tasks: [],
   statuses: new Map(),
   runs: new Map(),
+  transcripts: new Map(),
   cancelingRuns: new Set(),
   selected: '',
   selectedDetail: null,
   refreshTimer: 0,
+  transcriptTimer: 0,
   refreshing: false,
+  detailRefreshSeq: 0,
+  detailRefreshInFlight: '',
   answeringApproval: false,
   reconcilingEffect: false,
   reconcileDrafts: new Map(),
+  pendingRenderKey: '',
   queueingRevision: false,
 };
 
@@ -170,6 +175,12 @@ async function selectTask(id) {
     // like the revision draft, rather than accumulating hidden form state as
     // they move through the console.
     state.reconcileDrafts.clear();
+    // Transcripts can contain full tool input/output. They are cached only
+    // for the selected task; switching tasks drops that copy rather than
+    // accumulating sensitive workspace data for every task visited in this
+    // browser tab.
+    state.transcripts.clear();
+    state.pendingRenderKey = '';
   }
   renderDetail();
   renderTasks([]);
@@ -190,21 +201,233 @@ async function refreshRuns(detail) {
   }
 }
 
+const transcriptTailEntries = 400;
+const transcriptBatchLimit = 500;
+const transcriptCacheEntries = 800;
+
+function transcriptRecord(taskID, threadID) {
+  let record = state.transcripts.get(taskID);
+  if (!record || record.threadID !== threadID) {
+    // Workspace metadata can move a task to a fork while the console is open
+    // (for example through the interactive `/fork` command). Entries from the
+    // old thread are a different audit history, not an earlier page of the new
+    // one, so the incremental cursor and cache must be discarded at that
+    // boundary even when the task id itself is unchanged.
+    record = { threadID, items: [], nextFrom: 0, error: '', truncated: false, loaded: false, fetching: false };
+    state.transcripts.set(taskID, record);
+  }
+  return record;
+}
+
+async function refreshTranscript(detail) {
+  if (!detail.thread_id) return;
+  const record = transcriptRecord(detail.task_id, detail.thread_id);
+  if (record.fetching) return;
+  record.fetching = true;
+  try {
+    const thread = state.statuses.get(detail.task_id) || {};
+    const total = typeof thread.entries === 'number' ? thread.entries : 0;
+    let from = record.nextFrom;
+    let replace = false;
+    if (!record.loaded || total < record.nextFrom) {
+      // Thread IDs are never reused by the console, but an empty/reset test
+      // fixture or a first load can still make the cached cursor impossible.
+      // Restart from a bounded tail in that case rather than mixing two
+      // unrelated histories. Entry sequence numbers are contiguous offsets in
+      // x/serve's entries API, so count minus tail is the correct first offset.
+      from = Math.max(0, total - transcriptTailEntries);
+      replace = true;
+    }
+    const data = await api('/v1/threads/' + encodeURIComponent(detail.thread_id) +
+      '/entries?from=' + encodeURIComponent(String(from)) + '&limit=' + transcriptBatchLimit);
+    const batch = Array.isArray(data.entries) ? data.entries : [];
+    let entries = replace ? [] : record.items;
+    if (replace) {
+      record.truncated = from > 0;
+      record.nextFrom = from;
+    }
+    if (batch.length) {
+      const bySeq = new Map();
+      for (const entry of entries) bySeq.set(entry.seq, entry);
+      for (const entry of batch) bySeq.set(entry.seq, entry);
+      entries = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+      record.nextFrom = Math.max(record.nextFrom, batch[batch.length - 1].seq + 1);
+    }
+    // Entries are immutable, so keeping an incremental cache cannot mix two
+    // versions of one event. The active branch is reconstructed from these
+    // immutable parent links on every render, which also makes later forks
+    // visible without refetching the whole log.
+    if (entries.length > transcriptCacheEntries) {
+      // The live view is intentionally bounded even for a worker that runs
+      // for hours. Dropping the oldest immutable entries can make the first
+      // visible ancestor unavailable, which renderTranscript labels as a tail
+      // boundary; it never rewrites or guesses the missing history.
+      entries = entries.slice(entries.length - transcriptCacheEntries);
+      record.truncated = true;
+    }
+    record.items = entries;
+    record.error = '';
+    record.loaded = true;
+  } catch (err) {
+    // A transient entries read failure must not blank the last transcript the
+    // operator was using to understand a running or outcome-unknown task.
+    record.error = err.message;
+  } finally {
+    record.fetching = false;
+  }
+}
+
 async function refreshDetail(showErrors) {
   if (!state.selected) return;
+  const taskID = state.selected;
+  if (state.detailRefreshInFlight === taskID) return;
+  // Generation tokens protect task switches, but they must not be driven by
+  // the periodic timer alone: a local service read slower than three seconds
+  // would otherwise be invalidated by the next poll before it can render.
+  // Single-flight only for the same task preserves slow responses while still
+  // letting a real selection change start the newly selected task immediately.
+  state.detailRefreshInFlight = taskID;
+  const refreshSeq = ++state.detailRefreshSeq;
   try {
-    const detail = await api('/coder/v1/tasks/' + encodeURIComponent(state.selected));
+    const detail = await api('/coder/v1/tasks/' + encodeURIComponent(taskID));
+    // Selection can change while the detail/status/entries requests are in
+    // flight. Only the newest request for the still-selected task may replace
+    // the detail model; otherwise a slow response for the previous task would
+    // reappear under the new selection and point transcript polling at the
+    // wrong durable thread.
+    if (state.selected !== taskID || refreshSeq !== state.detailRefreshSeq) return;
     state.selectedDetail = detail;
     if (detail.thread_id) {
       // Thread projection and operational run discovery answer different
       // questions: the thread may not exist yet for queue-first intake, while
       // the run list is exactly the cancellation surface for that early work.
       await Promise.all([refreshThreadStatus(detail), refreshRuns(detail)]);
+      // Transcript pagination uses the fresh projection's entry count, so it
+      // intentionally runs after the status read rather than racing it with a
+      // stale tail offset. The entries API is still only a read projection;
+      // rendering never mutates thread or queue state.
+      await refreshTranscript(detail);
     }
+    // The entries read is another suspension point, so selection freshness
+    // must be checked again immediately before replacing the visible detail.
+    if (state.selected !== taskID || refreshSeq !== state.detailRefreshSeq) return;
     renderDetail();
   } catch (err) {
-    if (showErrors) setMessage(err.message);
+    if (showErrors && state.selected === taskID && refreshSeq === state.detailRefreshSeq) setMessage(err.message);
+  } finally {
+    if (state.detailRefreshInFlight === taskID) state.detailRefreshInFlight = '';
   }
+}
+
+function transcriptMessage(entry) {
+  if (!entry || !entry.data) return null;
+  if (entry.type === 'message') return entry.data;
+  if (entry.type === 'injected') return entry.data.message || null;
+  return null;
+}
+
+function activeTranscriptBranch(items) {
+  const byID = new Map();
+  let leaf = null;
+  for (const entry of items) {
+    byID.set(entry.id, entry);
+    if (!leaf || entry.seq > leaf.seq) leaf = entry;
+  }
+  const branch = [];
+  let missingAncestor = false;
+  for (let current = leaf; current;) {
+    branch.push(current);
+    if (!current.parent) break;
+    const parent = byID.get(current.parent);
+    if (!parent) {
+      missingAncestor = true;
+      break;
+    }
+    current = parent;
+  }
+  branch.reverse();
+  return { branch, missingAncestor };
+}
+
+function transcriptText(value, limit) {
+  const text = String(value === undefined || value === null ? '' : value);
+  if (text.length <= limit) return text;
+  return text.slice(0, limit) + '\n… truncated in console; use the durable thread entries for the complete content …';
+}
+
+function transcriptBlockText(block) {
+  if (!block) return '';
+  if (block.text) return block.text;
+  if (Array.isArray(block.content)) {
+    return block.content.map(transcriptBlockText).filter(Boolean).join('\n');
+  }
+  return '';
+}
+
+function renderTranscriptBlock(card, block) {
+  if (!block || typeof block !== 'object') return;
+  if (block.type === 'text') {
+    const text = transcriptText(block.text || '', 6000);
+    if (text.trim()) card.appendChild(el('div', 'transcript-text', text));
+    return;
+  }
+  if (block.type === 'tool_use') {
+    const tool = el('div', 'transcript-tool');
+    tool.appendChild(el('div', 'transcript-tool-title', 'tool use: ' + (block.tool_name || '(unnamed)')));
+    const input = transcriptText(JSON.stringify(block.input === undefined ? null : block.input, null, 2), 3000);
+    tool.appendChild(el('pre', 'transcript-json', input));
+    card.appendChild(tool);
+    return;
+  }
+  if (block.type === 'tool_result') {
+    const result = el('div', 'transcript-tool-result' + (block.is_error ? ' error' : ''));
+    result.appendChild(el('div', 'transcript-tool-title', (block.is_error ? 'tool error' : 'tool result') + (block.tool_call_id ? ' · ' + block.tool_call_id : '')));
+    const text = transcriptText(transcriptBlockText(block) || JSON.stringify(block.content || [], null, 2), 4000);
+    if (text.trim()) result.appendChild(el('pre', 'transcript-output', text));
+    card.appendChild(result);
+  }
+}
+
+function renderTranscript(record) {
+  const box = $('transcriptList');
+  // Capture the reading position before replacing children: DOM removal can
+  // clamp scrollTop and make a user halfway through the transcript look
+  // indistinguishable from someone already following the bottom.
+  const wasNearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  box.textContent = '';
+  if (!record || !record.loaded) {
+    box.appendChild(el('div', 'empty', record && record.error ? 'Transcript unavailable: ' + record.error : 'Loading transcript…'));
+    return;
+  }
+  if (record.error) {
+    box.appendChild(el('div', 'muted small', 'transcript refresh failed; showing the last successful entries: ' + record.error));
+  }
+  if (record.truncated) {
+    box.appendChild(el('div', 'muted small', 'Showing the bounded recent tail of the durable thread; use CLI/API entries for earlier history.'));
+  }
+  const active = activeTranscriptBranch(record.items || []);
+  if (active.missingAncestor) {
+    box.appendChild(el('div', 'muted small', 'Earlier ancestors of this branch are outside the bounded console tail.'));
+  }
+  let rendered = 0;
+  for (const entry of active.branch) {
+    const message = transcriptMessage(entry);
+    if (!message) continue;
+    const card = el('div', 'transcript-message ' + (message.role || 'unknown'));
+    const title = el('div', 'transcript-role', message.role || 'unknown');
+    if (entry.type === 'injected' && entry.data && entry.data.source) title.textContent += ' · injected by ' + entry.data.source;
+    card.appendChild(title);
+    for (const block of message.content || []) renderTranscriptBlock(card, block);
+    if (card.childNodes.length > 1) {
+      box.appendChild(card);
+      rendered++;
+    }
+  }
+  if (!rendered) box.appendChild(el('div', 'empty', 'No conversation messages in the visible branch tail.'));
+  // Follow new output only when the operator was already near the bottom
+  // before this refresh replaced the DOM. An explicit upward scroll is a
+  // reading position, not something a background refresh may steal.
+  if (wasNearBottom) box.scrollTop = box.scrollHeight;
 }
 
 function metaRow(dl, name, value) {
@@ -232,6 +455,7 @@ function renderDetail() {
   metaRow(dl, 'published', detail.published_url);
   metaRow(dl, 'registered', detail.registered ? 'yes' : 'no');
 
+  renderTranscript(state.transcripts.get(detail.task_id));
   renderRuns(state.runs.get(detail.task_id) || { items: [] });
   renderPending(thread.pending || []);
   renderArtifactSummary(detail.artifacts || {});
@@ -472,6 +696,12 @@ async function queueReconcileVerdict(threadID, item, applied, note, resultText) 
     // the immutable audit write plus continuation, so browser lifetime cannot
     // strand the workflow between those two durable operations.
     state.reconcileDrafts.delete(draftKey);
+    // The durable verdict may still be queued behind the worker, so the
+    // pending projection itself is often unchanged on this immediate refresh.
+    // Force one redraw anyway: otherwise the just-submitted audit note/result
+    // would remain visible in the old textarea even though its local draft was
+    // deliberately discarded after admission.
+    state.pendingRenderKey = '';
     setMessage('reconcile verdict queued in background run ' + (out.run || '(unknown)') + '; refresh will show the result', false);
     await refreshDetail(false);
   } catch (err) {
@@ -607,12 +837,26 @@ async function cancelRun(threadID, runID) {
 
 function renderPending(pending) {
   const box = $('pendingList');
+  const detail = state.selectedDetail || {};
+  // Pending decisions are immutable until answered. Periodic transcript
+  // refreshes therefore normally redraw byte-for-byte the same controls, and
+  // replacing those textareas would steal focus from an operator in the middle
+  // of an outcome-unknown audit note. Skip only a fully identical render; any
+  // changed key/prompt/effect/thread still rebuilds the decision surface.
+  const renderKey = JSON.stringify({
+    task: detail.task_id || '',
+    thread: detail.thread_id || '',
+    pending,
+    answering: state.answeringApproval,
+    reconciling: state.reconcilingEffect,
+  });
+  if (renderKey === state.pendingRenderKey) return;
+  state.pendingRenderKey = renderKey;
   box.textContent = '';
   if (!pending.length) {
     box.appendChild(el('div', 'empty', 'No pending approvals.'));
     return;
   }
-  const detail = state.selectedDetail || {};
   for (const item of pending) {
     const card = el('div', 'pending');
     if (approvalPrompt(item.prompt)) {
@@ -796,7 +1040,9 @@ function clearToken() {
   state.tasks = [];
   state.statuses.clear();
   state.runs.clear();
+  state.transcripts.clear();
   state.cancelingRuns.clear();
+  state.pendingRenderKey = '';
   state.selected = '';
   state.selectedDetail = null;
   renderTasks([]);
@@ -817,6 +1063,13 @@ function install() {
   renderTasks([]);
   if (state.token) refreshTasks();
   state.refreshTimer = window.setInterval(() => { if (state.token) refreshTasks(); }, 10000);
+  // The selected transcript needs a shorter cadence than the whole task list:
+  // this is the operator's live view of an active durable worker, while the
+  // global task scan remains comparatively cheap but less time-sensitive.
+  // x/serve's invocation SSE follows only request-context runs, so polling
+  // committed entries is the transport-independent way to observe independent
+  // worker processes through a zero-worker control plane.
+  state.transcriptTimer = window.setInterval(() => { if (state.token && state.selected) refreshDetail(false); }, 3000);
 }
 
 install();
