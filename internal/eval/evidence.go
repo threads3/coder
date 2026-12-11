@@ -865,6 +865,30 @@ func runnerOutputProvesTests(runner testRunnerKind, output string) bool {
 	return ok != nil && (failed == nil || ok[0] < failed[0])
 }
 
+// recognizedTestInvocationCount conservatively counts test invocations visible
+// in the parsed shell input. It is used only to decide whether runner output
+// can be attributed to one terminal invocation. Dead code and command
+// substitutions are counted too; that over-count is safe because it only makes
+// the audit fall back to direct exit-status attribution.
+func recognizedTestInvocationCount(input string) int {
+	file, err := syntax.NewParser().Parse(strings.NewReader(input), "")
+	if err != nil {
+		return 0
+	}
+	count := 0
+	syntax.Walk(file, func(node syntax.Node) bool {
+		call, ok := node.(*syntax.CallExpr)
+		if !ok {
+			return true
+		}
+		if _, runsTests := isTestCall(call); runsTests {
+			count++
+		}
+		return true
+	})
+	return count
+}
+
 // testFailureIsAttributedToRunner distinguishes a nonzero test process from a
 // test-shaped shell command whose runner never started. A bare terminal test
 // command owns the shell's exit status even when earlier newline/semicolon
@@ -874,7 +898,7 @@ func runnerOutputProvesTests(runner testRunnerKind, output string) bool {
 // runner-specific failure output, the conservative audit treats the test as
 // missing evidence rather than as an observed test failure.
 func testFailureIsAttributedToRunner(input string, runner testRunnerKind, call t3.ToolCall) bool {
-	if runnerOutputProvesFailure(runner, call.OutputText) {
+	if runnerOutputProvesFailure(input, runner, call.OutputText) {
 		return true
 	}
 	return bashCommandFailed(call) && shellFailureAttributableToTerminalCommand(input)
@@ -906,12 +930,21 @@ func shellFailureAttributableToTerminalCommand(input string) bool {
 // Pytest, Go, and unittest have ordinary machine-readable failure markers;
 // generic runners have no comparable output contract and rely on direct shell
 // status attribution.
-func runnerOutputProvesFailure(runner testRunnerKind, output string) bool {
+func runnerOutputProvesFailure(input string, runner testRunnerKind, output string) bool {
 	switch runner {
 	case testRunnerPytest:
 		return pytestFailureOutputPattern.MatchString(output)
 	case testRunnerGo:
-		return goFailureOutputPattern.MatchString(output)
+		// Go output is package-oriented rather than delimited by process invocation.
+		// When one shell input contains several go test commands, an earlier FAIL
+		// line must not be attributed to the terminal empty run merely because
+		// that final run determines the shell status. JSON/plain output is used
+		// only when exactly one visible go test invocation can own it; otherwise
+		// direct exit-status attribution remains the conservative fallback.
+		if recognizedTestInvocationCount(input) != 1 {
+			return false
+		}
+		return goOutputProvesFailure(output)
 	case testRunnerUnittest:
 		return unittestFailureOutputPattern.MatchString(output)
 	}
@@ -931,6 +964,33 @@ func runnerOutputProvesFailure(runner testRunnerKind, output string) bool {
 	ok := djangoTestsOKPattern.FindStringIndex(tail)
 	failed := djangoTestsFailedPattern.FindStringIndex(tail)
 	return failed != nil && (ok == nil || failed[0] < ok[0])
+}
+
+// goOutputProvesFailure recognizes failure in both Go output dialects. Plain
+// output uses the package-level FAIL and per-test --- FAIL markers. In JSON
+// mode those markers may be embedded inside Output strings or absent entirely,
+// so the authoritative signal is the structured fail action emitted for a
+// package or test. Lines which are not JSON events remain inert output.
+func goOutputProvesFailure(output string) bool {
+	if goFailureOutputPattern.MatchString(output) {
+		return true
+	}
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var event struct {
+			Action  string `json:"Action"`
+			Package string `json:"Package"`
+			Test    string `json:"Test"`
+		}
+		if err := json.Unmarshal([]byte(line), &event); err == nil && event.Action == "fail" &&
+			(event.Package != "" || event.Test != "") {
+			return true
+		}
+	}
+	return false
 }
 
 // goEmptyRunOutputTail returns the output following the first explicit Go

@@ -562,6 +562,25 @@ func TestAnalyzeTestEvidenceFailureAttributionAcrossShellShapes(t *testing.T) {
 			output:     "bash: cd: missing\n[exit code: 1]",
 			wantFailed: false,
 		},
+		{
+			name:    "visible go json failure after successful cd remains evidence",
+			command: "cd tests && go test -json ./...",
+			output: `{"Action":"output","Package":"example/pkg","Output":"--- FAIL: TestOne (0.00s)\n"}
+{"Action":"fail","Package":"example/pkg","Elapsed":0.01}
+[exit code: 1]`,
+			wantFailed: true,
+		},
+		{
+			name:    "earlier go failure does not mislabel final empty run",
+			command: "go test ./pkg1; go test -run '^$' ./pkg2",
+			output: `--- FAIL: TestEarlier (0.00s)
+FAIL	example/pkg1	0.01s
+testing: warning: no tests to run
+PASS
+ok  	example/pkg2	0.002s
+[exit code: 0]`,
+			wantFailed: false,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
