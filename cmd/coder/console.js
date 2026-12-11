@@ -678,6 +678,12 @@ async function queueReconcileVerdict(threadID, item, applied, note, resultText) 
     // the immutable audit write plus continuation, so browser lifetime cannot
     // strand the workflow between those two durable operations.
     state.reconcileDrafts.delete(draftKey);
+    // The durable verdict may still be queued behind the worker, so the
+    // pending projection itself is often unchanged on this immediate refresh.
+    // Force one redraw anyway: otherwise the just-submitted audit note/result
+    // would remain visible in the old textarea even though its local draft was
+    // deliberately discarded after admission.
+    state.pendingRenderKey = '';
     setMessage('reconcile verdict queued in background run ' + (out.run || '(unknown)') + '; refresh will show the result', false);
     await refreshDetail(false);
   } catch (err) {
