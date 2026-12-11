@@ -973,6 +973,33 @@ func waitServiceRunListStatus(t *testing.T, client *http.Client, baseURL, token,
 	}
 }
 
+func TestServiceRestoreTrackerShutdownGate(t *testing.T) {
+	tracker := newServiceRestoreTracker()
+	if !tracker.begin() {
+		t.Fatal("initial restore admission rejected")
+	}
+	tracker.closeForShutdown()
+	if tracker.begin() {
+		t.Fatal("restore admitted after shutdown gate closed")
+	}
+	waiting := make(chan struct{})
+	go func() {
+		tracker.wait()
+		close(waiting)
+	}()
+	select {
+	case <-waiting:
+		t.Fatal("restore shutdown wait finished while a restore was active")
+	case <-time.After(20 * time.Millisecond):
+	}
+	tracker.done()
+	select {
+	case <-waiting:
+	case <-time.After(time.Second):
+		t.Fatal("restore shutdown wait did not finish after restore completion")
+	}
+}
+
 func TestServiceControlRestoreCheckpoint(t *testing.T) {
 	repo, state := t.TempDir(), t.TempDir()
 	gitTest(t, repo, "init", "-q")

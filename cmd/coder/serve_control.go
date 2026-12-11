@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	codergithub "github.com/threads3/coder/internal/github"
@@ -29,6 +30,90 @@ type serviceControl struct {
 	service   *t3.Service
 	launch    taskLaunchSettings
 	tokenFile string
+	// restoreOps is shared by pointer because the HTTP handler intentionally
+	// copies this small configuration struct into method values. Production
+	// shutdown waits on it before closing service stores or exiting; tests that
+	// construct the control plane directly may leave it nil because they never
+	// simulate process shutdown.
+	restoreOps *serviceRestoreTracker
+}
+
+// serviceRestoreTracker separates the destructive rollback lifecycle from the
+// HTTP server's fixed graceful-shutdown deadline. Closing the gate and then
+// waiting are separate operations so HTTP shutdown can proceed concurrently:
+// handlers already inside restore are counted to completion, while a handler
+// scheduled after the gate closes rejects before touching the workspace. This
+// avoids the Add/Wait race a bare WaitGroup would have when process shutdown
+// starts while a request goroutine has not reached the handler body yet.
+type serviceRestoreTracker struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	active  int
+	closing bool
+}
+
+func newServiceRestoreTracker() *serviceRestoreTracker {
+	tracker := &serviceRestoreTracker{}
+	tracker.cond = sync.NewCond(&tracker.mu)
+	return tracker
+}
+
+func (t *serviceRestoreTracker) begin() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closing {
+		return false
+	}
+	t.active++
+	return true
+}
+
+func (t *serviceRestoreTracker) done() {
+	t.mu.Lock()
+	t.active--
+	if t.active == 0 {
+		t.cond.Broadcast()
+	}
+	t.mu.Unlock()
+}
+
+func (t *serviceRestoreTracker) closeForShutdown() {
+	t.mu.Lock()
+	t.closing = true
+	t.mu.Unlock()
+}
+
+func (t *serviceRestoreTracker) wait() {
+	t.mu.Lock()
+	for t.active != 0 {
+		t.cond.Wait()
+	}
+	t.mu.Unlock()
+}
+
+func (c serviceControl) beginRestore() bool {
+	if c.restoreOps == nil {
+		return true
+	}
+	return c.restoreOps.begin()
+}
+
+func (c serviceControl) endRestore() {
+	if c.restoreOps != nil {
+		c.restoreOps.done()
+	}
+}
+
+func (c serviceControl) closeRestoresForShutdown() {
+	if c.restoreOps != nil {
+		c.restoreOps.closeForShutdown()
+	}
+}
+
+func (c serviceControl) waitRestores() {
+	if c.restoreOps != nil {
+		c.restoreOps.wait()
+	}
 }
 
 type serviceIntakeRequest struct {
@@ -151,6 +236,15 @@ func decodeServiceJSON(w http.ResponseWriter, r *http.Request, value any) bool {
 // the lock; a run admitted after that second check cannot execute until the
 // lock is released, so its execution is ordered after the completed rollback.
 func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
+	// Track every accepted restore request from entry, not merely the mutation
+	// critical section. Process shutdown may otherwise finish its fixed HTTP
+	// grace period while preflight or Git I/O is still in progress; serveCommand
+	// waits for this tracker before closing stores or exiting.
+	if !c.beginRestore() {
+		writeServiceError(w, http.StatusServiceUnavailable, errors.New("service is shutting down"))
+		return
+	}
+	defer c.endRestore()
 	if r.Method != http.MethodPost {
 		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("restore requires POST"))
 		return
