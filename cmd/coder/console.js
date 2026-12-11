@@ -13,6 +13,7 @@ const state = {
   transcriptTimer: 0,
   refreshing: false,
   detailRefreshSeq: 0,
+  detailRefreshInFlight: '',
   answeringApproval: false,
   reconcilingEffect: false,
   reconcileDrafts: new Map(),
@@ -279,6 +280,13 @@ async function refreshTranscript(detail) {
 async function refreshDetail(showErrors) {
   if (!state.selected) return;
   const taskID = state.selected;
+  if (state.detailRefreshInFlight === taskID) return;
+  // Generation tokens protect task switches, but they must not be driven by
+  // the periodic timer alone: a local service read slower than three seconds
+  // would otherwise be invalidated by the next poll before it can render.
+  // Single-flight only for the same task preserves slow responses while still
+  // letting a real selection change start the newly selected task immediately.
+  state.detailRefreshInFlight = taskID;
   const refreshSeq = ++state.detailRefreshSeq;
   try {
     const detail = await api('/coder/v1/tasks/' + encodeURIComponent(taskID));
@@ -306,6 +314,8 @@ async function refreshDetail(showErrors) {
     renderDetail();
   } catch (err) {
     if (showErrors && state.selected === taskID && refreshSeq === state.detailRefreshSeq) setMessage(err.message);
+  } finally {
+    if (state.detailRefreshInFlight === taskID) state.detailRefreshInFlight = '';
   }
 }
 
