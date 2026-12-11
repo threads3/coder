@@ -452,6 +452,61 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	waitServiceRun(t, api.Client(), api.URL, "control-token", intake.Thread, intake.RunID)
 	waitServiceRun(t, api.Client(), api.URL, "control-token", issueIntake.Thread, issueIntake.RunID)
 
+	// The console transcript does not use a private database or projection. Its
+	// only data source is this authenticated entries pagination contract, so the
+	// product integration test pins the exact shape the browser consumes: ordered
+	// immutable entries with parent links plus model-visible user/tool messages.
+	entriesPath := "/v1/threads/" + url.PathEscape(issueIntake.Thread) + "/entries?from=0&limit=80"
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+entriesPath, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("entries %d: %s", code, body)
+	}
+	var entriesPayload struct {
+		Entries []struct {
+			Seq    int64           `json:"seq"`
+			ID     string          `json:"id"`
+			Parent string          `json:"parent"`
+			Type   string          `json:"type"`
+			Data   json.RawMessage `json:"data"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(body, &entriesPayload); err != nil {
+		t.Fatal(err)
+	}
+	if len(entriesPayload.Entries) == 0 {
+		t.Fatal("completed intake exposed no durable entries")
+	}
+	seenUserPrompt, seenBashUse := false, false
+	for i, entry := range entriesPayload.Entries {
+		if entry.Seq != int64(i) || entry.ID == "" {
+			t.Fatalf("entries are not ordered contiguous records: %+v", entry)
+		}
+		if i > 0 && entry.Parent == "" {
+			t.Fatalf("entry %d lost its parent link: %+v", i, entry)
+		}
+		if entry.Type != "message" {
+			continue
+		}
+		var message struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				ToolName string `json:"tool_name"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(entry.Data, &message); err != nil {
+			t.Fatalf("message entry %d decode: %v", entry.Seq, err)
+		}
+		for _, block := range message.Content {
+			seenUserPrompt = seenUserPrompt || message.Role == "user" && strings.Contains(block.Text, "fix the fixture")
+			seenBashUse = seenBashUse || message.Role == "assistant" && block.Type == "tool_use" && block.ToolName == "bash"
+		}
+	}
+	if !seenUserPrompt || !seenBashUse {
+		t.Fatalf("transcript entries missing user prompt or bash tool use: %s", body)
+	}
+
 	taskDir, err := workspace.TaskDir(state, issueIntake.TaskID)
 	if err != nil {
 		t.Fatal(err)
@@ -1094,7 +1149,7 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	// recursively constructed approval answers plus background queue admission
 	// for both resume and reconcile. The executable halves of those contracts
 	// are covered by the service intake and reconcile integration tests.
-	for _, fragment := range []string{"function decisionAnswers", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList", "function renderOutcomeUnknown", "function queueReconcileVerdict", "function reconcileRequestBody", "bodyText", "effect_id", "write_id", "reconcileDrafts", "Effect happened", "Effect did not happen"} {
+	for _, fragment := range []string{"function decisionAnswers", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList", "function renderTranscript", "function activeTranscriptBranch", "/entries?from=", "transcriptTimer", "tool_use", "tool_result", "function renderOutcomeUnknown", "function queueReconcileVerdict", "function reconcileRequestBody", "bodyText", "effect_id", "write_id", "reconcileDrafts", "Effect happened", "Effect did not happen"} {
 		if !bytes.Contains(body, []byte(fragment)) {
 			t.Fatalf("console asset lost approval fragment %q", fragment)
 		}
