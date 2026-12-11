@@ -6,10 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
-var reopenFile = syscall.NewLazyDLL("kernel32.dll").NewProc("ReOpenFile")
+const (
+	// ReOpenFile takes the Win32 generic access constants. x/sys deliberately
+	// exposes the expanded file access bits rather than these two legacy masks,
+	// while FlushFileBuffers documents its requirement in terms of GENERIC_WRITE.
+	windowsGenericRead  = 0x80000000
+	windowsGenericWrite = 0x40000000
+)
+
+var reopenFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
 
 // syncRestoreArtifactDirectory proves directory-metadata durability on Windows.
 // The portable os.Root API opens directories read-only, but FlushFileBuffers
@@ -18,7 +27,7 @@ var reopenFile = syscall.NewLazyDLL("kernel32.dll").NewProc("ReOpenFile")
 // restore-artifacts symlink cannot redirect this operation after validation.
 func syncRestoreArtifactDirectory(dir *os.File) error {
 	err := dir.Sync()
-	if !errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
+	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		return err
 	}
 	writeable, reopenErr := reopenWindowsDirectoryForSync(dir)
@@ -44,16 +53,16 @@ func reopenWindowsDirectoryForSync(dir *os.File) (*os.File, error) {
 	}
 	handle, _, callErr := reopenFile.Call(
 		original,
-		uintptr(syscall.GENERIC_READ|syscall.GENERIC_WRITE),
-		uintptr(syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE),
-		uintptr(syscall.FILE_FLAG_BACKUP_SEMANTICS),
+		uintptr(windowsGenericRead|windowsGenericWrite),
+		uintptr(windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE),
+		uintptr(windows.FILE_FLAG_BACKUP_SEMANTICS),
 	)
-	if syscall.Handle(handle) == syscall.InvalidHandle {
+	if windows.Handle(handle) == windows.InvalidHandle {
 		return nil, fmt.Errorf("ReOpenFile: %w", callErr)
 	}
 	file := os.NewFile(handle, dir.Name())
 	if file == nil {
-		_ = syscall.Close(syscall.Handle(handle))
+		_ = windows.CloseHandle(windows.Handle(handle))
 		return nil, errors.New("ReOpenFile returned an invalid handle")
 	}
 	return file, nil
