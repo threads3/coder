@@ -190,7 +190,18 @@ func simpleServiceProvider(t *testing.T) *httptest.Server {
 			}
 			fmt.Fprintf(w, "data: %s\n\n", data)
 		}
-		if !toolSeen && !strings.Contains(prompt, "inspect sample.txt") {
+		if !toolSeen && strings.Contains(prompt, "WRITE_SAMPLE") {
+			arguments, err := json.Marshal(map[string]string{"path": "sample.txt", "content": "approved by console"})
+			if err != nil {
+				t.Errorf("marshal write arguments: %v", err)
+				return
+			}
+			chunk(map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{
+				"index": 0, "id": "write-sample", "type": "function",
+				"function": map[string]string{"name": "write_file", "arguments": string(arguments)},
+			}}}, nil)
+			chunk(map[string]any{}, "tool_calls")
+		} else if !toolSeen && !strings.Contains(prompt, "inspect sample.txt") {
 			command := "go test ./..."
 			if strings.Contains(prompt, "CUSTOM_EVIDENCE_THREAD") {
 				command = "go test -count=1 ./..."
@@ -442,9 +453,98 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	if !bytes.Equal(afterCustom, beforeCustom) || bytes.Contains(afterCustom, []byte(`go test -count=1`)) {
 		t.Fatalf("custom thread contaminated issue evidence before=%s after=%s", beforeCustom, afterCustom)
 	}
+
+	// Console approval buttons use the framework REST API directly, but the
+	// behavior they rely on is product-critical: admission must return a run id
+	// immediately and the service worker must durably write the answer and
+	// continue execution without depending on browser lifetime. Exercise that
+	// exact background contract here with a write_file approval.
+	approvalBody := map[string]any{
+		"repo": repo, "prompt": "WRITE_SAMPLE after approval", "model": "openai:coder-fixture", "approval_mode": "ask",
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", approvalBody)
+	if code != http.StatusCreated {
+		t.Fatalf("approval intake %d: %s", code, body)
+	}
+	var approvalIntake serviceIntakeResponse
+	if err := json.Unmarshal(body, &approvalIntake); err != nil {
+		t.Fatal(err)
+	}
+	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", approvalIntake.Thread, approvalIntake.RunID, "paused")
+	threadURL := api.URL + "/v1/threads/" + url.PathEscape(approvalIntake.Thread)
+	code, body = serviceControlRequest(t, api.Client(), "GET", threadURL, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("approval thread %d: %s", code, body)
+	}
+	var thread struct {
+		Status  string `json:"status"`
+		Pending []struct {
+			Key    string `json:"key"`
+			Prompt struct {
+				Tool    string   `json:"tool"`
+				Allowed []string `json:"allowed"`
+			} `json:"prompt"`
+		} `json:"pending"`
+	}
+	if err := json.Unmarshal(body, &thread); err != nil {
+		t.Fatal(err)
+	}
+	if thread.Status != "paused" || len(thread.Pending) != 1 || thread.Pending[0].Prompt.Tool != "write_file" {
+		t.Fatalf("approval thread projection %+v: %s", thread, body)
+	}
+	approvalKey := thread.Pending[0].Key
+	resumeBody := map[string]any{
+		"background": true,
+		"answers": map[string]any{
+			approvalKey: map[string]string{"type": "approve"},
+		},
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", threadURL+"/resume", "control-token", resumeBody)
+	if code != http.StatusAccepted {
+		t.Fatalf("background approval resume %d: %s", code, body)
+	}
+	var admitted struct {
+		Run string `json:"run"`
+	}
+	if err := json.Unmarshal(body, &admitted); err != nil || admitted.Run == "" {
+		t.Fatalf("background approval admission %s (%v)", body, err)
+	}
+	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", approvalIntake.Thread, admitted.Run, "done")
+	written, err := os.ReadFile(filepath.Join(approvalIntake.Workspace, "sample.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(written) != "approved by console" {
+		t.Fatalf("approved write_file content %q", written)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", threadURL, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("post-resume thread %d: %s", code, body)
+	}
+	thread = struct {
+		Status  string `json:"status"`
+		Pending []struct {
+			Key    string `json:"key"`
+			Prompt struct {
+				Tool    string   `json:"tool"`
+				Allowed []string `json:"allowed"`
+			} `json:"prompt"`
+		} `json:"pending"`
+	}{}
+	if err := json.Unmarshal(body, &thread); err != nil {
+		t.Fatal(err)
+	}
+	if thread.Status != "ready" || len(thread.Pending) != 0 {
+		t.Fatalf("post-resume thread projection %+v: %s", thread, body)
+	}
 }
 
 func waitServiceRun(t *testing.T, client *http.Client, baseURL, token, thread, runID string) {
+	t.Helper()
+	waitServiceRunStatus(t, client, baseURL, token, thread, runID, "done")
+}
+
+func waitServiceRunStatus(t *testing.T, client *http.Client, baseURL, token, thread, runID, wantStatus string) {
 	t.Helper()
 	runURL := baseURL + "/v1/threads/" + url.PathEscape(thread) + "/runs/" + runID
 	// The offline fixture executes a real `go test` inside each disposable
@@ -463,11 +563,11 @@ func waitServiceRun(t *testing.T, client *http.Client, baseURL, token, thread, r
 		if err := json.Unmarshal(body, &run); err != nil {
 			t.Fatal(err)
 		}
-		if run.Status == "done" {
+		if run.Status == wantStatus {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("run did not finish: %+v", run)
+			t.Fatalf("run did not reach %s: %+v", wantStatus, run)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -562,6 +662,15 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/console/console.js", "", nil)
 	if code != http.StatusOK || !bytes.Contains(body, []byte("coder-console-token")) {
 		t.Fatalf("console asset %d: %s", code, body)
+	}
+	// The approval UI is static presentation code, so this test cannot execute
+	// its browser event handlers here. Pin the durable contract it must use:
+	// one recursively constructed answer and background queue admission. The
+	// executable half of that contract is covered by the service intake test.
+	for _, fragment := range []string{"function decisionAnswers", "background: true", "addDecision('approve'", "addDecision('reject'"} {
+		if !bytes.Contains(body, []byte(fragment)) {
+			t.Fatalf("console asset lost approval fragment %q", fragment)
+		}
 	}
 	if code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks", "", nil); code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated task list %d: %s", code, body)

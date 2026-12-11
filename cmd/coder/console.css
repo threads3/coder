@@ -93,6 +93,22 @@ dd { margin: 0; overflow-wrap: anywhere; }
   margin: .5rem 0;
 }
 .pending .key { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .76rem; overflow-wrap: anywhere; }
+
+.approval-node {
+  border-left: 3px solid #eab308;
+  padding-left: .6rem;
+  margin: .55rem 0;
+}
+.approval-node .approval-node {
+  background: #fffdf4;
+  border-radius: 6px;
+  padding-top: .45rem;
+  padding-bottom: .45rem;
+}
+.approval-title { font-weight: 750; margin: .25rem 0; }
+.approval-actions { margin-top: .45rem; }
+.small { font-size: .8rem; }
+
 .output {
   max-height: 24rem;
   overflow: auto;

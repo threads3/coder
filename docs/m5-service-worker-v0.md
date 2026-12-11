@@ -15,7 +15,7 @@
 - 服务要求本地 operator bearer token；token 只写入 `operator-token` 文件，不打印到终端。
 - 支持显式动态注册：`POST /coder/v1/tasks/scan` 扫描启动后由 CLI 创建的任务并注册为 workspace agent，无需重启 service。
 - 支持显式任务 intake：`POST /coder/v1/tasks/intake` 输入绝对 repo 路径和 prompt/issue URL，创建 workspace、持久化与 CLI 相同的启动快照、动态注册 agent，并把首个 prompt 放入 durable SQL queue。
-- 新增 `/coder/console/` 单 operator Web 控制台 v0：任务列表/scan/intake、线程状态、只读审批视图和 patch/evidence artifact 查看全部通过认证 API 完成。
+- 新增 `/coder/console/` 单 operator Web 控制台 v0：任务列表/scan/intake、线程状态、逐项 approve/reject 审批和 patch/evidence artifact 查看全部通过认证 API 完成。
 
 ## 明确非目标
 
@@ -85,7 +85,7 @@ scan/intake 两个写端点和控制台读端点都与 `/v1` 使用同一个 ope
 - `GET /coder/v1/tasks/{id}`：返回单个任务元数据和 patch/evidence/artifact-error 摘要。
 - `GET /coder/v1/tasks/{id}/artifacts/{patch.diff,patch.json,evidence.json}`：只暴露三个明确 review artifact，不是通用文件 API。
 
-控制台 v0 不提供审批回答按钮：x/serve 的 resume 是请求同步语义，直接把长任务执行绑定到浏览器连接不符合后台 worker 产品边界。操作者仍通过 CLI/TUI 或后续专门的 durable resume 队列回答审批。线程状态来自 `GET /v1/threads/{id}` 的框架投影，因此 v0 显示的是 durable thread 的 ready/running/paused/outcome_unknown 状态，而不是伪造一个独立的任务状态机。
+控制台现在可以逐项回答 `approve`/`reject` 审批。按钮仍然只是调用认证后的框架接口 `POST /v1/threads/{id}/resume`，并始终使用 `background: true`：HTTP 请求只等待 durable queue admission 并返回 run id，真正写审批答案和继续 workflow 都由 service worker 执行。因此刷新或关闭浏览器不会把长任务执行绑定到请求生命周期；同一答案在 SQL queue 重试时由 threads3 的 durable resume 精确去重。控制台一次只构造一个叶子审批的答案；delegated task envelope 会展开嵌套审批，但不会用一次点击批量批准所有子调用。`edit`、`respond`、turn-limit checkpoint 和 outcome-unknown reconcile 仍明确留给 CLI/TUI 或后续专门界面，避免在 v0 中伪造复杂决策。线程状态来自 `GET /v1/threads/{id}` 的框架投影，因此显示的是 durable thread 的 ready/running/paused/outcome_unknown 状态，而不是独立的任务状态机。
 
 ## 线程和主体模型
 
@@ -118,6 +118,6 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 
 ## 后续切片建议
 
-1. 控制台二期：流式 transcript/SSE、run 取消、显式修订 prompt 和富 diff/evidence 视图，仍复用 REST/SSE 和 coder 控制 API。
+1. 控制台后续：流式 transcript/SSE、run 取消、显式修订 prompt、turn-limit/reconcile 操作和富 diff/evidence 视图，仍复用 REST/SSE 和 coder 控制 API。
 2. 多 worker 放置：在共享 queue 上增加 workspace-aware placement，而不是仅靠本地文件锁。
 3. TLS/OIDC 或多租户 principal 后再开放非 loopback listener。

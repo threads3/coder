@@ -8,6 +8,7 @@ const state = {
   selectedDetail: null,
   refreshTimer: 0,
   refreshing: false,
+  answeringApproval: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -195,6 +196,123 @@ function renderDetail() {
   renderArtifactSummary(detail.artifacts || {});
 }
 
+function approvalPrompt(value) {
+  // x/serve embeds durable prompt RawMessages as ordinary JSON objects. Only
+  // deep approval prompts have a tool plus either an allowed-decision list or
+  // a nested delegation map; turn-limit checkpoints and outcome-unknown
+  // effects intentionally do not acquire
+  // approve/reject controls merely because they are pending.
+  return value && typeof value === 'object' && typeof value.tool === 'string' &&
+    (Array.isArray(value.allowed) || (value.nested && typeof value.nested === 'object'));
+}
+
+function approvalPreview(request) {
+  // The full durable prompt for a delegated approval contains every nested
+  // child prompt. Rendering that object at the parent level would duplicate
+  // the child cards and make the dangerous part—the exact tool arguments—hard
+  // to find. Show the parent metadata and arguments once, then render nested
+  // approvals structurally below it.
+  const preview = {
+    tool: request.tool,
+    args: request.args,
+    description: request.description,
+    allowed: request.allowed,
+    agent: request.agent,
+  };
+  if (preview.args === undefined) delete preview.args;
+  if (!preview.description) delete preview.description;
+  if (!preview.agent) delete preview.agent;
+  return JSON.stringify(preview, null, 2);
+}
+
+function sortedKeys(object) {
+  return Object.keys(object || {}).sort();
+}
+
+function renderApprovalNode(container, key, request, path, threadID) {
+  const node = el('div', 'approval-node');
+  node.appendChild(el('div', 'key', key));
+  const title = request.tool + (request.agent ? ' · delegated to ' + request.agent : '');
+  node.appendChild(el('div', 'approval-title', title));
+  node.appendChild(el('pre', 'json-preview', approvalPreview(request)));
+
+  const nestedKeys = sortedKeys(request.nested);
+  if (nestedKeys.length) {
+    // A deep task approval is an envelope for approvals inside the child
+    // thread. Its durable answer is a map keyed by child await key, not an
+    // approve/reject decision for the envelope itself, so only leaf requests
+    // receive decision buttons.
+    node.appendChild(el('div', 'muted small', 'Delegated approval envelope; answer a concrete nested tool decision below.'));
+    for (const nestedKey of nestedKeys) {
+      renderApprovalNode(node, nestedKey, request.nested[nestedKey], path.concat([nestedKey]), threadID);
+    }
+  } else {
+    const actions = el('div', 'row approval-actions');
+    const allowed = Array.isArray(request.allowed) ? request.allowed : [];
+    const addDecision = (type, label, className) => {
+      if (!allowed.includes(type)) return;
+      const button = el('button', className, label);
+      button.type = 'button';
+      button.dataset.decision = type;
+      button.addEventListener('click', () => queueApprovalDecision(threadID, path, type));
+      actions.appendChild(button);
+    };
+    addDecision('approve', 'Approve', '');
+    addDecision('reject', 'Reject', 'danger');
+    if (!actions.childNodes.length) {
+      actions.appendChild(el('div', 'muted small', 'This approval requires a decision type the console does not edit yet; use the CLI/TUI.'));
+    }
+    node.appendChild(actions);
+  }
+  container.appendChild(node);
+}
+
+function decisionAnswers(path, type) {
+  // path starts at the await key present in the parent thread and then lists
+  // nested child await keys. Build the recursive answer shape from the leaf
+  // outward: parent -> child -> grandchild -> {type}. Supplying exactly one
+  // leaf is intentional; other nested approvals remain pending and can be
+  // reviewed independently rather than being mass-approved by one click.
+  let value = { type };
+  for (let i = path.length - 1; i >= 1; i--) {
+    const wrapper = {};
+    wrapper[path[i]] = value;
+    value = wrapper;
+  }
+  const answers = {};
+  answers[path[0]] = value;
+  return answers;
+}
+
+function setApprovalButtonsDisabled(disabled) {
+  for (const button of document.querySelectorAll('button[data-decision]')) {
+    button.disabled = disabled;
+  }
+}
+
+async function queueApprovalDecision(threadID, path, type) {
+  if (!threadID || state.answeringApproval) return;
+  state.answeringApproval = true;
+  setApprovalButtonsDisabled(true);
+  try {
+    const out = await api('/v1/threads/' + encodeURIComponent(threadID) + '/resume', {
+      method: 'POST',
+      body: { answers: decisionAnswers(path, type), background: true },
+    });
+    // Background mode is the important durability boundary: the HTTP response
+    // only acknowledges queue admission, while the service worker owns writing
+    // the answer and continuing the workflow. Refreshing or closing this tab
+    // therefore cannot strand execution halfway through the approval.
+    setMessage(type + ' queued in background run ' + (out.run || '(unknown)') + '; refresh will show the result', false);
+    await refreshDetail(false);
+  } catch (err) {
+    setMessage(err.message);
+  } finally {
+    state.answeringApproval = false;
+    setApprovalButtonsDisabled(false);
+  }
+}
+
 function renderPending(pending) {
   const box = $('pendingList');
   box.textContent = '';
@@ -202,11 +320,17 @@ function renderPending(pending) {
     box.appendChild(el('div', 'empty', 'No pending approvals.'));
     return;
   }
+  const detail = state.selectedDetail || {};
   for (const item of pending) {
     const card = el('div', 'pending');
-    card.appendChild(el('div', 'key', item.key || ''));
-    const preview = el('pre', 'json-preview', JSON.stringify(item.prompt || item.effect || item, null, 2));
-    card.appendChild(preview);
+    if (approvalPrompt(item.prompt)) {
+      renderApprovalNode(card, item.key || '', item.prompt, [item.key || ''], detail.thread_id || '');
+    } else {
+      card.appendChild(el('div', 'key', item.key || ''));
+      const preview = el('pre', 'json-preview', JSON.stringify(item.prompt || item.effect || item, null, 2));
+      card.appendChild(preview);
+      if (item.unknown) card.appendChild(el('div', 'muted small', 'Outcome-unknown effects must be reconciled explicitly; the console does not guess verdicts.'));
+    }
     box.appendChild(card);
   }
 }
