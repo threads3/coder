@@ -268,6 +268,26 @@ func TestControlPlaneServiceLeavesExecutionToWorker(t *testing.T) {
 			t.Fatalf("unauthenticated streaming rejection %s: code=%d", path, code)
 		}
 	}
+	// Direct resumes and outcome reconciliation are execution too: x/serve
+	// performs them in request context even when stream=false. Background
+	// resume admission is the only resume shape a split control plane may pass
+	// through to the framework handler.
+	code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/v1/threads/thread/resume", "control-token", map[string]any{"answers": map[string]any{}})
+	if code != http.StatusConflict || !strings.Contains(string(body), "independent coder worker") {
+		t.Fatalf("synchronous control-plane resume: code=%d body=%s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/v1/threads/thread/reconcile", "control-token", map[string]any{"key": "effect", "verdict": map[string]any{"applied": true}})
+	if code != http.StatusConflict || !strings.Contains(string(body), "reconcile") {
+		t.Fatalf("control-plane reconcile: code=%d body=%s", code, body)
+	}
+	code, _ = serviceControlRequest(t, api.Client(), "POST", api.URL+"/v1/threads/thread/resume", "control-token", map[string]any{"answers": map[string]any{}, "background": true})
+	if code != http.StatusNotFound {
+		// The thread deliberately does not exist. Reaching the framework's 404
+		// proves both that the body background flag admitted the request past the
+		// product guard and that the guard restored the JSON body for x/serve's
+		// own decoder instead of consuming it.
+		t.Fatalf("background resume admission code=%d, want framework thread-not-found 404", code)
+	}
 
 	prompt := "CONTROLPLANECASE_" + task.ID
 	runID, err := control.EnqueuePrompt(t.Context(), task.ID, task.Thread, prompt)

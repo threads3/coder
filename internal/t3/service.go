@@ -1,10 +1,13 @@
 package t3
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"net/http"
 	"sort"
@@ -664,21 +667,32 @@ func (s *Service) Handler() http.Handler {
 		return handler
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// x/serve stream=true execution is synchronous request-context work by
-		// design. That is appropriate for an embedded service but would punch a
-		// hole through coder's explicit split-plane mode: the control plane would
-		// still construct a coding agent and run shell tools merely because the
-		// caller chose streaming. Queue admission remains available in background
-		// mode, so reject only the non-distributable execution shape and keep all
-		// thread, approval, polling and cancellation operations intact.
-		if controlPlaneStreamingExecution(r) {
+		// Several x/serve operations are synchronous request-context work by
+		// design: streaming runs/resumes, non-background approval resumes, and
+		// outcome reconciliation. That is appropriate for an embedded service but
+		// would punch a hole through coder's explicit split-plane mode: the
+		// control plane would still construct a coding agent and run shell tools
+		// merely because the caller chose one of those compatibility shapes.
+		// Durable queue admission remains available for runs and background
+		// resumes, so reject only non-distributable execution and keep thread,
+		// approval projection, polling and cancellation operations intact.
+		if controlPlaneExecutionEndpoint(r) != "" {
+			// Authenticate before resume classification can inspect up to the
+			// bounded JSON body. Otherwise even a rejected request would give an
+			// unauthenticated caller a small memory/CPU amplification primitive.
 			if !validOperatorBearer(r, s.token) {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="coder"`)
 				http.Error(w, "missing or invalid operator bearer token", http.StatusUnauthorized)
 				return
 			}
-			http.Error(w, "control-plane service does not execute streaming runs; submit background work to independent coder worker processes", http.StatusConflict)
-			return
+			if controlPlaneDirectExecution(r) {
+				message := "control-plane service does not execute coding workflows in request context; submit background work to independent coder worker processes"
+				if controlPlaneExecutionEndpoint(r) == "reconcile" {
+					message = "control-plane service does not reconcile outcome-unknown effects because reconciliation continues execution in request context"
+				}
+				http.Error(w, message, http.StatusConflict)
+				return
+			}
 		}
 		handler.ServeHTTP(w, r)
 	})
@@ -690,14 +704,94 @@ func validOperatorBearer(r *http.Request, token string) bool {
 	return len(got) == len(expected) && subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
 }
 
-func controlPlaneStreamingExecution(r *http.Request) bool {
-	if r.Method != http.MethodPost || r.URL.Query().Get("stream") != "true" {
+func controlPlaneExecutionEndpoint(r *http.Request) string {
+	if r.Method != http.MethodPost {
+		return ""
+	}
+	// Match the same one-segment thread id shape as the framework ServeMux.
+	// EscapedPath is intentional: coder thread ids contain slashes encoded as
+	// %2F, while literal extra slashes are not valid run/resume/reconcile
+	// endpoints and must retain the framework's normal 404 rather than being
+	// rejected by this product guard.
+	rest, ok := strings.CutPrefix(r.URL.EscapedPath(), "/v1/threads/")
+	if !ok {
+		return ""
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || parts[0] == "" {
+		return ""
+	}
+	switch parts[1] {
+	case "runs", "resume", "reconcile":
+		return parts[1]
+	default:
+		return ""
+	}
+}
+
+func controlPlaneDirectExecution(r *http.Request) bool {
+	endpoint := controlPlaneExecutionEndpoint(r)
+	if endpoint == "" {
 		return false
 	}
-	if !strings.HasPrefix(r.URL.Path, "/v1/threads/") {
+	switch endpoint {
+	case "runs":
+		// Non-streaming runs are queued even when the caller waits for the
+		// result, so only the streaming request-context shape executes locally.
+		return r.URL.Query().Get("stream") == "true"
+	case "resume":
+		// x/serve has two resume shapes: background admission writes durable
+		// queue input, while the default compatibility shape synchronously calls
+		// Resume in the HTTP request. The latter is indistinguishable from worker
+		// execution at the security boundary because the coding workflow may run
+		// shell tools immediately after the answer is written. When background
+		// is set, stream=true is not an execution bypass either: x/serve rejects
+		// that mutually exclusive combination before invoking the agent.
+		return !resumeRequestsBackground(r)
+	case "reconcile":
+		// There is currently no distributed/background reconcile endpoint in
+		// x/serve. Rejecting it keeps outcome reconciliation explicitly with the
+		// worker-capable CLI/TUI path instead of letting the control plane adopt
+		// execution merely because an operator resolved a verdict.
+		return true
+	default:
 		return false
 	}
-	return strings.HasSuffix(r.URL.Path, "/runs") || strings.HasSuffix(r.URL.Path, "/resume")
+}
+
+const controlPlaneResumeBodyLimit = 4 << 20
+
+func resumeRequestsBackground(r *http.Request) bool {
+	if r.URL.Query().Get("background") == "true" {
+		return true
+	}
+	if r.Body == nil {
+		return false
+	}
+	// The body field is part of x/serve's public resume API (the console uses
+	// it), so a query-only product check would reject valid durable admissions.
+	// Inspect a bounded copy, then restore the exact bytes for the framework's
+	// own decoder. Bodies larger than x/serve's 4 MiB request limit cannot lead
+	// to execution even when passed through; treating them as non-background is
+	// fail-closed and avoids unbounded middleware memory use.
+	body, err := io.ReadAll(io.LimitReader(r.Body, controlPlaneResumeBodyLimit+1))
+	_ = r.Body.Close()
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if err != nil || len(body) > controlPlaneResumeBodyLimit {
+		return false
+	}
+	var request struct {
+		Background bool `json:"background"`
+	}
+	// Decode only the first JSON object, matching x/serve's decoder instead of
+	// inventing a stricter whole-body contract in this security guard. Trailing
+	// bytes remain the framework decoder's responsibility after the exact body
+	// is restored; they cannot turn a synchronous resume into a background one
+	// here because only the object x/serve actually interprets is inspected.
+	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&request); err != nil {
+		return false
+	}
+	return request.Background
 }
 
 // Close stops accepting queued work, cancels active runs through x/serve, then
