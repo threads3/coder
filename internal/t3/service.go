@@ -609,6 +609,9 @@ func (s *Service) InputReady(ctx context.Context, thread string) (bool, error) {
 	if len(state.effects) != 0 {
 		return false, nil
 	}
+	if state.empty {
+		return true, nil
+	}
 	for key := range state.awaits {
 		if strings.HasPrefix(key, "agent/input/") {
 			return true, nil
