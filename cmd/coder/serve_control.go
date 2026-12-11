@@ -58,6 +58,17 @@ type serviceScanResponse struct {
 	Warnings   []string `json:"warnings,omitempty"`
 }
 
+type serviceReviseRequest struct {
+	Prompt string `json:"prompt"`
+}
+
+type serviceReviseResponse struct {
+	TaskID string `json:"task_id"`
+	Thread string `json:"thread"`
+	RunID  string `json:"run_id"`
+	Status string `json:"status"`
+}
+
 // handler installs the control plane under /coder/ and leaves every other
 // path to the framework service. The product endpoints share the same bearer
 // credential as x/serve but authenticate independently because the outer mux
@@ -67,6 +78,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	c.installConsole(mux, token)
 	mux.Handle("POST /coder/v1/tasks/intake", operatorAuth(token, http.HandlerFunc(c.intake)))
 	mux.Handle("POST /coder/v1/tasks/scan", operatorAuth(token, http.HandlerFunc(c.scan)))
+	mux.Handle("POST /coder/v1/tasks/{id}/revise", operatorAuth(token, http.HandlerFunc(c.revise)))
 	mux.Handle("/", framework)
 	return mux
 }
@@ -112,6 +124,63 @@ func decodeServiceJSON(w http.ResponseWriter, r *http.Request, value any) bool {
 		return false
 	}
 	return true
+}
+
+// revise admits one explicit operator revision into an existing service task.
+// The endpoint is product-level rather than a thin proxy for POST /v1/runs
+// because coder owns two safety decisions here: revision text must be wrapped
+// so pasted review feedback remains untrusted data, and a thread paused for an
+// approval or interrupted mid-invocation must not silently accumulate a new
+// instruction as a failed background run. The input-boundary check is still
+// non-reserving by design; the durable queue remains authoritative if state
+// races after admission.
+func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("revise requires POST"))
+		return
+	}
+	var request serviceReviseRequest
+	if !decodeServiceJSON(w, r, &request) {
+		return
+	}
+	prompt := request.Prompt
+	if strings.TrimSpace(prompt) == "" {
+		writeServiceError(w, http.StatusBadRequest, errors.New("prompt is required"))
+		return
+	}
+	id := r.PathValue("id")
+	item, err := workspace.Open(r.Context(), c.state, id)
+	if err != nil {
+		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+		return
+	}
+	if item.Thread == "" {
+		writeServiceError(w, http.StatusConflict, errors.New("task does not have a service thread"))
+		return
+	}
+	if !c.service.WorkspaceRegistered(id) {
+		writeServiceError(w, http.StatusConflict, errors.New("task workspace is not registered; run scan first"))
+		return
+	}
+	ready, err := c.service.InputReady(r.Context(), item.Thread)
+	if errors.Is(err, t3.ErrServiceThreadNotFound) {
+		writeServiceError(w, http.StatusConflict, err)
+		return
+	}
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("inspect thread input boundary: %w", err))
+		return
+	}
+	if !ready {
+		writeServiceError(w, http.StatusConflict, errors.New("task thread is not at an input boundary"))
+		return
+	}
+	runID, err := c.service.EnqueuePrompt(r.Context(), id, item.Thread, revisionPrompt(prompt))
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("queue revision run: %w", err))
+		return
+	}
+	writeServiceJSON(w, http.StatusAccepted, serviceReviseResponse{TaskID: id, Thread: item.Thread, RunID: runID, Status: "queued"})
 }
 
 // scan is the explicit dynamic-registration boundary for tasks created by a

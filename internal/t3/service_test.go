@@ -22,6 +22,37 @@ import (
 	"github.com/threads3/threads3/schema"
 )
 
+// TestServiceInputReadyEmptyThread reproduces the service-console boundary for
+// a thread created by opening and immediately quitting the terminal UI. The
+// framework projects such a log as ready because no invocation has ever been
+// interrupted; the absence of an input await means only that the first input
+// has not started yet, not that the thread is busy.
+func TestServiceInputReadyEmptyThread(t *testing.T) {
+	store, err := OpenServiceStore(filepath.Join(t.TempDir(), "sessions", "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, Workers: 1, Token: "test-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	thread := ServiceThreadID("task-empty")
+	h, err := store.Threads.Create(t.Context(), log.Header{ID: thread, Meta: map[string]string{
+		"agent": "task-empty", "thread": thread, "workdir": t.TempDir(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := service.InputReady(t.Context(), thread)
+	if err != nil || !ready {
+		t.Fatalf("empty thread input readiness = %v, err=%v", ready, err)
+	}
+}
+
 // TestServiceRunUsesSharedSQLStoreAndWorkspaceLock exercises the product
 // boundary end to end without a provider: REST thread creation, metadata
 // binding, queued execution, workspace locking and SQL persistence must all

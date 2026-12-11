@@ -69,9 +69,16 @@
       <div id="detailEmpty" class="empty">Select a task.</div>
       <div id="detailContent" class="hidden">
         <dl id="detailMeta"></dl>
-        <h3>Pending approvals</h3>
-        <p class="muted small">Approve or reject one reviewed tool call at a time. Decisions are queued as durable background resumes; edit/respond decisions still use the CLI/TUI.</p>
+        <h3>Pending decisions</h3>
+        <p class="muted small">Approve or reject one reviewed tool call at a time, or continue/stop a turn-limit checkpoint. Decisions are queued as durable background resumes; edit/respond decisions still use the CLI/TUI.</p>
         <div id="pendingList"></div>
+        <h3>Revise task</h3>
+        <p class="muted small">Enter an explicit operator instruction. It is wrapped as a revision prompt by the service and queued only when the thread is at an input boundary; GitHub feedback pasted here remains untrusted data.</p>
+        <form id="revisionForm">
+          <label>Revision instruction <textarea id="revisionPrompt" rows="3" placeholder="What should the agent change next?"></textarea></label>
+          <button id="revisionSubmit" type="submit">Queue revision</button>
+          <div id="revisionHint" class="muted small"></div>
+        </form>
         <h3>Artifacts</h3>
         <div id="artifactSummary"></div>
         <div class="row">

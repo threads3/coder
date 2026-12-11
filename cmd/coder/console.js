@@ -9,6 +9,7 @@ const state = {
   refreshTimer: 0,
   refreshing: false,
   answeringApproval: false,
+  queueingRevision: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -136,16 +137,26 @@ function renderTasks(warnings) {
     tr.append(id, status, issue, registered);
     rows.appendChild(tr);
   }
+  // Periodic task refreshes may be the first place a ready/running transition
+  // is observed while the detail pane is already open. Keep the revision
+  // submit state tied to that fresh projection instead of waiting for a
+  // separate detail reload.
+  updateRevisionControls();
 }
 
 async function selectTask(id) {
+  const selectionChanged = state.selected !== id;
   state.selected = id;
   // Selection is a navigation boundary. Drop the previous detail model and
   // artifact contents before loading the next task; otherwise a slow or
   // failed detail request would leave artifact controls bound to the prior
-  // task visibly underneath the new selection.
+  // task visibly underneath the new selection. The unsubmitted revision draft
+  // is different: it is operator input rather than stale task data, so only a
+  // real task switch may discard it. Reopening the already selected task is a
+  // refresh of the same detail view and must not erase the draft.
   state.selectedDetail = null;
   $('artifactView').textContent = '';
+  if (selectionChanged) $('revisionPrompt').value = '';
   renderDetail();
   renderTasks([]);
   await refreshDetail(true);
@@ -194,6 +205,7 @@ function renderDetail() {
 
   renderPending(thread.pending || []);
   renderArtifactSummary(detail.artifacts || {});
+  updateRevisionControls();
 }
 
 function approvalPrompt(value) {
@@ -290,20 +302,20 @@ function setApprovalButtonsDisabled(disabled) {
   }
 }
 
-async function queueApprovalDecision(threadID, path, type) {
+async function queueResumeAnswers(threadID, answers, label) {
   if (!threadID || state.answeringApproval) return;
   state.answeringApproval = true;
   setApprovalButtonsDisabled(true);
   try {
     const out = await api('/v1/threads/' + encodeURIComponent(threadID) + '/resume', {
       method: 'POST',
-      body: { answers: decisionAnswers(path, type), background: true },
+      body: { answers, background: true },
     });
     // Background mode is the important durability boundary: the HTTP response
     // only acknowledges queue admission, while the service worker owns writing
     // the answer and continuing the workflow. Refreshing or closing this tab
-    // therefore cannot strand execution halfway through the approval.
-    setMessage(type + ' queued in background run ' + (out.run || '(unknown)') + '; refresh will show the result', false);
+    // therefore cannot strand execution halfway through the decision.
+    setMessage(label + ' queued in background run ' + (out.run || '(unknown)') + '; refresh will show the result', false);
     await refreshDetail(false);
   } catch (err) {
     setMessage(err.message);
@@ -311,6 +323,19 @@ async function queueApprovalDecision(threadID, path, type) {
     state.answeringApproval = false;
     setApprovalButtonsDisabled(false);
   }
+}
+
+async function queueApprovalDecision(threadID, path, type) {
+  await queueResumeAnswers(threadID, decisionAnswers(path, type), type);
+}
+
+async function queueTurnLimitDecision(threadID, key, again) {
+  const answers = {};
+  answers[key] = again;
+  // true deliberately buys exactly one fresh bounded turn block, while false
+  // abandons only the current input and returns the thread to its next input
+  // boundary. Neither choice weakens tool approval policy for those turns.
+  await queueResumeAnswers(threadID, answers, again ? 'turn continuation' : 'input stop');
 }
 
 function renderPending(pending) {
@@ -325,6 +350,22 @@ function renderPending(pending) {
     const card = el('div', 'pending');
     if (approvalPrompt(item.prompt)) {
       renderApprovalNode(card, item.key || '', item.prompt, [item.key || ''], detail.thread_id || '');
+    } else if ((item.key || '').startsWith('agent/turn-limit/')) {
+      card.appendChild(el('div', 'key', item.key));
+      const maxTurns = item.prompt && item.prompt.max_turns ? item.prompt.max_turns : 'the configured';
+      card.appendChild(el('div', 'approval-title', 'Turn limit checkpoint'));
+      card.appendChild(el('div', 'muted small', 'The current input exhausted ' + maxTurns + ' model turns. Continue buys one fresh bounded block; stop abandons only this input.'));
+      const actions = el('div', 'row approval-actions');
+      const cont = el('button', '', 'Continue turns');
+      cont.type = 'button';
+      cont.dataset.decision = 'continue';
+      cont.addEventListener('click', () => queueTurnLimitDecision(detail.thread_id || '', item.key, true));
+      const stop = el('button', 'danger', 'Stop input');
+      stop.type = 'button';
+      stop.dataset.decision = 'stop';
+      stop.addEventListener('click', () => queueTurnLimitDecision(detail.thread_id || '', item.key, false));
+      actions.append(cont, stop);
+      card.appendChild(actions);
     } else {
       card.appendChild(el('div', 'key', item.key || ''));
       const preview = el('pre', 'json-preview', JSON.stringify(item.prompt || item.effect || item, null, 2));
@@ -425,6 +466,54 @@ async function submitIntake(event) {
   }
 }
 
+function updateRevisionControls() {
+  const detail = state.selectedDetail || {};
+  const thread = detail.task_id ? (state.statuses.get(detail.task_id) || {}) : {};
+  const ready = thread.status === 'ready';
+  const submit = $('revisionSubmit');
+  submit.disabled = !ready || state.queueingRevision;
+  const hint = $('revisionHint');
+  if (!detail.task_id) hint.textContent = '';
+  else if (ready) hint.textContent = 'Thread is ready for an explicit revision.';
+  else hint.textContent = 'Revision is disabled while the thread is ' + (thread.status || 'unknown') + '; finish or answer pending work first.';
+}
+
+async function submitRevision(event) {
+  event.preventDefault();
+  const detail = state.selectedDetail;
+  if (!detail || state.queueingRevision) return;
+  const prompt = $('revisionPrompt').value;
+  if (!prompt.trim()) {
+    setMessage('revision instruction is required');
+    return;
+  }
+  const thread = state.statuses.get(detail.task_id) || {};
+  if (thread.status !== 'ready') {
+    setMessage('task thread is not at an input boundary');
+    return;
+  }
+  state.queueingRevision = true;
+  updateRevisionControls();
+  try {
+    const out = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/revise', {
+      method: 'POST',
+      body: { prompt },
+    });
+    // The product endpoint wraps the operator text in coder's revision prompt
+    // before queueing. Keeping that wrapping server-side prevents pasted PR or
+    // issue feedback from gaining operator authority merely because it was
+    // submitted from the console.
+    $('revisionPrompt').value = '';
+    setMessage('revision queued in background run ' + (out.run_id || '(unknown)'), false);
+    await refreshDetail(false);
+  } catch (err) {
+    setMessage(err.message);
+  } finally {
+    state.queueingRevision = false;
+    updateRevisionControls();
+  }
+}
+
 function saveToken() {
   state.token = $('tokenInput').value.trim();
   if (state.token) sessionStorage.setItem('coder-console-token', state.token);
@@ -451,6 +540,7 @@ function install() {
   $('refreshButton').addEventListener('click', refreshTasks);
   $('scanButton').addEventListener('click', scanTasks);
   $('intakeForm').addEventListener('submit', submitIntake);
+  $('revisionForm').addEventListener('submit', submitRevision);
   $('loadPatchButton').addEventListener('click', () => loadArtifact('patch.diff'));
   $('loadPatchMetaButton').addEventListener('click', () => loadArtifact('patch.json'));
   $('loadEvidenceButton').addEventListener('click', () => loadArtifact('evidence.json'));

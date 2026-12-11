@@ -29,9 +29,18 @@ func (s *session) Interactive(ctx context.Context, thread string) error {
 
 func (s *session) interactiveModel(ctx context.Context, thread string) (tea.Model, error) {
 	if thread != "" {
-		// A task already has a thread ID, but the TUI needs a log to check approval-mode compatibility.
+		// A task already has a thread ID, but the TUI needs a log to check
+		// approval-mode compatibility. The metadata agent must be the same
+		// durable workspace identity used when that thread is later exported
+		// through a service: x/serve routes existing threads by this value, so
+		// hard-coding the terminal default would make task threads unreachable
+		// by their registered task agent after the TUI created the empty log.
+		agentName := s.cfg.AgentName
+		if agentName == "" {
+			agentName = "coder"
+		}
 		h, err := s.a.Env.Store.Create(ctx, log.Header{ID: thread, Meta: map[string]string{
-			"agent": "coder", "thread": thread, "workdir": s.a.Env.Workdir,
+			"agent": agentName, "thread": thread, "workdir": s.a.Env.Workdir,
 		}})
 		switch {
 		case err == nil:

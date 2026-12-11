@@ -9,6 +9,10 @@ import (
 type threadState struct {
 	awaits  map[string]log.AwaitData
 	effects map[string]bool
+	// empty distinguishes a never-started thread from an interrupted
+	// invocation. Both can lack an input await, but only the interrupted
+	// invocation must be recovered before new operator input is admitted.
+	empty bool
 }
 
 func readThread(ctx context.Context, store log.Store, thread string) (threadState, error) {
@@ -26,6 +30,7 @@ func readThread(ctx context.Context, store log.Store, thread string) (threadStat
 	if err != nil {
 		return state, err
 	}
+	state.empty = len(path) == 0
 	for _, e := range path {
 		switch e.Type {
 		case log.Await.Name():
