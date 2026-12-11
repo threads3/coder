@@ -573,6 +573,67 @@ func TestReadServiceTranscriptHonorsArtifactCursors(t *testing.T) {
 	}
 }
 
+func TestReadServiceTranscriptResultOnlyEditKeepsExecutionIdentity(t *testing.T) {
+	store := log.NewMemory()
+	root := "local/operator/task-result-only-edit"
+	write := func(messages ...schema.Message) {
+		t.Helper()
+		h, err := store.Open(t.Context(), root, log.ReadWrite)
+		if errors.Is(err, log.ErrNotFound) {
+			h, err = store.Create(t.Context(), log.Header{ID: root})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := make([]log.Entry, 0, len(messages))
+		for _, message := range messages {
+			entry, err := log.Message.New(message)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries = append(entries, entry)
+		}
+		if _, err := h.Append(t.Context(), entries...); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	use := schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{{
+		Type: schema.BlockToolUse, ToolCallID: "edit-tests", ToolName: "bash", Input: json.RawMessage(`{"command":"echo before"}`),
+	}}}
+	write(use)
+	first, err := ReadServiceTranscript(t.Context(), store, root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Calls) != 1 || len(first.Calls[0].Input) == 0 {
+		t.Fatalf("initial transcript %#v", first)
+	}
+
+	// The original non-test input is not a pending test command, so the artifact's
+	// cross-invocation join table cannot help this result. Production provenance
+	// must stand on its own when the artifact cursor starts at the later result.
+	edited := json.RawMessage(`{"command":"go test -run TestOne ./..."}`)
+	result := schema.Message{Role: schema.RoleUser, Content: []schema.Block{{
+		Type: schema.BlockToolResult, ToolCallID: "edit-tests", ToolName: "bash", Input: edited,
+		Content: []schema.Block{{Type: schema.BlockText, Text: "ok\n[exit code: 0]"}},
+	}}}
+	write(result)
+	second, err := ReadServiceTranscript(t.Context(), store, root, first.Cursors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Calls) != 1 {
+		t.Fatalf("result-only transcript %#v", second.Calls)
+	}
+	call := second.Calls[0]
+	if call.Name != "bash" || string(call.EffectiveInput) != string(edited) {
+		t.Fatalf("result-only edit lost execution identity %#v", call)
+	}
+}
+
 func TestControlPlaneDirectExecutionClassification(t *testing.T) {
 	tests := []struct {
 		name   string

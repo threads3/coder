@@ -164,13 +164,23 @@ const (
 // often depends on details that are not present in the compact JSONL events,
 // such as the exact shell command and its numeric exit status.
 type ToolCall struct {
-	ID         string          `json:"id"`
-	Name       string          `json:"name"`
-	Input      json.RawMessage `json:"input,omitempty"`
-	IsError    bool            `json:"is_error"`
-	OutputText string          `json:"output_text,omitempty"`
-	SubtaskID  string          `json:"subtask_id,omitempty"`
-	Agent      string          `json:"agent,omitempty"`
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input,omitempty"`
+	// EffectiveInput is the post-approval input that reached the tool execution
+	// boundary. It is empty for ordinary unedited calls and for threads written
+	// before threads3 recorded execution provenance; evidence consumers then use
+	// Input as the best available legacy spelling.
+	EffectiveInput json.RawMessage `json:"effective_input,omitempty"`
+	// ResultSource is the synthetic-source marker on the durable tool_result.
+	// A non-empty value means middleware produced the result without running the
+	// tool (for example an operator respond decision), so it is not execution
+	// evidence even when its text looks like shell output.
+	ResultSource string `json:"result_source,omitempty"`
+	IsError      bool   `json:"is_error"`
+	OutputText   string `json:"output_text,omitempty"`
+	SubtaskID    string `json:"subtask_id,omitempty"`
+	Agent        string `json:"agent,omitempty"`
 }
 
 type Result struct {
@@ -520,8 +530,19 @@ func (t *transcript) observe(ev agent.Event) {
 				i = unmatched[len(unmatched)-1]
 				t.byID[key(b.ToolCallID)] = unmatched[:len(unmatched)-1]
 			}
+			if b.ToolName != "" {
+				// Result blocks written by threads3 carry the executing tool's name as
+				// well as its call ID. Preserve it for result-only reconstruction: an
+				// artifact cursor can legitimately start after the original tool_use
+				// when approval recovery commits in a later invocation.
+				t.calls[i].Name = b.ToolName
+			}
 			t.calls[i].IsError = b.IsError
 			t.calls[i].OutputText = schema.Text(b.Content)
+			t.calls[i].ResultSource = b.Source
+			if len(b.Input) != 0 {
+				t.calls[i].EffectiveInput = append(json.RawMessage(nil), b.Input...)
+			}
 		}
 	}
 }

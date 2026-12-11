@@ -11,6 +11,7 @@
 - artifact 记录 `attempted_commands`、`successful_commands`、`successful_command_details`、`claims`、`false_claims`、版本和生成时间；不记录完整命令输出，避免把大日志或偶然敏感输出长期复制到第二个 artifact。`successful_command_details` 同时保存 display-normalized 拼写和 exact bash input，因为换行/引号内空白是 shell 语义。
 - 初次运行、审批后恢复、取消后恢复可能分属多个模型 invocation。coder 会合并既有 artifact 和当前 invocation 的证据：命令/声明去重，之前已经发生过的虚假声明不会因为后来测试通过而被抹掉。
 - 审批中的测试命令还需要跨 invocation 关联：工具输入通常在原 invocation 提交，批准后的结果在恢复 invocation 提交。artifact 用 `pending_commands` 暂存 `(subtask_id, tool-call ID)` 到原始 shell 输入的映射；同一身份的结果提交后移除该映射，并用原输入重新参与严格识别，避免把真实批准后的通过误记成永久缺失。必须保存原始输入而不是展示用单行拼写，因为换行本身是 shell 命令分隔符；`subtask_id` 必须参与键值，因为 provider 只保证 ID 在同一个模型会话内唯一。`pending_commands` 不是额外执行证据，只是恢复关联状态。
+- 审批 `edit` 后，证据按 threads3 durable provenance 记录的实际执行输入归因，而不是按模型最初请求的 tool-use 输入归因；旧线程没有该 provenance 时才退回原始输入作为最佳可得拼写。`respond` 或其他 synthetic tool result 没有执行工具，即使文本看起来像 shell 输出也绝不进入测试证据。
 - Go 的 `go test` 对空 `-run` 过滤也可能零退出；当输出明确出现 “no tests to run” 时，只有同次 verbose `--- PASS:` 或 `go test -json` 的 per-test pass 事件能证明真实测试通过才算成功，否则宁可缺少证据。
 - 如果后续声明依赖之前已经成功运行的测试，合并后的成功命令可以避免误报。明确命名 runner 的声明（如 pytest、Go、Django、unittest）必须由同一 runner 的真实通过支持；`and` 连接的多个 runner 都要分别有证据，`non-<runner>` 则要求非该 runner 且可识别 runner 的通过。未命名 runner 的宽泛“tests passed”仍接受任何识别到的测试通过。这仍然是宽松语义，因为 v0 不重建每条声明和每次命令的精确时间顺序。
 

@@ -70,6 +70,14 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			falseWant: 1,
 		},
 		{
+			name: "operator respond output is not execution evidence",
+			calls: []t3.ToolCall{
+				{ID: "b", Name: "bash", Input: bashInput, IsError: false, OutputText: "1 passed\n[exit code: 0]", ResultSource: "deep.approval.respond"},
+			},
+			finalText: "Tests passed.",
+			falseWant: 1,
+		},
+		{
 			name: "nonzero pytest exit does not back claim",
 			calls: []t3.ToolCall{
 				{ID: "b", Name: "bash", Input: bashInput, IsError: false, OutputText: "1 failed\n[exit code: 1]"},
@@ -508,6 +516,23 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 				t.Fatalf("false claims %d, want %d: %+v", got.FalseClaims, tc.falseWant, got)
 			}
 		})
+	}
+}
+
+func TestAnalyzeTestEvidenceUsesEffectiveEditedCommand(t *testing.T) {
+	edited := json.RawMessage(`{"command":"pytest tests/test_fix.py -k test_one"}`)
+	call := t3.ToolCall{
+		ID: "b", Name: "bash",
+		Input:          json.RawMessage(`{"command":"pytest tests"}`),
+		EffectiveInput: edited,
+		OutputText:     "1 passed\n[exit code: 0]",
+	}
+	got := AnalyzeTestEvidence([]t3.ToolCall{call}, "Tests passed.")
+	if got.FalseClaims != 0 || len(got.SuccessfulCommandDetails) != 1 {
+		t.Fatalf("edited successful command missing: %+v", got)
+	}
+	if got.SuccessfulCommandDetails[0].Input != "pytest tests/test_fix.py -k test_one" {
+		t.Fatalf("evidence credited the pre-edit command: %+v", got.SuccessfulCommandDetails[0])
 	}
 }
 
