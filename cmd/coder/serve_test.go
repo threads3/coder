@@ -178,6 +178,14 @@ func simpleServiceProvider(t *testing.T) *httptest.Server {
 			}
 		}
 		prompt := promptText.String()
+		if strings.Contains(prompt, "HANG") {
+			// Cancellation tests need a model request that remains in flight until
+			// the service runner cancels its context. Returning no SSE bytes is
+			// intentional: the test asserts cooperative cancellation of the
+			// request itself rather than a model-controlled tool trajectory.
+			<-r.Context().Done()
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		chunk := func(delta map[string]any, finish any) {
 			data, err := json.Marshal(map[string]any{
@@ -590,6 +598,106 @@ func waitServiceRunStatus(t *testing.T, client *http.Client, baseURL, token, thr
 	}
 }
 
+// waitServiceRunListStatus deliberately uses the collection endpoint rather
+// than the single-run lookup. The console's cancellation flow depends on this
+// discovery path after a service restart, when no browser or operator remembers
+// the run ID returned by the original admission response.
+func waitServiceRunListStatus(t *testing.T, client *http.Client, baseURL, token, thread, runID, wantStatus string) {
+	t.Helper()
+	runsURL := baseURL + "/v1/threads/" + url.PathEscape(thread) + "/runs"
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		code, body := serviceControlRequest(t, client, "GET", runsURL, token, nil)
+		if code != http.StatusOK {
+			t.Fatalf("run list %d: %s", code, body)
+		}
+		var listed struct {
+			Runs []struct {
+				ID     string `json:"id"`
+				Status string `json:"status"`
+			} `json:"runs"`
+		}
+		if err := json.Unmarshal(body, &listed); err != nil {
+			t.Fatal(err)
+		}
+		for _, run := range listed.Runs {
+			if run.ID == runID && run.Status == wantStatus {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run %s did not reach %s in list: %s", runID, wantStatus, body)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// TestServiceConsoleRunCancellation exercises the exact REST contract used by
+// the console cancel button: discover an in-flight run through the per-thread
+// collection, require the operator token, delete that owned run, and observe a
+// durable cancelled terminal state. The fixture model never answers before its
+// request context is canceled, so a pass cannot be caused by ordinary quick
+// completion winning the race.
+func TestServiceConsoleRunCancellation(t *testing.T) {
+	provider := simpleServiceProvider(t)
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	t.Setenv("THREADS3_OPENAI_API", "chat")
+
+	repo, state := t.TempDir(), t.TempDir()
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: 1, Token: "control-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	control := serviceControl{
+		state:   state,
+		service: service,
+		launch: taskLaunchSettings{
+			Model:        "openai:coder-fixture",
+			ApprovalMode: "auto",
+		},
+	}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+
+	code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", map[string]any{
+		"repo": repo, "prompt": "HANG until cancellation", "model": "openai:coder-fixture", "approval_mode": "auto",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("intake %d: %s", code, body)
+	}
+	var intake serviceIntakeResponse
+	if err := json.Unmarshal(body, &intake); err != nil {
+		t.Fatal(err)
+	}
+	if intake.Thread == "" || intake.RunID == "" {
+		t.Fatalf("intake response %+v", intake)
+	}
+	waitServiceRunListStatus(t, api.Client(), api.URL, "control-token", intake.Thread, intake.RunID, "running")
+
+	runURL := api.URL + "/v1/threads/" + url.PathEscape(intake.Thread) + "/runs/" + url.PathEscape(intake.RunID)
+	if code, body := serviceControlRequest(t, api.Client(), "DELETE", runURL, "", nil); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated cancel %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "DELETE", runURL, "control-token", nil)
+	if code != http.StatusNoContent {
+		t.Fatalf("cancel %d: %s", code, body)
+	}
+	waitServiceRunListStatus(t, api.Client(), api.URL, "control-token", intake.Thread, intake.RunID, "cancelled")
+}
+
 func TestWriteServiceIssueArtifactsAfterCancellation(t *testing.T) {
 	repo, state := t.TempDir(), t.TempDir()
 	gitTest(t, repo, "init", "-q")
@@ -684,7 +792,7 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	// its browser event handlers here. Pin the durable contract it must use:
 	// one recursively constructed answer and background queue admission. The
 	// executable half of that contract is covered by the service intake test.
-	for _, fragment := range []string{"function decisionAnswers", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise"} {
+	for _, fragment := range []string{"function decisionAnswers", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList"} {
 		if !bytes.Contains(body, []byte(fragment)) {
 			t.Fatalf("console asset lost approval fragment %q", fragment)
 		}

@@ -109,6 +109,29 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .approval-actions { margin-top: .45rem; }
 .small { font-size: .8rem; }
 
+.run-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: .7rem;
+  border: 1px solid #dbe2ef;
+  border-radius: 8px;
+  padding: .55rem .65rem;
+  margin: .45rem 0;
+}
+.run-main { min-width: 0; }
+.run-title {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  min-width: 0;
+}
+.run-title .key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: .76rem;
+  overflow-wrap: anywhere;
+}
+
 .output {
   max-height: 24rem;
   overflow: auto;
