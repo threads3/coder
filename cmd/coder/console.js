@@ -21,6 +21,14 @@ const state = {
   pendingRenderKey: '',
   queueingRevision: false,
   restoringCheckpoint: false,
+  // Artifact loads are asynchronous and task switches can race them. The
+  // sequence invalidates stale responses, while openArtifact records only the
+  // artifact whose bytes are currently rendered so destructive actions such as
+  // restore can refresh exactly that view instead of leaving old diff content
+  // on screen.
+  artifactSeq: 0,
+  openArtifact: '',
+  openArtifactTask: '',
 };
 
 const $ = (id) => document.getElementById(id);
@@ -169,6 +177,9 @@ async function selectTask(id) {
   // real task switch may discard it. Reopening the already selected task is a
   // refresh of the same detail view and must not erase the draft.
   state.selectedDetail = null;
+  state.artifactSeq++;
+  state.openArtifact = '';
+  state.openArtifactTask = '';
   $('artifactView').textContent = '';
   if (selectionChanged) {
     $('revisionPrompt').value = '';
@@ -1213,11 +1224,19 @@ function renderArtifact(name, text, truncated) {
 async function loadArtifact(name) {
   const detail = state.selectedDetail;
   if (!detail) return;
+  const taskID = detail.task_id;
+  const requestSeq = ++state.artifactSeq;
+  // Treat an in-flight load as the console's current artifact immediately. If
+  // restore starts while the request is still outstanding, restore can then
+  // invalidate and reload it instead of letting a pre-rollback response arrive
+  // afterward and remain on screen.
+  state.openArtifact = name;
+  state.openArtifactTask = taskID;
   const view = $('artifactView');
   view.textContent = 'loading…';
   try {
     if (!state.token) throw new Error('paste the operator token first');
-    const response = await fetch('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/artifacts/' + encodeURIComponent(name), {
+    const response = await fetch('/coder/v1/tasks/' + encodeURIComponent(taskID) + '/artifacts/' + encodeURIComponent(name), {
       headers: { Authorization: 'Bearer ' + state.token },
     });
     if (!response.ok) {
@@ -1231,8 +1250,17 @@ async function loadArtifact(name) {
     let text = await response.text();
     const truncated = text.length > 200000;
     if (truncated) text = text.slice(0, 200000);
+    // A slow response must not overwrite a newer artifact or leak across a
+    // task switch. Only the latest successful response becomes the remembered
+    // open artifact; failures leave no hidden notion of current bytes.
+    if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
+    state.openArtifact = name;
+    state.openArtifactTask = taskID;
     renderArtifact(name, text, truncated);
   } catch (err) {
+    if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
+    state.openArtifact = '';
+    state.openArtifactTask = '';
     view.textContent = err.message;
   }
 }
@@ -1308,6 +1336,8 @@ async function restoreCheckpoint() {
   const warning = 'Restore task ' + detail.task_id + ' to checkpoint ' + detail.checkpoint_id + '? ' +
     'Uncommitted agent changes in that task worktree will be overwritten. Active queued or running service work must finish or be cancelled first, and managed background processes must exit or be stopped.';
   if (!window.confirm(warning)) return;
+  const reloadArtifact = state.openArtifactTask === detail.task_id &&
+    (state.openArtifact === 'patch.diff' || state.openArtifact === 'patch.json') ? state.openArtifact : '';
   state.restoringCheckpoint = true;
   updateRestoreControls();
   try {
@@ -1318,6 +1348,27 @@ async function restoreCheckpoint() {
     let message = 'checkpoint restored';
     if (out && out.artifact_warning) message += '; patch artifact refresh warning: ' + out.artifact_warning;
     setMessage(message, !!(out && out.artifact_warning));
+    // Restore rewrites patch.diff/patch.json on the server. If either artifact
+    // is currently open, fetch it again before refreshing the surrounding task
+    // projection; otherwise the console would keep displaying the pre-rollback
+    // diff while its metadata already describes the restored workspace. When
+    // the server reported an artifact refresh warning, do not reload bytes that
+    // may be stale: clear the view and make the operator inspect the artifact
+    // file or fix the reported refresh problem first.
+    if (reloadArtifact) {
+      // Invalidate every patch artifact response that began before rollback.
+      // One may have read pre-restore bytes but complete only after the server
+      // acknowledged the restore.
+      state.artifactSeq++;
+    }
+    if (out && out.artifact_warning) {
+      state.artifactSeq++;
+      state.openArtifact = '';
+      state.openArtifactTask = '';
+      $('artifactView').textContent = 'patch artifact refresh failed after restore; inspect the task artifact file before trusting it';
+    } else if (reloadArtifact && state.selected === detail.task_id && state.openArtifact === reloadArtifact) {
+      await loadArtifact(reloadArtifact);
+    }
     // Restore changes both the workspace and the current patch artifact. A full
     // detail refresh also drops now-stale run/transcript projections through the
     // normal authenticated APIs rather than trusting client-side assumptions
