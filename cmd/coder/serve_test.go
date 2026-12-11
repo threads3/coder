@@ -493,6 +493,11 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 		t.Fatalf("approval thread projection %+v: %s", thread, body)
 	}
 	approvalKey := thread.Pending[0].Key
+	reviseURL := api.URL + "/coder/v1/tasks/" + url.PathEscape(approvalIntake.TaskID) + "/revise"
+	code, body = serviceControlRequest(t, api.Client(), "POST", reviseURL, "control-token", map[string]string{"prompt": "inspect sample.txt after revision"})
+	if code != http.StatusConflict {
+		t.Fatalf("revision while approval pending %d: %s", code, body)
+	}
 	resumeBody := map[string]any{
 		"background": true,
 		"answers": map[string]any{
@@ -537,6 +542,18 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	if thread.Status != "ready" || len(thread.Pending) != 0 {
 		t.Fatalf("post-resume thread projection %+v: %s", thread, body)
 	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", reviseURL, "control-token", map[string]string{"prompt": "inspect sample.txt after revision"})
+	if code != http.StatusAccepted {
+		t.Fatalf("ready revision %d: %s", code, body)
+	}
+	var revision struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal(body, &revision); err != nil || revision.RunID == "" {
+		t.Fatalf("revision admission %s (%v)", body, err)
+	}
+	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", approvalIntake.Thread, revision.RunID, "done")
+
 }
 
 func waitServiceRun(t *testing.T, client *http.Client, baseURL, token, thread, runID string) {
@@ -667,13 +684,16 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	// its browser event handlers here. Pin the durable contract it must use:
 	// one recursively constructed answer and background queue admission. The
 	// executable half of that contract is covered by the service intake test.
-	for _, fragment := range []string{"function decisionAnswers", "background: true", "addDecision('approve'", "addDecision('reject'"} {
+	for _, fragment := range []string{"function decisionAnswers", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise"} {
 		if !bytes.Contains(body, []byte(fragment)) {
 			t.Fatalf("console asset lost approval fragment %q", fragment)
 		}
 	}
 	if code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks", "", nil); code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated task list %d: %s", code, body)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/"+url.PathEscape(item.ID)+"/revise", "", map[string]string{"prompt": "x"}); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated revise %d: %s", code, body)
 	}
 	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks", "control-token", nil)
 	if code != http.StatusOK {

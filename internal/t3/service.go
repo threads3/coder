@@ -88,6 +88,12 @@ type Service struct {
 // while duplicate startup configuration remains an error.
 var ErrServiceWorkspaceExists = errors.New("service workspace agent already registered")
 
+// ErrServiceThreadNotFound reports that workspace metadata points at a thread
+// absent from the shared service store. Product control endpoints use the
+// sentinel to distinguish stale task metadata from an internal projection
+// failure without coupling their error mapping to one storage implementation.
+var ErrServiceThreadNotFound = errors.New("service thread not found")
+
 type workspaceAgentFactory struct {
 	cfg     Config
 	name    string
@@ -580,6 +586,35 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 // durable queue as REST-created runs.
 func (s *Service) EnqueuePrompt(ctx context.Context, agentName, thread, prompt string) (string, error) {
 	return s.server.EnqueueRunAs(ctx, serviceTenant, serviceUser, agentName, thread, deep.UserMessages(deep.UserText(prompt)))
+}
+
+// InputReady reports whether a service thread is currently waiting for its
+// next user input. It is a non-reserving admission check for product APIs:
+// queue execution can still race with an approval answer or another worker,
+// but answering that race with a failed run is safe while knowingly queueing a
+// revision into a paused approval would hide operator error in asynchronous
+// state. Interrupted invocations and outcome-unknown effects are deliberately
+// not input boundaries merely because they have no pending input await.
+func (s *Service) InputReady(ctx context.Context, thread string) (bool, error) {
+	if thread == "" {
+		return false, errors.New("service thread id is required")
+	}
+	state, err := readThread(ctx, s.store.Threads, thread)
+	if errors.Is(err, log.ErrNotFound) {
+		return false, fmt.Errorf("%w: %s", ErrServiceThreadNotFound, thread)
+	}
+	if err != nil {
+		return false, err
+	}
+	if len(state.effects) != 0 {
+		return false, nil
+	}
+	for key := range state.awaits {
+		if strings.HasPrefix(key, "agent/input/") {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // WorkspaceRegistered reports whether a task agent is currently visible to the
