@@ -461,13 +461,40 @@ function renderRestoreHistory(entries, historyError) {
     box.appendChild(el('div', 'muted small', 'No checkpoint restore has completed for this task.'));
     return;
   }
-  for (const entry of entries.slice().reverse()) {
+  // Render newest first while preserving the original JSONL index. Historical
+  // artifact URLs address that append-order index, so reversing the array must
+  // not renumber the audit entries.
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
     const row = el('div', 'restore-entry ' + (entry.status === 'restored' ? '' : 'failed'));
     row.appendChild(el('div', 'approval-title', (entry.status || 'unknown') + ' · ' + (entry.time || 'unknown time')));
     row.appendChild(el('div', 'key', 'target checkpoint ' + entry.checkpoint));
     row.appendChild(el('div', 'key', 'pre-restore safety checkpoint ' + entry.safety_checkpoint));
     if (entry.error) row.appendChild(el('div', 'muted small', 'rollback error: ' + entry.error));
     if (entry.artifact_warning) row.appendChild(el('div', 'muted small', 'artifact warning: ' + entry.artifact_warning));
+    const artifactOrder = ['before/patch.diff', 'before/patch.json', 'before/evidence.json', 'after/patch.diff', 'after/patch.json'];
+    const artifactKeys = Object.keys(entry.artifacts || {}).sort((a, b) => {
+      const rank = key => {
+        const index = artifactOrder.indexOf(key);
+        return index === -1 ? artifactOrder.length : index;
+      };
+      return rank(a) - rank(b) || a.localeCompare(b);
+    });
+    if (artifactKeys.length) {
+      const artifactRow = el('div', 'restore-artifacts');
+      for (const key of artifactKeys) {
+        const artifact = entry.artifacts[key];
+        const separator = key.indexOf('/');
+        const side = key.slice(0, separator);
+        const name = key.slice(separator + 1);
+        const button = el('button', 'secondary restore-artifact-button', side + ' ' + name + ' · ' + artifact.bytes + ' B');
+        button.type = 'button';
+        button.title = 'sha256 ' + artifact.sha256;
+        button.addEventListener('click', () => loadRestoreArtifact(index, side, name));
+        artifactRow.appendChild(button);
+      }
+      row.appendChild(artifactRow);
+    }
     if (entry.safety_checkpoint) {
       const recover = el('button', 'secondary restore-safety-button', 'Recover pre-restore state');
       recover.type = 'button';
@@ -1251,7 +1278,7 @@ function renderArtifact(name, text, truncated) {
   renderRawArtifact(view, text);
 }
 
-async function loadArtifact(name) {
+async function loadArtifactIntoView(openKey, artifactName, url) {
   const detail = state.selectedDetail;
   if (!detail) return;
   const taskID = detail.task_id;
@@ -1260,13 +1287,13 @@ async function loadArtifact(name) {
   // restore starts while the request is still outstanding, restore can then
   // invalidate and reload it instead of letting a pre-rollback response arrive
   // afterward and remain on screen.
-  state.openArtifact = name;
+  state.openArtifact = openKey;
   state.openArtifactTask = taskID;
   const view = $('artifactView');
   view.textContent = 'loading…';
   try {
     if (!state.token) throw new Error('paste the operator token first');
-    const response = await fetch('/coder/v1/tasks/' + encodeURIComponent(taskID) + '/artifacts/' + encodeURIComponent(name), {
+    const response = await fetch(url, {
       headers: { Authorization: 'Bearer ' + state.token },
     });
     if (!response.ok) {
@@ -1284,15 +1311,36 @@ async function loadArtifact(name) {
     // task switch. Only the latest successful response becomes the remembered
     // open artifact; failures leave no hidden notion of current bytes.
     if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
-    state.openArtifact = name;
+    state.openArtifact = openKey;
     state.openArtifactTask = taskID;
-    renderArtifact(name, text, truncated);
+    renderArtifact(artifactName, text, truncated);
   } catch (err) {
     if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
     state.openArtifact = '';
     state.openArtifactTask = '';
     view.textContent = err.message;
   }
+}
+
+async function loadArtifact(name) {
+  const detail = state.selectedDetail;
+  if (!detail) return;
+  const taskID = detail.task_id;
+  await loadArtifactIntoView(name, name, '/coder/v1/tasks/' + encodeURIComponent(taskID) + '/artifacts/' + encodeURIComponent(name));
+}
+
+async function loadRestoreArtifact(index, side, name) {
+  const detail = state.selectedDetail;
+  if (!detail) return;
+  const taskID = detail.task_id;
+  // Historical copies are immutable, so the open key is only an identity for
+  // race invalidation. The renderer still receives the real artifact filename
+  // because patch.diff and evidence.json have different structured views.
+  await loadArtifactIntoView(
+    'restore:' + index + ':' + side + ':' + name,
+    name,
+    '/coder/v1/tasks/' + encodeURIComponent(taskID) + '/restore-artifacts/' + encodeURIComponent(String(index)) + '/' + encodeURIComponent(side) + '/' + encodeURIComponent(name),
+  );
 }
 
 async function scanTasks() {
@@ -1385,23 +1433,25 @@ async function restoreCheckpoint(targetCheckpoint) {
     });
     let message = 'checkpoint restored';
     if (out && out.safety_checkpoint) message += '; pre-restore safety checkpoint ' + out.safety_checkpoint;
-    if (out && out.artifact_warning) message += '; patch artifact refresh warning: ' + out.artifact_warning;
+    if (out && out.artifact_warning) message += '; artifact warning: ' + out.artifact_warning;
     if (out && out.audit_warning) message += '; restore audit warning: ' + out.audit_warning;
     setMessage(message, !!(out && (out.artifact_warning || out.audit_warning)));
     // Restore rewrites patch.diff/patch.json on the server. If either artifact
     // is currently open, fetch it again before refreshing the surrounding task
     // projection; otherwise the console would keep displaying the pre-rollback
-    // diff while its metadata already describes the restored workspace. When
-    // the server reported an artifact refresh warning, do not reload bytes that
-    // may be stale: clear the view and make the operator inspect the artifact
-    // file or fix the reported refresh problem first.
+    // diff while its metadata already describes the restored workspace. If
+    // the server failed to refresh the mutable post-restore patch, do not
+    // reload bytes that may be stale: clear the view and make the operator
+    // inspect the artifact file or fix the reported refresh problem first.
+    // Warnings about optional pre-restore history copies do not imply that
+    // failure; the structured patch_refreshed flag is the reload decision.
     if (reloadArtifact) {
       // Invalidate every patch artifact response that began before rollback.
       // One may have read pre-restore bytes but complete only after the server
       // acknowledged the restore.
       state.artifactSeq++;
     }
-    if (out && out.artifact_warning) {
+    if (out && out.patch_refreshed === false) {
       state.artifactSeq++;
       state.openArtifact = '';
       state.openArtifactTask = '';

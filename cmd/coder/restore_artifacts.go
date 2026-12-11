@@ -1,0 +1,99 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/workspace"
+)
+
+// taskRestoreResult carries the artifact history collected around the actual
+// rollback. The Git safety checkpoint remains the authoritative recovery
+// mechanism; these copies are review evidence showing what patch/evidence the
+// operator could inspect immediately before and after that rollback.
+type taskRestoreResult struct {
+	Restore         t3.CheckpointRestore
+	Artifacts       map[string]workspace.RestoreArtifactFile
+	ArtifactWarning string
+	// PostPatchRefreshed tells the console whether the mutable top-level patch
+	// artifact is known to describe the post-rollback workspace. It is separate
+	// from ArtifactWarning because pre-restore snapshot warnings must not make
+	// an accurate post-restore patch look stale.
+	PostPatchRefreshed bool
+	Err                error
+}
+
+// restoreTaskCheckpointWithArtifactHistory is the single product implementation
+// used by both the CLI and the service endpoint. Keeping the sequencing here is
+// important: a pre-restore patch must be extracted before Undo, the immutable
+// copy must be keyed by the exact safety checkpoint created inside the restore
+// preflight, and the post-restore patch must be refreshed before it is copied.
+// Splitting those steps across CLI/service callers would let one path preserve
+// stale bytes while appearing to offer the same audit guarantee.
+func restoreTaskCheckpointWithArtifactHistory(ctx context.Context, state string, item workspace.Workspace, target string, stderr io.Writer) taskRestoreResult {
+	out := taskRestoreResult{Artifacts: map[string]workspace.RestoreArtifactFile{}}
+	var warnings []string
+	addWarning := func(prefix, detail string) {
+		if detail != "" {
+			warnings = append(warnings, prefix+detail)
+		}
+	}
+	mergeArtifacts := func(files map[string]workspace.RestoreArtifactFile) {
+		for key, artifact := range files {
+			out.Artifacts[key] = artifact
+		}
+	}
+	cfg := taskConfig(state, item)
+	// The hook runs after every durable-thread/process safety check and after
+	// the mandatory whole-worktree safety checkpoint exists, but before Undo
+	// mutates one byte. It is therefore the only point that can bind artifact
+	// bytes to the exact recovery checkpoint ID without risking an unchecked
+	// concurrent writer.
+	beforeUndo := func(hookCtx context.Context, safety string) error {
+		patchPath, patchWarning := writeCurrentPatchArtifact(hookCtx, state, item, stderr)
+		addWarning("pre-restore patch artifact unavailable: ", patchWarning)
+		// If extraction failed, the mutable top-level patch files may describe an
+		// older run rather than the bytes about to be destroyed. Do not freeze
+		// those stale bytes as "before" evidence; evidence.json is different
+		// because it is explicitly historical execution audit data.
+		names := []string{"evidence.json"}
+		if patchPath != "" {
+			names = append([]string{"patch.diff", "patch.json"}, names...)
+		}
+		files, snapshotErr := workspace.SnapshotRestoreArtifacts(state, item.ID, safety, workspace.RestoreArtifactBefore, names...)
+		mergeArtifacts(files)
+		if snapshotErr != nil {
+			addWarning("pre-restore artifact snapshot unavailable: ", snapshotErr.Error())
+			// Patch extraction itself can be unsupported for a legitimate worktree
+			// and must not make rollback impossible. A copy failure is different:
+			// coder did have reviewable bytes but could not preserve them before
+			// destroying the worktree state they describe. Because the mandatory
+			// Git checkpoint already exists and Undo has not started, failing
+			// closed here is recoverable and preserves the audit contract.
+			return fmt.Errorf("copy pre-restore artifact history: %w", snapshotErr)
+		}
+		return nil
+	}
+	restored, err := t3.RestoreCheckpointWithHook(ctx, cfg, item.Thread, target, beforeUndo, t3.ServiceStorePath(state))
+	out.Restore = restored
+	out.Err = err
+	if err != nil {
+		out.ArtifactWarning = strings.Join(warnings, "; ")
+		return out
+	}
+	patchPath, patchWarning := writeCurrentPatchArtifact(ctx, state, item, stderr)
+	addWarning("post-restore patch artifact unavailable: ", patchWarning)
+	out.PostPatchRefreshed = patchPath != ""
+	if patchPath != "" {
+		files, snapshotErr := workspace.SnapshotRestoreArtifacts(state, item.ID, restored.SafetyCheckpoint, workspace.RestoreArtifactAfter, "patch.diff", "patch.json")
+		mergeArtifacts(files)
+		if snapshotErr != nil {
+			addWarning("post-restore artifact snapshot unavailable: ", snapshotErr.Error())
+		}
+	}
+	out.ArtifactWarning = strings.Join(warnings, "; ")
+	return out
+}

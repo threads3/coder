@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"bufio"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,12 @@ type RestoreAuditEntry struct {
 	Status           string    `json:"status"`
 	Error            string    `json:"error,omitempty"`
 	ArtifactWarning  string    `json:"artifact_warning,omitempty"`
+	// Artifacts indexes immutable artifact copies by the closed key form
+	// "<before|after>/<patch.diff|patch.json|evidence.json>". It is additive
+	// audit metadata: older entries remain valid without it, while newer console
+	// readers can prove which exact copied bytes they are displaying through
+	// the recorded SHA-256 and byte count instead of trusting a mutable path.
+	Artifacts map[string]RestoreArtifactFile `json:"artifacts,omitempty"`
 }
 
 // AppendRestoreAudit records a completed rollback in restore-history.jsonl.
@@ -102,6 +109,17 @@ func ReadRestoreAudit(state, id string) ([]RestoreAuditEntry, error) {
 		}
 		if entry.Time.IsZero() || entry.Checkpoint == "" || entry.SafetyCheckpoint == "" || entry.Status == "" {
 			return nil, errors.New("decode restore audit: incomplete entry")
+		}
+		for key, artifact := range entry.Artifacts {
+			if _, _, ok := ValidateRestoreArtifactKey(key); !ok {
+				return nil, fmt.Errorf("decode restore audit: invalid artifact key %q", key)
+			}
+			if len(artifact.SHA256) != 64 || artifact.Bytes < 0 {
+				return nil, fmt.Errorf("decode restore audit: invalid artifact metadata for %q", key)
+			}
+			if _, err := hex.DecodeString(artifact.SHA256); err != nil {
+				return nil, fmt.Errorf("decode restore audit: invalid artifact digest for %q", key)
+			}
 		}
 		entries = append(entries, entry)
 	}

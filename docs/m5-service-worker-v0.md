@@ -16,7 +16,7 @@
 - 服务要求本地 operator bearer token；token 只写入 `operator-token` 文件，不打印到终端。
 - 支持显式动态注册：`POST /coder/v1/tasks/scan` 扫描启动后由 CLI 创建的任务并注册为 workspace agent，无需重启 service。
 - 支持显式任务 intake：`POST /coder/v1/tasks/intake` 输入绝对 repo 路径和 prompt/issue URL，创建 workspace、持久化与 CLI 相同的启动快照、动态注册 agent，并把首个 prompt 放入 durable SQL queue。
-- 新增 `/coder/console/` 单 operator Web 控制台 v0：任务列表/scan/intake、线程状态、实时 transcript、运行发现和 durable 取消、逐项 approve/reject 审批、turn-limit continue/stop、显式 revision prompt、人工 outcome-unknown reconcile verdict、checkpoint restore/undo 和 patch/evidence artifact 查看全部通过认证 API 完成。
+- 新增 `/coder/console/` 单 operator Web 控制台 v0：任务列表/scan/intake、线程状态、实时 transcript、运行发现和 durable 取消、逐项 approve/reject 审批、turn-limit continue/stop、显式 revision prompt、人工 outcome-unknown reconcile verdict、checkpoint restore/undo、patch/evidence artifact 查看和 restore 前后 artifact 历史快照查看全部通过认证 API 完成。
 
 ## 明确非目标
 
@@ -50,6 +50,8 @@ operator token 默认是：
 ```
 
 文件权限为 `0600`，原子创建。默认路径同样在 shell 拒绝读取的 sessions 子树内，避免 worker 中的 shell 命令把服务控制面凭据读入模型上下文。不要用命令行参数传 token。
+
+任务目录顶层仍保存当前 review artifact；restore 历史快照保存在 `<task>/restore-artifacts/<safety-checkpoint>/<before|after>/`。该目录是任务本地审计数据，不是通用文件服务命名空间；控制台只能通过 audit index 和固定 artifact 名称读取。
 
 ## 动态注册和任务 intake
 
@@ -85,12 +87,15 @@ scan/intake 两个写端点和控制台读端点都与 `/v1` 使用同一个 ope
 - `GET /coder/v1/tasks`：列出 durable task record、注册状态和扫描警告；不为列表强行验证每个 live Git checkout，避免一个坏 worktree 隐藏其他任务。
 - `GET /coder/v1/tasks/{id}`：返回单个任务元数据和 patch/evidence/artifact-error 摘要。
 - `GET /coder/v1/tasks/{id}/artifacts/{patch.diff,patch.json,evidence.json}`：只暴露三个明确 review artifact，不是通用文件 API。控制台把 `patch.diff` 渲染为按文件分组的彩色 unified diff，把 `evidence.json` 渲染为计数、exact successful command、pending/failed command 和 claims 的结构化审查视图；渲染只使用 `textContent`/DOM 文本节点，patch metadata 和解析失败内容仍显示 inert raw fallback，evidence 的原始 JSON 也保留在折叠区，浏览器视图不替代完整 artifact。
+- `GET /coder/v1/tasks/{id}/restore-artifacts/{index}/{before|after}/{name}`：只暴露 restore audit 明确索引的历史 artifact。服务端重新读取审计、校验固定 artifact key 和条目 metadata，并在发送前重新计算 byte count/SHA-256；digest 不匹配会拒绝渲染，避免本地损坏被误认为 rollback 时保存的证据。
 - `POST /coder/v1/tasks/{id}/revise`：在线程处于 input boundary 时，把显式 operator revision prompt 包装后放入 durable queue；非 ready、未注册或空 prompt 会被明确拒绝。
 - `POST /coder/v1/tasks/{id}/restore`：把非 in-place 任务 worktree 回滚到 operator 显式提交的有效 checkpoint。初始任务 checkpoint 和后续 restore 前生成的 safety checkpoint 都是合法目标；目标必须存在于此 worktree 的 per-worktree checkpoint namespace，不存在或格式错误会在创建任何新 backup 前拒绝；服务端先通过 agent 级 operational run projection 拒绝 queued/running/未知状态工作，再获取同一 workspace 执行锁并复查；rollback 前还会用 threads3 的只读进程租约投影拒绝仍可能写入 checkout 的 managed background bash 进程；真正覆盖文件前必须成功创建当前 worktree 的 safety checkpoint，创建失败则 restore fail-closed。完成后任务目录追加 `restore-history.jsonl`，记录目标 checkpoint、pre-restore safety checkpoint、状态和 artifact 警告；CLI 可用 `coder task restore <task-id> [checkpoint]` 显式恢复有效 safety checkpoint；审计用于发现，不是恢复权限门槛；控制台详情页展示同一审计历史，并允许把每条记录中的精确 safety checkpoint 作为显式目标反向恢复。对 M5 之前留下的 legacy 任务记录，restore 会同时检查原 JSONL 线程日志和服务共享 SQL 日志，避免只看见空 JSONL 而漏掉服务侧暂停审批或 outcome-unknown effect。rollback 接受后使用取消独立上下文，并由 service shutdown 门禁等待已接受的 rollback 完成，避免浏览器断线、HTTP graceful shutdown 超时或进程退出把文件恢复截成半截；不施加任意秒级超时，因为大 worktree 可能合法超过它；`patch.diff` 会在同一把锁内刷新为 rollback 后的当前 diff，`evidence.json` 仍保留撤销前真实执行的历史证据。
 
+restore 还保留任务目录内的 artifact 历史：safety checkpoint 创建后、Undo 覆盖任何文件前，服务端/CLI 会先刷新当前 patch artifact，再把精确的 `patch.diff`、`patch.json` 和可选 `evidence.json` 复制到 `restore-artifacts/<safety-checkpoint>/before/`；成功 rollback 后刷新当前 patch，并复制到同一命名空间的 `after/`。如果 rollback 前 patch 提取失败，旧的 mutable patch 文件不会被误标成“before”快照，因为它可能描述更早状态；`evidence.json` 仍是历史执行审计，可以独立保留。审计条目的 `artifacts` 映射记录每个快照的 byte count 和 SHA-256；rollback 前已存在/已成功提取的 artifact 若复制失败，会在 Undo 开始前 fail-closed；此时 safety checkpoint 已存在但 worktree 尚未被覆盖，operator 修复任务目录后可以重试。rollback 后的历史副本或当前 patch 刷新失败只能写入 artifact warning，因为 worktree rollback 已完成；Git safety checkpoint 仍是 byte 级恢复机制。顶层 artifact 后续仍可被新执行替换，`restore-artifacts` 中的副本不会被覆盖。
+
 控制台现在可以逐项回答工具审批。按钮仍然只是调用认证后的框架接口 `POST /v1/threads/{id}/resume`，并始终使用 `background: true`：HTTP 请求只等待 durable queue admission 并返回 run id，真正写审批答案和继续 workflow 都由 service worker 执行。因此刷新或关闭浏览器不会把长任务执行绑定到请求生命周期；同一答案在 SQL queue 重试时由 threads3 的 durable resume 精确去重。控制台一次只构造一个叶子审批的答案；delegated task envelope 会展开嵌套审批，但不会用一次点击批量批准所有子调用。当审批请求显式允许 `edit`/`respond` 时，控制台也提供对应决策：`edit` 要求 operator 输入完整替换 args JSON，浏览器只做 JSON 语法校验并按原文拼接进 durable resume，避免大整数或数字写法经 JavaScript 对象往返后变化；`respond` 要求非空 operator 文本，明确不执行工具并把该文本作为成功 tool result 返回给模型；它只是 operator 声明，不会生成 shell/test 执行证据，测试通过声明仍由 evidence 机制独立校验。两者都需要逐次确认，不会批量回答其他审批。outcome-unknown 副作用有独立的 applied/rerun 控制：控制台展示框架投影中的 effect payload（包括该 effect 启动时的原始工具输入/命令）和精确 `effect_id`，operator 必须自行检查 workspace/外部系统后选择 “Effect happened” 或 “Effect did not happen”，可填写 audit note 和可选 result JSON。控制台从不根据文件是否存在、命令文本或模型输出猜测 verdict；`applied` 表示该次副作用已发生且不会重跑，`not-applied` 会重跑该次副作用。请求始终使用 `background: true`，并携带精确 `effect_id` 与按 `(thread,key,effect_id)` 确定的 `write_id`：浏览器刷新或 admission 响应丢失后的手动重试会重放同一个逻辑 verdict，而 rerun 产生的新 attempt 不会被旧 verdict 误答。result JSON 在浏览器中只做形状校验，不会经 JavaScript 对象往返序列化，因此大整数数字写法仍原样进入 threads3 的精确 JSON 队列。turn-limit checkpoint 不是工具审批，控制台显示为独立的 continue/stop 决策并发送 durable boolean answer；`continue` 只购买一个新的有界 turn block，`stop` 只放弃当前 input，不改变后续输入或工具审批策略。控制台还提供显式 revision 表单，但它调用产品端点 `POST /coder/v1/tasks/{id}/revise`，而不是直接调用通用 run API：服务端先确认线程处于 input boundary，再把 operator 文本包装成 coder 的 revision prompt，确保粘贴的 GitHub review/issue 内容仍是不可信数据。线程状态来自 `GET /v1/threads/{id}` 的框架投影，因此显示的是 durable thread 的 ready/running/paused/outcome_unknown 状态，而不是独立的任务状态机。
 
-控制台详情页的 Restore checkpoint 按钮调用上述产品 restore 端点，而不是直接操作 Git 或 SQLite。按钮只在非 in-place 且存在记录 checkpoint 时可用，并需要浏览器确认；服务端返回 conflict 时，操作员应先等待或取消对应 queued/running run；若冲突来自 managed background process，应先等待该进程退出或通过后续 agent turn 显式停止它。控制台把主按钮或审计行中的精确 checkpoint 作为显式目标提交；这不是权限门槛，因为同一 operator 已通过 CLI 拥有相同恢复能力，但它防止一键默认动作代替人工选择。service 成功后响应也携带新的 pre-restore safety checkpoint；控制台审计视图展示目标、safety checkpoint、状态和警告，并为每条有 safety checkpoint 的记录提供 “Recover pre-restore state” 按钮，反向恢复同样走服务端预检、强制备份和审计追加。该操作不是 admission lock：rollback 第二次检查后新 admitted 的运行会被 workspace 锁排在 rollback 完成之后执行，真正防止交叉写文件的是同一执行锁。若操作员已经打开 `patch.diff`/`patch.json`，成功后控制台会重新加载该 artifact；若服务端报告 artifact 刷新失败，控制台会清空可能过期的字节而不是继续展示 rollback 前 diff。
+控制台详情页的 Restore checkpoint 按钮调用上述产品 restore 端点，而不是直接操作 Git 或 SQLite。按钮只在非 in-place 且存在记录 checkpoint 时可用，并需要浏览器确认；服务端返回 conflict 时，操作员应先等待或取消对应 queued/running run；若冲突来自 managed background process，应先等待该进程退出或通过后续 agent turn 显式停止它。控制台把主按钮或审计行中的精确 checkpoint 作为显式目标提交；这不是权限门槛，因为同一 operator 已通过 CLI 拥有相同恢复能力，但它防止一键默认动作代替人工选择。service 成功后响应也携带新的 pre-restore safety checkpoint；控制台审计视图展示目标、safety checkpoint、状态、警告和每条记录的 before/after artifact 按钮（按钮标题含审计 digest），历史 patch/evidence 复用同一结构化渲染但来自 immutable snapshot；控制台还为每条有 safety checkpoint 的记录提供 “Recover pre-restore state” 按钮，反向恢复同样走服务端预检、强制备份和审计追加。该操作不是 admission lock：rollback 第二次检查后新 admitted 的运行会被 workspace 锁排在 rollback 完成之后执行，真正防止交叉写文件的是同一执行锁。若操作员已经打开 `patch.diff`/`patch.json`，成功后控制台会重新加载该 artifact；若服务端报告 artifact 刷新失败，控制台会清空可能过期的字节而不是继续展示 rollback 前 diff。
 
 控制台详情页还提供实时 transcript：它通过认证后的 `GET /v1/threads/{id}/entries` 读取有界 recent tail（首屏最多 400 条、增量每批最多 500 条），按不可变 entry 的 parent 链重建当前 active branch，并渲染 user/assistant/injected 消息、tool use 和 tool result。这里有意不直接读 SQLite，也不把 execution entries 解释成另一个状态机。x/serve 现有 invocation SSE 只能跟随请求上下文里的新 run，不能观察独立 worker 正在执行的 durable background run；因此 v0 使用 3 秒级 bounded polling。刷新或断线后 cursor 从 entries API 恢复，fork/branch 通过 parent 链重新投影；大文本和 tool input/output 只在视觉上截断；浏览器 JSON 投影不是字节级 forensic export，完整精确内容仍以 durable entries API/CLI 为准。transcript 可包含敏感命令和输出，只保存在当前浏览器内存和当前任务选择中，切换任务或清除 token 会丢弃缓存。
 
@@ -127,6 +132,6 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 
 ## 后续切片建议
 
-1. 控制台后续：服务端 SSE/通知总线和更细粒度 artifact 历史/恢复审计视图，仍复用 REST/SSE 和 coder 控制 API。
+1. 控制台后续：服务端 SSE/通知总线，仍复用 REST/SSE 和 coder 控制 API。
 2. 跨机 worker 放置：在共享 queue 上增加 workspace-aware placement，而不是把单宿主多进程池误认为远程执行能力。
 3. TLS/OIDC 或多租户 principal 后再开放非 loopback listener。

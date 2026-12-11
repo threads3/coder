@@ -1,13 +1,16 @@
 package main
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,6 +97,7 @@ func (c serviceControl) installConsole(mux *http.ServeMux, token string) {
 	mux.Handle("GET /coder/v1/tasks", operatorAuth(token, http.HandlerFunc(c.tasks)))
 	mux.Handle("GET /coder/v1/tasks/{id}", operatorAuth(token, http.HandlerFunc(c.taskDetail)))
 	mux.Handle("GET /coder/v1/tasks/{id}/artifacts/{name}", operatorAuth(token, http.HandlerFunc(c.taskArtifact)))
+	mux.Handle("GET /coder/v1/tasks/{id}/restore-artifacts/{index}/{side}/{name}", operatorAuth(token, http.HandlerFunc(c.taskRestoreArtifact)))
 }
 
 func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
@@ -321,4 +325,92 @@ func (c serviceControl) taskArtifact(w http.ResponseWriter, r *http.Request) {
 	// copying a potentially large review artifact into memory merely to render
 	// the first console view.
 	http.ServeContent(w, r, name, info.ModTime(), file)
+}
+
+// taskRestoreArtifact serves one immutable artifact copy only when that copy
+// is explicitly indexed by the durable restore audit. Re-reading the audit on
+// every request keeps the endpoint from becoming a general file lookup under
+// restore-artifacts/: the operator can name an audit row and one fixed
+// artifact key, but cannot use path-shaped input to reach unrelated task data.
+// The recorded byte count and SHA-256 are verified before rendering so local
+// corruption cannot masquerade as the evidence captured at rollback time.
+func (c serviceControl) taskRestoreArtifact(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := workspace.Open(r.Context(), c.state, id); err != nil {
+		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+		return
+	}
+	index, err := strconv.Atoi(r.PathValue("index"))
+	if err != nil || index < 0 {
+		writeServiceError(w, http.StatusNotFound, errors.New("unknown restore artifact"))
+		return
+	}
+	key := r.PathValue("side") + "/" + r.PathValue("name")
+	_, artifactName, validKey := workspace.ValidateRestoreArtifactKey(key)
+	if !validKey {
+		writeServiceError(w, http.StatusNotFound, errors.New("unknown restore artifact"))
+		return
+	}
+	history, err := workspace.ReadRestoreAudit(c.state, id)
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read restore audit: %w", err))
+		return
+	}
+	if index >= len(history) {
+		writeServiceError(w, http.StatusNotFound, errors.New("unknown restore artifact"))
+		return
+	}
+	entry := history[index]
+	artifact, ok := entry.Artifacts[key]
+	if !ok {
+		writeServiceError(w, http.StatusNotFound, errors.New("restore artifact unavailable"))
+		return
+	}
+	file, err := workspace.OpenRestoreArtifact(c.state, id, entry.SafetyCheckpoint, key)
+	if err != nil {
+		writeServiceError(w, http.StatusNotFound, fmt.Errorf("restore artifact unavailable: %w", err))
+		return
+	}
+	defer file.Close()
+	// Hash and copy in one pass, then serve the verified temporary copy rather
+	// than rereading the original path. A local file can otherwise be replaced
+	// or shortened between verification and ServeContent, making the digest
+	// check evidence about bytes different from the bytes the browser received.
+	verified, err := os.CreateTemp("", "coder-restore-artifact-*")
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, err)
+		return
+	}
+	verifiedPath := verified.Name()
+	defer func() {
+		_ = verified.Close()
+		_ = os.Remove(verifiedPath)
+	}()
+	digest := sha256.New()
+	copied, err := io.Copy(io.MultiWriter(verified, digest), file)
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("verify restore artifact: %w", err))
+		return
+	}
+	if copied != artifact.Bytes || hex.EncodeToString(digest.Sum(nil)) != artifact.SHA256 {
+		writeServiceError(w, http.StatusConflict, errors.New("restore artifact bytes no longer match the audit digest"))
+		return
+	}
+	if _, err := verified.Seek(0, io.SeekStart); err != nil {
+		writeServiceError(w, http.StatusInternalServerError, err)
+		return
+	}
+	info, err := verified.Stat()
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, err)
+		return
+	}
+	contentType := "text/plain; charset=utf-8"
+	if artifactName == "patch.json" || artifactName == "evidence.json" {
+		contentType = "application/json; charset=utf-8"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeContent(w, r, artifactName, info.ModTime(), verified)
 }
