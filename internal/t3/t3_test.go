@@ -878,6 +878,23 @@ func TestTranscriptPreservesToolExecutionProvenance(t *testing.T) {
 	}
 }
 
+func TestTranscriptResultOnlyPreservesToolName(t *testing.T) {
+	tr := newTranscript()
+	edited := json.RawMessage(`{"command":"go test -run TestOne ./..."}`)
+	result := schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockToolResult, ToolCallID: "orphan", ToolName: "bash", Input: edited, Content: []schema.Block{{Type: schema.BlockText, Text: "ok\n[exit code: 0]"}}}}}
+	tr.observe(agent.Event{Kind: agent.EventMessage, Message: &result})
+	if len(tr.calls) != 1 {
+		t.Fatalf("calls %+v", tr.calls)
+	}
+	// Cursor-bounded service evidence can start after the assistant tool_use when
+	// an approval edit resumes in a later invocation. The durable tool_result
+	// still carries the executed tool's name, and losing it would make even exact
+	// effective-input provenance unusable to the evidence recognizer.
+	if tr.calls[0].Name != "bash" || string(tr.calls[0].EffectiveInput) != string(edited) {
+		t.Fatalf("result-only provenance %+v", tr.calls[0])
+	}
+}
+
 func TestFallbackModelStreamsBackupText(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req modelRequest

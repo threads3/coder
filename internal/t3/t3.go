@@ -530,6 +530,13 @@ func (t *transcript) observe(ev agent.Event) {
 				i = unmatched[len(unmatched)-1]
 				t.byID[key(b.ToolCallID)] = unmatched[:len(unmatched)-1]
 			}
+			if b.ToolName != "" {
+				// Result blocks written by threads3 carry the executing tool's name as
+				// well as its call ID. Preserve it for result-only reconstruction: an
+				// artifact cursor can legitimately start after the original tool_use
+				// when approval recovery commits in a later invocation.
+				t.calls[i].Name = b.ToolName
+			}
 			t.calls[i].IsError = b.IsError
 			t.calls[i].OutputText = schema.Text(b.Content)
 			t.calls[i].ResultSource = b.Source
