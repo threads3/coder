@@ -369,13 +369,23 @@ func TestCommandRunner(input string) (string, bool) {
 func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 	var evidence TestEvidence
 	for _, call := range calls {
-		if call.Name != "bash" {
+		if call.Name != "bash" || call.ResultSource != "" {
+			// Operator respond decisions can intentionally paste convincing shell
+			// output without executing anything. Synthetic results are useful model
+			// context, but they are never process-execution evidence for this audit.
 			continue
+		}
+		inputJSON := call.Input
+		if len(call.EffectiveInput) != 0 {
+			// Approval edit executes the replacement input while the assistant's
+			// tool_use keeps the model's original request. Attribute evidence to the
+			// exact edited command instead of crediting broader original arguments.
+			inputJSON = call.EffectiveInput
 		}
 		var input struct {
 			Command string `json:"command"`
 		}
-		if err := json.Unmarshal(call.Input, &input); err != nil || input.Command == "" {
+		if err := json.Unmarshal(inputJSON, &input); err != nil || input.Command == "" {
 			continue
 		}
 		runner, runsTests := shellCommandRunsTest(input.Command)

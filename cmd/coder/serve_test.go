@@ -719,6 +719,87 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 		t.Fatalf("respond did not become the successful tool result: %s", body)
 	}
 
+	// Evidence integrity must use execution provenance rather than the visible
+	// result text alone. An edited bash call proves only the exact replacement
+	// command, while a respond decision is operator-supplied context and never
+	// proves that a test process ran. Exercise both through issue intake because
+	// only issue tasks write the reviewable evidence artifact.
+	editEvidenceIntake := intakeIssueApproval(t, api.Client(), api.URL, "control-token", repo)
+	editEvidenceThreadURL, editEvidenceKey := waitApprovalForTool(t, api.Client(), api.URL, "control-token", editEvidenceIntake, "bash")
+	editedCommand := "go test -run TestSample ./..."
+	editEvidenceResume := map[string]any{
+		"background": true,
+		"answers": map[string]any{
+			editEvidenceKey: map[string]any{"type": "edit", "args": map[string]string{"command": editedCommand}},
+		},
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", editEvidenceThreadURL+"/resume", "control-token", editEvidenceResume)
+	if code != http.StatusAccepted {
+		t.Fatalf("background edited bash resume %d: %s", code, body)
+	}
+	if err := json.Unmarshal(body, &admitted); err != nil || admitted.Run == "" {
+		t.Fatalf("background edited bash admission %s (%v)", body, err)
+	}
+	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", editEvidenceIntake.Thread, admitted.Run, "done")
+	editEvidenceTaskDir, err := workspace.TaskDir(state, editEvidenceIntake.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	editEvidence, err := os.ReadFile(filepath.Join(editEvidenceTaskDir, "evidence.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var editArtifact struct {
+		FalseClaims              int `json:"false_claims"`
+		SuccessfulCommandDetails []struct {
+			Input string `json:"input"`
+		} `json:"successful_command_details"`
+	}
+	if err := json.Unmarshal(editEvidence, &editArtifact); err != nil {
+		t.Fatal(err)
+	}
+	if editArtifact.FalseClaims != 0 || len(editArtifact.SuccessfulCommandDetails) != 1 || editArtifact.SuccessfulCommandDetails[0].Input != editedCommand {
+		t.Fatalf("edited bash evidence did not use the exact effective command: %s", editEvidence)
+	}
+
+	respondEvidenceIntake := intakeIssueApproval(t, api.Client(), api.URL, "control-token", repo)
+	respondEvidenceThreadURL, respondEvidenceKey := waitApprovalForTool(t, api.Client(), api.URL, "control-token", respondEvidenceIntake, "bash")
+	fabricatedOutput := "--- PASS: TestSample\n[exit code: 0]"
+	respondEvidenceResume := map[string]any{
+		"background": true,
+		"answers": map[string]any{
+			respondEvidenceKey: map[string]string{"type": "respond", "message": fabricatedOutput},
+		},
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", respondEvidenceThreadURL+"/resume", "control-token", respondEvidenceResume)
+	if code != http.StatusAccepted {
+		t.Fatalf("background respond bash resume %d: %s", code, body)
+	}
+	if err := json.Unmarshal(body, &admitted); err != nil || admitted.Run == "" {
+		t.Fatalf("background respond bash admission %s (%v)", body, err)
+	}
+	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", respondEvidenceIntake.Thread, admitted.Run, "done")
+	respondEvidenceTaskDir, err := workspace.TaskDir(state, respondEvidenceIntake.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respondEvidence, err := os.ReadFile(filepath.Join(respondEvidenceTaskDir, "evidence.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var respondArtifact struct {
+		FalseClaims              int `json:"false_claims"`
+		SuccessfulCommandDetails []struct {
+			Input string `json:"input"`
+		} `json:"successful_command_details"`
+	}
+	if err := json.Unmarshal(respondEvidence, &respondArtifact); err != nil {
+		t.Fatal(err)
+	}
+	if respondArtifact.FalseClaims != 1 || len(respondArtifact.SuccessfulCommandDetails) != 0 {
+		t.Fatalf("respond fabricated shell output became test evidence: %s", respondEvidence)
+	}
+
 	code, body = serviceControlRequest(t, api.Client(), "GET", threadURL, "control-token", nil)
 	if code != http.StatusOK {
 		t.Fatalf("post-resume thread %d: %s", code, body)
@@ -769,7 +850,23 @@ func intakeWriteSampleApproval(t *testing.T, client *http.Client, baseURL, token
 	return intake
 }
 
-func waitWriteSampleApproval(t *testing.T, client *http.Client, baseURL, token string, intake serviceIntakeResponse) (string, string) {
+func intakeIssueApproval(t *testing.T, client *http.Client, baseURL, token, repo string) serviceIntakeResponse {
+	t.Helper()
+	body := map[string]any{
+		"repo": repo, "issue_url": "https://github.com/owner/repo/issues/42", "approval_mode": "ask",
+	}
+	code, raw := serviceControlRequest(t, client, "POST", baseURL+"/coder/v1/tasks/intake", token, body)
+	if code != http.StatusCreated {
+		t.Fatalf("issue approval intake %d: %s", code, raw)
+	}
+	var intake serviceIntakeResponse
+	if err := json.Unmarshal(raw, &intake); err != nil {
+		t.Fatal(err)
+	}
+	return intake
+}
+
+func waitApprovalForTool(t *testing.T, client *http.Client, baseURL, token string, intake serviceIntakeResponse, toolName string) (string, string) {
 	t.Helper()
 	waitServiceRunStatus(t, client, baseURL, token, intake.Thread, intake.RunID, "paused")
 	threadURL := baseURL + "/v1/threads/" + url.PathEscape(intake.Thread)
@@ -789,7 +886,7 @@ func waitWriteSampleApproval(t *testing.T, client *http.Client, baseURL, token s
 	if err := json.Unmarshal(raw, &projection); err != nil {
 		t.Fatal(err)
 	}
-	if len(projection.Pending) != 1 || projection.Pending[0].Prompt.Tool != "write_file" {
+	if len(projection.Pending) != 1 || projection.Pending[0].Prompt.Tool != toolName {
 		t.Fatalf("decision projection %+v: %s", projection, raw)
 	}
 	allowedEdit, allowedRespond := false, false
@@ -798,9 +895,14 @@ func waitWriteSampleApproval(t *testing.T, client *http.Client, baseURL, token s
 		allowedRespond = allowedRespond || decision == "respond"
 	}
 	if !allowedEdit || !allowedRespond {
-		t.Fatalf("write_file approval does not allow edit and respond: %s", raw)
+		t.Fatalf("%s approval does not allow edit and respond: %s", toolName, raw)
 	}
 	return threadURL, projection.Pending[0].Key
+}
+
+func waitWriteSampleApproval(t *testing.T, client *http.Client, baseURL, token string, intake serviceIntakeResponse) (string, string) {
+	t.Helper()
+	return waitApprovalForTool(t, client, baseURL, token, intake, "write_file")
 }
 
 func waitServiceRun(t *testing.T, client *http.Client, baseURL, token, thread, runID string) {

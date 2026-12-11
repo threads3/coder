@@ -164,13 +164,23 @@ const (
 // often depends on details that are not present in the compact JSONL events,
 // such as the exact shell command and its numeric exit status.
 type ToolCall struct {
-	ID         string          `json:"id"`
-	Name       string          `json:"name"`
-	Input      json.RawMessage `json:"input,omitempty"`
-	IsError    bool            `json:"is_error"`
-	OutputText string          `json:"output_text,omitempty"`
-	SubtaskID  string          `json:"subtask_id,omitempty"`
-	Agent      string          `json:"agent,omitempty"`
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input,omitempty"`
+	// EffectiveInput is the post-approval input that reached the tool execution
+	// boundary. It is empty for ordinary unedited calls and for threads written
+	// before threads3 recorded execution provenance; evidence consumers then use
+	// Input as the best available legacy spelling.
+	EffectiveInput json.RawMessage `json:"effective_input,omitempty"`
+	// ResultSource is the synthetic-source marker on the durable tool_result.
+	// A non-empty value means middleware produced the result without running the
+	// tool (for example an operator respond decision), so it is not execution
+	// evidence even when its text looks like shell output.
+	ResultSource string `json:"result_source,omitempty"`
+	IsError      bool   `json:"is_error"`
+	OutputText   string `json:"output_text,omitempty"`
+	SubtaskID    string `json:"subtask_id,omitempty"`
+	Agent        string `json:"agent,omitempty"`
 }
 
 type Result struct {
@@ -522,6 +532,10 @@ func (t *transcript) observe(ev agent.Event) {
 			}
 			t.calls[i].IsError = b.IsError
 			t.calls[i].OutputText = schema.Text(b.Content)
+			t.calls[i].ResultSource = b.Source
+			if len(b.Input) != 0 {
+				t.calls[i].EffectiveInput = append(json.RawMessage(nil), b.Input...)
+			}
 		}
 	}
 }

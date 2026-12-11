@@ -861,6 +861,23 @@ func TestResultCarriesUsageAndCommittedToolEvidence(t *testing.T) {
 	}
 }
 
+func TestTranscriptPreservesToolExecutionProvenance(t *testing.T) {
+	tr := newTranscript()
+	original := json.RawMessage(`{"command":"pytest tests"}`)
+	edited := json.RawMessage(`{"command":"pytest tests/test_fix.py -k test_one"}`)
+	use := schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{{Type: schema.BlockToolUse, ToolCallID: "b", ToolName: "bash", Input: original}}}
+	result := schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockToolResult, ToolCallID: "b", ToolName: "bash", Input: edited, Source: "deep.approval.respond", Content: []schema.Block{{Type: schema.BlockText, Text: "operator text"}}}}}
+	tr.observe(agent.Event{Kind: agent.EventMessage, Message: &use})
+	tr.observe(agent.Event{Kind: agent.EventMessage, Message: &result})
+	if len(tr.calls) != 1 {
+		t.Fatalf("calls %+v", tr.calls)
+	}
+	call := tr.calls[0]
+	if string(call.Input) != string(original) || string(call.EffectiveInput) != string(edited) || call.ResultSource != "deep.approval.respond" {
+		t.Fatalf("provenance %+v", call)
+	}
+}
+
 func TestFallbackModelStreamsBackupText(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req modelRequest
