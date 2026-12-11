@@ -494,6 +494,20 @@ func TestTaskLifecycle(t *testing.T) {
 	if got := gitTest(t, w.Path, "status", "--porcelain"); got != "" {
 		t.Fatalf("restore left changes: %s", got)
 	}
+	// The patch artifact already existed before rollback. Restore must refresh
+	// even this non-issue task artifact; otherwise the review surface would
+	// continue to show edits that were just undone.
+	patchMetaRaw, err := os.ReadFile(filepath.Join(state, "tasks", w.ID, "patch.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var patchMeta struct {
+		Empty bool     `json:"empty"`
+		Files []string `json:"files"`
+	}
+	if err := json.Unmarshal(patchMetaRaw, &patchMeta); err != nil || patchMeta.Empty || !reflect.DeepEqual(patchMeta.Files, []string{"protected.txt"}) {
+		t.Fatalf("restored patch metadata=%s err=%v", patchMetaRaw, err)
+	}
 	command(0, "cleanup", w.ID)
 	command(1, "open", w.ID)
 	if out := bytes.TrimSpace(command(0, "list")); string(out) != "[]" {

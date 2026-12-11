@@ -69,6 +69,21 @@ type serviceReviseResponse struct {
 	Status string `json:"status"`
 }
 
+// serviceRestoreRequest is intentionally compare-and-swap shaped. Rollback is
+// destructive even in a local single-operator console, and the browser already
+// knows the checkpoint it reviewed; requiring that exact ID prevents a stale
+// request or confused task selection from becoming an implicit confirmation.
+type serviceRestoreRequest struct {
+	Checkpoint string `json:"checkpoint"`
+}
+
+type serviceRestoreResponse struct {
+	TaskID          string `json:"task_id"`
+	Checkpoint      string `json:"checkpoint"`
+	Status          string `json:"status"`
+	ArtifactWarning string `json:"artifact_warning,omitempty"`
+}
+
 // handler installs the control plane under /coder/ and leaves every other
 // path to the framework service. The product endpoints share the same bearer
 // credential as x/serve but authenticate independently because the outer mux
@@ -79,6 +94,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("POST /coder/v1/tasks/intake", operatorAuth(token, http.HandlerFunc(c.intake)))
 	mux.Handle("POST /coder/v1/tasks/scan", operatorAuth(token, http.HandlerFunc(c.scan)))
 	mux.Handle("POST /coder/v1/tasks/{id}/revise", operatorAuth(token, http.HandlerFunc(c.revise)))
+	mux.Handle("POST /coder/v1/tasks/{id}/restore", operatorAuth(token, http.HandlerFunc(c.restore)))
 	mux.Handle("/", framework)
 	return mux
 }
@@ -124,6 +140,155 @@ func decodeServiceJSON(w http.ResponseWriter, r *http.Request, value any) bool {
 		return false
 	}
 	return true
+}
+
+// restore is the console's destructive undo boundary. It combines three
+// independent guards rather than relying on any one snapshot: the operator
+// must echo the reviewed checkpoint ID, active queued/running service work is
+// rejected through the framework's agent-wide operational projection, and the
+// normal workspace execution lock serializes rollback with CLI or worker
+// execution. The active-run projection is deliberately checked again inside
+// the lock; a run admitted after that second check cannot execute until the
+// lock is released, so its execution is ordered after the completed rollback.
+func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("restore requires POST"))
+		return
+	}
+	var request serviceRestoreRequest
+	if !decodeServiceJSON(w, r, &request) {
+		return
+	}
+	if strings.TrimSpace(request.Checkpoint) == "" {
+		writeServiceError(w, http.StatusBadRequest, errors.New("checkpoint is required"))
+		return
+	}
+	id := r.PathValue("id")
+	item, err := workspace.Open(r.Context(), c.state, id)
+	if err != nil {
+		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+		return
+	}
+	if item.InPlace {
+		writeServiceError(w, http.StatusConflict, errors.New("in-place tasks do not support checkpoint restore"))
+		return
+	}
+	if item.Checkpoint == "" {
+		writeServiceError(w, http.StatusConflict, errors.New("task does not have a recorded checkpoint"))
+		return
+	}
+	if request.Checkpoint != item.Checkpoint {
+		writeServiceError(w, http.StatusConflict, errors.New("checkpoint does not match the task record; refresh and review the restore target"))
+		return
+	}
+	active, err := c.activeRunsForRestore(r.Context(), id)
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if len(active) != 0 {
+		writeServiceError(w, http.StatusConflict, serviceActiveRunsError(active))
+		return
+	}
+	// Once rollback has been accepted, browser disconnects must not turn it
+	// into a half-completed filesystem operation. The pre-lock checks above are
+	// still cancellation-sensitive because no mutation has started; the locked
+	// restore itself is cancellation-independent instead. Do not impose an
+	// arbitrary seconds-scale deadline here: large worktrees can legitimately
+	// exceed it, and timeout interruption is exactly the partial rollback this
+	// boundary is meant to avoid.
+	opCtx := context.WithoutCancel(r.Context())
+	unlock, err := workspace.Lock(opCtx, c.state, id)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if workspace.LockInUse(err) {
+			status = http.StatusConflict
+		}
+		writeServiceError(w, status, fmt.Errorf("lock task workspace: %w", err))
+		return
+	}
+	artifactWarning := ""
+	restoreErr := func() error {
+		active, err := c.activeRunsForRestore(opCtx, id)
+		if err != nil {
+			return err
+		}
+		if len(active) != 0 {
+			return serviceActiveRunsError(active)
+		}
+		cfg := taskConfig(c.state, item)
+		if err := t3.RestoreCheckpoint(opCtx, cfg, item.Thread, item.Checkpoint); err != nil {
+			return err
+		}
+		// patch.diff is defined as the current reviewable workspace diff, not an
+		// immutable pre-restore snapshot. Refresh it while the workspace lock is
+		// still held so a successful restore cannot leave an already-undone patch
+		// looking like current work. Evidence remains historical audit data: it
+		// truthfully records tests that ran before the undo even though those
+		// passes do not describe the now-empty patch.
+		if _, artifactError := writeCurrentPatchArtifact(opCtx, c.state, item, io.Discard); artifactError != "" {
+			artifactWarning = artifactError
+		}
+		return nil
+	}()
+	unlockErr := unlock()
+	if err := errors.Join(restoreErr, unlockErr); err != nil {
+		status := http.StatusInternalServerError
+		if restoreConflict(restoreErr) {
+			status = http.StatusConflict
+		}
+		writeServiceError(w, status, err)
+		return
+	}
+	writeServiceJSON(w, http.StatusOK, serviceRestoreResponse{TaskID: id, Checkpoint: item.Checkpoint, Status: "restored", ArtifactWarning: artifactWarning})
+}
+
+func restoreConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	var active serviceActiveRunsError
+	return errors.As(err, &active) || errors.Is(err, t3.ErrRestoreNeedsReconciliation) || errors.Is(err, t3.ErrRestoreAwaitingAnswer) || errors.Is(err, t3.ErrRestoreActiveProcesses)
+}
+
+// activeRunsForRestore treats every unknown operational status as active.
+// Terminal rows are useful audit context but cannot still write after the
+// rollback; unknown future states must fail closed rather than being silently
+// classified by omission in this destructive preflight.
+func (c serviceControl) activeRunsForRestore(ctx context.Context, agentName string) ([]t3.ServiceRunSummary, error) {
+	runs, err := c.service.RunsForAgent(ctx, agentName)
+	if err != nil {
+		return nil, fmt.Errorf("list workspace service runs: %w", err)
+	}
+	active := make([]t3.ServiceRunSummary, 0, len(runs))
+	for _, run := range runs {
+		switch run.Status {
+		case "done", "paused", "outcome_unknown", "failed", "cancelled":
+			continue
+		default:
+			active = append(active, run)
+		}
+	}
+	return active, nil
+}
+
+// serviceActiveRunsError is typed because restore conflict mapping must not
+// depend on matching prose through errors.Join. The message still includes a
+// few concrete run IDs so the operator knows what to wait for or cancel.
+type serviceActiveRunsError []t3.ServiceRunSummary
+
+func (e serviceActiveRunsError) Error() string {
+	parts := make([]string, 0, min(3, len(e)))
+	for i, run := range e {
+		if i == 3 {
+			break
+		}
+		parts = append(parts, run.ID+" ("+run.Status+")")
+	}
+	if len(e) > len(parts) {
+		parts = append(parts, fmt.Sprintf("and %d more", len(e)-len(parts)))
+	}
+	return fmt.Sprintf("active service run %s must finish or be cancelled before restore", strings.Join(parts, ", "))
 }
 
 // revise admits one explicit operator revision into an existing service task.
