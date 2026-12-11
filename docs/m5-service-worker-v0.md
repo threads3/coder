@@ -6,8 +6,8 @@
 
 当前实现：
 
-- 新增 `coder serve`，在 loopback 地址提供 threads3 原生 REST/SSE 内核和 coder 产品级任务控制 API。
-- 新增 `coder worker`，不开放 HTTP 控制面，只在同一共享 SQL queue 上运行 worker，并周期性扫描任务记录注册 workspace agent；同一宿主机可运行多个独立 worker 进程组成小型 worker 池。
+- 新增 `coder serve`，在 loopback 地址提供 threads3 原生 REST/SSE 内核和 coder 产品级任务控制 API。`--workers` 为正数时 service 内嵌执行；显式 `--workers 0` 会把该进程固定为纯控制面，仍负责认证、注册、intake/admission、控制台和运行查询/取消，但不消费队列，并拒绝会在请求上下文本地执行 coding agent 的 streaming run/resume、非后台 resume 和 outcome reconcile。
+- 新增 `coder worker`，不开放 HTTP 控制面，只在同一共享 SQL queue 上运行 worker，并周期性扫描任务记录注册 workspace agent；同一宿主机可运行多个独立 worker 进程组成小型 worker 池，也可以承接 `--workers 0` 控制面提交的 durable queue work。
 - 新启动任务记录在共享 SQLite thread store 中；`coder resume`、`coder task revise` 和 service worker 可以使用同一份会话日志。
 - service 使用同一个 SQLite 数据库中的 durable SQL queue；worker 崩溃后未确认的队列项可以重新租用，线程写所有权由 SQL lease 跨进程保护。
 - 每个任务 workspace 作为一个 service agent 暴露，agent 名为任务 ID。

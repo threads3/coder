@@ -30,7 +30,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	flags := flag.NewFlagSet("coder serve", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	addr := flags.String("addr", "127.0.0.1:7788", "loopback listen address")
-	workers := flags.Int("workers", 4, "queued run workers")
+	workers := flags.Int("workers", 4, "queued run workers in this process (0 makes this a control-plane-only service)")
 	tokenFile := flags.String("token-file", "", "operator bearer token file (default: <state>/threads3/sessions/service/operator-token)")
 	model := flags.String("model", "", "default intake model in provider:name form")
 	mode := flags.String("approve-mode", "ask", "default intake approval mode: plan, ask, auto, or yolo")
@@ -44,7 +44,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return 1
 	}
 	fail := func(err error) int { return commandError(ctx, stderr, err) }
-	if flags.NArg() != 0 || *workers <= 0 {
+	if flags.NArg() != 0 || *workers < 0 {
 		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--token-file <path>] [--model provider:name] [--approve-mode mode] [run governance flags]"))
 	}
 	if err := t3.ValidateApprovalMode(*mode); err != nil {
@@ -96,7 +96,14 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	for _, warning := range warnings {
 		fmt.Fprintln(stderr, "coder serve:", warning)
 	}
-	service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: *workers, Token: token}, workspaces)
+	service, err := t3.NewService(t3.ServiceConfig{
+		Store: store, Workers: *workers, Token: token,
+		// Zero is a deliberate CLI choice here because the flag default is four.
+		// Keep the explicit framework opt-in separate so omitting Workers in a
+		// ServiceConfig cannot accidentally turn an embedded service into a
+		// control-plane-only process.
+		DisableWorkers: *workers == 0,
+	}, workspaces)
 	if err != nil {
 		return fail(err)
 	}
@@ -112,7 +119,11 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.Serve(listener) }()
-	fmt.Fprintf(stderr, "coder service listening on http://%s (%d workspace agents; token file %s)\n", listener.Addr(), len(workspaces), *tokenFile)
+	workerDescription := fmt.Sprintf("%d embedded workers", *workers)
+	if *workers == 0 {
+		workerDescription = "control-plane only (execution requires independent coder worker processes)"
+	}
+	fmt.Fprintf(stderr, "coder service listening on http://%s (%d workspace agents, %s; token file %s)\n", listener.Addr(), len(workspaces), workerDescription, *tokenFile)
 	var runErr error
 	select {
 	case <-ctx.Done():

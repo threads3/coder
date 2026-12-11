@@ -1,11 +1,16 @@
 package t3
 
 import (
+	"bytes"
 	"context"
+	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -57,8 +62,21 @@ type ServiceWorkspace struct {
 // required and ownership transfers to NewService: it is closed even when
 // service construction fails, so callers must not close it separately.
 type ServiceConfig struct {
-	Store   *ServiceStore
+	Store *ServiceStore
+	// Workers is forwarded to the embedded x/serve kernel. In normal service
+	// and `coder worker` processes it is positive and controls local queue
+	// execution. A zero value without DisableWorkers still means the framework
+	// default because ServiceConfig is a plain Go struct and cannot distinguish
+	// omission from an explicit zero.
 	Workers int
+	// DisableWorkers explicitly makes the service control-plane-only. This is
+	// the product boundary used by `coder serve --workers 0`: the process may
+	// authenticate console/API requests, register workspaces, create threads,
+	// validate admission, and write shared SQL queue rows, but execution is
+	// reserved for independent worker processes opening the same ServiceStore.
+	// The flag is separate from Workers so accidentally omitting Workers cannot
+	// silently stop execution in an existing single-process deployment.
+	DisableWorkers bool
 	// Token is the local operator bearer token. coder intentionally has no
 	// unauthenticated service mode: the API can execute shell commands in every
 	// exported workspace, so even a loopback listener must require proof that
@@ -74,6 +92,16 @@ type Service struct {
 	server   *serve.Server
 	registry *serve.Registry
 	store    *ServiceStore
+	// controlPlaneOnly records the explicit zero-worker product mode. x/serve
+	// uses the same flag to stop queue consumers; coder additionally needs it
+	// at the HTTP edge because framework stream=true requests intentionally
+	// execute in request context rather than entering the distributable queue.
+	controlPlaneOnly bool
+	// token is retained only to authenticate the small control-plane streaming
+	// rejection before x/serve routing. Normal requests still authenticate and
+	// authorize inside the framework server; duplicating the bearer check here
+	// prevents the rejection itself from becoming an unauthenticated oracle.
+	token string
 
 	bindingsMu  sync.RWMutex
 	bindings    map[string]string
@@ -476,9 +504,11 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 		return nil, errors.New("service store is required")
 	}
 	service := &Service{
-		registry: serve.NewRegistry(),
-		store:    cfg.Store,
-		bindings: map[string]string{},
+		registry:         serve.NewRegistry(),
+		store:            cfg.Store,
+		controlPlaneOnly: cfg.DisableWorkers,
+		token:            cfg.Token,
+		bindings:         map[string]string{},
 	}
 	fail := func(err error) (*Service, error) {
 		_ = service.Close()
@@ -493,10 +523,11 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 		}
 	}
 	server, err := serve.New(serve.Config{
-		Agents:  service.registry,
-		Store:   cfg.Store.Threads,
-		Queue:   cfg.Store.Queue,
-		Workers: cfg.Workers,
+		Agents:         service.registry,
+		Store:          cfg.Store.Threads,
+		Queue:          cfg.Store.Queue,
+		Workers:        cfg.Workers,
+		DisableWorkers: cfg.DisableWorkers,
 		// v0 exposes only the native REST/SSE kernel. Compatibility adapters
 		// (Responses, AG-UI, A2A, JSON-RPC) are additional protocol risk and do
 		// not add worker-pool semantics needed by coder's first service slice.
@@ -632,7 +663,150 @@ func (s *Service) WorkspaceRegistered(name string) bool {
 // Handler returns the authenticated REST/SSE handler. cmd/coder owns the
 // network listener and shutdown lifecycle.
 func (s *Service) Handler() http.Handler {
-	return s.server.Handler()
+	handler := s.server.Handler()
+	if !s.controlPlaneOnly {
+		return handler
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Several x/serve operations are synchronous request-context work by
+		// design: streaming runs/resumes, non-background approval resumes, and
+		// outcome reconciliation. That is appropriate for an embedded service but
+		// would punch a hole through coder's explicit split-plane mode: the
+		// control plane would still construct a coding agent and run shell tools
+		// merely because the caller chose one of those compatibility shapes.
+		// Durable queue admission remains available for runs and background
+		// resumes, so reject only non-distributable execution and keep thread,
+		// approval projection, polling and cancellation operations intact.
+		if controlPlaneExecutionEndpoint(r) != "" {
+			// Authenticate before resume classification can inspect up to the
+			// bounded JSON body. Otherwise even a rejected request would give an
+			// unauthenticated caller a small memory/CPU amplification primitive.
+			if !validOperatorBearer(r, s.token) {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="coder"`)
+				http.Error(w, "missing or invalid operator bearer token", http.StatusUnauthorized)
+				return
+			}
+			if controlPlaneDirectExecution(r) {
+				message := "control-plane service does not execute coding workflows in request context; submit background work to independent coder worker processes"
+				if controlPlaneExecutionEndpoint(r) == "reconcile" {
+					message = "control-plane service does not reconcile outcome-unknown effects because reconciliation continues execution in request context"
+				}
+				http.Error(w, message, http.StatusConflict)
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	})
+}
+
+func validOperatorBearer(r *http.Request, token string) bool {
+	expected := "Bearer " + token
+	got := r.Header.Get("Authorization")
+	return len(got) == len(expected) && subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+}
+
+func controlPlaneExecutionEndpoint(r *http.Request) string {
+	if r.Method != http.MethodPost {
+		return ""
+	}
+	// Match the same one-segment thread id shape as the framework ServeMux.
+	// Split the escaped path before decoding because coder thread ids contain
+	// slashes encoded as %2F: those slashes belong inside the wildcard segment,
+	// while literal extra slashes mean the request is not one of these routes.
+	// Each raw segment is then decoded individually because ServeMux compares
+	// fixed segments after unescaping; an operator-visible spelling such as
+	// r%75ns is therefore still the runs endpoint and must not bypass the
+	// split-plane guard.
+	escaped := r.URL.EscapedPath()
+	if !strings.HasPrefix(escaped, "/") {
+		return ""
+	}
+	rawParts := strings.Split(strings.TrimPrefix(escaped, "/"), "/")
+	if len(rawParts) != 4 {
+		return ""
+	}
+	parts := make([]string, len(rawParts))
+	for i, raw := range rawParts {
+		part, err := url.PathUnescape(raw)
+		if err != nil {
+			return ""
+		}
+		parts[i] = part
+	}
+	if parts[0] != "v1" || parts[1] != "threads" || parts[2] == "" {
+		return ""
+	}
+	switch parts[3] {
+	case "runs", "resume", "reconcile":
+		return parts[3]
+	default:
+		return ""
+	}
+}
+
+func controlPlaneDirectExecution(r *http.Request) bool {
+	endpoint := controlPlaneExecutionEndpoint(r)
+	if endpoint == "" {
+		return false
+	}
+	switch endpoint {
+	case "runs":
+		// Non-streaming runs are queued even when the caller waits for the
+		// result, so only the streaming request-context shape executes locally.
+		return r.URL.Query().Get("stream") == "true"
+	case "resume":
+		// x/serve has two resume shapes: background admission writes durable
+		// queue input, while the default compatibility shape synchronously calls
+		// Resume in the HTTP request. The latter is indistinguishable from worker
+		// execution at the security boundary because the coding workflow may run
+		// shell tools immediately after the answer is written. When background
+		// is set, stream=true is not an execution bypass either: x/serve rejects
+		// that mutually exclusive combination before invoking the agent.
+		return !resumeRequestsBackground(r)
+	case "reconcile":
+		// There is currently no distributed/background reconcile endpoint in
+		// x/serve. Rejecting it keeps outcome reconciliation explicitly with the
+		// worker-capable CLI/TUI path instead of letting the control plane adopt
+		// execution merely because an operator resolved a verdict.
+		return true
+	default:
+		return false
+	}
+}
+
+const controlPlaneResumeBodyLimit = 4 << 20
+
+func resumeRequestsBackground(r *http.Request) bool {
+	if r.URL.Query().Get("background") == "true" {
+		return true
+	}
+	if r.Body == nil {
+		return false
+	}
+	// The body field is part of x/serve's public resume API (the console uses
+	// it), so a query-only product check would reject valid durable admissions.
+	// Inspect a bounded copy, then restore the exact bytes for the framework's
+	// own decoder. Bodies larger than x/serve's 4 MiB request limit cannot lead
+	// to execution even when passed through; treating them as non-background is
+	// fail-closed and avoids unbounded middleware memory use.
+	body, err := io.ReadAll(io.LimitReader(r.Body, controlPlaneResumeBodyLimit+1))
+	_ = r.Body.Close()
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if err != nil || len(body) > controlPlaneResumeBodyLimit {
+		return false
+	}
+	var request struct {
+		Background bool `json:"background"`
+	}
+	// Decode only the first JSON object, matching x/serve's decoder instead of
+	// inventing a stricter whole-body contract in this security guard. Trailing
+	// bytes remain the framework decoder's responsibility after the exact body
+	// is restored; they cannot turn a synchronous resume into a background one
+	// here because only the object x/serve actually interprets is inspected.
+	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&request); err != nil {
+		return false
+	}
+	return request.Background
 }
 
 // Close stops accepting queued work, cancels active runs through x/serve, then

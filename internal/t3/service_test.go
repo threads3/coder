@@ -572,3 +572,46 @@ func TestReadServiceTranscriptHonorsArtifactCursors(t *testing.T) {
 		t.Fatalf("cursors did not advance: first=%v second=%v", first.Cursors, second.Cursors)
 	}
 }
+
+func TestControlPlaneDirectExecutionClassification(t *testing.T) {
+	tests := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+		direct bool
+	}{
+		{name: "streaming run", method: http.MethodPost, path: "/v1/threads/thread/runs?stream=true", body: `{"prompt":"x"}`, direct: true},
+		{name: "streaming encoded thread run", method: http.MethodPost, path: "/v1/threads/local%2Foperator%2Fthread/runs?stream=true", body: `{"prompt":"x"}`, direct: true},
+		{name: "encoded fixed run segment", method: http.MethodPost, path: "/v1/threads/thread/r%75ns?stream=true", body: `{"prompt":"x"}`, direct: true},
+		{name: "encoded fixed collection segment", method: http.MethodPost, path: "/v1/thr%65ads/thread/runs?stream=true", body: `{"prompt":"x"}`, direct: true},
+		{name: "extra path segment", method: http.MethodPost, path: "/v1/threads/thread/extra/runs?stream=true", body: `{"prompt":"x"}`},
+		{name: "queued run", method: http.MethodPost, path: "/v1/threads/thread/runs", body: `{"prompt":"x"}`},
+		{name: "streaming resume", method: http.MethodPost, path: "/v1/threads/thread/resume?stream=true", body: `{"answers":{}}`, direct: true},
+		{name: "mutually exclusive resume", method: http.MethodPost, path: "/v1/threads/thread/resume?stream=true&background=true", body: `{"answers":{}}`},
+		{name: "synchronous resume", method: http.MethodPost, path: "/v1/threads/thread/resume", body: `{"answers":{}}`, direct: true},
+		{name: "body background resume", method: http.MethodPost, path: "/v1/threads/thread/resume", body: `{"answers":{},"background":true}`},
+		{name: "query background resume", method: http.MethodPost, path: "/v1/threads/thread/resume?background=true", body: `{"answers":{}}`},
+		{name: "malformed resume", method: http.MethodPost, path: "/v1/threads/thread/resume", body: `{"background":true`, direct: true},
+		{name: "reconcile", method: http.MethodPost, path: "/v1/threads/thread/reconcile", body: `{"key":"effect","verdict":{"applied":true}}`, direct: true},
+		{name: "read request", method: http.MethodGet, path: "/v1/threads/thread/resume", body: `{"answers":{}}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(test.method, test.path, strings.NewReader(test.body))
+			if got := controlPlaneDirectExecution(request); got != test.direct {
+				t.Fatalf("direct execution classification = %v, want %v", got, test.direct)
+			}
+			// Classification runs before the framework decoder. Even when the
+			// request is admitted as durable background work, the middleware must
+			// not consume or rewrite the operator's exact JSON bytes.
+			restored, err := io.ReadAll(request.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(restored) != test.body {
+				t.Fatalf("request body changed from %q to %q", test.body, restored)
+			}
+		})
+	}
+}
