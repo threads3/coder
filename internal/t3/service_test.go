@@ -583,6 +583,8 @@ func TestControlPlaneDirectExecutionClassification(t *testing.T) {
 	}{
 		{name: "streaming run", method: http.MethodPost, path: "/v1/threads/thread/runs?stream=true", body: `{"prompt":"x"}`, direct: true},
 		{name: "streaming encoded thread run", method: http.MethodPost, path: "/v1/threads/local%2Foperator%2Fthread/runs?stream=true", body: `{"prompt":"x"}`, direct: true},
+		{name: "encoded fixed run segment", method: http.MethodPost, path: "/v1/threads/thread/r%75ns?stream=true", body: `{"prompt":"x"}`, direct: true},
+		{name: "encoded fixed collection segment", method: http.MethodPost, path: "/v1/thr%65ads/thread/runs?stream=true", body: `{"prompt":"x"}`, direct: true},
 		{name: "extra path segment", method: http.MethodPost, path: "/v1/threads/thread/extra/runs?stream=true", body: `{"prompt":"x"}`},
 		{name: "queued run", method: http.MethodPost, path: "/v1/threads/thread/runs", body: `{"prompt":"x"}`},
 		{name: "streaming resume", method: http.MethodPost, path: "/v1/threads/thread/resume?stream=true", body: `{"answers":{}}`, direct: true},

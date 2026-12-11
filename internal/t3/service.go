@@ -10,6 +10,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -709,21 +710,35 @@ func controlPlaneExecutionEndpoint(r *http.Request) string {
 		return ""
 	}
 	// Match the same one-segment thread id shape as the framework ServeMux.
-	// EscapedPath is intentional: coder thread ids contain slashes encoded as
-	// %2F, while literal extra slashes are not valid run/resume/reconcile
-	// endpoints and must retain the framework's normal 404 rather than being
-	// rejected by this product guard.
-	rest, ok := strings.CutPrefix(r.URL.EscapedPath(), "/v1/threads/")
-	if !ok {
+	// Split the escaped path before decoding because coder thread ids contain
+	// slashes encoded as %2F: those slashes belong inside the wildcard segment,
+	// while literal extra slashes mean the request is not one of these routes.
+	// Each raw segment is then decoded individually because ServeMux compares
+	// fixed segments after unescaping; an operator-visible spelling such as
+	// r%75ns is therefore still the runs endpoint and must not bypass the
+	// split-plane guard.
+	escaped := r.URL.EscapedPath()
+	if !strings.HasPrefix(escaped, "/") {
 		return ""
 	}
-	parts := strings.Split(rest, "/")
-	if len(parts) != 2 || parts[0] == "" {
+	rawParts := strings.Split(strings.TrimPrefix(escaped, "/"), "/")
+	if len(rawParts) != 4 {
 		return ""
 	}
-	switch parts[1] {
+	parts := make([]string, len(rawParts))
+	for i, raw := range rawParts {
+		part, err := url.PathUnescape(raw)
+		if err != nil {
+			return ""
+		}
+		parts[i] = part
+	}
+	if parts[0] != "v1" || parts[1] != "threads" || parts[2] == "" {
+		return ""
+	}
+	switch parts[3] {
 	case "runs", "resume", "reconcile":
-		return parts[1]
+		return parts[3]
 	default:
 		return ""
 	}

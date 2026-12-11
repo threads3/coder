@@ -258,7 +258,7 @@ func TestControlPlaneServiceLeavesExecutionToWorker(t *testing.T) {
 	// requests in request context. The product split-plane mode must close that
 	// bypass rather than claiming workers are exclusive while leaving one HTTP
 	// execution path behind.
-	for _, path := range []string{"/v1/threads/thread/runs?stream=true", "/v1/threads/thread/resume?stream=true"} {
+	for _, path := range []string{"/v1/threads/thread/runs?stream=true", "/v1/threads/thread/r%75ns?stream=true", "/v1/threads/thread/resume?stream=true", "/v1/threads/thread/r%65sume?stream=true"} {
 		code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+path, "control-token", map[string]any{"prompt": "stream"})
 		if code != http.StatusConflict || !strings.Contains(string(body), "independent coder worker") {
 			t.Fatalf("streaming control-plane execution %s: code=%d body=%s", path, code, body)
