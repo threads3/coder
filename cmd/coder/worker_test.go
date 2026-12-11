@@ -1,0 +1,250 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/workspace"
+)
+
+// prepareWorkerPoolTask records one service-backed in-place task. The tests
+// use distinct repositories for distinct tasks because the checkout lock is
+// intentionally part of the worker-pool correctness boundary being exercised.
+func prepareWorkerPoolTask(t *testing.T, repo, state string) workspace.Workspace {
+	t.Helper()
+	w, err := workspace.Prepare(t.Context(), repo, state, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Model = "openai:coder-fixture"
+	w.ApprovalMode = "auto"
+	w.SessionBackend = workspace.SessionBackendSharedSQL
+	w.Thread = t3.ServiceThreadID(w.ID)
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func initWorkerPoolRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	return repo
+}
+
+func TestScanWorkerWorkspacesRegistersNewTasksIdempotently(t *testing.T) {
+	state := t.TempDir()
+	tokenFile := filepath.Join(state, "threads3", "sessions", "service", "operator-token")
+	if _, err := ensureServiceToken(tokenFile); err != nil {
+		t.Fatal(err)
+	}
+	repo := initWorkerPoolRepo(t)
+	recorded := prepareWorkerPoolTask(t, repo, state)
+	corrupt := filepath.Join(state, "tasks", "task-corrupt")
+	if err := os.MkdirAll(corrupt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corrupt, "workspace.json"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: 1, Token: "worker-test-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	if service.WorkspaceRegistered(recorded.ID) {
+		t.Fatal("workspace was registered before the worker scan")
+	}
+	var stderr bytes.Buffer
+	reporter := newWorkerWarningReporter(&stderr)
+	if registered := scanWorkerWorkspaces(t.Context(), state, service, tokenFile, reporter); registered != 1 {
+		t.Fatalf("first scan registered %d workspaces", registered)
+	}
+	if !service.WorkspaceRegistered(recorded.ID) {
+		t.Fatal("worker scan did not register the new workspace")
+	}
+	if registered := scanWorkerWorkspaces(t.Context(), state, service, tokenFile, reporter); registered != 0 {
+		t.Fatalf("second scan registered %d duplicate workspaces", registered)
+	}
+	if count := strings.Count(stderr.String(), "task-corrupt"); count != 1 {
+		t.Fatalf("corrupt-record warning repeated %d times: %s", count, stderr.String())
+	}
+}
+
+// blockingPoolProvider holds the first model request for each run open until
+// the test has observed two independent starts. That ordering is the actual
+// worker-pool property under test: two single-worker service processes sharing
+// one SQL queue must be able to execute independent workspace runs in parallel.
+func blockingPoolProvider(t *testing.T, started chan<- string, release <-chan struct{}) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.Error(w, "unexpected provider path", http.StatusNotFound)
+			return
+		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if !strings.Contains(string(raw), `"role":"tool"`) {
+			select {
+			case started <- string(raw):
+			case <-r.Context().Done():
+				return
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		chunk := func(delta map[string]any, finish any) {
+			data, err := json.Marshal(map[string]any{
+				"id": "worker-pool-fixture", "model": "coder-fixture",
+				"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}},
+			})
+			if err != nil {
+				t.Errorf("marshal SSE: %v", err)
+				return
+			}
+			fmt.Fprintf(w, "data: %s\n\n", data)
+		}
+		chunk(map[string]any{"role": "assistant", "content": "done"}, nil)
+		chunk(map[string]any{}, "stop")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+}
+
+func TestIndependentWorkerServicesShareSQLQueue(t *testing.T) {
+	started := make(chan string, 8)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	provider := blockingPoolProvider(t, started, release)
+	t.Cleanup(provider.Close)
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	t.Setenv("THREADS3_OPENAI_API", "chat")
+
+	state := t.TempDir()
+	first := prepareWorkerPoolTask(t, initWorkerPoolRepo(t), state)
+	second := prepareWorkerPoolTask(t, initWorkerPoolRepo(t), state)
+	workspaces, warnings := serviceWorkspaces(t.Context(), state)
+	if len(warnings) != 0 || len(workspaces) != 2 {
+		t.Fatalf("workspace export workspaces=%d warnings=%v", len(workspaces), warnings)
+	}
+
+	// Open two fully independent service objects over the same SQLite database.
+	// This is the in-process equivalent of two `coder worker` processes: they
+	// share durable queue rows and thread logs, but not registries, agents,
+	// worker goroutines or run-memory state.
+	openWorker := func(token string) *t3.Service {
+		store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+		if err != nil {
+			t.Fatal(err)
+		}
+		service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: 1, Token: token}, workspaces)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return service
+	}
+	workerA := openWorker("worker-a-token")
+	defer workerA.Close()
+	workerB := openWorker("worker-b-token")
+	defer workerB.Close()
+	api := httptest.NewServer(workerA.Handler())
+	defer api.Close()
+
+	firstPrompt := "POOLCASE_FIRST_" + first.ID
+	secondPrompt := "POOLCASE_SECOND_" + second.ID
+	firstRun, err := workerA.EnqueuePrompt(t.Context(), first.ID, first.Thread, firstPrompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondRun, err := workerA.EnqueuePrompt(t.Context(), second.ID, second.Thread, secondPrompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seen := map[string]bool{}
+	seenCount := 0
+	deadline := time.Now().Add(10 * time.Second)
+	for seenCount < 2 {
+		select {
+		case raw := <-started:
+			matched := false
+			for _, prompt := range []string{firstPrompt, secondPrompt} {
+				if strings.Contains(raw, prompt) {
+					matched = true
+					if !seen[prompt] {
+						seen[prompt] = true
+						seenCount++
+					}
+				}
+			}
+			if !matched {
+				t.Fatalf("unexpected model request: %s", raw)
+			}
+		case <-time.After(time.Until(deadline)):
+			t.Fatalf("independent workers did not start both runs concurrently: %#v", seen)
+		}
+	}
+	releaseOnce.Do(func() { close(release) })
+	waitServiceRun(t, api.Client(), api.URL, "worker-a-token", first.Thread, firstRun)
+	waitServiceRun(t, api.Client(), api.URL, "worker-a-token", second.Thread, secondRun)
+}
+
+func TestWorkerCommandRejectsInvalidArguments(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := workerCommand(context.Background(), []string{"--workers", "0"}, &stdout, &stderr); code == 0 {
+		t.Fatal("worker command accepted zero workers")
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("worker usage wrote stdout: %q", stdout.String())
+	}
+}
+
+func TestWorkerCommandRejectsTokenInsideExportedWorkspace(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("CODER_HOME", state)
+	repo := initWorkerPoolRepo(t)
+	prepareWorkerPoolTask(t, repo, state)
+	tokenFile := filepath.Join(repo, "operator-token")
+	if _, err := ensureServiceToken(tokenFile); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := workerCommand(context.Background(), []string{"--token-file", tokenFile}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatal("worker accepted a control-plane token inside an exported workspace")
+	}
+	if !strings.Contains(stderr.String(), "must not be inside exported workspace") {
+		t.Fatalf("worker token-location error %q", stderr.String())
+	}
+}

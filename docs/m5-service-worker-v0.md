@@ -7,6 +7,7 @@
 当前实现：
 
 - 新增 `coder serve`，在 loopback 地址提供 threads3 原生 REST/SSE 内核和 coder 产品级任务控制 API。
+- 新增 `coder worker`，不开放 HTTP 控制面，只在同一共享 SQL queue 上运行 worker，并周期性扫描任务记录注册 workspace agent；同一宿主机可运行多个独立 worker 进程组成小型 worker 池。
 - 新启动任务记录在共享 SQLite thread store 中；`coder resume`、`coder task revise` 和 service worker 可以使用同一份会话日志。
 - service 使用同一个 SQLite 数据库中的 durable SQL queue；worker 崩溃后未确认的队列项可以重新租用，线程写所有权由 SQL lease 跨进程保护。
 - 每个任务 workspace 作为一个 service agent 暴露，agent 名为任务 ID。
@@ -22,9 +23,9 @@
 v0 仍不是完整托管 worker 池：
 
 - 不自动轮询或接收 GitHub issue；intake 必须是一次显式 authenticated API 调用。控制台也只能使用这组 API 和 x/serve REST/SSE，不能绕过 durable log。
-- 只支持单宿主 SQLite/loopback。多机 worker 调度、TLS/OIDC、多租户 quota 和远程 sandbox 是后续切片。
+- 只支持单宿主 SQLite/loopback。`coder worker` 的“池”是同一宿主机上的多进程扩展，不是多机放置；跨机 worker 调度、TLS/OIDC、多租户 quota 和远程 sandbox 是后续切片。
 - 服务启动后创建的**已有任务之外的旧 JSONL 会话不会迁移**。`workspace.json` 空 `session_backend` 表示 legacy per-project JSONL；新任务写入 `session_backend: shared-sql`。legacy workspace 仍可被 service 用于新 thread，但旧 thread 不会出现在 SQL store 中。
-- 动态扫描是显式操作而不是后台 watcher；service 不会自动把磁盘上新出现的任务注册成可执行 agent。
+- service 控制面的动态扫描仍是显式 API 操作；service 本身不做后台 watcher。独立 `coder worker` 为了发现并执行新 intake 的队列项，会按 `--scan-interval` 在本地任务记录上周期性扫描，但扫描只注册 agent，不会自行创建输入或绕过 queue admission。
 - `coder serve` 不替换人工发布/审批边界；REST approve/reconcile 只是同一 durable approval 机制的服务入口。
 
 ## 存储布局
@@ -52,7 +53,7 @@ operator token 默认是：
 
 ## 动态注册和任务 intake
 
-`coder serve` 启动时仍会扫描已有任务；启动后新增的任务有两条显式路径：
+`coder serve` 启动时仍会扫描已有任务；启动后新增的任务有两条显式控制面路径：
 
 - `POST /coder/v1/tasks/scan`：重新扫描任务记录，把尚未注册的合法 workspace 注册为 agent。重复扫描幂等，单个损坏记录只产生 warning，不影响其他任务。
 - `POST /coder/v1/tasks/intake`：一步创建并启动新任务。请求 JSON：
@@ -73,7 +74,7 @@ operator token 默认是：
 
 service worker 在每次 invocation、审批 resume 或 outcome-unknown reconcile 到达终态时，仍在 workspace 锁内为 issue 任务生成 `patch.diff`/`patch.json` 并合并 `evidence.json`。证据从共享 durable thread log 重建 committed tool-use/tool-result（包括 `/task/`、`/async/` 子线程），并用 artifact 中持久化的 thread cursor 精确限定“上次成功写入证据之后”的新消息；因此审批前后的证据不会互相伪装成新结果，进程重启或 reconcile 也不会丢失已提交但尚未写 artifact 的消息。operator 另建的 REST thread 不会混入 issue 证据。operator 取消运行时，artifact 提取使用有上限的取消独立上下文。artifact 写入失败不会把已经完成的模型运行改写为队列失败，而是追加到任务目录的 `artifact-errors.jsonl`；`coder task evidence` 在 evidence 缺失时会指出该诊断文件。
 
-scan/intake 两个写端点和控制台读端点都与 `/v1` 使用同一个 operator bearer token，但在产品 mux 层独立验证。这样即使未来调整 x/serve 适配器路由，也不会意外出现未认证的任务创建入口。v0 不做自动 issue polling、批量 intake、流式控制台 transcript 或多租户身份映射。
+scan/intake 两个写端点和控制台读端点都与 `/v1` 使用同一个 operator bearer token，但在产品 mux 层独立验证。这样即使未来调整 x/serve 适配器路由，也不会意外出现未认证的任务创建入口。`coder worker` 不监听 HTTP，也不读取或创建 operator token；它只持有进程内随机凭证来满足嵌入式 x/serve kernel 的构造边界。`--token-file` 仅用于重复 service scan 的凭证位置校验，防止包含控制面 token 的 in-place workspace 被 worker 自动注册；worker 不读取 token 内容，但要求该路径已经存在，避免把未来才会创建的凭证位置误判为安全。v0 不做自动 issue polling、批量 intake、流式控制台 transcript 或多租户身份映射。
 
 ## Web 控制台 v0
 
@@ -110,7 +111,7 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 - `Resume` / `Reconcile`：锁覆盖该操作；`Steer` 不加 workspace 锁，因为它只写会话 inbox/input，真正消费 steering 的 active invocation 已持有锁；
 - run 因审批暂停并返回后锁释放，因此 operator 可以恢复审批。
 
-这与 CLI 使用同一个 crash-released workspace lock。它不是分布式放置调度器；多机器 worker 需要后续引入共享 placement/lease 语义。
+这与 CLI 使用同一个 crash-released workspace lock。多进程 worker 池可以安全共享同一宿主机的 queue；同一 checkout 的执行仍被该锁序列化。它不是分布式放置调度器；多机器 worker 需要后续引入共享 placement/lease 语义。
 
 ## 恢复和崩溃语义
 
@@ -122,5 +123,5 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 ## 后续切片建议
 
 1. 控制台后续：流式 transcript/SSE、outcome-unknown reconcile 操作和富 diff/evidence 视图，仍复用 REST/SSE 和 coder 控制 API。
-2. 多 worker 放置：在共享 queue 上增加 workspace-aware placement，而不是仅靠本地文件锁。
+2. 跨机 worker 放置：在共享 queue 上增加 workspace-aware placement，而不是把单宿主多进程池误认为远程执行能力。
 3. TLS/OIDC 或多租户 principal 后再开放非 loopback listener。
