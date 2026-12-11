@@ -99,6 +99,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
   overflow-wrap: anywhere;
 }
 .restore-entry.failed { border-color: #fca5a5; background: #fff1f2; }
+.restore-entry button { margin-top: .45rem; }
 
 .pending {
   border: 1px solid #facc15;

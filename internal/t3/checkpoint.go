@@ -39,6 +39,12 @@ var (
 	// that started them, so run/approval state alone cannot prove that nothing
 	// will write to the checkout while files are being rolled back.
 	ErrRestoreActiveProcesses = errors.New("cannot restore while managed background processes may still write")
+	// ErrRestoreCheckpointNotFound marks a well-formed operator checkpoint ID
+	// that does not exist in this worktree's per-worktree recovery namespace.
+	// It is a client-input error rather than repository corruption: no safety
+	// backup or audit entry should be created for a rollback target that never
+	// resolved.
+	ErrRestoreCheckpointNotFound = errors.New("checkpoint is not present in this workspace")
 )
 
 func CreateCheckpoint(ctx context.Context, dir string) (string, error) {
@@ -73,6 +79,17 @@ func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, addit
 	}
 	if err := checkGitEnvironment(); err != nil {
 		return CheckpointRestore{}, err
+	}
+	// Resolve the exact target in this worktree before opening thread stores or
+	// creating the mandatory backup. Checkpoint refs live in Git's per-worktree
+	// namespace, so a valid-looking ID copied from another task must be a
+	// client-input error here rather than a failed rollback with a misleading
+	// recovery checkpoint.
+	if _, err := code.LookupCheckpoint(ctx, cfg.Workdir, id); err != nil {
+		if errors.Is(err, code.ErrCheckpointNotFound) {
+			return CheckpointRestore{}, fmt.Errorf("%w %q", ErrRestoreCheckpointNotFound, id)
+		}
+		return CheckpointRestore{}, fmt.Errorf("inspect checkpoint %s: %w", id, err)
 	}
 	store, closeStore, err := configuredThreadStore(cfg)
 	if err != nil {

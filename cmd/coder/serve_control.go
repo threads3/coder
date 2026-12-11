@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -154,10 +155,13 @@ type serviceReviseResponse struct {
 	Status string `json:"status"`
 }
 
-// serviceRestoreRequest is intentionally compare-and-swap shaped. Rollback is
-// destructive even in a local single-operator console, and the browser already
-// knows the checkpoint it reviewed; requiring that exact ID prevents a stale
-// request or confused task selection from becoming an implicit confirmation.
+// serviceRestoreRequest carries the exact immutable checkpoint target chosen by
+// the operator. The initial task checkpoint is not privileged: safety
+// checkpoints created before earlier rollbacks are equally valid recovery
+// targets. Requiring the explicit ID is the confirmation boundary rather than
+// an authorization rule; the authenticated local operator already has the same
+// recovery power through the CLI, and audit history is a discovery aid rather
+// than a permission gate.
 type serviceRestoreRequest struct {
 	Checkpoint string `json:"checkpoint"`
 }
@@ -231,10 +235,11 @@ func decodeServiceJSON(w http.ResponseWriter, r *http.Request, value any) bool {
 
 // restore is the console's destructive undo boundary. It combines three
 // independent guards rather than relying on any one snapshot: the operator
-// must echo the reviewed checkpoint ID, active queued/running service work is
-// rejected through the framework's agent-wide operational projection, and the
-// normal workspace execution lock serializes rollback with CLI or worker
-// execution. The active-run projection is deliberately checked again inside
+// must submit the exact checkpoint ID being restored, active queued/running
+// service work is rejected through the framework's agent-wide operational
+// projection, and the normal workspace execution lock serializes rollback with
+// CLI or worker execution. The active-run projection is deliberately checked
+// again inside
 // the lock; a run admitted after that second check cannot execute until the
 // lock is released, so its execution is ordered after the completed rollback.
 func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
@@ -255,8 +260,17 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 	if !decodeServiceJSON(w, r, &request) {
 		return
 	}
-	if strings.TrimSpace(request.Checkpoint) == "" {
+	target := strings.TrimSpace(request.Checkpoint)
+	if target == "" {
 		writeServiceError(w, http.StatusBadRequest, errors.New("checkpoint is required"))
+		return
+	}
+	if len(target) != 24 {
+		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("invalid checkpoint id %q", target))
+		return
+	}
+	if _, err := hex.DecodeString(target); err != nil {
+		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("invalid checkpoint id %q", target))
 		return
 	}
 	id := r.PathValue("id")
@@ -271,10 +285,6 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 	}
 	if item.Checkpoint == "" {
 		writeServiceError(w, http.StatusConflict, errors.New("task does not have a recorded checkpoint"))
-		return
-	}
-	if request.Checkpoint != item.Checkpoint {
-		writeServiceError(w, http.StatusConflict, errors.New("checkpoint does not match the task record; refresh and review the restore target"))
 		return
 	}
 	active, err := c.activeRunsForRestore(r.Context(), id)
@@ -315,7 +325,7 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 			return serviceActiveRunsError(active)
 		}
 		cfg := taskConfig(c.state, item)
-		restoreResult, err = t3.RestoreCheckpoint(opCtx, cfg, item.Thread, item.Checkpoint, t3.ServiceStorePath(c.state))
+		restoreResult, err = t3.RestoreCheckpoint(opCtx, cfg, item.Thread, target, t3.ServiceStorePath(c.state))
 		if err != nil {
 			// Undo can fail after the mandatory backup checkpoint was created. Keep
 			// that pointer in the audit even though the overall operation failed;
@@ -323,7 +333,7 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 			// worktree. Audit failure is secondary to the original rollback error.
 			if restoreResult.SafetyCheckpoint != "" {
 				_ = workspace.AppendRestoreAudit(c.state, id, workspace.RestoreAuditEntry{
-					Checkpoint: item.Checkpoint, SafetyCheckpoint: restoreResult.SafetyCheckpoint,
+					Checkpoint: target, SafetyCheckpoint: restoreResult.SafetyCheckpoint,
 					Status: "failed", Error: err.Error(),
 				})
 			}
@@ -339,7 +349,7 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 			artifactWarning = artifactError
 		}
 		if err := workspace.AppendRestoreAudit(c.state, id, workspace.RestoreAuditEntry{
-			Checkpoint: item.Checkpoint, SafetyCheckpoint: restoreResult.SafetyCheckpoint,
+			Checkpoint: target, SafetyCheckpoint: restoreResult.SafetyCheckpoint,
 			Status: "restored", ArtifactWarning: artifactWarning,
 		}); err != nil {
 			auditWarning = err.Error()
@@ -349,13 +359,15 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 	unlockErr := unlock()
 	if err := errors.Join(restoreErr, unlockErr); err != nil {
 		status := http.StatusInternalServerError
-		if restoreConflict(restoreErr) {
+		if errors.Is(restoreErr, t3.ErrRestoreCheckpointNotFound) {
+			status = http.StatusBadRequest
+		} else if restoreConflict(restoreErr) {
 			status = http.StatusConflict
 		}
 		writeServiceError(w, status, err)
 		return
 	}
-	writeServiceJSON(w, http.StatusOK, serviceRestoreResponse{TaskID: id, Checkpoint: item.Checkpoint, SafetyCheckpoint: restoreResult.SafetyCheckpoint, Status: "restored", ArtifactWarning: artifactWarning, AuditWarning: auditWarning})
+	writeServiceJSON(w, http.StatusOK, serviceRestoreResponse{TaskID: id, Checkpoint: target, SafetyCheckpoint: restoreResult.SafetyCheckpoint, Status: "restored", ArtifactWarning: artifactWarning, AuditWarning: auditWarning})
 }
 
 func restoreConflict(err error) bool {

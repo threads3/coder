@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,44 @@ import (
 	codingtools "github.com/threads3/threads3/tools/coding"
 	"github.com/threads3/threads3/x/code"
 )
+
+// TestRestoreCheckpointRejectsUnresolvedTargetBeforeBackup covers the operator
+// typo/copy-paste boundary that must never reach rollback setup: a well-formed
+// checkpoint ID from another task is not present in this worktree, so restore
+// must fail before creating even a safety checkpoint. Counting every ref in
+// the checkpoint recovery namespace proves the failed validation did not
+// silently mutate the namespace it was supposed to protect.
+func TestRestoreCheckpointRejectsUnresolvedTargetBeforeBackup(t *testing.T) {
+	workdir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = workdir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return string(out)
+	}
+	git("init", "-q")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+	if _, err := CreateCheckpoint(t.Context(), workdir); err != nil {
+		t.Fatal(err)
+	}
+	countCheckpoints := func() int {
+		return len(strings.Fields(git("for-each-ref", "--format=%(refname)", "refs/worktree/threads3/checkpoints/")))
+	}
+	before := countCheckpoints()
+
+	cfg := Config{Workdir: workdir, ConfigDir: t.TempDir(), ApprovalMode: "ask"}
+	_, err := RestoreCheckpoint(t.Context(), cfg, "missing-thread", "000000000000000000000000")
+	if !errors.Is(err, ErrRestoreCheckpointNotFound) {
+		t.Fatalf("unresolved checkpoint restore error = %v", err)
+	}
+	if after := countCheckpoints(); after != before {
+		t.Fatalf("unresolved restore changed checkpoint count from %d to %d", before, after)
+	}
+}
 
 // TestRestoreCheckpointBlocksManagedBackgroundProcess reproduces the rollback
 // hazard unique to supervised background bash: the durable turn can be finished

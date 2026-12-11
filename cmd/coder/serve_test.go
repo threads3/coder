@@ -1047,12 +1047,23 @@ func TestServiceControlRestoreCheckpoint(t *testing.T) {
 		t.Fatalf("unauthenticated restore %d: %s", code, body)
 	}
 	code, body := serviceControlRequest(t, api.Client(), "POST", restoreURL, "control-token", map[string]string{"checkpoint": "wrong-checkpoint"})
-	if code != http.StatusConflict {
+	if code != http.StatusBadRequest {
 		t.Fatalf("wrong checkpoint restore %d: %s", code, body)
 	}
 	raw, err := os.ReadFile(filepath.Join(item.Path, "sample.txt"))
 	if err != nil || string(raw) != "agent edit" {
 		t.Fatalf("wrong checkpoint mutated workspace contents=%q err=%v", raw, err)
+	}
+	// A well-formed checkpoint from another task is not a restore target in
+	// this worktree. The request must fail before coder snapshots anything:
+	// otherwise every operator typo would create a confusing safety checkpoint
+	// and audit entry for a rollback that never began.
+	code, body = serviceControlRequest(t, api.Client(), "POST", restoreURL, "control-token", map[string]string{"checkpoint": "000000000000000000000000"})
+	if code != http.StatusBadRequest {
+		t.Fatalf("unresolved checkpoint restore %d: %s", code, body)
+	}
+	if history, err := workspace.ReadRestoreAudit(state, item.ID); err != nil || len(history) != 0 {
+		t.Fatalf("unresolved checkpoint created restore audit %+v err=%v", history, err)
 	}
 	code, body = serviceControlRequest(t, api.Client(), "POST", restoreURL, "control-token", map[string]string{"checkpoint": item.Checkpoint})
 	if code != http.StatusOK {
@@ -1107,6 +1118,33 @@ func TestServiceControlRestoreCheckpoint(t *testing.T) {
 	}
 	if !patchMeta.Empty {
 		t.Fatalf("restore left non-empty current patch metadata: %s", patchMetaRaw)
+	}
+
+	// The audit entry is an actionable recovery control, not merely a display
+	// string: posting the exact pre-restore safety checkpoint must roll forward
+	// to the state captured immediately before the first rollback. This is the
+	// console equivalent of the CLI's explicit checkpoint recovery path.
+	code, body = serviceControlRequest(t, api.Client(), "POST", restoreURL, "control-token", map[string]string{"checkpoint": restored.SafetyCheckpoint})
+	if code != http.StatusOK {
+		t.Fatalf("safety checkpoint restore %d: %s", code, body)
+	}
+	var recovered serviceRestoreResponse
+	if err := json.Unmarshal(body, &recovered); err != nil {
+		t.Fatal(err)
+	}
+	if recovered.Checkpoint != restored.SafetyCheckpoint || recovered.SafetyCheckpoint == "" || recovered.SafetyCheckpoint == restored.SafetyCheckpoint {
+		t.Fatalf("safety restore response %+v", recovered)
+	}
+	raw, err = os.ReadFile(filepath.Join(item.Path, "sample.txt"))
+	if err != nil || string(raw) != "agent edit" {
+		t.Fatalf("safety checkpoint restored contents %q err=%v", raw, err)
+	}
+	history, err = workspace.ReadRestoreAudit(state, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 2 || history[1].Checkpoint != restored.SafetyCheckpoint || history[1].SafetyCheckpoint != recovered.SafetyCheckpoint || history[1].Status != "restored" {
+		t.Fatalf("restore audit after safety recovery %+v", history)
 	}
 
 	// Queue-first service work can exist before its durable thread log exists.
@@ -1554,7 +1592,7 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	// recursively constructed approval answers plus background queue admission
 	// for both resume and reconcile. The executable halves of those contracts
 	// are covered by the service intake and reconcile integration tests.
-	for _, fragment := range []string{"function decisionAnswersRaw", "approvalResumeBody", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList", "function renderTranscript", "record.threadID", "function activeTranscriptBranch", "/entries?from=", "transcriptTimer", "tool_use", "tool_result", "pendingRenderKey", "detailRefreshInFlight", "approvalDrafts", "queueApprovalEdit", "queueApprovalRespond", "Replacement args JSON", "Respond without running", "function renderOutcomeUnknown", "function queueReconcileVerdict", "function reconcileRequestBody", "bodyText", "effect_id", "write_id", "reconcileDrafts", "Effect happened", "Effect did not happen", "function renderPatchArtifact", "function renderEvidenceArtifact", "function renderArtifact", "diff-file-header", "diff-add", "diff-del", "successful exact commands", "pending approval commands", "raw evidence JSON", "artifact-raw-details", "successful commands without exact input", "function restoreCheckpoint", "updateRestoreControls", "/restore", "checkpoint_id", "restoringCheckpoint", "openArtifact", "artifactSeq", "function renderRestoreHistory", "restore_history", "safety_checkpoint"} {
+	for _, fragment := range []string{"function decisionAnswersRaw", "approvalResumeBody", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList", "function renderTranscript", "record.threadID", "function activeTranscriptBranch", "/entries?from=", "transcriptTimer", "tool_use", "tool_result", "pendingRenderKey", "detailRefreshInFlight", "approvalDrafts", "queueApprovalEdit", "queueApprovalRespond", "Replacement args JSON", "Respond without running", "function renderOutcomeUnknown", "function queueReconcileVerdict", "function reconcileRequestBody", "bodyText", "effect_id", "write_id", "reconcileDrafts", "Effect happened", "Effect did not happen", "function renderPatchArtifact", "function renderEvidenceArtifact", "function renderArtifact", "diff-file-header", "diff-add", "diff-del", "successful exact commands", "pending approval commands", "raw evidence JSON", "artifact-raw-details", "successful commands without exact input", "function restoreCheckpoint", "updateRestoreControls", "/restore", "checkpoint_id", "restoringCheckpoint", "openArtifact", "artifactSeq", "function renderRestoreHistory", "restore_history", "safety_checkpoint", "restore-safety-button", "Recover pre-restore state", "$('restoreButton').addEventListener('click', () => restoreCheckpoint())"} {
 		if !bytes.Contains(body, []byte(fragment)) {
 			t.Fatalf("console asset lost approval fragment %q", fragment)
 		}
