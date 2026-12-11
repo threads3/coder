@@ -217,7 +217,7 @@ func TestInteractiveForkPersistsTaskThread(t *testing.T) {
 	if err != nil || got.Status != NeedsApproval {
 		t.Fatalf("fork resume inspection = %+v; err=%v", got, err)
 	}
-	if err := RestoreCheckpoint(t.Context(), cfg, saved.Thread, saved.Checkpoint); err == nil ||
+	if _, err := RestoreCheckpoint(t.Context(), cfg, saved.Thread, saved.Checkpoint); err == nil ||
 		!strings.Contains(err.Error(), "waiting for an answer") {
 		t.Fatalf("restore did not reject the fork's pending approval: %v", err)
 	}

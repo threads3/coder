@@ -56,7 +56,7 @@ func TestRestoreCheckpointBlocksManagedBackgroundProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = RestoreCheckpoint(t.Context(), cfg, "missing-thread", checkpoint)
+	_, err = RestoreCheckpoint(t.Context(), cfg, "missing-thread", checkpoint)
 	if !errors.Is(err, ErrRestoreActiveProcesses) {
 		t.Fatalf("restore with live background process error = %v", err)
 	}
@@ -81,10 +81,75 @@ func TestRestoreCheckpointBlocksManagedBackgroundProcess(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if err := RestoreCheckpoint(t.Context(), cfg, "missing-thread", checkpoint); err != nil {
+	restored, err := RestoreCheckpoint(t.Context(), cfg, "missing-thread", checkpoint)
+	if err != nil {
 		t.Fatalf("restore after background process exit: %v", err)
+	}
+	if restored.Checkpoint != checkpoint || restored.SafetyCheckpoint == "" || restored.SafetyCheckpoint == checkpoint {
+		t.Fatalf("unexpected restore result %+v", restored)
 	}
 	if _, err := os.Stat(filepath.Join(workdir, "rollback.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rollback.txt after restore: %v", err)
+	}
+	// The backup is a real whole-worktree checkpoint, not merely an audit label:
+	// undoing it must bring back the uncommitted file that rollback discarded.
+	if err := code.UndoCheckpoint(t.Context(), workdir, restored.SafetyCheckpoint); err != nil {
+		t.Fatalf("undo to pre-restore safety checkpoint: %v", err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(workdir, "rollback.txt")); err != nil || string(raw) != "new" {
+		t.Fatalf("safety checkpoint did not recover pre-restore file: %q err=%v", raw, err)
+	}
+}
+
+// TestRestoreCheckpointPreservesIgnoredGeneratedFile reproduces the restore
+// safety hole at the product boundary: an old checkpoint can contain a file as
+// ordinary untracked data even though the operator later starts ignoring it.
+// The mandatory safety checkpoint cannot contain those ignored current bytes,
+// so product rollback must inherit the framework rule that preserves them
+// instead of overwriting them with the stale checkpointed copy.
+func TestRestoreCheckpointPreservesIgnoredGeneratedFile(t *testing.T) {
+	workdir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = workdir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	if err := os.WriteFile(filepath.Join(workdir, ".gitignore"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".gitignore")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	if err := os.WriteFile(filepath.Join(workdir, "generated.txt"), []byte("checkpoint"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := CreateCheckpoint(t.Context(), workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, ".gitignore"), []byte("generated.txt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, "generated.txt"), []byte("current"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("check-ignore", "generated.txt")
+
+	cfg := Config{Workdir: workdir, ConfigDir: t.TempDir(), ApprovalMode: "ask"}
+	restored, err := RestoreCheckpoint(t.Context(), cfg, "missing-thread", checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.SafetyCheckpoint == "" {
+		t.Fatal("restore did not report its mandatory safety checkpoint")
+	}
+	if raw, err := os.ReadFile(filepath.Join(workdir, "generated.txt")); err != nil || string(raw) != "current" {
+		t.Fatalf("ignored generated file after restore: %q err=%v", raw, err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(workdir, ".gitignore")); err != nil || len(raw) != 0 {
+		t.Fatalf("ignore rules after restore: %q err=%v", raw, err)
 	}
 }

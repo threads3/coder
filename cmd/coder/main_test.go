@@ -484,6 +484,13 @@ func TestTaskLifecycle(t *testing.T) {
 		t.Fatalf("canonical patch artifact missing: %v", err)
 	}
 	command(0, "restore", w.ID)
+	history, err := workspace.ReadRestoreAudit(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 1 || history[0].Checkpoint != w.Checkpoint || history[0].SafetyCheckpoint == "" || history[0].Status != "restored" {
+		t.Fatalf("restore audit %+v", history)
+	}
 	protected := filepath.Join(w.Path, "protected.txt")
 	if got, err := os.ReadFile(protected); err != nil || string(got) != "ignored before restore" {
 		t.Fatalf("restore lost newly ignored file: %q (%v)", got, err)
@@ -508,6 +515,32 @@ func TestTaskLifecycle(t *testing.T) {
 	if err := json.Unmarshal(patchMetaRaw, &patchMeta); err != nil || patchMeta.Empty || !reflect.DeepEqual(patchMeta.Files, []string{"protected.txt"}) {
 		t.Fatalf("restored patch metadata=%s err=%v", patchMetaRaw, err)
 	}
+	// The audit entry is actionable rather than informational: naming the
+	// pre-restore safety checkpoint explicitly restores the worktree state that
+	// the first rollback discarded. Recovery must also work when the audit file
+	// itself was lost after a crash; the checkpoint ref is the durable backup and
+	// the audit is only its discovery view.
+	safetyCheckpoint := history[0].SafetyCheckpoint
+	auditPath := filepath.Join(state, "tasks", w.ID, "restore-history.jsonl")
+	if err := os.Remove(auditPath); err != nil {
+		t.Fatal(err)
+	}
+	command(1, "restore", w.ID, "not-a-checkpoint")
+	command(0, "restore", w.ID, safetyCheckpoint)
+	if got, err := os.ReadFile(filepath.Join(w.Path, "sample.txt")); err != nil || string(got) != "unstaged" {
+		t.Fatalf("safety checkpoint restored sample.txt %q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(w.Path, "extra.txt")); err != nil || string(got) != "untracked" {
+		t.Fatalf("safety checkpoint restored extra.txt %q err=%v", got, err)
+	}
+	history, err = workspace.ReadRestoreAudit(state, w.ID)
+	if err != nil || len(history) != 1 || history[0].Checkpoint != safetyCheckpoint || history[0].Status != "restored" {
+		t.Fatalf("restore audit after safety recovery %+v err=%v", history, err)
+	}
+	// Return to the task's original clean checkpoint before exercising cleanup;
+	// this also proves the audited checkpoint graph remains usable after a
+	// recovery chain rather than only after the first rollback.
+	command(0, "restore", w.ID)
 	command(0, "cleanup", w.ID)
 	command(1, "open", w.ID)
 	if out := bytes.TrimSpace(command(0, "list")); string(out) != "[]" {

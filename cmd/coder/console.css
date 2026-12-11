@@ -85,6 +85,21 @@ tbody tr:hover, tbody tr.selected { background: #eff6ff; }
 dl { display: grid; grid-template-columns: 9rem 1fr; gap: .35rem .7rem; margin: 0; font-size: .86rem; }
 dt { color: #64748b; font-weight: 700; }
 dd { margin: 0; overflow-wrap: anywhere; }
+
+.restore-entry {
+  border: 1px solid #dbe2ef;
+  border-radius: 8px;
+  padding: .55rem .65rem;
+  margin: .45rem 0;
+  background: #f8fafc;
+}
+.restore-entry .key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: .76rem;
+  overflow-wrap: anywhere;
+}
+.restore-entry.failed { border-color: #fca5a5; background: #fff1f2; }
+
 .pending {
   border: 1px solid #facc15;
   background: #fffbeb;

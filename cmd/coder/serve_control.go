@@ -163,10 +163,12 @@ type serviceRestoreRequest struct {
 }
 
 type serviceRestoreResponse struct {
-	TaskID          string `json:"task_id"`
-	Checkpoint      string `json:"checkpoint"`
-	Status          string `json:"status"`
-	ArtifactWarning string `json:"artifact_warning,omitempty"`
+	TaskID           string `json:"task_id"`
+	Checkpoint       string `json:"checkpoint"`
+	SafetyCheckpoint string `json:"safety_checkpoint"`
+	Status           string `json:"status"`
+	ArtifactWarning  string `json:"artifact_warning,omitempty"`
+	AuditWarning     string `json:"audit_warning,omitempty"`
 }
 
 // handler installs the control plane under /coder/ and leaves every other
@@ -302,6 +304,8 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	artifactWarning := ""
+	auditWarning := ""
+	var restoreResult t3.CheckpointRestore
 	restoreErr := func() error {
 		active, err := c.activeRunsForRestore(opCtx, id)
 		if err != nil {
@@ -311,7 +315,18 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 			return serviceActiveRunsError(active)
 		}
 		cfg := taskConfig(c.state, item)
-		if err := t3.RestoreCheckpoint(opCtx, cfg, item.Thread, item.Checkpoint, t3.ServiceStorePath(c.state)); err != nil {
+		restoreResult, err = t3.RestoreCheckpoint(opCtx, cfg, item.Thread, item.Checkpoint, t3.ServiceStorePath(c.state))
+		if err != nil {
+			// Undo can fail after the mandatory backup checkpoint was created. Keep
+			// that pointer in the audit even though the overall operation failed;
+			// it may be the only precise recovery ref for a partially restored
+			// worktree. Audit failure is secondary to the original rollback error.
+			if restoreResult.SafetyCheckpoint != "" {
+				_ = workspace.AppendRestoreAudit(c.state, id, workspace.RestoreAuditEntry{
+					Checkpoint: item.Checkpoint, SafetyCheckpoint: restoreResult.SafetyCheckpoint,
+					Status: "failed", Error: err.Error(),
+				})
+			}
 			return err
 		}
 		// patch.diff is defined as the current reviewable workspace diff, not an
@@ -322,6 +337,12 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 		// passes do not describe the now-empty patch.
 		if _, artifactError := writeCurrentPatchArtifact(opCtx, c.state, item, io.Discard); artifactError != "" {
 			artifactWarning = artifactError
+		}
+		if err := workspace.AppendRestoreAudit(c.state, id, workspace.RestoreAuditEntry{
+			Checkpoint: item.Checkpoint, SafetyCheckpoint: restoreResult.SafetyCheckpoint,
+			Status: "restored", ArtifactWarning: artifactWarning,
+		}); err != nil {
+			auditWarning = err.Error()
 		}
 		return nil
 	}()
@@ -334,7 +355,7 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, status, err)
 		return
 	}
-	writeServiceJSON(w, http.StatusOK, serviceRestoreResponse{TaskID: id, Checkpoint: item.Checkpoint, Status: "restored", ArtifactWarning: artifactWarning})
+	writeServiceJSON(w, http.StatusOK, serviceRestoreResponse{TaskID: id, Checkpoint: item.Checkpoint, SafetyCheckpoint: restoreResult.SafetyCheckpoint, Status: "restored", ArtifactWarning: artifactWarning, AuditWarning: auditWarning})
 }
 
 func restoreConflict(err error) bool {

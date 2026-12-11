@@ -2,6 +2,7 @@ package t3
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,16 @@ import (
 	codingtools "github.com/threads3/threads3/tools/coding"
 	"github.com/threads3/threads3/x/code"
 )
+
+// CheckpointRestore describes the completed rollback plus the recovery ref
+// captured immediately before it. SafetyCheckpoint is the operator's way back
+// to the pre-rollback worktree: restore is destructive by design, so coder
+// never performs it without first committing that state into the checkpoint
+// ref namespace.
+type CheckpointRestore struct {
+	Checkpoint       string
+	SafetyCheckpoint string
+}
 
 var (
 	// ErrRestoreNeedsReconciliation marks a destructive rollback blocked by an
@@ -50,13 +61,22 @@ func CreateCheckpoint(ctx context.Context, dir string) (string, error) {
 // does not have to infer product state-directory layout from Config. Missing
 // additional databases are skipped because their absence proves no service
 // thread exists; present but unreadable/corrupt databases fail closed.
-func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, additionalStorePaths ...string) error {
+func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, additionalStorePaths ...string) (CheckpointRestore, error) {
+	// Validate the target before creating the mandatory safety backup. An
+	// operator typo or corrupt task record must not add a new checkpoint ref and
+	// then fail only inside UndoCheckpoint.
+	if len(id) != 24 {
+		return CheckpointRestore{}, fmt.Errorf("invalid checkpoint id %q", id)
+	}
+	if _, err := hex.DecodeString(id); err != nil {
+		return CheckpointRestore{}, fmt.Errorf("invalid checkpoint id %q", id)
+	}
 	if err := checkGitEnvironment(); err != nil {
-		return err
+		return CheckpointRestore{}, err
 	}
 	store, closeStore, err := configuredThreadStore(cfg)
 	if err != nil {
-		return err
+		return CheckpointRestore{}, err
 	}
 	if closeStore != nil {
 		defer closeStore()
@@ -67,7 +87,7 @@ func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, addit
 	// actually is.
 	env, err := code.Prepare(code.Config{Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: code.ModeAsk, SessionStore: store})
 	if err != nil {
-		return err
+		return CheckpointRestore{}, err
 	}
 	type storeView struct {
 		store  log.Store
@@ -85,11 +105,11 @@ func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, addit
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 			continue
 		} else if err != nil {
-			return fmt.Errorf("inspect additional session store %q: %w", path, err)
+			return CheckpointRestore{}, fmt.Errorf("inspect additional session store %q: %w", path, err)
 		}
 		additional, closer, err := openSQLThreadStore(path)
 		if err != nil {
-			return fmt.Errorf("open additional session store %q: %w", path, err)
+			return CheckpointRestore{}, fmt.Errorf("open additional session store %q: %w", path, err)
 		}
 		views = append(views, storeView{store: additional, shared: true, close: closer.Close})
 	}
@@ -102,17 +122,17 @@ func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, addit
 	for _, view := range views {
 		viewStates, err := restoreThreadStates(ctx, view.store, cfg.Workdir, thread, view.shared)
 		if err != nil {
-			return err
+			return CheckpointRestore{}, err
 		}
 		states = append(states, viewStates...)
 	}
 	for _, state := range states {
 		if len(state.effects) != 0 {
-			return ErrRestoreNeedsReconciliation
+			return CheckpointRestore{}, ErrRestoreNeedsReconciliation
 		}
 		for key := range state.awaits {
 			if !strings.HasPrefix(key, "agent/input/") {
-				return ErrRestoreAwaitingAnswer
+				return CheckpointRestore{}, ErrRestoreAwaitingAnswer
 			}
 		}
 	}
@@ -126,12 +146,26 @@ func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, addit
 	// unnoticed writer can make rollback partially overwrite live output.
 	processCount, err := codingtools.CountActiveProcesses(filepath.Join(env.SessionDir, "processes"))
 	if err != nil {
-		return fmt.Errorf("inspect managed background processes: %w", err)
+		return CheckpointRestore{}, fmt.Errorf("inspect managed background processes: %w", err)
 	}
 	if processCount != 0 {
-		return fmt.Errorf("%w (%d active leases)", ErrRestoreActiveProcesses, processCount)
+		return CheckpointRestore{}, fmt.Errorf("%w (%d active leases)", ErrRestoreActiveProcesses, processCount)
 	}
-	return code.UndoCheckpoint(ctx, cfg.Workdir, id)
+	// Rollback discards post-checkpoint uncommitted work. Capture that exact
+	// worktree first so an operator who restored the wrong checkpoint still has
+	// a concrete recovery ref instead of depending on artifact copies or shell
+	// history. Creating the backup is mandatory: if Git cannot checkpoint the
+	// current state safely, destroying it anyway would violate coder's undo
+	// safety contract.
+	backup, err := code.CreateCheckpoint(ctx, cfg.Workdir, "before checkpoint restore")
+	if err != nil {
+		return CheckpointRestore{}, fmt.Errorf("create restore safety checkpoint: %w", err)
+	}
+	result := CheckpointRestore{Checkpoint: id, SafetyCheckpoint: backup.ID}
+	if err := code.UndoCheckpoint(ctx, cfg.Workdir, id); err != nil {
+		return result, fmt.Errorf("undo checkpoint %s (pre-restore safety checkpoint %s): %w", id, backup.ID, err)
+	}
+	return result, nil
 }
 
 // restoreThreadStates returns every conversation whose durable workspace

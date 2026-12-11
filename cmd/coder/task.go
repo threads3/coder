@@ -29,7 +29,7 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
-	usage := errors.New("usage: coder task list | coder task {open|status|patch|evidence|restore|cleanup} <task-id> | coder task revise <task-id> --prompt <text> [--output text|jsonl] | coder task publish <task-id> --yes [--branch=<name>] [--draft] [--include-evidence] [--update]")
+	usage := errors.New("usage: coder task list | coder task {open|status|patch|evidence|cleanup} <task-id> | coder task restore <task-id> [checkpoint] | coder task revise <task-id> --prompt <text> [--output text|jsonl] | coder task publish <task-id> --yes [--branch=<name>] [--draft] [--include-evidence] [--update]")
 	if len(args) == 1 && args[0] == "list" {
 		tasks, err := workspace.List(state)
 		if err != nil {
@@ -40,7 +40,8 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if len(args) != 0 && args[0] == "publish" {
 		return publishTask(ctx, args[1:], stdout)
 	}
-	if len(args) != 2 || (args[0] != "open" && args[0] != "status" && args[0] != "patch" && args[0] != "evidence" && args[0] != "restore" && args[0] != "cleanup") {
+	validLen := len(args) == 2 || (len(args) == 3 && args[0] == "restore")
+	if !validLen || (args[0] != "open" && args[0] != "status" && args[0] != "patch" && args[0] != "evidence" && args[0] != "restore" && args[0] != "cleanup") {
 		return usage
 	}
 	action, id := args[0], args[1]
@@ -110,15 +111,38 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if w.InPlace || w.Checkpoint == "" || w.Thread == "" {
 		return errors.New("task restore requires an isolated worktree and a recorded checkpoint")
 	}
-	if err := t3.RestoreCheckpoint(ctx, taskConfig(state, w), w.Thread, w.Checkpoint, t3.ServiceStorePath(state)); err != nil {
+	target := w.Checkpoint
+	if len(args) == 3 {
+		// The checkpoint ID is explicit operator input, not something the audit
+		// needs to authorize. Restricting recovery to audited IDs would make the
+		// backup useless exactly when a crash or audit-write failure lost the
+		// entry; UndoCheckpoint still validates the ID and ref before mutation.
+		target = args[2]
+	}
+	restored, err := t3.RestoreCheckpoint(ctx, taskConfig(state, w), w.Thread, target, t3.ServiceStorePath(state))
+	if err != nil {
+		if restored.SafetyCheckpoint != "" {
+			_ = workspace.AppendRestoreAudit(state, id, workspace.RestoreAuditEntry{
+				Checkpoint: target, SafetyCheckpoint: restored.SafetyCheckpoint,
+				Status: "failed", Error: err.Error(),
+			})
+		}
 		return err
 	}
 	// CLI and console restore share the same current-artifact invariant. The
 	// rollback has already happened at this point, so artifact failure is a
 	// warning rather than a reason to pretend the filesystem operation failed.
-	writeCurrentPatchArtifact(ctx, state, w, stderr)
-	_, err = fmt.Fprintln(stdout, w.Checkpoint)
-	return err
+	_, artifactWarning := writeCurrentPatchArtifact(ctx, state, w, stderr)
+	if err := workspace.AppendRestoreAudit(state, id, workspace.RestoreAuditEntry{
+		Checkpoint: target, SafetyCheckpoint: restored.SafetyCheckpoint,
+		Status: "restored", ArtifactWarning: artifactWarning,
+	}); err != nil {
+		fmt.Fprintln(stderr, "coder: restore audit unavailable:", err)
+	}
+	if _, err := fmt.Fprintf(stdout, "%s\nsafety checkpoint %s\n", target, restored.SafetyCheckpoint); err != nil {
+		return err
+	}
+	return nil
 }
 
 func taskConfig(state string, w workspace.Workspace) t3.Config {
