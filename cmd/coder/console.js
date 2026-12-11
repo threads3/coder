@@ -1165,6 +1165,15 @@ function renderEvidenceArtifact(view, text) {
   } else {
     appendEvidenceCommandSection(view, 'successful commands', data.successful_commands, 'success');
   }
+  if (details.length !== 0 && Array.isArray(data.successful_commands)) {
+    // Artifacts merge evidence across revisions. Older passes can have only the
+    // display-normalized command while newer passes carry exact bash input;
+    // rendering only the detailed subset would hide those older passes even
+    // though they remain part of the artifact's audit evidence.
+    const detailedDisplays = new Set(details.map((detail) => detail && detail.display).filter(Boolean));
+    const legacySuccesses = data.successful_commands.filter((command) => !detailedDisplays.has(command));
+    appendEvidenceCommandSection(view, 'successful commands without exact input', legacySuccesses, 'success legacy');
+  }
   appendEvidenceCommandSection(view, 'attempted commands', data.attempted_commands, '');
   appendEvidenceCommandSection(view, 'failed commands', data.failed_commands, 'failed');
   appendEvidenceCommandSection(view, 'pending approval commands', data.pending_commands, 'pending');
