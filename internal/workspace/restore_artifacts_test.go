@@ -154,3 +154,83 @@ func TestSnapshotRestoreArtifactsDoesNotFollowRelocatingSymlink(t *testing.T) {
 		t.Fatalf("snapshot wrote outside task root: %v", entries)
 	}
 }
+
+// TestCopyRestoreArtifactDirectorySyncFailure reproduces the crash-consistency
+// boundary with the directory sync seam: when metadata for the published link
+// cannot be flushed, the copy must be reported as failed and must not leave an
+// unaudited immutable destination behind for a later retry to trip over.
+func TestCopyRestoreArtifactDirectorySyncFailure(t *testing.T) {
+	task := t.TempDir()
+	if err := os.WriteFile(filepath.Join(task, "patch.diff"), []byte("patch"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	safety := "0123456789abcdef01234567"
+	syncErr := errors.New("injected directory sync failure")
+	artifact, present, err := copyRestoreArtifactWithSync(root, safety, RestoreArtifactBefore, "patch.diff", func(*os.File) error {
+		return syncErr
+	})
+	if !errors.Is(err, syncErr) {
+		t.Fatalf("directory sync failure artifact=%+v present=%v err=%v", artifact, present, err)
+	}
+	if present {
+		t.Fatalf("unsynced artifact was reported as copied: %+v", artifact)
+	}
+	destination := filepath.Join(RestoreArtifactDirectory, safety, RestoreArtifactBefore, "patch.diff")
+	if _, statErr := root.Lstat(destination); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("unsynced destination remained after failed copy: %v", statErr)
+	}
+}
+
+// TestSyncRestoreArtifactDirectoryChainIncludesAncestors pins the durability
+// contract that motivated the helper. Syncing only restore-artifacts/<id>/<side>
+// would flush the file link but not necessarily the parent directory entries
+// that make that leaf reachable after a host crash.
+func TestSyncRestoreArtifactDirectoryChainIncludesAncestors(t *testing.T) {
+	task := t.TempDir()
+	root, err := os.OpenRoot(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	safety := "0123456789abcdef01234567"
+	leaf := filepath.Join(RestoreArtifactDirectory, safety, RestoreArtifactBefore)
+	if err := root.MkdirAll(leaf, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wantPaths := []string{
+		filepath.Join(task, leaf),
+		filepath.Join(task, RestoreArtifactDirectory, safety),
+		filepath.Join(task, RestoreArtifactDirectory),
+		task,
+	}
+	opened := 0
+	err = syncRestoreArtifactDirectoryChain(root, leaf, func(file *os.File) error {
+		if opened >= len(wantPaths) {
+			t.Fatalf("synced extra directory %q", file.Name())
+		}
+		wantInfo, statErr := os.Stat(wantPaths[opened])
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		gotInfo, statErr := file.Stat()
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		if !os.SameFile(wantInfo, gotInfo) {
+			t.Fatalf("synced directory %d %q, want %q", opened, file.Name(), wantPaths[opened])
+		}
+		opened++
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opened != len(wantPaths) {
+		t.Fatalf("synced %d directories, want %d", opened, len(wantPaths))
+	}
+}

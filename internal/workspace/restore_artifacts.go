@@ -166,6 +166,10 @@ func SnapshotRestoreArtifacts(state, id, safety, side string, names ...string) (
 }
 
 func copyRestoreArtifact(root *os.Root, safety, side, name string) (RestoreArtifactFile, bool, error) {
+	return copyRestoreArtifactWithSync(root, safety, side, name, (*os.File).Sync)
+}
+
+func copyRestoreArtifactWithSync(root *os.Root, safety, side, name string, syncFile func(*os.File) error) (RestoreArtifactFile, bool, error) {
 	info, err := root.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return RestoreArtifactFile{}, false, nil
@@ -227,14 +231,45 @@ func copyRestoreArtifact(root *os.Root, safety, side, name string) (RestoreArtif
 	complete = true
 	_ = root.Remove(tmpPath)
 	// The audit entry is durable, but the copied bytes it names must survive a
-	// crash with the same priority. Directory metadata is part of that copy on
-	// POSIX filesystems; ignore platforms where syncing a directory is not
-	// meaningful rather than weakening the immutable file copy itself.
-	if dir, err := root.Open(destinationDir); err == nil {
-		_ = dir.Sync()
-		_ = dir.Close()
+	// crash with the same priority. On POSIX filesystems the link is directory
+	// metadata, and durability requires syncing every newly used directory in
+	// the chain, not merely the leaf that contains the file name. Treat sync
+	// failure as copy failure before the bytes are audited; otherwise a host
+	// crash could leave a durable audit entry pointing at a name that never
+	// reached stable storage. If publication cannot be proven durable, remove
+	// the uncommitted destination so a retry does not trip the immutable-file
+	// guard on bytes that were never reported as copied.
+	if err := syncRestoreArtifactDirectoryChain(root, destinationDir, syncFile); err != nil {
+		if removeErr := root.Remove(destinationPath); removeErr != nil {
+			err = errors.Join(err, fmt.Errorf("remove unsynced restore artifact: %w", removeErr))
+		}
+		return RestoreArtifactFile{}, false, err
 	}
 	return RestoreArtifactFile{SHA256: hex.EncodeToString(digest.Sum(nil)), Bytes: written}, true, nil
+}
+
+func syncRestoreArtifactDirectoryChain(root *os.Root, leaf string, syncFile func(*os.File) error) error {
+	// Syncing the leaf proves the artifact link itself. Syncing its ancestors
+	// proves the directory entries that make that leaf reachable; without the
+	// ancestors, a crash can discard the whole new namespace even after the
+	// leaf's own metadata flush succeeds. The task root already exists, but
+	// syncing it is cheap and also covers a newly created restore-artifacts
+	// entry whose previous lifetime the caller cannot prove.
+	for _, path := range []string{leaf, filepath.Dir(leaf), RestoreArtifactDirectory, "."} {
+		dir, err := root.Open(path)
+		if err != nil {
+			return fmt.Errorf("open restore artifact directory %q for sync: %w", path, err)
+		}
+		syncErr := syncFile(dir)
+		closeErr := dir.Close()
+		if syncErr != nil {
+			return fmt.Errorf("sync restore artifact directory %q: %w", path, syncErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close restore artifact directory %q after sync: %w", path, closeErr)
+		}
+	}
+	return nil
 }
 
 func createRestoreArtifactTemp(root *os.Root, dir string) (*os.File, string, error) {
