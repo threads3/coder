@@ -173,6 +173,11 @@ type serviceRestoreResponse struct {
 	Status           string `json:"status"`
 	ArtifactWarning  string `json:"artifact_warning,omitempty"`
 	AuditWarning     string `json:"audit_warning,omitempty"`
+	// PatchRefreshed is intentionally separate from ArtifactWarning. A warning
+	// can describe only the optional pre-restore snapshot copy while the mutable
+	// post-restore patch is still accurate; the console must clear an open patch
+	// only when this post-rollback refresh failed.
+	PatchRefreshed bool `json:"patch_refreshed"`
 }
 
 // handler installs the control plane under /coder/ and leaves every other
@@ -316,6 +321,8 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 	artifactWarning := ""
 	auditWarning := ""
 	var restoreResult t3.CheckpointRestore
+	var restoreArtifacts map[string]workspace.RestoreArtifactFile
+	restorePatchRefreshed := false
 	restoreErr := func() error {
 		active, err := c.activeRunsForRestore(opCtx, id)
 		if err != nil {
@@ -324,33 +331,30 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 		if len(active) != 0 {
 			return serviceActiveRunsError(active)
 		}
-		cfg := taskConfig(c.state, item)
-		restoreResult, err = t3.RestoreCheckpoint(opCtx, cfg, item.Thread, target, t3.ServiceStorePath(c.state))
-		if err != nil {
+		restore := restoreTaskCheckpointWithArtifactHistory(opCtx, c.state, item, target, io.Discard)
+		restoreResult = restore.Restore
+		restoreArtifacts = restore.Artifacts
+		artifactWarning = restore.ArtifactWarning
+		restorePatchRefreshed = restore.PostPatchRefreshed
+		if restore.Err != nil {
 			// Undo can fail after the mandatory backup checkpoint was created. Keep
-			// that pointer in the audit even though the overall operation failed;
-			// it may be the only precise recovery ref for a partially restored
-			// worktree. Audit failure is secondary to the original rollback error.
+			// that pointer and any already copied pre-restore artifacts in the audit
+			// even though the overall operation failed; they may be the only precise
+			// review evidence for a partially restored worktree. Audit failure is
+			// secondary to the original rollback error.
 			if restoreResult.SafetyCheckpoint != "" {
 				_ = workspace.AppendRestoreAudit(c.state, id, workspace.RestoreAuditEntry{
 					Checkpoint: target, SafetyCheckpoint: restoreResult.SafetyCheckpoint,
-					Status: "failed", Error: err.Error(),
+					Status: "failed", Error: restore.Err.Error(), ArtifactWarning: artifactWarning,
+					Artifacts: restoreArtifacts,
 				})
 			}
-			return err
-		}
-		// patch.diff is defined as the current reviewable workspace diff, not an
-		// immutable pre-restore snapshot. Refresh it while the workspace lock is
-		// still held so a successful restore cannot leave an already-undone patch
-		// looking like current work. Evidence remains historical audit data: it
-		// truthfully records tests that ran before the undo even though those
-		// passes do not describe the now-empty patch.
-		if _, artifactError := writeCurrentPatchArtifact(opCtx, c.state, item, io.Discard); artifactError != "" {
-			artifactWarning = artifactError
+			return restore.Err
 		}
 		if err := workspace.AppendRestoreAudit(c.state, id, workspace.RestoreAuditEntry{
 			Checkpoint: target, SafetyCheckpoint: restoreResult.SafetyCheckpoint,
 			Status: "restored", ArtifactWarning: artifactWarning,
+			Artifacts: restoreArtifacts,
 		}); err != nil {
 			auditWarning = err.Error()
 		}
@@ -367,7 +371,7 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, status, err)
 		return
 	}
-	writeServiceJSON(w, http.StatusOK, serviceRestoreResponse{TaskID: id, Checkpoint: target, SafetyCheckpoint: restoreResult.SafetyCheckpoint, Status: "restored", ArtifactWarning: artifactWarning, AuditWarning: auditWarning})
+	writeServiceJSON(w, http.StatusOK, serviceRestoreResponse{TaskID: id, Checkpoint: target, SafetyCheckpoint: restoreResult.SafetyCheckpoint, Status: "restored", ArtifactWarning: artifactWarning, AuditWarning: auditWarning, PatchRefreshed: restorePatchRefreshed})
 }
 
 func restoreConflict(err error) bool {

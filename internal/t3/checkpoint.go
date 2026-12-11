@@ -68,6 +68,17 @@ func CreateCheckpoint(ctx context.Context, dir string) (string, error) {
 // additional databases are skipped because their absence proves no service
 // thread exists; present but unreadable/corrupt databases fail closed.
 func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, additionalStorePaths ...string) (CheckpointRestore, error) {
+	return RestoreCheckpointWithHook(ctx, cfg, thread, id, nil, additionalStorePaths...)
+}
+
+// RestoreCheckpointWithHook is RestoreCheckpoint plus one product audit seam.
+// beforeUndo runs after the mandatory safety checkpoint exists and before any
+// worktree file is rolled back. It receives that checkpoint ID because audit
+// artifacts must be keyed to the exact recovery ref, not to a timestamp or a
+// checkpoint that might later fail to be created. A hook error aborts before
+// mutation; the already-created safety checkpoint is still returned so the
+// caller can audit the precise pre-restore state.
+func RestoreCheckpointWithHook(ctx context.Context, cfg Config, thread, id string, beforeUndo func(context.Context, string) error, additionalStorePaths ...string) (CheckpointRestore, error) {
 	// Validate the target before creating the mandatory safety backup. An
 	// operator typo or corrupt task record must not add a new checkpoint ref and
 	// then fail only inside UndoCheckpoint.
@@ -179,6 +190,11 @@ func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, addit
 		return CheckpointRestore{}, fmt.Errorf("create restore safety checkpoint: %w", err)
 	}
 	result := CheckpointRestore{Checkpoint: id, SafetyCheckpoint: backup.ID}
+	if beforeUndo != nil {
+		if err := beforeUndo(ctx, backup.ID); err != nil {
+			return result, fmt.Errorf("prepare checkpoint restore audit (pre-restore safety checkpoint %s): %w", backup.ID, err)
+		}
+	}
 	if err := code.UndoCheckpoint(ctx, cfg.Workdir, id); err != nil {
 		return result, fmt.Errorf("undo checkpoint %s (pre-restore safety checkpoint %s): %w", id, backup.ID, err)
 	}

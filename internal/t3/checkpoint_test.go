@@ -1,6 +1,7 @@
 package t3
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -190,5 +191,47 @@ func TestRestoreCheckpointPreservesIgnoredGeneratedFile(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(filepath.Join(workdir, ".gitignore")); err != nil || len(raw) != 0 {
 		t.Fatalf("ignore rules after restore: %q err=%v", raw, err)
+	}
+}
+
+// TestRestoreCheckpointHookAbortsBeforeMutation pins the exact ordering needed
+// by restore artifact history: the hook must see the real safety checkpoint ID
+// and must be able to stop the destructive Undo while that recovery ref remains
+// available in the returned result. Without this ordering an audit implementation
+// would have to choose between unnamed artifacts and a rollback that had already
+// started before its evidence copy ran.
+func TestRestoreCheckpointHookAbortsBeforeMutation(t *testing.T) {
+	workdir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = workdir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+	checkpoint, err := CreateCheckpoint(t.Context(), workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, "rollback.txt"), []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hookErr := errors.New("audit preparation failed")
+	var hookSafety string
+	restored, err := RestoreCheckpointWithHook(t.Context(), Config{Workdir: workdir, ConfigDir: t.TempDir(), ApprovalMode: "ask"}, "missing-thread", checkpoint, func(_ context.Context, safety string) error {
+		hookSafety = safety
+		return hookErr
+	})
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("hook restore error = %v", err)
+	}
+	if restored.SafetyCheckpoint == "" || restored.SafetyCheckpoint != hookSafety {
+		t.Fatalf("hook safety mismatch: result %+v hook %q", restored, hookSafety)
+	}
+	if raw, readErr := os.ReadFile(filepath.Join(workdir, "rollback.txt")); readErr != nil || string(raw) != "new" {
+		t.Fatalf("hook-aborted restore mutated file: %q err=%v", raw, readErr)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1065,6 +1066,14 @@ func TestServiceControlRestoreCheckpoint(t *testing.T) {
 	if history, err := workspace.ReadRestoreAudit(state, item.ID); err != nil || len(history) != 0 {
 		t.Fatalf("unresolved checkpoint created restore audit %+v err=%v", history, err)
 	}
+	taskDir, err := workspace.TaskDir(state, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidenceBytes := []byte(`{"version":1,"attempted_commands":["go test ./..."],"successful_commands":["go test ./..."],"pending_commands":[],"claims":[],"false_claims":0}` + "\n")
+	if err := os.WriteFile(filepath.Join(taskDir, "evidence.json"), evidenceBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	code, body = serviceControlRequest(t, api.Client(), "POST", restoreURL, "control-token", map[string]string{"checkpoint": item.Checkpoint})
 	if code != http.StatusOK {
 		t.Fatalf("restore %d: %s", code, body)
@@ -1073,7 +1082,7 @@ func TestServiceControlRestoreCheckpoint(t *testing.T) {
 	if err := json.Unmarshal(body, &restored); err != nil {
 		t.Fatal(err)
 	}
-	if restored.TaskID != item.ID || restored.Checkpoint != item.Checkpoint || restored.Status != "restored" || restored.SafetyCheckpoint == "" {
+	if restored.TaskID != item.ID || restored.Checkpoint != item.Checkpoint || restored.Status != "restored" || restored.SafetyCheckpoint == "" || !restored.PatchRefreshed {
 		t.Fatalf("restore response %+v", restored)
 	}
 	history, err := workspace.ReadRestoreAudit(state, item.ID)
@@ -1082,6 +1091,40 @@ func TestServiceControlRestoreCheckpoint(t *testing.T) {
 	}
 	if len(history) != 1 || history[0].Checkpoint != item.Checkpoint || history[0].SafetyCheckpoint != restored.SafetyCheckpoint || history[0].Status != "restored" {
 		t.Fatalf("restore audit %+v", history)
+	}
+	// The first rollback must preserve both sides of the review surface: the
+	// patch/evidence that existed while "agent edit" was still current, and the
+	// explicitly empty patch generated after rollback. Metadata digests are part
+	// of the audit contract because the console verifies bytes before rendering.
+	for _, key := range []string{"before/patch.diff", "before/patch.json", "before/evidence.json", "after/patch.diff", "after/patch.json"} {
+		artifact, ok := history[0].Artifacts[key]
+		if !ok || artifact.Bytes < 0 || len(artifact.SHA256) != 64 {
+			t.Fatalf("restore audit artifact %s missing or invalid in %+v", key, history[0].Artifacts)
+		}
+	}
+	artifactURL := func(index int, key string) string {
+		side, name, _ := strings.Cut(key, "/")
+		return api.URL + "/coder/v1/tasks/" + url.PathEscape(item.ID) + "/restore-artifacts/" + strconv.Itoa(index) + "/" + side + "/" + name
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", artifactURL(0, "before/patch.diff"), "control-token", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), "agent edit") {
+		t.Fatalf("before restore patch artifact %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", artifactURL(0, "after/patch.diff"), "control-token", nil)
+	if code != http.StatusOK || len(body) != 0 {
+		t.Fatalf("after restore patch artifact %d length %d: %s", code, len(body), body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", artifactURL(0, "before/evidence.json"), "control-token", nil)
+	if code != http.StatusOK || string(body) != string(evidenceBytes) {
+		t.Fatalf("before restore evidence artifact %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", artifactURL(9, "before/patch.diff"), "control-token", nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("out-of-range restore artifact %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", artifactURL(0, "before/patch.diff"), "", nil)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated restore artifact %d: %s", code, body)
 	}
 	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+url.PathEscape(item.ID), "control-token", nil)
 	if code != http.StatusOK {
@@ -1094,6 +1137,9 @@ func TestServiceControlRestoreCheckpoint(t *testing.T) {
 	if len(detail.RestoreHistory) != 1 || detail.RestoreHistory[0].SafetyCheckpoint != restored.SafetyCheckpoint || detail.RestoreHistoryError != "" {
 		t.Fatalf("detail restore history %+v error %q", detail.RestoreHistory, detail.RestoreHistoryError)
 	}
+	if len(detail.RestoreHistory[0].Artifacts["before/patch.diff"].SHA256) != 64 {
+		t.Fatalf("detail restore history omitted artifact metadata: %+v", detail.RestoreHistory[0].Artifacts)
+	}
 	raw, err = os.ReadFile(filepath.Join(item.Path, "sample.txt"))
 	if err != nil || string(raw) != "before restore" {
 		t.Fatalf("restored contents %q err=%v", raw, err)
@@ -1102,7 +1148,7 @@ func TestServiceControlRestoreCheckpoint(t *testing.T) {
 	// history. A successful rollback must therefore replace the pre-restore patch
 	// with an explicitly empty artifact instead of leaving undone work looking
 	// current.
-	taskDir, err := workspace.TaskDir(state, item.ID)
+	taskDir, err = workspace.TaskDir(state, item.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1146,6 +1192,17 @@ func TestServiceControlRestoreCheckpoint(t *testing.T) {
 	if len(history) != 2 || history[1].Checkpoint != restored.SafetyCheckpoint || history[1].SafetyCheckpoint != recovered.SafetyCheckpoint || history[1].Status != "restored" {
 		t.Fatalf("restore audit after safety recovery %+v", history)
 	}
+	// Reverse recovery gets its own before/after pair. In particular the
+	// post-restore patch must contain the recovered edit even though the first
+	// rollback's after-patch was empty; indexing by safety checkpoint prevents
+	// those two histories from overwriting each other.
+	if len(history[1].Artifacts["before/patch.diff"].SHA256) != 64 || len(history[1].Artifacts["after/patch.diff"].SHA256) != 64 {
+		t.Fatalf("safety recovery audit artifacts %+v", history[1].Artifacts)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", artifactURL(1, "after/patch.diff"), "control-token", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), "agent edit") {
+		t.Fatalf("reverse restore after-patch artifact %d: %s", code, body)
+	}
 
 	// Queue-first service work can exist before its durable thread log exists.
 	// It still belongs to this workspace agent, so the destructive endpoint must
@@ -1164,6 +1221,96 @@ func TestServiceControlRestoreCheckpoint(t *testing.T) {
 	code, body = serviceControlRequest(t, api.Client(), "POST", restoreURL, "control-token", map[string]string{"checkpoint": item.Checkpoint})
 	if code != http.StatusConflict || !strings.Contains(string(body), queuedRun) {
 		t.Fatalf("queued-run restore %d: %s, want conflict naming %q", code, body, queuedRun)
+	}
+
+	// Historical artifacts are audit evidence, not merely cached display bytes.
+	// If local storage is corrupted after the audit entry was written, the API
+	// must refuse the bytes instead of letting the console present them as the
+	// exact pre-restore evidence identified by the entry digest.
+	historyEvidencePath := filepath.Join(taskDir, workspace.RestoreArtifactDirectory, restored.SafetyCheckpoint, workspace.RestoreArtifactBefore, "evidence.json")
+	if err := os.WriteFile(historyEvidencePath, []byte("corrupted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", artifactURL(0, "before/evidence.json"), "control-token", nil)
+	if code != http.StatusConflict || !strings.Contains(string(body), "digest") {
+		t.Fatalf("corrupted restore artifact %d: %s", code, body)
+	}
+}
+
+// TestServiceControlRestoreArtifactCopyFailureAbortsBeforeUndo proves the
+// product-level audit invariant that cannot be represented by the framework
+// hook test alone: once coder has reviewable artifact bytes, failure to
+// preserve them must stop the destructive Undo before any file is rolled back.
+// The already-created safety checkpoint and partial artifact copies are still
+// audited because they are the operator's exact recovery and diagnostic trail.
+func TestServiceControlRestoreArtifactCopyFailureAbortsBeforeUndo(t *testing.T) {
+	repo, state := t.TempDir(), t.TempDir()
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("before restore"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	item, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.SessionBackend = workspace.SessionBackendSharedSQL
+	item.Thread = t3.ServiceThreadID(item.ID)
+	item.Model = "openai:coder-fixture"
+	item.ApprovalMode = "auto"
+	item.Checkpoint, err = t3.CreateCheckpoint(t.Context(), item.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := item.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "control-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	control := serviceControl{state: state, service: service}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+	if err := os.WriteFile(filepath.Join(item.Path, "sample.txt"), []byte("agent edit"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	taskDir, err := workspace.TaskDir(state, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A directory at evidence.json is corrupt task state. Since evidence is not
+	// refreshed during restore, the snapshot writer cannot treat this as a
+	// missing optional artifact; preserving review evidence would silently fail.
+	if err := os.Mkdir(filepath.Join(taskDir, "evidence.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/"+url.PathEscape(item.ID)+"/restore", "control-token", map[string]string{"checkpoint": item.Checkpoint})
+	if code != http.StatusInternalServerError || !strings.Contains(string(body), "copy pre-restore artifact history") {
+		t.Fatalf("artifact-copy restore failure %d: %s", code, body)
+	}
+	raw, err := os.ReadFile(filepath.Join(item.Path, "sample.txt"))
+	if err != nil || string(raw) != "agent edit" {
+		t.Fatalf("artifact-copy failure mutated workspace contents=%q err=%v", raw, err)
+	}
+	history, err := workspace.ReadRestoreAudit(state, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 1 || history[0].Status != "failed" || history[0].SafetyCheckpoint == "" || history[0].ArtifactWarning == "" {
+		t.Fatalf("artifact-copy failure audit %+v", history)
+	}
+	if len(history[0].Artifacts["before/patch.diff"].SHA256) != 64 {
+		t.Fatalf("artifact-copy failure omitted partial patch history: %+v", history[0].Artifacts)
+	}
+	if _, ok := history[0].Artifacts["before/evidence.json"]; ok {
+		t.Fatalf("corrupt evidence was recorded as copied: %+v", history[0].Artifacts)
 	}
 }
 

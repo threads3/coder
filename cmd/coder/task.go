@@ -119,27 +119,33 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		// entry; UndoCheckpoint still validates the ID and ref before mutation.
 		target = args[2]
 	}
-	restored, err := t3.RestoreCheckpoint(ctx, taskConfig(state, w), w.Thread, target, t3.ServiceStorePath(state))
-	if err != nil {
-		if restored.SafetyCheckpoint != "" {
+	restore := restoreTaskCheckpointWithArtifactHistory(ctx, state, w, target, stderr)
+	if restore.ArtifactWarning != "" {
+		// Artifact history failures are otherwise recorded only in audit JSON or
+		// the service response. A CLI operator must see them immediately: a
+		// pre-restore copy failure is the reason rollback refused to start, while
+		// a post-restore warning means supplemental review evidence was lost after
+		// the filesystem operation had already completed.
+		fmt.Fprintln(stderr, "coder: restore artifact warning:", restore.ArtifactWarning)
+	}
+	if restore.Err != nil {
+		if restore.Restore.SafetyCheckpoint != "" {
 			_ = workspace.AppendRestoreAudit(state, id, workspace.RestoreAuditEntry{
-				Checkpoint: target, SafetyCheckpoint: restored.SafetyCheckpoint,
-				Status: "failed", Error: err.Error(),
+				Checkpoint: target, SafetyCheckpoint: restore.Restore.SafetyCheckpoint,
+				Status: "failed", Error: restore.Err.Error(), ArtifactWarning: restore.ArtifactWarning,
+				Artifacts: restore.Artifacts,
 			})
 		}
-		return err
+		return restore.Err
 	}
-	// CLI and console restore share the same current-artifact invariant. The
-	// rollback has already happened at this point, so artifact failure is a
-	// warning rather than a reason to pretend the filesystem operation failed.
-	_, artifactWarning := writeCurrentPatchArtifact(ctx, state, w, stderr)
 	if err := workspace.AppendRestoreAudit(state, id, workspace.RestoreAuditEntry{
-		Checkpoint: target, SafetyCheckpoint: restored.SafetyCheckpoint,
-		Status: "restored", ArtifactWarning: artifactWarning,
+		Checkpoint: target, SafetyCheckpoint: restore.Restore.SafetyCheckpoint,
+		Status: "restored", ArtifactWarning: restore.ArtifactWarning,
+		Artifacts: restore.Artifacts,
 	}); err != nil {
 		fmt.Fprintln(stderr, "coder: restore audit unavailable:", err)
 	}
-	if _, err := fmt.Fprintf(stdout, "%s\nsafety checkpoint %s\n", target, restored.SafetyCheckpoint); err != nil {
+	if _, err := fmt.Fprintf(stdout, "%s\nsafety checkpoint %s\n", target, restore.Restore.SafetyCheckpoint); err != nil {
 		return err
 	}
 	return nil
