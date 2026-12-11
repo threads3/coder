@@ -468,6 +468,13 @@ function renderRestoreHistory(entries, historyError) {
     row.appendChild(el('div', 'key', 'pre-restore safety checkpoint ' + entry.safety_checkpoint));
     if (entry.error) row.appendChild(el('div', 'muted small', 'rollback error: ' + entry.error));
     if (entry.artifact_warning) row.appendChild(el('div', 'muted small', 'artifact warning: ' + entry.artifact_warning));
+    if (entry.safety_checkpoint) {
+      const recover = el('button', 'secondary restore-safety-button', 'Recover pre-restore state');
+      recover.type = 'button';
+      recover.disabled = state.restoringCheckpoint;
+      recover.addEventListener('click', () => restoreCheckpoint(entry.safety_checkpoint));
+      row.appendChild(recover);
+    }
     box.appendChild(row);
   }
 }
@@ -1342,21 +1349,29 @@ function updateRestoreControls() {
   if (!button || !hint) return;
   const available = !!(detail.task_id && detail.checkpoint_id && !detail.in_place);
   button.disabled = !available || state.restoringCheckpoint;
+  // Audit-entry recovery buttons are rendered independently of the primary
+  // restore button, so update them here as well. This prevents a second
+  // rollback from being submitted while the first one is still inside the
+  // server's workspace-lock critical section.
+  document.querySelectorAll('.restore-safety-button').forEach((recover) => {
+    recover.disabled = !detail.task_id || detail.in_place || !detail.checkpoint_id || state.restoringCheckpoint;
+  });
   if (!detail.task_id) hint.textContent = '';
   else if (detail.in_place) hint.textContent = 'Restore is disabled for in-place tasks.';
   else if (!detail.checkpoint_id) hint.textContent = 'This task has no recorded checkpoint.';
   else if (state.restoringCheckpoint) hint.textContent = 'Restoring checkpoint…';
-  else hint.textContent = 'Rollback target is the checkpoint shown above.';
+  else hint.textContent = 'Rollback target is the checkpoint shown above; audit entries can recover their own pre-restore state.';
 }
 
-async function restoreCheckpoint() {
+async function restoreCheckpoint(targetCheckpoint) {
   const detail = state.selectedDetail;
   if (!detail || state.restoringCheckpoint) return;
-  if (detail.in_place || !detail.checkpoint_id) {
+  const target = targetCheckpoint || detail.checkpoint_id;
+  if (detail.in_place || !target) {
     setMessage('this task does not support checkpoint restore');
     return;
   }
-  const warning = 'Restore task ' + detail.task_id + ' to checkpoint ' + detail.checkpoint_id + '? ' +
+  const warning = 'Restore task ' + detail.task_id + ' to checkpoint ' + target + '? ' +
     'Uncommitted agent changes in that task worktree will be overwritten. Active queued or running service work must finish or be cancelled first, and managed background processes must exit or be stopped.';
   if (!window.confirm(warning)) return;
   const reloadArtifact = state.openArtifactTask === detail.task_id &&
@@ -1366,7 +1381,7 @@ async function restoreCheckpoint() {
   try {
     const out = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/restore', {
       method: 'POST',
-      body: { checkpoint: detail.checkpoint_id },
+      body: { checkpoint: target },
     });
     let message = 'checkpoint restored';
     if (out && out.safety_checkpoint) message += '; pre-restore safety checkpoint ' + out.safety_checkpoint;
@@ -1487,7 +1502,7 @@ function install() {
   $('scanButton').addEventListener('click', scanTasks);
   $('intakeForm').addEventListener('submit', submitIntake);
   $('revisionForm').addEventListener('submit', submitRevision);
-  $('restoreButton').addEventListener('click', restoreCheckpoint);
+  $('restoreButton').addEventListener('click', () => restoreCheckpoint());
   $('loadPatchButton').addEventListener('click', () => loadArtifact('patch.diff'));
   $('loadPatchMetaButton').addEventListener('click', () => loadArtifact('patch.json'));
   $('loadEvidenceButton').addEventListener('click', () => loadArtifact('evidence.json'));
