@@ -1149,7 +1149,7 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	// recursively constructed approval answers plus background queue admission
 	// for both resume and reconcile. The executable halves of those contracts
 	// are covered by the service intake and reconcile integration tests.
-	for _, fragment := range []string{"function decisionAnswers", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList", "function renderTranscript", "function activeTranscriptBranch", "/entries?from=", "transcriptTimer", "tool_use", "tool_result", "pendingRenderKey", "function renderOutcomeUnknown", "function queueReconcileVerdict", "function reconcileRequestBody", "bodyText", "effect_id", "write_id", "reconcileDrafts", "Effect happened", "Effect did not happen"} {
+	for _, fragment := range []string{"function decisionAnswers", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList", "function renderTranscript", "record.threadID", "function activeTranscriptBranch", "/entries?from=", "transcriptTimer", "tool_use", "tool_result", "pendingRenderKey", "function renderOutcomeUnknown", "function queueReconcileVerdict", "function reconcileRequestBody", "bodyText", "effect_id", "write_id", "reconcileDrafts", "Effect happened", "Effect did not happen"} {
 		if !bytes.Contains(body, []byte(fragment)) {
 			t.Fatalf("console asset lost approval fragment %q", fragment)
 		}

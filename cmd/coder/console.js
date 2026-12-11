@@ -204,10 +204,15 @@ const transcriptTailEntries = 400;
 const transcriptBatchLimit = 500;
 const transcriptCacheEntries = 800;
 
-function transcriptRecord(taskID) {
+function transcriptRecord(taskID, threadID) {
   let record = state.transcripts.get(taskID);
-  if (!record) {
-    record = { items: [], nextFrom: 0, error: '', truncated: false, loaded: false, fetching: false };
+  if (!record || record.threadID !== threadID) {
+    // Workspace metadata can move a task to a fork while the console is open
+    // (for example through the interactive `/fork` command). Entries from the
+    // old thread are a different audit history, not an earlier page of the new
+    // one, so the incremental cursor and cache must be discarded at that
+    // boundary even when the task id itself is unchanged.
+    record = { threadID, items: [], nextFrom: 0, error: '', truncated: false, loaded: false, fetching: false };
     state.transcripts.set(taskID, record);
   }
   return record;
@@ -215,7 +220,7 @@ function transcriptRecord(taskID) {
 
 async function refreshTranscript(detail) {
   if (!detail.thread_id) return;
-  const record = transcriptRecord(detail.task_id);
+  const record = transcriptRecord(detail.task_id, detail.thread_id);
   if (record.fetching) return;
   record.fetching = true;
   try {
