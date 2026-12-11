@@ -627,6 +627,98 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	if string(written) != "approved by console" {
 		t.Fatalf("approved write_file content %q", written)
 	}
+
+	// Edit and respond are distinct durable decisions rather than UI synonyms:
+	// edit must execute the tool with the operator's replacement input, while
+	// respond must skip execution entirely and return operator-authored text as
+	// the successful result. Exercise both through the same background resume
+	// admission contract the console sends.
+	editIntake := intakeWriteSampleApproval(t, api.Client(), api.URL, "control-token", repo)
+	editThreadURL, editKey := waitWriteSampleApproval(t, api.Client(), api.URL, "control-token", editIntake)
+	editResume := map[string]any{
+		"background": true,
+		"answers": map[string]any{
+			editKey: map[string]any{"type": "edit", "args": map[string]string{"path": "sample.txt", "content": "edited by console"}},
+		},
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", editThreadURL+"/resume", "control-token", editResume)
+	if code != http.StatusAccepted {
+		t.Fatalf("background edit resume %d: %s", code, body)
+	}
+	if err := json.Unmarshal(body, &admitted); err != nil || admitted.Run == "" {
+		t.Fatalf("background edit admission %s (%v)", body, err)
+	}
+	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", editIntake.Thread, admitted.Run, "done")
+	edited, err := os.ReadFile(filepath.Join(editIntake.Workspace, "sample.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(edited) != "edited by console" {
+		t.Fatalf("edited write_file content %q", edited)
+	}
+
+	respondIntake := intakeWriteSampleApproval(t, api.Client(), api.URL, "control-token", repo)
+	respondThreadURL, respondKey := waitWriteSampleApproval(t, api.Client(), api.URL, "control-token", respondIntake)
+	respondResume := map[string]any{
+		"background": true,
+		"answers": map[string]any{
+			respondKey: map[string]string{"type": "respond", "message": "operator confirmed the result without running the tool"},
+		},
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", respondThreadURL+"/resume", "control-token", respondResume)
+	if code != http.StatusAccepted {
+		t.Fatalf("background respond resume %d: %s", code, body)
+	}
+	if err := json.Unmarshal(body, &admitted); err != nil || admitted.Run == "" {
+		t.Fatalf("background respond admission %s (%v)", body, err)
+	}
+	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", respondIntake.Thread, admitted.Run, "done")
+	responded, err := os.ReadFile(filepath.Join(respondIntake.Workspace, "sample.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(responded) != "fixture" {
+		t.Fatalf("respond unexpectedly executed write_file: content %q", responded)
+	}
+	respondEntriesPath := "/v1/threads/" + url.PathEscape(respondIntake.Thread) + "/entries?from=0&limit=160"
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+respondEntriesPath, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("respond entries %d: %s", code, body)
+	}
+	var respondEntries struct {
+		Entries []struct {
+			Type string          `json:"type"`
+			Data json.RawMessage `json:"data"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(body, &respondEntries); err != nil {
+		t.Fatal(err)
+	}
+	operatorResult := false
+	for _, entry := range respondEntries.Entries {
+		if entry.Type != "message" {
+			continue
+		}
+		var message struct {
+			Content []struct {
+				Type    string `json:"type"`
+				IsError bool   `json:"is_error"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(entry.Data, &message); err != nil {
+			continue
+		}
+		for _, block := range message.Content {
+			operatorResult = operatorResult || block.Type == "tool_result" && !block.IsError && len(block.Content) == 1 && block.Content[0].Text == "operator confirmed the result without running the tool"
+		}
+	}
+	if !operatorResult {
+		t.Fatalf("respond did not become the successful tool result: %s", body)
+	}
+
 	code, body = serviceControlRequest(t, api.Client(), "GET", threadURL, "control-token", nil)
 	if code != http.StatusOK {
 		t.Fatalf("post-resume thread %d: %s", code, body)
@@ -659,6 +751,56 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	}
 	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", approvalIntake.Thread, revision.RunID, "done")
 
+}
+
+func intakeWriteSampleApproval(t *testing.T, client *http.Client, baseURL, token, repo string) serviceIntakeResponse {
+	t.Helper()
+	body := map[string]any{
+		"repo": repo, "prompt": "WRITE_SAMPLE with a decision", "model": "openai:coder-fixture", "approval_mode": "ask",
+	}
+	code, raw := serviceControlRequest(t, client, "POST", baseURL+"/coder/v1/tasks/intake", token, body)
+	if code != http.StatusCreated {
+		t.Fatalf("decision intake %d: %s", code, raw)
+	}
+	var intake serviceIntakeResponse
+	if err := json.Unmarshal(raw, &intake); err != nil {
+		t.Fatal(err)
+	}
+	return intake
+}
+
+func waitWriteSampleApproval(t *testing.T, client *http.Client, baseURL, token string, intake serviceIntakeResponse) (string, string) {
+	t.Helper()
+	waitServiceRunStatus(t, client, baseURL, token, intake.Thread, intake.RunID, "paused")
+	threadURL := baseURL + "/v1/threads/" + url.PathEscape(intake.Thread)
+	code, raw := serviceControlRequest(t, client, "GET", threadURL, token, nil)
+	if code != http.StatusOK {
+		t.Fatalf("decision thread %d: %s", code, raw)
+	}
+	var projection struct {
+		Pending []struct {
+			Key    string `json:"key"`
+			Prompt struct {
+				Tool    string   `json:"tool"`
+				Allowed []string `json:"allowed"`
+			} `json:"prompt"`
+		} `json:"pending"`
+	}
+	if err := json.Unmarshal(raw, &projection); err != nil {
+		t.Fatal(err)
+	}
+	if len(projection.Pending) != 1 || projection.Pending[0].Prompt.Tool != "write_file" {
+		t.Fatalf("decision projection %+v: %s", projection, raw)
+	}
+	allowedEdit, allowedRespond := false, false
+	for _, decision := range projection.Pending[0].Prompt.Allowed {
+		allowedEdit = allowedEdit || decision == "edit"
+		allowedRespond = allowedRespond || decision == "respond"
+	}
+	if !allowedEdit || !allowedRespond {
+		t.Fatalf("write_file approval does not allow edit and respond: %s", raw)
+	}
+	return threadURL, projection.Pending[0].Key
 }
 
 func waitServiceRun(t *testing.T, client *http.Client, baseURL, token, thread, runID string) {
@@ -1149,7 +1291,7 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	// recursively constructed approval answers plus background queue admission
 	// for both resume and reconcile. The executable halves of those contracts
 	// are covered by the service intake and reconcile integration tests.
-	for _, fragment := range []string{"function decisionAnswers", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList", "function renderTranscript", "record.threadID", "function activeTranscriptBranch", "/entries?from=", "transcriptTimer", "tool_use", "tool_result", "pendingRenderKey", "detailRefreshInFlight", "function renderOutcomeUnknown", "function queueReconcileVerdict", "function reconcileRequestBody", "bodyText", "effect_id", "write_id", "reconcileDrafts", "Effect happened", "Effect did not happen"} {
+	for _, fragment := range []string{"function decisionAnswersRaw", "approvalResumeBody", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList", "function renderTranscript", "record.threadID", "function activeTranscriptBranch", "/entries?from=", "transcriptTimer", "tool_use", "tool_result", "pendingRenderKey", "detailRefreshInFlight", "approvalDrafts", "queueApprovalEdit", "queueApprovalRespond", "Replacement args JSON", "Respond without running", "function renderOutcomeUnknown", "function queueReconcileVerdict", "function reconcileRequestBody", "bodyText", "effect_id", "write_id", "reconcileDrafts", "Effect happened", "Effect did not happen"} {
 		if !bytes.Contains(body, []byte(fragment)) {
 			t.Fatalf("console asset lost approval fragment %q", fragment)
 		}

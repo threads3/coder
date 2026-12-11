@@ -90,7 +90,7 @@ curl -sS -X POST -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") \
 
 intake 返回 `task_id`、agent、thread、`run_id` 和 workspace；API 只等待 durable queue admission，不等待模型完成。issue intake 的 service worker 会像 headless CLI 一样在运行/审批恢复终态写入 patch 和测试证据 artifact。
 
-浏览器打开 `http://127.0.0.1:7788/coder/console/` 可使用单 operator Web 控制台 v0。静态页面本身不含任务数据；首次使用需粘贴 operator token，token 只保存在当前浏览器标签页的 session storage。控制台可以列出/扫描任务、显式 intake、查看线程状态、实时 transcript、待审批项和 patch/evidence artifact 摘要或内容，并能逐项提交 approve/reject、回答 turn-limit continue/stop、在线程处于输入边界时显式提交 revision prompt、发现和 durable 取消 queued/running run；这些操作都作为 `background` durable queue work 或共享 run-row 更新交给 service worker，刷新或关闭浏览器不会中断执行。outcome-unknown 副作用也可在人工检查后提交 applied/rerun verdict；控制台展示该 effect 启动时的原始工具输入/命令，并携带精确 `effect_id` 和稳定 `write_id`，但不猜测结果、不自动填入工具输出。edit/respond 审批仍由 CLI/TUI 或后续专门界面完成。它通过 `/coder/v1` 和 x/serve REST API 工作，不直接读 SQLite，也不绕过审批。v0 不做自动轮询 issue、服务端 SSE 通知总线、迁移旧 JSONL 会话或多租户远程访问；transcript 目前用有界 entries polling 观察独立 worker。完整边界见 [docs/m5-service-worker-v0.md](docs/m5-service-worker-v0.md)。
+浏览器打开 `http://127.0.0.1:7788/coder/console/` 可使用单 operator Web 控制台 v0。静态页面本身不含任务数据；首次使用需粘贴 operator token，token 只保存在当前浏览器标签页的 session storage。控制台可以列出/扫描任务、显式 intake、查看线程状态、实时 transcript、待审批项和 patch/evidence artifact 摘要或内容，并能逐项提交 approve/reject、回答 turn-limit continue/stop、在线程处于输入边界时显式提交 revision prompt、发现和 durable 取消 queued/running run；这些操作都作为 `background` durable queue work 或共享 run-row 更新交给 service worker，刷新或关闭浏览器不会中断执行。outcome-unknown 副作用也可在人工检查后提交 applied/rerun verdict；控制台展示该 effect 启动时的原始工具输入/命令，并携带精确 `effect_id` 和稳定 `write_id`，但不猜测结果、不自动填入工具输出。审批允许时也可显式提交 edit（替换 JSON 输入后执行）或 respond（不执行工具、把 operator 文本作为成功结果）；replacement args 按输入原文精确进入 durable queue。它通过 `/coder/v1` 和 x/serve REST API 工作，不直接读 SQLite，也不绕过审批。v0 不做自动轮询 issue、服务端 SSE 通知总线、迁移旧 JSONL 会话或多租户远程访问；transcript 目前用有界 entries polling 观察独立 worker。完整边界见 [docs/m5-service-worker-v0.md](docs/m5-service-worker-v0.md)。
 
 ### 编码安全策略
 
@@ -155,7 +155,7 @@ coder resume --task "$task_id" --output jsonl
 coder resume --task "$task_id" --output jsonl --answers '{"<approval_key>":{"type":"approve"}}'
 ```
 
-省略 `--answers` 时先查询当前审批；如果没有待审批请求但上一段 invocation 因取消或进程退出尚未回到 input boundary，`coder resume` 会用空输入继续原始请求，而不是编造替代 prompt。使用 `approval.needed` 的 `approval_key` 作为答复键，从 `allowed` 选择决定（如 `approve`、`reject` 或 `edit`）；`edit` 还需提供 `args` 对象，由框架校验工具参数及策略。子智能体审批的值为按 `nested` 中的键组织的答复对象，而非单个决定。恢复使用任务启动时记录的模型和审批模式；提供商凭据和端点仍从当前环境解析。不要在命令行参数中放秘密。
+省略 `--answers` 时先查询当前审批；如果没有待审批请求但上一段 invocation 因取消或进程退出尚未回到 input boundary，`coder resume` 会用空输入继续原始请求，而不是编造替代 prompt。使用 `approval.needed` 的 `approval_key` 作为答复键，从 `allowed` 选择决定（如 `approve`、`reject`、`edit` 或 `respond`）；`edit` 还需提供 `args` 对象，由框架校验工具参数及策略，`respond` 还需提供非空 `message`，表示不执行工具并把该文本作为成功 tool result。子智能体审批的值为按 `nested` 中的键组织的答复对象，而非单个决定。恢复使用任务启动时记录的模型和审批模式；提供商凭据和端点仍从当前环境解析。不要在命令行参数中放秘密。
 
 恢复提交的 JSONL 在 `run.started` 增加 `resumed: true`，后续事件继续使用同一 task 和 thread ID。拒绝工具并不终止整轮：模型可以继续，拒绝的工具结果标为 `is_error: true`。线程已经在 input boundary、没有待审批请求且没有工具效果需要对账时返回 `blocked`，不会提交答复。[Go 消费测试的 JSONL fixtures](cmd/coder/testdata) 包含首次运行、暂停、批准、拒绝和阻塞。
 

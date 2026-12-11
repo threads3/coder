@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	charm.land/bubbletea/v2 v2.2.0
-	github.com/threads3/threads3 v0.4.1-0.20261211102727-cae60b2e122a
+	github.com/threads3/threads3 v0.4.1-0.20261211120749-99f4165eecf2
 	mvdan.cc/sh/v3 v3.14.1
 )
 
@@ -39,7 +39,7 @@ require (
 	github.com/muesli/cancelreader v0.2.2 // indirect
 	github.com/rivo/uniseg v0.4.8-0.20261110175422-3a370411ca06 // indirect
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2 // indirect
-	github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261211102727-cae60b2e122a
+	github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261211120749-99f4165eecf2
 	github.com/xo/terminfo v1.0.0 // indirect
 	github.com/yuin/goldmark v1.8.7 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect

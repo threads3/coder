@@ -17,6 +17,7 @@ const state = {
   answeringApproval: false,
   reconcilingEffect: false,
   reconcileDrafts: new Map(),
+  approvalDrafts: new Map(),
   pendingRenderKey: '',
   queueingRevision: false,
 };
@@ -175,6 +176,7 @@ async function selectTask(id) {
     // like the revision draft, rather than accumulating hidden form state as
     // they move through the console.
     state.reconcileDrafts.clear();
+    state.approvalDrafts.clear();
     // Transcripts can contain full tool input/output. They are cached only
     // for the selected task; switching tasks drops that copy rather than
     // accumulating sensitive workspace data for every task visited in this
@@ -513,8 +515,46 @@ function renderApprovalNode(container, key, request, path, threadID) {
       renderApprovalNode(node, nestedKey, request.nested[nestedKey], path.concat([nestedKey]), threadID);
     }
   } else {
-    const actions = el('div', 'row approval-actions');
     const allowed = Array.isArray(request.allowed) ? request.allowed : [];
+    const draftKey = approvalDraftKey(threadID, path);
+    const draft = state.approvalDrafts.get(draftKey) || { args: '', response: '' };
+    let editInput = null;
+    let respondInput = null;
+    const rememberDraft = () => {
+      const next = {
+        args: editInput ? editInput.value : '',
+        response: respondInput ? respondInput.value : '',
+      };
+      if (!next.args && !next.response) state.approvalDrafts.delete(draftKey);
+      else state.approvalDrafts.set(draftKey, next);
+    };
+
+    if (allowed.includes('edit') || allowed.includes('respond')) {
+      const inputs = el('div', 'approval-inputs');
+      if (allowed.includes('edit')) {
+        const label = el('label', '', 'Replacement args JSON for Edit (required; sent exactly as entered)');
+        editInput = el('textarea');
+        editInput.rows = 4;
+        editInput.placeholder = 'Enter the complete replacement tool input as JSON. Approve instead when the original input is already correct.';
+        editInput.value = draft.args;
+        editInput.addEventListener('input', rememberDraft);
+        label.appendChild(editInput);
+        inputs.appendChild(label);
+      }
+      if (allowed.includes('respond')) {
+        const label = el('label', '', 'Respond message (returned as a successful tool result without running the tool)');
+        respondInput = el('textarea');
+        respondInput.rows = 3;
+        respondInput.placeholder = 'Operator-authored tool result text. Use only when the tool must not execute.';
+        respondInput.value = draft.response;
+        respondInput.addEventListener('input', rememberDraft);
+        label.appendChild(respondInput);
+        inputs.appendChild(label);
+      }
+      node.appendChild(inputs);
+    }
+
+    const actions = el('div', 'row approval-actions');
     const addDecision = (type, label, className) => {
       if (!allowed.includes(type)) return;
       const button = el('button', className, label);
@@ -525,6 +565,20 @@ function renderApprovalNode(container, key, request, path, threadID) {
     };
     addDecision('approve', 'Approve', '');
     addDecision('reject', 'Reject', 'danger');
+    if (allowed.includes('edit')) {
+      const button = el('button', '', 'Edit and run');
+      button.type = 'button';
+      button.dataset.decision = 'edit';
+      button.addEventListener('click', () => queueApprovalEdit(threadID, path, editInput.value, draftKey));
+      actions.appendChild(button);
+    }
+    if (allowed.includes('respond')) {
+      const button = el('button', 'danger', 'Respond without running');
+      button.type = 'button';
+      button.dataset.decision = 'respond';
+      button.addEventListener('click', () => queueApprovalRespond(threadID, path, respondInput.value, draftKey));
+      actions.appendChild(button);
+    }
     if (!actions.childNodes.length) {
       actions.appendChild(el('div', 'muted small', 'This approval requires a decision type the console does not edit yet; use the CLI/TUI.'));
     }
@@ -533,46 +587,93 @@ function renderApprovalNode(container, key, request, path, threadID) {
   container.appendChild(node);
 }
 
-function decisionAnswers(path, type) {
-  // path starts at the await key present in the parent thread and then lists
-  // nested child await keys. Build the recursive answer shape from the leaf
-  // outward: parent -> child -> grandchild -> {type}. Supplying exactly one
-  // leaf is intentional; other nested approvals remain pending and can be
-  // reviewed independently rather than being mass-approved by one click.
-  let value = { type };
+function approvalDraftKey(threadID, path) {
+  // JSON tuple encoding is collision-proof even if a host-supplied thread id
+  // ever contains whitespace; simple newline joining could concatenate two
+  // different thread/path pairs into the same browser draft key.
+  return JSON.stringify([threadID].concat(path));
+}
+
+function decisionAnswersRaw(path, rawDecision) {
+  // Build the nested delegated-answer shape around raw decision JSON. Decision
+  // payloads can contain edited tool arguments with integers outside the safe
+  // JavaScript range, so this function deliberately concatenates validated raw
+  // JSON text instead of parsing and serializing the decision object.
+  let value = rawDecision;
   for (let i = path.length - 1; i >= 1; i--) {
-    const wrapper = {};
-    wrapper[path[i]] = value;
-    value = wrapper;
+    value = '{' + JSON.stringify(path[i]) + ':' + value + '}';
   }
-  const answers = {};
-  answers[path[0]] = value;
-  return answers;
+  return '{' + JSON.stringify(path[0]) + ':' + value + '}';
+}
+
+function approvalResumeBody(path, rawDecision) {
+  return '{"answers":' + decisionAnswersRaw(path, rawDecision) + ',"background":true}';
+}
+
+function parseApprovalArgs(text) {
+  const trimmed = (text || '').trim();
+  if (!trimmed) throw new Error('replacement args JSON is required for edit');
+  try {
+    const value = JSON.parse(trimmed);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('replacement args must be a complete JSON object for the tool input');
+    }
+  } catch (err) {
+    if (err instanceof SyntaxError) throw new Error('replacement args must be valid JSON: ' + err.message);
+    throw err;
+  }
+  return trimmed;
+}
+
+function discardApprovalDraftDuringQueue(draftKey) {
+  const previous = state.approvalDrafts.get(draftKey);
+  state.approvalDrafts.delete(draftKey);
+  return (ok) => {
+    if (!ok && previous) {
+      state.approvalDrafts.set(draftKey, previous);
+      // A refresh during admission may already have rebuilt the textarea from
+      // the deleted (empty) draft. Force one redraw after restoring state so a
+      // rejected queue admission never silently loses operator-authored JSON
+      // or response text.
+      state.pendingRenderKey = '';
+      renderDetail();
+    }
+  };
 }
 
 function setApprovalButtonsDisabled(disabled) {
   for (const button of document.querySelectorAll('button[data-decision]')) {
     button.disabled = disabled;
   }
+  // Decision textareas are inputs to the same immutable answer. Leaving them
+  // editable during admission would let the operator race themselves: the
+  // queued decision would contain the old text while the visible draft and any
+  // failure restoration no longer describe what was actually submitted.
+  for (const input of document.querySelectorAll('.approval-inputs textarea')) {
+    input.disabled = disabled;
+  }
 }
 
-async function queueResumeAnswers(threadID, answers, label) {
-  if (!threadID || state.answeringApproval) return;
+async function queueResumeAnswers(threadID, answers, label, bodyText) {
+  if (!threadID || state.answeringApproval) return false;
   state.answeringApproval = true;
   setApprovalButtonsDisabled(true);
   try {
-    const out = await api('/v1/threads/' + encodeURIComponent(threadID) + '/resume', {
-      method: 'POST',
-      body: { answers, background: true },
-    });
+    const request = { method: 'POST' };
+    if (bodyText !== undefined) request.bodyText = bodyText;
+    else request.body = { answers, background: true };
+    const out = await api('/v1/threads/' + encodeURIComponent(threadID) + '/resume', request);
     // Background mode is the important durability boundary: the HTTP response
     // only acknowledges queue admission, while the service worker owns writing
     // the answer and continuing the workflow. Refreshing or closing this tab
     // therefore cannot strand execution halfway through the decision.
+    state.pendingRenderKey = '';
     setMessage(label + ' queued in background run ' + (out.run || '(unknown)') + '; refresh will show the result', false);
     await refreshDetail(false);
+    return true;
   } catch (err) {
     setMessage(err.message);
+    return false;
   } finally {
     state.answeringApproval = false;
     setApprovalButtonsDisabled(false);
@@ -580,7 +681,36 @@ async function queueResumeAnswers(threadID, answers, label) {
 }
 
 async function queueApprovalDecision(threadID, path, type) {
-  await queueResumeAnswers(threadID, decisionAnswers(path, type), type);
+  return queueResumeAnswers(threadID, null, type, approvalResumeBody(path, JSON.stringify({ type })));
+}
+
+async function queueApprovalEdit(threadID, path, argsText, draftKey) {
+  let rawArgs;
+  try {
+    rawArgs = parseApprovalArgs(argsText);
+  } catch (err) {
+    setMessage(err.message);
+    return;
+  }
+  if (!window.confirm('Run this tool with the replacement args JSON? The edited input is operator-approved executable input.')) return;
+  const restoreDraft = discardApprovalDraftDuringQueue(draftKey);
+  const rawDecision = '{' + jsonMember('type', 'edit') + ',"args":' + rawArgs + '}';
+  restoreDraft(await queueResumeAnswers(threadID, null, 'edited approval', approvalResumeBody(path, rawDecision)));
+}
+
+async function queueApprovalRespond(threadID, path, message, draftKey) {
+  if (!(message || '').trim()) {
+    // An empty successful tool result is almost always an accidental click,
+    // but semantically it is also fabricated evidence the model may trust.
+    // Require explicit operator content rather than treating silence as a
+    // successful side effect.
+    setMessage('respond requires a non-empty message; use reject when the tool should not produce a successful result');
+    return;
+  }
+  if (!window.confirm('Answer this approval without running the tool? The message will be returned to the model as a successful tool result.')) return;
+  const restoreDraft = discardApprovalDraftDuringQueue(draftKey);
+  const rawDecision = '{' + jsonMember('type', 'respond') + ',' + jsonMember('message', message || '') + '}';
+  restoreDraft(await queueResumeAnswers(threadID, null, 'operator response', approvalResumeBody(path, rawDecision)));
 }
 
 async function queueTurnLimitDecision(threadID, key, again) {
@@ -886,6 +1016,11 @@ function renderPending(pending) {
     }
     box.appendChild(card);
   }
+  // A refresh can replace the controls while queue admission is still in
+  // flight. Newly created DOM nodes start enabled even though the original
+  // click disabled their predecessors, so reapply the admission state after
+  // every render instead of relying on one-time DOM mutation.
+  if (state.answeringApproval) setApprovalButtonsDisabled(true);
 }
 
 function renderArtifactSummary(artifacts) {
@@ -1043,6 +1178,7 @@ function clearToken() {
   state.transcripts.clear();
   state.cancelingRuns.clear();
   state.pendingRenderKey = '';
+  state.approvalDrafts.clear();
   state.selected = '';
   state.selectedDetail = null;
   renderTasks([]);
