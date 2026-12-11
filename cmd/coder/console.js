@@ -145,14 +145,18 @@ function renderTasks(warnings) {
 }
 
 async function selectTask(id) {
+  const selectionChanged = state.selected !== id;
   state.selected = id;
   // Selection is a navigation boundary. Drop the previous detail model and
   // artifact contents before loading the next task; otherwise a slow or
   // failed detail request would leave artifact controls bound to the prior
-  // task visibly underneath the new selection.
+  // task visibly underneath the new selection. The unsubmitted revision draft
+  // is different: it is operator input rather than stale task data, so only a
+  // real task switch may discard it. Reopening the already selected task is a
+  // refresh of the same detail view and must not erase the draft.
   state.selectedDetail = null;
   $('artifactView').textContent = '';
-  $('revisionPrompt').value = '';
+  if (selectionChanged) $('revisionPrompt').value = '';
   renderDetail();
   renderTasks([]);
   await refreshDetail(true);
