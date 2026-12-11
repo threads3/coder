@@ -16,6 +16,7 @@ const state = {
   answeringApproval: false,
   reconcilingEffect: false,
   reconcileDrafts: new Map(),
+  pendingRenderKey: '',
   queueingRevision: false,
 };
 
@@ -178,6 +179,7 @@ async function selectTask(id) {
     // accumulating sensitive workspace data for every task visited in this
     // browser tab.
     state.transcripts.clear();
+    state.pendingRenderKey = '';
   }
   renderDetail();
   renderTasks([]);
@@ -806,12 +808,26 @@ async function cancelRun(threadID, runID) {
 
 function renderPending(pending) {
   const box = $('pendingList');
+  const detail = state.selectedDetail || {};
+  // Pending decisions are immutable until answered. Periodic transcript
+  // refreshes therefore normally redraw byte-for-byte the same controls, and
+  // replacing those textareas would steal focus from an operator in the middle
+  // of an outcome-unknown audit note. Skip only a fully identical render; any
+  // changed key/prompt/effect/thread still rebuilds the decision surface.
+  const renderKey = JSON.stringify({
+    task: detail.task_id || '',
+    thread: detail.thread_id || '',
+    pending,
+    answering: state.answeringApproval,
+    reconciling: state.reconcilingEffect,
+  });
+  if (renderKey === state.pendingRenderKey) return;
+  state.pendingRenderKey = renderKey;
   box.textContent = '';
   if (!pending.length) {
     box.appendChild(el('div', 'empty', 'No pending approvals.'));
     return;
   }
-  const detail = state.selectedDetail || {};
   for (const item of pending) {
     const card = el('div', 'pending');
     if (approvalPrompt(item.prompt)) {
@@ -997,6 +1013,7 @@ function clearToken() {
   state.runs.clear();
   state.transcripts.clear();
   state.cancelingRuns.clear();
+  state.pendingRenderKey = '';
   state.selected = '';
   state.selectedDetail = null;
   renderTasks([]);
