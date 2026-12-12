@@ -731,3 +731,40 @@ func TestMigrationPackageToleratesPrunedPublicationObjects(t *testing.T) {
 		t.Fatalf("pruned publication objects were recorded as transported: %+v", manifest.PublicationCommitIDs)
 	}
 }
+
+// TestMigrationPackageToleratesPrunedPublicationObject reproduces the object-
+// lifetime edge of publication recovery metadata. The object ID is useful
+// provenance even after local GC makes the object unavailable; losing that
+// already-unrecoverable object must not make the whole checkout unmigratable.
+func TestMigrationPackageToleratesPrunedPublicationObject(t *testing.T) {
+	ctx := context.Background()
+	state, repo := t.TempDir(), t.TempDir()
+	migrationTestGit(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, repo, "add", "sample.txt")
+	migrationTestGit(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	item, err := workspace.Prepare(ctx, repo, state, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.Thread = t3.ServiceThreadID(item.ID)
+	item.SessionBackend = workspace.SessionBackendSharedSQL
+	baseTree := migrationTestGit(t, repo, "rev-parse", "HEAD^{tree}")
+	item.PublishedCommit = migrationTestGit(t, repo, "commit-tree", baseTree, "-p", "HEAD", "-m", "pruned publication")
+	if err := item.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	checkpointID, err := t3.CreateCheckpoint(ctx, item.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, repo, "prune", "--expire=now")
+	if err := workspace.MigrationObjectExists(ctx, item.Path, item.PublishedCommit+"^{commit}"); err == nil {
+		t.Fatal("test fixture publication object is still present after prune")
+	}
+	if _, err := buildServiceMigrationPackage(ctx, state, item, checkpointID); err != nil {
+		t.Fatalf("migration package with pruned publication object: %v", err)
+	}
+}
