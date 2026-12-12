@@ -1055,16 +1055,8 @@ func TestServiceMigrationUnlockEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if migration.State == t3.ServiceMigrationCancelling {
-			// Stop before control reconciliation removes the migration package. The
-			// artifact's continued existence here is what makes the stale-import
-			// regression below meaningful: before the ownership fix, a worker holding
-			// this pre-unlock row could still consume the package and overwrite the
-			// just-restored target even though SQL would later reject its completion.
-			break
-		}
 		if migration.State == t3.ServiceMigrationCancelled {
-			t.Fatalf("test synchronization raced cancellation cleanup before stale-import regression")
+			break
 		}
 		if migration.State == t3.ServiceMigrationUnlockFailed || migration.State == t3.ServiceMigrationFailed {
 			t.Fatalf("unlock reached failure state %q: %s", migration.State, migration.Error)
@@ -1095,12 +1087,14 @@ func TestServiceMigrationUnlockEndToEnd(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(targetTaskDir, "restore-history.jsonl"), repairedAudit, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Replay the exact dangerous stale-worker case. Cancellation cleanup may
-	// already have removed the original package through the service's background
-	// reconciler, so republish the captured immutable bytes under a test-only name
-	// outside that cleanup prefix. This preserves the meaningful part of the race
-	// (a stale worker can still read the package) without racing the reconciler.
-	// Import must then prove current ownership before destructive Undo rather than
+	// Replay the exact dangerous stale-worker case after cancellation is fully
+	// visible. The normal package artifact may already have been deleted by the
+	// service's background reconciler, so republish the captured immutable bytes
+	// under a test-only name outside that cleanup prefix. This deterministically
+	// preserves the meaningful race shape—a stale worker can still read the
+	// package—without depending on whether the test observes the intermediate
+	// cancelling state before background reconciliation reaches cancelled.
+	// Import must prove current ownership before destructive Undo rather than
 	// relying only on completion compare-and-swap after bytes are overwritten.
 	staleImportRow.ArtifactName = "stale-migration-package"
 	if err := sourceService.ReplaceServiceArtifacts(ctx, sourceWorkspace.ID, []t3.ServiceArtifactSnapshot{{Name: staleImportRow.ArtifactName, Data: migrationPackage.Data, Present: true}}); err != nil {
@@ -1111,24 +1105,6 @@ func TestServiceMigrationUnlockEndToEnd(t *testing.T) {
 	}
 	if content, err := os.ReadFile(filepath.Join(targetPath, "sample.txt")); err != nil || string(content) != "target-local-divergence\n" {
 		t.Fatalf("stale import overwrote restored target bytes: %q, %v", content, err)
-	}
-	deadline = time.Now().Add(15 * time.Second)
-	for {
-		if err := controlService.ReconcileServiceMigrations(ctx); err != nil {
-			t.Fatalf("reconcile cancellation after unlock: %v", err)
-		}
-		var err error
-		migration, err = controlService.ServiceMigration(ctx, sourceWorkspace.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if migration.State == t3.ServiceMigrationCancelled {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("unlock cancellation did not finish; last row %+v", migration)
-		}
-		time.Sleep(20 * time.Millisecond)
 	}
 	if _, err := os.Lstat(filepath.Join(targetPath, "untracked.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unlock left migrated untracked file behind: %v", err)
