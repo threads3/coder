@@ -144,6 +144,50 @@ func ServiceThreadID(taskID string) string {
 	return serviceTenant + "/" + serviceUser + "/" + taskID
 }
 
+// serviceForkThreadID maps an interactive /fork argument into the same
+// authenticated service namespace as service-backed top-level task threads.
+// x/code intentionally keeps fork IDs opaque and exact; coder's service API,
+// however, can only read tenant/user-prefixed threads. Without this mapping a
+// plain `/fork my-branch` creates the valid framework thread `my-branch` but
+// then becomes invisible to the console's transcript, approval and revision
+// controls. Shared-store task configs always carry AgentName, so prefer that
+// stable task identity over deriving a root from an already nested fork.
+func serviceForkThreadID(cfg Config, thread, requested string) string {
+	if cfg.SessionStore == nil && cfg.SessionStorePath == "" && cfg.SessionStoreConfig == nil {
+		return requested
+	}
+	if requested != "" {
+		parts := strings.Split(requested, "/")
+		if len(parts) >= 3 && parts[0] == serviceTenant && parts[1] == serviceUser {
+			return requested
+		}
+	} else {
+		// The TUI hook cannot return an error, while an empty return means
+		// x/code will generate a random top-level fork outside the service
+		// namespace. Match x/code's 64-bit random fork suffix locally instead;
+		// panic is preferable to a deterministic fallback because these IDs are
+		// durable routing identities and collisions must not be hidden.
+		var raw [8]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			panic(err)
+		}
+		requested = "fork-" + hex.EncodeToString(raw[:])
+	}
+	root := ""
+	if cfg.AgentName != "" {
+		root = ServiceThreadID(cfg.AgentName)
+	} else if parts := strings.Split(thread, "/"); len(parts) >= 3 && parts[0] == serviceTenant && parts[1] == serviceUser {
+		root = strings.Join(parts[:3], "/")
+	}
+	if root == "" {
+		// A legacy shared-store record without a durable task identity cannot
+		// be mapped honestly. Preserve framework behavior rather than inventing
+		// a tenant path that may belong to a different task.
+		return requested
+	}
+	return root + "/fork/" + requested
+}
+
 // configuredThreadStore resolves Config's service-store forms. An explicit
 // store is owned by the caller (the service process); path/config forms are
 // opened and owned by the returned closer. Returning nil for both selects

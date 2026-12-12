@@ -1781,3 +1781,21 @@ func TestReadServiceTranscriptSkipsEvidenceCopiedIntoFork(t *testing.T) {
 		t.Fatalf("copied fork evidence contaminated transcript %#v", second.Calls)
 	}
 }
+
+func TestServiceForkThreadIDMapping(t *testing.T) {
+	shared := Config{AgentName: "task-fork", SessionStorePath: "coder.db"}
+	if got := serviceForkThreadID(Config{}, "task-fork", "bare"); got != "bare" {
+		t.Fatalf("legacy fork mapping changed exact framework ID: %q", got)
+	}
+	if got := serviceForkThreadID(shared, ServiceThreadID("task-fork"), "bare"); got != ServiceThreadID("task-fork")+"/fork/bare" {
+		t.Fatalf("bare service fork mapped to %q", got)
+	}
+	explicit := ServiceThreadID("other-task") + "/custom"
+	if got := serviceForkThreadID(shared, ServiceThreadID("task-fork"), explicit); got != explicit {
+		t.Fatalf("explicit service fork rewritten to %q", got)
+	}
+	generated := serviceForkThreadID(shared, ServiceThreadID("task-fork")+"/fork/one", "")
+	if !strings.HasPrefix(generated, ServiceThreadID("task-fork")+"/fork/fork-") || len(generated) <= len(ServiceThreadID("task-fork")+"/fork/fork-") {
+		t.Fatalf("plain fork did not generate a nested random service ID: %q", generated)
+	}
+}

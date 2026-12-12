@@ -223,6 +223,60 @@ func TestInteractiveForkPersistsTaskThread(t *testing.T) {
 	}
 }
 
+func TestInteractiveServiceForkUsesServiceNamespace(t *testing.T) {
+	var requests atomic.Int32
+	fixture := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+		if requests.Add(1) == 1 {
+			sseReply(w, map[string]any{"content": "Ready to fork."}, "stop")
+		} else {
+			sseReply(w, map[string]any{"content": "Fork continued."}, "stop")
+		}
+	})
+	repo, state := t.TempDir(), t.TempDir()
+	gitTest := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	gitTest("init", "-q")
+	gitTest("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+	task, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.Thread = ServiceThreadID(task.ID)
+	if err := task.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fixture.cfg
+	cfg.Workdir = task.Path
+	cfg.AgentName = task.ID
+	cfg.SessionStorePath = ServiceStorePath(state)
+	cfg.OnThreadChange = func(id string) error {
+		task.Thread = id
+		return task.Save(state)
+	}
+	s, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, cmd := submitInteractive(testInteractiveModel(t, s.(*session), task.Thread), "Start")
+	m = drainInteractive(t, m, cmd)
+	m, _ = submitInteractive(m, "/fork my-fork")
+	m, cmd = submitInteractive(m, "Continue on the fork")
+	drainInteractive(t, m, cmd)
+
+	want := ServiceThreadID(task.ID) + "/fork/my-fork"
+	saved, err := workspace.Open(t.Context(), state, task.ID)
+	if err != nil || saved.Thread != want {
+		t.Fatalf("service fork thread = %q, want %q; err=%v", saved.Thread, want, err)
+	}
+}
+
 func TestInteractiveModelSetter(t *testing.T) {
 	s := interactiveFixtureMode(t, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
 		switch req.Model {
