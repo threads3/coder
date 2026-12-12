@@ -619,6 +619,18 @@ func (s *ServiceMigrationStore) Retry(ctx context.Context, task string) (Service
 // and cannot be undone atomically. The operator can retry cancellation as soon
 // as the deterministic claim completes, fails, or is requeued as abandoned.
 func (s *ServiceMigrationStore) RequestCancel(ctx context.Context, task string) (ServiceMigration, error) {
+	currentBefore, readBeforeErr := s.Get(ctx, task)
+	if readBeforeErr != nil {
+		return ServiceMigration{}, readBeforeErr
+	}
+	if currentBefore.State == ServiceMigrationExported && currentBefore.TargetSafetyCheckpoint != "" {
+		// A row can return to exported through stale-claim requeue or retry after
+		// import already recorded its pre-destructive safety checkpoint. The state
+		// name alone no longer proves a clean package-only stage, so cancellation
+		// must fail closed instead of restoring source routing over a possibly
+		// partially replaced target checkout.
+		return currentBefore, fmt.Errorf("%w: migration import mutation may already have begun", ErrServiceMigrationConflict)
+	}
 	m, err := s.transition(ctx, task, "migration_state='cancelling',migration_error=''", "migration can be cancelled only while no worker owns a package step", nil, ServiceMigrationHold, ServiceMigrationExport, ServiceMigrationExported)
 	if errors.Is(err, ErrServiceMigrationConflict) {
 		current, readErr := s.Get(ctx, task)

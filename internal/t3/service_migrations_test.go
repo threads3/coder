@@ -380,6 +380,13 @@ func TestServiceMigrationFailedImportCannotCancelAfterSafetyCheckpoint(t *testin
 	if _, err := store.CancelServiceMigration(ctx, "task-failed-import-mutating"); !errors.Is(err, ErrServiceMigrationConflict) {
 		t.Fatalf("cancel post-safety failed import error = %v", err)
 	}
+	retried, err := store.RetryServiceMigration(ctx, "task-failed-import-mutating")
+	if err != nil || retried.State != ServiceMigrationExported || retried.TargetSafetyCheckpoint == "" {
+		t.Fatalf("retry post-safety import = %+v, %v", retried, err)
+	}
+	if _, err := store.CancelServiceMigration(ctx, "task-failed-import-mutating"); !errors.Is(err, ErrServiceMigrationConflict) {
+		t.Fatalf("cancel requeued post-safety import error = %v", err)
+	}
 }
 
 func TestServiceMigrationCancelRemovesFailedExportPackageAttempts(t *testing.T) {
