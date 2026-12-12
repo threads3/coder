@@ -564,3 +564,32 @@ func TestRemoteProvisionCloneDeadline(t *testing.T) {
 		t.Fatalf("stalled clone deadline took %s", elapsed)
 	}
 }
+
+// TestRemoteProvisionRecoveryAcceptsUnchangedPolicy reproduces the recovery
+// false mismatch caused by workspace.json's indented encoding of RawMessage.
+// The policy bytes are immutable launch evidence, but JSON whitespace is not
+// semantic evidence; recovery must compare the same document, not require the
+// exact pre-save byte spelling.
+func TestRemoteProvisionRecoveryAcceptsUnchangedPolicy(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	ctx := context.Background()
+	root := t.TempDir()
+	repo := provisionTestRepo(t, root, "policy-recovery-repo")
+	control, target, targetPlacement, targetState := provisionTestServices(t, root)
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := provisionTestSpec(t3.ServiceProvisionSourcePath, repo)
+	spec.Policy = json.RawMessage(`{"rules":[{"effect":"allow","commands":["git status"]}]}`)
+	provision, err := control.StartRemoteServiceProvision(ctx, taskID, targetPlacement, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := processServiceProvisions(ctx, targetState, target, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := executeServiceProvision(ctx, targetState, target, "", provision); err != nil {
+		t.Fatalf("recovery with unchanged policy: %v", err)
+	}
+}

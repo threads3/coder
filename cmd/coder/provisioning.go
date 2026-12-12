@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -320,6 +321,26 @@ func executeServiceProvision(ctx context.Context, state string, service *t3.Serv
 	return runID, warning, nil
 }
 
+// provisionPolicyDocumentsEqual compares JSON documents rather than raw byte
+// spellings. workspace.Save uses MarshalIndent for the whole task record, so a
+// compact policy admitted in the provisioning spec can legitimately reappear
+// with insignificant whitespace after workspace.Open; rejecting that spelling
+// would make every corrected retry fail against unchanged launch evidence.
+func provisionPolicyDocumentsEqual(saved, launch json.RawMessage) bool {
+	if len(saved) == 0 || len(launch) == 0 {
+		return len(saved) == len(launch)
+	}
+	var compactSaved, compactLaunch bytes.Buffer
+	if err := json.Compact(&compactSaved, saved); err != nil {
+		return false
+	}
+	if err := json.Compact(&compactLaunch, launch); err != nil {
+		return false
+	}
+	return bytes.Equal(compactSaved.Bytes(), compactLaunch.Bytes())
+}
+
+// validateProvisionedLaunchRecord proves that an already published workspace
 // validateProvisionedLaunchRecord proves that an already published workspace
 // record belongs to this exact provisioning specification before recovery
 // reuses it. Thread is deliberately absent because operator forking may advance
@@ -335,7 +356,7 @@ func validateProvisionedLaunchRecord(w workspace.Workspace, launch taskLaunchSet
 		w.BudgetMaxCostUSD != launch.Budget.MaxCostUSD ||
 		!slices.Equal(w.FallbackModels, launch.FallbackModels) ||
 		w.SandboxNetwork != launch.SandboxNetwork || !slices.Equal(w.SandboxReadRoots, launch.SandboxReadRoots) ||
-		!bytes.Equal(w.Policy, launch.Policy) ||
+		!provisionPolicyDocumentsEqual(w.Policy, launch.Policy) ||
 		w.SessionBackend != workspace.SessionBackendSharedSQL ||
 		w.IssueURL != spec.IssueURL || w.IssueRepository != spec.IssueRepository ||
 		w.IssueNumber != spec.IssueNumber || w.IssueTitle != spec.IssueTitle {
