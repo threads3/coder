@@ -150,14 +150,14 @@ func (s *Service) StartServiceCheckoutMigration(ctx context.Context, agent, targ
 	} else if !errors.Is(err, ErrServiceWorkerAssignmentNotFound) {
 		return ServiceMigration{}, err
 	}
-	if err := s.requireAdvertisedAssignmentTarget(ctx, agent, source); err != nil {
+	if err := s.requireAdvertisedAssignmentTarget(ctx, agent, source, true); err != nil {
 		// Export is not an abstract routing label: exactly one source execution
 		// domain must have fresh same-task checkout evidence before it can freeze,
 		// drain and serialize the worktree. A mistyped explicit source otherwise
 		// strands a durable migration row with no worker capable of claiming it.
 		return ServiceMigration{}, fmt.Errorf("%w: source evidence invalid: %v", ErrServiceMigrationSourceNotAdvertised, err)
 	}
-	if err := s.requireAdvertisedAssignmentTarget(ctx, agent, target); err != nil {
+	if err := s.requireAdvertisedAssignmentTarget(ctx, agent, target, true); err != nil {
 		return ServiceMigration{}, err
 	}
 	if existing, err := s.store.ServiceMigration(ctx, agent); err == nil && existing.State == ServiceMigrationFailed {

@@ -870,7 +870,7 @@ func validateServiceWorkerAssignmentPlacement(placement string) error {
 // simultaneous source-domain advertisement neither authorizes nor blocks the
 // compare-and-swap. Discovery synchronization remains fail-closed until the
 // overlap disappears.
-func (s *Service) requireAdvertisedAssignmentTarget(ctx context.Context, agent, placement string) error {
+func (s *Service) requireAdvertisedAssignmentTarget(ctx context.Context, agent, placement string, allowRetained bool) error {
 	if retired, err := s.store.ServicePlacementDecommissioned(ctx, placement); err != nil {
 		return fmt.Errorf("inspect target placement decommission: %w", err)
 	} else if retired {
@@ -909,6 +909,13 @@ func (s *Service) requireAdvertisedAssignmentTarget(ctx context.Context, agent, 
 			}
 			metadata, metadataErr := serviceWorkerMetadataStrings(capability)
 			if metadataErr != nil {
+				unusable = true
+				continue
+			}
+			if metadata[ServiceWorkspaceMetadataMigrationRetained] == "true" && !allowRetained {
+				// A retained row proves only that a pre-migration checkout still
+				// exists. Lifecycle operations that do not transport the current
+				// checkout must not treat it as evidence of the current target state.
 				unusable = true
 				continue
 			}
@@ -995,7 +1002,7 @@ func (s *Service) MigrateServiceWorkerAssignment(ctx context.Context, agent, tar
 		// impossible to confirm after the target worker temporarily stops.
 		return convertServiceWorkerAssignment(current), nil
 	}
-	if err := s.requireAdvertisedAssignmentTarget(ctx, agent, target); err != nil {
+	if err := s.requireAdvertisedAssignmentTarget(ctx, agent, target, false); err != nil {
 		return ServiceWorkerAssignment{}, err
 	}
 	if current.State == serve.SQLWorkerAssignmentRevoked {
@@ -1028,7 +1035,7 @@ func (s *Service) ReinstateServiceWorkerAssignment(ctx context.Context, agent, t
 		}
 		return convertServiceWorkerAssignment(current), fmt.Errorf("%w: active assignments require migration rather than reinstatement", ErrServiceWorkerAssignmentConflict)
 	}
-	if err := s.requireAdvertisedAssignmentTarget(ctx, agent, target); err != nil {
+	if err := s.requireAdvertisedAssignmentTarget(ctx, agent, target, false); err != nil {
 		return ServiceWorkerAssignment{}, err
 	}
 	assignment, err := queue.ReinstateWorkerAssignment(ctx, agent, target)

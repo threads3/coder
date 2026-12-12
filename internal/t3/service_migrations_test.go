@@ -593,8 +593,14 @@ func TestRetargetedSourceHeartbeatRemainsMigrationEvidence(t *testing.T) {
 	if err := service.PublishWorkerHeartbeatNow(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.requireAdvertisedAssignmentTarget(ctx, agent, store.placementKey); err != nil {
+	if err := service.requireAdvertisedAssignmentTarget(ctx, agent, store.placementKey, true); err != nil {
 		t.Fatalf("retained source checkout cannot validate reverse migration target: %v", err)
+	}
+	if _, err := service.RevokeServiceWorkerAssignment(ctx, agent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ReinstateServiceWorkerAssignment(ctx, agent, store.placementKey); err == nil {
+		t.Fatal("reinstatement accepted retained migration evidence without checkout transport")
 	}
 }
 
