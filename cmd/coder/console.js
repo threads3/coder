@@ -2013,6 +2013,7 @@ function resetOperationalReadModels() {
   state.workerRemoteSyncError = '';
   state.workerFetchError = '';
   state.workerNotice = '';
+  state.decommissionedPlacements = [];
   state.statuses.clear();
   state.runs.clear();
   state.transcripts.clear();
