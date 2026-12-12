@@ -233,7 +233,8 @@ func TestServiceIssueRenameKeepsDedupe(t *testing.T) {
 }
 
 func TestServiceIssueIntakeKeyUsesImmutableIssueID(t *testing.T) {
-	if ServiceIssueIntakeKey(7) != ServiceIssueIntakeKey(7) || ServiceIssueIntakeKey(7) == ServiceIssueIntakeKey(8) {
+	key := ServiceIssueIntakeKey(7)
+	if len(key) != 64 || key == ServiceIssueIntakeKey(8) {
 		t.Fatal("immutable issue object IDs produced incorrect dedupe keys")
 	}
 }
