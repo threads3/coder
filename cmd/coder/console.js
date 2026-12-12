@@ -1859,19 +1859,8 @@ async function submitRevision(event) {
   }
 }
 
-function saveToken() {
+function resetOperationalReadModels() {
   abortTranscriptStream();
-  state.token = $('tokenInput').value.trim();
-  if (state.token) sessionStorage.setItem('coder-console-token', state.token);
-  else sessionStorage.removeItem('coder-console-token');
-  $('tokenInput').value = '';
-  refreshTasks();
-}
-
-function clearToken() {
-  abortTranscriptStream();
-  state.token = '';
-  sessionStorage.removeItem('coder-console-token');
   state.tasks = [];
   state.workers = [];
   state.workerDiagnostics = '';
@@ -1893,6 +1882,24 @@ function clearToken() {
   renderWorkers();
   renderTasks([]);
   renderDetail();
+}
+
+function saveToken() {
+  // Rotating credentials is a trust boundary even before the next authenticated
+  // read finishes. Remove the previous token's task/worker projections first so
+  // a slow or failed refresh cannot present them under the new credential.
+  resetOperationalReadModels();
+  state.token = $('tokenInput').value.trim();
+  if (state.token) sessionStorage.setItem('coder-console-token', state.token);
+  else sessionStorage.removeItem('coder-console-token');
+  $('tokenInput').value = '';
+  refreshTasks();
+}
+
+function clearToken() {
+  state.token = '';
+  sessionStorage.removeItem('coder-console-token');
+  resetOperationalReadModels();
   setMessage('token cleared', false);
 }
 
