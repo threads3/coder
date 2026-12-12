@@ -66,7 +66,7 @@ v0 仍不是完整托管 worker 池：
 
 执行型进程默认每 2 秒替换自己的 worker heartbeat snapshot， graceful close 再 best-effort 删除该行。一个 heartbeat 包含 worker 级 placement filter、当前 registry 中真实可构造的 agent，以及每个 agent 的小型字符串 metadata；显式 remote admission entry 会被故意过滤，避免控制面把“可路由到别处”误报成“本地可执行”。metadata 是共享 SQL 中的明文操作数据，只允许 canonical thread、仓库/路径和 issue 显示字段这类非 secret 事实，不能放 token、DSN 或大内容。多个同 placement worker 可合法服务同一 agent；不同 placement 同时声称同一远程 agent 会被视为冲突并拒绝新 assignment，而不是任选一个执行域。
 
-heartbeat 只是发现证据，durable assignment row 才是路由生命周期权威。控制面首次导入远程 workspace 时为该 task identity 创建 active assignment；之后同 placement rediscovery 只是刷新进程内 registration cache。若 heartbeat placement 与 active row 不同，coder 会关闭新输入 admission，必须由 operator 显式 migration；若 row 是 revoked tombstone，rediscovery 永远不会自动复活它，必须显式 reinstate。assignment row 不证明 worker 存活，也不复制 checkout/artifact。migration 只改变未来输入的 routing authority；已经入队的 row 保留 admission 时固定的 placement 并仍可能由原执行域 drain。显式 migration/reinstate 要求目标 execution-domain 的原始 heartbeat 已扫描同一 task identity；允许旧/新执行域扫描短暂重叠，因为显式 operation 正是解除这种重叠的方式，但重叠消失前同步仍 fail-closed。
+heartbeat 只是发现证据，durable assignment row 才是路由生命周期权威。控制面首次导入远程 workspace 时为该 task identity 创建 active assignment；之后同 placement rediscovery 只是刷新进程内 registration cache。若 heartbeat placement 与 active row 不同，coder 会关闭新输入 admission，必须由 operator 显式 migration；若 row 是 revoked tombstone，rediscovery 永远不会自动复活它，必须显式 reinstate。assignment row 不证明 worker 存活，也不复制 checkout/artifact。migration 只改变未来输入的 routing authority；已经入队的 row 保留 admission 时固定的 placement 并仍可能由原执行域 drain。显式 migration/reinstate 要求目标 execution-domain 的原始 heartbeat 已扫描同一 canonical task thread；若 durable thread 已存在，目标扫描的 checkout path 还必须与线程 `workdir` 绑定完全一致，因为 x/code 会在每次 invoke/resume 前重新强制这一绑定。允许旧/新执行域扫描短暂重叠，因为显式 operation 正是解除这种重叠的方式，但重叠消失前同步仍 fail-closed。worker 每次完整扫描都会收窄后续 heartbeat capability：已删除或不再可构造的 workspace 可继续 drain 已入队工作，但不能作为 migration/reinstatement 目标证据。
 
 该路径故意位于 threads3 `sessions` 子树内。`x/code` 已对整个 sessions 子树做 shell 读拒绝；把数据库放到 config 目录其他位置会让离线 shell 的宽宿主读视图看到 transcript/审批内容。
 
@@ -160,7 +160,7 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 
 ## 恢复和崩溃语义
 
-- `coder task cleanup` 对 shared-SQL workspace 会先写 durable assignment tombstone，再删除本地 worktree/`workspace.json`；tombstone 写入失败时不会开始破坏性删除，因此 retirement 不可能在 cleanup 之后丢失。若 tombstone 已提交但后续文件删除失败，路由仍保持关闭，operator 修复文件状态后重试 cleanup；重新启用同一远程 task identity 必须显式 reinstate。cleanup 不删除远程 checkout/artifact，也不取消已经入队或正在执行的工作。
+- `coder task cleanup` 对 shared-SQL workspace 会先校验任务记录的 backend/logical endpoint 仍等于当前受保护 service-store 配置，再写 durable assignment tombstone，最后才删除本地 worktree/`workspace.json`；endpoint rotation 后无法凭当前配置证明写的是原数据库，因此 cleanup 会 fail-closed 并保留 metadata。tombstone 写入失败时不会开始破坏性删除，因此 retirement 不可能在 cleanup 之后丢失。若 tombstone 已提交但后续文件删除失败，路由仍保持关闭，operator 修复文件状态后重试 cleanup；重新启用同一远程 task identity 必须显式 reinstate。cleanup 不删除远程 checkout/artifact，也不取消已经入队或正在执行的工作。revoked tombstone 还会关闭 coder 产品的本地 revision/intake admission；已注册 factory 只保留给已入队 drain，不是绕过 tombstone 的新输入通道。
 - thread log 的 SQL writer lease 跨进程唯一；另一个进程不能在 lease 有效期内写同一线程。
 - queue lease 过期后任务可被其他 worker 重新租用；重复执行依赖 `agent.Input.Key` 和 durable replay/效果对账，不靠 worker 内存状态。
 - service 关闭会先停止 x/serve worker，再关闭已构造的 workspace agent，最后关闭数据库，避免正在 unwinding 的执行失去 process manager 或 store。
