@@ -103,8 +103,14 @@ type Service struct {
 	// prevents the rejection itself from becoming an unauthenticated oracle.
 	token string
 
-	bindingsMu  sync.RWMutex
-	bindings    map[string]string
+	bindingsMu sync.RWMutex
+	bindings   map[string]string
+	// placements maps public workspace agent names to their opaque queue
+	// placement keys. lifecycleMu serializes every mutation. A separate mutex
+	// would not make the operation more correct: the registry insertion, thread
+	// binding and filter replacement must be ordered as one registration
+	// transaction even though the framework registry itself has no rollback.
+	placements  map[string]string
 	factoriesMu sync.Mutex
 	factories   []*workspaceAgentFactory
 	lifecycleMu sync.Mutex
@@ -509,6 +515,7 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 		controlPlaneOnly: cfg.DisableWorkers,
 		token:            cfg.Token,
 		bindings:         map[string]string{},
+		placements:       map[string]string{},
 	}
 	fail := func(err error) (*Service, error) {
 		_ = service.Close()
@@ -516,6 +523,16 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 	}
 	if cfg.Token == "" {
 		return fail(errors.New("service bearer token is required"))
+	}
+	// coder services are always placement-filtered, even before their first
+	// successful scan. Without this explicit empty snapshot a worker that has
+	// no locally constructible workspaces would retain the framework's
+	// historical unfiltered behavior and repeatedly lease rows belonging to
+	// other execution domains. Empty does not mean unfiltered in the framework:
+	// it permits only rows admitted without placement, which keeps legacy
+	// pre-placement queue rows drainable.
+	if err := cfg.Store.SetQueuePlacementFilter(); err != nil {
+		return fail(fmt.Errorf("initialize empty service placement filter: %w", err))
 	}
 	for _, workspace := range workspaces {
 		if err := service.RegisterWorkspace(workspace); err != nil {
@@ -561,6 +578,24 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 	return service, nil
 }
 
+// servicePlacementKeySet returns the sorted union of existing workspace keys
+// and one newly registered key. Sorting is not semantically required by SQL
+// membership, but it keeps the operational filter deterministic across map
+// iteration order; exact duplicate keys still collapse before the framework's
+// distinct-key bound is enforced.
+func servicePlacementKeySet(existing map[string]string, additional string) []string {
+	unique := map[string]struct{}{additional: {}}
+	for _, placement := range existing {
+		unique[placement] = struct{}{}
+	}
+	keys := make([]string, 0, len(unique))
+	for placement := range unique {
+		keys = append(keys, placement)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 // RegisterWorkspace atomically adds one workspace agent to the service catalog
 // and thread-binding table. Dynamic intake uses the same validation as startup
 // registration; replacing an existing agent in place would make in-flight and
@@ -596,12 +631,25 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 		s.bindingsMu.Unlock()
 		return fmt.Errorf("%s: %w", workspace.Name, ErrServiceWorkspaceExists)
 	}
+	placement := workspacePlacementKey(s.store.placementHost, workspace.Name, agentCfg.Workdir)
+	keys := servicePlacementKeySet(s.placements, placement)
+	// Install the widened filter immediately before publishing the factory. A
+	// worker that wins this tiny race can only lease/release a registration
+	// miss, after which the framework backoff applies; installing it after
+	// registration instead would leave a validated >1024-workspace update half
+	// visible because x/serve registries have no removal/rollback operation.
+	if err := s.store.SetQueuePlacementFilter(keys...); err != nil {
+		s.bindingsMu.Unlock()
+		return fmt.Errorf("update service placement filter for %s: %w", workspace.Name, err)
+	}
 	s.registry.RegisterInfo(serve.AgentInfo{
 		Name:         workspace.Name,
 		Description:  "coder workspace " + agentCfg.Workdir,
 		Capabilities: []string{"coding", "workspace"},
+		Placement:    placement,
 	}, factory.build)
 	s.bindings[workspace.Name] = agentCfg.Workdir
+	s.placements[workspace.Name] = placement
 	s.bindingsMu.Unlock()
 
 	s.factoriesMu.Lock()

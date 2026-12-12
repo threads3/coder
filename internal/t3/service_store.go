@@ -2,11 +2,15 @@ package t3
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/threads3/threads3/integrations/store/sqlite"
 	"github.com/threads3/threads3/log"
@@ -76,7 +80,15 @@ func openSQLThreadStore(path string) (log.Store, io.Closer, error) {
 type ServiceStore struct {
 	Threads log.Store
 	Queue   serve.Queue
-	db      io.Closer
+	// placementHost is the stable random identity of the local execution
+	// domain using this database. It is not a secret and never leaves the
+	// service directory except as an input to opaque workspace placement
+	// hashes; making it random rather than a host name avoids both machine
+	// renames and accidental collisions between two machines with the same
+	// hostname or state path.
+	placementHost string
+	sqlQueue      *serve.SQLQueue
+	db            io.Closer
 }
 
 // OpenServiceStore opens the shared service database, creating the small
@@ -100,7 +112,123 @@ func OpenServiceStore(path string) (*ServiceStore, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &ServiceStore{Threads: threads, Queue: queue, db: db}, nil
+	placementHost, err := ensureServicePlacementHost(path)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, sqlQueue: queue, db: db}, nil
+}
+
+// SetQueuePlacementFilter atomically replaces the workspace placement keys
+// this process may dequeue. internal/t3 keeps the concrete framework type
+// behind this small method so cmd/coder never imports x/serve merely to
+// update scheduling state after a dynamic workspace scan.
+func (s *ServiceStore) SetQueuePlacementFilter(placements ...string) error {
+	if s == nil || s.sqlQueue == nil {
+		return errors.New("service SQL queue is required for placement filtering")
+	}
+	return s.sqlQueue.SetPlacementFilter(placements...)
+}
+
+// workspacePlacementKey derives the opaque equality token shared by the
+// control plane that admits a workspace run and every worker on the same local
+// execution domain. The public workspace name and path are hashed rather than
+// copied so queue metadata discloses neither task naming nor operator directory
+// layout. Both inputs matter: the name distinguishes multiple task agents that
+// happen to share one checkout, while the path prevents a same-named stale
+// record on another machine from matching an unrelated local directory. Hash
+// input also includes the stable random placement host because two machines may
+// use the same absolute path spelling for unrelated checkouts. SHA-256 hex is
+// short enough for the framework's 191-byte key bound and is valid portable
+// UTF-8.
+func workspacePlacementKey(host, name, workdir string) string {
+	sum := sha256.Sum256([]byte(host + "\x00" + name + "\x00" + filepath.Clean(workdir)))
+	return "ws-" + hex.EncodeToString(sum[:])
+}
+
+// ensureServicePlacementHost reads or creates the stable random identity for
+// this service database directory. The file lives in the same protected
+// sessions subtree as the database even though it is only scheduling identity,
+// not a credential. Creation uses O_EXCL rather than write/rename so two worker
+// processes starting together cannot each believe a different winner identity;
+// a corrupt or truncated file fails closed because silently minting a new
+// identity would strand every already queued row under the old placement keys.
+func ensureServicePlacementHost(dbPath string) (string, error) {
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(filepath.Dir(abs), "placement-host-id")
+	readExisting := func() (string, error) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("read service placement host identity: %w", err)
+		}
+		id := strings.TrimSpace(string(raw))
+		decoded, err := hex.DecodeString(id)
+		if err != nil || len(decoded) != 32 {
+			return "", fmt.Errorf("service placement host identity %q is corrupt", path)
+		}
+		return id, nil
+	}
+	if id, err := readExisting(); err == nil {
+		return id, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	var randomness [32]byte
+	if _, err := rand.Read(randomness[:]); err != nil {
+		return "", fmt.Errorf("create service placement host identity: %w", err)
+	}
+	id := hex.EncodeToString(randomness[:])
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return readExisting()
+	}
+	if err != nil {
+		return "", fmt.Errorf("create service placement host identity: %w", err)
+	}
+	// OpenFile applies the process umask to the requested mode. The identity
+	// is not a credential, but future service processes must always be able to
+	// read it; make the owner-only mode explicit just like the adjacent
+	// operator-token creation path.
+	if err := file.Chmod(0o600); err != nil {
+		_ = file.Close()
+		return "", fmt.Errorf("chmod service placement host identity: %w", err)
+	}
+	if _, err := file.WriteString(id + "\n"); err != nil {
+		_ = file.Close()
+		return "", fmt.Errorf("write service placement host identity: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return "", fmt.Errorf("sync service placement host identity: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return "", fmt.Errorf("close service placement host identity: %w", err)
+	}
+	// The file content is durable only together with its directory entry. If a
+	// power-loss recovery can lose the entry, the next process would mint a new
+	// identity and every already committed queue row under the old placement
+	// keys would become invisible even though SQLite preserved the rows.
+	if err := syncServiceDirectory(filepath.Dir(path)); err != nil {
+		return "", fmt.Errorf("sync service placement host directory: %w", err)
+	}
+	return id, nil
+}
+
+// syncServiceDirectory flushes one parent directory after creating the
+// placement identity file. The small platform-specific helper exists because
+// Windows requires a write-capable directory handle while POSIX handles opened
+// read-only can be fsynced directly.
+func syncServiceDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return syncServiceDirectoryHandle(dir)
 }
 
 // Close releases the database. The log store and queue do not own it.

@@ -17,10 +17,123 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/threads3/threads3/agent"
 
 	"github.com/threads3/threads3/log"
 	"github.com/threads3/threads3/schema"
+	"github.com/threads3/threads3/x/serve"
 )
+
+// TestServiceDynamicWorkspaceExpandsPlacementFilter proves the product wiring
+// behind dynamic scan/intake rather than repeating the framework's SQL unit
+// test: a row admitted for a not-yet-registered workspace must remain
+// invisible to this worker, then become claimable atomically after
+// RegisterWorkspace installs that workspace's key.
+func TestServiceDynamicWorkspaceExpandsPlacementFilter(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(filepath.Join(t.TempDir(), "sessions", "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockFn := func(context.Context) (func() error, error) {
+		return func() error { return nil }, nil
+	}
+	workspaceA := ServiceWorkspace{Name: "task-a", Config: Config{Workdir: t.TempDir()}, Lock: lockFn}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token"}, []ServiceWorkspace{workspaceA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	workdirB := t.TempDir()
+	placementB := workspacePlacementKey(store.placementHost, "task-b", workdirB)
+	queued := serve.Task{
+		ID: "run-dynamic-placement", Agent: "task-b", Thread: ServiceThreadID("task-b"),
+		Placement: placementB, Input: agent.Prompt("hello"),
+	}
+	if err := store.Queue.Enqueue(ctx, queued); err != nil {
+		t.Fatal(err)
+	}
+	wait, cancel := context.WithTimeout(ctx, 60*time.Millisecond)
+	if _, err := store.Queue.Dequeue(wait); !errors.Is(err, context.DeadlineExceeded) {
+		cancel()
+		t.Fatalf("unregistered workspace visibility error %v", err)
+	}
+	cancel()
+
+	if err := service.RegisterWorkspace(ServiceWorkspace{Name: "task-b", Config: Config{Workdir: workdirB}, Lock: lockFn}); err != nil {
+		t.Fatal(err)
+	}
+	wait, cancel = context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	lease, err := store.Queue.Dequeue(wait)
+	if err != nil {
+		t.Fatalf("registered workspace did not expand placement filter: %v", err)
+	}
+	if got := lease.Task(); got.ID != queued.ID || got.Placement != placementB {
+		t.Fatalf("dynamic workspace lease %+v", got)
+	}
+	if err := lease.Done(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Admission must copy the registered product key, not merely let the row
+	// through as legacy unconstrained work. This assertion is what ties the
+	// dequeue-visible key above to AgentInfo.Placement on the service catalog.
+	admittedID, err := service.EnqueuePrompt(ctx, "task-b", ServiceThreadID("task-b"), "hello again")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err = store.Queue.Dequeue(wait)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lease.Task(); got.ID != admittedID || got.Placement != placementB {
+		t.Fatalf("admitted workspace lease %+v, want id %q placement %q", got, admittedID, placementB)
+	}
+	if err := lease.Done(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestServicePlacementHostIsStableAndFailClosed covers the local execution
+// identity that makes placement keys meaningful across process restarts. The
+// random file must be stable for every service/worker opening the same
+// database, while corruption must stop startup rather than silently moving to
+// a new identity and stranding already placed queue rows.
+func TestServicePlacementHostIsStableAndFailClosed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	store, err := OpenServiceStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := store.placementHost
+	if len(first) != 64 {
+		t.Fatalf("placement host length %d", len(first))
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenServiceStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.placementHost != first {
+		t.Fatalf("placement host changed from %q to %q", first, store.placementHost)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	identityPath := filepath.Join(filepath.Dir(path), "placement-host-id")
+	if err := os.WriteFile(identityPath, []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenServiceStore(path); err == nil || !strings.Contains(err.Error(), "placement host identity") {
+		t.Fatalf("corrupt placement host error %v", err)
+	}
+}
 
 // TestServiceInputReadyEmptyThread reproduces the service-console boundary for
 // a thread created by opening and immediately quitting the terminal UI. The

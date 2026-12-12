@@ -9,7 +9,7 @@
 - 新增 `coder serve`，在 loopback 地址提供 threads3 原生 REST/SSE 内核和 coder 产品级任务控制 API。`--workers` 为正数时 service 内嵌执行；显式 `--workers 0` 会把该进程固定为纯控制面，仍负责认证、注册、intake/admission、控制台和运行查询/取消，但不消费队列，并拒绝会在请求上下文本地执行 coding agent 的 streaming run/resume、非后台 resume 和非后台 outcome reconcile；后台 reconcile 是 durable admission，可由独立 worker 执行。
 - 新增 `coder worker`，不开放 HTTP 控制面，只在同一共享 SQL queue 上运行 worker，并周期性扫描任务记录注册 workspace agent；同一宿主机可运行多个独立 worker 进程组成小型 worker 池，也可以承接 `--workers 0` 控制面提交的 durable queue work。
 - 新启动任务记录在共享 SQLite thread store 中；`coder resume`、`coder task revise` 和 service worker 可以使用同一份会话日志。
-- service 使用同一个 SQLite 数据库中的 durable SQL queue；worker 崩溃后未确认的队列项可以重新租用，线程写所有权由 SQL lease 跨进程保护。
+- service 使用同一个 SQLite 数据库中的 durable SQL queue；worker 崩溃后未确认的队列项可以重新租用，线程写所有权由 SQL lease 跨进程保护。队列 admission 会为每个 workspace agent 写入 opaque placement key（稳定本地 placement host、workspace agent 名与路径的 SHA-256），worker 的 SQL dequeue 只可见匹配 key 或 legacy 无 placement 的工作；scan/intake 动态注册新 workspace 时会原子扩展本进程 filter，避免异构 worker 先租约再释放 foreign row。filter 最多接受 1024 个 distinct workspace key；超过后注册会明确失败，而不是让 worker 反复重试一条 SQL 无法准备的查询。
 - 每个任务 workspace 作为一个 service agent 暴露，agent 名为任务 ID。
 - service 创建 thread 时通过 `ThreadMetadata` 写入精确 `workdir`；`x/code` 对共享 store 中缺少 workspace 绑定的 thread fail-closed。
 - 每次 invocation、streaming、resume 或 reconcile 都持有对应 workspace 的 coder 锁，避免 service 与 CLI 同时修改同一 checkout；steering 只写 durable 会话 inbox，不直接接触 checkout。
@@ -23,7 +23,7 @@
 v0 仍不是完整托管 worker 池：
 
 - 不自动轮询或接收 GitHub issue；intake 必须是一次显式 authenticated API 调用。控制台也只能使用这组 API 和 x/serve REST/SSE，不能绕过 durable log。
-- 只支持单宿主 SQLite/loopback。`coder worker` 的“池”是同一宿主机上的多进程扩展，不是多机放置；跨机 worker 调度、TLS/OIDC、多租户 quota 和远程 sandbox 是后续切片。
+- 只支持单宿主 SQLite/loopback。`coder worker` 的“池”是同一宿主机上的多进程扩展，不是多机放置；当前 placement 是为未来共享网络 queue 准备的 fail-closed 调度边界，但还没有跨机 SQL 后端、远程 workspace 注册、TLS/OIDC、多租户 quota 或远程 sandbox，因此不代表远程执行能力。
 - 服务启动后创建的**已有任务之外的旧 JSONL 会话不会迁移**。`workspace.json` 空 `session_backend` 表示 legacy per-project JSONL；新任务写入 `session_backend: shared-sql`。legacy workspace 仍可被 service 用于新 thread，但旧 thread 不会出现在 SQL store 中。
 - service 控制面的动态扫描仍是显式 API 操作；service 本身不做后台 watcher。独立 `coder worker` 为了发现并执行新 intake 的队列项，会按 `--scan-interval` 在本地任务记录上周期性扫描，但扫描只注册 agent，不会自行创建输入或绕过 queue admission。
 - `coder serve` 不替换人工发布/审批边界；REST approve/reconcile 只是同一 durable approval/audit 机制的服务入口，控制台不会替 operator 推断 outcome-unknown verdict。
@@ -39,7 +39,9 @@ v0 仍不是完整托管 worker 池：
 它同时保存：
 
 - `log.NewSQL` 的 durable thread log；
-- `serve.NewSQLQueue` 的 run queue 和共享 run rows。
+- `serve.NewSQLQueue` 的 run queue、共享 run rows 和 queue placement side table。
+
+同目录的 `placement-host-id` 是稳定随机本地执行域身份（0600，不是凭据）：service 与 worker 用它、workspace agent 名和路径派生 opaque placement key。文件损坏会让服务启动 fail-closed，因为静默换身份会把已排队工作 stranded 在旧 key 下。
 
 该路径故意位于 threads3 `sessions` 子树内。`x/code` 已对整个 sessions 子树做 shell 读拒绝；把数据库放到 config 目录其他位置会让离线 shell 的宽宿主读视图看到 transcript/审批内容。
 
@@ -121,7 +123,7 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 - `Resume` / `Reconcile`：锁覆盖该操作；`Steer` 不加 workspace 锁，因为它只写会话 inbox/input，真正消费 steering 的 active invocation 已持有锁；
 - run 因审批暂停并返回后锁释放，因此 operator 可以恢复审批。
 
-这与 CLI 使用同一个 crash-released workspace lock。多进程 worker 池可以安全共享同一宿主机的 queue；同一 checkout 的执行仍被该锁序列化。它不是分布式放置调度器；多机器 worker 需要后续引入共享 placement/lease 语义。
+这与 CLI 使用同一个 crash-released workspace lock。多进程 worker 池可以安全共享同一宿主机的 queue；同一 checkout 的执行仍被该锁序列化。SQL placement filter 负责让 worker 不领取自己不能构造的 workspace work，但它不是分布式锁或远程 workspace 分发机制；多机器执行仍需要后续共享网络 SQL backend 和明确的远程注册/分配语义。
 
 ## 恢复和崩溃语义
 
@@ -132,5 +134,5 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 
 ## 后续切片建议
 
-1. 跨机 worker 放置：在共享 queue 上增加 workspace-aware placement，而不是把单宿主多进程池误认为远程执行能力。
+1. 跨机 worker 后端：在已有 workspace-aware placement 上增加共享 PostgreSQL/MySQL service store、远程 workspace 注册和明确分配语义，而不是把单宿主多进程池误认为远程执行能力。
 2. TLS/OIDC 或多租户 principal 后再开放非 loopback listener。
