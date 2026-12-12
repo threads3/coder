@@ -554,6 +554,17 @@ func OpenServiceStore(path string) (*ServiceStore, error) {
 	return openConfiguredServiceStore(context.Background(), ServiceStoreConfig{Backend: ServiceStoreBackendSQLite}, path, filepath.Dir(path))
 }
 
+// OpenServiceStoreWithPlacementIdentity opens the SQLite backend while taking
+// the execution-domain identity from an explicit protected directory. Normal
+// production commands must use OpenServiceStoreForState so database and
+// identity stay anchored in the operator's service directory; this internal
+// helper exists for multi-domain tests and migration tooling that deliberately
+// share one database file while proving that placement identities remain
+// distinct. It does not make SQLite itself a safe cross-machine network store.
+func OpenServiceStoreWithPlacementIdentity(path, identityDir string) (*ServiceStore, error) {
+	return openConfiguredServiceStore(context.Background(), ServiceStoreConfig{Backend: ServiceStoreBackendSQLite}, path, identityDir)
+}
+
 // OpenServiceStoreForState loads service-store.json and opens that backend's
 // shared thread log and queue. The placement identity still comes from the
 // local protected service directory even for network SQL: it describes the

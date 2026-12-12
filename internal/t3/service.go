@@ -3,7 +3,9 @@ package t3
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/threads3/threads3/agent"
 	"github.com/threads3/threads3/deep"
@@ -28,6 +31,37 @@ import (
 const (
 	serviceTenant = "local"
 	serviceUser   = "operator"
+	// serviceWorkerHeartbeatInterval is frequent enough for a console to notice
+	// scan-based registration within ordinary operator latency, while still only
+	// writing two small SQL statements per worker every couple of seconds.
+	serviceWorkerHeartbeatInterval = 2 * time.Second
+	// serviceWorkerHeartbeatTimeout bounds one network SQL directory write. A
+	// hanging database must not make Service.Close wait forever behind the
+	// heartbeat goroutine before it can cancel execution workers.
+	serviceWorkerHeartbeatTimeout = 5 * time.Second
+
+	// Service workspace metadata keys are deliberately simple because the
+	// metadata object is already scoped to one coder capability. Keep the
+	// values immutable: remote control planes use them as assignment/display
+	// evidence and must not receive a stale mutable policy snapshot that local
+	// reload logic would no longer honor.
+	ServiceWorkspaceMetadataThread         = "thread"
+	ServiceWorkspaceMetadataRepository     = "repository"
+	ServiceWorkspaceMetadataWorkspace      = "workspace"
+	ServiceWorkspaceMetadataInPlace        = "in_place"
+	ServiceWorkspaceMetadataSessionBackend = "session_backend"
+	ServiceWorkspaceMetadataIssueURL       = "issue_url"
+	ServiceWorkspaceMetadataIssueRepo      = "issue_repository"
+	ServiceWorkspaceMetadataIssueNumber    = "issue_number"
+	ServiceWorkspaceMetadataIssueTitle     = "issue_title"
+
+	maxServiceWorkspaceMetadataEntries = 32
+	maxServiceWorkspaceMetadataKey     = 64
+	// ServiceWorkspaceMetadataValueLimit is exported inside coder so the scan
+	// metadata builder can omit unusually long display fields instead of making
+	// an otherwise valid workspace unregistrable. The canonical thread itself
+	// is already bounded much lower by workspace record validation.
+	ServiceWorkspaceMetadataValueLimit = 1024
 )
 
 // ServiceWorkspace is one coding workspace exported through the service. The
@@ -36,6 +70,13 @@ const (
 type ServiceWorkspace struct {
 	Name   string
 	Config Config
+	// Metadata is a small immutable product-owned string map published with
+	// the worker capability heartbeat. It is intended for non-secret display
+	// and routing facts such as the canonical service thread. Do not store
+	// credentials, local tokens, or large content here: the object is plaintext
+	// operational SQL data shared by every control plane and worker in the
+	// service store scope.
+	Metadata map[string]string
 	// Lock serializes execution in this checkout with other coder processes.
 	// It is a function rather than a workspace-package dependency so this
 	// adapter remains the product/framework boundary and tests can substitute a
@@ -89,6 +130,12 @@ type ServiceConfig struct {
 	// optional only for tests/custom embeddings; when present, errors and any
 	// mismatch fail closed without printing either fingerprint.
 	CurrentStoreFingerprint func() (string, error)
+	// WorkerHeartbeatInterval controls how often an execution-capable service
+	// process republishes its worker capability snapshot. The zero value uses a
+	// small production default; tests shorten it instead of relying on wall-clock
+	// sleeps. Directory publication is operational evidence only and never gates
+	// queue execution.
+	WorkerHeartbeatInterval time.Duration
 }
 
 // Service owns the x/serve kernel plus every lazily constructed workspace
@@ -116,8 +163,39 @@ type Service struct {
 	// where rejecting new work prevents a split history before it is written.
 	currentStoreFingerprint func() (string, error)
 
-	bindingsMu  sync.RWMutex
-	bindings    map[string]string
+	// workerID is a random process-instance label used only for operational
+	// discovery. It is deliberately not the stable placement key: several worker
+	// processes may serve one execution domain, while placement identity itself
+	// must survive process restarts so queued rows remain routable.
+	workerID string
+	// workerHeartbeatInterval is copied from config before the heartbeat
+	// goroutine starts. Cancellation and completion are tracked explicitly so
+	// Service.Close cannot close the SQL store while a directory write is still
+	// using it.
+	workerHeartbeatInterval time.Duration
+	heartbeatCancel         context.CancelFunc
+	heartbeatDone           chan struct{}
+	heartbeatMu             sync.RWMutex
+	heartbeatErr            string
+	heartbeatErrAt          time.Time
+
+	bindingsMu        sync.RWMutex
+	bindings          map[string]string
+	workspaceMetadata map[string]map[string]string
+
+	// Remote synchronization is separate from heartbeat publication: a pure
+	// control plane publishes no execution capability, but it must still import
+	// placement-bound advertisements before it can validate and enqueue work
+	// for those remote workspaces. The loop is best-effort because discovery
+	// itself remains available even when one malformed or conflicting row cannot
+	// be converted into an admission entry.
+	remoteCancel context.CancelFunc
+	remoteDone   chan struct{}
+	remoteSyncMu sync.Mutex
+	remoteMu     sync.RWMutex
+	remoteErr    string
+	remoteErrAt  time.Time
+
 	factoriesMu sync.Mutex
 	factories   []*workspaceAgentFactory
 	lifecycleMu sync.Mutex
@@ -521,6 +599,477 @@ func delegatedServiceTaskID(rootThread, id string) string {
 	return ""
 }
 
+// ServiceWorkerAgent is the product-facing copy of one capability in a worker
+// heartbeat. cmd/coder must not import x/serve, so the control API converts the
+// framework record into these small JSON-ready types at the internal boundary.
+type ServiceWorkerAgent struct {
+	Name      string          `json:"name"`
+	Placement string          `json:"placement,omitempty"`
+	Metadata  json.RawMessage `json:"metadata,omitempty"`
+}
+
+// ServiceWorkerDirectoryEntry is one worker process advertisement visible
+// through the shared service store. HeartbeatAt is evidence rather than proof
+// of liveness; consumers decide freshness with their own tolerance because a
+// crashed process can leave one retained row behind.
+type ServiceWorkerDirectoryEntry struct {
+	ID          string               `json:"id"`
+	Placements  []string             `json:"placements"`
+	Agents      []ServiceWorkerAgent `json:"agents"`
+	HeartbeatAt time.Time            `json:"heartbeat_at"`
+}
+
+// ErrServiceWorkerDirectoryUnavailable means the injected queue does not
+// implement the optional SQL worker-directory capability. Production service
+// stores use SQLQueue and therefore support it; the sentinel keeps tests or
+// custom embeddings honest instead of silently returning an empty fleet.
+var ErrServiceWorkerDirectoryUnavailable = errors.New("service worker directory is unavailable for this queue")
+
+type serviceWorkerHeartbeatQueue interface {
+	HeartbeatWorker(context.Context, string, serve.SQLWorkerHeartbeat) error
+	RemoveWorker(context.Context, string) error
+}
+
+type serviceWorkerDirectoryQueue interface {
+	ListWorkers(context.Context) ([]serve.SQLWorkerDirectoryEntry, error)
+}
+
+// newServiceWorkerID creates the random process-instance identity used in the
+// operational worker directory. Randomness is important because concurrent
+// worker processes on one host scan the same execution domain; making the
+// stable placement key the row ID would cause those correct workers to
+// overwrite each other's heartbeats.
+func newServiceWorkerID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return "worker-" + hex.EncodeToString(raw[:]), nil
+}
+
+// startWorkerHeartbeat starts best-effort operational directory publication
+// for execution-capable processes. It is intentionally asynchronous: worker
+// discovery must never become a second admission lock or prevent durable queue
+// execution when a transient network-store write fails. The most recent error
+// is exposed through WorkerHeartbeatError so operators can still diagnose a
+// persistently missing advertisement.
+func (s *Service) startWorkerHeartbeat() {
+	if s.controlPlaneOnly {
+		return
+	}
+	queue, ok := s.store.Queue.(serviceWorkerHeartbeatQueue)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.heartbeatCancel = cancel
+	s.heartbeatDone = make(chan struct{})
+	go s.workerHeartbeatLoop(ctx, queue)
+}
+
+func (s *Service) workerHeartbeatLoop(ctx context.Context, queue serviceWorkerHeartbeatQueue) {
+	defer close(s.heartbeatDone)
+	ticker := time.NewTicker(s.workerHeartbeatInterval)
+	defer ticker.Stop()
+	for {
+		s.publishWorkerHeartbeat(ctx, queue)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// workerHeartbeatSnapshot derives capabilities from the same registry used by
+// x/serve workers. That single source matters operationally: a scan-registered
+// workspace appears in the directory only when this process can actually
+// construct it, while the execution-domain placement remains visible even when
+// the local inventory is currently empty.
+func (s *Service) workerHeartbeatSnapshot() serve.SQLWorkerHeartbeat {
+	placements := []string{}
+	if s.store.placementKey != "" {
+		placements = append(placements, s.store.placementKey)
+	}
+	catalog := s.registry.Catalog()
+	agents := make([]serve.SQLWorkerAgent, 0, len(catalog))
+	for _, info := range catalog {
+		if info.Remote {
+			// Remote entries exist in this process only so admission can validate
+			// and placement-bind shared work. Advertising them as locally
+			// constructible would invert exactly the evidence the worker directory
+			// exists to provide and could cause another control plane to route work
+			// back to a process that can never execute it.
+			continue
+		}
+		advertised := serve.SQLWorkerAgent{Name: info.Name, Placement: info.Placement}
+		s.bindingsMu.RLock()
+		metadata := s.workspaceMetadata[info.Name]
+		s.bindingsMu.RUnlock()
+		if len(metadata) != 0 {
+			// encoding/json orders map keys deterministically, so the heartbeat's
+			// canonical payload remains byte-stable across identical scans.
+			raw, err := json.Marshal(metadata)
+			if err == nil {
+				advertised.Metadata = raw
+			}
+		}
+		agents = append(agents, advertised)
+	}
+	return serve.SQLWorkerHeartbeat{Placements: placements, Agents: agents}
+}
+
+func (s *Service) publishWorkerHeartbeat(ctx context.Context, queue serviceWorkerHeartbeatQueue) {
+	publishCtx, cancel := context.WithTimeout(ctx, serviceWorkerHeartbeatTimeout)
+	err := queue.HeartbeatWorker(publishCtx, s.workerID, s.workerHeartbeatSnapshot())
+	cancel()
+	s.heartbeatMu.Lock()
+	if err == nil {
+		s.heartbeatErr = ""
+		s.heartbeatErrAt = time.Time{}
+	} else if ctx.Err() == nil {
+		s.heartbeatErr = err.Error()
+		s.heartbeatErrAt = time.Now().UTC()
+	}
+	s.heartbeatMu.Unlock()
+}
+
+// WorkerHeartbeatError returns the most recent directory publication failure
+// in this process. It is diagnostics for the local embedded worker only; a
+// control-plane-only process has no publisher and therefore correctly reports
+// no local error even when remote workers are present in the shared directory.
+func (s *Service) WorkerHeartbeatError() (string, time.Time) {
+	s.heartbeatMu.RLock()
+	defer s.heartbeatMu.RUnlock()
+	return s.heartbeatErr, s.heartbeatErrAt
+}
+
+// WorkerDirectory reads worker advertisements from the shared SQL queue. The
+// result includes stale rows intentionally: removing crashed workers at first
+// read would hide the distinction between graceful shutdown and loss of an
+// executor that may still hold queue leases or workspace processes.
+func (s *Service) WorkerDirectory(ctx context.Context) ([]ServiceWorkerDirectoryEntry, error) {
+	queue, ok := s.store.Queue.(serviceWorkerDirectoryQueue)
+	if !ok {
+		return nil, ErrServiceWorkerDirectoryUnavailable
+	}
+	entries, err := queue.ListWorkers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ServiceWorkerDirectoryEntry, 0, len(entries))
+	for _, entry := range entries {
+		converted := ServiceWorkerDirectoryEntry{
+			ID:          entry.ID,
+			Placements:  append([]string(nil), entry.Placements...),
+			Agents:      make([]ServiceWorkerAgent, 0, len(entry.Agents)),
+			HeartbeatAt: entry.HeartbeatAt,
+		}
+		for _, agent := range entry.Agents {
+			converted.Agents = append(converted.Agents, ServiceWorkerAgent{Name: agent.Name, Placement: agent.Placement, Metadata: append(json.RawMessage(nil), agent.Metadata...)})
+		}
+		out = append(out, converted)
+	}
+	return out, nil
+}
+
+// validateServiceWorkspaceMetadata bounds the small string map that may be
+// copied into every heartbeat. Validation happens at registration rather than
+// at each publish so an operator-caused oversized record cannot turn the whole
+// worker directory row into a repeating heartbeat failure.
+func validateServiceWorkspaceMetadata(name string, in map[string]string) (map[string]string, error) {
+	if len(in) > maxServiceWorkspaceMetadataEntries {
+		return nil, fmt.Errorf("service workspace %q metadata has %d entries, maximum %d", name, len(in), maxServiceWorkspaceMetadataEntries)
+	}
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		if key == "" || len(key) > maxServiceWorkspaceMetadataKey || !utf8.ValidString(key) || strings.ContainsRune(key, '\x00') {
+			return nil, fmt.Errorf("service workspace %q metadata has an invalid key", name)
+		}
+		if len(value) > ServiceWorkspaceMetadataValueLimit || !utf8.ValidString(value) || strings.ContainsRune(value, '\x00') {
+			return nil, fmt.Errorf("service workspace %q metadata key %q has an invalid value", name, key)
+		}
+		out[key] = value
+	}
+	return out, nil
+}
+
+// ServiceRemoteWorkspace is one remote capability after same-placement worker
+// rows have been merged. Metadata is coder's small immutable product map; it
+// is display/lookup evidence rather than proof that the remote checkout still
+// exists. HeartbeatAt is the newest advertisement seen for the capability and
+// may still be stale according to the console's display tolerance.
+type ServiceRemoteWorkspace struct {
+	Name        string            `json:"name"`
+	Placement   string            `json:"placement"`
+	Workers     []string          `json:"workers"`
+	HeartbeatAt time.Time         `json:"heartbeat_at"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+}
+
+// ServiceRemoteWorkspaceDiscovery separates usable assignments from warnings.
+// A conflict is deliberately fail-closed: ambiguous placement or metadata must
+// not cause the control plane to route operator input into the wrong execution
+// domain merely because one stale heartbeat survived retention.
+type ServiceRemoteWorkspaceDiscovery struct {
+	Workspaces []ServiceRemoteWorkspace `json:"workspaces"`
+	// Conflicts names capabilities suppressed because workers advertised
+	// incompatible execution-domain placements. It is structured separately
+	// from human warnings so synchronization can revoke an earlier optimistic
+	// admission entry instead of parsing prose.
+	Conflicts []string `json:"conflicts,omitempty"`
+	Warnings  []string `json:"warnings,omitempty"`
+}
+
+func serviceWorkerMetadataStrings(agent ServiceWorkerAgent) (map[string]string, error) {
+	if len(agent.Metadata) == 0 {
+		return map[string]string{}, nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(agent.Metadata, &raw); err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(raw))
+	for key, encoded := range raw {
+		var value string
+		if err := json.Unmarshal(encoded, &value); err != nil {
+			return nil, fmt.Errorf("metadata key %q is not a string", key)
+		}
+		out[key] = value
+	}
+	return out, nil
+}
+
+func canonicalServiceMetadataKey(metadata map[string]string) string {
+	raw, err := json.Marshal(metadata)
+	if err != nil {
+		return "<unserializable>"
+	}
+	return string(raw)
+}
+
+// DiscoverRemoteWorkspaces converts worker heartbeats into placement-bound
+// remote workspace candidates. It intentionally does not use heartbeat
+// freshness as an admission gate: a temporarily stopped worker is exactly the
+// kind of executor durable queues are meant to wait for. The console displays
+// staleness separately, while conflicting cross-domain advertisements are
+// suppressed because assignment equality would no longer be meaningful.
+func (s *Service) DiscoverRemoteWorkspaces(ctx context.Context) (ServiceRemoteWorkspaceDiscovery, error) {
+	entries, err := s.WorkerDirectory(ctx)
+	if err != nil {
+		return ServiceRemoteWorkspaceDiscovery{}, err
+	}
+	s.bindingsMu.RLock()
+	local := make(map[string]bool, len(s.bindings))
+	for name := range s.bindings {
+		local[name] = true
+	}
+	s.bindingsMu.RUnlock()
+
+	type candidate struct {
+		workspace         ServiceRemoteWorkspace
+		metadataKey       string
+		workers           map[string]bool
+		placementConflict bool
+		metadataConflict  bool
+	}
+	candidates := map[string]*candidate{}
+	warnings := map[string]bool{}
+	for _, worker := range entries {
+		for _, capability := range worker.Agents {
+			if local[capability.Name] {
+				// Same-domain workers normally advertise the same scanned inventory
+				// as the control plane; that is redundancy, not a migration conflict.
+				// A different placement for a locally constructible name means two
+				// execution domains claim the same task identity. Local construction
+				// remains authoritative, but the operator must see that remote input
+				// routing is ambiguous instead of silently losing the duplicate.
+				if capability.Placement != "" && capability.Placement != s.store.placementKey {
+					warnings["remote workspace "+capability.Name+" is also locally registered; remote advertisement from another placement is ignored"] = true
+				}
+				continue
+			}
+			if capability.Placement == "" {
+				warnings["remote workspace "+capability.Name+" has no placement and cannot be safely assigned"] = true
+				continue
+			}
+			// An execution-capable process must not downgrade a workspace in its
+			// own domain merely because its scan has not registered it yet. A pure
+			// control plane is the exception: it can never construct even a
+			// same-domain checkout, so every directory capability is remote from
+			// its perspective.
+			if !s.controlPlaneOnly && capability.Placement == s.store.placementKey {
+				continue
+			}
+			metadata, metadataErr := serviceWorkerMetadataStrings(capability)
+			if metadataErr != nil {
+				warnings["remote workspace "+capability.Name+" metadata is not a coder string map: "+metadataErr.Error()] = true
+				metadata = map[string]string{}
+			}
+			if thread := metadata[ServiceWorkspaceMetadataThread]; thread != "" && thread != ServiceThreadID(capability.Name) {
+				// The canonical thread is the control-plane routing key for product
+				// revisions and transcript selection. Never let one heartbeat borrow
+				// another task's thread merely because both share the trusted SQL
+				// directory; mismatched evidence is suppressed rather than merged.
+				warnings["remote workspace "+capability.Name+" metadata thread does not match its task identity; refusing assignment"] = true
+				continue
+			}
+			metadataKey := canonicalServiceMetadataKey(metadata)
+			current := candidates[capability.Name]
+			if current == nil {
+				current = &candidate{
+					workspace: ServiceRemoteWorkspace{
+						Name:        capability.Name,
+						Placement:   capability.Placement,
+						HeartbeatAt: worker.HeartbeatAt,
+						Metadata:    metadata,
+					},
+					metadataKey: metadataKey,
+					workers:     map[string]bool{},
+				}
+				candidates[capability.Name] = current
+			} else {
+				if current.workspace.Placement != capability.Placement {
+					current.placementConflict = true
+				}
+				if current.metadataKey != metadataKey {
+					current.metadataConflict = true
+					if worker.HeartbeatAt.After(current.workspace.HeartbeatAt) {
+						current.workspace.Metadata = metadata
+						current.metadataKey = metadataKey
+					}
+				}
+				if worker.HeartbeatAt.After(current.workspace.HeartbeatAt) {
+					current.workspace.HeartbeatAt = worker.HeartbeatAt
+				}
+			}
+			current.workers[worker.ID] = true
+		}
+	}
+
+	out := ServiceRemoteWorkspaceDiscovery{Workspaces: []ServiceRemoteWorkspace{}}
+	for name, current := range candidates {
+		if current.placementConflict {
+			out.Conflicts = append(out.Conflicts, name)
+			warnings["remote workspace "+name+" is advertised with conflicting placements; refusing assignment"] = true
+			continue
+		}
+		if current.metadataConflict {
+			warnings["remote workspace "+name+" has inconsistent metadata across workers; using the newest heartbeat"] = true
+		}
+		workers := make([]string, 0, len(current.workers))
+		for id := range current.workers {
+			workers = append(workers, id)
+		}
+		sort.Strings(workers)
+		current.workspace.Workers = workers
+		out.Workspaces = append(out.Workspaces, current.workspace)
+	}
+	sort.Slice(out.Workspaces, func(i, j int) bool { return out.Workspaces[i].Name < out.Workspaces[j].Name })
+	sort.Strings(out.Conflicts)
+	for warning := range warnings {
+		out.Warnings = append(out.Warnings, warning)
+	}
+	sort.Strings(out.Warnings)
+	return out, nil
+}
+
+// SyncRemoteWorkspaces imports currently discoverable assignments into the
+// process-local x/serve registry. Registration is intentionally stable once
+// imported: a worker restart is normal durable-queue operation, so a missing
+// heartbeat must not erase admission knowledge and turn queued follow-ups into
+// agent-not-found errors. Rediscovery may refresh the same placement, but a
+// changed placement is a migration rather than routine heartbeat data and is
+// revoked fail-closed until explicit migration tooling exists. Local
+// construction always wins a same-name conflict because executing code must
+// not be downgraded by directory data.
+func (s *Service) SyncRemoteWorkspaces(ctx context.Context) error {
+	s.remoteSyncMu.Lock()
+	defer s.remoteSyncMu.Unlock()
+	discovery, err := s.DiscoverRemoteWorkspaces(ctx)
+	var syncErr error
+	if err != nil {
+		syncErr = err
+	} else {
+		// A heartbeat snapshot can be observed incrementally: one sync may see
+		// only the first worker in what later proves to be a conflicting pair.
+		// Once the contradiction is visible, revoke future admission rather than
+		// letting the first observed placement become permanent by accident.
+		// Already queued rows keep their original placement and can still drain
+		// on the worker domain that owns it; this revocation only closes the
+		// ambiguous new-input boundary.
+		for _, name := range discovery.Conflicts {
+			s.registry.UnregisterRemote(name)
+		}
+		registeredPlacement := map[string]string{}
+		for _, info := range s.registry.Catalog() {
+			if info.Remote {
+				registeredPlacement[info.Name] = info.Placement
+			}
+		}
+		for _, workspace := range discovery.Workspaces {
+			if previous, ok := registeredPlacement[workspace.Name]; ok && previous != workspace.Placement {
+				// A changed placement is a migration, not routine rediscovery. There
+				// is deliberately no implicit migration authority in worker directory
+				// data: revoke new-input admission and require an explicit future
+				// migration operation rather than silently retargeting operator input.
+				s.registry.UnregisterRemote(workspace.Name)
+				syncErr = errors.Join(syncErr, fmt.Errorf("remote workspace %q changed placement from %q to %q without explicit migration", workspace.Name, previous, workspace.Placement))
+				continue
+			}
+			if err := s.registry.RegisterRemote(serve.AgentInfo{
+				Name:         workspace.Name,
+				Description:  "remote coder workspace",
+				Capabilities: []string{"coding", "workspace", "remote"},
+				Placement:    workspace.Placement,
+			}); err != nil {
+				syncErr = errors.Join(syncErr, err)
+			}
+		}
+	}
+	s.remoteMu.Lock()
+	if syncErr == nil {
+		s.remoteErr = ""
+		s.remoteErrAt = time.Time{}
+	} else if ctx.Err() == nil {
+		s.remoteErr = syncErr.Error()
+		s.remoteErrAt = time.Now().UTC()
+	}
+	s.remoteMu.Unlock()
+	return syncErr
+}
+
+// RemoteWorkspaceSyncError returns the latest remote admission synchronization
+// failure. Like worker heartbeat errors this is operational diagnostics rather
+// than a durable execution state machine.
+func (s *Service) RemoteWorkspaceSyncError() (string, time.Time) {
+	s.remoteMu.RLock()
+	defer s.remoteMu.RUnlock()
+	return s.remoteErr, s.remoteErrAt
+}
+
+func (s *Service) startRemoteWorkspaceSync() {
+	if _, ok := s.store.Queue.(serviceWorkerDirectoryQueue); !ok {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.remoteCancel = cancel
+	s.remoteDone = make(chan struct{})
+	go func() {
+		defer close(s.remoteDone)
+		ticker := time.NewTicker(s.workerHeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			_ = s.SyncRemoteWorkspaces(ctx)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+}
+
 // NewService registers every workspace agent on one shared x/serve kernel.
 // Agent construction is lazy because opening a provider model can perform
 // provider-specific validation or external setup; listing the service catalog
@@ -531,13 +1080,25 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 	if cfg.Store == nil {
 		return nil, errors.New("service store is required")
 	}
+	workerID, err := newServiceWorkerID()
+	if err != nil {
+		_ = cfg.Store.Close()
+		return nil, fmt.Errorf("create worker directory identity: %w", err)
+	}
+	heartbeatInterval := cfg.WorkerHeartbeatInterval
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = serviceWorkerHeartbeatInterval
+	}
 	service := &Service{
 		registry:                serve.NewRegistry(),
 		store:                   cfg.Store,
 		controlPlaneOnly:        cfg.DisableWorkers,
 		token:                   cfg.Token,
 		currentStoreFingerprint: cfg.CurrentStoreFingerprint,
+		workerID:                workerID,
+		workerHeartbeatInterval: heartbeatInterval,
 		bindings:                map[string]string{},
+		workspaceMetadata:       map[string]map[string]string{},
 	}
 	fail := func(err error) (*Service, error) {
 		_ = service.Close()
@@ -587,6 +1148,8 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 		return fail(err)
 	}
 	service.server = server
+	service.startWorkerHeartbeat()
+	service.startRemoteWorkspaceSync()
 	return service, nil
 }
 
@@ -616,6 +1179,10 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	if workspace.Lock == nil {
 		return fmt.Errorf("service workspace %q has no execution lock", workspace.Name)
 	}
+	metadata, err := validateServiceWorkspaceMetadata(workspace.Name, workspace.Metadata)
+	if err != nil {
+		return err
+	}
 	// Every workspace agent writes to the same SQL log as the service kernel.
 	// x/code still receives the shared store explicitly; this is what turns on
 	// its fail-closed validation for untagged threads rather than treating
@@ -636,6 +1203,7 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 		Placement:    placement,
 	}, factory.build)
 	s.bindings[workspace.Name] = agentCfg.Workdir
+	s.workspaceMetadata[workspace.Name] = metadata
 	s.bindingsMu.Unlock()
 
 	s.factoriesMu.Lock()
@@ -731,13 +1299,26 @@ func (s *Service) RunsForAgent(ctx context.Context, agentName string) ([]Service
 	return out, nil
 }
 
-// WorkspaceRegistered reports whether a task agent is currently visible to the
-// framework registry. The console uses this operational fact to distinguish a
-// task record that merely exists on disk from one the running service can
-// actually execute; it does not probe or construct the underlying agent.
+// WorkspaceRegistered reports whether this process can locally construct the
+// task agent. Remote admission entries deliberately do not count here: the
+// console uses this operational fact to distinguish local execution capability
+// from placement-bound work owned by another worker domain.
 func (s *Service) WorkspaceRegistered(name string) bool {
 	_, ok := s.registry.Factory(name)
 	return ok
+}
+
+// RemoteWorkspaceRegistered reports whether the control plane has imported an
+// explicit remote admission entry for the agent. It is still not liveness
+// evidence; it means only that queue admission can validate the agent and pin
+// the remote placement copied from worker discovery.
+func (s *Service) RemoteWorkspaceRegistered(name string) bool {
+	for _, info := range s.registry.Catalog() {
+		if info.Name == name {
+			return info.Remote
+		}
+	}
+	return false
 }
 
 // CheckStoreConfigCurrent compares the live operator configuration with the
@@ -963,6 +1544,22 @@ func (s *Service) Close() error {
 	s.lifecycleMu.Lock()
 	s.closed = true
 	s.lifecycleMu.Unlock()
+	// Stop directory renewal before waiting for execution shutdown. The row is
+	// not removed yet: while x/serve drains or interrupts in-flight work the
+	// worker genuinely still exists, and deleting it early would make a slow
+	// close indistinguishable from a process with no executor.
+	if s.remoteCancel != nil {
+		s.remoteCancel()
+	}
+	if s.remoteDone != nil {
+		<-s.remoteDone
+	}
+	if s.heartbeatCancel != nil {
+		s.heartbeatCancel()
+	}
+	if s.heartbeatDone != nil {
+		<-s.heartbeatDone
+	}
 	var err error
 	if s.server != nil {
 		err = s.server.Close()
@@ -972,6 +1569,18 @@ func (s *Service) Close() error {
 	s.factoriesMu.Unlock()
 	for _, factory := range factories {
 		err = errors.Join(err, factory.close())
+	}
+	// Graceful unregister is best-effort and deliberately late: crash safety
+	// comes from heartbeat staleness, but removing the row here prevents a clean
+	// restartless shutdown from looking like a lost worker for the retention
+	// window. A bounded context is used because directory cleanup must not trap
+	// process shutdown behind the same network failure it is reporting.
+	if s.heartbeatDone != nil && s.store != nil {
+		if queue, ok := s.store.Queue.(serviceWorkerHeartbeatQueue); ok {
+			removeCtx, cancel := context.WithTimeout(context.Background(), serviceWorkerHeartbeatTimeout)
+			err = errors.Join(err, queue.RemoveWorker(removeCtx, s.workerID))
+			cancel()
+		}
 	}
 	if s.store != nil {
 		err = errors.Join(err, s.store.Close())
