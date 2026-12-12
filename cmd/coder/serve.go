@@ -91,7 +91,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err := validateServiceTokenLocation(*tokenFile, workspaces); err != nil {
 		return fail(err)
 	}
-	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	store, err := t3.OpenServiceStoreForState(ctx, state)
 	if err != nil {
 		return fail(err)
 	}
@@ -252,12 +252,16 @@ func serviceWorkspaceConfig(ctx context.Context, state, id string) (t3.Config, e
 	if w.Model == "" || w.ApprovalMode == "" {
 		return t3.Config{}, errors.New("task does not have recorded session settings")
 	}
-	cfg := taskConfig(state, w)
+	cfg, err := taskConfig(state, w)
+	if err != nil {
+		return t3.Config{}, err
+	}
 	// The service injects its already-open shared store object. Clearing the
-	// standalone reopen path is not merely an optimization: it makes accidental
-	// ownership of two SQLite connections by one agent explicit instead of
-	// creating avoidable write contention.
+	// standalone reopen path/config is not merely an optimization: it makes
+	// accidental ownership of two backend connections by one agent explicit
+	// instead of creating avoidable write contention.
 	cfg.SessionStorePath = ""
+	cfg.SessionStoreConfig = nil
 	return cfg, nil
 }
 

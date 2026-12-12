@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,181 @@ import (
 	"github.com/threads3/threads3/schema"
 	"github.com/threads3/threads3/x/serve"
 )
+
+// TestLoadServiceStoreConfigValidation covers the protected operator-owned
+// backend contract without opening a network connection. Network DSNs may be
+// credentials, so validation errors must never quote their value.
+func TestLoadServiceStoreConfigValidation(t *testing.T) {
+	state := t.TempDir()
+	if cfg, err := LoadServiceStoreConfig(state); err != nil || cfg.Backend != ServiceStoreBackendSQLite || cfg.DSN != "" {
+		t.Fatalf("default config %+v err %v", cfg, err)
+	}
+	dir := ServiceDir(state)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := ServiceStoreConfigPath(state)
+	const dsn = "postgres://user:secret@example.invalid/db"
+	if err := os.WriteFile(path, []byte(`{"backend":"postgres","dsn":"`+dsn+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadServiceStoreConfig(state)
+	if err != nil || cfg.Backend != ServiceStoreBackendPostgres || cfg.DSN != dsn {
+		t.Fatalf("postgres config %+v err %v", cfg, err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadServiceStoreConfig(state); err == nil || !strings.Contains(err.Error(), "group/other") || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("permissive config error %v", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"backend":"sqlite","dsn":"`+dsn+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadServiceStoreConfig(state); err == nil || !strings.Contains(err.Error(), "must not contain a DSN") || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("sqlite dsn config error %v", err)
+	}
+	if err := os.WriteFile(path, []byte(`{"backend":"postgres","dsn":"`+dsn+`","extra":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadServiceStoreConfig(state); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("unknown field config error %v", err)
+	}
+}
+
+// TestOpenServiceStoreForStateUsesExplicitSQLiteConfig proves the fixed
+// service-store.json path is honored even when it selects the historical
+// backend; this is the same loading path network backends use.
+func TestOpenServiceStoreForStateUsesExplicitSQLiteConfig(t *testing.T) {
+	state := t.TempDir()
+	if err := os.MkdirAll(ServiceDir(state), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ServiceStoreConfigPath(state), []byte(`{"backend":"sqlite"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ServiceDir(state), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenServiceStoreForState(context.Background(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(store.placementKey, "coder-exec-") {
+		t.Fatalf("placement key %q", store.placementKey)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(ServiceStorePath(state)); err != nil {
+		t.Fatalf("sqlite service database missing: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(ServiceDir(state))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			t.Fatalf("service dir mode %v", info.Mode().Perm())
+		}
+	}
+}
+
+// TestOpenServiceStoreNetworkIntegration is an opt-in smoke test for the two
+// network backends. Offline CI skips it because operator credentials and a
+// database server are intentionally not part of the standard test contract;
+// threads3's own integration suites cover the deeper store behavior.
+func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		env    string
+		driver string
+	}{
+		{name: "postgres", env: "CODER_TEST_POSTGRES_DSN", driver: ServiceStoreBackendPostgres},
+		{name: "mysql", env: "CODER_TEST_MYSQL_DSN", driver: ServiceStoreBackendMySQL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn := os.Getenv(tc.env)
+			if dsn == "" {
+				t.Skip(tc.env + " is not set")
+			}
+			ctx := context.Background()
+			store, err := openConfiguredServiceStore(ctx, ServiceStoreConfig{Backend: tc.driver, DSN: dsn}, "", t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			thread := ServiceThreadID(fmt.Sprintf("task-smoke-%d", time.Now().UnixNano()))
+			handle, err := store.Threads.Create(ctx, log.Header{ID: thread})
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry, err := log.Message.New(schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockText, Text: "hello"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := handle.Append(ctx, entry); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := handle.Read(ctx, 0, 0)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("network thread entries len=%d err=%v", len(entries), err)
+			}
+			if err := handle.Close(); err != nil {
+				t.Fatal(err)
+			}
+			task := serve.Task{ID: fmt.Sprintf("run-network-store-smoke-%d", time.Now().UnixNano()), Agent: "task-smoke", Thread: thread, Placement: store.placementKey, Input: agent.Prompt("hello")}
+			if err := store.Queue.Enqueue(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			lease, err := store.Queue.Dequeue(wait)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := lease.Task(); got.ID != task.ID || got.Placement != store.placementKey {
+				t.Fatalf("network queue task %+v", got)
+			}
+			if err := lease.Done(ctx); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestServiceRejectsChangedStoreFingerprint reproduces the split-brain hazard
+// of editing service-store.json while a long-lived service still holds the old
+// pool: registration and reload must fail closed rather than write new threads
+// to the process-old database while standalone CLI commands use the new one.
+func TestServiceRejectsChangedStoreFingerprint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	store, err := OpenServiceStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	lockFn := func(context.Context) (func() error, error) {
+		return func() error { return nil }, nil
+	}
+	cfg := ServiceStoreConfig{Backend: ServiceStoreBackendSQLite}
+	changed := Config{Workdir: t.TempDir(), ExpectedServiceStoreFingerprint: ServiceStoreFingerprint(cfg, filepath.Join(t.TempDir(), "other.db"))}
+	err = service.RegisterWorkspace(ServiceWorkspace{Name: "task-changed-store", Config: changed, Lock: lockFn})
+	if err == nil || !strings.Contains(err.Error(), "configuration changed") || strings.Contains(err.Error(), store.fingerprint) {
+		t.Fatalf("changed fingerprint registration error %v", err)
+	}
+	matching := Config{Workdir: t.TempDir(), ExpectedServiceStoreFingerprint: ServiceStoreFingerprint(cfg, path)}
+	if err := service.RegisterWorkspace(ServiceWorkspace{Name: "task-matching-store", Config: matching, Lock: lockFn}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // TestServicePlacementScopesWorkspaceAdmission proves the product boundary
 // behind workspace-aware queue placement: rows for another execution domain
@@ -605,6 +781,12 @@ func TestOpenServiceStoreAllowsSymlinkedStateRoot(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(real, "threads3", "sessions", "service", "coder.db")); err != nil {
 		t.Fatal(err)
 	}
+	cfg := ServiceStoreConfig{Backend: ServiceStoreBackendSQLite}
+	linked := ServiceStoreFingerprint(cfg, filepath.Join(link, "threads3", "sessions", "service", "coder.db"))
+	canonical := ServiceStoreFingerprint(cfg, filepath.Join(real, "threads3", "sessions", "service", "coder.db"))
+	if linked != canonical || store.fingerprint != canonical {
+		t.Fatalf("symlinked state root changed service store fingerprint")
+	}
 }
 
 func TestOpenServiceStoreRejectsSessionsSymlink(t *testing.T) {
@@ -614,6 +796,18 @@ func TestOpenServiceStoreRejectsSessionsSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(outside, filepath.Join(root, "threads3", "sessions")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenServiceStore(filepath.Join(root, "threads3", "sessions", "service", "coder.db")); err == nil ||
+		!strings.Contains(err.Error(), "must not relocate") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+func TestOpenServiceStoreRejectsThreads3Symlink(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "threads3")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := OpenServiceStore(filepath.Join(root, "threads3", "sessions", "service", "coder.db")); err == nil ||

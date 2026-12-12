@@ -85,7 +85,10 @@ func reviseTask(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	if w.Thread == "" || w.ApprovalMode == "" || w.Model == "" {
 		return fail(errors.New("task does not have recorded session settings"))
 	}
-	cfg := taskConfig(state, w)
+	cfg, err := taskConfig(state, w)
+	if err != nil {
+		return fail(err)
+	}
 	probe, err := t3.Open(cfg)
 	if err != nil {
 		return fail(err)

@@ -1658,7 +1658,7 @@ func TestWriteServiceIssueArtifactsAfterCancellation(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
-	writeServiceIssueArtifacts(cancelled, state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{})
+	writeServiceIssueArtifacts(cancelled, state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{}, "")
 
 	taskDir, err := workspace.TaskDir(state, w.ID)
 	if err != nil {

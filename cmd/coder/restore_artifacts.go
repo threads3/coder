@@ -46,7 +46,11 @@ func restoreTaskCheckpointWithArtifactHistory(ctx context.Context, state string,
 			out.Artifacts[key] = artifact
 		}
 	}
-	cfg := taskConfig(state, item)
+	cfg, err := taskConfig(state, item)
+	if err != nil {
+		out.Err = err
+		return out
+	}
 	// The hook runs after every durable-thread/process safety check and after
 	// the mandatory whole-worktree safety checkpoint exists, but before Undo
 	// mutates one byte. It is therefore the only point that can bind artifact

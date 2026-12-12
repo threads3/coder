@@ -111,7 +111,7 @@ func workerCommand(ctx context.Context, args []string, stdout, stderr io.Writer)
 	if err := validateServiceTokenLocation(*tokenFile, workspaces); err != nil {
 		return fail(err)
 	}
-	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	store, err := t3.OpenServiceStoreForState(ctx, state)
 	if err != nil {
 		return fail(err)
 	}

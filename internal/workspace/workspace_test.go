@@ -177,6 +177,28 @@ func TestRecordRejectsUnknownSessionBackend(t *testing.T) {
 	}
 }
 
+func TestRecordRejectsUnknownSessionStoreBackend(t *testing.T) {
+	state := t.TempDir()
+	id := "task-storebackend"
+	task, err := taskPath(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(task, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w := Workspace{
+		ID: id, Path: filepath.Join(task, "worktree"), Repository: t.TempDir(), Base: "base",
+		SessionBackend: SessionBackendSharedSQL, SessionStoreBackend: "future-store",
+	}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := record(state, id); err == nil || !strings.Contains(err.Error(), "invalid task workspace record") {
+		t.Fatalf("record error = %v", err)
+	}
+}
+
 func TestInPlaceTasksShareCheckoutLock(t *testing.T) {
 	repo, state := t.TempDir(), t.TempDir()
 	mustGit(t, repo, "init", "-q")

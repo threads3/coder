@@ -151,7 +151,7 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	return nil
 }
 
-func taskConfig(state string, w workspace.Workspace) t3.Config {
+func taskConfig(state string, w workspace.Workspace) (t3.Config, error) {
 	cfg := t3.Config{Workdir: w.Path, ConfigDir: filepath.Join(state, "threads3"), Model: w.Model,
 		ApprovalMode: w.ApprovalMode, GitCommonDir: w.GitCommonDir, AgentName: w.ID,
 		Budget: t3.Budget{
@@ -169,11 +169,33 @@ func taskConfig(state string, w workspace.Workspace) t3.Config {
 		SandboxReadRoots: append([]string(nil), w.SandboxReadRoots...),
 		Policy:           append(json.RawMessage(nil), w.Policy...)}
 	if w.SessionBackend == workspace.SessionBackendSharedSQL {
-		// Resume and revision processes reopen the same service database rather
+		// Resume and revision processes reopen the same service backend rather
 		// than inheriting a store object. The backend marker in workspace.json is
 		// what prevents a pre-service JSONL thread from being sought in SQL (or a
-		// shared SQL thread in the legacy per-project directory).
-		cfg.SessionStorePath = t3.ServiceStorePath(state)
+		// shared SQL thread in the legacy per-project directory). The network DSN
+		// itself stays in the protected fixed service-store.json instead of being
+		// copied into task metadata.
+		storeCfg, err := t3.LoadServiceStoreConfig(state)
+		if err != nil {
+			return t3.Config{}, err
+		}
+		// Records written before backend selection existed are SQLite because
+		// that was the only shared-sql implementation. Once a network backend
+		// exists, silently following a changed operator config would make the
+		// thread look empty rather than reporting the real migration mistake.
+		recordedBackend := w.SessionStoreBackend
+		if recordedBackend == "" {
+			recordedBackend = t3.ServiceStoreBackendSQLite
+		}
+		if recordedBackend != storeCfg.Backend {
+			return t3.Config{}, fmt.Errorf("task uses %s service store but current backend is %s; backend migration is not supported", recordedBackend, storeCfg.Backend)
+		}
+		cfg.ExpectedServiceStoreFingerprint = t3.ServiceStoreFingerprint(storeCfg, t3.ServiceStorePath(state))
+		if storeCfg.Backend == t3.ServiceStoreBackendSQLite {
+			cfg.SessionStorePath = t3.ServiceStorePath(state)
+		} else {
+			cfg.SessionStoreConfig = &storeCfg
+		}
 	}
-	return cfg
+	return cfg, nil
 }

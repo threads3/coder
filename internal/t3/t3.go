@@ -131,9 +131,22 @@ type Config struct {
 	// than a store object because resume/revise commands reconstruct the adapter
 	// in a new process. Empty keeps the legacy per-project JSONL backend for
 	// task records created before service support.
-	SessionStorePath     string
-	OnThreadChange       func(string) error
-	OnApprovalModeChange func(string) error
+	SessionStorePath string
+	// SessionStoreConfig is the network-SQL equivalent of SessionStorePath.
+	// The pointer keeps the zero Config on the legacy JSONL path; cmd/coder
+	// populates it from the protected service-store.json only for tasks marked
+	// shared-sql. The DSN is process-local configuration and must never be
+	// copied into workspace.json, events or error text.
+	SessionStoreConfig *ServiceStoreConfig
+	// ExpectedServiceStoreFingerprint is an in-memory consistency token used
+	// only when the service injects its already-open store. It lets long-lived
+	// service/worker processes reject a reloaded configuration that now points
+	// at a different database instead of silently splitting thread history
+	// across old and new backends. The value is a hash, is never persisted in
+	// workspace.json, and must not be logged because the input DSN is secret.
+	ExpectedServiceStoreFingerprint string
+	OnThreadChange                  func(string) error
+	OnApprovalModeChange            func(string) error
 }
 
 type Event struct {

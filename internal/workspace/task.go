@@ -71,9 +71,14 @@ func record(state, id string) (Workspace, error) {
 	if w.InPlace {
 		expected = w.Repository
 	}
+	// Backend-family literals are duplicated deliberately: workspace is the
+	// lower durable-record layer and must not import the t3 adapter merely for
+	// validation constants. t3 remains the owner of backend construction.
 	if w.ID != id || w.Path != expected || !filepath.IsAbs(w.Repository) || w.Base == "" ||
 		(w.Thread != "" && (len(w.Thread) > 256 || !threadID.MatchString(w.Thread))) ||
-		(w.SessionBackend != "" && w.SessionBackend != SessionBackendSharedSQL) {
+		(w.SessionBackend != "" && w.SessionBackend != SessionBackendSharedSQL) ||
+		(w.SessionStoreBackend != "" && (w.SessionBackend != SessionBackendSharedSQL ||
+			(w.SessionStoreBackend != "sqlite" && w.SessionStoreBackend != "postgres" && w.SessionStoreBackend != "mysql"))) {
 		return Workspace{}, errors.New("invalid task workspace record")
 	}
 	return w, nil

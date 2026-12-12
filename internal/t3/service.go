@@ -123,12 +123,13 @@ var ErrServiceWorkspaceExists = errors.New("service workspace agent already regi
 var ErrServiceThreadNotFound = errors.New("service thread not found")
 
 type workspaceAgentFactory struct {
-	cfg     Config
-	name    string
-	lock    func(context.Context) (func() error, error)
-	reload  func(context.Context) (Config, error)
-	observe func(context.Context, string, Result)
-	store   log.Store
+	cfg              Config
+	name             string
+	lock             func(context.Context) (func() error, error)
+	reload           func(context.Context) (Config, error)
+	observe          func(context.Context, string, Result)
+	store            log.Store
+	storeFingerprint string
 
 	mu      sync.Mutex
 	key     string
@@ -153,8 +154,11 @@ func (f *workspaceAgentFactory) workspaceConfig(ctx context.Context) (Config, er
 	if cfg.Workdir == "" {
 		return Config{}, fmt.Errorf("service workspace %q has no workdir", f.name)
 	}
-	if cfg.SessionStorePath != "" {
-		return Config{}, fmt.Errorf("service workspace %q must use the service store object, not a private store path", f.name)
+	if cfg.SessionStorePath != "" || cfg.SessionStoreConfig != nil {
+		return Config{}, fmt.Errorf("service workspace %q must use the service store object, not a private store path or config", f.name)
+	}
+	if cfg.ExpectedServiceStoreFingerprint != "" && cfg.ExpectedServiceStoreFingerprint != f.storeFingerprint {
+		return Config{}, fmt.Errorf("service workspace %q service store configuration changed; restart service and workers before using it", f.name)
 	}
 	cfg.SessionStore = f.store
 	return cfg, nil
@@ -578,8 +582,11 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	if agentCfg.Workdir == "" {
 		return fmt.Errorf("service workspace %q has no workdir", workspace.Name)
 	}
-	if agentCfg.SessionStorePath != "" {
-		return fmt.Errorf("service workspace %q must use the service store object, not a private store path", workspace.Name)
+	if agentCfg.SessionStorePath != "" || agentCfg.SessionStoreConfig != nil {
+		return fmt.Errorf("service workspace %q must use the service store object, not a private store path or config", workspace.Name)
+	}
+	if agentCfg.ExpectedServiceStoreFingerprint != "" && agentCfg.ExpectedServiceStoreFingerprint != s.store.fingerprint {
+		return fmt.Errorf("service workspace %q service store configuration changed; restart service and workers before registering it", workspace.Name)
 	}
 	if workspace.Lock == nil {
 		return fmt.Errorf("service workspace %q has no execution lock", workspace.Name)
@@ -589,7 +596,7 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	// its fail-closed validation for untagged threads rather than treating
 	// missing workspace metadata as legacy terminal state.
 	agentCfg.SessionStore = s.store.Threads
-	factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, observe: workspace.ObserveRun, store: s.store.Threads}
+	factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, observe: workspace.ObserveRun, store: s.store.Threads, storeFingerprint: s.store.fingerprint}
 
 	s.bindingsMu.Lock()
 	if _, exists := s.bindings[workspace.Name]; exists {

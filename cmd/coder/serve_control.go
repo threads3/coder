@@ -562,6 +562,12 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskWorkspace.SessionBackend = workspace.SessionBackendSharedSQL
+	storeCfg, err := t3.LoadServiceStoreConfig(c.state)
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("load service store config: %w", err))
+		return
+	}
+	taskWorkspace.SessionStoreBackend = storeCfg.Backend
 	checkpointErr := launch.apply(r.Context(), &taskWorkspace)
 	if issue.Reference.Number != 0 {
 		taskWorkspace.IssueURL = issue.HTMLURL
@@ -651,7 +657,7 @@ func serviceWorkspaceFor(ctx context.Context, state, id string) (t3.ServiceWorks
 			return serviceWorkspaceConfig(ctx, state, id)
 		},
 		ObserveRun: func(ctx context.Context, thread string, result t3.Result) {
-			writeServiceIssueArtifacts(ctx, state, id, thread, result)
+			writeServiceIssueArtifacts(ctx, state, id, thread, result, cfg.ExpectedServiceStoreFingerprint)
 		},
 	}, nil
 }
@@ -667,7 +673,7 @@ type serviceArtifactError struct {
 // because the model's durable result is already authoritative; artifact I/O
 // failures are appended to a local diagnostic file instead of rewriting the
 // run outcome or causing a replay loop.
-func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, result t3.Result) {
+func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, result t3.Result, expectedStoreFingerprint string) {
 	if thread != t3.ServiceThreadID(id) {
 		// Workspace agents can also serve operator-created REST threads. Those
 		// threads are not the issue's canonical execution history, so merging
@@ -697,7 +703,16 @@ func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, r
 		recordServiceArtifactError(state, id, "evidence", err)
 		return
 	}
-	transcript, err := t3.ReadServiceTranscriptAtPath(artifactCtx, t3.ServiceStorePath(state), thread, cursors)
+	storeCfg, err := t3.LoadServiceStoreConfig(state)
+	if err != nil {
+		recordServiceArtifactError(state, id, "evidence", err)
+		return
+	}
+	if expectedStoreFingerprint != "" && t3.ServiceStoreFingerprint(storeCfg, t3.ServiceStorePath(state)) != expectedStoreFingerprint {
+		recordServiceArtifactError(state, id, "evidence", errors.New("service store configuration changed while service was running"))
+		return
+	}
+	transcript, err := t3.ReadServiceTranscriptAtConfig(artifactCtx, storeCfg, t3.ServiceStorePath(state), thread, cursors)
 	if err != nil {
 		recordServiceArtifactError(state, id, "evidence", err)
 		return

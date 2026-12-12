@@ -1,16 +1,23 @@
 package t3
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	storemysql "github.com/threads3/threads3/integrations/store/mysql"
+	storepostgres "github.com/threads3/threads3/integrations/store/postgres"
 	"github.com/threads3/threads3/integrations/store/sqlite"
 	"github.com/threads3/threads3/log"
 	"github.com/threads3/threads3/x/serve"
@@ -18,13 +25,112 @@ import (
 
 const serviceSQLScope = "coder-service"
 
+const (
+	// ServiceStoreBackendSQLite is the default single-host backend. Its database
+	// path remains fixed below ServiceDir so x/code's sessions-shell denial also
+	// covers transcripts and approvals.
+	ServiceStoreBackendSQLite = "sqlite"
+	// ServiceStoreBackendPostgres and ServiceStoreBackendMySQL are shared-network
+	// SQL backends. They are operational infrastructure only: coder still requires
+	// every worker that shares the queue to scan an equivalent local workspace
+	// inventory, and this slice does not implement remote workspace assignment.
+	ServiceStoreBackendPostgres = "postgres"
+	ServiceStoreBackendMySQL    = "mysql"
+)
+
+// ServiceStoreConfig selects the SQL backend used for the shared thread log and
+// queue. It is loaded from service-store.json rather than task records because
+// DSNs can contain credentials and must not be copied into every workspace.json.
+// The fixed file lives in the same protected service directory as operator-token.
+type ServiceStoreConfig struct {
+	Backend string `json:"backend"`
+	DSN     string `json:"dsn,omitempty"`
+}
+
+// serviceStoreConfigMaxBytes keeps a corrupted or accidentally replaced config
+// from becoming an unbounded memory read. A backend name plus DSN is orders of
+// magnitude smaller; legitimate non-secret settings belong in explicit fields,
+// not in arbitrary trailing JSON.
+const serviceStoreConfigMaxBytes = 64 * 1024
+
+// ServiceDir is the protected per-operator service directory. It holds the
+// SQLite database, operator token, placement identity and optional backend
+// configuration; x/code already denies shell reads below this sessions subtree.
+func ServiceDir(state string) string {
+	return filepath.Join(state, "threads3", "sessions", "service")
+}
+
+// ServiceStoreConfigPath is the fixed backend configuration location. Keeping
+// it fixed matters for safety: a symlink or operator-supplied arbitrary path
+// could move credentials outside the protected sessions subtree.
+func ServiceStoreConfigPath(state string) string {
+	return filepath.Join(ServiceDir(state), "service-store.json")
+}
+
+// LoadServiceStoreConfig reads the optional backend configuration. Absence
+// means the historical SQLite backend. A present file is strict: owner-only,
+// regular, one JSON object, no unknown fields, and a supported backend. Error
+// text deliberately never echoes the DSN because it may contain a password.
+func LoadServiceStoreConfig(state string) (ServiceStoreConfig, error) {
+	serviceDir, err := prepareServiceDir(ServiceDir(state))
+	if err != nil {
+		return ServiceStoreConfig{}, err
+	}
+	path := filepath.Join(serviceDir, "service-store.json")
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return ServiceStoreConfig{Backend: ServiceStoreBackendSQLite}, nil
+	}
+	if err != nil {
+		return ServiceStoreConfig{}, fmt.Errorf("inspect service store config: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return ServiceStoreConfig{}, fmt.Errorf("service store config %q is not a regular file", path)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return ServiceStoreConfig{}, fmt.Errorf("service store config %q must not be readable or writable by group/other users", path)
+	}
+	if info.Size() > serviceStoreConfigMaxBytes {
+		return ServiceStoreConfig{}, fmt.Errorf("service store config %q exceeds %d bytes", path, serviceStoreConfigMaxBytes)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ServiceStoreConfig{}, fmt.Errorf("read service store config: %w", err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	var cfg ServiceStoreConfig
+	if err := decoder.Decode(&cfg); err != nil {
+		return ServiceStoreConfig{}, fmt.Errorf("parse service store config: %w", err)
+	}
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return ServiceStoreConfig{}, errors.New("service store config must contain exactly one JSON object")
+	}
+	cfg.Backend = strings.TrimSpace(cfg.Backend)
+	cfg.DSN = strings.TrimSpace(cfg.DSN)
+	switch cfg.Backend {
+	case ServiceStoreBackendSQLite:
+		if cfg.DSN != "" {
+			return ServiceStoreConfig{}, errors.New("sqlite service store config must not contain a DSN")
+		}
+	case ServiceStoreBackendPostgres, ServiceStoreBackendMySQL:
+		if cfg.DSN == "" {
+			return ServiceStoreConfig{}, fmt.Errorf("%s service store config requires a DSN", cfg.Backend)
+		}
+	default:
+		return ServiceStoreConfig{}, errors.New("service store backend must be sqlite, postgres, or mysql")
+	}
+	return cfg, nil
+}
+
 // ServiceStorePath is the single on-host database shared by service workers
 // and newly launched CLI tasks. It deliberately lives below the threads3
 // sessions subtree: x/code already denies that whole subtree to shell commands,
 // while a database elsewhere in the config directory could be readable in the
 // broad offline shell view.
 func ServiceStorePath(state string) string {
-	return filepath.Join(state, "threads3", "sessions", "service", "coder.db")
+	return filepath.Join(ServiceDir(state), "coder.db")
 }
 
 // ServiceThreadID is the hierarchical single-operator principal prefix used
@@ -36,46 +142,154 @@ func ServiceThreadID(taskID string) string {
 }
 
 // configuredThreadStore resolves Config's service-store forms. An explicit
-// store is owned by the caller (the service process); a path is opened and
-// owned by the returned closer. Returning nil for both selects x/code's
-// legacy per-project JSONL store.
+// store is owned by the caller (the service process); path/config forms are
+// opened and owned by the returned closer. Returning nil for both selects
+// x/code's legacy per-project JSONL store.
 func configuredThreadStore(cfg Config) (log.Store, func() error, error) {
-	if cfg.SessionStore != nil && cfg.SessionStorePath != "" {
-		return nil, nil, errors.New("session store and session store path are mutually exclusive")
+	forms := 0
+	for _, present := range []bool{cfg.SessionStore != nil, cfg.SessionStorePath != "", cfg.SessionStoreConfig != nil} {
+		if present {
+			forms++
+		}
+	}
+	if forms > 1 {
+		return nil, nil, errors.New("session store object, path, and config are mutually exclusive")
 	}
 	if cfg.SessionStore != nil {
 		return cfg.SessionStore, nil, nil
 	}
-	if cfg.SessionStorePath == "" {
-		return nil, nil, nil
+	if cfg.SessionStorePath != "" {
+		threads, closer, err := openSQLThreadStore(cfg.SessionStorePath)
+		if err != nil {
+			return nil, nil, err
+		}
+		return threads, closer.Close, nil
 	}
-	threads, closer, err := openSQLThreadStore(cfg.SessionStorePath)
-	if err != nil {
-		return nil, nil, err
+	if cfg.SessionStoreConfig != nil {
+		threads, closer, err := openSQLThreadStoreConfig(context.Background(), *cfg.SessionStoreConfig, "")
+		if err != nil {
+			return nil, nil, err
+		}
+		return threads, closer.Close, nil
 	}
-	return threads, closer.Close, nil
+	return nil, nil, nil
 }
 
-// openSQLThreadStore opens only the thread-log half of the service database.
-// Standalone CLI commands use it so they do not create queue workers merely to
-// resume or inspect one task.
+// serviceSQLBackend is the small common surface coder needs from the three
+// threads3 SQL integrations. log.NewSQL and serve.NewSQLQueue deliberately use
+// the writer pool: queue admission/lease mutation and log ownership are write
+// path operations, and keeping one adapter object per backend avoids copying
+// dialect-specific DSN or migration logic into coder.
+type serviceSQLBackend struct {
+	writer  *sql.DB
+	dialect log.SQLDialect
+	closer  io.Closer
+}
+
+// ServiceStoreFingerprint identifies the exact configured backend endpoint for
+// in-process consistency checks. It is a SHA-256 fingerprint rather than the
+// DSN itself so comparisons never need to copy credentials into another
+// structure. The result is still not a public identifier or log field: a DSN
+// can be low-entropy in development, and there is no reason to help offline
+// guessing. Callers must treat the value as process-local implementation state.
+func ServiceStoreFingerprint(cfg ServiceStoreConfig, sqlitePath string) string {
+	h := sha256.New()
+	h.Write([]byte(cfg.Backend))
+	h.Write([]byte{0})
+	if cfg.Backend == ServiceStoreBackendSQLite {
+		// Canonicalize the local path component just like openServiceSQLite.
+		// CODER_HOME itself may legitimately be a symlink; without this the same
+		// physical database could produce different fingerprints depending on
+		// which spelling a CLI and a long-lived service happened to receive.
+		abs, err := filepath.Abs(sqlitePath)
+		if err == nil {
+			if resolved, resolveErr := filepath.EvalSymlinks(filepath.Dir(abs)); resolveErr == nil {
+				abs = filepath.Join(resolved, filepath.Base(abs))
+			}
+			sqlitePath = abs
+		}
+		h.Write([]byte(filepath.Clean(sqlitePath)))
+	} else {
+		h.Write([]byte(cfg.DSN))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// serviceStoreOpenTimeout bounds network connection and schema initialization
+// when a standalone CLI command has no caller context to carry one. The schema
+// is small and additive; hanging forever in resume/restore would look like a
+// local deadlock rather than the operational database outage it is.
+const serviceStoreOpenTimeout = 15 * time.Second
+
+func openServiceSQLBackend(ctx context.Context, cfg ServiceStoreConfig, sqlitePath string) (*serviceSQLBackend, error) {
+	openCtx, cancel := context.WithTimeout(ctx, serviceStoreOpenTimeout)
+	defer cancel()
+	switch cfg.Backend {
+	case ServiceStoreBackendSQLite:
+		if cfg.DSN != "" {
+			return nil, errors.New("sqlite service store config must not contain a DSN")
+		}
+		if sqlitePath == "" {
+			return nil, errors.New("sqlite service store path is required")
+		}
+		db, err := openServiceSQLite(sqlitePath)
+		if err != nil {
+			return nil, err
+		}
+		return &serviceSQLBackend{writer: db.Writer(), dialect: log.SQLite, closer: db}, nil
+	case ServiceStoreBackendPostgres:
+		if cfg.DSN == "" {
+			return nil, errors.New("postgres service store DSN is required")
+		}
+		db, err := storepostgres.Open(openCtx, cfg.DSN)
+		if err != nil {
+			return nil, fmt.Errorf("open postgres service store: %w", err)
+		}
+		writer, dialect := db.SQLDB()
+		return &serviceSQLBackend{writer: writer, dialect: dialect, closer: db}, nil
+	case ServiceStoreBackendMySQL:
+		if cfg.DSN == "" {
+			return nil, errors.New("mysql service store DSN is required")
+		}
+		db, err := storemysql.Open(openCtx, cfg.DSN)
+		if err != nil {
+			return nil, fmt.Errorf("open mysql service store: %w", err)
+		}
+		return &serviceSQLBackend{writer: db.Writer(), dialect: log.MySQL, closer: db}, nil
+	default:
+		return nil, errors.New("service store backend must be sqlite, postgres, or mysql")
+	}
+}
+
+// openSQLThreadStoreConfig opens only the thread-log half of a configured
+// service backend. Standalone CLI commands use it so they do not create queue
+// metadata or placement identity merely to resume or inspect one task.
+func openSQLThreadStoreConfig(ctx context.Context, cfg ServiceStoreConfig, sqlitePath string) (log.Store, io.Closer, error) {
+	backend, err := openServiceSQLBackend(ctx, cfg, sqlitePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	threads, err := log.NewSQL(backend.writer, backend.dialect, serviceSQLScope)
+	if err != nil {
+		_ = backend.closer.Close()
+		return nil, nil, err
+	}
+	return threads, backend.closer, nil
+}
+
+// openSQLThreadStore opens only the SQLite thread-log half of the service
+// database. It remains the fast path for tests and for the historical default
+// configuration, whose path is the only backend-specific value legacy task
+// reconstruction already knows.
 func openSQLThreadStore(path string) (log.Store, io.Closer, error) {
-	db, err := openServiceSQLite(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	threads, err := log.NewSQL(db.Writer(), log.SQLite, serviceSQLScope)
-	if err != nil {
-		_ = db.Close()
-		return nil, nil, err
-	}
-	return threads, db, nil
+	return openSQLThreadStoreConfig(context.Background(), ServiceStoreConfig{Backend: ServiceStoreBackendSQLite}, path)
 }
 
 // ServiceStore is the shared persistence bundle used by a coder service
 // process. Threads is the authoritative coding conversation log; Queue is the
-// durable at-least-once runner queue. Both share SQLite's serialized writer so
-// one database file is the single-host service backend.
+// durable at-least-once runner queue. SQLite remains the default single-host
+// backend; postgres/mysql use their integration-owned connection pools and are
+// operational shared-SQL infrastructure, not yet remote workspace assignment.
 type ServiceStore struct {
 	Threads log.Store
 	Queue   serve.Queue
@@ -93,33 +307,56 @@ type ServiceStore struct {
 	// per domain avoids unbounded per-workspace filter cardinality while still
 	// preventing another host's workers from dequeueing rows they cannot run.
 	placementKey string
-	db           io.Closer
+	// fingerprint is the process-local exact backend endpoint identity used to
+	// reject a reloaded service configuration that changed underneath this
+	// long-lived process. It is intentionally never rendered in errors.
+	fingerprint string
+	db          io.Closer
 }
 
-// OpenServiceStore opens the shared service database, creating the small
-// thread-log and queue schemas when needed. The SQLite integration is used as
-// the opening layer because it owns the audited WAL, busy-timeout and
-// synchronous pragmas; its additional reference-store tables are inert here
-// and keep this package dependent on one supported database opening path
-// rather than a copied DSN string.
+// OpenServiceStore opens the historical SQLite shared service database. It is
+// retained as a small test/development helper; production commands use
+// OpenServiceStoreForState so service-store.json selects the same backend for
+// service, worker, resume, restore and artifact reconstruction.
 func OpenServiceStore(path string) (*ServiceStore, error) {
-	db, err := openServiceSQLite(path)
+	return openConfiguredServiceStore(context.Background(), ServiceStoreConfig{Backend: ServiceStoreBackendSQLite}, path, filepath.Dir(path))
+}
+
+// OpenServiceStoreForState loads service-store.json and opens that backend's
+// shared thread log and queue. The placement identity still comes from the
+// local protected service directory even for network SQL: it describes the
+// execution domain scanning this operator inventory, not the database server.
+func OpenServiceStoreForState(ctx context.Context, state string) (*ServiceStore, error) {
+	cfg, err := LoadServiceStoreConfig(state)
 	if err != nil {
 		return nil, err
 	}
-	threads, err := log.NewSQL(db.Writer(), log.SQLite, serviceSQLScope)
+	return openConfiguredServiceStore(ctx, cfg, ServiceStorePath(state), ServiceDir(state))
+}
+
+func openConfiguredServiceStore(ctx context.Context, cfg ServiceStoreConfig, sqlitePath, identityDir string) (*ServiceStore, error) {
+	backend, err := openServiceSQLBackend(ctx, cfg, sqlitePath)
 	if err != nil {
-		_ = db.Close()
 		return nil, err
 	}
-	queue, err := serve.NewSQLQueue(db.Writer(), log.SQLite, serviceSQLScope)
+	// Compute after the backend open because SQLite creation first materializes
+	// and canonicalizes its protected directory. Otherwise a first startup
+	// through a symlinked CODER_HOME would hash the link spelling while later
+	// task reconstruction hashes the canonical spelling of the same database.
+	fingerprint := ServiceStoreFingerprint(cfg, sqlitePath)
+	threads, err := log.NewSQL(backend.writer, backend.dialect, serviceSQLScope)
 	if err != nil {
-		_ = db.Close()
+		_ = backend.closer.Close()
 		return nil, err
 	}
-	placementHost, err := ensureServicePlacementHost(path)
+	queue, err := serve.NewSQLQueue(backend.writer, backend.dialect, serviceSQLScope)
 	if err != nil {
-		_ = db.Close()
+		_ = backend.closer.Close()
+		return nil, err
+	}
+	placementHost, err := ensureServicePlacementHostInDir(identityDir)
+	if err != nil {
+		_ = backend.closer.Close()
 		return nil, err
 	}
 	placementKey := executionPlacementKey(placementHost)
@@ -129,10 +366,10 @@ func OpenServiceStore(path string) (*ServiceStore, error) {
 	// framework/service invariant and must fail startup rather than silently
 	// reverting to the historical unfiltered queue.
 	if err := queue.SetPlacementFilter(placementKey); err != nil {
-		_ = db.Close()
+		_ = backend.closer.Close()
 		return nil, fmt.Errorf("initialize service placement filter: %w", err)
 	}
-	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, db: db}, nil
+	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, fingerprint: fingerprint, db: backend.closer}, nil
 }
 
 // executionPlacementKey derives the opaque equality token shared by every
@@ -158,7 +395,15 @@ func ensureServicePlacementHost(dbPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(filepath.Dir(abs), "placement-host-id")
+	return ensureServicePlacementHostInDir(filepath.Dir(abs))
+}
+
+func ensureServicePlacementHostInDir(dir string) (string, error) {
+	dir, err := prepareServiceDir(dir)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "placement-host-id")
 	readExisting := func() (string, error) {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -262,6 +507,48 @@ func (s *ServiceStore) Close() error {
 	return s.db.Close()
 }
 
+// prepareServiceDir creates and validates the protected service directory.
+// Symlinked user/state roots are legitimate (x/code canonicalizes the
+// configured root the same way). The fixed threads3/sessions subtree itself remains
+// fail-closed because replacing that interior component could move hidden
+// transcripts, credentials or scheduling identity outside the shell policy
+// path after x/code computed it. The returned spelling is symlink-resolved.
+func prepareServiceDir(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	rejectSymlink := func() error {
+		for _, path := range []string{filepath.Dir(filepath.Dir(abs)), filepath.Dir(abs), abs} {
+			if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("service sessions path %q must not relocate through a symlink", path)
+			}
+		}
+		return nil
+	}
+	// Reject an existing relocation before MkdirAll can create anything through
+	// it, then re-check after creation because local directory entries can be
+	// replaced concurrently. The latter failure is operational and recoverable;
+	// silently moving hidden state outside the policy path is not.
+	if err := rejectSymlink(); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return "", fmt.Errorf("create service store directory: %w", err)
+	}
+	if err := enforceServiceDirMode(abs); err != nil {
+		return "", err
+	}
+	if err := rejectSymlink(); err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("resolve service store directory: %w", err)
+	}
+	return resolved, nil
+}
+
 // openServiceSQLite rejects symlink relocation before opening the database.
 // The content is a sensitive service backend: conversation transcripts, shell
 // commands and pending approvals all flow through it. Following a symlink out
@@ -272,22 +559,9 @@ func openServiceSQLite(path string) (*sqlite.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Dir(abs)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create service store directory: %w", err)
-	}
-	// Symlinked user/state roots are legitimate (x/code canonicalizes the
-	// configured root the same way). The sessions subtree itself remains
-	// fail-closed because replacing that interior component could move hidden
-	// transcripts outside the shell policy path after x/code computed it.
-	for _, path := range []string{filepath.Dir(dir), dir} {
-		if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("service sessions path %q must not relocate through a symlink", path)
-		}
-	}
-	resolved, err := filepath.EvalSymlinks(dir)
+	resolved, err := prepareServiceDir(filepath.Dir(abs))
 	if err != nil {
-		return nil, fmt.Errorf("resolve service store directory: %w", err)
+		return nil, err
 	}
 	dbPath := filepath.Join(resolved, filepath.Base(abs))
 	if info, err := os.Lstat(dbPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
@@ -300,17 +574,21 @@ func openServiceSQLite(path string) (*sqlite.Store, error) {
 	return db, nil
 }
 
-// ReadServiceTranscriptAtPath opens the shared thread store only long enough
-// to reconstruct artifact evidence. Artifact generation is once per terminal
-// run, so this small extra SQLite connection is preferable to threading a
-// service-owned store handle back through workspace registration closures;
-// the underlying SQLite integration already serializes writers and uses its
-// audited busy-timeout behavior for concurrent service readers.
-func ReadServiceTranscriptAtPath(ctx context.Context, path, rootThread string, cursors map[string]int64) (ServiceTranscript, error) {
-	threads, closer, err := openSQLThreadStore(path)
+// ReadServiceTranscriptAtConfig opens the configured shared thread store only
+// long enough to reconstruct artifact evidence. Artifact generation is once
+// per terminal run, so this small extra connection is preferable to threading
+// a service-owned store handle back through workspace registration closures.
+func ReadServiceTranscriptAtConfig(ctx context.Context, cfg ServiceStoreConfig, sqlitePath, rootThread string, cursors map[string]int64) (ServiceTranscript, error) {
+	threads, closer, err := openSQLThreadStoreConfig(ctx, cfg, sqlitePath)
 	if err != nil {
 		return ServiceTranscript{}, err
 	}
 	defer closer.Close()
 	return ReadServiceTranscript(ctx, threads, rootThread, cursors)
+}
+
+// ReadServiceTranscriptAtPath is the SQLite compatibility wrapper used by
+// tests and pre-configuration artifact paths.
+func ReadServiceTranscriptAtPath(ctx context.Context, path, rootThread string, cursors map[string]int64) (ServiceTranscript, error) {
+	return ReadServiceTranscriptAtConfig(ctx, ServiceStoreConfig{Backend: ServiceStoreBackendSQLite}, path, rootThread, cursors)
 }
