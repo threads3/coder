@@ -192,9 +192,24 @@ type Service struct {
 	remoteCancel context.CancelFunc
 	remoteDone   chan struct{}
 	remoteSyncMu sync.Mutex
-	remoteMu     sync.RWMutex
-	remoteErr    string
-	remoteErrAt  time.Time
+	// remotePlacementDenials is the process-local tombstone for an unauthorized
+	// placement migration. The registry entry alone cannot carry this evidence:
+	// revocation removes exactly that entry, so without a tombstone the next
+	// sync would mistake the replacement placement for a brand-new assignment
+	// and silently retarget operator input. The map is protected by
+	// remoteSyncMu and intentionally survives missing heartbeats until explicit
+	// migration tooling exists (or the operator restarts this control plane).
+	remotePlacementDenials map[string]string
+	remoteMu               sync.RWMutex
+	// remoteSnapshots is the newest successfully parsed worker-directory view
+	// of each remote capability. It is deliberately process-local display and
+	// routing evidence, not admission authority: only the registry decides
+	// whether input may be admitted. Keeping the snapshot lets read-only
+	// console inspection survive a graceful heartbeat-row removal in the same
+	// way admission registration already survives a worker restart.
+	remoteSnapshots map[string]ServiceRemoteWorkspace
+	remoteErr       string
+	remoteErrAt     time.Time
 
 	factoriesMu sync.Mutex
 	factories   []*workspaceAgentFactory
@@ -1008,12 +1023,25 @@ func (s *Service) SyncRemoteWorkspaces(ctx context.Context) error {
 			}
 		}
 		for _, workspace := range discovery.Workspaces {
+			if previous, denied := s.remotePlacementDenials[workspace.Name]; denied {
+				// Keep the denial sticky after revocation. Otherwise removing the
+				// registry entry would erase the only evidence that the current
+				// placement is a replacement, and the very next sync would accept
+				// it as if it were the first trustworthy observation.
+				s.registry.UnregisterRemote(workspace.Name)
+				syncErr = errors.Join(syncErr, fmt.Errorf("remote workspace %q changed placement from %q without explicit migration and remains revoked", workspace.Name, previous))
+				continue
+			}
 			if previous, ok := registeredPlacement[workspace.Name]; ok && previous != workspace.Placement {
 				// A changed placement is a migration, not routine rediscovery. There
 				// is deliberately no implicit migration authority in worker directory
 				// data: revoke new-input admission and require an explicit future
 				// migration operation rather than silently retargeting operator input.
 				s.registry.UnregisterRemote(workspace.Name)
+				if s.remotePlacementDenials == nil {
+					s.remotePlacementDenials = map[string]string{}
+				}
+				s.remotePlacementDenials[workspace.Name] = previous
 				syncErr = errors.Join(syncErr, fmt.Errorf("remote workspace %q changed placement from %q to %q without explicit migration", workspace.Name, previous, workspace.Placement))
 				continue
 			}

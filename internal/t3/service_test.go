@@ -1672,3 +1672,45 @@ func TestServiceRemoteWorkspacePlacementChangeRequiresMigration(t *testing.T) {
 		t.Fatal("placement migration silently retargeted remote admission")
 	}
 }
+
+func TestServiceRemoteWorkspacePlacementMigrationStaysRevoked(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "remote-migration-tombstone-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	queue := store.Queue.(interface {
+		HeartbeatWorker(context.Context, string, serve.SQLWorkerHeartbeat) error
+	})
+	heartbeat := func(placement string) {
+		t.Helper()
+		if err := queue.HeartbeatWorker(t.Context(), "worker-moving", serve.SQLWorkerHeartbeat{
+			Placements: []string{placement},
+			Agents:     []serve.SQLWorkerAgent{{Name: "task-moving", Placement: placement}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heartbeat("coder-exec-before")
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	heartbeat("coder-exec-after")
+	if err := service.SyncRemoteWorkspaces(t.Context()); err == nil {
+		t.Fatal("first unauthorized placement migration was accepted")
+	}
+	// The revocation must not become a one-sync amnesia window: seeing the same
+	// replacement placement again is still migration evidence, not a fresh
+	// assignment trusted merely because the original registry entry was removed.
+	if err := service.SyncRemoteWorkspaces(t.Context()); err == nil {
+		t.Fatal("replacement placement was silently accepted on the next sync")
+	}
+	if service.RemoteWorkspaceRegistered("task-moving") {
+		t.Fatal("replacement placement was admitted after migration revocation")
+	}
+}
