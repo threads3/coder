@@ -2,8 +2,10 @@ package github
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -115,5 +117,117 @@ func TestTruncateBytesDoesNotSplitUTF8(t *testing.T) {
 	truncated, ok := truncateBytes(strings.Repeat("a", 9)+"界"+strings.Repeat("b", 20), 11)
 	if !ok || strings.ContainsRune(truncated, '\uFFFD') {
 		t.Fatalf("invalid UTF-8 truncation %q", truncated)
+	}
+}
+
+func TestListOpenIssuesFiltersPullRequests(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/threads3/coder/issues" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("labels") != "coder" || r.URL.Query().Get("state") != "open" {
+			t.Errorf("unexpected query %s", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `[
+		  {"id":7007,"number":7,"title":"Issue","html_url":"https://github.com/threads3/coder/issues/7","state":"open","user":{"login":"a"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0},
+		  {"id":7008,"number":8,"title":"PR","html_url":"https://github.com/threads3/coder/pull/8","state":"open","user":{"login":"a"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0,"pull_request":{}}
+		]`)
+	}))
+	defer server.Close()
+	issues, err := (Client{BaseURL: server.URL}).ListOpenIssues(t.Context(), "threads3", "coder", "coder", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 1 || issues[0].Reference.Number != 7 || issues[0].ID != 7007 || issues[0].Title != "Issue" {
+		t.Fatalf("open issues = %+v", issues)
+	}
+}
+
+func TestParseRepositoryPath(t *testing.T) {
+	owner, repo, err := ParseRepositoryPath("Threads3/Coder")
+	if err != nil || owner != "threads3" || repo != "coder" {
+		t.Fatalf("parse repository = %q %q %v", owner, repo, err)
+	}
+	for _, invalid := range []string{"", "threads3", "threads3/coder/extra", "https://github.com/threads3/coder", "/coder", "threads3/"} {
+		if _, _, err := ParseRepositoryPath(invalid); err == nil {
+			t.Errorf("accepted invalid repository path %q", invalid)
+		}
+	}
+}
+
+func TestListOpenIssuesPaginationKeepsFixedPageWindows(t *testing.T) {
+	var pages []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pages = append(pages, r.URL.Query().Get("page")+":"+r.URL.Query().Get("per_page"))
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("page") != "1" {
+			fmt.Fprint(w, `[]`)
+			return
+		}
+		fmt.Fprint(w, `[{"id":7007,"number":7,"title":"Issue","html_url":"https://github.com/threads3/coder/issues/7","state":"open","user":{"login":"a"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0}]`)
+	}))
+	defer server.Close()
+	issues, err := (Client{BaseURL: server.URL}).ListOpenIssues(t.Context(), "threads3", "coder", "coder", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 1 || len(pages) != 1 || pages[0] != "1:100" {
+		t.Fatalf("pagination issues=%+v pages=%v", issues, pages)
+	}
+}
+
+// TestListOpenIssuesReachesEndBeyondFiveHundred is the starvation regression
+// shape: five hundred newer matching issues can remain open forever, but they
+// must not prevent pagination from reaching the older five-hundred-first row.
+func TestListOpenIssuesReachesEndBeyondFiveHundred(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		start := (page - 1) * 100
+		items := []map[string]any{}
+		for i := start; i < start+100 && i < 501; i++ {
+			number := 501 - i
+			items = append(items, map[string]any{"id": 1000 + number, "number": number, "title": "issue"})
+		}
+		_ = json.NewEncoder(w).Encode(items)
+	}))
+	defer server.Close()
+	issues, err := (Client{BaseURL: server.URL}).ListOpenIssues(t.Context(), "owner", "repo", "coder", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 501 || issues[len(issues)-1].Reference.Number != 1 {
+		t.Fatalf("full scan len=%d last=%+v", len(issues), issues[len(issues)-1])
+	}
+}
+
+// TestListOpenIssuesStreamsLargeAuthorContent reproduces the large-backlog
+// failure mode of GitHub list responses: issue list objects can carry long
+// markdown bodies, so intake must not discard all earlier discoveries merely
+// because a later 100-issue page exceeds a convenient whole-response byte cap.
+func TestListOpenIssuesStreamsLargeAuthorContent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("page") {
+		case "1":
+			items := make([]map[string]any, 0, 100)
+			for i := 0; i < 100; i++ {
+				items = append(items, map[string]any{"id": 1000 + i, "number": i + 1, "title": "first page"})
+			}
+			_ = json.NewEncoder(w).Encode(items)
+		case "2":
+			fmt.Fprintf(w, `[{"id":2001,"number":101,"title":"large","body":%q}]`, strings.Repeat("x", 5<<20))
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	defer server.Close()
+	issues, err := (Client{BaseURL: server.URL}).ListOpenIssues(t.Context(), "owner", "repo", "coder", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 101 || issues[100].ID != 2001 {
+		t.Fatalf("streamed large page len=%d last=%+v", len(issues), issues[len(issues)-1])
 	}
 }

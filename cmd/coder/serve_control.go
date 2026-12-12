@@ -23,8 +23,9 @@ import (
 
 // serviceControl exposes coder's product-level task operations beside the
 // framework-native x/serve REST API. These endpoints are deliberately small
-// and explicit: they do not implement a web console, automatic issue polling,
-// or multi-tenant identity. They let a local operator register work created
+// and explicit: they do not implement multi-tenant identity or GitHub writeback.
+// Issue polling is explicit operator-managed watch configuration rather than an
+// ambient integration. These endpoints let a local operator register work created
 // after startup and submit one reviewed intake request without restarting the
 // worker process.
 type serviceControl struct {
@@ -148,6 +149,25 @@ type serviceProvisionResponse struct {
 	Notice    string              `json:"notice,omitempty"`
 }
 
+// serviceIssueWatchRequest is explicit operator automation configuration. It
+// carries no GitHub token: read credentials remain environment-only in the
+// control-plane process, while clone credentials remain worker-local Git/SSH
+// configuration. Repo is owner/name rather than a URL so this API cannot be
+// repurposed into sending GitHub credentials toward an arbitrary host.
+type serviceIssueWatchRequest struct {
+	Repo         string `json:"repo"`
+	Label        string `json:"label,omitempty"`
+	Placement    string `json:"placement"`
+	CloneURL     string `json:"clone_url,omitempty"`
+	Model        string `json:"model,omitempty"`
+	ApprovalMode string `json:"approval_mode,omitempty"`
+}
+
+type serviceIssueWatchResponse struct {
+	Watch  t3.ServiceIssueWatch `json:"watch"`
+	Notice string               `json:"notice,omitempty"`
+}
+
 // currentServiceStoreFingerprint is the production rotation detector shared
 // by service and worker processes. Loading through the fixed protected config
 // keeps credentials out of workspace metadata while still detecting any DSN
@@ -249,6 +269,11 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("GET /coder/v1/provisions", operatorAuth(token, http.HandlerFunc(c.provisions)))
 	mux.Handle("POST /coder/v1/provisions/{id}/retry", operatorAuth(token, http.HandlerFunc(c.retryProvision)))
 	mux.Handle("POST /coder/v1/provisions/{id}/cancel", operatorAuth(token, http.HandlerFunc(c.cancelProvision)))
+	mux.Handle("GET /coder/v1/issue-watches", operatorAuth(token, http.HandlerFunc(c.issueWatches)))
+	mux.Handle("POST /coder/v1/issue-watches", operatorAuth(token, http.HandlerFunc(c.createIssueWatch)))
+	mux.Handle("POST /coder/v1/issue-watches/{id}/pause", operatorAuth(token, http.HandlerFunc(c.pauseIssueWatch)))
+	mux.Handle("POST /coder/v1/issue-watches/{id}/resume", operatorAuth(token, http.HandlerFunc(c.resumeIssueWatch)))
+	mux.Handle("DELETE /coder/v1/issue-watches/{id}", operatorAuth(token, http.HandlerFunc(c.deleteIssueWatch)))
 	mux.Handle("POST /coder/v1/tasks/{id}/revise", operatorAuth(token, http.HandlerFunc(c.revise)))
 	mux.Handle("POST /coder/v1/tasks/{id}/restore", operatorAuth(token, http.HandlerFunc(c.restore)))
 	mux.Handle("POST /coder/v1/tasks/{id}/assignment/revoke", operatorAuth(token, http.HandlerFunc(c.revokeAssignment)))
@@ -293,7 +318,7 @@ func controlStoreMutation(r *http.Request) bool {
 	if path == "/coder/v1/tasks/intake" || path == "/coder/v1/placements/decommission" {
 		return true
 	}
-	if strings.HasPrefix(path, "/coder/v1/provisions/") {
+	if strings.HasPrefix(path, "/coder/v1/provisions/") || strings.HasPrefix(path, "/coder/v1/issue-watches") {
 		return true
 	}
 	if !strings.HasPrefix(path, "/coder/v1/tasks/") {
@@ -848,6 +873,100 @@ func (c serviceControl) provisions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeServiceJSON(w, http.StatusOK, map[string]any{"provisions": rows})
+}
+
+// issueWatches exposes automation configuration plus the recent dedupe/audit
+// mapping in one console read. The intake list is bounded; it is operational
+// evidence for dedupe and task correlation, not a replacement for the durable
+// provisioning/thread history of any individual task.
+func (c serviceControl) issueWatches(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("issue watches requires GET"))
+		return
+	}
+	watches, err := c.service.ListServiceIssueWatches(r.Context())
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("list service issue watches: %w", err))
+		return
+	}
+	intakes, err := c.service.ListServiceIssueIntakes(r.Context(), 100)
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("list service issue intakes: %w", err))
+		return
+	}
+	writeServiceJSON(w, http.StatusOK, map[string]any{"watches": watches, "intakes": intakes})
+}
+
+// createIssueWatch enables hosted polling only after the operator names a
+// remote execution-domain placement. That placement requirement is a safety
+// boundary rather than a missing feature: untrusted issue input must not begin
+// executing on the control-plane host as an accidental side effect of creating
+// automation configuration.
+func (c serviceControl) createIssueWatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("issue watch creation requires POST"))
+		return
+	}
+	var request serviceIssueWatchRequest
+	if !decodeServiceJSON(w, r, &request) {
+		return
+	}
+	watch, err := validateServiceIssueWatchRequest(request, c.launch)
+	if err != nil {
+		writeServiceError(w, http.StatusBadRequest, err)
+		return
+	}
+	created, err := c.service.CreateServiceIssueWatch(r.Context(), watch)
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("create issue watch: %w", err))
+		return
+	}
+	writeServiceJSON(w, http.StatusCreated, serviceIssueWatchResponse{Watch: created, Notice: "issue watch enabled; matching open issues are admitted at most once to the target execution domain"})
+}
+
+func writeServiceIssueWatchError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, t3.ErrServiceIssueWatchNotFound):
+		status = http.StatusNotFound
+	case errors.Is(err, t3.ErrServiceIssueWatchConflict):
+		status = http.StatusConflict
+	}
+	writeServiceError(w, status, err)
+}
+
+func (c serviceControl) pauseIssueWatch(w http.ResponseWriter, r *http.Request) {
+	watch, err := c.service.PauseServiceIssueWatch(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeServiceIssueWatchError(w, err)
+		return
+	}
+	writeServiceJSON(w, http.StatusOK, serviceIssueWatchResponse{Watch: watch, Notice: "issue watch paused; existing provisioning rows are not cancelled"})
+}
+
+func (c serviceControl) resumeIssueWatch(w http.ResponseWriter, r *http.Request) {
+	watch, err := c.service.ResumeServiceIssueWatch(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeServiceIssueWatchError(w, err)
+		return
+	}
+	writeServiceJSON(w, http.StatusOK, serviceIssueWatchResponse{Watch: watch, Notice: "issue watch resumed; already admitted issues remain deduplicated"})
+}
+
+// deleteIssueWatch removes only paused automation configuration. Dedupe rows
+// are intentionally retained forever in v0: recreating a watch must not turn
+// operator cleanup of configuration into a way to rerun the same GitHub issue
+// under a fresh task identity.
+func (c serviceControl) deleteIssueWatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("issue watch deletion requires DELETE"))
+		return
+	}
+	if err := c.service.DeleteServiceIssueWatch(r.Context(), r.PathValue("id")); err != nil {
+		writeServiceIssueWatchError(w, err)
+		return
+	}
+	writeServiceJSON(w, http.StatusOK, map[string]string{"notice": "paused issue watch deleted; existing issue intake dedupe and tasks are retained"})
 }
 
 func writeServiceProvisionError(w http.ResponseWriter, err error) {

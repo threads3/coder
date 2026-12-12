@@ -11,6 +11,9 @@ const state = {
   decommissionedPlacements: [],
   provisions: [],
   provisionFetchError: '',
+  issueWatches: [],
+  issueIntakes: [],
+  issueWatchFetchError: '',
   statuses: new Map(),
   runs: new Map(),
   transcripts: new Map(),
@@ -127,10 +130,12 @@ async function refreshTasks() {
     const workersPromise = api('/coder/v1/workers').catch((err) => ({ workers: [], fetch_error: err.message }));
     const decommissionedPromise = api('/coder/v1/placements/decommissioned').catch(() => ({ placements: [] }));
     const provisionsPromise = api('/coder/v1/provisions').catch((err) => ({ provisions: [], fetch_error: err.message }));
+    const issueWatchesPromise = api('/coder/v1/issue-watches').catch((err) => ({ watches: [], intakes: [], fetch_error: err.message }));
     const data = await api('/coder/v1/tasks');
     const workers = await workersPromise;
     const decommissioned = await decommissionedPromise;
     const provisions = await provisionsPromise;
+    const issueWatchData = await issueWatchesPromise;
     state.tasks = data.tasks || [];
     state.workers = workers.workers || [];
     state.workerDiagnostics = workers.heartbeat_error || '';
@@ -140,8 +145,12 @@ async function refreshTasks() {
     state.decommissionedPlacements = decommissioned.placements || [];
     state.provisions = provisions.provisions || [];
     state.provisionFetchError = provisions.fetch_error || '';
+    state.issueWatches = issueWatchData.watches || [];
+    state.issueIntakes = issueWatchData.intakes || [];
+    state.issueWatchFetchError = issueWatchData.fetch_error || '';
     renderWorkers();
     renderProvisions();
+    renderIssueWatches();
     renderTasks(data.warnings || []);
     await Promise.all(state.tasks.filter((task) => task.thread_id).map(refreshThreadStatus));
     renderTasks(data.warnings || []);
@@ -253,6 +262,144 @@ function provisionSourceLabel(spec) {
   if (!spec) return '(unknown source)';
   const source = spec.source || '';
   return (spec.source_kind || 'path') + ' · ' + (source.length > 72 ? source.slice(0, 69) + '...' : source);
+}
+
+function issueWatchSourceLabel(watch) {
+  const template = watch.template || {};
+  const source = template.source || '';
+  return source.length > 72 ? source.slice(0, 69) + '...' : source;
+}
+
+function renderIssueWatches() {
+  const rows = $('issueWatchRows');
+  const intakeRows = $('issueIntakeRows');
+  if (!rows || !intakeRows) return;
+  rows.textContent = '';
+  intakeRows.textContent = '';
+  const diagnostics = $('issueWatchDiagnostics');
+  if (diagnostics) {
+    diagnostics.textContent = state.issueWatchFetchError ? 'issue watch refresh failed: ' + state.issueWatchFetchError : '';
+    diagnostics.style.color = state.issueWatchFetchError ? '#92400e' : '';
+  }
+  if (!state.issueWatches.length) {
+    const tr = el('tr');
+    const td = el('td', 'empty', 'No GitHub issue watches configured.');
+    td.colSpan = 5;
+    tr.appendChild(td);
+    rows.appendChild(tr);
+  } else {
+    for (const watch of state.issueWatches) {
+      const tr = el('tr');
+      const repo = el('td');
+      repo.appendChild(el('div', 'key', watch.owner + '/' + watch.repo));
+      repo.appendChild(el('div', 'muted', 'label ' + watch.label));
+
+      const status = el('td');
+      status.appendChild(statusBadge(watch.state));
+      if (watch.error) status.appendChild(el('div', 'muted', watch.error));
+
+      const target = el('td');
+      target.appendChild(el('div', 'key', watch.target_placement));
+      target.appendChild(el('div', 'muted', issueWatchSourceLabel(watch)));
+
+      const poll = el('td');
+      poll.appendChild(el('div', '', watch.last_poll_at ? new Date(watch.last_poll_at).toLocaleString() : 'not yet'));
+      if (watch.updated_at) poll.appendChild(el('div', 'muted', 'updated ' + new Date(watch.updated_at).toLocaleString()));
+
+      const actions = el('td');
+      const toggle = el('button', 'secondary', watch.state === 'enabled' ? 'Pause' : 'Resume');
+      toggle.type = 'button';
+      toggle.addEventListener('click', () => mutateIssueWatch(watch.id, watch.state === 'enabled' ? 'pause' : 'resume'));
+      actions.appendChild(toggle);
+      if (watch.state === 'paused') {
+        const del = el('button', 'danger', 'Delete');
+        del.type = 'button';
+        del.addEventListener('click', () => deleteIssueWatch(watch.id));
+        actions.appendChild(del);
+      }
+      tr.append(repo, status, target, poll, actions);
+      rows.appendChild(tr);
+    }
+  }
+  if (!state.issueIntakes.length) {
+    const tr = el('tr');
+    const td = el('td', 'empty', 'No hosted issue intake rows yet.');
+    td.colSpan = 4;
+    tr.appendChild(td);
+    intakeRows.appendChild(tr);
+    return;
+  }
+  for (const row of state.issueIntakes) {
+    const tr = el('tr');
+    const issue = el('td');
+    issue.appendChild(el('div', 'key', row.owner + '/' + row.repo + ' #' + row.number));
+    if (row.issue_title) issue.appendChild(el('div', 'muted', row.issue_title));
+    const task = el('td');
+    const open = el('button', 'open-task', row.task);
+    open.type = 'button';
+    open.addEventListener('click', () => selectTask(row.task));
+    task.appendChild(open);
+    tr.append(issue, task, el('td', '', row.watch_id || ''), el('td', '', row.created_at ? new Date(row.created_at).toLocaleString() : ''));
+    intakeRows.appendChild(tr);
+  }
+}
+
+async function mutateIssueWatch(id, action) {
+  try {
+    await api('/coder/v1/issue-watches/' + encodeURIComponent(id) + '/' + action, { method: 'POST' });
+    setMessage('issue watch ' + action + ' accepted', false);
+    await refreshTasks();
+  } catch (err) {
+    setMessage(err.message);
+  }
+}
+
+async function deleteIssueWatch(id) {
+  if (!window.confirm('Delete this paused issue watch? Existing issue intake dedupe and tasks are retained.')) return;
+  try {
+    await api('/coder/v1/issue-watches/' + encodeURIComponent(id), { method: 'DELETE' });
+    setMessage('issue watch deleted', false);
+    await refreshTasks();
+  } catch (err) {
+    setMessage(err.message);
+  }
+}
+
+async function submitIssueWatch(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const data = new FormData(form);
+  const body = {
+    repo: String(data.get('repo') || '').trim(),
+    label: String(data.get('label') || '').trim(),
+    placement: String(data.get('placement') || '').trim(),
+    clone_url: String(data.get('clone_url') || '').trim(),
+    model: String(data.get('model') || '').trim(),
+    approval_mode: String(data.get('approval_mode') || '').trim(),
+  };
+  if (!body.label) delete body.label;
+  if (!body.clone_url) delete body.clone_url;
+  if (!body.model) delete body.model;
+  if (!body.approval_mode) delete body.approval_mode;
+  if (!body.repo || !body.placement) {
+    setMessage('issue watch requires owner/repo and a target execution-domain placement');
+    return;
+  }
+  const submit = form.querySelector('button[type="submit"]');
+  // The server allocates a fresh durable watch ID for each POST. Disable the
+  // submit control while admission is in flight so a double-click cannot create
+  // duplicate polling automation for the same repository/label.
+  submit.disabled = true;
+  try {
+    await api('/coder/v1/issue-watches', { method: 'POST', body });
+    form.reset();
+    setMessage('issue watch enabled', false);
+    await refreshTasks();
+  } catch (err) {
+    setMessage(err.message);
+  } finally {
+    submit.disabled = false;
+  }
 }
 
 function renderProvisions() {
@@ -2134,6 +2281,9 @@ function resetOperationalReadModels() {
   state.decommissionedPlacements = [];
   state.provisions = [];
   state.provisionFetchError = '';
+  state.issueWatches = [];
+  state.issueIntakes = [];
+  state.issueWatchFetchError = '';
   state.statuses.clear();
   state.runs.clear();
   state.transcripts.clear();
@@ -2148,6 +2298,7 @@ function resetOperationalReadModels() {
   $('workerNotice').textContent = defaultWorkerNotice;
   renderWorkers();
   renderProvisions();
+  renderIssueWatches();
   renderTasks([]);
   renderDetail();
 }
@@ -2177,6 +2328,7 @@ function install() {
   $('refreshButton').addEventListener('click', refreshTasks);
   $('scanButton').addEventListener('click', scanTasks);
   $('intakeForm').addEventListener('submit', submitIntake);
+  $('issueWatchForm').addEventListener('submit', submitIssueWatch);
   $('revisionForm').addEventListener('submit', submitRevision);
   $('restoreButton').addEventListener('click', () => restoreCheckpoint());
   $('assignmentMigrateButton').addEventListener('click', () => mutateAssignment('migrate'));
@@ -2188,6 +2340,7 @@ function install() {
   $('loadPatchButton').addEventListener('click', () => loadArtifact('patch.diff'));
   $('loadPatchMetaButton').addEventListener('click', () => loadArtifact('patch.json'));
   $('loadEvidenceButton').addEventListener('click', () => loadArtifact('evidence.json'));
+  renderIssueWatches();
   renderTasks([]);
   if (state.token) refreshTasks();
   state.refreshTimer = window.setInterval(() => { if (state.token) refreshTasks(); }, 10000);

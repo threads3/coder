@@ -56,6 +56,42 @@
     <pre id="intakeResult" class="output hidden"></pre>
   </section>
 
+  <section class="card" id="issueWatchCard">
+    <h2>GitHub issue watches</h2>
+    <p class="muted small">Hosted polling for canonical github.com open issues. Creating a watch is explicit operator intent; matching issues are admitted at most once as remote intake for the selected execution domain. Issue text remains untrusted task input, GitHub tokens stay in the control-plane environment, and clone credentials stay on the target worker.</p>
+    <form id="issueWatchForm">
+      <div class="grid-two">
+        <label>Repository <input name="repo" placeholder="owner/repo"></label>
+        <label>Label <input name="label" placeholder="coder"></label>
+      </div>
+      <label>Target execution-domain placement <input name="placement" list="placementOptions" placeholder="required remote worker placement"></label>
+      <label>Clone URL override <input name="clone_url" placeholder="default https://github.com/owner/repo.git"></label>
+      <div class="grid-two">
+        <label>Model <input name="model" placeholder="service default"></label>
+        <label>Approval mode
+          <select name="approval_mode">
+            <option value="">service default</option>
+            <option value="plan">plan</option>
+            <option value="ask">ask</option>
+            <option value="auto">auto</option>
+            <option value="yolo">yolo</option>
+          </select>
+        </label>
+      </div>
+      <button type="submit">Create issue watch</button>
+    </form>
+    <div id="issueWatchDiagnostics"></div>
+    <table>
+      <thead><tr><th>Repository / label</th><th>State</th><th>Target / clone</th><th>Last poll</th><th>Actions</th></tr></thead>
+      <tbody id="issueWatchRows"></tbody>
+    </table>
+    <h3>Recent issue intake dedupe</h3>
+    <table>
+      <thead><tr><th>Issue</th><th>Task</th><th>Watch</th><th>Created</th></tr></thead>
+      <tbody id="issueIntakeRows"></tbody>
+    </table>
+  </section>
+
   <section class="card" id="workerPoolCard">
     <h2>Worker pool</h2>
     <p class="muted small" id="workerNotice">Operational worker discovery and explicit placement-bound remote assignment across the shared service store. Rows support control of scanned or provisioned remote workspaces; they are not proof of liveness, checkout restore support, or a security boundary; fixed review artifacts may be replicated through the shared service store.</p>
