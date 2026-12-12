@@ -1189,6 +1189,32 @@ func boundWorkerHeartbeat(snapshot serve.SQLWorkerHeartbeat) (serve.SQLWorkerHea
 	return serve.SQLWorkerHeartbeat{Placements: append([]string(nil), snapshot.Placements...), Agents: append([]serve.SQLWorkerAgent(nil), agents[:keep]...)}, total - keep
 }
 
+// PublishWorkerHeartbeatNow synchronously refreshes this execution domain's
+// directory row after migration changes routing-visible metadata. The background
+// heartbeat loop is sufficient for ordinary scans, but migration completion is a
+// routing cutover: waiting one interval could admit a revision to the stale
+// pre-import active thread.
+func (s *Service) PublishWorkerHeartbeatNow(ctx context.Context) error {
+	if s.controlPlaneOnly {
+		return errors.New("control-plane-only service has no worker heartbeat to publish")
+	}
+	queue, ok := s.store.Queue.(serviceWorkerHeartbeatQueue)
+	if !ok {
+		return ErrServiceWorkerDirectoryUnavailable
+	}
+	publishCtx, cancel := context.WithTimeout(ctx, serviceWorkerHeartbeatTimeout)
+	heartbeat, omitted := s.workerHeartbeatSnapshot()
+	err := queue.HeartbeatWorker(publishCtx, s.workerID, heartbeat)
+	cancel()
+	if err != nil {
+		return err
+	}
+	if omitted != 0 {
+		return fmt.Errorf("worker heartbeat omits %d workspace capabilities beyond SQL directory bounds", omitted)
+	}
+	return nil
+}
+
 func (s *Service) publishWorkerHeartbeat(ctx context.Context, queue serviceWorkerHeartbeatQueue) {
 	publishCtx, cancel := context.WithTimeout(ctx, serviceWorkerHeartbeatTimeout)
 	heartbeat, omitted := s.workerHeartbeatSnapshot()

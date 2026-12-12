@@ -910,6 +910,16 @@ func importServiceMigration(ctx context.Context, state string, service *t3.Servi
 	if err := item.Save(state); err != nil {
 		return fmt.Errorf("record migrated checkpoint in target workspace: %w", err)
 	}
+	exported, err := serviceWorkspaceFor(ctx, state, item.ID)
+	if err != nil {
+		return fmt.Errorf("rebuild migrated workspace heartbeat metadata: %w", err)
+	}
+	if err := service.UpdateWorkspaceMetadata(item.ID, exported.Metadata); err != nil {
+		return fmt.Errorf("refresh migrated workspace heartbeat metadata: %w", err)
+	}
+	if err := service.PublishWorkerHeartbeatNow(ctx); err != nil {
+		return fmt.Errorf("publish migrated workspace heartbeat before routing completion: %w", err)
+	}
 	// Current review artifacts describe the bytes being replaced, so package
 	// omission is meaningful for them and stale target copies must not survive.
 	// Restore audit history is different: it is append-only operator evidence,

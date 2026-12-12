@@ -281,6 +281,27 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
+	entries, err := controlService.WorkerDirectory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migratedHeartbeatOK := false
+	for _, entry := range entries {
+		for _, capability := range entry.Agents {
+			if capability.Name != sourceWorkspace.ID || capability.Placement != targetService.ExecutionPlacement() {
+				continue
+			}
+			metadata := map[string]string{}
+			if err := json.Unmarshal(capability.Metadata, &metadata); err != nil {
+				t.Fatalf("decode migrated target heartbeat metadata: %v", err)
+			}
+			migratedHeartbeatOK = t3.ServiceWorkspaceRoutingThread(metadata) == sourceWorkspace.Thread
+		}
+	}
+	if !migratedHeartbeatOK {
+		t.Fatalf("target heartbeat did not publish migrated active thread %q", sourceWorkspace.Thread)
+	}
+
 	artifactMetadata, err := controlService.ListServiceArtifactMetadata(ctx, sourceWorkspace.ID)
 	if err != nil {
 		t.Fatal(err)
