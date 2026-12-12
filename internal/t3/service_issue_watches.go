@@ -58,15 +58,16 @@ type ServiceIssueWatch struct {
 // metadata; the exact prompt snapshot lives in the provisioning spec and the
 // durable thread input, not in a second mutable copy here.
 type ServiceIssueIntake struct {
-	Key        string    `json:"key"`
-	Owner      string    `json:"owner"`
-	Repo       string    `json:"repo"`
-	Number     int       `json:"number"`
-	WatchID    string    `json:"watch_id"`
-	Task       string    `json:"task"`
-	IssueURL   string    `json:"issue_url"`
-	IssueTitle string    `json:"issue_title"`
-	CreatedAt  time.Time `json:"created_at"`
+	Key           string    `json:"key"`
+	Owner         string    `json:"owner"`
+	Repo          string    `json:"repo"`
+	Number        int       `json:"number"`
+	WatchID       string    `json:"watch_id"`
+	WatchRevision int64     `json:"watch_revision"`
+	Task          string    `json:"task"`
+	IssueURL      string    `json:"issue_url"`
+	IssueTitle    string    `json:"issue_title"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 func serviceIssueWatchDDL(d log.SQLDialect) string {
@@ -105,6 +106,7 @@ func serviceIssueIntakeDDL(d log.SQLDialect) string {
     repository_name ` + key + ` NOT NULL,
     issue_number BIGINT NOT NULL,
     watch_id ` + key + ` NOT NULL,
+    watch_revision BIGINT NOT NULL,
     task_id ` + key + ` NOT NULL,
     issue_url VARCHAR(4096) NOT NULL,
     issue_title VARCHAR(2048) NOT NULL,
@@ -175,6 +177,9 @@ func validateServiceIssueIntake(row ServiceIssueIntake) error {
 	}
 	if row.Owner != strings.ToLower(row.Owner) || row.Repo != strings.ToLower(row.Repo) {
 		return errors.New("service issue intake repository identity must use canonical lowercase github.com spelling")
+	}
+	if row.WatchRevision <= 0 {
+		return errors.New("service issue intake must carry the positive watch revision that authorized polling")
 	}
 	for label, value := range map[string]string{
 		"repository owner": row.Owner,
@@ -378,7 +383,7 @@ func scanServiceIssueIntake(scanner interface {
 }) (ServiceIssueIntake, error) {
 	var row ServiceIssueIntake
 	var createdMS int64
-	if err := scanner.Scan(&row.Key, &row.Owner, &row.Repo, &row.Number, &row.WatchID, &row.Task, &row.IssueURL, &row.IssueTitle, &createdMS); err != nil {
+	if err := scanner.Scan(&row.Key, &row.Owner, &row.Repo, &row.Number, &row.WatchID, &row.WatchRevision, &row.Task, &row.IssueURL, &row.IssueTitle, &createdMS); err != nil {
 		return ServiceIssueIntake{}, err
 	}
 	row.CreatedAt = time.UnixMilli(createdMS).UTC()
@@ -388,7 +393,7 @@ func scanServiceIssueIntake(scanner interface {
 	return row, nil
 }
 
-const serviceIssueIntakeColumns = "issue_key,repository_owner,repository_name,issue_number,watch_id,task_id,issue_url,issue_title,created_ms"
+const serviceIssueIntakeColumns = "issue_key,repository_owner,repository_name,issue_number,watch_id,watch_revision,task_id,issue_url,issue_title,created_ms"
 
 // IssueIntakeExists is the poller's cheap preflight before fetching prompt
 // content. It is an optimization only; StartForIssue remains the atomic
@@ -471,16 +476,20 @@ func (s *ServiceProvisionStore) StartForIssue(ctx context.Context, task, target 
 		// configuration. Checking it in this lifecycle critical section makes pause
 		// or delete a real ordering boundary for a poll snapshot that was listed
 		// before the operator changed the row.
-		watchQuery := "SELECT watch_state FROM coder_service_issue_watches WHERE " + s.store.eq("scope") + " AND " + s.store.eq("watch_id")
+		watchQuery := "SELECT watch_state,revision FROM coder_service_issue_watches WHERE " + s.store.eq("scope") + " AND " + s.store.eq("watch_id")
 		watchArgs := append(s.store.eqArgs(s.store.scope), s.store.eqArgs(intake.WatchID)...)
 		var watchState string
-		if err := tx.QueryRowContext(ctx, s.store.query(watchQuery), watchArgs...).Scan(&watchState); errors.Is(err, sql.ErrNoRows) {
+		var currentRevision int64
+		if err := tx.QueryRowContext(ctx, s.store.query(watchQuery), watchArgs...).Scan(&watchState, &currentRevision); errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: issue watch no longer exists", ErrServiceIssueWatchConflict)
 		} else if err != nil {
 			return fmt.Errorf("inspect service issue watch before admission: %w", err)
 		}
 		if watchState != ServiceIssueWatchEnabled {
 			return fmt.Errorf("%w: issue watch is not enabled", ErrServiceIssueWatchConflict)
+		}
+		if currentRevision != intake.WatchRevision {
+			return fmt.Errorf("%w: issue watch changed after polling snapshot", ErrServiceIssueWatchConflict)
 		}
 		// Read the dedupe identity inside the same write-critical section. The
 		// exact identity comparison catches hash collisions or corrupt rows instead
@@ -512,8 +521,8 @@ func (s *ServiceProvisionStore) StartForIssue(ctx context.Context, task, target 
 		if _, err := tx.ExecContext(ctx, s.store.query(insertProvision), provisionArgs...); err != nil {
 			return fmt.Errorf("start issue service provision: %w", err)
 		}
-		insertIntake := "INSERT INTO coder_service_issue_intakes (scope," + serviceIssueIntakeColumns + ") VALUES (?,?,?,?,?,?,?,?,?," + nowSQL + ")"
-		intakeArgs := []any{s.store.scope, intake.Key, intake.Owner, intake.Repo, intake.Number, intake.WatchID, intake.Task, intake.IssueURL, intake.IssueTitle}
+		insertIntake := "INSERT INTO coder_service_issue_intakes (scope," + serviceIssueIntakeColumns + ") VALUES (?,?,?,?,?,?,?,?,?,?," + nowSQL + ")"
+		intakeArgs := []any{s.store.scope, intake.Key, intake.Owner, intake.Repo, intake.Number, intake.WatchID, intake.WatchRevision, intake.Task, intake.IssueURL, intake.IssueTitle}
 		if _, err := tx.ExecContext(ctx, s.store.query(insertIntake), intakeArgs...); err != nil {
 			return fmt.Errorf("record service issue intake dedupe: %w", err)
 		}

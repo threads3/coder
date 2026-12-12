@@ -121,14 +121,15 @@ func admitServiceIssue(ctx context.Context, service *t3.Service, watch t3.Servic
 	spec.IssueNumber = issue.Reference.Number
 	spec.IssueTitle = issue.Title
 	intake := t3.ServiceIssueIntake{
-		Key:        t3.ServiceIssueIntakeKey(issue.Reference.Owner, issue.Reference.Repo, issue.Reference.Number),
-		Owner:      issue.Reference.Owner,
-		Repo:       issue.Reference.Repo,
-		Number:     issue.Reference.Number,
-		WatchID:    watch.ID,
-		Task:       taskID,
-		IssueURL:   issueURL,
-		IssueTitle: issue.Title,
+		Key:           t3.ServiceIssueIntakeKey(issue.Reference.Owner, issue.Reference.Repo, issue.Reference.Number),
+		Owner:         issue.Reference.Owner,
+		Repo:          issue.Reference.Repo,
+		Number:        issue.Reference.Number,
+		WatchID:       watch.ID,
+		WatchRevision: watch.Revision,
+		Task:          taskID,
+		IssueURL:      issueURL,
+		IssueTitle:    issue.Title,
 	}
 	_, created, err := service.StartRemoteServiceProvisionForIssue(ctx, taskID, watch.TargetPlacement, spec, intake)
 	if err != nil {

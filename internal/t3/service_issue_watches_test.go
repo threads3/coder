@@ -30,14 +30,15 @@ func testIssueWatch() ServiceIssueWatch {
 
 func testIssueIntake(task string, number int) ServiceIssueIntake {
 	return ServiceIssueIntake{
-		Key:        ServiceIssueIntakeKey("threads3", "coder", number),
-		Owner:      "threads3",
-		Repo:       "coder",
-		Number:     number,
-		WatchID:    "watch-test",
-		Task:       task,
-		IssueURL:   "https://github.com/threads3/coder/issues/1",
-		IssueTitle: "Fix cache",
+		Key:           ServiceIssueIntakeKey("threads3", "coder", number),
+		Owner:         "threads3",
+		Repo:          "coder",
+		Number:        number,
+		WatchID:       "watch-test",
+		WatchRevision: 1,
+		Task:          task,
+		IssueURL:      "https://github.com/threads3/coder/issues/1",
+		IssueTitle:    "Fix cache",
 	}
 }
 
@@ -161,6 +162,39 @@ func TestServiceIssueAdmissionHonorsPausedWatch(t *testing.T) {
 	}
 	if _, err := store.ServiceProvision(ctx, "task-paused"); !errors.Is(err, ErrServiceProvisionNotFound) {
 		t.Fatalf("paused admission created provision: %v", err)
+	}
+}
+
+// TestServiceIssueAdmissionRejectsStaleWatchRevision reproduces the operator
+// control race behind the lifecycle critical section: a poll can snapshot an
+// enabled watch, the operator can pause and resume it, and label state can
+// change in between. Admission from that old snapshot must fail even though
+// the current row is enabled again.
+func TestServiceIssueAdmissionRejectsStaleWatchRevision(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+	if _, err := store.CreateServiceIssueWatch(ctx, testIssueWatch()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetServiceIssueWatchState(ctx, "watch-test", ServiceIssueWatchPaused); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetServiceIssueWatchState(ctx, "watch-test", ServiceIssueWatchEnabled); err != nil {
+		t.Fatal(err)
+	}
+	spec := testProvisionSpec()
+	spec.SourceKind = ServiceProvisionSourceClone
+	spec.Source = "https://github.com/threads3/coder.git"
+	if _, created, err := store.StartServiceProvisionForIssue(ctx, "task-stale", "coder-exec-target", spec, testIssueIntake("task-stale", 44)); !errors.Is(err, ErrServiceIssueWatchConflict) || created {
+		t.Fatalf("stale snapshot admission = %v %v", created, err)
+	}
+	if _, err := store.ServiceProvision(ctx, "task-stale"); !errors.Is(err, ErrServiceProvisionNotFound) {
+		t.Fatalf("stale snapshot created provision: %v", err)
 	}
 }
 
