@@ -175,6 +175,9 @@ func validateServiceIssueWatchRequest(request serviceIssueWatchRequest, launch t
 	if modelSpec == "" {
 		modelSpec = launch.Model
 	}
+	if modelSpec == "" {
+		return t3.ServiceIssueWatch{}, errors.New("model is required for hosted issue intake; pass one in the watch or start serve with --model")
+	}
 	approvalMode := strings.TrimSpace(request.ApprovalMode)
 	if approvalMode == "" {
 		approvalMode = launch.ApprovalMode

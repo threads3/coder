@@ -162,6 +162,22 @@ func TestServiceIssueWatchAPI(t *testing.T) {
 	}
 }
 
+func TestServiceIssueWatchAPIRejectsMissingModel(t *testing.T) {
+	state := t.TempDir()
+	service := newIssueWatchTestService(t, state)
+	launch := issueWatchTestLaunch()
+	launch.Model = ""
+	control := serviceControl{state: state, service: service, launch: launch}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+	code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/issue-watches", "control-token", map[string]string{
+		"repo": "threads3/coder", "placement": "coder-exec-target",
+	})
+	if code != http.StatusBadRequest || !strings.Contains(string(body), "model is required") {
+		t.Fatalf("missing model create %d: %s", code, body)
+	}
+}
+
 // TestValidateServiceIssueWatchRequiresRemotePlacement pins the v0 safety
 // boundary: hosted untrusted issue input must target an explicitly advertised
 // execution domain rather than silently executing wherever the control plane
@@ -175,6 +191,14 @@ func TestValidateServiceIssueWatchRequiresRemotePlacement(t *testing.T) {
 	}
 	if _, err := validateServiceIssueWatchRequest(serviceIssueWatchRequest{Repo: "threads3/coder", Placement: "coder-exec-target", CloneURL: "https://token@github.com/threads3/coder.git"}, issueWatchTestLaunch()); err == nil || !strings.Contains(err.Error(), "credential") {
 		t.Fatalf("credential-bearing clone URL error = %v", err)
+	}
+}
+
+func TestValidateServiceIssueWatchRequiresModel(t *testing.T) {
+	launch := issueWatchTestLaunch()
+	launch.Model = ""
+	if _, err := validateServiceIssueWatchRequest(serviceIssueWatchRequest{Repo: "threads3/coder", Placement: "coder-exec-target"}, launch); err == nil || !strings.Contains(err.Error(), "model") {
+		t.Fatalf("missing model error = %v", err)
 	}
 }
 
