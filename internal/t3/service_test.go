@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -181,6 +182,52 @@ func TestServicePlacementHostIsStableAndFailClosed(t *testing.T) {
 	}
 	if _, err := OpenServiceStore(path); err == nil || !strings.Contains(err.Error(), "placement host identity") {
 		t.Fatalf("corrupt placement host error %v", err)
+	}
+}
+
+// TestServicePlacementHostConcurrentFirstOpen exercises the creation race that
+// previously could expose an empty final file: every simultaneous creator must
+// either win publication or read the complete winner, and all must agree on
+// one stable identity.
+func TestServicePlacementHostConcurrentFirstOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const creators = 8
+	ids := make(chan string, creators)
+	errs := make(chan error, creators)
+	var wg sync.WaitGroup
+	for i := 0; i < creators; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id, err := ensureServicePlacementHost(path)
+			if err != nil {
+				errs <- err
+				return
+			}
+			ids <- id
+		}()
+	}
+	wg.Wait()
+	close(ids)
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	var first string
+	count := 0
+	for id := range ids {
+		count++
+		if first == "" {
+			first = id
+		} else if id != first {
+			t.Fatalf("concurrent placement identities %q and %q", first, id)
+		}
+	}
+	if count != creators || len(first) != 64 {
+		t.Fatalf("concurrent placement identity count=%d first=%q", count, first)
 	}
 }
 

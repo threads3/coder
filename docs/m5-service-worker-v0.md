@@ -41,7 +41,7 @@ v0 仍不是完整托管 worker 池：
 - `log.NewSQL` 的 durable thread log；
 - `serve.NewSQLQueue` 的 run queue、共享 run rows 和 queue placement side table。
 
-同目录的 `placement-host-id` 是稳定随机本地执行域身份（0600，不是凭据）：service 与 worker 用它、workspace agent 名和路径派生 opaque placement key。文件损坏会让服务启动 fail-closed，因为静默换身份会把已排队工作 stranded 在旧 key 下。
+同目录的 `placement-host-id` 是稳定随机本地执行域身份（0600，不是凭据）：service 与 worker 用它、workspace agent 名和路径派生 opaque placement key。创建时先完整写入并同步临时文件，再用不覆盖现有文件的 hard link 原子发布最终路径，避免并发/崩溃暴露空身份；文件损坏会让服务启动 fail-closed，因为静默换身份会把已排队工作 stranded 在旧 key 下。
 
 该路径故意位于 threads3 `sessions` 子树内。`x/code` 已对整个 sessions 子树做 shell 读拒绝；把数据库放到 config 目录其他位置会让离线 shell 的宽宿主读视图看到 transcript/审批内容。
 

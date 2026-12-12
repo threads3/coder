@@ -150,9 +150,10 @@ func workspacePlacementKey(host, name, workdir string) string {
 // ensureServicePlacementHost reads or creates the stable random identity for
 // this service database directory. The file lives in the same protected
 // sessions subtree as the database even though it is only scheduling identity,
-// not a credential. Creation uses O_EXCL rather than write/rename so two worker
-// processes starting together cannot each believe a different winner identity;
-// a corrupt or truncated file fails closed because silently minting a new
+// not a credential. Creation never publishes an incomplete final path: the
+// bytes are written and synced to a temporary file first, then a hard-link
+// operation atomically either wins the final name or loses to another creator.
+// A corrupt final file still fails closed because silently minting a new
 // identity would strand every already queued row under the old placement keys.
 func ensureServicePlacementHost(dbPath string) (string, error) {
 	abs, err := filepath.Abs(dbPath)
@@ -182,31 +183,55 @@ func ensureServicePlacementHost(dbPath string) (string, error) {
 		return "", fmt.Errorf("create service placement host identity: %w", err)
 	}
 	id := hex.EncodeToString(randomness[:])
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if errors.Is(err, os.ErrExist) {
-		return readExisting()
-	}
+
+	// CreateTemp chooses a hidden sibling on the same filesystem, so the later
+	// hard link is atomic and cannot cross devices. Write the complete content
+	// before the final name exists; a crash here leaves only an inert temporary
+	// file rather than a permanently corrupt empty identity at the final path.
+	file, err := os.CreateTemp(filepath.Dir(path), ".placement-host-id-*")
 	if err != nil {
 		return "", fmt.Errorf("create service placement host identity: %w", err)
 	}
-	// OpenFile applies the process umask to the requested mode. The identity
-	// is not a credential, but future service processes must always be able to
-	// read it; make the owner-only mode explicit just like the adjacent
-	// operator-token creation path.
+	tmpName := file.Name()
+	// CreateTemp also applies the process umask. The identity is not a
+	// credential, but future service processes must always be able to read it;
+	// make the owner-only mode explicit just like the adjacent token path.
 	if err := file.Chmod(0o600); err != nil {
 		_ = file.Close()
+		_ = os.Remove(tmpName)
 		return "", fmt.Errorf("chmod service placement host identity: %w", err)
 	}
 	if _, err := file.WriteString(id + "\n"); err != nil {
 		_ = file.Close()
+		_ = os.Remove(tmpName)
 		return "", fmt.Errorf("write service placement host identity: %w", err)
 	}
 	if err := file.Sync(); err != nil {
 		_ = file.Close()
+		_ = os.Remove(tmpName)
 		return "", fmt.Errorf("sync service placement host identity: %w", err)
 	}
 	if err := file.Close(); err != nil {
+		_ = os.Remove(tmpName)
 		return "", fmt.Errorf("close service placement host identity: %w", err)
+	}
+
+	// os.Link is the portable no-replace publication primitive available in Go:
+	// it either atomically creates the final hard link or fails because another
+	// creator won. Rename cannot provide that race-free no-replace contract on
+	// both POSIX and Windows. Filesystems without hard-link support fail closed
+	// instead of reintroducing a visible partially written identity file.
+	if err := os.Link(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		if existing, readErr := readExisting(); readErr == nil {
+			return existing, nil
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			return "", readErr
+		}
+		return "", fmt.Errorf("publish service placement host identity: %w", err)
+	}
+	if err := os.Remove(tmpName); err != nil {
+		return "", fmt.Errorf("remove temporary service placement host identity: %w", err)
 	}
 	// The file content is durable only together with its directory entry. If a
 	// power-loss recovery can lose the entry, the next process would mint a new
