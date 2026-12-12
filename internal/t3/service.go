@@ -2121,6 +2121,23 @@ func (s *Service) AssignedRemoteWorkspaceRoutingThread(ctx context.Context, agen
 // identity semantics while still letting the product intake API use the same
 // durable queue as REST-created runs.
 func (s *Service) EnqueuePrompt(ctx context.Context, agentName, thread, prompt string) (string, error) {
+	return s.enqueuePromptWithKey(ctx, agentName, thread, prompt, "")
+}
+
+// EnqueuePromptWithKey is the distributed-provisioning variant of prompt
+// admission. Ordinary operator revisions use the generated run ID as their
+// natural retry key, but provisioning can crash after queue publication and
+// before its product lifecycle row reaches completed. A stable caller key lets
+// durable replay recognize that logical first prompt instead of executing it as
+// a second user turn when at-least-once queue delivery republishes the row.
+func (s *Service) EnqueuePromptWithKey(ctx context.Context, agentName, thread, prompt, key string) (string, error) {
+	if key == "" || len(key) > 191 || !utf8.ValidString(key) || strings.ContainsRune(key, '\x00') {
+		return "", errors.New("prompt idempotency key must be non-empty UTF-8 within 191 bytes and contain no NUL")
+	}
+	return s.enqueuePromptWithKey(ctx, agentName, thread, prompt, key)
+}
+
+func (s *Service) enqueuePromptWithKey(ctx context.Context, agentName, thread, prompt, key string) (string, error) {
 	// Product endpoints normally reject rotation before request decoding, but
 	// admission is the last durable-write boundary and must not depend on every
 	// future caller remembering that check. Already queued rows are unaffected:
@@ -2162,7 +2179,9 @@ func (s *Service) EnqueuePrompt(ctx context.Context, agentName, thread, prompt s
 			}
 		}
 	}
-	return s.server.EnqueueRunAs(ctx, serviceTenant, serviceUser, agentName, thread, deep.UserMessages(deep.UserText(prompt)))
+	input := deep.UserMessages(deep.UserText(prompt))
+	input.Key = key
+	return s.server.EnqueueRunAs(ctx, serviceTenant, serviceUser, agentName, thread, input)
 }
 
 // InputReady reports whether a service thread is currently waiting for its

@@ -700,6 +700,24 @@ func (s *Service) DecommissionServicePlacement(ctx context.Context, placement st
 		tasks[name] = true
 	}
 	s.bindingsMu.RUnlock()
+	// Remote intake rows are durable future admissions even though no task
+	// assignment exists yet: the task identity is preallocated precisely so it
+	// can be created on the target after migration/decommission decisions. A
+	// pending or claimed row targeted at the retired placement would otherwise
+	// become permanently undeliverable without any operator-visible conflict at
+	// the lifecycle decision point.
+	provisions, err := s.store.ListServiceProvisions(ctx)
+	if err != nil {
+		return fmt.Errorf("list service provisions before decommission: %w", err)
+	}
+	for _, provision := range provisions {
+		if provision.TargetPlacement != placement {
+			continue
+		}
+		if provision.State == ServiceProvisionPending || provision.State == ServiceProvisionProvisioning {
+			return fmt.Errorf("%w: remote intake for task %s is still %s on this placement", ErrServiceWorkerAssignmentConflict, provision.Task, provision.State)
+		}
+	}
 	for task := range tasks {
 		runs, err := s.RunsForAgent(ctx, task)
 		if err != nil {

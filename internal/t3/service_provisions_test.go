@@ -1,0 +1,150 @@
+package t3
+
+import (
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func testProvisionSpec() ServiceProvisionSpec {
+	return ServiceProvisionSpec{
+		Version:      1,
+		SourceKind:   ServiceProvisionSourcePath,
+		Source:       "/srv/repos/example",
+		Prompt:       "implement the reviewed fix",
+		Model:        "deepseek-chat",
+		ApprovalMode: "ask",
+	}
+}
+
+// TestServiceProvisionStoreLifecycle pins the one-shot distributed intake
+// machine. Unlike migration, there is no resume-from-the-middle operator edge:
+// pending rows can be cancelled, claimed rows finish or fail, and only failed
+// rows can be retried explicitly.
+func TestServiceProvisionStoreLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+
+	p, err := store.StartServiceProvision(ctx, "task-provision", "coder-exec-target", testProvisionSpec())
+	if err != nil || p.State != ServiceProvisionPending || p.Revision != 1 {
+		t.Fatalf("start provision = %+v, %v", p, err)
+	}
+	pending, err := store.ListPendingServiceProvisionsForPlacement(ctx, "coder-exec-target", 8)
+	if err != nil || len(pending) != 1 || pending[0].Task != "task-provision" {
+		t.Fatalf("target pending = %+v, %v", pending, err)
+	}
+	other, err := store.ListPendingServiceProvisionsForPlacement(ctx, "coder-exec-other", 8)
+	if err != nil || len(other) != 0 {
+		t.Fatalf("other pending = %+v, %v", other, err)
+	}
+	claimed, ok, err := store.ClaimServiceProvision(ctx, "task-provision", "worker-target", p.Revision)
+	if err != nil || !ok || claimed.State != ServiceProvisionProvisioning || claimed.WorkerID != "worker-target" {
+		t.Fatalf("claim provision = %+v %v %v", claimed, ok, err)
+	}
+	if _, ok, err := store.ClaimServiceProvision(ctx, "task-provision", "worker-other", p.Revision); err != nil || ok {
+		t.Fatalf("second claim = %v %v", ok, err)
+	}
+	if err := store.RenewServiceProvisionClaim(ctx, "task-provision", "worker-target"); err != nil {
+		t.Fatalf("renew claim: %v", err)
+	}
+	completed, err := store.CompleteServiceProvision(ctx, "task-provision", "worker-target", "run-provision", "", claimed.Revision)
+	if err != nil || completed.State != ServiceProvisionCompleted || completed.RunID != "run-provision" {
+		t.Fatalf("complete provision = %+v, %v", completed, err)
+	}
+	if _, err := store.RetryServiceProvision(ctx, "task-provision"); !errors.Is(err, ErrServiceProvisionConflict) {
+		t.Fatalf("retry completed error = %v", err)
+	}
+}
+
+// TestServiceProvisionCancelRetryAndStaleRequeue covers the recovery edges a
+// control plane can safely offer. Claimed work is not cancellable because the
+// worker may already be mutating provision-owned files or publishing the first
+// durable input; an abandoned claim is requeued instead so the stable input key
+// can deduplicate the exact logical prompt.
+func TestServiceProvisionCancelRetryAndStaleRequeue(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+
+	if _, err := store.StartServiceProvision(ctx, "task-cancel", "coder-exec-target", testProvisionSpec()); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := store.CancelPendingServiceProvision(ctx, "task-cancel")
+	if err != nil || cancelled.State != ServiceProvisionCancelled {
+		t.Fatalf("cancel pending = %+v, %v", cancelled, err)
+	}
+
+	started, err := store.StartServiceProvision(ctx, "task-retry", "coder-exec-target", testProvisionSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := store.ClaimServiceProvision(ctx, "task-retry", "worker-target", started.Revision)
+	if err != nil || !ok {
+		t.Fatalf("claim retry row = %v %v", ok, err)
+	}
+	if _, err := store.CancelPendingServiceProvision(ctx, "task-retry"); !errors.Is(err, ErrServiceProvisionConflict) {
+		t.Fatalf("cancel claimed error = %v", err)
+	}
+	failed, err := store.FailServiceProvision(ctx, "task-retry", "worker-target", claimed.Revision, errors.New("clone failed"))
+	if err != nil || failed.State != ServiceProvisionFailed || failed.Error == "" {
+		t.Fatalf("fail provision = %+v, %v", failed, err)
+	}
+	retried, err := store.RetryServiceProvision(ctx, "task-retry")
+	if err != nil || retried.State != ServiceProvisionPending || retried.WorkerID != "" || retried.Error != "" {
+		t.Fatalf("retry provision = %+v, %v", retried, err)
+	}
+
+	reclaimed, ok, err := store.ClaimServiceProvision(ctx, "task-retry", "worker-stale", retried.Revision)
+	if err != nil || !ok {
+		t.Fatalf("reclaim retry row = %v %v", ok, err)
+	}
+	if err := store.RequeueStaleServiceProvisionClaims(ctx, time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	requeued, err := store.ServiceProvision(ctx, "task-retry")
+	if err != nil || requeued.State != ServiceProvisionPending || requeued.Revision <= reclaimed.Revision {
+		t.Fatalf("requeued provision = %+v, %v", requeued, err)
+	}
+}
+
+// TestServiceProvisionBlocksPlacementDecommission pins the lifecycle ordering
+// between preallocated intake and permanent execution-domain retirement. Before
+// first queue admission there is deliberately no assignment row, so assignment
+// drain alone cannot see this future work; the provisioning row itself is the
+// durable evidence that must keep decommission fail-closed.
+func TestServiceProvisionBlocksPlacementDecommission(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	ctx := t.Context()
+	if _, err := service.StartRemoteServiceProvision(ctx, "task-provision-retire", "coder-exec-retire", testProvisionSpec()); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.DecommissionServicePlacement(ctx, "coder-exec-retire"); !errors.Is(err, ErrServiceWorkerAssignmentConflict) {
+		t.Fatalf("decommission with pending provision error = %v", err)
+	}
+	if _, err := service.CancelPendingServiceProvision(ctx, "task-provision-retire"); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.DecommissionServicePlacement(ctx, "coder-exec-retire"); err != nil {
+		t.Fatalf("decommission after cancellation: %v", err)
+	}
+}

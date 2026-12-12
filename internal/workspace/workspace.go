@@ -2,6 +2,8 @@ package workspace
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,11 +121,61 @@ func StateDir() (string, error) {
 	return filepath.Join(home, ".local", "state", "coder"), nil
 }
 
+// GenerateTaskID returns a fresh collision-resistant task identifier. Remote
+// provisioning needs the identifier before the target worker has created any
+// local filesystem state: the control plane can then show one stable task row
+// while clone/materialization is still in progress, and the worker can use the
+// same identifier as the idempotency boundary for recovery. The suffix stays
+// inside the lowercase alphanumeric alphabet already enforced by taskPath.
+func GenerateTaskID() (string, error) {
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return "task-" + hex.EncodeToString(raw[:]), nil
+}
+
 // Prepare retains the task directory and worktree for review after the run.
 func Prepare(ctx context.Context, dir, state string, inPlace bool) (Workspace, error) {
-	root, err := git(ctx, dir, "rev-parse", "--show-toplevel")
+	for range 8 {
+		id, err := GenerateTaskID()
+		if err != nil {
+			return Workspace{}, err
+		}
+		w, err := PrepareWithID(ctx, dir, state, inPlace, id)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		return w, err
+	}
+	return Workspace{}, errors.New("allocate unique task ID")
+}
+
+// RepositoryRoot returns Git's top-level spelling for a non-bare worktree.
+// Provisioning compares this exact spelling with published workspace evidence
+// before reusing a partially completed task; it must not silently adopt an
+// unrelated directory that happens to sit under the preallocated task ID.
+func RepositoryRoot(ctx context.Context, path string) (string, error) {
+	root, err := git(ctx, path, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return Workspace{}, fmt.Errorf("find Git worktree: %w", err)
+		return "", fmt.Errorf("find Git worktree: %w", err)
+	}
+	return root, nil
+}
+
+// PrepareWithID is Prepare with an operator-invisible but externally chosen
+// task identifier. Normal interactive intake still uses Prepare; distributed
+// provisioning uses this form because control-plane and worker processes must
+// agree on the task identity before the workspace exists on the worker. The
+// exact task directory is created with no-replace semantics, so a duplicate ID
+// fails rather than merging two independent task records.
+func PrepareWithID(ctx context.Context, dir, state string, inPlace bool, id string) (Workspace, error) {
+	if _, err := taskPath(state, id); err != nil {
+		return Workspace{}, err
+	}
+	root, err := RepositoryRoot(ctx, dir)
+	if err != nil {
+		return Workspace{}, err
 	}
 	base, err := git(ctx, root, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
@@ -168,11 +220,11 @@ func Prepare(ctx context.Context, dir, state string, inPlace bool) (Workspace, e
 	if err := os.MkdirAll(tasks, 0o700); err != nil {
 		return Workspace{}, err
 	}
-	task, err := os.MkdirTemp(tasks, "task-")
-	if err != nil {
+	task := filepath.Join(tasks, id)
+	if err := os.Mkdir(task, 0o700); err != nil {
 		return Workspace{}, err
 	}
-	w := Workspace{ID: filepath.Base(task), Repository: root, Path: root, Base: base, InPlace: inPlace, GitCommonDir: common}
+	w := Workspace{ID: id, Repository: root, Path: root, Base: base, InPlace: inPlace, GitCommonDir: common}
 	if !inPlace {
 		w.Path = filepath.Join(task, "worktree")
 		if _, err := git(ctx, root, "worktree", "add", "--detach", "--", w.Path, base); err != nil {
@@ -241,6 +293,27 @@ func resolvePath(path string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(resolved, filepath.Base(path)), nil
+}
+
+// IsGitWorktree reports whether path is a usable non-bare Git worktree. Remote
+// provisioning uses this as an idempotence check for its managed clone cache:
+// a completely cloned repository may be reused after a worker crash, while a
+// partial or corrupt directory is reset inside that provision-owned cache.
+func IsGitWorktree(ctx context.Context, path string) bool {
+	root, err := git(ctx, path, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return false
+	}
+	root, err = resolvePath(root)
+	return err == nil && root == path
+}
+
+// CloneRepository performs one fixed-argv Git clone. URL policy belongs to the
+// caller; this helper deliberately keeps hooks disabled and never invokes a
+// shell so validating/quoting the source is not confused with shell escaping.
+func CloneRepository(ctx context.Context, source, dest string) error {
+	_, err := git(ctx, "", "clone", "--", source, dest)
+	return err
 }
 
 func git(ctx context.Context, dir string, args ...string) (string, error) {

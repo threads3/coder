@@ -216,7 +216,29 @@ func Lock(ctx context.Context, state, id string) (func() error, error) {
 		sum := sha256.Sum256([]byte(resolved))
 		lockID = "checkout-" + base64.RawURLEncoding.EncodeToString(sum[:])
 	}
-	dir := filepath.Join(filepath.Dir(filepath.Dir(task)), "task-locks")
+	return lockWithID(ctx, state, id, lockID)
+}
+
+// LockProvisioning serializes worker-side materialization for one preallocated
+// remote-intake task before workspace.json exists. The normal task lock cannot
+// be used yet because it deliberately requires published workspace evidence.
+// The provisioning lease is SQL-wide, while this lock is the narrower local
+// filesystem mutex for the stale-claim recovery window: two same-domain worker
+// processes may transiently believe they own the row, but they must never reset
+// or populate the same clone cache/worktree concurrently.
+func LockProvisioning(ctx context.Context, state, id string) (func() error, error) {
+	if _, err := taskPath(state, id); err != nil {
+		return nil, err
+	}
+	return lockWithID(ctx, state, id, "provision-"+id)
+}
+
+func lockWithID(ctx context.Context, state, taskID, lockID string) (func() error, error) {
+	tasks, err := resolvePath(filepath.Join(state, "tasks"))
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(filepath.Dir(tasks), "task-locks")
 	resolved, err := resolvePath(dir)
 	if err != nil {
 		return nil, err
@@ -230,7 +252,7 @@ func Lock(ctx context.Context, state, id string) (func() error, error) {
 		h, err = store.Open(ctx, lockID, log.ReadWrite)
 	}
 	if errors.Is(err, log.ErrAlreadyOwned) {
-		return nil, fmt.Errorf("task %s is in use: %w", id, err)
+		return nil, fmt.Errorf("task %s is in use: %w", taskID, err)
 	}
 	if err != nil {
 		return nil, err

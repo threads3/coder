@@ -1,0 +1,372 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/workspace"
+)
+
+func provisionTestRepo(t *testing.T, root, name string) string {
+	t.Helper()
+	repo := filepath.Join(root, name)
+	if err := os.Mkdir(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("provisioned\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, repo, "add", "sample.txt")
+	migrationTestGit(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	return repo
+}
+
+func provisionTestServices(t *testing.T, root string) (control *t3.Service, target *t3.Service, targetPlacement, targetState string) {
+	t.Helper()
+	// Put the shared test database at the target state's canonical SQLite path.
+	// Production workers validate that workspace metadata matches their local
+	// service-store configuration; using the canonical path here exercises that
+	// check instead of bypassing it with a test-only fingerprint mismatch.
+	targetState = filepath.Join(root, "target-state")
+	dbPath := t3.ServiceStorePath(targetState)
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	openStore := func(identity string) *t3.ServiceStore {
+		t.Helper()
+		identityDir := filepath.Join(root, identity)
+		if err := os.MkdirAll(identityDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		store, err := t3.OpenServiceStoreWithPlacementIdentity(dbPath, identityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	newService := func(identity string) *t3.Service {
+		t.Helper()
+		service, err := t3.NewService(t3.ServiceConfig{
+			Store: openStore(identity), DisableWorkers: true, Token: "test-token",
+			WorkerHeartbeatInterval: 20 * time.Millisecond,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = service.Close() })
+		return service
+	}
+	control = newService("control-identity")
+	target = newService("target-identity")
+	if control.ExecutionPlacement() == target.ExecutionPlacement() {
+		t.Fatal("test placement identities must be distinct")
+	}
+	return control, target, target.ExecutionPlacement(), targetState
+}
+
+func provisionTestSpec(kind, source string) t3.ServiceProvisionSpec {
+	return t3.ServiceProvisionSpec{
+		Version: 1, SourceKind: kind, Source: source,
+		Prompt: "implement the provisioned task", Model: "openai:coder-fixture", ApprovalMode: "auto",
+	}
+}
+
+// TestRemoteProvisionPathEndToEnd proves that a control-plane row is enough to
+// create a worker-local workspace: the target claims it, prepares the exact
+// preallocated task identity, registers the agent, creates first-use placement
+// authority and admits the first durable input. DisableWorkers keeps the test
+// at the admission boundary instead of requiring a model provider.
+func TestRemoteProvisionPathEndToEnd(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	ctx := context.Background()
+	root := t.TempDir()
+	repo := provisionTestRepo(t, root, "source-repo")
+	control, target, targetPlacement, targetState := provisionTestServices(t, root)
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	provision, err := control.StartRemoteServiceProvision(ctx, taskID, targetPlacement, provisionTestSpec(t3.ServiceProvisionSourcePath, repo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provision.State != t3.ServiceProvisionPending || provision.Task != taskID {
+		t.Fatalf("started provision = %+v", provision)
+	}
+	// The production worker path reaches provisioning through its periodic
+	// workspace scan, not by invoking the provisioning helper directly. Exercise
+	// that integration here; the retry/clone cases below still use the narrower
+	// helper to keep their failure ordering explicit.
+	if _, _, scanWarnings := scanServiceWorkspacesWithMigrations(ctx, targetState, target, ""); len(scanWarnings) != 0 {
+		t.Fatalf("target scan warnings: %v", scanWarnings)
+	}
+	completed, err := control.ServiceProvision(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completed.State != t3.ServiceProvisionCompleted || completed.RunID == "" {
+		t.Fatalf("completed provision = %+v", completed)
+	}
+	item, err := workspace.Open(ctx, targetState, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Repository != repo || item.Thread != t3.ServiceThreadID(taskID) || item.InPlace {
+		t.Fatalf("provisioned workspace = %+v", item)
+	}
+	content, err := os.ReadFile(filepath.Join(item.Path, "sample.txt"))
+	if err != nil || string(content) != "provisioned\n" {
+		t.Fatalf("provisioned worktree content = %q, %v", content, err)
+	}
+	assignment, err := target.WorkerAssignment(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assignment.State != t3.ServiceWorkerAssignmentActive || assignment.Placement != targetPlacement {
+		t.Fatalf("provision assignment = %+v", assignment)
+	}
+	runs, err := control.RunsForAgent(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].ID != completed.RunID || runs[0].Thread != item.Thread || runs[0].Status != "queued" {
+		t.Fatalf("provisioned runs = %+v", runs)
+	}
+	// The queue row itself must carry the stable provisioning input key. This
+	// is the exact-once boundary for the crash window that cannot be closed by
+	// SQL alone: queue publication and provisioning completion are separate
+	// transactions, so recovery depends on durable input deduplication rather
+	// than on pretending they were atomic.
+	db, err := sql.Open("sqlite", t3.ServiceStorePath(targetState))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var inputJSON string
+	if err := db.QueryRowContext(ctx, "SELECT input FROM serve_queue WHERE id=?", completed.RunID).Scan(&inputJSON); err != nil {
+		t.Fatal(err)
+	}
+	var input struct {
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal([]byte(inputJSON), &input); err != nil {
+		t.Fatal(err)
+	}
+	wantKey, err := t3.ServiceProvisionInputKey(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if input.Key != wantKey {
+		t.Fatalf("provisioned input key = %q, want %q (raw %s)", input.Key, wantKey, inputJSON)
+	}
+}
+
+// TestRemoteProvisionCloneEndToEnd exercises the clone source form offline
+// through a file URL. The resulting repository must be the worker-managed cache,
+// not the operator's original checkout; this is what makes remote intake a
+// materialization primitive rather than a hidden dependency on a pre-scanned
+// target workspace.
+func TestRemoteProvisionCloneEndToEnd(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	ctx := context.Background()
+	root := t.TempDir()
+	repo := provisionTestRepo(t, root, "origin-repo")
+	control, target, targetPlacement, targetState := provisionTestServices(t, root)
+	cloneURL := (&url.URL{Scheme: "file", Path: repo}).String()
+
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.StartRemoteServiceProvision(ctx, taskID, targetPlacement, provisionTestSpec(t3.ServiceProvisionSourceClone, cloneURL)); err != nil {
+		t.Fatal(err)
+	}
+	if err := processServiceProvisions(ctx, targetState, target, ""); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := control.ServiceProvision(ctx, taskID)
+	if err != nil || completed.State != t3.ServiceProvisionCompleted {
+		t.Fatalf("completed clone provision = %+v, %v", completed, err)
+	}
+	item, err := workspace.Open(ctx, targetState, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Repository == repo || !filepath.IsAbs(item.Repository) {
+		t.Fatalf("clone repository = %q, source %q", item.Repository, repo)
+	}
+	expectedCache, err := provisionClonePath(targetState, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Repository != expectedCache {
+		t.Fatalf("clone repository = %q, want managed cache %q", item.Repository, expectedCache)
+	}
+	content, err := os.ReadFile(filepath.Join(item.Path, "sample.txt"))
+	if err != nil || string(content) != "provisioned\n" {
+		t.Fatalf("clone worktree content = %q, %v", content, err)
+	}
+}
+
+// TestRemoteProvisionExplicitRetry covers operator recovery after a failed
+// materialization. The failed row is durable evidence, explicit retry returns
+// it to pending, and the worker can then create the same preallocated task ID
+// because no workspace.json ever reached publication in the first attempt.
+func TestRemoteProvisionExplicitRetry(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	ctx := context.Background()
+	root := t.TempDir()
+	control, target, targetPlacement, targetState := provisionTestServices(t, root)
+	missingRepo := filepath.Join(root, "late-repo")
+
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.StartRemoteServiceProvision(ctx, taskID, targetPlacement, provisionTestSpec(t3.ServiceProvisionSourcePath, missingRepo)); err != nil {
+		t.Fatal(err)
+	}
+	if err := processServiceProvisions(ctx, targetState, target, ""); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := control.ServiceProvision(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.State != t3.ServiceProvisionFailed || failed.Error == "" {
+		t.Fatalf("failed provision = %+v", failed)
+	}
+
+	repo := provisionTestRepo(t, root, "late-repo")
+	if repo != missingRepo {
+		t.Fatalf("fixture repo = %q, want %q", repo, missingRepo)
+	}
+	if _, err := control.RetryServiceProvision(ctx, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := processServiceProvisions(ctx, targetState, target, ""); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := control.ServiceProvision(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completed.State != t3.ServiceProvisionCompleted || completed.RunID == "" {
+		t.Fatalf("retried provision = %+v", completed)
+	}
+	if _, err := workspace.Open(ctx, targetState, taskID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRemoteIntakeControlAPI covers the authenticated control-plane half of
+// the workflow: validation, durable row creation, console listing and the
+// pending-only cancellation edge. Worker execution is covered separately by
+// the end-to-end tests above, so this fixture intentionally uses a placement
+// with no worker and proves that intake remains durable rather than requiring
+// the target to be online at admission time.
+func TestRemoteIntakeControlAPI(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	store, err := t3.OpenServiceStoreForState(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "control-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = service.Close() })
+	control := serviceControl{state: state, service: service, launch: taskLaunchSettings{Model: "openai:coder-fixture", ApprovalMode: "ask"}}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+
+	placement := "coder-exec-target"
+	body := map[string]any{
+		"repo":      filepath.Join(root, "missing-on-control-plane"),
+		"placement": placement,
+		"prompt":    "remote intake api test",
+	}
+	code, raw := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", body)
+	if code != http.StatusAccepted {
+		t.Fatalf("remote intake %d: %s", code, raw)
+	}
+	var intake serviceIntakeResponse
+	if err := json.Unmarshal(raw, &intake); err != nil {
+		t.Fatal(err)
+	}
+	if intake.TaskID == "" || intake.RunID != "" || intake.Status != t3.ServiceProvisionPending || intake.TargetPlacement != placement {
+		t.Fatalf("remote intake response %+v", intake)
+	}
+
+	code, raw = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/provisions", "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list provisions %d: %s", code, raw)
+	}
+	var listed struct {
+		Provisions []t3.ServiceProvision `json:"provisions"`
+	}
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Provisions) != 1 || listed.Provisions[0].Task != intake.TaskID || listed.Provisions[0].Spec.Prompt != "remote intake api test" {
+		t.Fatalf("listed provisions %+v", listed.Provisions)
+	}
+
+	code, raw = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/provisions/"+intake.TaskID+"/cancel", "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("cancel provision %d: %s", code, raw)
+	}
+	var cancelled serviceProvisionResponse
+	if err := json.Unmarshal(raw, &cancelled); err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Provision.State != t3.ServiceProvisionCancelled {
+		t.Fatalf("cancelled provision %+v", cancelled.Provision)
+	}
+
+	bad := map[string]any{
+		"clone_url": "https://user:secret@example.com/owner/repo.git",
+		"placement": placement,
+		"prompt":    "must reject credentials",
+	}
+	if code, raw = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", bad); code != http.StatusBadRequest {
+		t.Fatalf("credential clone intake %d: %s", code, raw)
+	}
+}
+
+func TestValidateProvisionCloneSource(t *testing.T) {
+	valid := []string{
+		"https://example.com/owner/repo.git",
+		"ssh://git@example.com/owner/repo.git",
+		"file:///srv/mirrors/repo",
+	}
+	for _, raw := range valid {
+		if err := validateProvisionCloneSource(raw); err != nil {
+			t.Fatalf("valid clone source %q rejected: %v", raw, err)
+		}
+	}
+	invalid := []string{
+		"https://user:secret@example.com/owner/repo.git",
+		"git://example.com/owner/repo.git",
+		"file:///repo?x=1",
+		"https:///owner/repo.git",
+		"ext::ssh example.com %S repo",
+	}
+	for _, raw := range invalid {
+		if err := validateProvisionCloneSource(raw); err == nil {
+			t.Fatalf("invalid clone source %q accepted", raw)
+		}
+	}
+}

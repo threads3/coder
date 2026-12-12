@@ -9,6 +9,8 @@ const state = {
   workerFetchError: '',
   workerNotice: '',
   decommissionedPlacements: [],
+  provisions: [],
+  provisionFetchError: '',
   statuses: new Map(),
   runs: new Map(),
   transcripts: new Map(),
@@ -124,9 +126,11 @@ async function refreshTasks() {
     // is operational evidence rather than execution authority.
     const workersPromise = api('/coder/v1/workers').catch((err) => ({ workers: [], fetch_error: err.message }));
     const decommissionedPromise = api('/coder/v1/placements/decommissioned').catch(() => ({ placements: [] }));
+    const provisionsPromise = api('/coder/v1/provisions').catch((err) => ({ provisions: [], fetch_error: err.message }));
     const data = await api('/coder/v1/tasks');
     const workers = await workersPromise;
     const decommissioned = await decommissionedPromise;
+    const provisions = await provisionsPromise;
     state.tasks = data.tasks || [];
     state.workers = workers.workers || [];
     state.workerDiagnostics = workers.heartbeat_error || '';
@@ -134,7 +138,10 @@ async function refreshTasks() {
     state.workerFetchError = workers.fetch_error || '';
     state.workerNotice = workers.remote_execution_notice || '';
     state.decommissionedPlacements = decommissioned.placements || [];
+    state.provisions = provisions.provisions || [];
+    state.provisionFetchError = provisions.fetch_error || '';
     renderWorkers();
+    renderProvisions();
     renderTasks(data.warnings || []);
     await Promise.all(state.tasks.filter((task) => task.thread_id).map(refreshThreadStatus));
     renderTasks(data.warnings || []);
@@ -165,6 +172,25 @@ function renderWorkers() {
   diagnostics.textContent = diagnosticParts.join('\n');
   diagnostics.style.color = diagnosticParts.length ? '#92400e' : '';
   if (state.workerNotice) $('workerNotice').textContent = state.workerNotice;
+  // Remote intake needs the opaque execution-domain key exactly as advertised
+  // by a worker. A datalist keeps the field copyable/free-form for API-created
+  // or temporarily offline domains while preventing the common typo path for
+  // currently discovered workers.
+  const options = $('placementOptions');
+  if (options) {
+    options.textContent = '';
+    const retiredPlacements = new Set(state.decommissionedPlacements.map((row) => row.placement));
+    const seen = new Set();
+    for (const worker of state.workers) {
+      for (const placement of Array.isArray(worker.placements) ? worker.placements : []) {
+        if (!placement || retiredPlacements.has(placement) || seen.has(placement)) continue;
+        seen.add(placement);
+        const option = document.createElement('option');
+        option.value = placement;
+        options.appendChild(option);
+      }
+    }
+  }
   if (!state.workers.length) {
     const tr = el('tr');
     const td = el('td', 'empty', 'No worker heartbeats retained. Independent workers may not be running yet.');
@@ -218,6 +244,76 @@ async function decommissionPlacement(placement) {
     const result = await api('/coder/v1/placements/decommission', { method: 'POST', body: { placement } });
     setMessage(result.notice || 'placement decommissioned', false);
     refreshTasks();
+  } catch (err) {
+    setMessage(err.message);
+  }
+}
+
+function provisionSourceLabel(spec) {
+  if (!spec) return '(unknown source)';
+  const source = spec.source || '';
+  return (spec.source_kind || 'path') + ' · ' + (source.length > 72 ? source.slice(0, 69) + '...' : source);
+}
+
+function renderProvisions() {
+  const rows = $('provisionRows');
+  if (!rows) return;
+  rows.textContent = '';
+  const diagnostics = $('provisionDiagnostics');
+  if (diagnostics) {
+    diagnostics.textContent = state.provisionFetchError ? 'remote intake refresh failed: ' + state.provisionFetchError : '';
+    diagnostics.style.color = state.provisionFetchError ? '#92400e' : '';
+  }
+  const active = state.provisions.filter((row) => row.state !== 'completed' || row.warning);
+  if (!active.length) {
+    const tr = el('tr');
+    const td = el('td', 'empty', 'No active remote intake requests.');
+    td.colSpan = 5;
+    tr.appendChild(td);
+    rows.appendChild(tr);
+    return;
+  }
+  for (const provision of active) {
+    const tr = el('tr');
+    const id = el('td');
+    id.appendChild(el('div', 'key', provision.task));
+    if (provision.run_id) id.appendChild(el('div', 'muted', 'run ' + provision.run_id));
+
+    const status = el('td');
+    status.appendChild(statusBadge(provision.state));
+    if (provision.error) status.appendChild(el('div', 'muted', provision.error));
+    if (provision.warning) status.appendChild(el('div', 'muted', 'checkpoint warning: ' + provision.warning));
+
+    const source = el('td');
+    source.appendChild(el('div', '', provisionSourceLabel(provision.spec)));
+    source.appendChild(el('div', 'muted', 'target ' + provision.target_placement));
+    if (provision.worker_id) source.appendChild(el('div', 'muted', 'worker ' + provision.worker_id));
+
+    const updated = el('td', '', provision.updated_at ? new Date(provision.updated_at).toLocaleString() : '');
+
+    const actions = el('td');
+    if (provision.state === 'failed') {
+      const retry = el('button', 'secondary', 'Retry');
+      retry.type = 'button';
+      retry.addEventListener('click', () => mutateProvision(provision.task, 'retry'));
+      actions.appendChild(retry);
+    }
+    if (provision.state === 'pending') {
+      const cancel = el('button', 'danger', 'Cancel');
+      cancel.type = 'button';
+      cancel.addEventListener('click', () => mutateProvision(provision.task, 'cancel'));
+      actions.appendChild(cancel);
+    }
+    tr.append(id, status, source, updated, actions);
+    rows.appendChild(tr);
+  }
+}
+
+async function mutateProvision(taskID, action) {
+  try {
+    await api('/coder/v1/provisions/' + encodeURIComponent(taskID) + '/' + action, { method: 'POST' });
+    setMessage('provision ' + action + ' accepted', false);
+    await refreshTasks();
   } catch (err) {
     setMessage(err.message);
   }
@@ -1843,15 +1939,28 @@ async function submitIntake(event) {
   const data = new FormData(form);
   const body = {
     repo: String(data.get('repo') || '').trim(),
+    clone_url: String(data.get('clone_url') || '').trim(),
+    placement: String(data.get('placement') || '').trim(),
     prompt: String(data.get('prompt') || ''),
     issue_url: String(data.get('issue_url') || '').trim(),
     model: String(data.get('model') || '').trim(),
     approval_mode: String(data.get('approval_mode') || '').trim(),
   };
+  if (!body.repo) delete body.repo;
+  if (!body.clone_url) delete body.clone_url;
+  if (!body.placement) delete body.placement;
   if (!body.prompt.trim()) delete body.prompt;
   if (!body.issue_url) delete body.issue_url;
   if (!body.model) delete body.model;
   if (!body.approval_mode) delete body.approval_mode;
+  if (!body.placement && body.clone_url) {
+    setMessage('clone intake requires a target execution-domain placement');
+    return;
+  }
+  if (body.placement && Boolean(body.repo) === Boolean(body.clone_url)) {
+    setMessage('remote intake requires exactly one of repository path or clone URL');
+    return;
+  }
   const result = $('intakeResult');
   const submit = form.querySelector('button[type="submit"]');
   // Intake creates durable workspace state before it returns, so there is no
@@ -1864,7 +1973,7 @@ async function submitIntake(event) {
     result.classList.remove('hidden');
     result.textContent = JSON.stringify(out, null, 2);
     form.reset();
-    setMessage('task queued', false);
+    setMessage(out.status === 'pending' ? 'remote intake queued' : 'task queued', false);
     await refreshTasks();
     if (out.task_id) selectTask(out.task_id);
   } catch (err) {

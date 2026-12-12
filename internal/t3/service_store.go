@@ -598,6 +598,10 @@ type ServiceStore struct {
 	// a worker that is legitimately draining after endpoint rotation must still
 	// observe the exact migration row generation embedded in its open store.
 	migrations *ServiceMigrationStore
+	// provisions is the product-owned remote-intake coordination table. It uses
+	// the same connection/scope as migrations because control-plane admission,
+	// worker claiming and cancellation must observe one backend generation.
+	provisions *ServiceProvisionStore
 	db         io.Closer
 }
 
@@ -679,7 +683,12 @@ func openConfiguredServiceStore(ctx context.Context, cfg ServiceStoreConfig, sql
 		_ = backend.closer.Close()
 		return nil, err
 	}
-	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, fingerprint: fingerprint, artifacts: artifacts, migrations: migrations, db: backend.closer}, nil
+	provisions, err := newServiceProvisionStore(openCtx, backend.writer, backend.dialect, serviceSQLScope)
+	if err != nil {
+		_ = backend.closer.Close()
+		return nil, err
+	}
+	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, fingerprint: fingerprint, artifacts: artifacts, migrations: migrations, provisions: provisions, db: backend.closer}, nil
 }
 
 // executionPlacementKey derives the opaque equality token shared by every

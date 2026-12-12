@@ -34,9 +34,11 @@
   <section class="card">
     <h2>Intake</h2>
     <form id="intakeForm">
-      <label>Repository absolute path <input name="repo" placeholder="/absolute/path/to/repo" required></label>
+      <label>Repository absolute path <input name="repo" placeholder="/absolute/path/to/repo"></label>
+      <label>Clone URL <input name="clone_url" placeholder="https://example.com/owner/repo.git or ssh://git@example.com/owner/repo.git"></label>
       <label>Prompt <textarea name="prompt" rows="3" placeholder="Describe the task"></textarea></label>
       <label>Issue URL <input name="issue_url" placeholder="https://github.com/owner/repo/issues/123"></label>
+      <label>Target execution-domain placement <input name="placement" list="placementOptions" placeholder="empty = local intake"></label><datalist id="placementOptions"></datalist>
       <div class="grid-two">
         <label>Model <input name="model" placeholder="service default"></label>
         <label>Approval mode
@@ -56,11 +58,21 @@
 
   <section class="card" id="workerPoolCard">
     <h2>Worker pool</h2>
-    <p class="muted small" id="workerNotice">Operational worker discovery and explicit placement-bound remote assignment across the shared service store. Rows support control of pre-existing scanned remote workspaces; they are not proof of liveness, remote intake support, checkout restore, or a security boundary; fixed review artifacts may be replicated through the shared service store.</p>
+    <p class="muted small" id="workerNotice">Operational worker discovery and explicit placement-bound remote assignment across the shared service store. Rows support control of scanned or provisioned remote workspaces; they are not proof of liveness, checkout restore support, or a security boundary; fixed review artifacts may be replicated through the shared service store.</p>
     <div id="workerDiagnostics"></div>
     <table>
       <thead><tr><th>Worker</th><th>State</th><th>Execution domains</th><th>Workspace capabilities</th><th>Heartbeat</th></tr></thead>
       <tbody id="workerRows"></tbody>
+    </table>
+  </section>
+
+  <section class="card" id="provisionCard">
+    <h2>Remote intake</h2>
+    <p class="muted small">Durable provisioning requests claimed by the target worker domain. Pending rows may be cancelled before a claim; failed rows require explicit retry. Claimed work is not falsely cancellable because clone, workspace materialization, or first-input admission may already be in progress.</p>
+    <div id="provisionDiagnostics"></div>
+    <table>
+      <thead><tr><th>Task</th><th>State</th><th>Source / target</th><th>Updated</th><th>Actions</th></tr></thead>
+      <tbody id="provisionRows"></tbody>
     </table>
   </section>
 
