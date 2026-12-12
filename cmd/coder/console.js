@@ -971,9 +971,10 @@ function renderAssignmentControls(detail) {
   const migrationMeta = $('migrationMeta');
   const migrationHint = $('migrationHint');
   const migrationRetry = $('migrationRetryButton');
+  const migrationUnlock = $('migrationUnlockButton');
   const migrationCancel = $('migrationCancelButton');
   const migration = detail && detail.migration;
-  const migrationActive = !!migration && migration.state !== 'completed' && migration.state !== 'failed' && migration.state !== 'cancelled';
+  const migrationActive = !!migration && migration.state !== 'completed' && migration.state !== 'failed' && migration.state !== 'unlock_failed' && migration.state !== 'cancelled';
   const migrationUnresolved = !!migration && migration.state !== 'completed' && migration.state !== 'cancelled';
   if (!detail) {
     meta.textContent = '';
@@ -984,7 +985,7 @@ function renderAssignmentControls(detail) {
     input.dataset.taskId = '';
     sourceInput.value = '';
     sourceInput.dataset.taskId = '';
-    migrate.disabled = reinstate.disabled = revoke.disabled = migrationRetry.disabled = migrationCancel.disabled = true;
+    migrate.disabled = reinstate.disabled = revoke.disabled = migrationRetry.disabled = migrationUnlock.disabled = migrationCancel.disabled = true;
     return;
   }
   if (input.dataset.taskId !== detail.task_id) {
@@ -1014,8 +1015,14 @@ function renderAssignmentControls(detail) {
     if (migration.target_safety_checkpoint) pieces.push('target safety ' + migration.target_safety_checkpoint);
     if (migration.error) pieces.push('error: ' + migration.error);
     migrationMeta.textContent = pieces.join(' · ');
-    if (migration.state === 'failed') {
-      migrationHint.textContent = 'Migration failed and still owns routing recovery; retry it or use the recorded target safety checkpoint before starting another lifecycle operation.';
+    if (migration.state === 'failed' && migration.target_safety_checkpoint) {
+      migrationHint.textContent = 'Import failed after the target safety checkpoint was recorded. Retry the immutable import, or rollback the target to that checkpoint and unlock routing back to the source.';
+    } else if (migration.state === 'failed') {
+      migrationHint.textContent = 'Migration failed before target mutation could begin; retry it or cancel it before starting another lifecycle operation.';
+    } else if (migration.state === 'unlock_failed') {
+      migrationHint.textContent = 'Target rollback/unlock failed. Inspect the error and fix the target-side obstacle, then retry rollback + unlock; retrying migration instead abandons rollback and reapplies the immutable import package.';
+    } else if (migration.state === 'unlock' || migration.state === 'unlocking') {
+      migrationHint.textContent = 'The target worker is restoring the pre-import checkpoint and workspace metadata; routing remains frozen until cancellation reconciliation finishes.';
     } else {
       migrationHint.textContent = migrationActive ? 'Checkout migration owns routing until it completes or is cancelled; import begins only after the exported checkpoint package reaches the target.' : 'Migration reached a terminal state.';
     }
@@ -1023,8 +1030,9 @@ function renderAssignmentControls(detail) {
     migrationMeta.textContent = 'No checkout migration row.';
     migrationHint.textContent = 'Migration freezes new input, drains admitted work, then transports checkpoint and review artifacts explicitly.';
   }
-  migrationRetry.disabled = state.mutatingAssignment || !migration || migration.state !== 'failed';
-  migrationCancel.disabled = state.mutatingAssignment || !migration || migration.state === 'completed' || migration.state === 'cancelled' || migration.state === 'exporting' || migration.state === 'importing' || migration.state === 'imported' || migration.state === 'cancelling' || (migration.state === 'failed' && !!migration.target_safety_checkpoint);
+  migrationRetry.disabled = state.mutatingAssignment || !migration || (migration.state !== 'failed' && migration.state !== 'unlock' && migration.state !== 'unlock_failed');
+  migrationUnlock.disabled = state.mutatingAssignment || !migration || !migration.target_safety_checkpoint || (migration.state !== 'failed' && migration.state !== 'unlock_failed');
+  migrationCancel.disabled = state.mutatingAssignment || !migration || migration.state === 'completed' || migration.state === 'cancelled' || migration.state === 'exporting' || migration.state === 'importing' || migration.state === 'imported' || migration.state === 'unlock' || migration.state === 'unlocking' || migration.state === 'unlock_failed' || migration.state === 'cancelling' || !!migration.target_safety_checkpoint;
   migrate.disabled = state.mutatingAssignment || retired || migrationUnresolved;
   reinstate.disabled = state.mutatingAssignment || !retired || migrationUnresolved;
   revoke.disabled = state.mutatingAssignment || retired || migrationUnresolved;
@@ -1036,6 +1044,7 @@ async function mutateMigration(action) {
   const detail = state.selectedDetail;
   if (!detail || state.mutatingAssignment) return;
   if (action === 'cancel' && !confirm('Cancel checkout migration for ' + detail.task_id + ' while no worker owns a package step?')) return;
+  if (action === 'unlock' && !confirm('Rollback the target checkout and workspace metadata for ' + detail.task_id + ' to the recorded pre-import safety checkpoint, then release routing back to the source?')) return;
   state.mutatingAssignment = true;
   renderAssignmentControls(detail);
   try {
@@ -2174,6 +2183,7 @@ function install() {
   $('assignmentReinstateButton').addEventListener('click', () => mutateAssignment('reinstate'));
   $('assignmentRevokeButton').addEventListener('click', () => mutateAssignment('revoke'));
   $('migrationRetryButton').addEventListener('click', () => mutateMigration('retry'));
+  $('migrationUnlockButton').addEventListener('click', () => mutateMigration('unlock'));
   $('migrationCancelButton').addEventListener('click', () => mutateMigration('cancel'));
   $('loadPatchButton').addEventListener('click', () => loadArtifact('patch.diff'));
   $('loadPatchMetaButton').addEventListener('click', () => loadArtifact('patch.json'));

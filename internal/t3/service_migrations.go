@@ -17,16 +17,25 @@ const (
 	// They deliberately complement rather than replace the framework routing
 	// hold: the queue assignment only freezes admission, while these rows tell
 	// workers which checkout-package step is currently safe to perform.
-	ServiceMigrationHold       = "hold"
-	ServiceMigrationExport     = "export"
-	ServiceMigrationExporting  = "exporting"
-	ServiceMigrationExported   = "exported"
-	ServiceMigrationImporting  = "importing"
-	ServiceMigrationImported   = "imported"
-	ServiceMigrationCancelling = "cancelling"
-	ServiceMigrationCompleted  = "completed"
-	ServiceMigrationFailed     = "failed"
-	ServiceMigrationCancelled  = "cancelled"
+	ServiceMigrationHold      = "hold"
+	ServiceMigrationExport    = "export"
+	ServiceMigrationExporting = "exporting"
+	ServiceMigrationExported  = "exported"
+	ServiceMigrationImporting = "importing"
+	ServiceMigrationImported  = "imported"
+	// Unlock states are the explicit recovery branch after a destructive import
+	// failure. They are separate from retry because the two operations make
+	// opposite irreversible choices: retry reapplies the migration package,
+	// while unlock rolls the target back to the first pre-import safety
+	// checkpoint and then reuses the ordinary cancellation handshake to restore
+	// routing authority to the source.
+	ServiceMigrationUnlock       = "unlock"
+	ServiceMigrationUnlocking    = "unlocking"
+	ServiceMigrationUnlockFailed = "unlock_failed"
+	ServiceMigrationCancelling   = "cancelling"
+	ServiceMigrationCompleted    = "completed"
+	ServiceMigrationFailed       = "failed"
+	ServiceMigrationCancelled    = "cancelled"
 )
 
 var (
@@ -157,8 +166,9 @@ func validateServiceMigrationTask(task string) error {
 func validateServiceMigrationState(state string) error {
 	switch state {
 	case ServiceMigrationHold, ServiceMigrationExport, ServiceMigrationExporting, ServiceMigrationExported,
-		ServiceMigrationImporting, ServiceMigrationImported, ServiceMigrationCancelling,
-		ServiceMigrationCompleted, ServiceMigrationFailed, ServiceMigrationCancelled:
+		ServiceMigrationImporting, ServiceMigrationImported,
+		ServiceMigrationUnlock, ServiceMigrationUnlocking, ServiceMigrationUnlockFailed,
+		ServiceMigrationCancelling, ServiceMigrationCompleted, ServiceMigrationFailed, ServiceMigrationCancelled:
 		return nil
 	default:
 		return fmt.Errorf("service migration state %q is invalid", state)
@@ -478,15 +488,18 @@ func (s *ServiceMigrationStore) Claim(ctx context.Context, task, expectedState, 
 	if expectedRevision <= 0 {
 		return ServiceMigration{}, false, errors.New("service migration claim requires the scanned row revision")
 	}
-	if expectedState != ServiceMigrationExport && expectedState != ServiceMigrationExported {
-		return ServiceMigration{}, false, errors.New("service migration can only claim export or import work")
+	if expectedState != ServiceMigrationExport && expectedState != ServiceMigrationExported && expectedState != ServiceMigrationUnlock {
+		return ServiceMigration{}, false, errors.New("service migration can only claim export, import, or unlock work")
 	}
 	if err := validateServiceMigrationKey("worker", worker); err != nil {
 		return ServiceMigration{}, false, err
 	}
 	next := ServiceMigrationExporting
-	if expectedState == ServiceMigrationExported {
+	switch expectedState {
+	case ServiceMigrationExported:
 		next = ServiceMigrationImporting
+	case ServiceMigrationUnlock:
+		next = ServiceMigrationUnlocking
 	}
 	m, err := s.transitionOwnedRevision(ctx, task, "", expectedRevision, "migration_state='"+next+"',worker_id=?", "migration step is no longer available", []any{worker}, expectedState)
 	if errors.Is(err, ErrServiceMigrationConflict) {
@@ -508,7 +521,7 @@ func (s *ServiceMigrationStore) Claim(ctx context.Context, task, expectedState, 
 // live worker from being raced by a duplicate scanner while preserving exact
 // ownership fencing if the process actually stops renewing.
 func (s *ServiceMigrationStore) RenewClaim(ctx context.Context, task, worker, state string) error {
-	if state != ServiceMigrationExporting && state != ServiceMigrationImporting {
+	if state != ServiceMigrationExporting && state != ServiceMigrationImporting && state != ServiceMigrationUnlocking {
 		return errors.New("service migration renewal requires a claimed working state")
 	}
 	if err := validateServiceMigrationKey("worker", worker); err != nil {
@@ -585,17 +598,75 @@ func (s *ServiceMigrationStore) MarkFailed(ctx context.Context, task, worker str
 	return s.transitionOwned(ctx, task, worker, "migration_state='failed',migration_error=?", "migration is no longer in a failure-reportable step", []any{text}, ServiceMigrationExporting, ServiceMigrationImporting)
 }
 
+// RequestUnlock turns a post-mutation import failure into an explicit target
+// rollback branch. The safety checkpoint is the durable proof that import had
+// a pre-mutation target state worth returning to; without it cancellation is
+// already legal and unlock would be meaningless. The original import error is
+// deliberately preserved while the branch waits/runs so operators can still
+// see why recovery was needed. A failed unlock can be requested again through
+// the same idempotent edge after the operator fixes the local obstacle.
+func (s *ServiceMigrationStore) RequestUnlock(ctx context.Context, task string) (ServiceMigration, error) {
+	current, err := s.Get(ctx, task)
+	if err != nil {
+		return ServiceMigration{}, err
+	}
+	switch current.State {
+	case ServiceMigrationUnlock, ServiceMigrationUnlocking:
+		return current, nil
+	case ServiceMigrationFailed, ServiceMigrationUnlockFailed:
+		if current.ArtifactName == "" || current.CheckpointID == "" || current.TargetSafetyCheckpoint == "" {
+			return current, fmt.Errorf("%w: migration unlock requires the exported package checkpoint and pre-import target safety checkpoint", ErrServiceMigrationConflict)
+		}
+		return s.transition(ctx, task, "migration_state='unlock',worker_id=''", "migration is not waiting for unlock recovery", nil, current.State)
+	default:
+		return current, fmt.Errorf("%w: only a failed post-mutation import or failed unlock can be unlocked", ErrServiceMigrationConflict)
+	}
+}
+
+// CompleteUnlock means the target worker has restored both the checkout and
+// its pre-import workspace metadata. Entering the ordinary cancelling state
+// reuses the existing control-plane handshake that aborts the framework hold,
+// removes package bytes and marks the migration cancelled; duplicating that
+// routing logic here would create a second cancellation protocol.
+func (s *ServiceMigrationStore) CompleteUnlock(ctx context.Context, task, worker string) (ServiceMigration, error) {
+	if err := validateServiceMigrationKey("worker", worker); err != nil {
+		return ServiceMigration{}, err
+	}
+	return s.transitionOwned(ctx, task, worker, "migration_state='cancelling',worker_id='',migration_error=''", "unlock was failed or completed by another transition", nil, ServiceMigrationUnlocking)
+}
+
+// MarkUnlockFailed is distinct from MarkFailed because the recovery branches
+// are not interchangeable: retrying import after the operator chose unlock
+// would apply exactly the destructive package the operator asked to discard.
+func (s *ServiceMigrationStore) MarkUnlockFailed(ctx context.Context, task, worker string, cause error) (ServiceMigration, error) {
+	if err := validateServiceMigrationKey("worker", worker); err != nil {
+		return ServiceMigration{}, err
+	}
+	text := truncateServiceMigrationError(cause)
+	return s.transitionOwned(ctx, task, worker, "migration_state='unlock_failed',migration_error=?", "migration is no longer in an unlock step", []any{text}, ServiceMigrationUnlocking)
+}
+
 // Retry requeues a failed migration at the last step whose inputs are still
 // well-defined. Export failures start a fresh package generation; failures
 // after export completion resume target import with the already committed
 // immutable package so retry cannot silently change the bytes being applied.
+// Retry is also the deliberate escape from an unlock branch before that branch
+// commits: import is already specified as re-enterable over a partially
+// restored target, while the first pre-import safety/metadata evidence remains
+// intact for any future recovery decision.
 func (s *ServiceMigrationStore) Retry(ctx context.Context, task string) (ServiceMigration, error) {
 	current, err := s.Get(ctx, task)
 	if err != nil {
 		return ServiceMigration{}, err
 	}
+	if current.State == ServiceMigrationUnlock || current.State == ServiceMigrationUnlockFailed {
+		if current.ArtifactName == "" || current.CheckpointID == "" || current.TargetSafetyCheckpoint == "" {
+			return current, fmt.Errorf("%w: migration unlock recovery metadata is incomplete", ErrServiceMigrationConflict)
+		}
+		return s.transition(ctx, task, "migration_state='exported',worker_id='',migration_error=''", "migration unlock recovery is no longer retryable", nil, current.State)
+	}
 	if current.State != ServiceMigrationFailed {
-		return current, fmt.Errorf("%w: only a failed migration can be retried", ErrServiceMigrationConflict)
+		return current, fmt.Errorf("%w: only a failed migration or unlock recovery branch can be retried", ErrServiceMigrationConflict)
 	}
 	// Export failure and import failure need different retries. A missing
 	// artifact/checkpoint pair means export never committed its immutable
@@ -680,7 +751,7 @@ func (s *ServiceMigrationStore) RequeueStaleClaims(ctx context.Context, before t
 		return errors.New("service migration store is closed")
 	}
 	cutoff := before.UnixMilli()
-	for _, pair := range [][2]string{{ServiceMigrationExporting, ServiceMigrationExport}, {ServiceMigrationImporting, ServiceMigrationExported}} {
+	for _, pair := range [][2]string{{ServiceMigrationExporting, ServiceMigrationExport}, {ServiceMigrationImporting, ServiceMigrationExported}, {ServiceMigrationUnlocking, ServiceMigrationUnlock}} {
 		update := "UPDATE coder_service_migrations SET migration_state=?,worker_id='',revision=revision+1,updated_ms=? WHERE " + s.store.eq("scope") + " AND migration_state=? AND updated_ms<?"
 		args := append([]any{pair[1], time.Now().UnixMilli()}, s.store.eqArgs(s.store.scope)...)
 		args = append(args, pair[0], cutoff)
@@ -777,6 +848,30 @@ func (s *ServiceStore) FailServiceMigration(ctx context.Context, task, worker st
 		return ServiceMigration{}, err
 	}
 	return store.MarkFailed(ctx, task, worker, cause)
+}
+
+func (s *ServiceStore) RequestServiceMigrationUnlock(ctx context.Context, task string) (ServiceMigration, error) {
+	store, err := s.serviceMigrations()
+	if err != nil {
+		return ServiceMigration{}, err
+	}
+	return store.RequestUnlock(ctx, task)
+}
+
+func (s *ServiceStore) CompleteServiceMigrationUnlock(ctx context.Context, task, worker string) (ServiceMigration, error) {
+	store, err := s.serviceMigrations()
+	if err != nil {
+		return ServiceMigration{}, err
+	}
+	return store.CompleteUnlock(ctx, task, worker)
+}
+
+func (s *ServiceStore) FailServiceMigrationUnlock(ctx context.Context, task, worker string, cause error) (ServiceMigration, error) {
+	store, err := s.serviceMigrations()
+	if err != nil {
+		return ServiceMigration{}, err
+	}
+	return store.MarkUnlockFailed(ctx, task, worker, cause)
 }
 
 func (s *ServiceStore) RetryServiceMigration(ctx context.Context, task string) (ServiceMigration, error) {

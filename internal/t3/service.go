@@ -277,6 +277,18 @@ type Service struct {
 	closed      bool
 }
 
+// ThreadStore exposes the service-owned shared conversation log for internal
+// product preflights that must inspect exactly the backend already injected
+// into this process. It is not a mutation facade: callers receive the same
+// read/scan capabilities as the service, while ownership and execution remain
+// governed by the agent/durable layer.
+func (s *Service) ThreadStore() log.Store {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	return s.store.Threads
+}
+
 // ErrServiceWorkspaceExists reports a duplicate public workspace agent name.
 // Scan-based registration treats it as a benign already-registered result,
 // while duplicate startup configuration remains an error.

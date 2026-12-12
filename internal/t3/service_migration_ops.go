@@ -556,6 +556,20 @@ func (s *Service) CancelServiceMigration(ctx context.Context, task string) (Serv
 	return migration, err
 }
 
+// RequestServiceMigrationUnlock is the operator decision edge that abandons a
+// failed destructive import without guessing how much of it ran. The actual
+// rollback is deliberately performed by the target worker after it claims the
+// durable row; the control plane only records that irreversible branch choice.
+func (s *Service) RequestServiceMigrationUnlock(ctx context.Context, task string) (ServiceMigration, error) {
+	s.migrationLifecycleMu.Lock()
+	defer s.migrationLifecycleMu.Unlock()
+	migration, err := s.store.RequestServiceMigrationUnlock(ctx, task)
+	if err == nil {
+		s.registry.UnregisterRemote(task)
+	}
+	return migration, err
+}
+
 func (s *Service) startMigrationReconciliation() {
 	if s == nil || s.store == nil {
 		return
@@ -612,8 +626,16 @@ func (s *Service) CompleteServiceMigrationImport(ctx context.Context, task, work
 	return s.store.CompleteServiceMigrationImport(ctx, task, worker, targetSafetyCheckpoint)
 }
 
+func (s *Service) CompleteServiceMigrationUnlock(ctx context.Context, task, worker string) (ServiceMigration, error) {
+	return s.store.CompleteServiceMigrationUnlock(ctx, task, worker)
+}
+
 func (s *Service) FailServiceMigration(ctx context.Context, task, worker string, cause error) (ServiceMigration, error) {
 	return s.store.FailServiceMigration(ctx, task, worker, cause)
+}
+
+func (s *Service) FailServiceMigrationUnlock(ctx context.Context, task, worker string, cause error) (ServiceMigration, error) {
+	return s.store.FailServiceMigrationUnlock(ctx, task, worker, cause)
 }
 
 // ServicePlacementDecommissioned exposes the permanent execution-domain

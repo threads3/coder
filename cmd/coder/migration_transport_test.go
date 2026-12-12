@@ -777,3 +777,330 @@ func TestMigrationPackageToleratesPrunedPublicationObject(t *testing.T) {
 		t.Fatalf("migration package with pruned publication object: %v", err)
 	}
 }
+
+// TestServiceMigrationUnlockEndToEnd forces a deterministic post-mutation
+// import failure, then exercises the operator recovery branch through the same
+// SQL compare-and-swap path used by distributed workers. The oversized target
+// restore history is deliberate: merge validation happens after Undo and after
+// mutable workspace metadata has been written, so the test proves unlock
+// restores both halves rather than merely removing the migration row.
+func TestServiceMigrationUnlockEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	sourceRepo := filepath.Join(root, "source-repo")
+	if err := os.Mkdir(sourceRepo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, sourceRepo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(sourceRepo, "sample.txt"), []byte("original\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, sourceRepo, "add", "sample.txt")
+	migrationTestGit(t, sourceRepo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+	sourceState := filepath.Join(root, "source-state")
+	targetState := filepath.Join(root, "target-state")
+	sourceWorkspace, err := workspace.Prepare(ctx, sourceRepo, sourceState, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceWorkspace.Thread = t3.ServiceThreadID(sourceWorkspace.ID)
+	sourceWorkspace.SessionBackend = workspace.SessionBackendSharedSQL
+	sourceWorkspace.SessionStoreBackend = t3.ServiceStoreBackendSQLite
+	sourceWorkspace.Model = "test-model"
+	sourceWorkspace.ApprovalMode = "auto"
+	if err := sourceWorkspace.Save(sourceState); err != nil {
+		t.Fatal(err)
+	}
+
+	targetRepo := filepath.Join(root, "target-repo")
+	migrationTestGit(t, root, "clone", "-q", sourceRepo, targetRepo)
+	targetPath := filepath.Join(targetState, "tasks", sourceWorkspace.ID, "worktree")
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, targetRepo, "worktree", "add", "--detach", targetPath, sourceWorkspace.Base)
+	targetWorkspace := sourceWorkspace
+	targetWorkspace.Repository = targetRepo
+	targetWorkspace.Path = targetPath
+	targetWorkspace.GitCommonDir = migrationTestGit(t, targetPath, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	targetWorkspace.Checkpoint = "bbbbbbbbbbbbbbbbbbbbbbbb"
+	targetWorkspace.Thread = sourceWorkspace.Thread + "-stale"
+	targetWorkspace.ApprovalMode = "plan"
+	if err := targetWorkspace.Save(targetState); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceWorkspace.Path, "sample.txt"), []byte("migrated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceWorkspace.Path, "untracked.txt"), []byte("carried\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetPath, "sample.txt"), []byte("target-local-divergence\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(root, "service.db")
+	openStore := func(identity string) *t3.ServiceStore {
+		t.Helper()
+		identityDir := filepath.Join(root, identity)
+		if err := os.MkdirAll(identityDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		store, err := t3.OpenServiceStoreWithPlacementIdentity(dbPath, identityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	newService := func(store *t3.ServiceStore, disableWorkers bool) *t3.Service {
+		t.Helper()
+		cfg := t3.ServiceConfig{Store: store, DisableWorkers: disableWorkers, Token: "test-token", WorkerHeartbeatInterval: 20 * time.Millisecond}
+		if !disableWorkers {
+			cfg.Workers = 1
+		}
+		service, err := t3.NewService(cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = service.Close() })
+		return service
+	}
+	sourceStore := openStore("unlock-source-identity")
+	sourceService := newService(sourceStore, false)
+	if _, err := t3.EnsureStoreWorkerAssignment(ctx, sourceStore, sourceWorkspace.ID, sourceService.ExecutionPlacement()); err != nil {
+		t.Fatal(err)
+	}
+	targetService := newService(openStore("unlock-target-identity"), false)
+	controlService := newService(openStore("unlock-control-identity"), true)
+	for _, registration := range []struct {
+		service *t3.Service
+		state   string
+	}{
+		{sourceService, sourceState},
+		{targetService, targetState},
+	} {
+		registered, err := serviceWorkspaceFor(ctx, registration.state, sourceWorkspace.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registered.Config.ExpectedServiceStoreFingerprint = ""
+		if err := registration.service.RegisterWorkspace(registered); err != nil {
+			t.Fatal(err)
+		}
+		registration.service.NoteWorkspaceScan([]string{sourceWorkspace.ID})
+	}
+	waitForMigrationCondition(t, "unlock test source and target heartbeats", func() bool {
+		entries, err := controlService.WorkerDirectory(ctx)
+		if err != nil {
+			return false
+		}
+		seen := map[string]bool{}
+		for _, entry := range entries {
+			for _, capability := range entry.Agents {
+				if capability.Name == sourceWorkspace.ID {
+					seen[capability.Placement] = true
+				}
+			}
+		}
+		return seen[sourceService.ExecutionPlacement()] && seen[targetService.ExecutionPlacement()]
+	})
+
+	if _, err := controlService.StartServiceCheckoutMigration(ctx, sourceWorkspace.ID, targetService.ExecutionPlacement(), sourceService.ExecutionPlacement()); err != nil {
+		t.Fatalf("start migration: %v", err)
+	}
+	// The target audit is made unmergeable before import begins. That fault is
+	// discovered only after the destructive checkpoint application and workspace
+	// metadata update, which is exactly the ambiguous partial state unlock must
+	// be able to reverse without operator shell access to the target worker.
+	targetTaskDir := filepath.Join(targetState, "tasks", sourceWorkspace.ID)
+	if err := os.WriteFile(filepath.Join(targetTaskDir, "restore-history.jsonl"), bytes.Repeat([]byte("x"), 16<<20+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	var migration t3.ServiceMigration
+	for {
+		if err := controlService.ReconcileServiceMigrations(ctx); err != nil {
+			t.Fatalf("reconcile migration before failure: %v", err)
+		}
+		if err := processServiceMigrations(ctx, sourceState, sourceService); err != nil {
+			t.Fatalf("process source migration: %v", err)
+		}
+		targetErr := processServiceMigrations(ctx, targetState, targetService)
+		if targetErr != nil && !strings.Contains(targetErr.Error(), "restore history") {
+			t.Fatalf("process target migration: %v", targetErr)
+		}
+		var err error
+		migration, err = controlService.ServiceMigration(ctx, sourceWorkspace.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if migration.State == t3.ServiceMigrationFailed && migration.TargetSafetyCheckpoint != "" {
+			break
+		}
+		if migration.State == t3.ServiceMigrationCompleted || migration.State == t3.ServiceMigrationCancelled {
+			t.Fatalf("migration unexpectedly reached %q", migration.State)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("migration did not reach failed post-mutation state; last row %+v", migration)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if content, err := os.ReadFile(filepath.Join(targetPath, "sample.txt")); err != nil || string(content) != "migrated\n" {
+		t.Fatalf("test fault did not produce a partially migrated target checkout: %q, %v", content, err)
+	}
+	mutatedMetadata, err := workspace.Open(ctx, targetState, sourceWorkspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mutatedMetadata.Thread != sourceWorkspace.Thread || mutatedMetadata.ApprovalMode != sourceWorkspace.ApprovalMode {
+		t.Fatalf("test fault did not mutate target workspace metadata: %+v", mutatedMetadata)
+	}
+	backupName := migrationTargetWorkspaceBackupName(migration.CheckpointID)
+	backupPath := filepath.Join(targetTaskDir, backupName)
+	if info, err := os.Stat(backupPath); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("pre-import workspace metadata backup missing: %v", err)
+	}
+	backupBeforeRetry, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstSafety := migration.TargetSafetyCheckpoint
+
+	// Force one deterministic retry through the same fault before choosing
+	// unlock. This pins the central recovery invariant end to end: retry may
+	// reapply the immutable package, but it must neither replace the first
+	// pre-import safety checkpoint nor overwrite the first metadata backup with
+	// bytes from the already-partially-migrated target.
+	if _, err := controlService.RetryServiceMigration(ctx, sourceWorkspace.ID); err != nil {
+		t.Fatalf("retry failed migration before unlock: %v", err)
+	}
+	deadline = time.Now().Add(15 * time.Second)
+	for {
+		targetErr := processServiceMigrations(ctx, targetState, targetService)
+		if targetErr != nil && !strings.Contains(targetErr.Error(), "restore history") {
+			t.Fatalf("process retried target migration: %v", targetErr)
+		}
+		var err error
+		migration, err = controlService.ServiceMigration(ctx, sourceWorkspace.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if migration.State == t3.ServiceMigrationFailed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("retried migration did not fail again; last row %+v", migration)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if migration.TargetSafetyCheckpoint != firstSafety {
+		t.Fatalf("retry replaced first target safety checkpoint %q with %q", firstSafety, migration.TargetSafetyCheckpoint)
+	}
+	backupAfterRetry, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(backupAfterRetry, backupBeforeRetry) {
+		t.Fatalf("retry replaced pre-import workspace metadata backup")
+	}
+
+	if _, err := controlService.RequestServiceMigrationUnlock(ctx, sourceWorkspace.ID); err != nil {
+		t.Fatalf("request migration unlock: %v", err)
+	}
+	deadline = time.Now().Add(15 * time.Second)
+	for {
+		if err := controlService.ReconcileServiceMigrations(ctx); err != nil {
+			t.Fatalf("reconcile unlock: %v", err)
+		}
+		if err := processServiceMigrations(ctx, targetState, targetService); err != nil {
+			t.Fatalf("process target unlock: %v", err)
+		}
+		var err error
+		migration, err = controlService.ServiceMigration(ctx, sourceWorkspace.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if migration.State == t3.ServiceMigrationCancelled {
+			break
+		}
+		if migration.State == t3.ServiceMigrationUnlockFailed || migration.State == t3.ServiceMigrationFailed {
+			t.Fatalf("unlock reached failure state %q: %s", migration.State, migration.Error)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("migration unlock did not cancel; last row %+v", migration)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if content, err := os.ReadFile(filepath.Join(targetPath, "sample.txt")); err != nil || string(content) != "target-local-divergence\n" {
+		t.Fatalf("unlock did not restore pre-import target bytes: %q, %v", content, err)
+	}
+	if _, err := os.Lstat(filepath.Join(targetPath, "untracked.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unlock left migrated untracked file behind: %v", err)
+	}
+	restoredMetadata, err := workspace.Open(ctx, targetState, sourceWorkspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restoredMetadata.Thread != targetWorkspace.Thread || restoredMetadata.ApprovalMode != targetWorkspace.ApprovalMode || restoredMetadata.Checkpoint != targetWorkspace.Checkpoint {
+		t.Fatalf("unlock did not restore pre-import mutable workspace metadata: %+v", restoredMetadata)
+	}
+	assignment, err := t3.ReadStoreWorkerAssignment(ctx, sourceStore, sourceWorkspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assignment.State != t3.ServiceWorkerAssignmentActive || assignment.Placement != sourceService.ExecutionPlacement() {
+		t.Fatalf("unlock did not release routing to source: %+v", assignment)
+	}
+	// The intentionally oversized pre-existing target audit remains target-local
+	// evidence and must not be rewritten merely because it made import fail. The
+	// unlock record is therefore asserted in the appended tail rather than through
+	// ReadRestoreAudit, whose bounded console parser correctly rejects this corrupt
+	// pre-existing file as a whole.
+	auditRaw, err := os.ReadFile(filepath.Join(targetTaskDir, "restore-history.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditTail := auditRaw
+	if len(auditTail) > 1<<20 {
+		auditTail = auditTail[len(auditTail)-(1<<20):]
+	}
+	if !bytes.Contains(auditTail, []byte(`"status":"migration-unlocked"`)) || !bytes.Contains(auditTail, []byte(`"checkpoint":"`+migration.TargetSafetyCheckpoint+`"`)) {
+		t.Fatalf("unlock missing append-only restore audit tail")
+	}
+}
+
+// TestMigrationTargetWorkspaceBackupOnce isolates the no-replace invariant
+// that makes retry safe: whichever complete first backup won publication is
+// the only metadata unlock may use, even if a later attempt has already begun
+// rewriting the live task record.
+func TestMigrationTargetWorkspaceBackupOncePreservesFirstBytes(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	checkpoint := "0123456789abcdef01234567"
+	name := migrationTargetWorkspaceBackupName(checkpoint)
+	first := []byte(`{"id":"task","checkpoint":"first"}`)
+	second := []byte(`{"id":"task","checkpoint":"migrated"}`)
+	if err := writeMigrationTargetWorkspaceBackupOnce(root, checkpoint, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMigrationTargetWorkspaceBackupOnce(root, checkpoint, second); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := root.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(raw, first) {
+		t.Fatalf("retry replaced first target metadata backup: %s", raw)
+	}
+	if info, err := root.Lstat(name); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("target metadata backup mode: %v %v", info, err)
+	}
+}

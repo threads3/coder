@@ -2560,6 +2560,71 @@ func TestServiceControlArtifactSurvivesControlPlaneRestartWithoutHeartbeat(t *te
 	}
 }
 
+func TestServiceControlMigrationUnlockAPI(t *testing.T) {
+	state := t.TempDir()
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "control-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	control := serviceControl{state: state, service: service}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+
+	ctx := t.Context()
+	if _, err := store.StartServiceMigration(ctx, "task-unlock-api", "source", "target"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ActivateServiceMigration(ctx, "task-unlock-api"); err != nil {
+		t.Fatal(err)
+	}
+	migration, err := store.ServiceMigration(ctx, "task-unlock-api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimServiceMigration(ctx, "task-unlock-api", t3.ServiceMigrationExport, "source-worker", migration.Revision); err != nil || !ok {
+		t.Fatalf("claim export %v %v", ok, err)
+	}
+	if _, err := store.CompleteServiceMigrationExport(ctx, "task-unlock-api", "source-worker", "package", "0123456789abcdef01234567"); err != nil {
+		t.Fatal(err)
+	}
+	migration, err = store.ServiceMigration(ctx, "task-unlock-api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimServiceMigration(ctx, "task-unlock-api", t3.ServiceMigrationExported, "target-worker", migration.Revision); err != nil || !ok {
+		t.Fatalf("claim import %v %v", ok, err)
+	}
+	if _, err := store.RecordServiceMigrationImportSafety(ctx, "task-unlock-api", "target-worker", "fedcba9876543210fedcba98"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.FailServiceMigration(ctx, "task-unlock-api", "target-worker", errors.New("post-mutation import failure")); err != nil {
+		t.Fatal(err)
+	}
+
+	code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/task-unlock-api/migration/cancel", "control-token", nil)
+	if code != http.StatusConflict {
+		t.Fatalf("post-mutation cancel through API %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/task-unlock-api/migration/unlock", "control-token", nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("unlock through API %d: %s", code, body)
+	}
+	var response struct {
+		Migration t3.ServiceMigration `json:"migration"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Migration.State != t3.ServiceMigrationUnlock || response.Migration.TargetSafetyCheckpoint == "" {
+		t.Fatalf("unlock API migration %+v", response.Migration)
+	}
+}
+
 func TestServiceControlPlacementDecommissionAPI(t *testing.T) {
 	state := t.TempDir()
 	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
