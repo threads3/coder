@@ -118,7 +118,13 @@ func materializeProvisionClone(ctx context.Context, state, task, source string) 
 		return "", err
 	}
 	if workspace.IsGitWorktree(ctx, path) {
-		return path, nil
+		if _, err := workspace.RepositoryHead(ctx, path); err == nil {
+			return path, nil
+		}
+		// An empty upstream clone is a Git worktree but not a usable coder base:
+		// it has no immutable starting commit for the task worktree. The cache is
+		// provision-owned, so reset and clone again instead of pinning that unborn
+		// state forever after the upstream gains its first commit.
 	}
 	cacheDir := filepath.Dir(path)
 	// TaskDir validates the canonical state root but not this sibling cache,

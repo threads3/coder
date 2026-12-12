@@ -295,6 +295,23 @@ func resolvePath(path string) (string, error) {
 	return filepath.Join(resolved, filepath.Base(path)), nil
 }
 
+// RepositoryHead resolves the starting commit of a non-bare worktree. Clone
+// provisioning treats this as part of materialization completeness: an empty
+// upstream still produces a valid Git worktree, but it cannot anchor a coder
+// task and must not be reused as if it were a completed source clone.
+func RepositoryHead(ctx context.Context, path string) (string, error) {
+	root, err := RepositoryRoot(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	head, err := git(ctx, root, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("resolve starting commit: %w", err)
+	}
+	return head, nil
+}
+
+// RemoveWorktreeRegistration removes one exact registered worktree when its
 // RemoveWorktreeRegistration removes one exact registered worktree when its
 // parent lifecycle has already proved the checkout is disposable. Provisioning
 // needs this before deleting an unpublished partial task: RemoveAll alone

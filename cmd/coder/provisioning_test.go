@@ -409,3 +409,56 @@ func TestRemoteProvisionRetryRemovesStaleWorktreeRegistration(t *testing.T) {
 		t.Fatalf("stale worktree recovery provision = %+v", completed)
 	}
 }
+
+// TestRemoteProvisionRetryRefreshesEmptyClone reproduces the empty-upstream
+// recovery case: cloning an unborn repository is a valid Git worktree but not a
+// usable coder base. Retry must not treat Git-root validity alone as a complete
+// materialization proof, or the worker-managed cache would pin the empty result
+// even after the upstream repository gains its first commit.
+func TestRemoteProvisionRetryRefreshesEmptyClone(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	ctx := context.Background()
+	root := t.TempDir()
+	origin := filepath.Join(root, "empty-origin")
+	if err := os.Mkdir(origin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, origin, "init", "-q")
+	control, target, targetPlacement, targetState := provisionTestServices(t, root)
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloneURL := (&url.URL{Scheme: "file", Path: origin}).String()
+	if _, err := control.StartRemoteServiceProvision(ctx, taskID, targetPlacement, provisionTestSpec(t3.ServiceProvisionSourceClone, cloneURL)); err != nil {
+		t.Fatal(err)
+	}
+	if err := processServiceProvisions(ctx, targetState, target, ""); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := control.ServiceProvision(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.State != t3.ServiceProvisionFailed {
+		t.Fatalf("empty clone provision = %+v", failed)
+	}
+	if err := os.WriteFile(filepath.Join(origin, "sample.txt"), []byte("now committed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, origin, "add", "sample.txt")
+	migrationTestGit(t, origin, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "first commit")
+	if _, err := control.RetryServiceProvision(ctx, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := processServiceProvisions(ctx, targetState, target, ""); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := control.ServiceProvision(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completed.State != t3.ServiceProvisionCompleted {
+		t.Fatalf("retried empty clone provision = %+v", completed)
+	}
+}
