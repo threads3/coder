@@ -23,6 +23,16 @@ func migrationTestGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
+	// Hosted CI images intentionally have no interactive Git identity. The
+	// fixture nevertheless creates real publication-recovery commits with
+	// commit-tree, so pin a deterministic in-process identity rather than
+	// depending on or mutating the runner's global Git configuration.
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Coder Test",
+		"GIT_AUTHOR_EMAIL=coder@test.invalid",
+		"GIT_COMMITTER_NAME=Coder Test",
+		"GIT_COMMITTER_EMAIL=coder@test.invalid",
+	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
