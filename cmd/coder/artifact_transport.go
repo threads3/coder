@@ -187,14 +187,14 @@ func transportArtifactsForTaskThroughService(ctx context.Context, service *t3.Se
 // frequent worker scans. It compares only fixed-file stat metadata with the
 // replicated metadata, so a scan over many large patches does not rehash and
 // rewrite unchanged bytes every two seconds. A strictly newer mtime, different
-// size, missing replica, absent local file with an old replica, non-regular
-// file, or unreadable/corrupt metadata all require replication. Equal mtimes
+// size, missing replica, absent local file with an old same-publisher replica,
+// non-regular file, or unreadable/corrupt metadata all require replication. Equal
 // mtimes are compared with the exact source timestamp recorded at publication,
 // not with the SQL row update time: mixing filesystem precision with the SQL
 // publication clock would either rewrite unchanged artifacts forever or hide a
 // legitimate same-size edit. This check is only an optimization, while readers
 // still authenticate exact bytes with the SHA-256 metadata.
-func serviceArtifactReplicationNeeded(ctx context.Context, state, id string, metadata func(context.Context, string, string) (t3.ServiceArtifactMeta, error)) (bool, error) {
+func serviceArtifactReplicationNeeded(ctx context.Context, state, id, publisher string, metadata func(context.Context, string, string) (t3.ServiceArtifactMeta, error)) (bool, error) {
 	task, err := workspace.TaskDir(state, id)
 	if err != nil {
 		return false, err
@@ -215,7 +215,12 @@ func serviceArtifactReplicationNeeded(ctx context.Context, state, id string, met
 			return true, nil
 		}
 		if errors.Is(statErr, os.ErrNotExist) {
-			if !metaMissing {
+			// Only the domain that published a replica may tombstone it. Migration
+			// deliberately does not copy task artifact files, so absence in a new
+			// execution domain is not evidence that the old domain's review history
+			// vanished; treating it as such would erase exactly the remote patch and
+			// evidence the operator still needs to inspect.
+			if !metaMissing && meta.Publisher == publisher {
 				return true, nil
 			}
 			continue

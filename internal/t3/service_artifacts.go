@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -68,6 +69,11 @@ type ServiceArtifactMeta struct {
 	SHA256    string
 	Chunks    int
 	UpdatedAt time.Time
+	// Publisher is the opaque execution-domain placement that wrote this
+	// replica. It is provenance used to prevent another migration target from
+	// tombstoning history it never owned; it is not authentication, because the
+	// shared SQL writer is already trusted with transcripts and queue rows.
+	Publisher string
 	// SourceModTime is the source file mtime captured with this replica. It is
 	// stored separately from UpdatedAt because UpdatedAt is the SQL publication
 	// time used for display and conditional requests; comparing those unlike
@@ -103,6 +109,7 @@ func serviceArtifactDDL(d log.SQLDialect) []string {
     scope ` + key + ` NOT NULL,
     task_id ` + key + ` NOT NULL,
     name ` + key + ` NOT NULL,
+    publisher ` + key + ` NOT NULL,
     bytes BIGINT NOT NULL,
     sha256 VARCHAR(64) NOT NULL,
     chunk_count BIGINT NOT NULL,
@@ -127,11 +134,12 @@ func serviceArtifactDDL(d log.SQLDialect) []string {
 // do not cross a new trust boundary; the schema's job is consistency and exact
 // replication, not tenant isolation.
 type serviceArtifactStore struct {
-	db     *sql.DB
-	d      log.SQLDialect
-	scope  string
-	pg     bool
-	closer io.Closer
+	db        *sql.DB
+	d         log.SQLDialect
+	scope     string
+	publisher string
+	pg        bool
+	closer    io.Closer
 }
 
 // ServiceArtifactStore is a handle to coder's replicated review-artifact
@@ -143,14 +151,17 @@ type ServiceArtifactStore struct {
 	store *serviceArtifactStore
 }
 
-func newServiceArtifactStore(ctx context.Context, db *sql.DB, d log.SQLDialect, scope string, closer io.Closer) (*ServiceArtifactStore, error) {
+func newServiceArtifactStore(ctx context.Context, db *sql.DB, d log.SQLDialect, scope, publisher string, closer io.Closer) (*ServiceArtifactStore, error) {
 	if db == nil {
 		return nil, errors.New("service artifact store database is required")
 	}
 	if err := validateServiceArtifactKey("scope", scope); err != nil {
 		return nil, err
 	}
-	store := &serviceArtifactStore{db: db, d: d, scope: scope, pg: d == log.Postgres, closer: closer}
+	if err := validateServiceArtifactKey("publisher", publisher); err != nil {
+		return nil, err
+	}
+	store := &serviceArtifactStore{db: db, d: d, scope: scope, publisher: publisher, pg: d == log.Postgres, closer: closer}
 	for _, ddl := range serviceArtifactDDL(d) {
 		if _, err := db.ExecContext(ctx, ddl); err != nil {
 			if closer != nil {
@@ -174,7 +185,16 @@ func OpenServiceArtifactStore(ctx context.Context, cfg ServiceStoreConfig, sqlit
 	if err != nil {
 		return nil, err
 	}
-	return newServiceArtifactStore(openCtx, backend.writer, backend.dialect, serviceSQLScope, backend.closer)
+	if sqlitePath == "" {
+		_ = backend.closer.Close()
+		return nil, errors.New("service artifact transport requires the local service store path for placement identity")
+	}
+	host, err := ensureServicePlacementHostInDir(filepath.Dir(sqlitePath))
+	if err != nil {
+		_ = backend.closer.Close()
+		return nil, err
+	}
+	return newServiceArtifactStore(openCtx, backend.writer, backend.dialect, serviceSQLScope, executionPlacementKey(host), backend.closer)
 }
 
 // Close releases an independently opened artifact backend. It is a no-op for
@@ -332,7 +352,7 @@ func (s *ServiceArtifactStore) Replace(ctx context.Context, task string, snapsho
 				return fmt.Errorf("write service artifact chunk: %w", err)
 			}
 		}
-		if _, err := tx.ExecContext(ctx, s.store.query("INSERT INTO coder_service_artifacts (scope,task_id,name,bytes,sha256,chunk_count,updated_ms,source_mtime_ns) VALUES (?,?,?,?,?,?,?,?)"), s.store.scope, task, snapshot.Name, len(snapshot.Data), hex.EncodeToString(digest[:]), chunks, time.Now().UnixMilli(), snapshot.SourceModTime.UnixNano()); err != nil {
+		if _, err := tx.ExecContext(ctx, s.store.query("INSERT INTO coder_service_artifacts (scope,task_id,name,publisher,bytes,sha256,chunk_count,updated_ms,source_mtime_ns) VALUES (?,?,?,?,?,?,?,?,?)"), s.store.scope, task, snapshot.Name, s.store.publisher, len(snapshot.Data), hex.EncodeToString(digest[:]), chunks, time.Now().UnixMilli(), snapshot.SourceModTime.UnixNano()); err != nil {
 			return fmt.Errorf("write service artifact metadata: %w", err)
 		}
 	}
@@ -358,7 +378,7 @@ func (s *ServiceArtifactStore) Metadata(ctx context.Context, task, name string) 
 	var meta ServiceArtifactMeta
 	var updatedMS, sourceNS int64
 	var chunks int64
-	err := s.store.db.QueryRowContext(ctx, s.store.query("SELECT bytes,sha256,chunk_count,updated_ms,source_mtime_ns FROM coder_service_artifacts WHERE "+s.store.identityWhere()+" LIMIT 1"), s.store.identityArgs(task, name)...).Scan(&meta.Bytes, &meta.SHA256, &chunks, &updatedMS, &sourceNS)
+	err := s.store.db.QueryRowContext(ctx, s.store.query("SELECT publisher,bytes,sha256,chunk_count,updated_ms,source_mtime_ns FROM coder_service_artifacts WHERE "+s.store.identityWhere()+" LIMIT 1"), s.store.identityArgs(task, name)...).Scan(&meta.Publisher, &meta.Bytes, &meta.SHA256, &chunks, &updatedMS, &sourceNS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ServiceArtifactMeta{}, ErrServiceArtifactNotFound
 	}

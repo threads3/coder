@@ -664,7 +664,7 @@ func openConfiguredServiceStore(ctx context.Context, cfg ServiceStoreConfig, sql
 		_ = backend.closer.Close()
 		return nil, fmt.Errorf("initialize service placement filter: %w", err)
 	}
-	artifacts, err := newServiceArtifactStore(openCtx, backend.writer, backend.dialect, serviceSQLScope, nil)
+	artifacts, err := newServiceArtifactStore(openCtx, backend.writer, backend.dialect, serviceSQLScope, placementKey, nil)
 	if err != nil {
 		_ = backend.closer.Close()
 		return nil, err

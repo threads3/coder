@@ -1044,13 +1044,23 @@ func scanServiceWorkspaces(ctx context.Context, state string, service *t3.Servic
 		// admitted. Scan replication is the recovery path for a publication that
 		// was transiently unavailable at run completion.
 		if transportBackend {
-			needed, freshnessErr := serviceArtifactReplicationNeeded(ctx, state, item.ID, service.ServiceArtifactMetadata)
+			allowed, ownershipErr := service.ServiceArtifactReplicationAllowed(ctx, item.ID)
 			switch {
-			case freshnessErr != nil:
-				warnings = append(warnings, fmt.Errorf("inspect %s artifact transport freshness: %w", item.ID, freshnessErr))
-			case needed:
-				if transportErr := transportArtifactsForTaskThroughService(ctx, service, state, item.ID); transportErr != nil {
-					warnings = append(warnings, fmt.Errorf("replicate %s review artifacts: %w", item.ID, transportErr))
+			case ownershipErr != nil:
+				warnings = append(warnings, fmt.Errorf("inspect %s artifact transport ownership: %w", item.ID, ownershipErr))
+			case !allowed:
+				// First scans legitimately precede heartbeat/assignment creation,
+				// and migration targets legitimately scan before reassignment. Both
+				// are quiet waiting states rather than artifact corruption.
+			default:
+				needed, freshnessErr := serviceArtifactReplicationNeeded(ctx, state, item.ID, service.ExecutionPlacement(), service.ServiceArtifactMetadata)
+				switch {
+				case freshnessErr != nil:
+					warnings = append(warnings, fmt.Errorf("inspect %s artifact transport freshness: %w", item.ID, freshnessErr))
+				case needed:
+					if transportErr := transportArtifactsForTaskThroughService(ctx, service, state, item.ID); transportErr != nil {
+						warnings = append(warnings, fmt.Errorf("replicate %s review artifacts: %w", item.ID, transportErr))
+					}
 				}
 			}
 		}

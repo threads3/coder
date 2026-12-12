@@ -2171,6 +2171,38 @@ func (s *Service) Close() error {
 	return err
 }
 
+// ExecutionPlacement returns the opaque placement equality token for this
+// service's local execution domain. It is scheduling/provenance metadata, not
+// a credential or isolation boundary; cmd uses it only to decide whether scan
+// recovery may replace artifacts previously published by the same domain.
+func (s *Service) ExecutionPlacement() string {
+	if s == nil || s.store == nil {
+		return ""
+	}
+	return s.store.placementKey
+}
+
+// ServiceArtifactReplicationAllowed reports whether this execution domain may
+// replicate scan-observed artifact files for task. Unlike the per-run
+// publication hook—which belongs to a worker that was already admitted through
+// a placement-pinned queue row—scan replication is only a recovery mechanism.
+// It therefore waits for the durable assignment row and refuses foreign or
+// empty placements. This prevents a copied migration-target inventory from
+// deleting or overwriting the source domain's review history before explicit
+// reassignment. A revoked row with the same non-empty placement still permits
+// replication: retirement closes new input but does not retroactively make
+// already admitted drain or its locally produced review artifacts foreign.
+func (s *Service) ServiceArtifactReplicationAllowed(ctx context.Context, task string) (bool, error) {
+	assignment, err := s.WorkerAssignment(ctx, task)
+	if errors.Is(err, ErrServiceWorkerAssignmentNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return assignment.Placement != "" && assignment.Placement == s.store.placementKey, nil
+}
+
 // ReadServiceArtifact exposes a verified replicated review artifact through
 // the service boundary. The framework kernel remains unaware of coder's
 // product artifact schema; console endpoints consume this method only after

@@ -37,6 +37,9 @@ func TestServiceArtifactStoreRoundTripAndTombstones(t *testing.T) {
 	if read.Meta.SHA256 != hex.EncodeToString(digest[:]) {
 		t.Fatalf("artifact digest %q", read.Meta.SHA256)
 	}
+	if !strings.HasPrefix(read.Meta.Publisher, "coder-exec-") {
+		t.Fatalf("artifact publisher provenance %q", read.Meta.Publisher)
+	}
 	meta, err := store.ServiceArtifactMetadata(ctx, "task-artifacts", "evidence.json")
 	if err != nil {
 		t.Fatal(err)
@@ -114,5 +117,59 @@ func TestServiceArtifactStoreValidation(t *testing.T) {
 	oversized := make([]byte, ServiceArtifactTransportMaxBytes+1)
 	if err := store.ReplaceServiceArtifacts(ctx, "task-validation", []ServiceArtifactSnapshot{{Name: "patch.diff", Data: oversized, Present: true}}); err == nil {
 		t.Fatal("oversized artifact was accepted")
+	}
+}
+
+func TestServiceArtifactReplicationAllowedUsesAssignmentPlacement(t *testing.T) {
+	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "artifact-ownership-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	ctx := context.Background()
+	const task = "task-artifact-ownership"
+	allowed, err := service.ServiceArtifactReplicationAllowed(ctx, task)
+	if err != nil || allowed {
+		t.Fatalf("unassigned artifact ownership allowed=%v err=%v", allowed, err)
+	}
+	assignments, ok := store.Queue.(serviceWorkerAssignmentQueue)
+	if !ok {
+		t.Fatal("service store queue lacks assignment lifecycle")
+	}
+	if _, err := assignments.EnsureWorkerAssignment(ctx, task, "foreign-placement"); err != nil {
+		t.Fatal(err)
+	}
+	allowed, err = service.ServiceArtifactReplicationAllowed(ctx, task)
+	if err != nil || allowed {
+		t.Fatalf("foreign artifact ownership allowed=%v err=%v", allowed, err)
+	}
+	if _, err := assignments.MigrateWorkerAssignment(ctx, task, "foreign-placement", store.placementKey); err != nil {
+		t.Fatal(err)
+	}
+	allowed, err = service.ServiceArtifactReplicationAllowed(ctx, task)
+	if err != nil || !allowed {
+		t.Fatalf("assigned artifact ownership allowed=%v err=%v", allowed, err)
+	}
+	// Revocation closes future input but does not make artifacts produced by
+	// already admitted drain foreign to their last authorized execution domain.
+	if _, err := assignments.RevokeWorkerAssignment(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	allowed, err = service.ServiceArtifactReplicationAllowed(ctx, task)
+	if err != nil || !allowed {
+		t.Fatalf("revoked same-placement artifact ownership allowed=%v err=%v", allowed, err)
+	}
+
+	const unassignedRetired = "task-artifact-retired-before-discovery"
+	if _, err := assignments.RevokeWorkerAssignment(ctx, unassignedRetired); err != nil {
+		t.Fatal(err)
+	}
+	allowed, err = service.ServiceArtifactReplicationAllowed(ctx, unassignedRetired)
+	if err != nil || allowed {
+		t.Fatalf("empty-placement tombstone artifact ownership allowed=%v err=%v", allowed, err)
 	}
 }
