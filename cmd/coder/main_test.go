@@ -541,7 +541,33 @@ func TestTaskLifecycle(t *testing.T) {
 	// this also proves the audited checkpoint graph remains usable after a
 	// recovery chain rather than only after the first rollback.
 	command(0, "restore", w.ID)
+
+	// Stable task scratch is host-owned cache state rather than worktree
+	// content. Create it through the same adapter path the runner uses, then
+	// require successful workspace cleanup to remove the whole cache leaf;
+	// otherwise every finished task would leak package-manager state under the
+	// shared threads3 config directory.
+	taskCfg, err := taskConfig(state, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskCfg.StableScratchKey != w.ID {
+		t.Fatalf("stable scratch key %q, want task id %q", taskCfg.StableScratchKey, w.ID)
+	}
+	stableDir, err := t3.StableScratchDir(taskCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(stableDir, "dependency-cache"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stableDir, "dependency-cache", "proof"), []byte("cached"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	command(0, "cleanup", w.ID)
+	if _, err := os.Stat(stableDir); !os.IsNotExist(err) {
+		t.Fatalf("stable task scratch survived cleanup: %v", err)
+	}
 	command(1, "open", w.ID)
 	if out := bytes.TrimSpace(command(0, "list")); string(out) != "[]" {
 		t.Fatalf("list after cleanup: %s", out)

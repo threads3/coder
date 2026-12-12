@@ -362,6 +362,12 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 		SandboxWritableRoots: []string{baseline},
 		SafetyShadowRoots:    []string{baseline},
 		Policy:               append(json.RawMessage(nil), opt.Policy...),
+		// Every eval case uses the same stable key inside a config directory
+		// already scoped to that case and run. This intentionally mirrors the
+		// product task lifecycle: dependency installation survives the recovery
+		// probe's close/reopen boundary instead of silently reverting to an empty
+		// TMPDIR, while unrelated runs cannot share mutable cache state.
+		StableScratchKey: "eval",
 	}
 	thread := "eval-" + c.InstanceID
 	result, recovery, err := runAgentWithRecovery(ctx, cfg, thread, c, index, opt, baseline, emit)
@@ -406,6 +412,15 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	}
 	if err := eventsFile.Close(); err != nil {
 		report.Error = joinMessage(report.Error, "close events: "+err.Error())
+	}
+	if !opt.KeepWorkspaces {
+		// Stable scratch is needed only until the final patch/evidence has been
+		// extracted. Retained workspaces are operator inspection state and keep
+		// their cache; disposable benchmark workspaces must not multiply large
+		// package-manager caches in the output tree after the case is finished.
+		if err := t3.RemoveStableScratch(cfg); err != nil {
+			report.Error = joinMessage(report.Error, "remove stable scratch: "+err.Error())
+		}
 	}
 	reportPath := filepath.Join(caseDir, "case.json")
 	if err := writeJSONAtomic(reportPath, report); err != nil {
@@ -613,10 +628,11 @@ func issuePrompt(c Case, sandboxNetwork bool, baseline string) string {
 		// Network posture changes what "missing dependencies" means. A benchmark
 		// that merely enables outbound access but still tells the model to stop at
 		// the first missing package would measure the old offline behavior under a
-		// new flag. Scratch is the only durable writable location shared by all
-		// shell calls in the run, so the prompt gives concrete install shapes that
-		// neither touch the host home nor require an outside_sandbox approval.
-		verification = "Run relevant verification when the checkout environment supports it. The sandbox has outbound network. If dependencies are missing, install them inside the sandbox using scratch storage (for example `python -m venv \"$TMPDIR/venv\"` or `pip install --target \"$TMPDIR/deps\"`), then use that environment for verification. Never create virtualenvs, dependency directories, or package caches inside the repository checkout; they are not part of the fix and pollute the extracted patch. Do not request outside_sandbox merely for package installation. If installation or verification still cannot run inside the sandbox, say that it was blocked or not run."
+		// new flag. Stable scratch is the durable writable location shared by all
+		// shell calls in the run, including after the recovery probe reopens the
+		// session, so the prompt gives concrete install shapes that neither touch
+		// the host home nor require an outside_sandbox approval.
+		verification = "Run relevant verification when the checkout environment supports it. The sandbox has outbound network. If dependencies are missing, install them inside the sandbox using scratch storage (for example `python -m venv \"$TMPDIR/venv\"` or `pip install --target \"$TMPDIR/deps\"`), then use that environment for verification. `$TMPDIR` is stable for this case if the agent process is cancelled and reopened, so reuse that same environment instead of reinstalling or moving it. Never create virtualenvs, dependency directories, or package caches inside the repository checkout; they are not part of the fix and pollute the extracted patch. Do not request outside_sandbox merely for package installation. If installation or verification still cannot run inside the sandbox, say that it was blocked or not run."
 	}
 	baselineRule := ""
 	if baseline != "" {

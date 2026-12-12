@@ -1048,9 +1048,19 @@ func TestRunCaseExtractsPatchAfterOperatorCancellation(t *testing.T) {
 	c := Case{InstanceID: "example__project-1", Repo: "example/project", BaseCommit: base, ProblemStatement: "x", Patch: "diff --git a/pkg/fix.py b/pkg/fix.py\n", CloneURL: source}
 	var session *cancelingSession
 	var gotNetwork bool
+	var gotStableKey, stableDir string
+	var stableSetupErr error
 	var gotRoots, gotWritableRoots []string
 	openSession := func(cfg t3.Config) (t3.Session, error) {
 		gotNetwork = cfg.SandboxNetwork
+		gotStableKey = cfg.StableScratchKey
+		stableDir, stableSetupErr = t3.StableScratchDir(cfg)
+		if stableSetupErr == nil {
+			stableSetupErr = os.MkdirAll(stableDir, 0o700)
+		}
+		if stableSetupErr == nil {
+			stableSetupErr = os.WriteFile(filepath.Join(stableDir, "proof"), []byte("cached"), 0o600)
+		}
 		gotRoots = append([]string(nil), cfg.SandboxReadRoots...)
 		gotWritableRoots = append([]string(nil), cfg.SandboxWritableRoots...)
 		session = &cancelingSession{cancel: cancel, workdir: cfg.Workdir}
@@ -1071,6 +1081,12 @@ func TestRunCaseExtractsPatchAfterOperatorCancellation(t *testing.T) {
 	}
 	if len(gotWritableRoots) != 1 || gotWritableRoots[0] != baseline {
 		t.Fatalf("baseline writable root did not reach session config: %v", gotWritableRoots)
+	}
+	if gotStableKey != "eval" || stableSetupErr != nil {
+		t.Fatalf("stable eval scratch setup key=%q error=%v", gotStableKey, stableSetupErr)
+	}
+	if _, err := os.Stat(stableDir); !os.IsNotExist(err) {
+		t.Fatalf("disposable eval stable scratch survived case cleanup: %v", err)
 	}
 	if report.PatchPath == "" {
 		t.Fatalf("cancellation discarded the patch artifact: %+v", report)

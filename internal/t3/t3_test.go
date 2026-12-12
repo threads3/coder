@@ -85,6 +85,75 @@ func modelTool(id, name, args string) fake.Step {
 	}}
 }
 
+func TestStableScratchKeyPersistsAcrossAdapterReopen(t *testing.T) {
+	text := func(value string) fake.Step {
+		return fake.Step{Message: &schema.Message{
+			Role: schema.RoleAssistant, StopReason: schema.StopEndTurn,
+			Content: []schema.Block{{Type: schema.BlockText, Text: value}},
+		}}
+	}
+	var constructions atomic.Int32
+	provider.Register("stablescratchfixture", func(_ func(string) string, _ string) (model.Model, error) {
+		var steps []fake.Step
+		if constructions.Add(1) == 1 {
+			steps = []fake.Step{
+				modelTool("write-cache", "bash", `{"command":"mkdir -p \"$TMPDIR/dependency-cache\" && printf cached > \"$TMPDIR/dependency-cache/proof\""}`),
+				text("cache populated"),
+			}
+		} else {
+			steps = []fake.Step{
+				modelTool("reuse-cache", "bash", `{"command":"if [ -f \"$TMPDIR/dependency-cache/proof\" ]; then printf reused > \"$TMPDIR/reused\"; fi"}`),
+				text("cache reused"),
+			}
+		}
+		return fake.New(fake.Config{Steps: steps}), nil
+	})
+	t.Cleanup(func() { provider.Register("stablescratchfixture", nil) })
+
+	cfg := Config{Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "stablescratchfixture:main", ApprovalMode: "auto", StableScratchKey: "task-scratch"}
+	t.Cleanup(func() { _ = RemoveStableScratch(cfg) })
+	first, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := first.Run(t.Context(), "stable-scratch-first", "populate scratch", func(Event) error { return nil }); err != nil || res.Status != Completed {
+		t.Fatalf("first run %+v error %v", res, err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stableDir, err := StableScratchDir(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(stableDir, "dependency-cache", "proof")); err != nil || string(raw) != "cached" {
+		t.Fatalf("cache after first close %q error %v", raw, err)
+	}
+
+	second, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := second.Run(t.Context(), "stable-scratch-second", "reuse scratch", func(Event) error { return nil }); err != nil || res.Status != Completed {
+		t.Fatalf("second run %+v error %v", res, err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(stableDir, "reused")); err != nil || string(raw) != "reused" {
+		t.Fatalf("reopened adapter did not reuse stable scratch %q error %v", raw, err)
+	}
+	if got := constructions.Load(); got != 2 {
+		t.Fatalf("provider constructions = %d, want one for each reopened session", got)
+	}
+	if err := RemoveStableScratch(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stableDir); !os.IsNotExist(err) {
+		t.Fatalf("stable scratch after explicit cleanup: %v", err)
+	}
+}
+
 func TestExploreSubAgentIsRegisteredReadOnly(t *testing.T) {
 	workdir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(workdir, "notes.txt"), []byte("explore evidence\n"), 0o600); err != nil {
