@@ -142,13 +142,12 @@ var ErrServiceStoreConfigChanged = errors.New("service store configuration chang
 var ErrServiceThreadNotFound = errors.New("service thread not found")
 
 type workspaceAgentFactory struct {
-	cfg              Config
-	name             string
-	lock             func(context.Context) (func() error, error)
-	reload           func(context.Context) (Config, error)
-	observe          func(context.Context, string, Result)
-	store            log.Store
-	storeFingerprint string
+	cfg     Config
+	name    string
+	lock    func(context.Context) (func() error, error)
+	reload  func(context.Context) (Config, error)
+	observe func(context.Context, string, Result)
+	store   log.Store
 
 	mu      sync.Mutex
 	key     string
@@ -622,7 +621,7 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	// its fail-closed validation for untagged threads rather than treating
 	// missing workspace metadata as legacy terminal state.
 	agentCfg.SessionStore = s.store.Threads
-	factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, observe: workspace.ObserveRun, store: s.store.Threads, storeFingerprint: s.store.fingerprint}
+	factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, observe: workspace.ObserveRun, store: s.store.Threads}
 
 	s.bindingsMu.Lock()
 	if _, exists := s.bindings[workspace.Name]; exists {
