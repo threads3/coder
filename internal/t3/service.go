@@ -62,6 +62,13 @@ const (
 	// an otherwise valid workspace unregistrable. The canonical thread itself
 	// is already bounded much lower by workspace record validation.
 	ServiceWorkspaceMetadataValueLimit = 1024
+
+	// These mirror the exact pinned threads3 SQL heartbeat bounds, which are
+	// intentionally unexported framework implementation details. Coder uses
+	// them only to degrade oversized inventories deterministically before the
+	// database write; the SQL queue remains the authoritative validator.
+	serviceWorkerHeartbeatMaxAgents = 1024
+	serviceWorkerHeartbeatMaxBytes  = 512 * 1024
 )
 
 // ServiceWorkspace is one coding workspace exported through the service. The
@@ -701,7 +708,7 @@ func (s *Service) workerHeartbeatLoop(ctx context.Context, queue serviceWorkerHe
 // workspace appears in the directory only when this process can actually
 // construct it, while the execution-domain placement remains visible even when
 // the local inventory is currently empty.
-func (s *Service) workerHeartbeatSnapshot() serve.SQLWorkerHeartbeat {
+func (s *Service) workerHeartbeatSnapshot() (serve.SQLWorkerHeartbeat, int) {
 	placements := []string{}
 	if s.store.placementKey != "" {
 		placements = append(placements, s.store.placementKey)
@@ -731,17 +738,61 @@ func (s *Service) workerHeartbeatSnapshot() serve.SQLWorkerHeartbeat {
 		}
 		agents = append(agents, advertised)
 	}
-	return serve.SQLWorkerHeartbeat{Placements: placements, Agents: agents}
+	return boundWorkerHeartbeat(serve.SQLWorkerHeartbeat{Placements: placements, Agents: agents})
+}
+
+// boundWorkerHeartbeat degrades an oversized inventory to a deterministic
+// lexicographic prefix. The alternative—sending every workspace and letting
+// SQL reject the whole row—makes even previously advertised workspaces go
+// stale after one scan crosses the directory limit. A stable prefix keeps the
+// directory useful while the explicit omission diagnostic tells the operator
+// why the remainder is not remotely assignable. Binary search is used because
+// metadata sizes vary; appending agents is monotonic, and a linear retry loop
+// would repeatedly copy hundreds of KiB on every heartbeat.
+func boundWorkerHeartbeat(snapshot serve.SQLWorkerHeartbeat) (serve.SQLWorkerHeartbeat, int) {
+	total := len(snapshot.Agents)
+	agents := snapshot.Agents
+	if len(agents) > serviceWorkerHeartbeatMaxAgents {
+		agents = agents[:serviceWorkerHeartbeatMaxAgents]
+	}
+	size := func(count int) int {
+		candidate := serve.SQLWorkerHeartbeat{Placements: snapshot.Placements, Agents: agents[:count]}
+		raw, err := json.Marshal(candidate)
+		if err != nil {
+			return serviceWorkerHeartbeatMaxBytes + 1
+		}
+		return len(raw)
+	}
+	keep := len(agents)
+	if size(keep) > serviceWorkerHeartbeatMaxBytes {
+		lo, hi := 0, keep
+		for lo < hi {
+			mid := (lo + hi + 1) / 2
+			if size(mid) <= serviceWorkerHeartbeatMaxBytes {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		keep = lo
+	}
+	return serve.SQLWorkerHeartbeat{Placements: append([]string(nil), snapshot.Placements...), Agents: append([]serve.SQLWorkerAgent(nil), agents[:keep]...)}, total - keep
 }
 
 func (s *Service) publishWorkerHeartbeat(ctx context.Context, queue serviceWorkerHeartbeatQueue) {
 	publishCtx, cancel := context.WithTimeout(ctx, serviceWorkerHeartbeatTimeout)
-	err := queue.HeartbeatWorker(publishCtx, s.workerID, s.workerHeartbeatSnapshot())
+	heartbeat, omitted := s.workerHeartbeatSnapshot()
+	err := queue.HeartbeatWorker(publishCtx, s.workerID, heartbeat)
 	cancel()
 	s.heartbeatMu.Lock()
 	if err == nil {
-		s.heartbeatErr = ""
-		s.heartbeatErrAt = time.Time{}
+		if omitted != 0 {
+			s.heartbeatErr = fmt.Sprintf("worker heartbeat omits %d workspace capabilities beyond SQL directory bounds; increase capacity or split execution domains before assigning them remotely", omitted)
+			s.heartbeatErrAt = time.Now().UTC()
+		} else {
+			s.heartbeatErr = ""
+			s.heartbeatErrAt = time.Time{}
+		}
 	} else if ctx.Err() == nil {
 		s.heartbeatErr = err.Error()
 		s.heartbeatErrAt = time.Now().UTC()
