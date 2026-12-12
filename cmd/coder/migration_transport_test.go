@@ -692,3 +692,42 @@ func TestStripTransportedRestoreHistoryPrefix(t *testing.T) {
 		t.Fatalf("independent audit changed = %q", got)
 	}
 }
+
+// TestMigrationPackageToleratesPrunedPublicationObjects reproduces the normal
+// Git object-lifecycle edge for publication recovery metadata. Once the object
+// is gone locally it is already unusable to publish retry logic; that loss must
+// not make the otherwise intact checkout impossible to migrate.
+func TestMigrationPackageToleratesPrunedPublicationObjects(t *testing.T) {
+	ctx := context.Background()
+	state, repo := t.TempDir(), t.TempDir()
+	migrationTestGit(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("sample\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, repo, "add", "sample.txt")
+	migrationTestGit(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	item, err := workspace.Prepare(ctx, repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.PublishedCommit = "0123456789abcdef0123456789abcdef01234567"
+	item.PublishPendingCommits = []string{"89abcdef012345670123456789abcdef01234567"}
+	if err := item.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	checkpointID, err := t3.CreateCheckpoint(ctx, item.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := buildServiceMigrationPackage(ctx, state, item, checkpointID)
+	if err != nil {
+		t.Fatalf("build migration package with pruned publication objects: %v", err)
+	}
+	manifest, _, err := inspectServiceMigrationPackage(pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.PublicationCommitIDs) != 0 {
+		t.Fatalf("pruned publication objects were recorded as transported: %+v", manifest.PublicationCommitIDs)
+	}
+}

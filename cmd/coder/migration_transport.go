@@ -39,13 +39,18 @@ const (
 // artifact digest. The manifest binds those bytes to one task/checkpoint pair
 // so a retry or copied artifact cannot be applied to a different migration row.
 type serviceMigrationManifest struct {
-	Version       int       `json:"version"`
-	Task          string    `json:"task"`
-	CheckpointID  string    `json:"checkpoint_id"`
-	CheckpointIDs []string  `json:"checkpoint_ids,omitempty"`
-	BaseCommit    string    `json:"base_commit"`
-	Thread        string    `json:"thread"`
-	CreatedAt     time.Time `json:"created_at"`
+	Version       int      `json:"version"`
+	Task          string   `json:"task"`
+	CheckpointID  string   `json:"checkpoint_id"`
+	CheckpointIDs []string `json:"checkpoint_ids,omitempty"`
+	// PublicationCommitIDs lists only the publication-recovery objects that
+	// existed locally and were deliberately included in this bundle. Workspace
+	// metadata may retain additional already-pruned IDs for remote-head comparison;
+	// those IDs are not proof that bytes were transported.
+	PublicationCommitIDs []string  `json:"publication_commit_ids,omitempty"`
+	BaseCommit           string    `json:"base_commit"`
+	Thread               string    `json:"thread"`
+	CreatedAt            time.Time `json:"created_at"`
 }
 
 type serviceMigrationPackageEntry struct {
@@ -187,7 +192,19 @@ func buildServiceMigrationPackage(ctx context.Context, state string, item worksp
 	if err != nil {
 		return nil, err
 	}
-	bundleRevisions := append(append([]string(nil), refs...), publicationCommitIDs...)
+	transportedPublicationCommitIDs := make([]string, 0, len(publicationCommitIDs))
+	for _, commit := range publicationCommitIDs {
+		// Publication objects are recovery provenance, not checkout contents. Git
+		// may legitimately prune an unreferenced temporary publish commit; after
+		// that point publish retry logic already cannot use the object. Retain the
+		// ID in workspace metadata for exact remote-head comparison, but do not
+		// make the entire checkout unmigratable by requiring bytes that no longer
+		// exist locally.
+		if err := workspace.MigrationObjectExists(ctx, item.Path, commit+"^{commit}"); err == nil {
+			transportedPublicationCommitIDs = append(transportedPublicationCommitIDs, commit)
+		}
+	}
+	bundleRevisions := append(append([]string(nil), refs...), transportedPublicationCommitIDs...)
 	bundleFile, err := os.CreateTemp("", "coder-migration-*.bundle")
 	if err != nil {
 		return nil, err
@@ -233,13 +250,14 @@ func buildServiceMigrationPackage(ctx context.Context, state string, item worksp
 		return nil, fmt.Errorf("read migration workspace record: %w", err)
 	}
 	manifest := serviceMigrationManifest{
-		Version:       serviceMigrationPackageVersion,
-		Task:          item.ID,
-		CheckpointID:  checkpointID,
-		CheckpointIDs: checkpointIDs,
-		BaseCommit:    item.Base,
-		Thread:        item.Thread,
-		CreatedAt:     time.Now().UTC(),
+		Version:              serviceMigrationPackageVersion,
+		Task:                 item.ID,
+		CheckpointID:         checkpointID,
+		CheckpointIDs:        checkpointIDs,
+		PublicationCommitIDs: transportedPublicationCommitIDs,
+		BaseCommit:           item.Base,
+		Thread:               item.Thread,
+		CreatedAt:            time.Now().UTC(),
 	}
 	manifestJSON, err := json.Marshal(manifest)
 	if err != nil {
@@ -889,7 +907,25 @@ func importServiceMigration(ctx context.Context, state string, service *t3.Servi
 	if err != nil {
 		return fmt.Errorf("validate transported publication metadata: %w", err)
 	}
+	if len(manifest.PublicationCommitIDs) > serviceMigrationPackageMaxCheckpointIDs {
+		return fmt.Errorf("migration package publication object count exceeds fixed bound of %d", serviceMigrationPackageMaxCheckpointIDs)
+	}
+	metadataPublicationIDs := make(map[string]bool, len(publicationCommitIDs))
 	for _, commit := range publicationCommitIDs {
+		metadataPublicationIDs[commit] = true
+	}
+	expectedPublicationIDs := map[string]bool{}
+	for _, commit := range manifest.PublicationCommitIDs {
+		if !validMigrationCommitID(commit) {
+			return fmt.Errorf("migration package contains malformed publication commit id %q", commit)
+		}
+		if expectedPublicationIDs[commit] {
+			return fmt.Errorf("migration package repeats publication commit id %s", commit)
+		}
+		expectedPublicationIDs[commit] = true
+		if !metadataPublicationIDs[commit] {
+			return fmt.Errorf("migration package expects publication commit %s not named by workspace metadata", commit)
+		}
 		if err := workspace.MigrationObjectExists(ctx, item.Path, commit+"^{commit}"); err != nil {
 			return fmt.Errorf("migration package did not materialize publication commit %s: %w", commit, err)
 		}
