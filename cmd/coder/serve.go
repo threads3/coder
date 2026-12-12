@@ -128,11 +128,12 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return fail(err)
 	}
 	control := serviceControl{state: state, service: service, launch: launch, tokenFile: *tokenFile, restoreOps: newServiceRestoreTracker()}
-	// Embedded serve intentionally has no workspace filesystem watcher, but an
-	// already admitted migration cannot wait for a manual scan on the only
-	// process capable of importing it. This loop handles only claimed migration
-	// rows; registration/discovery remains the explicit scan boundary. SQL
-	// compare-and-swap claims make overlap with independent worker scans safe.
+	// Embedded serve intentionally has no workspace filesystem watcher, but
+	// already admitted migration and provisioning rows cannot wait for a manual
+	// scan on the only process capable of materializing them. Registration and
+	// discovery of pre-existing workspaces remain the explicit scan boundary;
+	// SQL compare-and-swap claims make overlap with independent worker scans
+	// safe.
 	migrationCtx, stopMigrationWork := context.WithCancel(context.Background())
 	migrationWorkDone := make(chan struct{})
 	if *workers != 0 {
@@ -143,6 +144,9 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			defer ticker.Stop()
 			for {
 				if err := processServiceMigrations(migrationCtx, state, service); err != nil {
+					migrationReporter.report([]error{err})
+				}
+				if err := processServiceProvisions(migrationCtx, state, service, *tokenFile); err != nil {
 					migrationReporter.report([]error{err})
 				}
 				select {

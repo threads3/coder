@@ -383,6 +383,45 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if _, err := store.CompleteServiceMigration(ctx, migrationTask); err != nil {
 				t.Fatal(err)
 			}
+			// Remote provisioning uses a separate product-owned coordination table.
+			// Exercise its exact-collation lookup, JSON spec round trip, ownership
+			// renewal and terminal compare-and-swap on both network dialects; SQLite
+			// alone cannot catch placeholder or MySQL collation mistakes in these
+			// hand-written queries.
+			provisionTask := fmt.Sprintf("task-provision-smoke-%d", time.Now().UnixNano())
+			spec := ServiceProvisionSpec{Version: 1, SourceKind: ServiceProvisionSourceClone, Source: "https://example.invalid/owner/repo.git", Prompt: "provision 网络 smoke", Model: "openai:test", ApprovalMode: "ask"}
+			started, err := store.StartServiceProvision(ctx, provisionTask, store.placementKey, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.serviceProvisionDatabaseTime(ctx); err != nil {
+				t.Fatalf("network provision database clock: %v", err)
+			}
+			pending, err := store.ListPendingServiceProvisionsForPlacement(ctx, store.placementKey, 8)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seenPending := false
+			for _, row := range pending {
+				if row.Task == provisionTask && row.Spec.Prompt == spec.Prompt {
+					seenPending = true
+				}
+			}
+			if !seenPending {
+				t.Fatalf("network pending provisions %+v", pending)
+			}
+			claimed, ok, err := store.ClaimServiceProvision(ctx, provisionTask, "worker-network-smoke", started.Revision)
+			if err != nil || !ok {
+				t.Fatalf("network provision claim claimed=%v err=%v", ok, err)
+			}
+			if err := store.RenewServiceProvisionClaim(ctx, provisionTask, "worker-network-smoke"); err != nil {
+				t.Fatalf("network provision renewal: %v", err)
+			}
+			completedProvision, err := store.CompleteServiceProvision(ctx, provisionTask, "worker-network-smoke", "run-provision-smoke", "checkpoint warning", claimed.Revision)
+			if err != nil || completedProvision.State != ServiceProvisionCompleted || completedProvision.Warning != "checkpoint warning" {
+				t.Fatalf("network provision completion %+v err=%v", completedProvision, err)
+			}
+
 			// Restarting a terminal row exercises the update-shaped start path
 			// rather than only initial INSERT; cancellation then covers the
 			// non-worker control transition on both network dialects.

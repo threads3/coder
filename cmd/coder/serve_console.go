@@ -421,11 +421,11 @@ func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
 }
 
 // workers lists operational execution capability discovered through the
-// shared SQL service store. It deliberately does not infer remote intake or
-// workspace materialization support: a row proves only that one worker process
-// recently advertised exact placement/agent construction capability. Artifact
-// transport, remote checkout creation and non-loopback transport security are
-// separate later milestones.
+// shared SQL service store. It deliberately does not infer workspace
+// materialization or liveness: a row proves only that one worker process
+// recently advertised exact placement/agent construction capability. Durable
+// remote intake rows are the separate creation workflow; non-loopback
+// transport security remains outside the v0 boundary.
 func (c serviceControl) workers(w http.ResponseWriter, r *http.Request) {
 	entries, err := c.service.WorkerDirectory(r.Context())
 	if errors.Is(err, t3.ErrServiceWorkerDirectoryUnavailable) {
@@ -440,7 +440,7 @@ func (c serviceControl) workers(w http.ResponseWriter, r *http.Request) {
 	out := serviceWorkersResponse{
 		Workers:               make([]serviceWorkerStatus, 0, len(entries)),
 		RemoteAssignment:      true,
-		RemoteExecutionNotice: "remote control covers pre-existing scanned workspaces through the shared thread log; fixed review artifacts replicate through the shared service store, while remote intake and checkout restore are not implemented",
+		RemoteExecutionNotice: "remote control covers scanned or provisioned remote workspaces through the shared thread log; fixed review artifacts replicate through the shared service store, while remote checkout restore is not implemented",
 	}
 	for _, entry := range entries {
 		age := now.Sub(entry.HeartbeatAt)

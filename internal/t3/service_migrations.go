@@ -912,11 +912,16 @@ func (s *ServiceMigrationStore) ListPlacementDecommissions(ctx context.Context) 
 }
 
 func (s *ServiceStore) DecommissionServicePlacement(ctx context.Context, placement string) error {
-	store, err := s.serviceMigrations()
+	// The tombstone table belongs to the migration lifecycle, while future
+	// remote-intake rows belong to provisioning. Routing the write through the
+	// provisioning store is intentional: both admission and retirement share
+	// its short lifecycle critical section, closing the cross-table race that
+	// either table-specific store could not close on its own.
+	store, err := s.serviceProvisions()
 	if err != nil {
 		return err
 	}
-	return store.DecommissionPlacement(ctx, placement)
+	return store.store.decommissionPlacementGuarded(ctx, placement)
 }
 
 func (s *ServiceStore) ServicePlacementDecommissioned(ctx context.Context, placement string) (bool, error) {

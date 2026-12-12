@@ -120,6 +120,8 @@ func (c serviceControl) waitRestores() {
 
 type serviceIntakeRequest struct {
 	Repo         string `json:"repo"`
+	CloneURL     string `json:"clone_url,omitempty"`
+	Placement    string `json:"placement,omitempty"`
 	Prompt       string `json:"prompt,omitempty"`
 	IssueURL     string `json:"issue_url,omitempty"`
 	Model        string `json:"model,omitempty"`
@@ -131,12 +133,19 @@ type serviceIntakeResponse struct {
 	TaskID            string `json:"task_id"`
 	Agent             string `json:"agent"`
 	Thread            string `json:"thread"`
-	RunID             string `json:"run_id"`
-	Workspace         string `json:"workspace"`
+	RunID             string `json:"run_id,omitempty"`
+	Workspace         string `json:"workspace,omitempty"`
 	Model             string `json:"model"`
 	ApprovalMode      string `json:"approval_mode"`
 	Status            string `json:"status"`
+	TargetPlacement   string `json:"target_placement,omitempty"`
 	CheckpointWarning string `json:"checkpoint_warning,omitempty"`
+}
+
+type serviceProvisionResponse struct {
+	TaskID    string              `json:"task_id"`
+	Provision t3.ServiceProvision `json:"provision"`
+	Notice    string              `json:"notice,omitempty"`
 }
 
 // currentServiceStoreFingerprint is the production rotation detector shared
@@ -237,6 +246,9 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	c.installConsole(mux, token)
 	mux.Handle("POST /coder/v1/tasks/intake", operatorAuth(token, http.HandlerFunc(c.intake)))
 	mux.Handle("POST /coder/v1/tasks/scan", operatorAuth(token, http.HandlerFunc(c.scan)))
+	mux.Handle("GET /coder/v1/provisions", operatorAuth(token, http.HandlerFunc(c.provisions)))
+	mux.Handle("POST /coder/v1/provisions/{id}/retry", operatorAuth(token, http.HandlerFunc(c.retryProvision)))
+	mux.Handle("POST /coder/v1/provisions/{id}/cancel", operatorAuth(token, http.HandlerFunc(c.cancelProvision)))
 	mux.Handle("POST /coder/v1/tasks/{id}/revise", operatorAuth(token, http.HandlerFunc(c.revise)))
 	mux.Handle("POST /coder/v1/tasks/{id}/restore", operatorAuth(token, http.HandlerFunc(c.restore)))
 	mux.Handle("POST /coder/v1/tasks/{id}/assignment/revoke", operatorAuth(token, http.HandlerFunc(c.revokeAssignment)))
@@ -278,6 +290,9 @@ func controlStoreMutation(r *http.Request) bool {
 	}
 	path := r.URL.Path
 	if path == "/coder/v1/tasks/intake" || path == "/coder/v1/placements/decommission" {
+		return true
+	}
+	if strings.HasPrefix(path, "/coder/v1/provisions/") {
 		return true
 	}
 	if !strings.HasPrefix(path, "/coder/v1/tasks/") {
@@ -797,6 +812,67 @@ func (c serviceControl) scan(w http.ResponseWriter, r *http.Request) {
 	writeServiceJSON(w, http.StatusOK, out)
 }
 
+// provisions exposes the durable remote-intake lifecycle to the console. The
+// rows are intentionally operator-visible operational metadata: they explain
+// why a preallocated task has no workspace yet and carry retry/cancel state,
+// while the worker-local checkout and thread log remain authoritative after
+// materialization.
+func (c serviceControl) provisions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("provisions requires GET"))
+		return
+	}
+	rows, err := c.service.ListServiceProvisions(r.Context())
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("list service provisions: %w", err))
+		return
+	}
+	writeServiceJSON(w, http.StatusOK, map[string]any{"provisions": rows})
+}
+
+func writeServiceProvisionError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, t3.ErrServiceProvisionNotFound):
+		status = http.StatusNotFound
+	case errors.Is(err, t3.ErrServiceProvisionConflict), errors.Is(err, t3.ErrServiceWorkerAssignmentConflict):
+		status = http.StatusConflict
+	}
+	writeServiceError(w, status, err)
+}
+
+// retryProvision is deliberately explicit: failure can mean ambiguous Git or
+// queue-admission state, so automatic retry would hide the operator decision
+// to reuse/recover that exact preallocated task identity.
+func (c serviceControl) retryProvision(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("provision retry requires POST"))
+		return
+	}
+	provision, err := c.service.RetryServiceProvision(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeServiceProvisionError(w, err)
+		return
+	}
+	writeServiceJSON(w, http.StatusOK, serviceProvisionResponse{TaskID: provision.Task, Provision: provision, Notice: "provision returned to pending"})
+}
+
+// cancelPendingProvision is safe only before a worker claim. After claiming,
+// filesystem mutation or first-input admission may already be in progress, so
+// the lifecycle fails closed instead of falsely reporting cancellation.
+func (c serviceControl) cancelProvision(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("provision cancel requires POST"))
+		return
+	}
+	provision, err := c.service.CancelPendingServiceProvision(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeServiceProvisionError(w, err)
+		return
+	}
+	writeServiceJSON(w, http.StatusOK, serviceProvisionResponse{TaskID: provision.Task, Provision: provision, Notice: "pending provision cancelled"})
+}
+
 // intake creates one task workspace, persists the same launch snapshot used
 // by the CLI, registers its workspace agent dynamically, and queues the first
 // durable run. The request is synchronous only through queue admission: model
@@ -811,14 +887,28 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	repo := strings.TrimSpace(request.Repo)
+	cloneURL := strings.TrimSpace(request.CloneURL)
+	placement := strings.TrimSpace(request.Placement)
 	prompt := request.Prompt
 	issueURL := strings.TrimSpace(request.IssueURL)
 	switch {
-	case repo == "":
+	case placement == "" && cloneURL != "":
+		writeServiceError(w, http.StatusBadRequest, errors.New("clone_url requires a target placement"))
+		return
+	case placement == "" && repo == "":
 		writeServiceError(w, http.StatusBadRequest, errors.New("repo is required"))
 		return
-	case !filepath.IsAbs(repo):
+	case placement == "" && !filepath.IsAbs(repo):
 		writeServiceError(w, http.StatusBadRequest, errors.New("repo must be an absolute path"))
+		return
+	case placement != "" && request.InPlace:
+		writeServiceError(w, http.StatusBadRequest, errors.New("remote intake does not support in-place workspaces"))
+		return
+	case placement != "" && (repo == "") == (cloneURL == ""):
+		writeServiceError(w, http.StatusBadRequest, errors.New("remote intake requires exactly one of repo or clone_url"))
+		return
+	case placement != "" && repo != "" && !remoteAbsolutePathAdmission(repo):
+		writeServiceError(w, http.StatusBadRequest, errors.New("remote repo must be an absolute path on the target worker"))
 		return
 	case strings.TrimSpace(prompt) == "" && issueURL == "":
 		writeServiceError(w, http.StatusBadRequest, errors.New("prompt or issue_url is required"))
@@ -833,12 +923,26 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	if modelSpec == "" {
 		modelSpec = launch.Model
 	}
-	resolvedModel, err := t3.ResolveModel(modelSpec)
-	if err != nil {
-		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("model: %w", err))
-		return
+	var err error
+	if placement == "" {
+		// Local intake executes in this service's own environment, so resolving
+		// here preserves the historical fail-fast behavior and stores the exact
+		// canonical provider:model spelling in workspace.json.
+		resolvedModel, err := t3.ResolveModel(modelSpec)
+		if err != nil {
+			writeServiceError(w, http.StatusBadRequest, fmt.Errorf("model: %w", err))
+			return
+		}
+		launch.Model = resolvedModel
+	} else {
+		// Remote execution may deliberately have a different credential
+		// environment from a zero-worker control plane. The control plane copies
+		// the requested spelling into durable provisioning input; the claiming
+		// worker resolves and validates it immediately before materializing the
+		// workspace, so a missing worker-side key becomes an operator-visible
+		// provisioning failure instead of a false local admission error.
+		launch.Model = modelSpec
 	}
-	launch.Model = resolvedModel
 	if strings.TrimSpace(request.ApprovalMode) != "" {
 		launch.ApprovalMode = strings.TrimSpace(request.ApprovalMode)
 	}
@@ -855,6 +959,61 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		prompt = codergithub.IssuePrompt(issue)
+	}
+
+	if placement != "" {
+		sourceKind := t3.ServiceProvisionSourcePath
+		source := repo
+		if cloneURL != "" {
+			if err := validateProvisionCloneSource(cloneURL); err != nil {
+				writeServiceError(w, http.StatusBadRequest, err)
+				return
+			}
+			sourceKind = t3.ServiceProvisionSourceClone
+			source = cloneURL
+		}
+		taskID, err := workspace.GenerateTaskID()
+		if err != nil {
+			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("allocate remote task ID: %w", err))
+			return
+		}
+		spec := t3.ServiceProvisionSpec{
+			Version:          1,
+			SourceKind:       sourceKind,
+			Source:           source,
+			Prompt:           prompt,
+			Model:            launch.Model,
+			ApprovalMode:     launch.ApprovalMode,
+			Budget:           launch.Budget,
+			FallbackModels:   append([]string(nil), launch.FallbackModels...),
+			SandboxNetwork:   launch.SandboxNetwork,
+			SandboxReadRoots: append([]string(nil), launch.SandboxReadRoots...),
+			Policy:           append([]byte(nil), launch.Policy...),
+		}
+		if issue.Reference.Number != 0 {
+			spec.IssueURL = issue.HTMLURL
+			if spec.IssueURL == "" {
+				spec.IssueURL = issueURL
+			}
+			spec.IssueRepository = issue.Reference.Repository()
+			spec.IssueNumber = issue.Reference.Number
+			spec.IssueTitle = issue.Title
+		}
+		provision, err := c.service.StartRemoteServiceProvision(r.Context(), taskID, placement, spec)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, t3.ErrServiceProvisionConflict) || errors.Is(err, t3.ErrServiceWorkerAssignmentConflict) {
+				status = http.StatusConflict
+			}
+			writeServiceError(w, status, fmt.Errorf("queue remote intake for task %s: %w", taskID, err))
+			return
+		}
+		writeServiceJSON(w, http.StatusAccepted, serviceIntakeResponse{
+			TaskID: taskID, Agent: taskID, Thread: t3.ServiceThreadID(taskID),
+			Model: launch.Model, ApprovalMode: launch.ApprovalMode,
+			Status: provision.State, TargetPlacement: placement,
+		})
+		return
 	}
 
 	taskWorkspace, err := workspace.Prepare(r.Context(), repo, c.state, request.InPlace)
@@ -1214,6 +1373,13 @@ func scanServiceWorkspacesWithMigrationControl(ctx context.Context, state string
 	if executeMigrations {
 		if err := processServiceMigrations(ctx, state, service); err != nil {
 			warnings = append(warnings, fmt.Errorf("process service migrations: %w", err))
+		}
+		// Remote intake is scan-driven for the same reason as migration package
+		// work: every execution-domain worker already has a bounded periodic wake-up,
+		// while SQL compare-and-swap claims prevent duplicate materialization when
+		// multiple worker processes share that domain.
+		if err := processServiceProvisions(ctx, state, service, tokenFile); err != nil {
+			warnings = append(warnings, fmt.Errorf("process service provisions: %w", err))
 		}
 	}
 	return registered, scanned, warnings
