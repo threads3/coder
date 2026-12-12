@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,29 +37,68 @@ func TestValidateLoopbackAddr(t *testing.T) {
 	}
 }
 
+// lockedBuffer lets a test wait for serveCommand's startup line while the
+// command goroutine still owns cancellation and shutdown output. bytes.Buffer
+// itself is not safe for that cross-goroutine handoff under the race detector.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestServeCommandControlPlaneWorkerFlag(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("CODER_HOME", state)
 	ctx, cancel := context.WithCancel(context.Background())
-	// Cancel before startup so the command exercises flag parsing, service
-	// construction and listener setup without leaving a test HTTP server alive.
+	var stdout bytes.Buffer
+	var stderr lockedBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- serveCommand(ctx, []string{"--addr", "127.0.0.1:0", "--workers", "0"}, &stdout, &stderr)
+	}()
+	// Schema constructors honor the startup context now, so cancellation before
+	// construction is an open error rather than a successful listener startup.
+	// Cancel only after the service reports its control-plane mode; that still
+	// exercises flag parsing, construction and listener setup without leaking
+	// the test HTTP server.
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(stderr.String(), "control-plane only") {
+		select {
+		case code := <-done:
+			t.Fatalf("service exited before startup output: code=%d stderr=%q", code, stderr.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("startup output did not disclose control-plane mode: %s", stderr.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	cancel()
-	var stdout, stderr bytes.Buffer
-	code := serveCommand(ctx, []string{"--addr", "127.0.0.1:0", "--workers", "0"}, &stdout, &stderr)
-	if strings.Contains(stderr.String(), "usage:") {
-		t.Fatalf("zero control-plane workers rejected as usage error: %s", stderr.String())
-	}
-	if !strings.Contains(stderr.String(), "control-plane only") {
-		t.Fatalf("startup output did not disclose control-plane mode: %s", stderr.String())
-	}
-	if code != 130 {
-		t.Fatalf("pre-cancelled service exit code %d, want cancellation code 130", code)
+	select {
+	case code := <-done:
+		if code != 130 {
+			t.Fatalf("cancelled service exit code %d, want cancellation code 130", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("service did not exit after cancellation")
 	}
 
 	stdout.Reset()
-	stderr.Reset()
-	if code := serveCommand(context.Background(), []string{"--workers", "-1"}, &stdout, &stderr); code == 0 || !strings.Contains(stderr.String(), "usage:") {
-		t.Fatalf("negative workers code=%d stderr=%q", code, stderr.String())
+	var usageStderr bytes.Buffer
+	if code := serveCommand(context.Background(), []string{"--workers", "-1"}, &stdout, &usageStderr); code == 0 || !strings.Contains(usageStderr.String(), "usage:") {
+		t.Fatalf("negative workers code=%d stderr=%q", code, usageStderr.String())
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("serve usage wrote stdout: %q", stdout.String())
@@ -307,6 +347,89 @@ func serviceControlRequest(t *testing.T, client *http.Client, method, rawURL, to
 		t.Fatal(err)
 	}
 	return resp.StatusCode, raw
+}
+
+// TestServiceControlRotationBlocksMutation reproduces the operational config
+// rotation boundary at product routes that live outside x/serve: intake/revise
+// must stop admitting into the old database, while scan remains available as a
+// read-only-in-effect registration probe whose per-workspace registration still
+// fails closed on mismatched records.
+
+// TestServiceWorkspaceReloadAllowsDrainAfterEndpointRotation reproduces the
+// exact worker ordering that used to lose durable work: the row was admitted
+// while postgres pointed at one database, then the protected config was edited
+// before the worker built the agent. A service reload must not re-open or
+// re-validate that replacement database because the agent will receive the
+// worker's already-open old store; strict migration errors remain correct for
+// standalone CLI resume and for first-time registration.
+func TestServiceWorkspaceReloadAllowsDrainAfterEndpointRotation(t *testing.T) {
+	repo, state := t.TempDir(), t.TempDir()
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	item, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.SessionBackend = workspace.SessionBackendSharedSQL
+	item.SessionStoreBackend = t3.ServiceStoreBackendPostgres
+	item.SessionStoreEndpoint, err = t3.ServiceStoreEndpoint(t3.ServiceStoreConfig{Backend: t3.ServiceStoreBackendPostgres, DSN: "postgres://user:old@example.invalid/coder"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.Model = "openai:coder-fixture"
+	item.ApprovalMode = "auto"
+	if err := item.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(t3.ServiceDir(state), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(t3.ServiceStoreConfigPath(state), []byte(`{"backend":"postgres","dsn":"postgres://user:new@example.invalid/other"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serviceWorkspaceConfig(t.Context(), state, item.ID, true); err == nil || !strings.Contains(err.Error(), "endpoint") {
+		t.Fatalf("registration/standalone validation error = %v", err)
+	}
+	cfg, err := serviceWorkspaceConfig(t.Context(), state, item.ID, false)
+	if err != nil {
+		t.Fatalf("service worker drain reload failed: %v", err)
+	}
+	if cfg.SessionStorePath != "" || cfg.SessionStoreConfig != nil {
+		t.Fatalf("service worker reload retained private store config %+v", cfg)
+	}
+}
+
+func TestServiceControlRotationBlocksMutation(t *testing.T) {
+	state := t.TempDir()
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "control-token", CurrentStoreFingerprint: func() (string, error) {
+		return "rotated", nil
+	}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	control := serviceControl{state: state, service: service}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+
+	intake := map[string]string{"repo": t.TempDir(), "prompt": "run"}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", intake); code != http.StatusConflict {
+		t.Fatalf("rotated intake %d: %s", code, body)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "", intake); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated rotation probe %d: %s", code, body)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/scan", "control-token", nil); code != http.StatusOK {
+		t.Fatalf("scan after rotation %d: %s", code, body)
+	}
 }
 
 func TestServiceControlScanAndIntake(t *testing.T) {
@@ -1658,7 +1781,7 @@ func TestWriteServiceIssueArtifactsAfterCancellation(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
-	writeServiceIssueArtifacts(cancelled, state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{})
+	writeServiceIssueArtifacts(cancelled, state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{}, "")
 
 	taskDir, err := workspace.TaskDir(state, w.ID)
 	if err != nil {

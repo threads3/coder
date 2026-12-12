@@ -4,14 +4,22 @@ go 1.26.0
 
 require (
 	charm.land/bubbletea/v2 v2.2.0
-	github.com/threads3/threads3 v0.4.1-0.20261212000805-9aa0cbeeb1e6
+	github.com/go-sql-driver/mysql v1.10.1
+	github.com/jackc/pgx/v5 v5.9.2
+	github.com/threads3/threads3 v0.4.1-0.20261212024013-52d7e76c957a
+	github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212024013-52d7e76c957a
+	github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212024013-52d7e76c957a
 	mvdan.cc/sh/v3 v3.14.1
 )
 
 require (
+	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/coder/websocket v1.8.12 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/puddle/v2 v2.2.2 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
@@ -39,7 +47,7 @@ require (
 	github.com/muesli/cancelreader v0.2.2 // indirect
 	github.com/rivo/uniseg v0.4.8-0.20261110175422-3a370411ca06 // indirect
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2 // indirect
-	github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261212000805-9aa0cbeeb1e6
+	github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261212024013-52d7e76c957a
 	github.com/xo/terminfo v1.0.0 // indirect
 	github.com/yuin/goldmark v1.8.7 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect

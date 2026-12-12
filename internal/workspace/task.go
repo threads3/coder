@@ -71,12 +71,35 @@ func record(state, id string) (Workspace, error) {
 	if w.InPlace {
 		expected = w.Repository
 	}
+	// Backend-family literals are duplicated deliberately: workspace is the
+	// lower durable-record layer and must not import the t3 adapter merely for
+	// validation constants. t3 remains the owner of backend construction.
 	if w.ID != id || w.Path != expected || !filepath.IsAbs(w.Repository) || w.Base == "" ||
 		(w.Thread != "" && (len(w.Thread) > 256 || !threadID.MatchString(w.Thread))) ||
-		(w.SessionBackend != "" && w.SessionBackend != SessionBackendSharedSQL) {
+		(w.SessionBackend != "" && w.SessionBackend != SessionBackendSharedSQL) ||
+		(w.SessionStoreBackend != "" && (w.SessionBackend != SessionBackendSharedSQL ||
+			(w.SessionStoreBackend != "sqlite" && w.SessionStoreBackend != "postgres" && w.SessionStoreBackend != "mysql"))) ||
+		(w.SessionStoreEndpoint != "" && !validSessionStoreEndpoint(w.SessionStoreBackend, w.SessionStoreEndpoint)) {
 		return Workspace{}, errors.New("invalid task workspace record")
 	}
 	return w, nil
+}
+
+// validSessionStoreEndpoint rejects corrupted endpoint metadata without
+// imposing a false length ceiling. PostgreSQL multi-host DSNs can legitimately
+// exceed a few hundred bytes; the important invariants are that the marker is
+// the canonical JSON string-array shape produced by t3.ServiceStoreEndpoint
+// and that its backend element agrees with the recorded backend family. The
+// comparison itself remains exact and fail-closed in taskConfig.
+func validSessionStoreEndpoint(backend, marker string) bool {
+	if backend != "postgres" && backend != "mysql" {
+		return false
+	}
+	var parts []string
+	if err := json.Unmarshal([]byte(marker), &parts); err != nil {
+		return false
+	}
+	return len(parts) != 0 && parts[0] == backend
 }
 
 func Open(ctx context.Context, state, id string) (Workspace, error) {

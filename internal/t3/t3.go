@@ -131,9 +131,22 @@ type Config struct {
 	// than a store object because resume/revise commands reconstruct the adapter
 	// in a new process. Empty keeps the legacy per-project JSONL backend for
 	// task records created before service support.
-	SessionStorePath     string
-	OnThreadChange       func(string) error
-	OnApprovalModeChange func(string) error
+	SessionStorePath string
+	// SessionStoreConfig is the network-SQL equivalent of SessionStorePath.
+	// The pointer keeps the zero Config on the legacy JSONL path; cmd/coder
+	// populates it from the protected service-store.json only for tasks marked
+	// shared-sql. The DSN is process-local configuration and must never be
+	// copied into workspace.json, events or error text.
+	SessionStoreConfig *ServiceStoreConfig
+	// ExpectedServiceStoreFingerprint is an in-memory consistency token used
+	// only when the service injects its already-open store. It lets long-lived
+	// service/worker processes reject a reloaded configuration that now points
+	// at a different database instead of silently splitting thread history
+	// across old and new backends. The value is a hash, is never persisted in
+	// workspace.json, and must not be logged because the input DSN is secret.
+	ExpectedServiceStoreFingerprint string
+	OnThreadChange                  func(string) error
+	OnApprovalModeChange            func(string) error
 }
 
 type Event struct {
@@ -244,7 +257,18 @@ func ResolveModel(s string) (string, error) {
 // task worktree rather than only after the session adapter opens.
 func ValidateBudget(b Budget) error { return b.validate() }
 
+// Open preserves the original convenience constructor for embedders that do
+// not have a startup context. Production CLI commands use OpenContext so a
+// user cancellation or command deadline also reaches network service-store
+// schema initialization instead of only later agent execution.
 func Open(cfg Config) (Session, error) {
+	return OpenContext(context.Background(), cfg)
+}
+
+// OpenContext constructs a session while honoring ctx through backend-specific
+// store initialization. The context is used only for construction; the returned
+// session's runs still receive their own caller contexts.
+func OpenContext(ctx context.Context, cfg Config) (Session, error) {
 	mode, err := code.ParseApprovalMode(cfg.ApprovalMode)
 	if err != nil {
 		return nil, err
@@ -264,7 +288,7 @@ func Open(cfg Config) (Session, error) {
 			return nil, fmt.Errorf("safety shadow root %q must be absolute", root)
 		}
 	}
-	store, closeStore, err := configuredThreadStore(cfg)
+	store, closeStore, err := configuredThreadStore(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}

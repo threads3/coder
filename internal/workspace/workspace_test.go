@@ -177,6 +177,28 @@ func TestRecordRejectsUnknownSessionBackend(t *testing.T) {
 	}
 }
 
+func TestRecordRejectsUnknownSessionStoreBackend(t *testing.T) {
+	state := t.TempDir()
+	id := "task-storebackend"
+	task, err := taskPath(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(task, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w := Workspace{
+		ID: id, Path: filepath.Join(task, "worktree"), Repository: t.TempDir(), Base: "base",
+		SessionBackend: SessionBackendSharedSQL, SessionStoreBackend: "future-store",
+	}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := record(state, id); err == nil || !strings.Contains(err.Error(), "invalid task workspace record") {
+		t.Fatalf("record error = %v", err)
+	}
+}
+
 func TestInPlaceTasksShareCheckoutLock(t *testing.T) {
 	repo, state := t.TempDir(), t.TempDir()
 	mustGit(t, repo, "init", "-q")
@@ -200,5 +222,69 @@ func TestInPlaceTasksShareCheckoutLock(t *testing.T) {
 	defer unlock()
 	if _, err := Lock(t.Context(), state, second.ID); !errors.Is(err, log.ErrAlreadyOwned) {
 		t.Fatalf("second in-place lock err = %v", err)
+	}
+}
+
+func TestRecordRejectsInvalidSessionStoreEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		backend  string
+		endpoint string
+	}{
+		{name: "sqlite marker", backend: "sqlite", endpoint: `["sqlite"]`},
+		{name: "oversized malformed marker", backend: "postgres", endpoint: strings.Repeat("x", 513)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			id := "task-storeendpoint"
+			task, err := taskPath(state, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(task, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			w := Workspace{
+				ID: id, Path: filepath.Join(task, "worktree"), Repository: t.TempDir(), Base: "base",
+				SessionBackend: SessionBackendSharedSQL, SessionStoreBackend: tc.backend, SessionStoreEndpoint: tc.endpoint,
+			}
+			if err := w.Save(state); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := record(state, id); err == nil || !strings.Contains(err.Error(), "invalid task workspace record") {
+				t.Fatalf("record error = %v", err)
+			}
+		})
+	}
+}
+
+func TestRecordAcceptsLongValidSessionStoreEndpoint(t *testing.T) {
+	state := t.TempDir()
+	id := "task-longendpoint"
+	task, err := taskPath(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(task, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Multi-host PostgreSQL endpoints are legitimate operator infrastructure and
+	// can exceed the original arbitrary 512-byte record ceiling. Validation must
+	// reject malformed corruption without stranding a valid endpoint merely for
+	// describing several failover targets.
+	endpoint := `["postgres","` + strings.Repeat("x", 600) + `"]`
+	w := Workspace{
+		ID: id, Path: filepath.Join(task, "worktree"), Repository: t.TempDir(), Base: "base",
+		SessionBackend: SessionBackendSharedSQL, SessionStoreBackend: "postgres", SessionStoreEndpoint: endpoint,
+	}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	got, err := record(state, id)
+	if err != nil {
+		t.Fatalf("valid long endpoint rejected: %v", err)
+	}
+	if got.SessionStoreEndpoint != endpoint {
+		t.Fatalf("endpoint round trip mismatch: %q vs %q", got.SessionStoreEndpoint, endpoint)
 	}
 }

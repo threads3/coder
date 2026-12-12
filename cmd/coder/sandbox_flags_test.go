@@ -74,7 +74,10 @@ func TestTaskConfigPreservesSandboxNetworkPolicy(t *testing.T) {
 		SandboxNetwork:   true,
 		SandboxReadRoots: []string{"/toolchain"},
 	}
-	cfg := taskConfig(t.TempDir(), w)
+	cfg, err := taskConfig(t.TempDir(), w)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !cfg.SandboxNetwork || !reflect.DeepEqual(cfg.SandboxReadRoots, w.SandboxReadRoots) {
 		t.Fatalf("sandbox config %+v", cfg)
 	}

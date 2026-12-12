@@ -64,7 +64,10 @@ func TestPolicySnapshotIgnoresProjectFileUnlessExplicit(t *testing.T) {
 func TestTaskConfigRoundTripsPolicySnapshot(t *testing.T) {
 	raw := json.RawMessage(`{"version":1,"tool_rules":[{"tool":"bash","decision":"deny"}]}`)
 	w := workspace.Workspace{Policy: append(json.RawMessage(nil), raw...)}
-	cfg := taskConfig(t.TempDir(), w)
+	cfg, err := taskConfig(t.TempDir(), w)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if string(cfg.Policy) != string(raw) {
 		t.Fatalf("policy %s, want %s", cfg.Policy, raw)
 	}

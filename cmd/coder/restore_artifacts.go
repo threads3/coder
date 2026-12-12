@@ -46,7 +46,11 @@ func restoreTaskCheckpointWithArtifactHistory(ctx context.Context, state string,
 			out.Artifacts[key] = artifact
 		}
 	}
-	cfg := taskConfig(state, item)
+	cfg, err := taskConfig(state, item)
+	if err != nil {
+		out.Err = err
+		return out
+	}
 	// The hook runs after every durable-thread/process safety check and after
 	// the mandatory whole-worktree safety checkpoint exists, but before Undo
 	// mutates one byte. It is therefore the only point that can bind artifact
@@ -77,7 +81,27 @@ func restoreTaskCheckpointWithArtifactHistory(ctx context.Context, state string,
 		}
 		return nil
 	}
-	restored, err := t3.RestoreCheckpointWithHook(ctx, cfg, item.Thread, target, beforeUndo, t3.ServiceStorePath(state))
+	additionalStores := []t3.RestoreStoreSource{{Path: t3.ServiceStorePath(state)}}
+	storeCfg, err := t3.LoadServiceStoreConfig(state)
+	if err != nil {
+		out.Err = fmt.Errorf("load service store config for restore preflight: %w", err)
+		return out
+	}
+	if item.SessionBackend != workspace.SessionBackendSharedSQL && storeCfg.Backend != t3.ServiceStoreBackendSQLite {
+		// A pre-service record's primary x/code store is its per-project JSONL
+		// history. The SQLite path above cannot stand in for a network service
+		// backend, so scan the currently configured network database explicitly;
+		// otherwise a paused service-only approval would be invisible exactly in
+		// the configuration this backend introduced.
+		threads, closer, err := t3.OpenServiceThreadStore(ctx, storeCfg, t3.ServiceStorePath(state))
+		if err != nil {
+			out.Err = fmt.Errorf("open network service store for restore preflight: %w", err)
+			return out
+		}
+		defer closer.Close()
+		additionalStores = append(additionalStores, t3.RestoreStoreSource{Store: threads})
+	}
+	restored, err := t3.RestoreCheckpointWithHook(ctx, cfg, item.Thread, target, beforeUndo, additionalStores...)
 	out.Restore = restored
 	out.Err = err
 	if err != nil {

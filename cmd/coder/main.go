@@ -129,6 +129,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	defer unlock()
 	w.SessionBackend = workspace.SessionBackendSharedSQL
+	storeCfg, err := t3.LoadServiceStoreConfig(state)
+	if err != nil {
+		return fail(err)
+	}
+	w.SessionStoreBackend = storeCfg.Backend
+	w.SessionStoreEndpoint, err = t3.ServiceStoreEndpoint(storeCfg)
+	if err != nil {
+		return fail(err)
+	}
 	launch := taskLaunchSettings{
 		Model:            resolvedModel,
 		ApprovalMode:     *mode,
@@ -157,7 +166,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := w.Save(state); err != nil {
 		return fail(err)
 	}
-	cfg := taskConfig(state, w)
+	cfg, err := taskConfig(state, w)
+	if err != nil {
+		return fail(err)
+	}
 	if headless {
 		return runHeadless(ctx, w, cfg, state, *output == "jsonl", false, stdout, stderr, func(s t3.Session, emit func(t3.Event) error) (t3.Result, error) {
 			return s.Run(ctx, w.Thread, input, emit)
@@ -181,7 +193,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		next.ApprovalMode = mode
 		return save(next)
 	}
-	s, err := t3.Open(cfg)
+	s, err := t3.OpenContext(ctx, cfg)
 	if err != nil {
 		return fail(err)
 	}
@@ -247,7 +259,7 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, stat
 		fmt.Fprintln(stderr, "coder workspace:", w.Path)
 	}
 	var result t3.Result
-	s, err := t3.Open(cfg)
+	s, err := t3.OpenContext(ctx, cfg)
 	if err == nil {
 		result, err = invoke(s, emit)
 		err = errors.Join(err, s.Close())

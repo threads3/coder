@@ -9,7 +9,7 @@
 - 新增 `coder serve`，在 loopback 地址提供 threads3 原生 REST/SSE 内核和 coder 产品级任务控制 API。`--workers` 为正数时 service 内嵌执行；显式 `--workers 0` 会把该进程固定为纯控制面，仍负责认证、注册、intake/admission、控制台和运行查询/取消，但不消费队列，并拒绝会在请求上下文本地执行 coding agent 的 streaming run/resume、非后台 resume 和非后台 outcome reconcile；后台 reconcile 是 durable admission，可由独立 worker 执行。
 - 新增 `coder worker`，不开放 HTTP 控制面，只在同一共享 SQL queue 上运行 worker，并周期性扫描任务记录注册 workspace agent；同一宿主机可运行多个独立 worker 进程组成小型 worker 池，也可以承接 `--workers 0` 控制面提交的 durable queue work。
 - 新启动任务记录在共享 SQLite thread store 中；`coder resume`、`coder task revise` 和 service worker 可以使用同一份会话日志。
-- service 使用同一个 SQLite 数据库中的 durable SQL queue；worker 崩溃后未确认的队列项可以重新租用，线程写所有权由 SQL lease 跨进程保护。队列 admission 会为每个 workspace agent 写入 opaque execution-domain placement key（稳定本地 placement host 派生），worker 的 SQL dequeue 只可见匹配 key 或 legacy 无 placement 的工作。coder worker 通过扫描同一 operator inventory 获得能力，而不是按单个 workspace 分配；因此正确的异构边界是本地执行域。每个域只使用一个 key，scan/intake 新增 workspace 不增加 filter cardinality，也就不会让新 intake 与已有 queued work 竞争有界的 placement slot。
+- service 默认使用同一个 SQLite 数据库中的 durable SQL queue；也可通过受保护的 `service-store.json` 选择 PostgreSQL 或 MySQL 共享 SQL 后端。worker 崩溃后未确认的队列项可以重新租用，线程写所有权由 SQL lease 跨进程保护。队列 admission 会为每个 workspace agent 写入 opaque execution-domain placement key（稳定本地 placement host 派生），worker 的 SQL dequeue 只可见匹配 key 或 legacy 无 placement 的工作。coder worker 通过扫描同一 operator inventory 获得能力，而不是按单个 workspace 分配；因此正确的异构边界是本地执行域。每个域只使用一个 key，scan/intake 新增 workspace 不增加 filter cardinality，也就不会让新 intake 与已有 queued work 竞争有界的 placement slot。
 - 每个任务 workspace 作为一个 service agent 暴露，agent 名为任务 ID。
 - service 创建 thread 时通过 `ThreadMetadata` 写入精确 `workdir`；`x/code` 对共享 store 中缺少 workspace 绑定的 thread fail-closed。
 - 每次 invocation、streaming、resume 或 reconcile 都持有对应 workspace 的 coder 锁，避免 service 与 CLI 同时修改同一 checkout；steering 只写 durable 会话 inbox，不直接接触 checkout。
@@ -23,20 +23,40 @@
 v0 仍不是完整托管 worker 池：
 
 - 不自动轮询或接收 GitHub issue；intake 必须是一次显式 authenticated API 调用。控制台也只能使用这组 API 和 x/serve REST/SSE，不能绕过 durable log。
-- 只支持单宿主 SQLite/loopback。`coder worker` 的“池”是同一宿主机上的多进程扩展，不是多机放置；当前 placement 是为未来共享网络 queue 准备的 fail-closed 调度边界，但还没有跨机 SQL 后端、远程 workspace 注册、TLS/OIDC、多租户 quota 或远程 sandbox，因此不代表远程执行能力。
+- 执行仍只支持单宿主 inventory/loopback。PostgreSQL/MySQL backend 只证明共享 SQL 存储和队列可以在网络数据库上运行；`coder worker` 的“池”仍是扫描同一本地任务 inventory 的多进程扩展，不是多机放置。另一台机器上的 worker 会有不同 execution-domain placement key，也没有本地 workspace 构造能力；跨机 worker 调度、远程 workspace 注册/分配、TLS/OIDC、多租户 quota 和远程 sandbox 仍是后续切片，因此网络 backend 不代表远程执行能力。
 - 服务启动后创建的**已有任务之外的旧 JSONL 会话不会迁移**。`workspace.json` 空 `session_backend` 表示 legacy per-project JSONL；新任务写入 `session_backend: shared-sql`。legacy workspace 仍可被 service 用于新 thread，但旧 thread 不会出现在 SQL store 中。
 - service 控制面的动态扫描仍是显式 API 操作；service 本身不做后台 watcher。独立 `coder worker` 为了发现并执行新 intake 的队列项，会按 `--scan-interval` 在本地任务记录上周期性扫描，但扫描只注册 agent，不会自行创建输入或绕过 queue admission。
 - `coder serve` 不替换人工发布/审批边界；REST approve/reconcile 只是同一 durable approval/audit 机制的服务入口，控制台不会替 operator 推断 outcome-unknown verdict。
 
 ## 存储布局
 
-共享数据库为：
+默认共享数据库为：
 
 ```text
 <state>/threads3/sessions/service/coder.db
 ```
 
-它同时保存：
+可选后端配置文件为：
+
+```text
+<state>/threads3/sessions/service/service-store.json
+```
+
+文件必须是 regular file、不得带任何 group/other 权限（通常 `chmod 0600`）、恰好一个 JSON object。SQLite 是缺省值；网络后端示例：
+
+```json
+{"backend":"postgres","dsn":"postgres://user:password@db.example.internal/coder?sslmode=verify-full"}
+```
+
+或：
+
+```json
+{"backend":"mysql","dsn":"user:password@tcp(db.example.internal:3306)/coder?tls=true"}
+```
+
+`service-store.json` 只能由 operator 在受保护目录中显式创建/修改；不要用命令行参数传 DSN，避免 shell history 成为凭据存储。coder 不会把 DSN 复制进 `workspace.json`、事件或错误文本。网络数据库会持有 transcript、审批和队列内容，因此它是证据信任边界的一部分：远程部署时应使用专用数据库、最小权限账号和数据库原生 TLS 参数。backend family 和网络 logical endpoint 都是非敏感迁移元数据：新任务会记录 `session_store_backend` 和 `session_store_endpoint`；早期 shared-sql 记录缺省视为 `sqlite`。endpoint 只包含主机/socket、数据库以及 PostgreSQL search_path 这类决定 unqualified schema 表位置的字段，不包含密码。此后直接把配置切到另一个 backend family、主机/socket、数据库或 search_path 不是迁移，resume/service 会 fail-closed，而不是在空数据库里假装线程不存在；只轮换同一 endpoint 的密码仍可使用。修改 `service-store.json` 后必须重启所有 `coder serve`/`coder worker`；仍在运行的进程会拒绝新的 mutating HTTP admission 和新 workspace 注册，但已经入队到旧数据库的工作会继续用该进程持有的旧后端一致 drain，避免既丢任务又把新旧数据库写成分裂历史。
+
+所选数据库同时保存：
 
 - `log.NewSQL` 的 durable thread log；
 - `serve.NewSQLQueue` 的 run queue、共享 run rows 和 queue placement side table。
@@ -134,5 +154,5 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 
 ## 后续切片建议
 
-1. 跨机 worker 后端：在已有 workspace-aware placement 上增加共享 PostgreSQL/MySQL service store、远程 workspace 注册和明确分配语义，而不是把单宿主多进程池误认为远程执行能力。
+1. 跨机 worker 注册/分配：在已有 execution-domain placement 和共享 PostgreSQL/MySQL service store 上增加远程 workspace 注册、显式 assignment/domain 语义和迁移工具，而不是把共享数据库误认为远程执行能力。
 2. TLS/OIDC 或多租户 principal 后再开放非 loopback listener。

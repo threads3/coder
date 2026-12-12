@@ -151,7 +151,19 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	return nil
 }
 
-func taskConfig(state string, w workspace.Workspace) t3.Config {
+func taskConfig(state string, w workspace.Workspace) (t3.Config, error) {
+	return taskConfigWithStoreValidation(state, w, true)
+}
+
+// taskConfigWithStoreValidation reconstructs one task either for a standalone
+// process that will itself open the configured store (validateStore=true) or
+// for a service worker that will receive the process-open store object
+// (validateStore=false). The second mode deliberately ignores the current
+// service-store file: rows already admitted to a worker process must drain on
+// that process-old backend even if credentials or endpoints rotate mid-run.
+// Registration remains responsible for rejecting not-yet-registered records
+// whose launch metadata belongs to the rotated configuration.
+func taskConfigWithStoreValidation(state string, w workspace.Workspace, validateStore bool) (t3.Config, error) {
 	cfg := t3.Config{Workdir: w.Path, ConfigDir: filepath.Join(state, "threads3"), Model: w.Model,
 		ApprovalMode: w.ApprovalMode, GitCommonDir: w.GitCommonDir, AgentName: w.ID,
 		Budget: t3.Budget{
@@ -168,12 +180,48 @@ func taskConfig(state string, w workspace.Workspace) t3.Config {
 		SandboxNetwork:   w.SandboxNetwork,
 		SandboxReadRoots: append([]string(nil), w.SandboxReadRoots...),
 		Policy:           append(json.RawMessage(nil), w.Policy...)}
-	if w.SessionBackend == workspace.SessionBackendSharedSQL {
-		// Resume and revision processes reopen the same service database rather
+	if w.SessionBackend == workspace.SessionBackendSharedSQL && validateStore {
+		// Resume and revision processes reopen the same service backend rather
 		// than inheriting a store object. The backend marker in workspace.json is
 		// what prevents a pre-service JSONL thread from being sought in SQL (or a
-		// shared SQL thread in the legacy per-project directory).
-		cfg.SessionStorePath = t3.ServiceStorePath(state)
+		// shared SQL thread in the legacy per-project directory). The network DSN
+		// itself stays in the protected fixed service-store.json instead of being
+		// copied into task metadata.
+		storeCfg, err := t3.LoadServiceStoreConfig(state)
+		if err != nil {
+			return t3.Config{}, err
+		}
+		// Records written before backend selection existed are SQLite because
+		// that was the only shared-sql implementation. Once a network backend
+		// exists, silently following a changed operator config would make the
+		// thread look empty rather than reporting the real migration mistake.
+		recordedBackend := w.SessionStoreBackend
+		if recordedBackend == "" {
+			recordedBackend = t3.ServiceStoreBackendSQLite
+		}
+		if recordedBackend != storeCfg.Backend {
+			return t3.Config{}, fmt.Errorf("task uses %s service store but current backend is %s; backend migration is not supported", recordedBackend, storeCfg.Backend)
+		}
+		currentEndpoint, err := t3.ServiceStoreEndpoint(storeCfg)
+		if err != nil {
+			return t3.Config{}, err
+		}
+		if recordedBackend != t3.ServiceStoreBackendSQLite {
+			// Password-only rotation keeps the same logical endpoint and may
+			// proceed after service restart. A changed host/socket/database or
+			// PostgreSQL search_path is a different store for the unqualified
+			// log/queue tables, so opening it would look like missing history
+			// rather than the migration mistake it is.
+			if w.SessionStoreEndpoint == "" || w.SessionStoreEndpoint != currentEndpoint {
+				return t3.Config{}, fmt.Errorf("task uses a different %s service store endpoint; backend migration is not supported", recordedBackend)
+			}
+		}
+		cfg.ExpectedServiceStoreFingerprint = t3.ServiceStoreFingerprint(storeCfg, t3.ServiceStorePath(state))
+		if storeCfg.Backend == t3.ServiceStoreBackendSQLite {
+			cfg.SessionStorePath = t3.ServiceStorePath(state)
+		} else {
+			cfg.SessionStoreConfig = &storeCfg
+		}
 	}
-	return cfg
+	return cfg, nil
 }
