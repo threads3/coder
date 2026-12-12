@@ -126,6 +126,24 @@ func serviceProvisionDDL(d log.SQLDialect) string {
 )` + opts
 }
 
+// serviceLifecycleLockDDL is one deliberately tiny row-level mutex shared by
+// provisioning admission and placement retirement. The important property is
+// not the revision value; updating the scope row inside a transaction gives
+// portable writers a serialization point in SQLite, PostgreSQL and MySQL.
+// Holding that transaction only around check+write keeps rare lifecycle control
+// operations atomic without turning the lock into a long-running admission
+// bottleneck or requiring a second database connection pool.
+func serviceLifecycleLockDDL(d log.SQLDialect) string {
+	key, opts := "TEXT", ""
+	if d == log.MySQL {
+		key, opts = "VARCHAR(191)", " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"
+	}
+	return `CREATE TABLE IF NOT EXISTS coder_service_lifecycle_locks (
+    scope ` + key + ` NOT NULL PRIMARY KEY,
+    revision BIGINT NOT NULL
+)` + opts
+}
+
 type serviceProvisionStore struct {
 	db    *sql.DB
 	d     log.SQLDialect
@@ -152,6 +170,18 @@ func newServiceProvisionStore(ctx context.Context, db *sql.DB, d log.SQLDialect,
 	store := &serviceProvisionStore{db: db, d: d, scope: scope, pg: d == log.Postgres}
 	if _, err := db.ExecContext(ctx, serviceProvisionDDL(d)); err != nil {
 		return nil, fmt.Errorf("initialize service provision schema: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, serviceLifecycleLockDDL(d)); err != nil {
+		return nil, fmt.Errorf("initialize service lifecycle lock schema: %w", err)
+	}
+	insert := "INSERT INTO coder_service_lifecycle_locks (scope,revision) VALUES (?,0)"
+	if d == log.MySQL {
+		insert = "INSERT IGNORE" + insert[len("INSERT"):]
+	} else {
+		insert += " ON CONFLICT(scope) DO NOTHING"
+	}
+	if _, err := db.ExecContext(ctx, store.query(insert), scope); err != nil {
+		return nil, fmt.Errorf("initialize service lifecycle lock row: %w", err)
 	}
 	return &ServiceProvisionStore{store: store}, nil
 }
@@ -507,6 +537,59 @@ func (s *ServiceProvisionStore) ListPendingForPlacement(ctx context.Context, pla
 	return out, nil
 }
 
+// lifecycleTx executes one short lifecycle critical section. Every participant
+// first updates the same scope row and keeps that write transaction open while
+// checking its opposing tombstone/intake predicate. Because the check and the
+// mutation use this same connection, the fixed single-writer pools cannot
+// deadlock behind the lock; because competing implementations use the same row,
+// control-plane admission cannot interleave with retirement between check and
+// write even when they are different OS processes.
+func (s *serviceProvisionStore) lifecycleTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	// Rollback after a successful commit is a harmless sql.ErrTxDone. The
+	// increment's durable value is irrelevant; it exists only to take the write
+	// lock. On success Commit is still required for the caller's lifecycle
+	// mutation, while on failure this deferred rollback releases that lock.
+	defer func() { _ = tx.Rollback() }()
+	update := "UPDATE coder_service_lifecycle_locks SET revision=revision+1 WHERE " + s.eq("scope")
+	res, err := tx.ExecContext(ctx, s.query(update), s.eqArgs(s.scope)...)
+	if err != nil {
+		return fmt.Errorf("acquire service lifecycle lock: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return errors.New("service lifecycle lock row is missing")
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit service lifecycle transition: %w", err)
+	}
+	return nil
+}
+
+// placementDecommissionedTx reads the product placement tombstone inside the
+// lifecycle critical section. Provisioning and decommission tables are separate
+// because their rows mean different things, but lifecycle decisions that span
+// them must be serialized rather than merely consistent at two independent
+// instants.
+func (s *serviceProvisionStore) placementDecommissionedTx(ctx context.Context, tx *sql.Tx, placement string) (bool, error) {
+	query := "SELECT COUNT(*) FROM coder_service_decommissioned_placements WHERE " + s.eq("scope") + " AND " + s.eq("placement")
+	args := append(s.eqArgs(s.scope), s.eqArgs(placement)...)
+	var count int
+	if err := tx.QueryRowContext(ctx, s.query(query), args...).Scan(&count); err != nil {
+		return false, fmt.Errorf("inspect placement decommission inside lifecycle lock: %w", err)
+	}
+	return count != 0, nil
+}
+
 // Start publishes one remote intake request. The task ID is generated before
 // this call and becomes both the workspace identity and the input idempotency
 // namespace; there is no hidden upsert because duplicate identity means two
@@ -526,15 +609,30 @@ func (s *ServiceProvisionStore) Start(ctx context.Context, task, target string, 
 	nowSQL := s.store.nowSQL()
 	insert := "INSERT INTO coder_service_provisions (scope,task_id,provision_state,target_placement,spec_json,worker_id,run_id,provision_error,provision_warning,claim_count,revision,created_ms,updated_ms) VALUES (?,?,'pending',?,?,'','','','',0,1," + nowSQL + "," + nowSQL + ")"
 	args := []any{s.store.scope, task, target, string(specJSON)}
-	if _, err := s.store.db.ExecContext(ctx, s.store.query(insert), args...); err != nil {
-		// Duplicate preallocation is a semantic conflict, but SQL can also fail
-		// for connectivity/permission/schema reasons. Confirm the duplicate by
-		// reading the row instead of downgrading every database failure into a
-		// misleading operator conflict.
-		if _, getErr := s.Get(ctx, task); getErr == nil {
-			return ServiceProvision{}, fmt.Errorf("%w: provision already exists", ErrServiceProvisionConflict)
+	if err := s.store.lifecycleTx(ctx, func(tx *sql.Tx) error {
+		// Retiring a placement and admitting intake for it span two product
+		// tables. Rechecking the tombstone inside the shared lifecycle critical
+		// section is what makes this more than a best-effort preflight: either
+		// this insertion wins first and decommission observes the active row, or
+		// the tombstone wins first and admission fails here.
+		retired, err := s.store.placementDecommissionedTx(ctx, tx, target)
+		if err != nil {
+			return err
 		}
-		return ServiceProvision{}, fmt.Errorf("start service provision: %w", err)
+		if retired {
+			return fmt.Errorf("%w: target placement is decommissioned", ErrServiceWorkerAssignmentConflict)
+		}
+		if _, err := s.getFrom(ctx, tx, task); err == nil {
+			return fmt.Errorf("%w: provision already exists", ErrServiceProvisionConflict)
+		} else if !errors.Is(err, ErrServiceProvisionNotFound) {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, s.store.query(insert), args...); err != nil {
+			return fmt.Errorf("start service provision: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return ServiceProvision{}, err
 	}
 	return s.Get(ctx, task)
 }
@@ -667,7 +765,52 @@ func (s *ServiceProvisionStore) Retry(ctx context.Context, task string) (Service
 	if err != nil {
 		return ServiceProvision{}, err
 	}
-	return s.transitionOwnedRevision(ctx, task, "", current.Revision, "provision_state='pending',worker_id='',run_id='',provision_error='',provision_warning=''", "only a failed provision can be retried", nil, ServiceProvisionFailed)
+	var outcome ServiceProvision
+	var transitionErr error
+	err = s.store.lifecycleTx(ctx, func(tx *sql.Tx) error {
+		// Retrying terminal failure history is new intake admission, not merely
+		// editing history. The tombstone check therefore belongs in the same
+		// serialized critical section as the failed→pending compare-and-swap;
+		// otherwise decommission can win between the check and this update and
+		// leave undeliverable pending work on a retired execution domain.
+		retired, err := s.store.placementDecommissionedTx(ctx, tx, current.TargetPlacement)
+		if err != nil {
+			return err
+		}
+		if retired {
+			outcome = current
+			transitionErr = fmt.Errorf("%w: target placement is decommissioned", ErrServiceWorkerAssignmentConflict)
+			return transitionErr
+		}
+		update := "UPDATE coder_service_provisions SET provision_state='pending',worker_id='',run_id='',provision_error='',provision_warning='',revision=revision+1,updated_ms=" + s.store.nowSQL() + " WHERE " + s.store.taskWhere() + " AND revision=? AND provision_state='failed'"
+		args := append([]any{}, s.store.taskArgs(task)...)
+		args = append(args, current.Revision)
+		res, err := tx.ExecContext(ctx, s.store.query(update), args...)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			latest, readErr := s.getFrom(ctx, tx, task)
+			if readErr != nil {
+				return readErr
+			}
+			outcome = latest
+			transitionErr = fmt.Errorf("%w: only a failed provision can be retried", ErrServiceProvisionConflict)
+			return transitionErr
+		}
+		return nil
+	})
+	if err != nil {
+		if transitionErr != nil {
+			return outcome, transitionErr
+		}
+		return ServiceProvision{}, err
+	}
+	return s.Get(ctx, task)
 }
 
 // CancelPending is the only cancellation edge. Once a worker claims the row it
@@ -703,6 +846,40 @@ func (s *ServiceProvisionStore) RequeueStaleClaims(ctx context.Context, before t
 		return fmt.Errorf("requeue stale service provision claim: %w", err)
 	}
 	return nil
+}
+
+// decommissionPlacementGuarded writes the permanent placement tombstone while
+// holding the same lifecycle critical section used by provisioning admission.
+// Service still performs the richer assignment/migration/drain preflight so it
+// can report the exact blocking task; this final transaction is the atomicity
+// boundary for the provisioning half of that decision. Without it, a pending
+// intake row could be inserted or resurrected between the preflight scan and
+// the tombstone write even though every individual SQL statement was correct.
+func (s *serviceProvisionStore) decommissionPlacementGuarded(ctx context.Context, placement string) error {
+	if err := validateServiceMigrationKey("placement", placement); err != nil {
+		return err
+	}
+	return s.lifecycleTx(ctx, func(tx *sql.Tx) error {
+		query := "SELECT COUNT(*) FROM coder_service_provisions WHERE " + s.eq("scope") + " AND " + s.eq("target_placement") + " AND provision_state IN ('pending','provisioning')"
+		args := append(s.eqArgs(s.scope), s.eqArgs(placement)...)
+		var active int
+		if err := tx.QueryRowContext(ctx, s.query(query), args...).Scan(&active); err != nil {
+			return fmt.Errorf("inspect active provisions inside lifecycle lock: %w", err)
+		}
+		if active != 0 {
+			return fmt.Errorf("%w: remote intake is still active on this placement", ErrServiceWorkerAssignmentConflict)
+		}
+		insert := "INSERT INTO coder_service_decommissioned_placements (scope,placement,created_ms) VALUES (?,?,?)"
+		if s.d == log.MySQL {
+			insert = "INSERT IGNORE" + insert[len("INSERT"):]
+		} else {
+			insert += " ON CONFLICT(scope,placement) DO NOTHING"
+		}
+		if _, err := tx.ExecContext(ctx, s.query(insert), s.scope, placement, time.Now().UnixMilli()); err != nil {
+			return fmt.Errorf("decommission service placement: %w", err)
+		}
+		return nil
+	})
 }
 
 // ServiceProvisionStaleBefore exposes the fixed claim timeout shared by

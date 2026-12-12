@@ -173,3 +173,41 @@ func TestServiceProvisionPromptBoundMatchesIssueIntake(t *testing.T) {
 		t.Fatalf("realistic long issue prompt rejected: %v", err)
 	}
 }
+
+// TestServiceProvisionRetryRejectedAfterDecommission reproduces the terminal-
+// history loophole in placement retirement. Failed provisioning rows are audit
+// history and intentionally do not block decommission forever, but retrying
+// one is a new admission decision. Without rechecking the durable placement
+// tombstone inside that admission edge, the operator can resurrect intake onto
+// a placement that no worker is allowed to serve.
+func TestServiceProvisionRetryRejectedAfterDecommission(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	ctx := t.Context()
+	started, err := service.StartRemoteServiceProvision(ctx, "task-retired-retry", "coder-exec-retire", testProvisionSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := store.ClaimServiceProvision(ctx, "task-retired-retry", "worker-retired", started.Revision)
+	if err != nil || !ok {
+		t.Fatalf("claim retired retry row = %v %v", ok, err)
+	}
+	if _, err := store.FailServiceProvision(ctx, "task-retired-retry", "worker-retired", claimed.Revision, errors.New("clone failed")); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.DecommissionServicePlacement(ctx, "coder-exec-retire"); err != nil {
+		t.Fatalf("decommission with terminal failed intake history: %v", err)
+	}
+	if _, err := service.RetryServiceProvision(ctx, "task-retired-retry"); !errors.Is(err, ErrServiceWorkerAssignmentConflict) {
+		t.Fatalf("retry after placement decommission error = %v", err)
+	}
+}
