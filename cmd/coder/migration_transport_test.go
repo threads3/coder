@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
+	"github.com/threads3/threads3/log"
 )
 
 func migrationTestGit(t *testing.T, dir string, args ...string) string {
@@ -314,12 +316,67 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 	// The source service intentionally retains its old checkout/factory for
 	// drain evidence, but once assignment authority moves it must act as an
 	// admission client of the target rather than failing every revision with a
-	// source-placement conflict.
+	// source-placement conflict. Make the target's operator fork visible only in
+	// its heartbeat; the retained source workspace.json still names the root, so
+	// revision routing must follow authoritative target metadata rather than the
+	// stale local file.
 	if err := sourceService.ReconcileServiceMigrations(ctx); err != nil {
 		t.Fatalf("reconcile migrated source admission registration: %v", err)
 	}
-	if _, err := sourceService.EnqueuePrompt(ctx, sourceWorkspace.ID, sourceWorkspace.Thread, "post-migration revision"); err != nil {
-		t.Fatalf("post-migration admission through source console: %v", err)
+	seedStore, err := t3.OpenServiceStoreWithPlacementIdentity(dbPath, filepath.Join(root, "seed-identity"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forkThread := sourceWorkspace.Thread + "-fork"
+	for _, thread := range []string{sourceWorkspace.Thread, forkThread} {
+		handle, err := seedStore.Threads.Create(ctx, log.Header{ID: thread, Meta: map[string]string{
+			"agent": sourceWorkspace.ID, "thread": thread, "workdir": targetPath,
+		}})
+		if err != nil {
+			_ = seedStore.Close()
+			t.Fatal(err)
+		}
+		if err := handle.Close(); err != nil {
+			_ = seedStore.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := seedStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	migratedItem, err := workspace.Open(ctx, targetState, sourceWorkspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migratedItem.Thread = forkThread
+	if err := migratedItem.Save(targetState); err != nil {
+		t.Fatal(err)
+	}
+	migratedExport, err := serviceWorkspaceFor(ctx, targetState, sourceWorkspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := targetService.UpdateWorkspaceMetadata(sourceWorkspace.ID, migratedExport.Metadata); err != nil {
+		t.Fatal(err)
+	}
+	if err := targetService.PublishWorkerHeartbeatNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	control := serviceControl{state: sourceState, service: sourceService}
+	api := httptest.NewServer(control.handler("test-token", sourceService.Handler()))
+	defer api.Close()
+	code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/"+sourceWorkspace.ID+"/revise", "test-token", map[string]string{"prompt": "post-migration revision"})
+	if code != 202 {
+		t.Fatalf("post-migration revise through source console %d: %s", code, body)
+	}
+	var revision struct {
+		Thread string `json:"thread"`
+	}
+	if err := json.Unmarshal(body, &revision); err != nil {
+		t.Fatal(err)
+	}
+	if revision.Thread != forkThread {
+		t.Fatalf("post-migration revision thread %q, want authoritative target fork %q", revision.Thread, forkThread)
 	}
 	discovery, err := sourceService.DiscoverRemoteWorkspaces(ctx)
 	if err != nil {
@@ -436,7 +493,7 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 	if reopened.Checkpoint != migration.CheckpointID {
 		t.Fatalf("target workspace checkpoint=%q, want migrated checkpoint %q", reopened.Checkpoint, migration.CheckpointID)
 	}
-	if reopened.Thread != sourceWorkspace.Thread || reopened.ApprovalMode != sourceWorkspace.ApprovalMode ||
+	if reopened.Thread != forkThread || reopened.ApprovalMode != sourceWorkspace.ApprovalMode ||
 		reopened.PublishedURL != sourceWorkspace.PublishedURL || reopened.PublishedBranch != sourceWorkspace.PublishedBranch ||
 		reopened.PublishedCommit != sourceWorkspace.PublishedCommit || len(reopened.PublishPendingCommits) != 1 ||
 		reopened.PublishPendingCommits[0] != pendingCommit || !reopened.PublishedAt.Equal(sourceWorkspace.PublishedAt) ||

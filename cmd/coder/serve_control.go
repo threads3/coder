@@ -709,6 +709,13 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 	thread := ""
 	if err == nil {
 		thread = item.Thread
+		if authoritativeThread, remoteAuthority, authoritativeErr := c.service.AssignedRemoteWorkspaceRoutingThread(r.Context(), id); remoteAuthority {
+			if authoritativeErr != nil {
+				writeServiceError(w, http.StatusConflict, fmt.Errorf("resolve authoritative remote revision thread: %w", authoritativeErr))
+				return
+			}
+			thread = authoritativeThread
+		}
 		if thread == "" {
 			writeServiceError(w, http.StatusConflict, errors.New("task does not have a service thread"))
 			return

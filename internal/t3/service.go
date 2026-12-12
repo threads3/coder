@@ -900,7 +900,6 @@ func (s *Service) requireAdvertisedAssignmentTarget(ctx context.Context, agent, 
 	}
 	metadataKeys := map[string]bool{}
 	matched := 0
-	unusable := false
 	pathMismatch := false
 	for _, worker := range entries {
 		for _, capability := range worker.Agents {
@@ -1910,6 +1909,67 @@ func ServiceWorkspaceRoutingThread(metadata map[string]string) string {
 		return active
 	}
 	return metadata[ServiceWorkspaceMetadataThread]
+}
+
+// AssignedRemoteWorkspaceRoutingThread resolves the current input thread from
+// the worker that durable assignment authority actually names. A migrated-away
+// source process often still has workspace.json and a retained drain factory;
+// that local file is useful artifact/checkpoint evidence but its mutable Thread
+// field is no longer authoritative. The boolean reports whether remote routing
+// authority applies even when an error prevents safe thread resolution, so
+// callers can suppress stale local thread state instead of falling back to it.
+func (s *Service) AssignedRemoteWorkspaceRoutingThread(ctx context.Context, agent string) (string, bool, error) {
+	assignment, err := s.WorkerAssignment(ctx, agent)
+	if errors.Is(err, ErrServiceWorkerAssignmentUnavailable) || errors.Is(err, ErrServiceWorkerAssignmentNotFound) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("read worker assignment before routing-thread selection: %w", err)
+	}
+	if assignment.State != ServiceWorkerAssignmentActive || assignment.Placement == "" || assignment.Placement == s.store.placementKey {
+		return "", false, nil
+	}
+	entries, err := s.WorkerDirectory(ctx)
+	if err != nil {
+		return "", true, fmt.Errorf("list worker directory for authoritative routing thread: %w", err)
+	}
+	var newest time.Time
+	metadata := map[string]string{}
+	found := false
+	unusable := false
+	for _, worker := range entries {
+		for _, capability := range worker.Agents {
+			if capability.Name != agent || capability.Placement != assignment.Placement {
+				continue
+			}
+			candidate, metadataErr := serviceWorkerMetadataStrings(capability)
+			if metadataErr != nil {
+				continue
+			}
+			if candidate[ServiceWorkspaceMetadataMigrationRetained] == "true" {
+				// Retained source rows prove physical presence only. Their workspace
+				// file is precisely the stale pre-migration state this method must
+				// not select.
+				continue
+			}
+			if candidate[ServiceWorkspaceMetadataThread] != ServiceThreadID(agent) {
+				continue
+			}
+			if !found || worker.HeartbeatAt.After(newest) {
+				found = true
+				newest = worker.HeartbeatAt
+				metadata = candidate
+			}
+		}
+	}
+	if !found {
+		return "", true, fmt.Errorf("%w: authoritative target has no usable heartbeat for %s", ErrServiceWorkerAssignmentTargetNotAdvertised, agent)
+	}
+	thread := ServiceWorkspaceRoutingThread(metadata)
+	if thread == "" {
+		return "", true, fmt.Errorf("%w: authoritative target heartbeat does not carry a service thread for %s", ErrServiceWorkerAssignmentTargetNotAdvertised, agent)
+	}
+	return thread, true, nil
 }
 
 // EnqueuePrompt queues new user input for a registered workspace agent under

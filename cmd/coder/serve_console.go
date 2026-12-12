@@ -209,6 +209,28 @@ func summarizeServiceTask(w workspace.Workspace, registered bool) serviceTaskSum
 	}
 }
 
+// summarizeLocalServiceTask overlays authoritative remote routing state onto a
+// local checkout record after migration. The retained file remains valuable for
+// artifacts and checkpoint history, but its mutable Thread field freezes at the
+// export snapshot; showing it as current would make console transcript and
+// approval controls target the pre-migration branch.
+func (c serviceControl) summarizeLocalServiceTask(ctx context.Context, item workspace.Workspace, registered bool) serviceTaskSummary {
+	summary := summarizeServiceTask(item, registered)
+	thread, remoteAuthority, err := c.service.AssignedRemoteWorkspaceRoutingThread(ctx, item.ID)
+	if !remoteAuthority {
+		return summary
+	}
+	if err != nil {
+		// An empty thread is deliberately safer than a known-stale local thread:
+		// console actions requiring a thread disable instead of silently operating
+		// on the pre-migration branch while the authoritative heartbeat is bad.
+		summary.Thread = ""
+		return summary
+	}
+	summary.Thread = thread
+	return summary
+}
+
 // summarizeRemoteServiceTask projects immutable heartbeat metadata into the
 // same task shape the console already renders. Registered remains false by
 // design: that field means locally constructible, while RemoteRegistered is
@@ -340,7 +362,7 @@ func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
 	for _, item := range items {
 		shown[item.ID] = true
 		assignment, hasAssignment := assignments[item.ID]
-		out.Tasks = append(out.Tasks, withServiceAssignment(summarizeServiceTask(item, c.service.WorkspaceRegistered(item.ID)), assignment, hasAssignment))
+		out.Tasks = append(out.Tasks, withServiceAssignment(c.summarizeLocalServiceTask(r.Context(), item, c.service.WorkspaceRegistered(item.ID)), assignment, hasAssignment))
 	}
 	for _, warning := range warnings {
 		out.Warnings = append(out.Warnings, warning.Error())
@@ -521,7 +543,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 	if historyErr != nil {
 		historyError = historyErr.Error()
 	}
-	summary := withServiceAssignment(summarizeServiceTask(item, c.service.WorkspaceRegistered(id)), assignment, hasAssignment)
+	summary := withServiceAssignment(c.summarizeLocalServiceTask(r.Context(), item, c.service.WorkspaceRegistered(id)), assignment, hasAssignment)
 	writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
 		serviceTaskSummary:  summary,
 		Artifacts:           readServiceArtifactSummary(c.state, id),
