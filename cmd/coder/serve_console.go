@@ -280,7 +280,18 @@ func (c serviceControl) remoteWorkspace(ctx context.Context, id string) (t3.Serv
 		}
 	}
 	if !c.service.RemoteWorkspaceRegistered(id) {
-		return t3.ServiceRemoteWorkspace{}, false, nil
+		// Retirement removes admission but must not erase the last synchronized
+		// read-only routing metadata. The durable lifecycle row is enough to prove
+		// that this identity was assigned on this control plane; using the cached
+		// snapshot here preserves transcript/run lookup and cancellation for work
+		// that was admitted before retirement without making the retired agent
+		// eligible for new input.
+		if _, err := c.service.WorkerAssignment(ctx, id); err != nil {
+			if errors.Is(err, t3.ErrServiceWorkerAssignmentNotFound) || errors.Is(err, t3.ErrServiceWorkerAssignmentUnavailable) {
+				return t3.ServiceRemoteWorkspace{}, false, nil
+			}
+			return t3.ServiceRemoteWorkspace{}, false, err
+		}
 	}
 	for _, remote := range c.service.LastRemoteWorkspaces() {
 		if remote.Name == id {

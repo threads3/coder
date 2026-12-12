@@ -2416,4 +2416,26 @@ func TestServiceControlAssignmentLifecycleEndpoints(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+
+	// Retiring an offline task removes admission but not operational history.
+	// The last synchronized remote snapshot must still provide the durable thread
+	// used for transcript lookup and cancellation of work admitted before the
+	// tombstone; sparse lifecycle metadata is only a fallback when no snapshot
+	// was ever imported.
+	code, body = serviceControlRequest(t, api.Client(), "POST", assignmentURL+"/revoke", "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("offline retire setup %d: %s", code, body)
+	}
+	remoteService.Close()
+	time.Sleep(50 * time.Millisecond)
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+taskID, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("offline retired detail %d: %s", code, body)
+	}
+	if err := json.Unmarshal(body, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if !detail.Remote || detail.Thread != canonicalThread || detail.AssignmentState != t3.ServiceWorkerAssignmentRevoked {
+		t.Fatalf("offline retired detail lost routing metadata %+v", detail)
+	}
 }
