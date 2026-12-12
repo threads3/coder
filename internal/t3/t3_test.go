@@ -226,7 +226,7 @@ func TestSemanticReviewSubAgentIsRegisteredReadOnly(t *testing.T) {
 			sseTool(w, "delegate-review", "task", `{"description":"Goal: implement the documented no-ID sentinel. Diff: return empty string from id_for_label. Verification: focused rendering test passed. Uncertainty: exact sentinel semantics.","subagent_type":"semantic_review"}`)
 		case 2:
 			system := requestSystemText(req)
-			sawChildPrompt.Store(strings.Contains(system, "read-only semantic patch reviewer") && strings.Contains(system, "exactly one JSON object"))
+			sawChildPrompt.Store(strings.Contains(system, "read-only semantic patch reviewer") && strings.Contains(system, "exactly one JSON object") && strings.Contains(system, "only verification_gap findings means \"inconclusive\""))
 			childTools.Store(requestToolNames(req))
 			sseTool(w, "review-read", "read_file", `{"path":"contract.txt"}`)
 		case 3:
