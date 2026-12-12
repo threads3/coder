@@ -158,6 +158,39 @@ func TestScanWorkerWorkspacesRegistersNewTasksIdempotently(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	// Deleting the record does not unregister the in-process factory because
+	// already queued rows may still need it for drain, but future heartbeat
+	// evidence must stop claiming that a fresh scan can construct the workspace.
+	// Otherwise migration/reinstatement would accept a capability that is
+	// guaranteed to disappear on worker restart and usually fail even before it.
+	if err := os.RemoveAll(filepath.Join(state, "tasks", recorded.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if registered := scanWorkerWorkspaces(t.Context(), state, service, tokenFile, reporter); registered != 0 {
+		t.Fatalf("post-delete scan registered %d workspaces", registered)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		entries, err := service.WorkerDirectory(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := false
+		for _, entry := range entries {
+			for _, capability := range entry.Agents {
+				if capability.Name == recorded.ID {
+					seen = true
+				}
+			}
+		}
+		if !seen {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("deleted workspace remained advertised: %+v", entries)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if count := strings.Count(stderr.String(), "task-corrupt"); count != 1 {
 		t.Fatalf("corrupt-record warning repeated %d times: %s", count, stderr.String())
 	}

@@ -989,6 +989,7 @@ func scanServiceWorkspaces(ctx context.Context, state string, service *t3.Servic
 	items, listWarnings := workspace.ListPartial(state)
 	warnings = append(warnings, listWarnings...)
 	scanned = len(items) + len(listWarnings)
+	constructible := make([]string, 0, len(items))
 	for _, item := range items {
 		exported, err := serviceWorkspaceFor(ctx, state, item.ID)
 		if err != nil {
@@ -1003,13 +1004,35 @@ func scanServiceWorkspaces(ctx context.Context, state string, service *t3.Servic
 			if errors.Is(err, t3.ErrServiceWorkspaceExists) {
 				if refreshErr := service.UpdateWorkspaceMetadata(item.ID, exported.Metadata); refreshErr != nil {
 					warnings = append(warnings, fmt.Errorf("refresh %s metadata: %w", item.ID, refreshErr))
+					continue
 				}
+				constructible = append(constructible, item.ID)
 				continue
 			}
 			warnings = append(warnings, fmt.Errorf("register %s: %w", item.ID, err))
 			continue
 		}
+		constructible = append(constructible, item.ID)
 		registered++
+	}
+	// A missing/deleted record cannot be unregistered because x/serve factories
+	// remain responsible for already admitted drain, but it must immediately
+	// stop being evidence of future constructibility. Only publish the narrowed
+	// set when the inventory root itself was readable; otherwise a transient
+	// directory error would erase every capability rather than merely failing
+	// closed for the affected scan. Per-record warnings are still a complete
+	// scan: those records are deliberately absent from constructibility.
+	inventoryReadable := true
+	if len(items) == 0 {
+		for _, warning := range listWarnings {
+			if !strings.HasPrefix(warning.Error(), "task-") {
+				inventoryReadable = false
+				break
+			}
+		}
+	}
+	if inventoryReadable {
+		service.NoteWorkspaceScan(constructible)
 	}
 	return registered, scanned, warnings
 }

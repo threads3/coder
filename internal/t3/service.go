@@ -196,6 +196,15 @@ type Service struct {
 	bindingsMu        sync.RWMutex
 	bindings          map[string]string
 	workspaceMetadata map[string]map[string]string
+	// scanInitialized/scanConstructible are the worker's most recent complete
+	// inventory observation. Registration intentionally remains immutable so
+	// already queued rows can drain, but a deleted workspace must not keep
+	// advertising future constructibility merely because its process-local
+	// factory is still retained for that drain. The zero value means no scan has
+	// completed (as in statically constructed tests/services) and does not
+	// filter the catalog.
+	scanInitialized   bool
+	scanConstructible map[string]bool
 
 	// Remote synchronization is separate from heartbeat publication: a pure
 	// control plane publishes no execution capability, but it must still import
@@ -1092,10 +1101,14 @@ func (s *Service) workerHeartbeatSnapshot() (serve.SQLWorkerHeartbeat, int) {
 			// back to a process that can never execute it.
 			continue
 		}
-		advertised := serve.SQLWorkerAgent{Name: info.Name, Placement: info.Placement}
 		s.bindingsMu.RLock()
+		scanFiltered := s.scanInitialized && !s.scanConstructible[info.Name]
 		metadata := s.workspaceMetadata[info.Name]
 		s.bindingsMu.RUnlock()
+		if scanFiltered {
+			continue
+		}
+		advertised := serve.SQLWorkerAgent{Name: info.Name, Placement: info.Placement}
 		if len(metadata) != 0 {
 			// encoding/json orders map keys deterministically, so the heartbeat's
 			// canonical payload remains byte-stable across identical scans.
@@ -1703,6 +1716,25 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	s.factories = append(s.factories, factory)
 	s.factoriesMu.Unlock()
 	return nil
+}
+
+// NoteWorkspaceScan records the scan-observed set of workspaces that remain
+// constructible in this execution domain. It deliberately does not unregister
+// factories: rows already admitted may still need their in-process constructor
+// to drain and report their own failure. The set only narrows future heartbeat
+// capability evidence, which is what remote migration/reinstatement consumes.
+// Callers must invoke it only for a complete inventory scan; an unreadable
+// inventory root must leave the prior generation intact rather than wiping all
+// capabilities because the scan itself failed.
+func (s *Service) NoteWorkspaceScan(constructible []string) {
+	present := make(map[string]bool, len(constructible))
+	for _, name := range constructible {
+		present[name] = true
+	}
+	s.bindingsMu.Lock()
+	s.scanInitialized = true
+	s.scanConstructible = present
+	s.bindingsMu.Unlock()
 }
 
 // UpdateWorkspaceMetadata refreshes the mutable display/routing facts for an
