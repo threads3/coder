@@ -51,6 +51,12 @@ func restoreTaskCheckpointWithArtifactHistory(ctx context.Context, state string,
 type taskRestoreOptions struct {
 	ValidateRouting bool
 	SessionStore    log.Store
+	// SkipThreadStatePreflight is used only by migration-owned reverse recovery.
+	// It does not skip process leases, checkpoint resolution, safety capture or
+	// artifact preservation; it only suppresses the shared-store approval/effect
+	// scan that cannot distinguish same-path source threads from target-local
+	// threads in v0's required cross-machine path convention.
+	SkipThreadStatePreflight bool
 }
 
 func restoreTaskCheckpointWithArtifactHistoryOptions(ctx context.Context, state string, item workspace.Workspace, target string, stderr io.Writer, options taskRestoreOptions) taskRestoreResult {
@@ -139,7 +145,10 @@ func restoreTaskCheckpointWithArtifactHistoryOptions(ctx context.Context, state 
 			additionalStores = append(additionalStores, t3.RestoreStoreSource{Store: threads})
 		}
 	}
-	restored, err := t3.RestoreCheckpointWithHook(ctx, cfg, item.Thread, target, beforeUndo, additionalStores...)
+	restored, err := t3.RestoreCheckpointWithHookOptions(ctx, cfg, item.Thread, target, t3.RestoreCheckpointOptions{
+		BeforeUndo:               beforeUndo,
+		SkipThreadStatePreflight: options.SkipThreadStatePreflight,
+	}, additionalStores...)
 	out.Restore = restored
 	out.Err = err
 	if err != nil {

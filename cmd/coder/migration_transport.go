@@ -1256,6 +1256,15 @@ func unlockServiceMigration(ctx context.Context, state string, service *t3.Servi
 	restore := restoreTaskCheckpointWithArtifactHistoryOptions(ctx, state, backupItem, migration.TargetSafetyCheckpoint, io.Discard, taskRestoreOptions{
 		ValidateRouting: false,
 		SessionStore:    service.ThreadStore(),
+		// Migration v0 deliberately requires active threads and the target scan
+		// checkout to use the same absolute workdir spelling across machines. A
+		// shared-store scan therefore cannot distinguish a paused source approval
+		// (which belongs to the untouched source machine and is precisely what the
+		// operator will answer after routing is released) from target-local durable
+		// state. Rolling back to the first pre-import checkpoint is safe for the
+		// latter too because it moves the target back toward the bytes those threads
+		// expected; the migration package state being discarded is foreign to them.
+		SkipThreadStatePreflight: true,
 	})
 	appendAudit := func(status string, cause error) error {
 		if restore.Restore.SafetyCheckpoint == "" {

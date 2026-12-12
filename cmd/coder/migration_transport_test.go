@@ -1011,6 +1011,34 @@ func TestServiceMigrationUnlockEndToEnd(t *testing.T) {
 		t.Fatalf("capture migration package before unlock: %v", err)
 	}
 
+	// Seed the deadlock shape reported by review: in a real cross-machine v0
+	// deployment the source thread's immutable workdir has the same absolute
+	// spelling as the target checkout. This synthetic test uses distinct local
+	// directories for source/target, so the thread is inserted only after export
+	// to avoid tripping the source-path binding fixture; the unlock scan sees the
+	// same shared-store shape either way. The non-input await represents a paused
+	// source approval that cannot be answered while the migration hold is frozen.
+	threads := controlService.ThreadStore()
+	if threads == nil {
+		t.Fatal("control service thread store unavailable")
+	}
+	threadHandle, err := threads.Create(ctx, log.Header{ID: sourceWorkspace.Thread, Meta: map[string]string{
+		"agent": sourceWorkspace.ID, "thread": sourceWorkspace.Thread, "workdir": targetPath,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitEntry, err := log.Await.New(log.AwaitData{Key: "tool/approval/paused-source"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := threadHandle.Append(ctx, awaitEntry); err != nil {
+		t.Fatal(err)
+	}
+	if err := threadHandle.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	if _, err := controlService.RequestServiceMigrationUnlock(ctx, sourceWorkspace.ID); err != nil {
 		t.Fatalf("request migration unlock: %v", err)
 	}

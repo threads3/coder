@@ -83,6 +83,19 @@ func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, addit
 	return RestoreCheckpointWithHook(ctx, cfg, thread, id, nil, additionalStores...)
 }
 
+// RestoreCheckpointOptions is the internal product-controlled form of
+// RestoreCheckpoint. SkipThreadStatePreflight is deliberately narrow: ordinary
+// operator rollback must keep scanning durable approvals/effects, but migration
+// unlock is a reverse recovery to the exact pre-import target state. In that
+// case threads belonging to the source execution domain may share the same
+// absolute workdir spelling without being endangered by target rollback, and
+// any pre-import target-local paused thread is being moved back toward the
+// bytes it expected rather than having its own writes discarded.
+type RestoreCheckpointOptions struct {
+	BeforeUndo               func(context.Context, string) error
+	SkipThreadStatePreflight bool
+}
+
 // RestoreCheckpointWithHook is RestoreCheckpoint plus one product audit seam.
 // beforeUndo runs after the mandatory safety checkpoint exists and before any
 // worktree file is rolled back. It receives that checkpoint ID because audit
@@ -91,6 +104,15 @@ func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, addit
 // mutation; the already-created safety checkpoint is still returned so the
 // caller can audit the precise pre-restore state.
 func RestoreCheckpointWithHook(ctx context.Context, cfg Config, thread, id string, beforeUndo func(context.Context, string) error, additionalStores ...RestoreStoreSource) (CheckpointRestore, error) {
+	return RestoreCheckpointWithHookOptions(ctx, cfg, thread, id, RestoreCheckpointOptions{BeforeUndo: beforeUndo}, additionalStores...)
+}
+
+// RestoreCheckpointWithHookOptions implements the audited restore pipeline.
+// The thread-state skip is not a general escape hatch: process leases, exact
+// checkpoint resolution, mandatory safety checkpoint creation and the audit
+// hook all remain mandatory, so only callers that own a migration reverse-recovery
+// proof should set it.
+func RestoreCheckpointWithHookOptions(ctx context.Context, cfg Config, thread, id string, options RestoreCheckpointOptions, additionalStores ...RestoreStoreSource) (CheckpointRestore, error) {
 	// Validate the target before creating the mandatory safety backup. An
 	// operator typo or corrupt task record must not add a new checkpoint ref and
 	// then fail only inside UndoCheckpoint.
@@ -166,21 +188,23 @@ func RestoreCheckpointWithHook(ctx context.Context, cfg Config, thread, id strin
 			defer view.close()
 		}
 	}
-	var states []threadState
-	for _, view := range views {
-		viewStates, err := restoreThreadStates(ctx, view.store, cfg.Workdir, thread, view.shared)
-		if err != nil {
-			return CheckpointRestore{}, err
+	if !options.SkipThreadStatePreflight {
+		var states []threadState
+		for _, view := range views {
+			viewStates, err := restoreThreadStates(ctx, view.store, cfg.Workdir, thread, view.shared)
+			if err != nil {
+				return CheckpointRestore{}, err
+			}
+			states = append(states, viewStates...)
 		}
-		states = append(states, viewStates...)
-	}
-	for _, state := range states {
-		if len(state.effects) != 0 {
-			return CheckpointRestore{}, ErrRestoreNeedsReconciliation
-		}
-		for key := range state.awaits {
-			if !strings.HasPrefix(key, "agent/input/") {
-				return CheckpointRestore{}, ErrRestoreAwaitingAnswer
+		for _, state := range states {
+			if len(state.effects) != 0 {
+				return CheckpointRestore{}, ErrRestoreNeedsReconciliation
+			}
+			for key := range state.awaits {
+				if !strings.HasPrefix(key, "agent/input/") {
+					return CheckpointRestore{}, ErrRestoreAwaitingAnswer
+				}
 			}
 		}
 	}
@@ -210,8 +234,8 @@ func RestoreCheckpointWithHook(ctx context.Context, cfg Config, thread, id strin
 		return CheckpointRestore{}, fmt.Errorf("create restore safety checkpoint: %w", err)
 	}
 	result := CheckpointRestore{Checkpoint: id, SafetyCheckpoint: backup.ID}
-	if beforeUndo != nil {
-		if err := beforeUndo(ctx, backup.ID); err != nil {
+	if options.BeforeUndo != nil {
+		if err := options.BeforeUndo(ctx, backup.ID); err != nil {
 			return result, fmt.Errorf("prepare checkpoint restore audit (pre-restore safety checkpoint %s): %w", backup.ID, err)
 		}
 	}
