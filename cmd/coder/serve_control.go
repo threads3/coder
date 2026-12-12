@@ -1022,10 +1022,11 @@ func scanServiceWorkspaces(ctx context.Context, state string, service *t3.Servic
 	// A missing/deleted record cannot be unregistered because x/serve factories
 	// remain responsible for already admitted drain, but it must immediately
 	// stop being evidence of future constructibility. Only publish the narrowed
-	// set when the inventory root itself was readable; otherwise a transient
-	// directory error would erase every capability rather than merely failing
-	// closed for the affected scan. Per-record warnings are still a complete
-	// scan: those records are deliberately absent from constructibility.
+	// set when the inventory root itself was readable and the scan context was
+	// not cancelled; otherwise a transient directory/error or disconnected API
+	// request would erase every capability rather than merely failing closed for
+	// the affected scan. Per-record warnings are still a complete scan: those
+	// records are deliberately absent from constructibility.
 	inventoryReadable := true
 	if len(items) == 0 {
 		for _, warning := range listWarnings {
@@ -1035,7 +1036,7 @@ func scanServiceWorkspaces(ctx context.Context, state string, service *t3.Servic
 			}
 		}
 	}
-	if inventoryReadable {
+	if inventoryReadable && ctx.Err() == nil {
 		service.NoteWorkspaceScan(constructible)
 	}
 	return registered, scanned, warnings

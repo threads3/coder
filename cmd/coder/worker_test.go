@@ -118,6 +118,29 @@ func TestScanWorkerWorkspacesRegistersNewTasksIdempotently(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	// A disconnected/cancelled scan request is not a complete inventory scan:
+	// it must leave the prior heartbeat generation intact instead of publishing
+	// the partial empty prefix produced by cancelled Git validation.
+	cancelled, cancelScan := context.WithCancel(t.Context())
+	cancelScan()
+	_ = scanWorkerWorkspaces(cancelled, state, service, tokenFile, reporter)
+	time.Sleep(50 * time.Millisecond)
+	entries, err := service.WorkerDirectory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stillAdvertised := false
+	for _, entry := range entries {
+		for _, capability := range entry.Agents {
+			if capability.Name == recorded.ID {
+				stillAdvertised = true
+			}
+		}
+	}
+	if !stillAdvertised {
+		t.Fatalf("cancelled scan hid healthy workspace: %+v", entries)
+	}
+
 	// Forking a task changes the thread that subsequent revisions must use,
 	// but it does not change the task identity. A rescan of the already
 	// registered workspace must therefore refresh heartbeat metadata instead of
