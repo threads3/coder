@@ -45,13 +45,13 @@ v0 仍不是完整托管 worker 池：
 文件必须是 regular file、不得带任何 group/other 权限（通常 `chmod 0600`）、恰好一个 JSON object。SQLite 是缺省值；网络后端示例：
 
 ```json
-{"backend":"postgres","dsn":"postgres://user:password@db.example.internal/coder"}
+{"backend":"postgres","dsn":"postgres://user:password@db.example.internal/coder?sslmode=verify-full"}
 ```
 
 或：
 
 ```json
-{"backend":"mysql","dsn":"user:password@tcp(db.example.internal:3306)/coder"}
+{"backend":"mysql","dsn":"user:password@tcp(db.example.internal:3306)/coder?tls=true"}
 ```
 
 `service-store.json` 只能由 operator 在受保护目录中显式创建/修改；不要用命令行参数传 DSN，避免 shell history 成为凭据存储。coder 不会把 DSN 复制进 `workspace.json`、事件或错误文本。网络数据库会持有 transcript、审批和队列内容，因此它是证据信任边界的一部分：远程部署时应使用专用数据库、最小权限账号和数据库原生 TLS 参数。backend family 是非敏感迁移元数据：新任务会记录 `session_store_backend`；早期 shared-sql 记录缺省视为 `sqlite`。此后直接把配置切到另一个 backend family 或另一个数据库不是迁移，resume/service 会 fail-closed，而不是在空数据库里假装线程不存在。修改 `service-store.json` 后必须重启所有 `coder serve`/`coder worker`；仍在运行的进程会用内存中的后端一致性指纹拒绝新 workspace 操作，避免把新旧数据库写成分裂历史。

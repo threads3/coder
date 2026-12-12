@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -215,6 +216,28 @@ func ServiceStoreFingerprint(cfg ServiceStoreConfig, sqlitePath string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+var serviceStoreConnStringLiteral = regexp.MustCompile("`[^`]*`")
+
+// sanitizeServiceStoreError removes credential-bearing connection strings
+// from backend constructor errors. pgx already masks userinfo and keyword
+// passwords, but its parse diagnostics can quote a valid URL whose password
+// travels in the query string. Replacing only the exact input is not enough
+// because drivers may normalize quoting; redacting every backtick-quoted
+// conninfo literal is deliberately conservative and affects diagnostics, never
+// connection behavior. The original error is not wrapped afterward because
+// wrapping would keep the unsanitized text reachable through %v.
+func sanitizeServiceStoreError(err error, dsn string) error {
+	if err == nil {
+		return nil
+	}
+	text := err.Error()
+	if dsn != "" {
+		text = strings.ReplaceAll(text, dsn, "<redacted service store DSN>")
+	}
+	text = serviceStoreConnStringLiteral.ReplaceAllString(text, "`<redacted service store DSN>`")
+	return errors.New(text)
+}
+
 // serviceStoreOpenTimeout bounds network connection and schema initialization
 // when a standalone CLI command has no caller context to carry one. The schema
 // is small and additive; hanging forever in resume/restore would look like a
@@ -243,7 +266,7 @@ func openServiceSQLBackend(ctx context.Context, cfg ServiceStoreConfig, sqlitePa
 		}
 		db, err := storepostgres.Open(openCtx, cfg.DSN)
 		if err != nil {
-			return nil, fmt.Errorf("open postgres service store: %w", err)
+			return nil, fmt.Errorf("open postgres service store: %w", sanitizeServiceStoreError(err, cfg.DSN))
 		}
 		writer, dialect := db.SQLDB()
 		return &serviceSQLBackend{writer: writer, dialect: dialect, closer: db}, nil
@@ -253,7 +276,7 @@ func openServiceSQLBackend(ctx context.Context, cfg ServiceStoreConfig, sqlitePa
 		}
 		db, err := storemysql.Open(openCtx, cfg.DSN)
 		if err != nil {
-			return nil, fmt.Errorf("open mysql service store: %w", err)
+			return nil, fmt.Errorf("open mysql service store: %w", sanitizeServiceStoreError(err, cfg.DSN))
 		}
 		return &serviceSQLBackend{writer: db.Writer(), dialect: log.MySQL, closer: db}, nil
 	default:

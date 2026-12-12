@@ -110,6 +110,26 @@ func TestOpenServiceStoreForStateUsesExplicitSQLiteConfig(t *testing.T) {
 	}
 }
 
+// TestNetworkStoreOpenErrorRedactsQueryPassword reproduces pgx's valid-URL
+// parse diagnostic for a query-string password. Startup prints backend errors
+// to stderr, so the credential must not survive in that operational text.
+func TestNetworkStoreOpenErrorRedactsQueryPassword(t *testing.T) {
+	const secret = "secret-query-password"
+	_, err := openServiceSQLBackend(context.Background(), ServiceStoreConfig{
+		Backend: ServiceStoreBackendPostgres,
+		DSN:     "postgres://example.invalid/db?password=" + secret + "&sslmode=bogus",
+	}, "")
+	if err == nil {
+		t.Fatal("invalid postgres TLS mode unexpectedly succeeded")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("backend error leaked query password: %v", err)
+	}
+	if !strings.Contains(err.Error(), "redacted service store DSN") {
+		t.Fatalf("backend error lacks redaction marker: %v", err)
+	}
+}
+
 // TestOpenServiceStoreNetworkIntegration is an opt-in smoke test for the two
 // network backends. Offline CI skips it because operator credentials and a
 // database server are intentionally not part of the standard test contract;
