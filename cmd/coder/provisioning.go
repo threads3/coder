@@ -345,17 +345,28 @@ func validateProvisionedLaunchRecord(w workspace.Workspace, launch taskLaunchSet
 }
 
 // executeServiceProvisionWithRenewal keeps the SQL claim alive while clone or
-// executeServiceProvisionWithRenewal keeps the SQL claim alive while clone or
 // worktree creation is in progress. Losing renewal ownership cancels local work
 // before completion: continuing after another worker owns the row could turn a
 // legitimate stale-claim recovery into two racing materializations.
 func executeServiceProvisionWithRenewal(ctx context.Context, state string, service *t3.Service, tokenFile string, provision t3.ServiceProvision) (runID, warning string, err error) {
+	return executeServiceProvisionWithRenewalDeadline(ctx, state, service, tokenFile, provision, serviceProvisionExecutionTimeout)
+}
+
+// serviceProvisionExecutionTimeout is deliberately not an operator setting in
+// v0. A large clone may legitimately take minutes, but an unreachable SSH
+// endpoint or credential prompt must not renew its SQL claim forever and block
+// every later intake row behind it. Fifteen minutes is a conservative material
+// upper bound for the worker-local phase; expiry is recorded as a provisioning
+// failure so the operator can correct the source and explicitly retry.
+const serviceProvisionExecutionTimeout = 15 * time.Minute
+
+func executeServiceProvisionWithRenewalDeadline(ctx context.Context, state string, service *t3.Service, tokenFile string, provision t3.ServiceProvision, timeout time.Duration) (runID, warning string, err error) {
 	type result struct {
 		runID   string
 		warning string
 		err     error
 	}
-	opCtx, cancel := context.WithCancel(ctx)
+	opCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	done := make(chan result, 1)
 	go func() {
@@ -371,19 +382,26 @@ func executeServiceProvisionWithRenewal(ctx context.Context, state string, servi
 		case <-ticker.C:
 			if renewErr := service.RenewServiceProvisionClaim(ctx, provision.Task); renewErr != nil {
 				cancel()
-				result := <-done
-				if result.err != nil {
-					return "", "", fmt.Errorf("renew provision claim: %w; execution stopped: %v", renewErr, result.err)
-				}
+				// Do not wait indefinitely for local work to notice cancellation:
+				// the renewal ownership conflict is already the terminal truth for
+				// this claimant. Every later admission step still uses opCtx, so a
+				// genuinely stuck operation cannot use this return as permission to
+				// publish new work after losing the SQL claim.
 				return "", "", fmt.Errorf("renew provision claim: %w", renewErr)
 			}
-		case <-ctx.Done():
-			cancel()
-			result := <-done
-			if result.err != nil {
-				return "", "", result.err
+		case <-opCtx.Done():
+			// The result channel gets priority when cancellation and completion
+			// race; a successful durable admission must not be re-labelled as a
+			// timeout merely because the select observed the deadline first.
+			select {
+			case result := <-done:
+				return result.runID, result.warning, result.err
+			default:
 			}
-			return "", "", ctx.Err()
+			if ctx.Err() == nil && errors.Is(opCtx.Err(), context.DeadlineExceeded) {
+				return "", "", fmt.Errorf("provision execution exceeded fixed %s deadline", timeout)
+			}
+			return "", "", opCtx.Err()
 		}
 	}
 }

@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -509,5 +512,55 @@ func TestRemoteProvisionRecoveryPreservesInitialCheckpoint(t *testing.T) {
 	}
 	if after.Checkpoint != before.Checkpoint {
 		t.Fatalf("recovery checkpoint = %q, want original %q", after.Checkpoint, before.Checkpoint)
+	}
+}
+
+// TestRemoteProvisionCloneDeadline reproduces the network/credential stall
+// class with a TCP listener that accepts SSH but never speaks the protocol.
+// Renewal must not keep that row alive forever: the worker-local execution has
+// a fixed deadline, after which processing returns an operator-visible failure
+// instead of starving every later intake item indefinitely.
+func TestRemoteProvisionCloneDeadline(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	root := t.TempDir()
+	_, target, targetPlacement, targetState := provisionTestServices(t, root)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}()
+		}
+	}()
+	ctx := context.Background()
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloneURL := "ssh://git@" + listener.Addr().String() + "/owner/repo.git"
+	started, err := target.StartRemoteServiceProvision(ctx, taskID, targetPlacement, provisionTestSpec(t3.ServiceProvisionSourceClone, cloneURL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := target.ClaimServiceProvision(ctx, taskID, started.Revision)
+	if err != nil || !ok {
+		t.Fatalf("claim stalled provision = %v %v", ok, err)
+	}
+	before := time.Now()
+	_, _, err = executeServiceProvisionWithRenewalDeadline(ctx, targetState, target, "", claimed, 200*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "deadline") {
+		t.Fatalf("stalled clone error = %v", err)
+	}
+	if elapsed := time.Since(before); elapsed > 5*time.Second {
+		t.Fatalf("stalled clone deadline took %s", elapsed)
 	}
 }
