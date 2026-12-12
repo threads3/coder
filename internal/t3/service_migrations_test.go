@@ -539,3 +539,60 @@ func TestMigrationSourceInferenceIgnoresControlPlaneConstructibility(t *testing.
 		t.Fatalf("execution-capable local source=%q, want %q", source, execution.ExecutionPlacement())
 	}
 }
+
+// TestRetargetedSourceHeartbeatRemainsMigrationEvidence pins the reverse-
+// migration edge of retained source checkouts. New input must not treat the
+// source as its admission placement, but the worker directory still needs an
+// explicit, marked scan record proving that the old checkout exists; otherwise
+// an operator can never migrate the task back.
+func TestRetargetedSourceHeartbeatRemainsMigrationEvidence(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, Workers: 1, Token: "test-token", WorkerHeartbeatInterval: time.Hour}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	ctx := t.Context()
+	agent := "task-reverse-migration"
+	thread := ServiceThreadID(agent)
+	workdir := filepath.Join(dir, "checkout")
+	if err := service.RegisterWorkspace(ServiceWorkspace{
+		Name:   agent,
+		Config: Config{Workdir: workdir},
+		Metadata: map[string]string{
+			ServiceWorkspaceMetadataThread:    thread,
+			ServiceWorkspaceMetadataWorkspace: workdir,
+		},
+		Lock: func(context.Context) (func() error, error) { return func() error { return nil }, nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	service.NoteWorkspaceScan([]string{agent})
+	assignments, err := service.workerAssignments()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assignments.EnsureWorkerAssignment(ctx, agent, store.placementKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assignments.BeginWorkerAssignmentMigration(ctx, agent, store.placementKey); err != nil {
+		t.Fatal(err)
+	}
+	targetPlacement := "coder-exec-reverse-target"
+	if _, err := assignments.CompleteWorkerAssignmentMigration(ctx, agent, store.placementKey, targetPlacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.retargetWorkspaceAdmission(agent, targetPlacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.PublishWorkerHeartbeatNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.requireAdvertisedAssignmentTarget(ctx, agent, store.placementKey); err != nil {
+		t.Fatalf("retained source checkout cannot validate reverse migration target: %v", err)
+	}
+}

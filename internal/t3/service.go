@@ -58,6 +58,15 @@ const (
 	ServiceWorkspaceMetadataIssueRepo      = "issue_repository"
 	ServiceWorkspaceMetadataIssueNumber    = "issue_number"
 	ServiceWorkspaceMetadataIssueTitle     = "issue_title"
+	// ServiceWorkspaceMetadataMigrationRetained marks a heartbeat row for a
+	// checkout whose admission registration has already migrated away. The row
+	// is scan evidence for an explicit reverse migration, not ordinary routing
+	// constructibility.
+	ServiceWorkspaceMetadataMigrationRetained = "migration_retained"
+	// ServiceWorkspaceMetadataAdmissionPlacement records where new input is
+	// routed while the retained checkout remains available only for drain and
+	// reverse-migration evidence.
+	ServiceWorkspaceMetadataAdmissionPlacement = "admission_placement"
 
 	maxServiceWorkspaceMetadataEntries = 32
 	maxServiceWorkspaceMetadataKey     = 64
@@ -1136,14 +1145,30 @@ func (s *Service) workerHeartbeatSnapshot() (serve.SQLWorkerHeartbeat, int) {
 			continue
 		}
 		s.bindingsMu.RLock()
-		_, admissionRetargeted := s.admissionRetargets[info.Name]
-		scanFiltered := admissionRetargeted || (s.scanInitialized && !s.scanConstructible[info.Name])
+		admissionPlacement, admissionRetargeted := s.admissionRetargets[info.Name]
+		scanFiltered := s.scanInitialized && !s.scanConstructible[info.Name]
 		metadata := s.workspaceMetadata[info.Name]
 		s.bindingsMu.RUnlock()
 		if scanFiltered {
 			continue
 		}
 		advertised := serve.SQLWorkerAgent{Name: info.Name, Placement: info.Placement}
+		if admissionRetargeted {
+			// Constructibility and admission are deliberately different after a
+			// checkout migration. The file scan still proves the old checkout exists
+			// (which an explicit reverse migration needs), while registry placement
+			// has already moved new input to the target. Publish the physical domain
+			// plus explicit markers instead of either hiding the evidence or
+			// pretending the stale checkout is the current admission owner.
+			advertised.Placement = s.store.placementKey
+			metadataCopy := make(map[string]string, len(metadata)+2)
+			for key, value := range metadata {
+				metadataCopy[key] = value
+			}
+			metadataCopy[ServiceWorkspaceMetadataMigrationRetained] = "true"
+			metadataCopy[ServiceWorkspaceMetadataAdmissionPlacement] = admissionPlacement
+			metadata = metadataCopy
+		}
 		if len(metadata) != 0 {
 			// encoding/json orders map keys deterministically, so the heartbeat's
 			// canonical payload remains byte-stable across identical scans.
@@ -1445,6 +1470,13 @@ func (s *Service) DiscoverRemoteWorkspaces(ctx context.Context) (ServiceRemoteWo
 			if metadataErr != nil {
 				warnings["remote workspace "+capability.Name+" metadata is not a coder string map: "+metadataErr.Error()] = true
 				metadata = map[string]string{}
+			}
+			if metadata[ServiceWorkspaceMetadataMigrationRetained] == "true" {
+				// Retained source evidence is intentionally raw-directory input for
+				// explicit reverse migration validation. It is not a mergeable remote
+				// candidate: durable assignment authority already routes new work to
+				// the admission placement recorded beside the marker.
+				continue
 			}
 			if thread := metadata[ServiceWorkspaceMetadataThread]; thread != "" && thread != ServiceThreadID(capability.Name) {
 				// The canonical thread is the control-plane routing key for product

@@ -390,10 +390,11 @@ func (s *Service) retargetWorkspaceAdmission(agent, placement string) error {
 			s.scanConstructible[agent] = true
 		}
 	} else {
+		// Do not rewrite scanConstructible here: it must continue to mean whether
+		// the physical checkout was observed. Reverse migration validation depends
+		// on that distinction, while admissionRetargets separately prevents the
+		// retained copy from being treated as current routing authority.
 		s.admissionRetargets[agent] = placement
-		if s.scanInitialized && s.scanConstructible != nil {
-			s.scanConstructible[agent] = false
-		}
 	}
 	s.bindingsMu.Unlock()
 	return nil
