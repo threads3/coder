@@ -13,6 +13,7 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -1141,6 +1142,19 @@ func (s *Service) workerHeartbeatSnapshot(ctx context.Context, requiredAgents ..
 		placements = append(placements, s.store.placementKey)
 	}
 	catalog := s.registry.Catalog()
+	// Scan results are necessarily periodic, but deletion must not remain valid
+	// constructibility evidence for another whole scan interval. The registered
+	// factory carries the immutable execution workdir, so re-check its existence
+	// at publication time. This does not prove that the checkout is clean or
+	// current—the migration importer still performs those checks—but it closes
+	// the unsafe window in which a cleaned-up worktree can authorize reverse
+	// migration and freeze input before import discovers that no bytes remain.
+	s.factoriesMu.Lock()
+	factoryWorkdirs := make(map[string]string, len(s.factories))
+	for _, factory := range s.factories {
+		factoryWorkdirs[factory.name] = factory.cfg.Workdir
+	}
+	s.factoriesMu.Unlock()
 	agents := make([]serve.SQLWorkerAgent, 0, len(catalog))
 	for _, info := range catalog {
 		if info.Remote {
@@ -1158,6 +1172,12 @@ func (s *Service) workerHeartbeatSnapshot(ctx context.Context, requiredAgents ..
 		s.bindingsMu.RUnlock()
 		if scanFiltered {
 			continue
+		}
+		if workdir := factoryWorkdirs[info.Name]; workdir != "" {
+			workdirInfo, workdirErr := os.Stat(workdir)
+			if workdirErr != nil || !workdirInfo.IsDir() {
+				continue
+			}
 		}
 		advertised := serve.SQLWorkerAgent{Name: info.Name, Placement: info.Placement}
 		if admissionRetargeted {

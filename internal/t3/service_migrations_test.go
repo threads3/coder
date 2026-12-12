@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -561,6 +562,9 @@ func TestRetargetedSourceHeartbeatRemainsMigrationEvidence(t *testing.T) {
 	agent := "task-reverse-migration"
 	thread := ServiceThreadID(agent)
 	workdir := filepath.Join(dir, "checkout")
+	if err := os.Mkdir(workdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := service.RegisterWorkspace(ServiceWorkspace{
 		Name:   agent,
 		Config: Config{Workdir: workdir},
@@ -668,5 +672,45 @@ func TestPublishWorkerHeartbeatNowPrioritizesMigrationCutover(t *testing.T) {
 	}
 	if !ordinaryHasRequired {
 		t.Fatalf("ordinary heartbeat would overwrite the prioritized migration cutover row; bounded agents end with %+v", ordinary.Agents[len(ordinary.Agents)-3:])
+	}
+}
+
+// TestHeartbeatOmitsDeletedCheckout reproduces the stale reverse-migration
+// evidence window: scan results are cached, but checkout deletion must not keep
+// advertising physical constructibility until the next scan. Reverse migration
+// validates against these rows before freezing new input, so stale rows can
+// authorize a target whose bytes no longer exist.
+func TestHeartbeatOmitsDeletedCheckout(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, Workers: 1, Token: "test-token", WorkerHeartbeatInterval: time.Hour}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	workdir := filepath.Join(dir, "deleted-checkout")
+	if err := os.Mkdir(workdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const agent = "task-deleted-checkout"
+	if err := service.RegisterWorkspace(ServiceWorkspace{
+		Name:   agent,
+		Config: Config{Workdir: workdir},
+		Lock:   func(context.Context) (func() error, error) { return func() error { return nil }, nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	service.NoteWorkspaceScan([]string{agent})
+	if err := os.RemoveAll(workdir); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _ := service.workerHeartbeatSnapshot(t.Context())
+	for _, capability := range snapshot.Agents {
+		if capability.Name == agent {
+			t.Fatalf("deleted checkout remained advertised as constructible: %+v", capability)
+		}
 	}
 }
