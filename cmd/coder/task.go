@@ -112,6 +112,14 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 					_ = store.Close()
 					return fmt.Errorf("inspect checkout migration before cleanup: %w", migrationErr)
 				}
+				if migrationErr == nil && migration.State == t3.ServiceMigrationCompleted && migration.TargetPlacement != store.ExecutionPlacement() {
+					// Migration moves task-scoped routing authority, while checkout
+					// cleanup is filesystem-local. Removing the old source copy must
+					// not revoke the live target assignment merely because both scans
+					// intentionally reuse the same durable task identity.
+					_ = store.Close()
+					return nil
+				}
 				_, revokeErr := t3.RevokeStoreWorkerAssignment(ctx, store, id)
 				closeErr := store.Close()
 				if err := errors.Join(revokeErr, closeErr); err != nil {
