@@ -370,3 +370,42 @@ func TestValidateProvisionCloneSource(t *testing.T) {
 		}
 	}
 }
+
+// TestRemoteProvisionRetryRemovesStaleWorktreeRegistration reproduces the
+// crash window after Git has registered the task worktree but before
+// workspace.json was published. Recovery may delete the incomplete task files,
+// but it must first unregister that provision-owned worktree; otherwise Git
+// refuses to add the same path on the corrected retry even though no durable
+// workspace evidence survived.
+func TestRemoteProvisionRetryRemovesStaleWorktreeRegistration(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	ctx := context.Background()
+	root := t.TempDir()
+	repo := provisionTestRepo(t, root, "stale-worktree-repo")
+	control, target, targetPlacement, targetState := provisionTestServices(t, root)
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskDir, err := workspace.TaskDir(targetState, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(taskDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, repo, "worktree", "add", "--detach", "--", filepath.Join(taskDir, "worktree"), "HEAD")
+	if _, err := control.StartRemoteServiceProvision(ctx, taskID, targetPlacement, provisionTestSpec(t3.ServiceProvisionSourcePath, repo)); err != nil {
+		t.Fatal(err)
+	}
+	if err := processServiceProvisions(ctx, targetState, target, ""); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := control.ServiceProvision(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completed.State != t3.ServiceProvisionCompleted {
+		t.Fatalf("stale worktree recovery provision = %+v", completed)
+	}
+}

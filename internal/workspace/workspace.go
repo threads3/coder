@@ -295,6 +295,46 @@ func resolvePath(path string) (string, error) {
 	return filepath.Join(resolved, filepath.Base(path)), nil
 }
 
+// RemoveWorktreeRegistration removes one exact registered worktree when its
+// parent lifecycle has already proved the checkout is disposable. Provisioning
+// needs this before deleting an unpublished partial task: RemoveAll alone
+// leaves Git's registration behind, and a later retry then cannot recreate the
+// same preallocated worktree path. The exact-path check prevents this helper
+// from pruning unrelated registrations for the same repository.
+func RemoveWorktreeRegistration(ctx context.Context, root, path string) error {
+	list, err := git(ctx, root, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return err
+	}
+	expected, err := resolvePath(path)
+	if err != nil {
+		return err
+	}
+	registered := false
+	for item := range strings.SplitSeq(list, "\x00") {
+		entry, ok := strings.CutPrefix(item, "worktree ")
+		if !ok {
+			continue
+		}
+		entry, err = resolvePath(entry)
+		if err != nil {
+			return err
+		}
+		if entry == expected {
+			registered = true
+			break
+		}
+	}
+	if !registered {
+		return nil
+	}
+	if _, err := git(ctx, root, "worktree", "remove", "--force", "--", path); err != nil {
+		return fmt.Errorf("remove incomplete registered worktree %q: %w", path, err)
+	}
+	return nil
+}
+
+// IsGitWorktree reports whether path is a usable non-bare Git worktree. Remote
 // IsGitWorktree reports whether path is a usable non-bare Git worktree. Remote
 // provisioning uses this as an idempotence check for its managed clone cache:
 // a completely cloned repository may be reused after a worker crash, while a

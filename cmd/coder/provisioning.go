@@ -159,7 +159,7 @@ func materializeProvisionClone(ctx context.Context, state, task, source string) 
 // missing source checkout is operator-visible evidence: provisioning must fail
 // rather than silently deleting a workspace that may already have reached queue
 // admission in a previous crashed attempt.
-func resetIncompleteProvisionWorkspace(state, task string) error {
+func resetIncompleteProvisionWorkspace(ctx context.Context, repository, state, task string) error {
 	taskDir, err := workspace.TaskDir(state, task)
 	if err != nil {
 		return err
@@ -168,6 +168,13 @@ func resetIncompleteProvisionWorkspace(state, task string) error {
 		return errors.New("existing task record is not reusable; refusing to delete published workspace evidence")
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect incomplete task record: %w", err)
+	}
+	// Git keeps worktree registration in the repository's common metadata, not
+	// inside the task directory. Remove that registration before deleting the
+	// provision-owned files; reversing the order strands the exact path and
+	// makes every later retry fail before it can reach the corrected setup step.
+	if err := workspace.RemoveWorktreeRegistration(ctx, repository, filepath.Join(taskDir, "worktree")); err != nil {
+		return err
 	}
 	if err := os.RemoveAll(taskDir); err != nil {
 		return fmt.Errorf("reset incomplete provision task directory: %w", err)
@@ -219,7 +226,7 @@ func executeServiceProvision(ctx context.Context, state string, service *t3.Serv
 		// by this same one-shot provision because task IDs are preallocated random
 		// identities. A directory with the record is evidence and is never reset
 		// here, even if opening it currently fails.
-		if resetErr := resetIncompleteProvisionWorkspace(state, provision.Task); resetErr != nil {
+		if resetErr := resetIncompleteProvisionWorkspace(ctx, repository, state, provision.Task); resetErr != nil {
 			return "", "", fmt.Errorf("open existing provision workspace: %w; reset incomplete state: %v", openErr, resetErr)
 		}
 		taskWorkspace, err = workspace.PrepareWithID(ctx, repository, state, false, provision.Task)
