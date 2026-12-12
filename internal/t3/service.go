@@ -82,6 +82,13 @@ type ServiceConfig struct {
 	// exported workspace, so even a loopback listener must require proof that
 	// the caller can read the operator's state directory.
 	Token string
+	// CurrentStoreFingerprint rereads the operator-owned service-store
+	// configuration and returns its process-local consistency token. Production
+	// installs this hook because service-store.json can be rotated while a
+	// long-lived process still owns the old pool. The hook is deliberately
+	// optional only for tests/custom embeddings; when present, errors and any
+	// mismatch fail closed without printing either fingerprint.
+	CurrentStoreFingerprint func() (string, error)
 }
 
 // Service owns the x/serve kernel plus every lazily constructed workspace
@@ -102,6 +109,12 @@ type Service struct {
 	// authorize inside the framework server; duplicating the bearer check here
 	// prevents the rejection itself from becoming an unauthenticated oracle.
 	token string
+	// currentStoreFingerprint is the service-store rotation detector described
+	// on ServiceConfig. It is not consulted during worker execution: rows
+	// already admitted to this process's durable backend are allowed to drain
+	// through that same backend. The detector belongs at admission boundaries,
+	// where rejecting new work prevents a split history before it is written.
+	currentStoreFingerprint func() (string, error)
 
 	bindingsMu  sync.RWMutex
 	bindings    map[string]string
@@ -115,6 +128,12 @@ type Service struct {
 // Scan-based registration treats it as a benign already-registered result,
 // while duplicate startup configuration remains an error.
 var ErrServiceWorkspaceExists = errors.New("service workspace agent already registered")
+
+// ErrServiceStoreConfigChanged means the operator edited the shared store
+// configuration after this process opened its pool. Existing rows may drain on
+// the old backend, but new admissions must wait for a deliberate service and
+// worker restart so they do not create split thread/queue history.
+var ErrServiceStoreConfigChanged = errors.New("service store configuration changed; restart service and workers before admitting new work")
 
 // ErrServiceThreadNotFound reports that workspace metadata points at a thread
 // absent from the shared service store. Product control endpoints use the
@@ -157,9 +176,15 @@ func (f *workspaceAgentFactory) workspaceConfig(ctx context.Context) (Config, er
 	if cfg.SessionStorePath != "" || cfg.SessionStoreConfig != nil {
 		return Config{}, fmt.Errorf("service workspace %q must use the service store object, not a private store path or config", f.name)
 	}
-	if cfg.ExpectedServiceStoreFingerprint != "" && cfg.ExpectedServiceStoreFingerprint != f.storeFingerprint {
-		return Config{}, fmt.Errorf("service workspace %q service store configuration changed; restart service and workers before using it", f.name)
-	}
+	// A mismatch between the reloaded launch fingerprint and this process's
+	// pool is intentionally not fatal here. build is reached only after work
+	// has already been admitted to this process's durable backend (or after the
+	// HTTP admission guard accepted it while the backend was current). Using
+	// the process-old store is exactly how those rows drain consistently after
+	// credential rotation. New registrations and new mutating HTTP admissions
+	// are the fail-closed boundaries; turning this worker error into x/serve's
+	// terminal failure would acknowledge and delete durable work without ever
+	// executing it.
 	cfg.SessionStore = f.store
 	return cfg, nil
 }
@@ -508,11 +533,12 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 		return nil, errors.New("service store is required")
 	}
 	service := &Service{
-		registry:         serve.NewRegistry(),
-		store:            cfg.Store,
-		controlPlaneOnly: cfg.DisableWorkers,
-		token:            cfg.Token,
-		bindings:         map[string]string{},
+		registry:                serve.NewRegistry(),
+		store:                   cfg.Store,
+		controlPlaneOnly:        cfg.DisableWorkers,
+		token:                   cfg.Token,
+		currentStoreFingerprint: cfg.CurrentStoreFingerprint,
+		bindings:                map[string]string{},
 	}
 	fail := func(err error) (*Service, error) {
 		_ = service.Close()
@@ -625,6 +651,13 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 // identity semantics while still letting the product intake API use the same
 // durable queue as REST-created runs.
 func (s *Service) EnqueuePrompt(ctx context.Context, agentName, thread, prompt string) (string, error) {
+	// Product endpoints normally reject rotation before request decoding, but
+	// admission is the last durable-write boundary and must not depend on every
+	// future caller remembering that check. Already queued rows are unaffected:
+	// they are consumed by workers rather than admitted through this method.
+	if err := s.CheckStoreConfigCurrent(); err != nil {
+		return "", err
+	}
 	return s.server.EnqueueRunAs(ctx, serviceTenant, serviceUser, agentName, thread, deep.UserMessages(deep.UserText(prompt)))
 }
 
@@ -708,44 +741,103 @@ func (s *Service) WorkspaceRegistered(name string) bool {
 	return ok
 }
 
+// CheckStoreConfigCurrent compares the live operator configuration with the
+// backend this process actually opened. It is exported inside coder for the
+// product control endpoints that are routed outside the framework handler.
+// Reload errors are fail-closed because an unreadable rotation file cannot
+// prove that admission would still write the backend workers are draining.
+func (s *Service) CheckStoreConfigCurrent() error {
+	if s.currentStoreFingerprint == nil {
+		return nil
+	}
+	current, err := s.currentStoreFingerprint()
+	if err != nil {
+		return fmt.Errorf("reload service store configuration: %w", err)
+	}
+	if current != s.store.fingerprint {
+		return ErrServiceStoreConfigChanged
+	}
+	return nil
+}
+
 // Handler returns the authenticated REST/SSE handler. cmd/coder owns the
 // network listener and shutdown lifecycle.
 func (s *Service) Handler() http.Handler {
 	handler := s.server.Handler()
-	if !s.controlPlaneOnly {
-		return handler
+	if s.controlPlaneOnly {
+		framework := handler
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Several x/serve operations are synchronous request-context work by
+			// design: streaming runs/resumes, non-background approval resumes, and
+			// non-background outcome reconciliation. That is appropriate for an
+			// embedded service but would punch a hole through coder's explicit
+			// split-plane mode: the control plane would still construct a coding
+			// agent and run shell tools merely because the caller chose one of those
+			// compatibility shapes. Durable queue admission remains available for
+			// runs, background resumes and background reconciles, so reject only
+			// non-distributable execution and keep thread, approval projection,
+			// polling and cancellation operations intact.
+			if controlPlaneExecutionEndpoint(r) != "" {
+				// Authenticate before resume classification can inspect up to the
+				// bounded JSON body. Otherwise even a rejected request would give an
+				// unauthenticated caller a small memory/CPU amplification primitive.
+				if !validOperatorBearer(r, s.token) {
+					w.Header().Set("WWW-Authenticate", `Bearer realm="coder"`)
+					http.Error(w, "missing or invalid operator bearer token", http.StatusUnauthorized)
+					return
+				}
+				if controlPlaneDirectExecution(r) {
+					message := "control-plane service does not execute coding workflows in request context; submit background work to independent coder worker processes"
+					if controlPlaneExecutionEndpoint(r) == "reconcile" {
+						message = "control-plane service does not reconcile outcome-unknown effects in request context; submit a background reconcile to independent coder worker processes"
+					}
+					http.Error(w, message, http.StatusConflict)
+					return
+				}
+			}
+			framework.ServeHTTP(w, r)
+		})
 	}
+	guarded := handler
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Several x/serve operations are synchronous request-context work by
-		// design: streaming runs/resumes, non-background approval resumes, and
-		// non-background outcome reconciliation. That is appropriate for an
-		// embedded service but would punch a hole through coder's explicit
-		// split-plane mode: the control plane would still construct a coding
-		// agent and run shell tools merely because the caller chose one of those
-		// compatibility shapes. Durable queue admission remains available for
-		// runs, background resumes and background reconciles, so reject only
-		// non-distributable execution and keep thread, approval projection,
-		// polling and cancellation operations intact.
-		if controlPlaneExecutionEndpoint(r) != "" {
-			// Authenticate before resume classification can inspect up to the
-			// bounded JSON body. Otherwise even a rejected request would give an
-			// unauthenticated caller a small memory/CPU amplification primitive.
+		// Framework POSTs are the durable write/admission surface in coder's
+		// REST-only deployment (thread creation, runs, resume, reconcile, steer
+		// and fork). After store rotation those writes must stop even though
+		// already queued rows in this process's old backend are allowed to
+		// drain. Authenticate before consulting the filesystem so the guard is
+		// not an unauthenticated rotation oracle. Cancellation intentionally
+		// remains available because it is part of draining old work safely.
+		if frameworkStoreMutation(r) {
 			if !validOperatorBearer(r, s.token) {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="coder"`)
 				http.Error(w, "missing or invalid operator bearer token", http.StatusUnauthorized)
 				return
 			}
-			if controlPlaneDirectExecution(r) {
-				message := "control-plane service does not execute coding workflows in request context; submit background work to independent coder worker processes"
-				if controlPlaneExecutionEndpoint(r) == "reconcile" {
-					message = "control-plane service does not reconcile outcome-unknown effects in request context; submit a background reconcile to independent coder worker processes"
-				}
-				http.Error(w, message, http.StatusConflict)
+			if err := s.CheckStoreConfigCurrent(); err != nil {
+				http.Error(w, err.Error(), http.StatusConflict)
 				return
 			}
 		}
-		handler.ServeHTTP(w, r)
+		guarded.ServeHTTP(w, r)
 	})
+}
+
+// frameworkStoreMutation conservatively treats every POST under the decoded
+// /v1 namespace as a durable write. coder enables only the REST surface today;
+// its POST routes are exactly creation/admission/mutation endpoints. Matching
+// the first segment after unescaping prevents spellings such as /%761/threads
+// from bypassing the guard through ServeMux's decoded fixed-segment matching.
+func frameworkStoreMutation(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	escaped := r.URL.EscapedPath()
+	if !strings.HasPrefix(escaped, "/") {
+		return false
+	}
+	first, _, _ := strings.Cut(strings.TrimPrefix(escaped, "/"), "/")
+	first, err := url.PathUnescape(first)
+	return err == nil && first == "v1"
 }
 
 func validOperatorBearer(r *http.Request, token string) bool {

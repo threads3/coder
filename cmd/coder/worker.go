@@ -120,7 +120,9 @@ func workerCommand(ctx context.Context, args []string, stdout, stderr io.Writer)
 		_ = store.Close()
 		return fail(fmt.Errorf("create worker-local service credential: %w", err))
 	}
-	service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: *workers, Token: token}, workspaces)
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: *workers, Token: token, CurrentStoreFingerprint: func() (string, error) {
+		return currentServiceStoreFingerprint(state)
+	}}, workspaces)
 	if err != nil {
 		return fail(err)
 	}

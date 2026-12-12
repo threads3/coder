@@ -152,6 +152,18 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 }
 
 func taskConfig(state string, w workspace.Workspace) (t3.Config, error) {
+	return taskConfigWithStoreValidation(state, w, true)
+}
+
+// taskConfigWithStoreValidation reconstructs one task either for a standalone
+// process that will itself open the configured store (validateStore=true) or
+// for a service worker that will receive the process-open store object
+// (validateStore=false). The second mode deliberately ignores the current
+// service-store file: rows already admitted to a worker process must drain on
+// that process-old backend even if credentials or endpoints rotate mid-run.
+// Registration remains responsible for rejecting not-yet-registered records
+// whose launch metadata belongs to the rotated configuration.
+func taskConfigWithStoreValidation(state string, w workspace.Workspace, validateStore bool) (t3.Config, error) {
 	cfg := t3.Config{Workdir: w.Path, ConfigDir: filepath.Join(state, "threads3"), Model: w.Model,
 		ApprovalMode: w.ApprovalMode, GitCommonDir: w.GitCommonDir, AgentName: w.ID,
 		Budget: t3.Budget{
@@ -168,7 +180,7 @@ func taskConfig(state string, w workspace.Workspace) (t3.Config, error) {
 		SandboxNetwork:   w.SandboxNetwork,
 		SandboxReadRoots: append([]string(nil), w.SandboxReadRoots...),
 		Policy:           append(json.RawMessage(nil), w.Policy...)}
-	if w.SessionBackend == workspace.SessionBackendSharedSQL {
+	if w.SessionBackend == workspace.SessionBackendSharedSQL && validateStore {
 		// Resume and revision processes reopen the same service backend rather
 		// than inheriting a store object. The backend marker in workspace.json is
 		// what prevents a pre-service JSONL thread from being sought in SQL (or a

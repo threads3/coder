@@ -100,6 +100,9 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	service, err := t3.NewService(t3.ServiceConfig{
 		Store: store, Workers: *workers, Token: token,
+		CurrentStoreFingerprint: func() (string, error) {
+			return currentServiceStoreFingerprint(state)
+		},
 		// Zero is a deliberate CLI choice here because the flag default is four.
 		// Keep the explicit framework opt-in separate so omitting Workers in a
 		// ServiceConfig cannot accidentally turn an embedded service into a
@@ -240,11 +243,16 @@ func serviceWorkspaces(ctx context.Context, state string) ([]t3.ServiceWorkspace
 }
 
 // serviceWorkspaceConfig reads the current durable task settings for one
-// exported workspace. It is used both for startup registration and for the
-// per-operation reload hook, so an operator tightening the persisted approval
-// mode takes effect before the next service invocation rather than only after
-// a service restart.
-func serviceWorkspaceConfig(ctx context.Context, state, id string) (t3.Config, error) {
+// exported workspace. validateStore is true only when a workspace is first
+// being registered or inspected as current configuration: there the strict
+// backend/endpoint migration check is part of the fail-closed boundary. The
+// per-operation reload hook passes false because execution never opens that
+// current config; it receives the worker process's already-open store. That
+// distinction is what lets rows admitted before a credential/endpoint rotation
+// drain on their original backend instead of being terminal-acked unread,
+// while HTTP admission and registration separately reject new work until the
+// operator deliberately restarts service and workers.
+func serviceWorkspaceConfig(ctx context.Context, state, id string, validateStore bool) (t3.Config, error) {
 	w, err := workspace.Open(ctx, state, id)
 	if err != nil {
 		return t3.Config{}, err
@@ -252,7 +260,7 @@ func serviceWorkspaceConfig(ctx context.Context, state, id string) (t3.Config, e
 	if w.Model == "" || w.ApprovalMode == "" {
 		return t3.Config{}, errors.New("task does not have recorded session settings")
 	}
-	cfg, err := taskConfig(state, w)
+	cfg, err := taskConfigWithStoreValidation(state, w, validateStore)
 	if err != nil {
 		return t3.Config{}, err
 	}

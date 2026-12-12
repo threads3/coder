@@ -223,8 +223,9 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 
 // TestServiceRejectsChangedStoreFingerprint reproduces the split-brain hazard
 // of editing service-store.json while a long-lived service still holds the old
-// pool: registration and reload must fail closed rather than write new threads
-// to the process-old database while standalone CLI commands use the new one.
+// pool: registration of not-yet-registered workspaces must fail closed rather
+// than attach new records to the process-old database. Already admitted rows
+// drain through that old database; new admissions are rejected at HTTP edges.
 func TestServiceRejectsChangedStoreFingerprint(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
 	store, err := OpenServiceStore(path)
@@ -248,6 +249,137 @@ func TestServiceRejectsChangedStoreFingerprint(t *testing.T) {
 	matching := Config{Workdir: t.TempDir(), ExpectedServiceStoreFingerprint: ServiceStoreFingerprint(cfg, path)}
 	if err := service.RegisterWorkspace(ServiceWorkspace{Name: "task-matching-store", Config: matching, Lock: lockFn}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestWorkspaceFactoryDrainsAdmittedRowsAfterRotation reproduces the terminal
+// queue-loss case from credential rotation: x/serve invokes build only after a
+// row has already been admitted to this process's old backend. That row must
+// execute through the same old store instead of becoming a terminal failure
+// that deletes durable work. New admissions and registrations remain guarded.
+func TestWorkspaceFactoryDrainsAdmittedRowsAfterRotation(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "fixture")
+	path := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	store, err := OpenServiceStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockFn := func(context.Context) (func() error, error) {
+		return func() error { return nil }, nil
+	}
+	original := Config{
+		Workdir: t.TempDir(), ConfigDir: t.TempDir(), Model: "openai:fixture", ApprovalMode: "auto",
+		ExpectedServiceStoreFingerprint: ServiceStoreFingerprint(ServiceStoreConfig{Backend: ServiceStoreBackendSQLite}, path),
+	}
+	reloaded := original
+	reloaded.ExpectedServiceStoreFingerprint = ServiceStoreFingerprint(ServiceStoreConfig{Backend: ServiceStoreBackendSQLite}, filepath.Join(t.TempDir(), "rotated.db"))
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token"}, []ServiceWorkspace{{
+		Name: "task-rotation-drain", Config: original, Lock: lockFn,
+		Reload: func(context.Context) (Config, error) { return reloaded, nil },
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	if len(service.factories) != 1 {
+		t.Fatalf("factories %d", len(service.factories))
+	}
+	built, err := service.factories[0].build(t.Context())
+	if err != nil {
+		t.Fatalf("already-admitted row did not drain on the process store: %v", err)
+	}
+	if built == nil {
+		t.Fatal("factory returned no workspace agent")
+	}
+}
+
+// TestStoreRotationBlocksFrameworkAdmission proves the complementary half of
+// drain-and-restart rotation semantics: after the protected config no longer
+// matches this process's open pool, new durable HTTP writes fail closed while
+// reads and DELETE cancellation remain available for draining existing work.
+func TestStoreRotationBlocksFrameworkAdmission(t *testing.T) {
+	store, err := OpenServiceStore(filepath.Join(t.TempDir(), "sessions", "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token", CurrentStoreFingerprint: func() (string, error) {
+		return "rotated", nil
+	}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	if _, err := service.EnqueuePrompt(t.Context(), "task-rotated", ServiceThreadID("task-rotated"), "new work"); !errors.Is(err, ErrServiceStoreConfigChanged) {
+		t.Fatalf("direct admission after rotation error = %v", err)
+	}
+	api := httptest.NewServer(service.Handler())
+	defer api.Close()
+
+	post, err := http.NewRequestWithContext(t.Context(), "POST", api.URL+"/v1/threads", strings.NewReader(`{"agent":"missing"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	post.Header.Set("Authorization", "Bearer test-token")
+	resp, err := api.Client().Do(post)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("rotated thread admission status = %d", resp.StatusCode)
+	}
+
+	unauthenticated, err := http.NewRequestWithContext(t.Context(), "POST", api.URL+"/v1/threads", strings.NewReader(`{"agent":"missing"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = api.Client().Do(unauthenticated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated rotation probe status = %d", resp.StatusCode)
+	}
+
+	get, err := http.NewRequestWithContext(t.Context(), "GET", api.URL+"/v1/agents", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get.Header.Set("Authorization", "Bearer test-token")
+	resp, err = api.Client().Do(get)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("read after rotation status = %d", resp.StatusCode)
+	}
+}
+
+// TestProductionStoreFingerprintReloadMatchesOpenStore guards the small but
+// important SQLite canonicalization contract behind the production rotation
+// hook: an unchanged default configuration must compare equal after the store
+// open has materialized and canonicalized its protected directory.
+func TestProductionStoreFingerprintReloadMatchesOpenStore(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStoreForState(t.Context(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token", CurrentStoreFingerprint: func() (string, error) {
+		cfg, err := LoadServiceStoreConfig(state)
+		if err != nil {
+			return "", err
+		}
+		return ServiceStoreFingerprint(cfg, ServiceStorePath(state)), nil
+	}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	if err := service.CheckStoreConfigCurrent(); err != nil {
+		t.Fatalf("unchanged sqlite service store reported rotation: %v", err)
 	}
 }
 

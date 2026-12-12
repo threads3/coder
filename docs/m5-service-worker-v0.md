@@ -54,7 +54,7 @@ v0 仍不是完整托管 worker 池：
 {"backend":"mysql","dsn":"user:password@tcp(db.example.internal:3306)/coder?tls=true"}
 ```
 
-`service-store.json` 只能由 operator 在受保护目录中显式创建/修改；不要用命令行参数传 DSN，避免 shell history 成为凭据存储。coder 不会把 DSN 复制进 `workspace.json`、事件或错误文本。网络数据库会持有 transcript、审批和队列内容，因此它是证据信任边界的一部分：远程部署时应使用专用数据库、最小权限账号和数据库原生 TLS 参数。backend family 和网络 logical endpoint 都是非敏感迁移元数据：新任务会记录 `session_store_backend` 和 `session_store_endpoint`；早期 shared-sql 记录缺省视为 `sqlite`。endpoint 只包含主机/socket、数据库以及 PostgreSQL search_path 这类决定 unqualified schema 表位置的字段，不包含密码。此后直接把配置切到另一个 backend family、主机/socket、数据库或 search_path 不是迁移，resume/service 会 fail-closed，而不是在空数据库里假装线程不存在；只轮换同一 endpoint 的密码仍可使用。修改 `service-store.json` 后必须重启所有 `coder serve`/`coder worker`；仍在运行的进程会用内存中的后端一致性指纹拒绝新 workspace 操作，避免把新旧数据库写成分裂历史。
+`service-store.json` 只能由 operator 在受保护目录中显式创建/修改；不要用命令行参数传 DSN，避免 shell history 成为凭据存储。coder 不会把 DSN 复制进 `workspace.json`、事件或错误文本。网络数据库会持有 transcript、审批和队列内容，因此它是证据信任边界的一部分：远程部署时应使用专用数据库、最小权限账号和数据库原生 TLS 参数。backend family 和网络 logical endpoint 都是非敏感迁移元数据：新任务会记录 `session_store_backend` 和 `session_store_endpoint`；早期 shared-sql 记录缺省视为 `sqlite`。endpoint 只包含主机/socket、数据库以及 PostgreSQL search_path 这类决定 unqualified schema 表位置的字段，不包含密码。此后直接把配置切到另一个 backend family、主机/socket、数据库或 search_path 不是迁移，resume/service 会 fail-closed，而不是在空数据库里假装线程不存在；只轮换同一 endpoint 的密码仍可使用。修改 `service-store.json` 后必须重启所有 `coder serve`/`coder worker`；仍在运行的进程会拒绝新的 mutating HTTP admission 和新 workspace 注册，但已经入队到旧数据库的工作会继续用该进程持有的旧后端一致 drain，避免既丢任务又把新旧数据库写成分裂历史。
 
 所选数据库同时保存：
 

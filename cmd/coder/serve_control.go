@@ -138,6 +138,18 @@ type serviceIntakeResponse struct {
 	CheckpointWarning string `json:"checkpoint_warning,omitempty"`
 }
 
+// currentServiceStoreFingerprint is the production rotation detector shared
+// by service and worker processes. Loading through the fixed protected config
+// keeps credentials out of workspace metadata while still detecting any DSN
+// edit, including a password-only rotation that requires process restart.
+func currentServiceStoreFingerprint(state string) (string, error) {
+	cfg, err := t3.LoadServiceStoreConfig(state)
+	if err != nil {
+		return "", err
+	}
+	return t3.ServiceStoreFingerprint(cfg, t3.ServiceStorePath(state)), nil
+}
+
 type serviceScanResponse struct {
 	Scanned    int      `json:"scanned"`
 	Registered int      `json:"registered"`
@@ -192,14 +204,54 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("POST /coder/v1/tasks/{id}/revise", operatorAuth(token, http.HandlerFunc(c.revise)))
 	mux.Handle("POST /coder/v1/tasks/{id}/restore", operatorAuth(token, http.HandlerFunc(c.restore)))
 	mux.Handle("/", framework)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Product endpoints routed outside the framework need the same rotation
+		// boundary. Intake/revise admit new durable work; restore is destructive
+		// operational mutation whose safety preflight must inspect one coherent
+		// backend. Scan is deliberately allowed: it writes no thread/queue row,
+		// and registration remains the fail-closed boundary for newly scanned
+		// workspaces whose records now belong to the rotated configuration.
+		if controlStoreMutation(r) {
+			if !validOperatorToken(r, token) {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="coder"`)
+				writeServiceError(w, http.StatusUnauthorized, errors.New("missing or invalid operator bearer token"))
+				return
+			}
+			if err := c.service.CheckStoreConfigCurrent(); err != nil {
+				writeServiceError(w, http.StatusConflict, err)
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// controlStoreMutation identifies the product writes that must stop after
+// service-store rotation. URL.Path is already unescaped by net/http, so fixed
+// segments written with percent-encoded letters cannot bypass this guard.
+func controlStoreMutation(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	path := r.URL.Path
+	if path == "/coder/v1/tasks/intake" {
+		return true
+	}
+	if !strings.HasPrefix(path, "/coder/v1/tasks/") {
+		return false
+	}
+	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore")
+}
+
+func validOperatorToken(r *http.Request, token string) bool {
+	expected := "Bearer " + token
+	got := r.Header.Get("Authorization")
+	return len(got) == len(expected) && subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
 }
 
 func operatorAuth(token string, next http.Handler) http.Handler {
-	expected := "Bearer " + token
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got := r.Header.Get("Authorization")
-		if len(got) != len(expected) || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+		if !validOperatorToken(r, token) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="coder"`)
 			writeServiceError(w, http.StatusUnauthorized, errors.New("missing or invalid operator bearer token"))
 			return
@@ -648,7 +700,7 @@ func validateDynamicServiceToken(tokenFile string, exported t3.ServiceWorkspace)
 // variable before either closure is created so later loop iteration cannot
 // mutate the target of a registered service agent.
 func serviceWorkspaceFor(ctx context.Context, state, id string) (t3.ServiceWorkspace, error) {
-	cfg, err := serviceWorkspaceConfig(ctx, state, id)
+	cfg, err := serviceWorkspaceConfig(ctx, state, id, true)
 	if err != nil {
 		return t3.ServiceWorkspace{}, err
 	}
@@ -659,7 +711,7 @@ func serviceWorkspaceFor(ctx context.Context, state, id string) (t3.ServiceWorks
 			return workspace.Lock(ctx, state, id)
 		},
 		Reload: func(ctx context.Context) (t3.Config, error) {
-			return serviceWorkspaceConfig(ctx, state, id)
+			return serviceWorkspaceConfig(ctx, state, id, false)
 		},
 		ObserveRun: func(ctx context.Context, thread string, result t3.Result) {
 			writeServiceIssueArtifacts(ctx, state, id, thread, result, cfg.ExpectedServiceStoreFingerprint)

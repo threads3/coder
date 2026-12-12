@@ -309,6 +309,89 @@ func serviceControlRequest(t *testing.T, client *http.Client, method, rawURL, to
 	return resp.StatusCode, raw
 }
 
+// TestServiceControlRotationBlocksMutation reproduces the operational config
+// rotation boundary at product routes that live outside x/serve: intake/revise
+// must stop admitting into the old database, while scan remains available as a
+// read-only-in-effect registration probe whose per-workspace registration still
+// fails closed on mismatched records.
+
+// TestServiceWorkspaceReloadAllowsDrainAfterEndpointRotation reproduces the
+// exact worker ordering that used to lose durable work: the row was admitted
+// while postgres pointed at one database, then the protected config was edited
+// before the worker built the agent. A service reload must not re-open or
+// re-validate that replacement database because the agent will receive the
+// worker's already-open old store; strict migration errors remain correct for
+// standalone CLI resume and for first-time registration.
+func TestServiceWorkspaceReloadAllowsDrainAfterEndpointRotation(t *testing.T) {
+	repo, state := t.TempDir(), t.TempDir()
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	item, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.SessionBackend = workspace.SessionBackendSharedSQL
+	item.SessionStoreBackend = t3.ServiceStoreBackendPostgres
+	item.SessionStoreEndpoint, err = t3.ServiceStoreEndpoint(t3.ServiceStoreConfig{Backend: t3.ServiceStoreBackendPostgres, DSN: "postgres://user:old@example.invalid/coder"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.Model = "openai:coder-fixture"
+	item.ApprovalMode = "auto"
+	if err := item.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(t3.ServiceDir(state), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(t3.ServiceStoreConfigPath(state), []byte(`{"backend":"postgres","dsn":"postgres://user:new@example.invalid/other"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serviceWorkspaceConfig(t.Context(), state, item.ID, true); err == nil || !strings.Contains(err.Error(), "endpoint") {
+		t.Fatalf("registration/standalone validation error = %v", err)
+	}
+	cfg, err := serviceWorkspaceConfig(t.Context(), state, item.ID, false)
+	if err != nil {
+		t.Fatalf("service worker drain reload failed: %v", err)
+	}
+	if cfg.SessionStorePath != "" || cfg.SessionStoreConfig != nil {
+		t.Fatalf("service worker reload retained private store config %+v", cfg)
+	}
+}
+
+func TestServiceControlRotationBlocksMutation(t *testing.T) {
+	state := t.TempDir()
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "control-token", CurrentStoreFingerprint: func() (string, error) {
+		return "rotated", nil
+	}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	control := serviceControl{state: state, service: service}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+
+	intake := map[string]string{"repo": t.TempDir(), "prompt": "run"}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", intake); code != http.StatusConflict {
+		t.Fatalf("rotated intake %d: %s", code, body)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "", intake); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated rotation probe %d: %s", code, body)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/scan", "control-token", nil); code != http.StatusOK {
+		t.Fatalf("scan after rotation %d: %s", code, body)
+	}
+}
+
 func TestServiceControlScanAndIntake(t *testing.T) {
 	provider := simpleServiceProvider(t)
 	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
