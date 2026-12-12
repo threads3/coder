@@ -1714,3 +1714,70 @@ func TestServiceRemoteWorkspacePlacementMigrationStaysRevoked(t *testing.T) {
 		t.Fatal("replacement placement was admitted after migration revocation")
 	}
 }
+
+func TestReadServiceTranscriptSkipsEvidenceCopiedIntoFork(t *testing.T) {
+	store := log.NewMemory()
+	root := "local/operator/task-fork-evidence"
+	message := func(id, command, output string) []log.Entry {
+		use := schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{{
+			Type: schema.BlockToolUse, ToolCallID: id, ToolName: "bash", Input: json.RawMessage(`{"command":` + strconv.Quote(command) + `}`),
+		}}}
+		result := schema.Message{Role: schema.RoleUser, Content: []schema.Block{{
+			Type: schema.BlockToolResult, ToolCallID: id, Content: []schema.Block{{Type: schema.BlockText, Text: output}},
+		}}}
+		useEntry, err := log.Message.New(use)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resultEntry, err := log.Message.New(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []log.Entry{useEntry, resultEntry}
+	}
+	appendEntries := func(thread string, entries ...log.Entry) {
+		t.Helper()
+		h, err := store.Open(t.Context(), thread, log.ReadWrite)
+		if errors.Is(err, log.ErrNotFound) {
+			h, err = store.Create(t.Context(), log.Header{ID: thread})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Append(t.Context(), entries...); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	appendEntries(root, message("run-tests", "go test ./...", "copied pass")...)
+	first, err := ReadServiceTranscript(t.Context(), store, root, nil)
+	if err != nil || len(first.Calls) != 1 {
+		t.Fatalf("initial transcript %#v err=%v", first.Calls, err)
+	}
+	src, err := store.Open(t.Context(), root, log.ReadOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forkHandle, err := log.Fork(t.Context(), store, src, "", log.Header{ID: root + "/fork/review"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := src.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := forkHandle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	appendEntries(root+"/fork/review", message("run-tests", "go test ./...", "failed rerun")...)
+
+	second, err := ReadServiceTranscript(t.Context(), store, root+"/fork/review", first.Cursors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Calls) != 1 || second.Calls[0].OutputText != "failed rerun" {
+		t.Fatalf("copied fork evidence contaminated transcript %#v", second.Calls)
+	}
+}

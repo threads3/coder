@@ -575,6 +575,39 @@ func ReadServiceTranscript(ctx context.Context, store log.Store, rootThread stri
 	ids = append(ids, children...)
 
 	transcript := newTranscript()
+	// Forks copy already committed entries with their immutable entry IDs. The
+	// artifact cursor for the source thread is sequence-based and therefore does
+	// not automatically apply to the fork's fresh sequence numbers. Reconstruct
+	// the consumed-ID set once and skip those copies here; otherwise the first
+	// post-fork artifact merge would treat an old copied test pass as a fresh
+	// execution in the fork and could hide a failing rerun of the same command.
+	consumedEntries := map[string]bool{}
+	for cursorThread, cursor := range cursors {
+		if cursor <= 0 {
+			continue
+		}
+		h, err := store.Open(ctx, cursorThread, log.ReadOnly)
+		if errors.Is(err, log.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return ServiceTranscript{}, err
+		}
+		entries, readErr := log.All(ctx, h)
+		closeErr := h.Close()
+		if readErr != nil {
+			return ServiceTranscript{}, readErr
+		}
+		if closeErr != nil {
+			return ServiceTranscript{}, closeErr
+		}
+		if cursor > int64(len(entries)) {
+			cursor = int64(len(entries))
+		}
+		for _, entry := range entries[:cursor] {
+			consumedEntries[entry.ID] = true
+		}
+	}
 	next := make(map[string]int64, len(ids))
 	for _, id := range ids {
 		h, err := store.Open(ctx, id, log.ReadOnly)
@@ -598,6 +631,9 @@ func ReadServiceTranscript(ctx context.Context, store log.Store, rootThread stri
 		}
 		task := delegatedServiceTaskID(rootThread, id)
 		for _, entry := range entries[start:] {
+			if consumedEntries[entry.ID] {
+				continue
+			}
 			if entry.Type != log.Message.Name() {
 				continue
 			}
