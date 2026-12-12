@@ -55,6 +55,9 @@ func TestParseSemanticReviewReportRejectsContradictions(t *testing.T) {
 		"missing findings":   `{"verdict":"pass"}`,
 		"bad enum":           `{"verdict":"pass","findings":[{"severity":"critical","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
 		"empty inconclusive": `{"verdict":"inconclusive","findings":[]}`,
+		"missing summary":    `{"verdict":"pass","findings":[]}`,
+		"capitalized key":    `{"Verdict":"pass","summary":"checked","findings":[]}`,
+		"duplicate key":      `{"verdict":"concerns","verdict":"pass","summary":"checked","findings":[]}`,
 		"trailing prose":     `{"verdict":"pass","findings":[]} done`,
 		"markdown fence":     "```json\n{\"verdict\":\"pass\",\"findings\":[]}\n```",
 	} {
