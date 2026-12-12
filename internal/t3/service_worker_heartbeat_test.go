@@ -183,3 +183,74 @@ initialHeartbeatVisible:
 	}
 	t.Fatalf("heartbeat capability missing after ordered publications: %+v", entries)
 }
+
+// TestHeartbeatLockWaitDoesNotConsumePublishTimeout reproduces the migration
+// cutover contention case: a periodic publication is already inside a slow SQL
+// write when the synchronous cutover publication arrives. Waiting for that
+// older writer must not consume the synchronous writer's own SQL timeout,
+// because the newer snapshot can still be published quickly once ordering is
+// established.
+func TestHeartbeatLockWaitDoesNotConsumePublishTimeout(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gated := &orderedHeartbeatQueue{
+		SQLQueue: store.Queue.(*serve.SQLQueue),
+		gate:     make(chan struct{}),
+		started:  make(chan struct{}),
+		second:   make(chan struct{}),
+	}
+	store.Queue = gated
+	service, err := NewService(ServiceConfig{
+		Store:                   store,
+		Workers:                 1,
+		Token:                   "heartbeat-timeout-test",
+		WorkerHeartbeatInterval: time.Hour,
+		WorkerHeartbeatTimeout:  50 * time.Millisecond,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	ctx := t.Context()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		entries, err := service.WorkerDirectory(ctx)
+		if err == nil {
+			for _, entry := range entries {
+				if entry.ID == service.workerID {
+					goto initialHeartbeatVisible
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("initial heartbeat row did not appear")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+initialHeartbeatVisible:
+	gated.arm.Store(true)
+	backgroundDone := make(chan struct{})
+	go func() {
+		service.publishWorkerHeartbeat(ctx, gated)
+		close(backgroundDone)
+	}()
+	select {
+	case <-gated.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("gated background heartbeat did not start")
+	}
+	synchronousDone := make(chan error, 1)
+	go func() { synchronousDone <- service.PublishWorkerHeartbeatNow(ctx) }()
+	// Keep the older writer in the critical section beyond one full synchronous
+	// timeout. The synchronous writer has not performed any SQL work during this
+	// time, so its own write budget must start only after it receives the lock.
+	time.Sleep(100 * time.Millisecond)
+	close(gated.gate)
+	<-backgroundDone
+	if err := <-synchronousDone; err != nil {
+		t.Fatalf("synchronous heartbeat consumed its SQL timeout while waiting for publication ordering: %v", err)
+	}
+}

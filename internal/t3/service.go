@@ -160,6 +160,12 @@ type ServiceConfig struct {
 	// sleeps. Directory publication is operational evidence only and never gates
 	// queue execution.
 	WorkerHeartbeatInterval time.Duration
+	// WorkerHeartbeatTimeout bounds one directory snapshot write after the
+	// publication lock is acquired. The zero value uses the production default;
+	// tests shorten it so contention ordering does not require multi-second
+	// sleeps. Keeping the timeout immutable on Service avoids a global mutable
+	// test hook and keeps concurrent services independent.
+	WorkerHeartbeatTimeout time.Duration
 }
 
 // Service owns the x/serve kernel plus every lazily constructed workspace
@@ -198,6 +204,7 @@ type Service struct {
 	// Service.Close cannot close the SQL store while a directory write is still
 	// using it.
 	workerHeartbeatInterval time.Duration
+	workerHeartbeatTimeout  time.Duration
 	heartbeatCancel         context.CancelFunc
 	heartbeatDone           chan struct{}
 	// heartbeatPublishMu serializes snapshot construction and the SQL upsert.
@@ -1342,12 +1349,16 @@ func (s *Service) PublishWorkerHeartbeatNow(ctx context.Context, requiredAgents 
 	if !ok {
 		return ErrServiceWorkerDirectoryUnavailable
 	}
-	publishCtx, cancel := context.WithTimeout(ctx, serviceWorkerHeartbeatTimeout)
 	s.heartbeatPublishMu.Lock()
+	// The timeout belongs to snapshot/write work performed inside the critical
+	// section, not to ordering itself. Starting it only after the lock is
+	// acquired prevents a slow but legitimate older heartbeat from consuming the
+	// entire budget of a migration cutover publication that has not yet used SQL.
+	publishCtx, cancel := context.WithTimeout(ctx, s.workerHeartbeatTimeout)
 	heartbeat, omitted := s.workerHeartbeatSnapshot(publishCtx, requiredAgents...)
 	err := queue.HeartbeatWorker(publishCtx, s.workerID, heartbeat)
-	s.heartbeatPublishMu.Unlock()
 	cancel()
+	s.heartbeatPublishMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -1367,12 +1378,12 @@ func (s *Service) PublishWorkerHeartbeatNow(ctx context.Context, requiredAgents 
 }
 
 func (s *Service) publishWorkerHeartbeat(ctx context.Context, queue serviceWorkerHeartbeatQueue) {
-	publishCtx, cancel := context.WithTimeout(ctx, serviceWorkerHeartbeatTimeout)
 	s.heartbeatPublishMu.Lock()
+	publishCtx, cancel := context.WithTimeout(ctx, s.workerHeartbeatTimeout)
 	heartbeat, omitted := s.workerHeartbeatSnapshot(publishCtx)
 	err := queue.HeartbeatWorker(publishCtx, s.workerID, heartbeat)
-	s.heartbeatPublishMu.Unlock()
 	cancel()
+	s.heartbeatPublishMu.Unlock()
 	s.heartbeatMu.Lock()
 	if err == nil {
 		if omitted != 0 {
@@ -1842,6 +1853,10 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 	if heartbeatInterval <= 0 {
 		heartbeatInterval = serviceWorkerHeartbeatInterval
 	}
+	heartbeatTimeout := cfg.WorkerHeartbeatTimeout
+	if heartbeatTimeout <= 0 {
+		heartbeatTimeout = serviceWorkerHeartbeatTimeout
+	}
 	service := &Service{
 		registry:                serve.NewRegistry(),
 		store:                   cfg.Store,
@@ -1850,6 +1865,7 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 		currentStoreFingerprint: cfg.CurrentStoreFingerprint,
 		workerID:                workerID,
 		workerHeartbeatInterval: heartbeatInterval,
+		workerHeartbeatTimeout:  heartbeatTimeout,
 		bindings:                map[string]string{},
 		workspaceMetadata:       map[string]map[string]string{},
 		admissionRetargets:      map[string]string{},
