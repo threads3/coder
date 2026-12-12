@@ -31,28 +31,36 @@ var consoleAssets embed.FS
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 type serviceTaskSummary struct {
-	TaskID           string    `json:"task_id"`
-	Agent            string    `json:"agent"`
-	Thread           string    `json:"thread_id,omitempty"`
-	Repository       string    `json:"repository"`
-	Workspace        string    `json:"workspace"`
-	InPlace          bool      `json:"in_place"`
-	Model            string    `json:"model,omitempty"`
-	ApprovalMode     string    `json:"approval_mode,omitempty"`
-	SessionBackend   string    `json:"session_backend,omitempty"`
-	IssueURL         string    `json:"issue_url,omitempty"`
-	IssueRepository  string    `json:"issue_repository,omitempty"`
-	IssueNumber      int       `json:"issue_number,omitempty"`
-	IssueTitle       string    `json:"issue_title,omitempty"`
-	PublishedURL     string    `json:"published_url,omitempty"`
-	Checkpoint       string    `json:"checkpoint_id,omitempty"`
-	Registered       bool      `json:"registered"`
-	Remote           bool      `json:"remote,omitempty"`
-	RemotePlacement  string    `json:"remote_placement,omitempty"`
-	RemoteWorkers    []string  `json:"remote_workers,omitempty"`
-	RemoteStale      bool      `json:"remote_stale,omitempty"`
-	RemoteRegistered bool      `json:"remote_registered,omitempty"`
-	PublishedAt      time.Time `json:"published_at,omitempty"`
+	TaskID           string   `json:"task_id"`
+	Agent            string   `json:"agent"`
+	Thread           string   `json:"thread_id,omitempty"`
+	Repository       string   `json:"repository"`
+	Workspace        string   `json:"workspace"`
+	InPlace          bool     `json:"in_place"`
+	Model            string   `json:"model,omitempty"`
+	ApprovalMode     string   `json:"approval_mode,omitempty"`
+	SessionBackend   string   `json:"session_backend,omitempty"`
+	IssueURL         string   `json:"issue_url,omitempty"`
+	IssueRepository  string   `json:"issue_repository,omitempty"`
+	IssueNumber      int      `json:"issue_number,omitempty"`
+	IssueTitle       string   `json:"issue_title,omitempty"`
+	PublishedURL     string   `json:"published_url,omitempty"`
+	Checkpoint       string   `json:"checkpoint_id,omitempty"`
+	Registered       bool     `json:"registered"`
+	Remote           bool     `json:"remote,omitempty"`
+	RemotePlacement  string   `json:"remote_placement,omitempty"`
+	RemoteWorkers    []string `json:"remote_workers,omitempty"`
+	RemoteStale      bool     `json:"remote_stale,omitempty"`
+	RemoteRegistered bool     `json:"remote_registered,omitempty"`
+	// Assignment* is durable lifecycle authority rather than heartbeat display
+	// evidence. It can exist for a local task (usually because cleanup retired
+	// the identity), for a live remote task, or alone after task metadata was
+	// removed. The UI must therefore render it independently of RemoteRegistered.
+	AssignmentState     string    `json:"assignment_state,omitempty"`
+	AssignmentPlacement string    `json:"assignment_placement,omitempty"`
+	AssignmentRevision  int64     `json:"assignment_revision,omitempty"`
+	AssignmentUpdatedAt time.Time `json:"assignment_updated_at,omitempty"`
+	PublishedAt         time.Time `json:"published_at,omitempty"`
 }
 
 type serviceTasksResponse struct {
@@ -230,6 +238,31 @@ func summarizeRemoteServiceTask(remote t3.ServiceRemoteWorkspace, remoteRegister
 	}
 }
 
+// withServiceAssignment attaches lifecycle authority without overwriting the
+// heartbeat fields. During an unauthorized move those two placements can
+// deliberately differ, and hiding either one would make the fail-closed state
+// harder to diagnose.
+func withServiceAssignment(summary serviceTaskSummary, assignment t3.ServiceWorkerAssignment, ok bool) serviceTaskSummary {
+	if !ok {
+		return summary
+	}
+	summary.AssignmentState = assignment.State
+	summary.AssignmentPlacement = assignment.Placement
+	summary.AssignmentRevision = assignment.Revision
+	summary.AssignmentUpdatedAt = assignment.UpdatedAt
+	return summary
+}
+
+// summarizeServiceAssignmentTask is the deliberately sparse row used when the
+// lifecycle tombstone is the only remaining evidence. Cleanup may have removed
+// workspace.json before first discovery, so there is no trustworthy repository
+// or checkout metadata left to display; preserving the bare identity is still
+// important because otherwise the operator could not reinstate a mistaken
+// retirement or distinguish it from a never-assigned task.
+func summarizeServiceAssignmentTask(assignment t3.ServiceWorkerAssignment) serviceTaskSummary {
+	return withServiceAssignment(serviceTaskSummary{TaskID: assignment.Agent, Agent: assignment.Agent}, assignment, true)
+}
+
 // remoteWorkspace finds one remote capability by task ID. A live heartbeat is
 // preferred because worker ownership and conflicts are operational state, but
 // an imported registration intentionally survives restart/shutdown gaps. In
@@ -247,7 +280,18 @@ func (c serviceControl) remoteWorkspace(ctx context.Context, id string) (t3.Serv
 		}
 	}
 	if !c.service.RemoteWorkspaceRegistered(id) {
-		return t3.ServiceRemoteWorkspace{}, false, nil
+		// Retirement removes admission but must not erase the last synchronized
+		// read-only routing metadata. The durable lifecycle row is enough to prove
+		// that this identity was assigned on this control plane; using the cached
+		// snapshot here preserves transcript/run lookup and cancellation for work
+		// that was admitted before retirement without making the retired agent
+		// eligible for new input.
+		if _, err := c.service.WorkerAssignment(ctx, id); err != nil {
+			if errors.Is(err, t3.ErrServiceWorkerAssignmentNotFound) || errors.Is(err, t3.ErrServiceWorkerAssignmentUnavailable) {
+				return t3.ServiceRemoteWorkspace{}, false, nil
+			}
+			return t3.ServiceRemoteWorkspace{}, false, err
+		}
 	}
 	for _, remote := range c.service.LastRemoteWorkspaces() {
 		if remote.Name == id {
@@ -263,10 +307,20 @@ func (c serviceControl) remoteWorkspace(ctx context.Context, id string) (t3.Serv
 func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
 	items, warnings := workspace.ListPartial(c.state)
 	out := serviceTasksResponse{Tasks: make([]serviceTaskSummary, 0, len(items))}
-	localIDs := make(map[string]bool, len(items))
+	assignmentRows, assignmentErr := c.service.ListWorkerAssignments(r.Context())
+	assignments := make(map[string]t3.ServiceWorkerAssignment, len(assignmentRows))
+	if assignmentErr != nil {
+		out.Warnings = append(out.Warnings, "worker assignment lifecycle unavailable: "+assignmentErr.Error())
+	} else {
+		for _, assignment := range assignmentRows {
+			assignments[assignment.Agent] = assignment
+		}
+	}
+	shown := make(map[string]bool, len(items))
 	for _, item := range items {
-		localIDs[item.ID] = true
-		out.Tasks = append(out.Tasks, summarizeServiceTask(item, c.service.WorkspaceRegistered(item.ID)))
+		shown[item.ID] = true
+		assignment, hasAssignment := assignments[item.ID]
+		out.Tasks = append(out.Tasks, withServiceAssignment(summarizeServiceTask(item, c.service.WorkspaceRegistered(item.ID)), assignment, hasAssignment))
 	}
 	for _, warning := range warnings {
 		out.Warnings = append(out.Warnings, warning.Error())
@@ -281,27 +335,45 @@ func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
 		out.Warnings = append(out.Warnings, "remote worker discovery unavailable: "+err.Error())
 	}
 	now := time.Now().UTC()
-	seenRemote := make(map[string]bool)
 	if err == nil {
 		out.Warnings = append(out.Warnings, discovery.Warnings...)
 		for _, remote := range discovery.Workspaces {
-			if localIDs[remote.Name] {
+			if shown[remote.Name] {
 				continue
 			}
-			seenRemote[remote.Name] = true
-			out.Tasks = append(out.Tasks, summarizeRemoteServiceTask(remote, c.service.RemoteWorkspaceRegistered(remote.Name), now))
+			shown[remote.Name] = true
+			assignment, hasAssignment := assignments[remote.Name]
+			summary := summarizeRemoteServiceTask(remote, c.service.RemoteWorkspaceRegistered(remote.Name), now)
+			out.Tasks = append(out.Tasks, withServiceAssignment(summary, assignment, hasAssignment))
 		}
 	}
 	// Registration is intentionally stable across worker restarts. Mirror that
 	// lifecycle in the list read model with cached snapshots; otherwise a
 	// graceful heartbeat-row removal would make an existing remote task vanish
 	// even though its queued transcript, approvals and future revisions remain
-	// valid durable operations waiting for the worker domain to return.
+	// valid durable operations waiting for the worker domain to return. A
+	// lifecycle row is sufficient evidence to keep the cached display too:
+	// revoked tasks must remain inspectable instead of disappearing exactly
+	// when the operator needs reinstatement.
 	for _, remote := range c.service.LastRemoteWorkspaces() {
-		if seenRemote[remote.Name] || localIDs[remote.Name] || !c.service.RemoteWorkspaceRegistered(remote.Name) {
+		assignment, hasAssignment := assignments[remote.Name]
+		if shown[remote.Name] || (!hasAssignment && !c.service.RemoteWorkspaceRegistered(remote.Name)) {
 			continue
 		}
-		out.Tasks = append(out.Tasks, summarizeRemoteServiceTask(remote, true, now))
+		shown[remote.Name] = true
+		summary := summarizeRemoteServiceTask(remote, c.service.RemoteWorkspaceRegistered(remote.Name), now)
+		out.Tasks = append(out.Tasks, withServiceAssignment(summary, assignment, hasAssignment))
+	}
+	// Assignment-only rows are the important cleanup edge: local metadata may
+	// already be gone and the worker may never have been discovered in this
+	// process. The sparse row is not a ghost task admission path; it exists so
+	// the durable tombstone remains visible and explicitly reversible.
+	for _, assignment := range assignmentRows {
+		if shown[assignment.Agent] {
+			continue
+		}
+		shown[assignment.Agent] = true
+		out.Tasks = append(out.Tasks, summarizeServiceAssignmentTask(assignment))
 	}
 	writeServiceJSON(w, http.StatusOK, out)
 }
@@ -355,8 +427,27 @@ func (c serviceControl) workers(w http.ResponseWriter, r *http.Request) {
 	writeServiceJSON(w, http.StatusOK, out)
 }
 
+// taskAssignment treats a missing lifecycle row as ordinary absence while
+// preserving store failures. A missing row and a revoked tombstone are
+// different lifecycle facts and must never be collapsed in the console.
+func (c serviceControl) taskAssignment(ctx context.Context, id string) (t3.ServiceWorkerAssignment, bool, error) {
+	assignment, err := c.service.WorkerAssignment(ctx, id)
+	if errors.Is(err, t3.ErrServiceWorkerAssignmentNotFound) || errors.Is(err, t3.ErrServiceWorkerAssignmentUnavailable) {
+		return t3.ServiceWorkerAssignment{}, false, nil
+	}
+	if err != nil {
+		return t3.ServiceWorkerAssignment{}, false, err
+	}
+	return assignment, true, nil
+}
+
 func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	assignment, hasAssignment, assignmentErr := c.taskAssignment(r.Context(), id)
+	if assignmentErr != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read worker assignment: %w", assignmentErr))
+		return
+	}
 	item, err := workspace.Open(r.Context(), c.state, id)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -369,11 +460,19 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !ok {
-			writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+			if !hasAssignment {
+				writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+				return
+			}
+			writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
+				serviceTaskSummary: withServiceAssignment(summarizeServiceAssignmentTask(assignment), assignment, true),
+				RemoteLimitation:   "only the durable assignment lifecycle row remains visible on this control plane; local task metadata and remote checkout files are unavailable, so reinstatement requires a worker domain that still scans the same task identity",
+			})
 			return
 		}
+		summary := withServiceAssignment(summarizeRemoteServiceTask(remote, c.service.RemoteWorkspaceRegistered(id), time.Now().UTC()), assignment, hasAssignment)
 		writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
-			serviceTaskSummary: summarizeRemoteServiceTask(remote, c.service.RemoteWorkspaceRegistered(id), time.Now().UTC()),
+			serviceTaskSummary: summary,
 			RemoteLimitation:   "remote workspace files, patch artifacts, evidence artifacts and checkpoint restore are unavailable on this control plane; transcript, approvals, cancellation and revision use the shared durable thread",
 		})
 		return
@@ -383,8 +482,9 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 	if historyErr != nil {
 		historyError = historyErr.Error()
 	}
+	summary := withServiceAssignment(summarizeServiceTask(item, c.service.WorkspaceRegistered(id)), assignment, hasAssignment)
 	writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
-		serviceTaskSummary:  summarizeServiceTask(item, c.service.WorkspaceRegistered(id)),
+		serviceTaskSummary:  summary,
 		Artifacts:           readServiceArtifactSummary(c.state, id),
 		RestoreHistory:      history,
 		RestoreHistoryError: historyError,

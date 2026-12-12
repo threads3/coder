@@ -118,6 +118,29 @@ func TestScanWorkerWorkspacesRegistersNewTasksIdempotently(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	// A disconnected/cancelled scan request is not a complete inventory scan:
+	// it must leave the prior heartbeat generation intact instead of publishing
+	// the partial empty prefix produced by cancelled Git validation.
+	cancelled, cancelScan := context.WithCancel(t.Context())
+	cancelScan()
+	_ = scanWorkerWorkspaces(cancelled, state, service, tokenFile, reporter)
+	time.Sleep(50 * time.Millisecond)
+	entries, err := service.WorkerDirectory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stillAdvertised := false
+	for _, entry := range entries {
+		for _, capability := range entry.Agents {
+			if capability.Name == recorded.ID {
+				stillAdvertised = true
+			}
+		}
+	}
+	if !stillAdvertised {
+		t.Fatalf("cancelled scan hid healthy workspace: %+v", entries)
+	}
+
 	// Forking a task changes the thread that subsequent revisions must use,
 	// but it does not change the task identity. A rescan of the already
 	// registered workspace must therefore refresh heartbeat metadata instead of
@@ -155,6 +178,39 @@ func TestScanWorkerWorkspacesRegistersNewTasksIdempotently(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("forked workspace metadata heartbeat did not appear: %+v", entries)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Deleting the record does not unregister the in-process factory because
+	// already queued rows may still need it for drain, but future heartbeat
+	// evidence must stop claiming that a fresh scan can construct the workspace.
+	// Otherwise migration/reinstatement would accept a capability that is
+	// guaranteed to disappear on worker restart and usually fail even before it.
+	if err := os.RemoveAll(filepath.Join(state, "tasks", recorded.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if registered := scanWorkerWorkspaces(t.Context(), state, service, tokenFile, reporter); registered != 0 {
+		t.Fatalf("post-delete scan registered %d workspaces", registered)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		entries, err := service.WorkerDirectory(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := false
+		for _, entry := range entries {
+			for _, capability := range entry.Agents {
+				if capability.Name == recorded.ID {
+					seen = true
+				}
+			}
+		}
+		if !seen {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("deleted workspace remained advertised: %+v", entries)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

@@ -104,6 +104,8 @@ github.com/threads3/threads3 v0.4.1-0.20261212064546-1ee83d62f371 h1:PD5m68+hd9I
 github.com/threads3/threads3 v0.4.1-0.20261212064546-1ee83d62f371/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
 github.com/threads3/threads3 v0.4.1-0.20261212065752-91bb868817d3 h1:e8UZriDtSlAqCU5GWKwyyMZWu51qZfXbIOfnjrJRRn8=
 github.com/threads3/threads3 v0.4.1-0.20261212065752-91bb868817d3/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
+github.com/threads3/threads3 v0.4.1-0.20261212082325-8a8b47c1c0cf h1:Du5j8nJAh+DgJVurUvof8lRrANhRet9OgltXQTaLIr0=
+github.com/threads3/threads3 v0.4.1-0.20261212082325-8a8b47c1c0cf/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
 github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212024013-52d7e76c957a h1:JoJ1OCE1K+6XSM1FOLcfnjI0RhxTliErM1RXvN9HYAc=
 github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212024013-52d7e76c957a/go.mod h1:QweSY4Lg7MRC1g8pzHnHFITGSwGSs2XmENoqHB2x+k8=
 github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212034438-3fb1bc7368cd h1:IGagpWKSBjKLQyfs67kwb5xRexCOX1NqSI57Pcfi2eM=
@@ -118,6 +120,8 @@ github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212064546-1e
 github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212064546-1ee83d62f371/go.mod h1:QweSY4Lg7MRC1g8pzHnHFITGSwGSs2XmENoqHB2x+k8=
 github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212065752-91bb868817d3 h1:WSmTRt/9+QAr/B29+Th7FITWqCFnkuA3/2kJEqNZLuU=
 github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212065752-91bb868817d3/go.mod h1:QweSY4Lg7MRC1g8pzHnHFITGSwGSs2XmENoqHB2x+k8=
+github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212082325-8a8b47c1c0cf h1:PU8PnogIiN2fdU5OIuCLwXTs5FLxopS4+/64t/yPgw0=
+github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212082325-8a8b47c1c0cf/go.mod h1:QweSY4Lg7MRC1g8pzHnHFITGSwGSs2XmENoqHB2x+k8=
 github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212024013-52d7e76c957a h1:UOPsH32tgoOY7pOgvUS2ZI7HmSv2LCx+FwLbz9apTZM=
 github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212024013-52d7e76c957a/go.mod h1:h7XKr7W+0VBH3oDGfpCxKsDyJwuPdBjASU9oFyX3u7w=
 github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212034438-3fb1bc7368cd h1:K2MQzSID1qwdqWquBh6m0Qe5yrMS5rngBKrmhBD99Ns=
@@ -132,6 +136,8 @@ github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212064546
 github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212064546-1ee83d62f371/go.mod h1:h7XKr7W+0VBH3oDGfpCxKsDyJwuPdBjASU9oFyX3u7w=
 github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212065752-91bb868817d3 h1:IJagepu21CQ6C72+qinHU44f6lwKU3IZeC239coCVyc=
 github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212065752-91bb868817d3/go.mod h1:h7XKr7W+0VBH3oDGfpCxKsDyJwuPdBjASU9oFyX3u7w=
+github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212082325-8a8b47c1c0cf h1:LQZx00Zl4bYIunG2BixHRJ2Khi4Oc8j2JFdv3tqk5ps=
+github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212082325-8a8b47c1c0cf/go.mod h1:h7XKr7W+0VBH3oDGfpCxKsDyJwuPdBjASU9oFyX3u7w=
 github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261212024013-52d7e76c957a h1:EH6IHq8eprf9fzcjO0vRXQmwEiXvg3gTHOsbRjwkkGU=
 github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261212024013-52d7e76c957a/go.mod h1:wUo+7DVvWzahBLRt4iv9+3j7tz1RQ94RpQx65HcKzRY=
 github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261212034438-3fb1bc7368cd h1:kHzBsAdbgP7LrQexdyMMkT+jWFlmqow+mkviLqgUAYs=
@@ -146,6 +152,8 @@ github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261212064546-1
 github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261212064546-1ee83d62f371/go.mod h1:wUo+7DVvWzahBLRt4iv9+3j7tz1RQ94RpQx65HcKzRY=
 github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261212065752-91bb868817d3 h1:mDGc7xiZJh2+S2Omrv5HnWCTHPiyt2IAg5BPvT9LtS0=
 github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261212065752-91bb868817d3/go.mod h1:wUo+7DVvWzahBLRt4iv9+3j7tz1RQ94RpQx65HcKzRY=
+github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261212082325-8a8b47c1c0cf h1:us33fkOpzkZL2MurUTcicYOWl3FH9Vv5eOZmqIs/iG8=
+github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261212082325-8a8b47c1c0cf/go.mod h1:wUo+7DVvWzahBLRt4iv9+3j7tz1RQ94RpQx65HcKzRY=
 github.com/xo/terminfo v1.0.0 h1:2ZpYzqWzyyytjk3TP6aJVDhkMAkc99/1xKQdA3TDTBY=
 github.com/xo/terminfo v1.0.0/go.mod h1:RbqR21r5mrJuqunuUZ/Dhy/avygyECGrLceyNeo4LiM=
 github.com/yuin/goldmark v1.8.7 h1:XT/tNqCIbabh0ln675w4x3dv04kQBKi8NwYqi9IJaxI=

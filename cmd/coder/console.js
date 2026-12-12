@@ -31,6 +31,7 @@ const state = {
   pendingRenderKey: '',
   queueingRevision: false,
   restoringCheckpoint: false,
+  mutatingAssignment: false,
   // Artifact loads are asynchronous and task switches can race them. The
   // sequence invalidates stale responses, while openArtifact records only the
   // artifact whose bytes are currently rendered so destructive actions such as
@@ -236,6 +237,7 @@ function renderTasks(warnings) {
 
     let registrationText = task.registered ? 'local' : 'no';
     if (task.remote) registrationText = (task.remote_registered ? 'remote' : 'remote pending') + (task.remote_stale ? ' · stale' : '');
+    if (task.assignment_state) registrationText += ' · assignment ' + task.assignment_state;
     const registered = el('td', '', registrationText);
     tr.append(id, status, issue, registered);
     rows.appendChild(tr);
@@ -835,10 +837,77 @@ function renderRestoreHistory(entries, historyError) {
   }
 }
 
+function renderAssignmentControls(detail) {
+  const meta = $('assignmentMeta');
+  const hint = $('assignmentHint');
+  const input = $('assignmentPlacement');
+  const migrate = $('assignmentMigrateButton');
+  const reinstate = $('assignmentReinstateButton');
+  const revoke = $('assignmentRevokeButton');
+  if (!detail) {
+    meta.textContent = '';
+    hint.textContent = '';
+    input.value = '';
+    input.dataset.taskId = '';
+    migrate.disabled = reinstate.disabled = revoke.disabled = true;
+    return;
+  }
+  if (input.dataset.taskId !== detail.task_id) {
+    input.dataset.taskId = detail.task_id;
+    input.value = detail.assignment_placement || detail.remote_placement || '';
+  }
+  if (!detail.assignment_state) {
+    meta.textContent = 'No durable assignment row exists for this task identity.';
+    hint.textContent = detail.remote ? 'Wait for worker synchronization to import the first assignment.' : 'Assignment rows are created for placement-bound remote work or explicit retirement.';
+  } else {
+    const placement = detail.assignment_placement || '(no authorized execution domain)';
+    meta.textContent = detail.assignment_state + ' · revision ' + detail.assignment_revision + ' · placement ' + placement + (detail.assignment_updated_at ? ' · updated ' + detail.assignment_updated_at : '');
+    if (detail.remote_placement && detail.assignment_placement && detail.remote_placement !== detail.assignment_placement) {
+      hint.textContent = 'Heartbeat placement differs from the durable assignment; explicit migration is required before new input can be admitted.';
+    } else if (detail.assignment_state === 'revoked') {
+      hint.textContent = 'Retired: rediscovery and new input are blocked until reinstatement to a scanned target domain.';
+    } else {
+      hint.textContent = 'Active assignment authorizes new input for the named execution domain only.';
+    }
+  }
+  const retired = detail.assignment_state === 'revoked';
+  migrate.disabled = state.mutatingAssignment || !detail.assignment_state || retired;
+  reinstate.disabled = state.mutatingAssignment || !retired;
+  revoke.disabled = state.mutatingAssignment || retired;
+  input.disabled = state.mutatingAssignment || (!detail.assignment_state && !detail.remote);
+}
+
+async function mutateAssignment(action) {
+  const detail = state.selectedDetail;
+  if (!detail || state.mutatingAssignment) return;
+  const placement = $('assignmentPlacement').value.trim();
+  if (action === 'revoke' && !confirm('Retire durable assignment for ' + detail.task_id + '? New input and rediscovery will stay blocked until explicit reinstatement. Remote files and already queued work are not deleted.')) return;
+  if (action !== 'revoke' && !placement) {
+    setMessage('target execution-domain placement is required');
+    return;
+  }
+  state.mutatingAssignment = true;
+  renderAssignmentControls(detail);
+  try {
+    const options = { method: 'POST' };
+    if (action !== 'revoke') options.body = { placement };
+    const result = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/assignment/' + action, options);
+    setMessage(result.notice || 'assignment updated', false);
+    await refreshDetail(true);
+    refreshTasks();
+  } catch (err) {
+    setMessage(err.message);
+  } finally {
+    state.mutatingAssignment = false;
+    if (state.selectedDetail) renderAssignmentControls(state.selectedDetail);
+  }
+}
+
 function renderDetail() {
   const detail = state.selectedDetail;
   $('detailEmpty').classList.toggle('hidden', !!detail);
   $('detailContent').classList.toggle('hidden', !detail);
+  renderAssignmentControls(detail);
   if (!detail) return;
   const thread = state.statuses.get(detail.task_id) || {};
   const dl = $('detailMeta');
@@ -1911,6 +1980,9 @@ function install() {
   $('intakeForm').addEventListener('submit', submitIntake);
   $('revisionForm').addEventListener('submit', submitRevision);
   $('restoreButton').addEventListener('click', () => restoreCheckpoint());
+  $('assignmentMigrateButton').addEventListener('click', () => mutateAssignment('migrate'));
+  $('assignmentReinstateButton').addEventListener('click', () => mutateAssignment('reinstate'));
+  $('assignmentRevokeButton').addEventListener('click', () => mutateAssignment('revoke'));
   $('loadPatchButton').addEventListener('click', () => loadArtifact('patch.diff'));
   $('loadPatchMetaButton').addEventListener('click', () => loadArtifact('patch.json'));
   $('loadEvidenceButton').addEventListener('click', () => loadArtifact('evidence.json'));

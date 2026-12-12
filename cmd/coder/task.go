@@ -83,7 +83,35 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	defer unlock()
 	if action == "cleanup" {
-		return workspace.Cleanup(ctx, state, id)
+		w, err := workspace.Open(ctx, state, id)
+		if err != nil {
+			return err
+		}
+		var retire func(context.Context) error
+		if w.SessionBackend == workspace.SessionBackendSharedSQL {
+			// The tombstone is useful only when it is written to the same database
+			// that admitted the task. workspace.json deliberately stores only the
+			// non-secret endpoint, while the DSN remains in the protected current
+			// config; if that endpoint no longer matches, cleanup must fail closed
+			// rather than retire a row in a replacement database and then delete
+			// the metadata needed to diagnose the original store.
+			if _, err := taskConfigWithStoreValidation(state, w, true); err != nil {
+				return fmt.Errorf("validate task service store before assignment retirement: %w", err)
+			}
+			retire = func(ctx context.Context) error {
+				store, err := t3.OpenServiceStoreForState(ctx, state)
+				if err != nil {
+					return fmt.Errorf("open service store for assignment retirement: %w", err)
+				}
+				_, revokeErr := t3.RevokeStoreWorkerAssignment(ctx, store, id)
+				closeErr := store.Close()
+				if err := errors.Join(revokeErr, closeErr); err != nil {
+					return fmt.Errorf("retire durable worker assignment before cleanup: %w", err)
+				}
+				return nil
+			}
+		}
+		return workspace.CleanupWithHook(ctx, state, id, retire)
 	}
 	if action == "patch" {
 		w, err := workspace.Open(ctx, state, id)
