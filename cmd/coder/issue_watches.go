@@ -62,7 +62,7 @@ func processServiceIssueWatch(ctx context.Context, service *t3.Service, client c
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		exists, err := service.ServiceIssueIntakeExists(ctx, watch.Owner, watch.Repo, summary.Reference.Number)
+		exists, err := service.ServiceIssueIntakeExists(ctx, summary.ID)
 		if err != nil {
 			return err
 		}
@@ -121,10 +121,11 @@ func admitServiceIssue(ctx context.Context, service *t3.Service, watch t3.Servic
 	spec.IssueNumber = issue.Reference.Number
 	spec.IssueTitle = issue.Title
 	intake := t3.ServiceIssueIntake{
-		Key:           t3.ServiceIssueIntakeKey(issue.Reference.Owner, issue.Reference.Repo, issue.Reference.Number),
+		Key:           t3.ServiceIssueIntakeKey(issue.ID),
 		Owner:         issue.Reference.Owner,
 		Repo:          issue.Reference.Repo,
 		Number:        issue.Reference.Number,
+		IssueID:       issue.ID,
 		WatchID:       watch.ID,
 		WatchRevision: watch.Revision,
 		Task:          taskID,

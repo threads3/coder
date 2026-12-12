@@ -45,12 +45,12 @@ func newGitHubIssueFixture(t *testing.T, fetched *atomic.Int32) *httptest.Server
 				t.Errorf("label query = %q", got)
 			}
 			fmt.Fprint(w, `[
-			  {"number":7,"title":"Fix cache","html_url":"https://github.com/threads3/coder/issues/7","state":"open","user":{"login":"reporter"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0,"labels":[{"name":"coder"}]},
-			  {"number":8,"title":"Review PR","html_url":"https://github.com/threads3/coder/pull/8","state":"open","user":{"login":"reporter"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0,"pull_request":{}}
+			  {"id":7007,"number":7,"title":"Fix cache","html_url":"https://github.com/threads3/coder/issues/7","state":"open","user":{"login":"reporter"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0,"labels":[{"name":"coder"}]},
+			  {"id":7008,"number":8,"title":"Review PR","html_url":"https://github.com/threads3/coder/pull/8","state":"open","user":{"login":"reporter"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0,"pull_request":{}}
 			]`)
 		case r.URL.Path == "/repos/threads3/coder/issues/7":
 			fetched.Add(1)
-			fmt.Fprint(w, `{"number":7,"title":"Fix cache","body":"Race in cache","html_url":"https://github.com/threads3/coder/issues/7","state":"open","user":{"login":"reporter"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0,"labels":[{"name":"coder"}]}`)
+			fmt.Fprint(w, `{"id":7007,"number":7,"title":"Fix cache","body":"Race in cache","html_url":"https://github.com/threads3/coder/issues/7","state":"open","user":{"login":"reporter"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0,"labels":[{"name":"coder"}]}`)
 		default:
 			http.NotFound(w, r)
 		}

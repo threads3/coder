@@ -30,10 +30,11 @@ func testIssueWatch() ServiceIssueWatch {
 
 func testIssueIntake(task string, number int) ServiceIssueIntake {
 	return ServiceIssueIntake{
-		Key:           ServiceIssueIntakeKey("threads3", "coder", number),
+		Key:           ServiceIssueIntakeKey(int64(1000 + number)),
 		Owner:         "threads3",
 		Repo:          "coder",
 		Number:        number,
+		IssueID:       int64(1000 + number),
 		WatchID:       "watch-test",
 		WatchRevision: 1,
 		Task:          task,
@@ -198,9 +199,42 @@ func TestServiceIssueAdmissionRejectsStaleWatchRevision(t *testing.T) {
 	}
 }
 
-func TestServiceIssueIntakeKeyCanonicalizesGitHubCase(t *testing.T) {
-	if ServiceIssueIntakeKey("Threads3", "Coder", 7) != ServiceIssueIntakeKey("threads3", "coder", 7) {
-		t.Fatal("GitHub case spelling produced different dedupe keys")
+// TestServiceIssueRenameKeepsDedupe reproduces repository rename automation:
+// owner/repo spelling changes while GitHub's issue object ID remains stable.
+// The second spelling must converge on the original task rather than cloning
+// and executing the same issue again.
+func TestServiceIssueRenameKeepsDedupe(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+	if _, err := store.CreateServiceIssueWatch(ctx, testIssueWatch()); err != nil {
+		t.Fatal(err)
+	}
+	spec := testProvisionSpec()
+	spec.SourceKind = ServiceProvisionSourceClone
+	spec.Source = "https://github.com/threads3/coder.git"
+	first := testIssueIntake("task-before-rename", 7)
+	if _, created, err := store.StartServiceProvisionForIssue(ctx, first.Task, "coder-exec-target", spec, first); err != nil || !created {
+		t.Fatalf("first issue admission created=%v err=%v", created, err)
+	}
+	renamed := testIssueIntake("task-after-rename", 7)
+	renamed.Owner = "threads3"
+	renamed.Repo = "coder-renamed"
+	if _, created, err := store.StartServiceProvisionForIssue(ctx, renamed.Task, "coder-exec-target", spec, renamed); err != nil || created {
+		t.Fatalf("renamed issue admission created=%v err=%v", created, err)
+	}
+	if _, err := store.ServiceProvision(ctx, renamed.Task); !errors.Is(err, ErrServiceProvisionNotFound) {
+		t.Fatalf("renamed duplicate created provision: %v", err)
+	}
+}
+
+func TestServiceIssueIntakeKeyUsesImmutableIssueID(t *testing.T) {
+	if ServiceIssueIntakeKey(7) != ServiceIssueIntakeKey(7) || ServiceIssueIntakeKey(7) == ServiceIssueIntakeKey(8) {
+		t.Fatal("immutable issue object IDs produced incorrect dedupe keys")
 	}
 }
 

@@ -447,7 +447,7 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			issueSpec.IssueRepository = "threads3/coder"
 			issueSpec.IssueNumber = issueNumber
 			intake := ServiceIssueIntake{
-				Key: ServiceIssueIntakeKey("threads3", "coder", issueNumber), Owner: "threads3", Repo: "coder", Number: issueNumber,
+				Key: ServiceIssueIntakeKey(int64(issueNumber) + 10000000), Owner: "threads3", Repo: "coder", Number: issueNumber, IssueID: int64(issueNumber) + 10000000,
 				WatchID: watch.ID, WatchRevision: watch.Revision, Task: issueTask, IssueURL: issueSpec.IssueURL, IssueTitle: "network smoke",
 			}
 			if _, created, err := store.StartServiceProvisionForIssue(ctx, issueTask, store.placementKey, issueSpec, intake); err != nil || !created {

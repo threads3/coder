@@ -120,6 +120,7 @@ type labelResponse struct {
 }
 
 type issueResponse struct {
+	ID        int64           `json:"id"`
 	Number    int             `json:"number"`
 	Title     string          `json:"title"`
 	Body      string          `json:"body"`
@@ -147,6 +148,10 @@ type commentResponse struct {
 // Issue is the small, prompt-relevant subset of GitHub issue data coder uses.
 type Issue struct {
 	Reference Reference
+	// ID is GitHub's immutable numeric issue object ID. Owner/repo/number are
+	// routing/display identity and can change across repository renames; intake
+	// dedupe must therefore use this object ID rather than the mutable spelling.
+	ID        int64
 	Title     string
 	Body      string
 	HTMLURL   string
@@ -179,6 +184,7 @@ type Comment struct {
 // already deduplicated, and list output is not the input authority.
 type OpenIssueSummary struct {
 	Reference Reference
+	ID        int64
 	Title     string
 	HTMLURL   string
 	UpdatedAt time.Time
@@ -230,6 +236,7 @@ func (c Client) ListOpenIssues(ctx context.Context, owner, repo, label string, l
 			}
 			out = append(out, OpenIssueSummary{
 				Reference: Reference{Owner: owner, Repo: repo, Number: item.Number},
+				ID:        item.ID,
 				Title:     item.Title,
 				HTMLURL:   item.HTMLURL,
 				UpdatedAt: item.UpdatedAt,
@@ -296,6 +303,7 @@ func (c Client) FetchIssue(ctx context.Context, ref Reference) (Issue, error) {
 	}
 	return Issue{
 		Reference:         ref,
+		ID:                issueJSON.ID,
 		Title:             issueJSON.Title,
 		Body:              issueJSON.Body,
 		HTMLURL:           issueJSON.HTMLURL,

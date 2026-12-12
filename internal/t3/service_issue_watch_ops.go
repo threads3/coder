@@ -70,6 +70,6 @@ func (s *Service) StartRemoteServiceProvisionForIssue(ctx context.Context, task,
 	return s.store.StartServiceProvisionForIssue(ctx, task, target, spec, intake)
 }
 
-func (s *Service) ServiceIssueIntakeExists(ctx context.Context, owner, repo string, number int) (bool, error) {
-	return s.store.ServiceIssueIntakeExists(ctx, owner, repo, number)
+func (s *Service) ServiceIssueIntakeExists(ctx context.Context, issueID int64) (bool, error) {
+	return s.store.ServiceIssueIntakeExists(ctx, issueID)
 }

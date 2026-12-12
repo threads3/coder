@@ -62,6 +62,7 @@ type ServiceIssueIntake struct {
 	Owner         string    `json:"owner"`
 	Repo          string    `json:"repo"`
 	Number        int       `json:"number"`
+	IssueID       int64     `json:"issue_id"`
 	WatchID       string    `json:"watch_id"`
 	WatchRevision int64     `json:"watch_revision"`
 	Task          string    `json:"task"`
@@ -105,6 +106,7 @@ func serviceIssueIntakeDDL(d log.SQLDialect) string {
     repository_owner ` + key + ` NOT NULL,
     repository_name ` + key + ` NOT NULL,
     issue_number BIGINT NOT NULL,
+    issue_platform_id BIGINT NOT NULL,
     watch_id ` + key + ` NOT NULL,
     watch_revision BIGINT NOT NULL,
     task_id ` + key + ` NOT NULL,
@@ -116,16 +118,14 @@ func serviceIssueIntakeDDL(d log.SQLDialect) string {
 }
 
 // ServiceIssueIntakeKey is the deterministic dedupe identity for one issue.
-// Hashing keeps the SQL primary key bounded and portable across MySQL index
-// limits without putting repository punctuation rules into the schema. The
-// exact owner/repo/number are stored beside it and compared before reuse, so
-// a theoretical collision is corrupt evidence rather than silent aliasing.
-func ServiceIssueIntakeKey(owner, repo string, number int) string {
-	// github.com repository identity is case-insensitive. Canonicalizing the
-	// dedupe key prevents Threads3/Coder and threads3/coder watch spellings
-	// from becoming two automation tasks for one issue, while the stored exact
-	// fields still make corruption/collision evidence explicit.
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s/%s#%d", strings.ToLower(owner), strings.ToLower(repo), number)))
+// GitHub repository and issue numbers are mutable routing/display spelling
+// across repository renames, while the numeric issue object ID remains the
+// stable github.com identity. Hashing keeps the SQL primary key bounded and
+// portable across MySQL index limits; the exact object ID is stored beside it
+// and compared before reuse, so a theoretical collision is corrupt evidence
+// rather than silent aliasing.
+func ServiceIssueIntakeKey(issueID int64) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("github.com/issue/%d", issueID)))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -172,11 +172,14 @@ func validateServiceIssueIntake(row ServiceIssueIntake) error {
 	if row.Number <= 0 {
 		return errors.New("service issue intake number must be positive")
 	}
-	if row.Key != ServiceIssueIntakeKey(row.Owner, row.Repo, row.Number) {
+	if row.Key != ServiceIssueIntakeKey(row.IssueID) {
 		return errors.New("service issue intake key does not match issue identity")
 	}
 	if row.Owner != strings.ToLower(row.Owner) || row.Repo != strings.ToLower(row.Repo) {
 		return errors.New("service issue intake repository identity must use canonical lowercase github.com spelling")
+	}
+	if row.IssueID <= 0 {
+		return errors.New("service issue intake must carry GitHub's positive immutable issue object ID")
 	}
 	if row.WatchRevision <= 0 {
 		return errors.New("service issue intake must carry the positive watch revision that authorized polling")
@@ -383,7 +386,7 @@ func scanServiceIssueIntake(scanner interface {
 }) (ServiceIssueIntake, error) {
 	var row ServiceIssueIntake
 	var createdMS int64
-	if err := scanner.Scan(&row.Key, &row.Owner, &row.Repo, &row.Number, &row.WatchID, &row.WatchRevision, &row.Task, &row.IssueURL, &row.IssueTitle, &createdMS); err != nil {
+	if err := scanner.Scan(&row.Key, &row.Owner, &row.Repo, &row.Number, &row.IssueID, &row.WatchID, &row.WatchRevision, &row.Task, &row.IssueURL, &row.IssueTitle, &createdMS); err != nil {
 		return ServiceIssueIntake{}, err
 	}
 	row.CreatedAt = time.UnixMilli(createdMS).UTC()
@@ -393,17 +396,17 @@ func scanServiceIssueIntake(scanner interface {
 	return row, nil
 }
 
-const serviceIssueIntakeColumns = "issue_key,repository_owner,repository_name,issue_number,watch_id,watch_revision,task_id,issue_url,issue_title,created_ms"
+const serviceIssueIntakeColumns = "issue_key,repository_owner,repository_name,issue_number,issue_platform_id,watch_id,watch_revision,task_id,issue_url,issue_title,created_ms"
 
 // IssueIntakeExists is the poller's cheap preflight before fetching prompt
 // content. It is an optimization only; StartForIssue remains the atomic
 // authority because another control plane can admit the same issue after this
 // read and before the insertion transaction.
-func (s *ServiceProvisionStore) IssueIntakeExists(ctx context.Context, owner, repo string, number int) (bool, error) {
+func (s *ServiceProvisionStore) IssueIntakeExists(ctx context.Context, issueID int64) (bool, error) {
 	if s == nil || s.store == nil {
 		return false, errors.New("service issue watch store is closed")
 	}
-	key := ServiceIssueIntakeKey(owner, repo, number)
+	key := ServiceIssueIntakeKey(issueID)
 	query := "SELECT " + serviceIssueIntakeColumns + " FROM coder_service_issue_intakes WHERE " + s.store.eq("scope") + " AND " + s.store.eq("issue_key")
 	args := append(s.store.eqArgs(s.store.scope), s.store.eqArgs(key)...)
 	existing, err := scanServiceIssueIntake(s.store.db.QueryRowContext(ctx, s.store.query(query), args...))
@@ -413,8 +416,8 @@ func (s *ServiceProvisionStore) IssueIntakeExists(ctx context.Context, owner, re
 	if err != nil {
 		return false, fmt.Errorf("inspect service issue intake dedupe: %w", err)
 	}
-	if existing.Owner != owner || existing.Repo != repo || existing.Number != number {
-		return false, errors.New("service issue intake key collides with different issue identity")
+	if existing.IssueID != issueID {
+		return false, errors.New("service issue intake key collides with different issue object ID")
 	}
 	return true, nil
 }
@@ -499,8 +502,8 @@ func (s *ServiceProvisionStore) StartForIssue(ctx context.Context, task, target 
 		existing, readErr := scanServiceIssueIntake(tx.QueryRowContext(ctx, s.store.query(existingQuery), existingArgs...))
 		switch {
 		case readErr == nil:
-			if existing.Owner != intake.Owner || existing.Repo != intake.Repo || existing.Number != intake.Number {
-				return errors.New("service issue intake key collides with different issue identity")
+			if existing.IssueID != intake.IssueID {
+				return errors.New("service issue intake key collides with different issue object ID")
 			}
 			duplicate = true
 			return nil
@@ -521,8 +524,8 @@ func (s *ServiceProvisionStore) StartForIssue(ctx context.Context, task, target 
 		if _, err := tx.ExecContext(ctx, s.store.query(insertProvision), provisionArgs...); err != nil {
 			return fmt.Errorf("start issue service provision: %w", err)
 		}
-		insertIntake := "INSERT INTO coder_service_issue_intakes (scope," + serviceIssueIntakeColumns + ") VALUES (?,?,?,?,?,?,?,?,?,?," + nowSQL + ")"
-		intakeArgs := []any{s.store.scope, intake.Key, intake.Owner, intake.Repo, intake.Number, intake.WatchID, intake.WatchRevision, intake.Task, intake.IssueURL, intake.IssueTitle}
+		insertIntake := "INSERT INTO coder_service_issue_intakes (scope," + serviceIssueIntakeColumns + ") VALUES (?,?,?,?,?,?,?,?,?,?,?," + nowSQL + ")"
+		intakeArgs := []any{s.store.scope, intake.Key, intake.Owner, intake.Repo, intake.Number, intake.IssueID, intake.WatchID, intake.WatchRevision, intake.Task, intake.IssueURL, intake.IssueTitle}
 		if _, err := tx.ExecContext(ctx, s.store.query(insertIntake), intakeArgs...); err != nil {
 			return fmt.Errorf("record service issue intake dedupe: %w", err)
 		}
@@ -589,12 +592,12 @@ func (s *ServiceStore) RecordServiceIssueWatchPoll(ctx context.Context, id strin
 	return store.RecordIssueWatchPoll(ctx, id, pollErr)
 }
 
-func (s *ServiceStore) ServiceIssueIntakeExists(ctx context.Context, owner, repo string, number int) (bool, error) {
+func (s *ServiceStore) ServiceIssueIntakeExists(ctx context.Context, issueID int64) (bool, error) {
 	store, err := s.serviceProvisions()
 	if err != nil {
 		return false, err
 	}
-	return store.IssueIntakeExists(ctx, owner, repo, number)
+	return store.IssueIntakeExists(ctx, issueID)
 }
 
 func (s *ServiceStore) ListServiceIssueIntakes(ctx context.Context, limit int) ([]ServiceIssueIntake, error) {
