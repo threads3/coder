@@ -369,6 +369,55 @@ func TestProvisionCleanupPreservesStashedChanges(t *testing.T) {
 	}
 }
 
+// TestProvisionCleanupPreservesSharedCloneRepository reproduces the shared-
+// metadata edge: a second task can legitimately use the first task's clone as
+// its parent repository. The first task's exact cache-ownership rule must not
+// turn cleanup into deletion of metadata still referenced by that second
+// worktree. Once both tasks are cleaned, the last cleanup should collect the
+// provision-owned cache rather than leaking it forever.
+func TestProvisionCleanupPreservesSharedCloneRepository(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	ctx := context.Background()
+	root := t.TempDir()
+	repo := provisionTestRepo(t, root, "shared-clone-cleanup-origin")
+	control, target, targetPlacement, targetState := provisionTestServices(t, root)
+	cloneURL := (&url.URL{Scheme: "file", Path: repo}).String()
+	firstID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.StartRemoteServiceProvision(ctx, firstID, targetPlacement, provisionTestSpec(t3.ServiceProvisionSourceClone, cloneURL)); err != nil {
+		t.Fatal(err)
+	}
+	if err := processServiceProvisions(ctx, targetState, target, ""); err != nil {
+		t.Fatal(err)
+	}
+	first, err := workspace.Open(ctx, targetState, firstID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := workspace.PrepareWithID(ctx, first.Repository, targetState, false, secondID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := workspace.Cleanup(ctx, targetState, firstID); err != nil {
+		t.Fatalf("cleanup first shared clone task: %v", err)
+	}
+	if _, err := workspace.Open(ctx, targetState, second.ID); err != nil {
+		t.Fatalf("first cleanup broke second shared clone task: %v", err)
+	}
+	if err := workspace.Cleanup(ctx, targetState, second.ID); err != nil {
+		t.Fatalf("cleanup final shared clone task: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(first.Repository)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("shared provision source cache after final cleanup: %v", err)
+	}
+}
+
 // TestProvisionMirrorExactSourceReset proves the digest directory is not by
 // itself proof of repository identity. A corrupted or foreign source marker
 // makes the cache invalid; provisioning must reset that provision-owned mirror

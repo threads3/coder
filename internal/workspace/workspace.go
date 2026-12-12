@@ -177,6 +177,18 @@ func PrepareWithID(ctx context.Context, dir, state string, inPlace bool, id stri
 	if err != nil {
 		return Workspace{}, err
 	}
+	// A provision clone can be the parent repository for more than one linked
+	// workspace. Serialize registration with cleanup of that cache before any
+	// Git mutation; otherwise cleanup could scan an apparently unused cache and
+	// delete it while this preparation is between worktree registration and
+	// workspace.json publication.
+	cacheUnlock, cacheLocked, err := lockProvisionSourceCache(ctx, state, root)
+	if err != nil {
+		return Workspace{}, fmt.Errorf("lock shared provision source cache: %w", err)
+	}
+	if cacheLocked {
+		defer func() { _ = cacheUnlock() }()
+	}
 	base, err := git(ctx, root, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return Workspace{}, fmt.Errorf("resolve starting commit: %w", err)
