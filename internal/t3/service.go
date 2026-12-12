@@ -139,6 +139,13 @@ var ErrServiceWorkspaceExists = errors.New("service workspace agent already regi
 // failure without coupling their error mapping to one storage implementation.
 var ErrServiceThreadNotFound = errors.New("service thread not found")
 
+// serviceMaxPlacementKeys mirrors the documented SQLQueue placement-filter
+// contract in threads3. coder pins an exact framework revision, so keeping
+// this precheck synchronized is deliberate: validating the count before a
+// registry insertion is what lets registration order remain fail-closed even
+// though x/serve registries have no rollback operation.
+const serviceMaxPlacementKeys = 1024
+
 type workspaceAgentFactory struct {
 	cfg     Config
 	name    string
@@ -647,14 +654,12 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	}
 	placement := workspacePlacementKey(s.store.placementHost, workspace.Name, agentCfg.Workdir)
 	keys := servicePlacementKeySet(s.placements, placement)
-	// Install the widened filter immediately before publishing the factory. A
-	// worker that wins this tiny race can only lease/release a registration
-	// miss, after which the framework backoff applies; installing it after
-	// registration instead would leave a validated >1024-workspace update half
-	// visible because x/serve registries have no removal/rollback operation.
-	if err := s.store.SetQueuePlacementFilter(keys...); err != nil {
+	// Check the framework's documented bound before publishing the factory.
+	// Registry insertion cannot be rolled back, so capacity must be decided
+	// while this registration is still completely invisible.
+	if len(keys) > serviceMaxPlacementKeys {
 		s.bindingsMu.Unlock()
-		return fmt.Errorf("update service placement filter for %s: %w", workspace.Name, err)
+		return fmt.Errorf("service placement filter for %s has %d keys, maximum %d", workspace.Name, len(keys), serviceMaxPlacementKeys)
 	}
 	s.registry.RegisterInfo(serve.AgentInfo{
 		Name:         workspace.Name,
@@ -664,6 +669,17 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	}, factory.build)
 	s.bindings[workspace.Name] = agentCfg.Workdir
 	s.placements[workspace.Name] = placement
+	// Widen only after publication. A worker therefore cannot lease a row for
+	// this workspace before its factory exists; during the tiny update window
+	// the row simply remains invisible, which is fail-closed. Keys are SHA-256
+	// hex generated above and the count was prechecked, so the validation error
+	// path in SetQueuePlacementFilter is unreachable for operator input. Any
+	// error still returned indicates a framework/service invariant violation,
+	// not something a scan warning can safely repair by dropping the workspace.
+	if err := s.store.SetQueuePlacementFilter(keys...); err != nil {
+		s.bindingsMu.Unlock()
+		return fmt.Errorf("update service placement filter for %s: %w", workspace.Name, err)
+	}
 	s.bindingsMu.Unlock()
 
 	s.factoriesMu.Lock()
