@@ -42,6 +42,11 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+// The worker notice is static explanatory copy until authenticated discovery
+// replaces it. Keep the initial value so clearing the operator token can
+// remove every piece of authenticated operational data without depending on
+// another successful read from the service.
+const defaultWorkerNotice = $('workerNotice').textContent;
 
 function loopbackHost() {
   const h = location.hostname;
@@ -1868,14 +1873,24 @@ function clearToken() {
   state.token = '';
   sessionStorage.removeItem('coder-console-token');
   state.tasks = [];
+  state.workers = [];
+  state.workerDiagnostics = '';
+  state.workerRemoteSyncError = '';
+  state.workerFetchError = '';
+  state.workerNotice = '';
   state.statuses.clear();
   state.runs.clear();
   state.transcripts.clear();
   state.cancelingRuns.clear();
   state.pendingRenderKey = '';
   state.approvalDrafts.clear();
+  state.reconcileDrafts.clear();
+  state.openArtifact = '';
+  state.openArtifactTask = '';
   state.selected = '';
   state.selectedDetail = null;
+  $('workerNotice').textContent = defaultWorkerNotice;
+  renderWorkers();
   renderTasks([]);
   renderDetail();
   setMessage('token cleared', false);
