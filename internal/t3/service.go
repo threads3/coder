@@ -596,10 +596,12 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 		s.bindingsMu.Unlock()
 		return fmt.Errorf("%s: %w", workspace.Name, ErrServiceWorkspaceExists)
 	}
+	placement := s.store.placementKey
 	s.registry.RegisterInfo(serve.AgentInfo{
 		Name:         workspace.Name,
 		Description:  "coder workspace " + agentCfg.Workdir,
 		Capabilities: []string{"coding", "workspace"},
+		Placement:    placement,
 	}, factory.build)
 	s.bindings[workspace.Name] = agentCfg.Workdir
 	s.bindingsMu.Unlock()

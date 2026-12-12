@@ -15,12 +15,179 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/threads3/threads3/agent"
 
 	"github.com/threads3/threads3/log"
 	"github.com/threads3/threads3/schema"
+	"github.com/threads3/threads3/x/serve"
 )
+
+// TestServicePlacementScopesWorkspaceAdmission proves the product boundary
+// behind workspace-aware queue placement: rows for another execution domain
+// stay invisible, while every workspace admitted by this control plane carries
+// the stable local domain key and remains visible without a per-workspace
+// filter update. Using one domain key is deliberate because coder workers scan
+// the same operator inventory; per-workspace keys would add unbounded filter
+// cardinality without adding a capability distinction inside that scan domain.
+func TestServicePlacementScopesWorkspaceAdmission(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(filepath.Join(t.TempDir(), "sessions", "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockFn := func(context.Context) (func() error, error) {
+		return func() error { return nil }, nil
+	}
+	workspaceA := ServiceWorkspace{Name: "task-a", Config: Config{Workdir: t.TempDir()}, Lock: lockFn}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token"}, []ServiceWorkspace{workspaceA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	foreign := serve.Task{
+		ID: "run-foreign-placement", Agent: "task-foreign", Thread: ServiceThreadID("task-foreign"),
+		Placement: "coder-exec-" + strings.Repeat("f", 64), Input: agent.Prompt("foreign"),
+	}
+	if err := store.Queue.Enqueue(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
+	wait, cancel := context.WithTimeout(ctx, 60*time.Millisecond)
+	if _, err := store.Queue.Dequeue(wait); !errors.Is(err, context.DeadlineExceeded) {
+		cancel()
+		t.Fatalf("foreign execution-domain visibility error %v", err)
+	}
+	cancel()
+
+	// Admission must copy the registered execution-domain key rather than
+	// letting work through as legacy unconstrained queue state.
+	admittedID, err := service.EnqueuePrompt(ctx, "task-a", ServiceThreadID("task-a"), "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait, cancel = context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	lease, err := store.Queue.Dequeue(wait)
+	if err != nil {
+		t.Fatalf("local execution-domain row was not visible: %v", err)
+	}
+	if got := lease.Task(); got.ID != admittedID || got.Placement != store.placementKey {
+		t.Fatalf("admitted workspace lease %+v, want id %q placement %q", got, admittedID, store.placementKey)
+	}
+	if err := lease.Done(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dynamic scan/intake registers additional workspaces in the same scan
+	// domain. They intentionally share that domain key, so adding a task never
+	// changes SQL filter cardinality or competes with already queued work for
+	// one of a bounded number of placement slots.
+	if err := service.RegisterWorkspace(ServiceWorkspace{Name: "task-b", Config: Config{Workdir: t.TempDir()}, Lock: lockFn}); err != nil {
+		t.Fatal(err)
+	}
+	admittedID, err = service.EnqueuePrompt(ctx, "task-b", ServiceThreadID("task-b"), "hello again")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err = store.Queue.Dequeue(wait)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lease.Task(); got.ID != admittedID || got.Placement != store.placementKey {
+		t.Fatalf("dynamic workspace lease %+v, want id %q placement %q", got, admittedID, store.placementKey)
+	}
+	if err := lease.Done(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestServicePlacementHostIsStableAndFailClosed covers the local execution
+// identity that makes placement keys meaningful across process restarts. The
+// random file must be stable for every service/worker opening the same
+// database, while corruption must stop startup rather than silently moving to
+// a new identity and stranding already placed queue rows.
+func TestServicePlacementHostIsStableAndFailClosed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	store, err := OpenServiceStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := store.placementHost
+	if len(first) != 64 {
+		t.Fatalf("placement host length %d", len(first))
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenServiceStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.placementHost != first {
+		t.Fatalf("placement host changed from %q to %q", first, store.placementHost)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	identityPath := filepath.Join(filepath.Dir(path), "placement-host-id")
+	if err := os.WriteFile(identityPath, []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenServiceStore(path); err == nil || !strings.Contains(err.Error(), "placement host identity") {
+		t.Fatalf("corrupt placement host error %v", err)
+	}
+}
+
+// TestServicePlacementHostConcurrentFirstOpen exercises the creation race that
+// previously could expose an empty final file: every simultaneous creator must
+// either win publication or read the complete winner, and all must agree on
+// one stable identity.
+func TestServicePlacementHostConcurrentFirstOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const creators = 8
+	ids := make(chan string, creators)
+	errs := make(chan error, creators)
+	var wg sync.WaitGroup
+	for i := 0; i < creators; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id, err := ensureServicePlacementHost(path)
+			if err != nil {
+				errs <- err
+				return
+			}
+			ids <- id
+		}()
+	}
+	wg.Wait()
+	close(ids)
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	var first string
+	count := 0
+	for id := range ids {
+		count++
+		if first == "" {
+			first = id
+		} else if id != first {
+			t.Fatalf("concurrent placement identities %q and %q", first, id)
+		}
+	}
+	if count != creators || len(first) != 64 {
+		t.Fatalf("concurrent placement identity count=%d first=%q", count, first)
+	}
+}
 
 // TestServiceInputReadyEmptyThread reproduces the service-console boundary for
 // a thread created by opening and immediately quitting the terminal UI. The

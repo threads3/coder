@@ -2,11 +2,14 @@ package t3
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/threads3/threads3/integrations/store/sqlite"
 	"github.com/threads3/threads3/log"
@@ -76,7 +79,21 @@ func openSQLThreadStore(path string) (log.Store, io.Closer, error) {
 type ServiceStore struct {
 	Threads log.Store
 	Queue   serve.Queue
-	db      io.Closer
+	// placementHost is the stable random identity of the local execution
+	// domain using this database. It is not a secret and never leaves the
+	// service directory except as the opaque execution-domain placement
+	// identity; making it random rather than a host name avoids both machine
+	// renames and accidental collisions between two machines with the same
+	// hostname or state path.
+	placementHost string
+	// placementKey is the single queue equality token for this execution
+	// domain. coder workers discover their capabilities by scanning the same
+	// operator inventory rather than receiving per-workspace assignments, so
+	// the useful heterogeneous boundary is the domain itself. Keeping one key
+	// per domain avoids unbounded per-workspace filter cardinality while still
+	// preventing another host's workers from dequeueing rows they cannot run.
+	placementKey string
+	db           io.Closer
 }
 
 // OpenServiceStore opens the shared service database, creating the small
@@ -100,7 +117,141 @@ func OpenServiceStore(path string) (*ServiceStore, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &ServiceStore{Threads: threads, Queue: queue, db: db}, nil
+	placementHost, err := ensureServicePlacementHost(path)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	placementKey := executionPlacementKey(placementHost)
+	// Install the execution-domain filter before any service or worker can use
+	// the queue. The generated token is printable ASCII and far below the
+	// framework's key bound, so a validation error here can only mean a broken
+	// framework/service invariant and must fail startup rather than silently
+	// reverting to the historical unfiltered queue.
+	if err := queue.SetPlacementFilter(placementKey); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize service placement filter: %w", err)
+	}
+	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, db: db}, nil
+}
+
+// executionPlacementKey derives the opaque equality token shared by every
+// control-plane admission and worker in one local execution domain. The random
+// host identity already hides machine names, operator paths and task names, so
+// no per-workspace hash input is needed. Prefixing the 64 hex characters keeps
+// the framework equality token self-describing while remaining valid portable
+// UTF-8 and far below its 191-byte bound.
+func executionPlacementKey(host string) string {
+	return "coder-exec-" + host
+}
+
+// ensureServicePlacementHost reads or creates the stable random identity for
+// this service database directory. The file lives in the same protected
+// sessions subtree as the database even though it is only scheduling identity,
+// not a credential. Creation never publishes an incomplete final path: the
+// bytes are written and synced to a temporary file first, then a hard-link
+// operation atomically either wins the final name or loses to another creator.
+// A corrupt final file still fails closed because silently minting a new
+// identity would strand every already queued row under the old placement keys.
+func ensureServicePlacementHost(dbPath string) (string, error) {
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(filepath.Dir(abs), "placement-host-id")
+	readExisting := func() (string, error) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("read service placement host identity: %w", err)
+		}
+		id := strings.TrimSpace(string(raw))
+		decoded, err := hex.DecodeString(id)
+		if err != nil || len(decoded) != 32 {
+			return "", fmt.Errorf("service placement host identity %q is corrupt", path)
+		}
+		return id, nil
+	}
+	if id, err := readExisting(); err == nil {
+		return id, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	var randomness [32]byte
+	if _, err := rand.Read(randomness[:]); err != nil {
+		return "", fmt.Errorf("create service placement host identity: %w", err)
+	}
+	id := hex.EncodeToString(randomness[:])
+
+	// CreateTemp chooses a hidden sibling on the same filesystem, so the later
+	// hard link is atomic and cannot cross devices. Write the complete content
+	// before the final name exists; a crash here leaves only an inert temporary
+	// file rather than a permanently corrupt empty identity at the final path.
+	file, err := os.CreateTemp(filepath.Dir(path), ".placement-host-id-*")
+	if err != nil {
+		return "", fmt.Errorf("create service placement host identity: %w", err)
+	}
+	tmpName := file.Name()
+	// CreateTemp also applies the process umask. The identity is not a
+	// credential, but future service processes must always be able to read it;
+	// make the owner-only mode explicit just like the adjacent token path.
+	if err := file.Chmod(0o600); err != nil {
+		_ = file.Close()
+		_ = os.Remove(tmpName)
+		return "", fmt.Errorf("chmod service placement host identity: %w", err)
+	}
+	if _, err := file.WriteString(id + "\n"); err != nil {
+		_ = file.Close()
+		_ = os.Remove(tmpName)
+		return "", fmt.Errorf("write service placement host identity: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		_ = os.Remove(tmpName)
+		return "", fmt.Errorf("sync service placement host identity: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", fmt.Errorf("close service placement host identity: %w", err)
+	}
+
+	// os.Link is the portable no-replace publication primitive available in Go:
+	// it either atomically creates the final hard link or fails because another
+	// creator won. Rename cannot provide that race-free no-replace contract on
+	// both POSIX and Windows. Filesystems without hard-link support fail closed
+	// instead of reintroducing a visible partially written identity file.
+	if err := os.Link(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		if existing, readErr := readExisting(); readErr == nil {
+			return existing, nil
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			return "", readErr
+		}
+		return "", fmt.Errorf("publish service placement host identity: %w", err)
+	}
+	if err := os.Remove(tmpName); err != nil {
+		return "", fmt.Errorf("remove temporary service placement host identity: %w", err)
+	}
+	// The file content is durable only together with its directory entry. If a
+	// power-loss recovery can lose the entry, the next process would mint a new
+	// identity and every already committed queue row under the old placement
+	// keys would become invisible even though SQLite preserved the rows.
+	if err := syncServiceDirectory(filepath.Dir(path)); err != nil {
+		return "", fmt.Errorf("sync service placement host directory: %w", err)
+	}
+	return id, nil
+}
+
+// syncServiceDirectory flushes one parent directory after creating the
+// placement identity file. The small platform-specific helper exists because
+// Windows requires a write-capable directory handle while POSIX handles opened
+// read-only can be fsynced directly.
+func syncServiceDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return syncServiceDirectoryHandle(dir)
 }
 
 // Close releases the database. The log store and queue do not own it.

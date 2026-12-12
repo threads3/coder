@@ -73,8 +73,8 @@ func scanWorkerWorkspaces(ctx context.Context, state string, service *t3.Service
 // plane. Every worker opens the same shared SQLite thread log/queue and scans
 // the same operator state directory, so several local processes can form a
 // small worker pool. Correctness across those processes comes from threads3's
-// SQL queue leases and thread writer leases plus coder's checkout lock; this
-// command does not add a second placement or locking authority.
+// SQL queue leases/placement filters and thread writer leases plus coder's
+// checkout lock; this command does not add a second locking authority.
 func workerCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	_ = stdout // Worker diagnostics belong on stderr; stdout stays machine-clean.
 	flags := flag.NewFlagSet("coder worker", flag.ContinueOnError)
