@@ -2,9 +2,13 @@ package t3
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/threads3/threads3/x/serve"
 )
@@ -38,4 +42,144 @@ func TestWorkerHeartbeatSnapshotDegradesOversizedInventory(t *testing.T) {
 	}).HeartbeatWorker(t.Context(), "worker-overflow", snapshot); err != nil {
 		t.Fatalf("oversized inventory heartbeat was rejected entirely: %v", err)
 	}
+}
+
+type orderedHeartbeatQueue struct {
+	*serve.SQLQueue
+	gate         chan struct{}
+	started      chan struct{}
+	second       chan struct{}
+	secondOnce   sync.Once
+	arm          atomic.Bool
+	firstBlocked atomic.Bool
+}
+
+func (q *orderedHeartbeatQueue) HeartbeatWorker(ctx context.Context, workerID string, heartbeat serve.SQLWorkerHeartbeat) error {
+	if q.arm.Load() && q.firstBlocked.CompareAndSwap(false, true) {
+		close(q.started)
+		select {
+		case <-q.gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	} else if q.firstBlocked.Load() {
+		q.secondOnce.Do(func() { close(q.second) })
+	}
+	return q.SQLQueue.HeartbeatWorker(ctx, workerID, heartbeat)
+}
+
+func (q *orderedHeartbeatQueue) RemoveWorker(ctx context.Context, workerID string) error {
+	return q.SQLQueue.RemoveWorker(ctx, workerID)
+}
+
+// TestHeartbeatPublicationSerializesSnapshotAndWrite pins the migration
+// cutover race that produced a stale root thread in CI: a background heartbeat
+// can build its snapshot before metadata is refreshed but write after the
+// synchronous refresh unless snapshot construction and the SQL upsert are one
+// critical section.
+func TestHeartbeatPublicationSerializesSnapshotAndWrite(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gated := &orderedHeartbeatQueue{
+		SQLQueue: store.Queue.(*serve.SQLQueue),
+		gate:     make(chan struct{}),
+		started:  make(chan struct{}),
+		second:   make(chan struct{}),
+	}
+	store.Queue = gated
+	service, err := NewService(ServiceConfig{Store: store, Workers: 1, Token: "heartbeat-order-test", WorkerHeartbeatInterval: time.Hour}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	ctx := t.Context()
+	// Let NewService's initial asynchronous heartbeat finish before arming the
+	// deterministic gate; the test wants the next publication to be the stale one.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		entries, err := service.WorkerDirectory(ctx)
+		if err == nil {
+			for _, entry := range entries {
+				if entry.ID == service.workerID {
+					goto initialHeartbeatVisible
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("initial heartbeat row did not appear")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+initialHeartbeatVisible:
+	workdir := t.TempDir()
+	const agent = "task-heartbeat-order"
+	thread := ServiceThreadID(agent)
+	if err := service.RegisterWorkspace(ServiceWorkspace{
+		Name:   agent,
+		Config: Config{Workdir: workdir},
+		Metadata: map[string]string{
+			ServiceWorkspaceMetadataThread:    thread,
+			ServiceWorkspaceMetadataWorkspace: workdir,
+		},
+		Lock: func(context.Context) (func() error, error) { return func() error { return nil }, nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	service.NoteWorkspaceScan([]string{agent})
+	gated.arm.Store(true)
+	backgroundDone := make(chan struct{})
+	go func() {
+		service.publishWorkerHeartbeat(ctx, gated)
+		close(backgroundDone)
+	}()
+	select {
+	case <-gated.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("gated background heartbeat did not start")
+	}
+	if err := service.UpdateWorkspaceMetadata(agent, map[string]string{
+		ServiceWorkspaceMetadataThread:       thread,
+		ServiceWorkspaceMetadataWorkspace:    workdir,
+		ServiceWorkspaceMetadataActiveThread: thread + "-fork",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	synchronousDone := make(chan error, 1)
+	go func() { synchronousDone <- service.PublishWorkerHeartbeatNow(ctx) }()
+	select {
+	case <-gated.second:
+		t.Fatal("synchronous heartbeat entered the store while a stale snapshot write was blocked")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(gated.gate)
+	if err := <-synchronousDone; err != nil {
+		t.Fatalf("synchronous heartbeat: %v", err)
+	}
+	<-backgroundDone
+	entries, err := service.WorkerDirectory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.ID != service.workerID {
+			continue
+		}
+		for _, capability := range entry.Agents {
+			if capability.Name != agent {
+				continue
+			}
+			metadata := map[string]string{}
+			if err := json.Unmarshal(capability.Metadata, &metadata); err != nil {
+				t.Fatal(err)
+			}
+			if got := ServiceWorkspaceRoutingThread(metadata); got != thread+"-fork" {
+				t.Fatalf("final heartbeat routing thread %q, want fork %q", got, thread+"-fork")
+			}
+			return
+		}
+	}
+	t.Fatalf("heartbeat capability missing after ordered publications: %+v", entries)
 }

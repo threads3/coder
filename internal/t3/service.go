@@ -200,9 +200,14 @@ type Service struct {
 	workerHeartbeatInterval time.Duration
 	heartbeatCancel         context.CancelFunc
 	heartbeatDone           chan struct{}
-	heartbeatMu             sync.RWMutex
-	heartbeatErr            string
-	heartbeatErrAt          time.Time
+	// heartbeatPublishMu serializes snapshot construction and the SQL upsert.
+	// Both halves must be inside the same critical section: a background writer
+	// may otherwise build pre-cutover metadata, wait behind a synchronous
+	// migration publication, and then overwrite the newer row with stale bytes.
+	heartbeatPublishMu sync.Mutex
+	heartbeatMu        sync.RWMutex
+	heartbeatErr       string
+	heartbeatErrAt     time.Time
 
 	bindingsMu        sync.RWMutex
 	bindings          map[string]string
@@ -1321,8 +1326,10 @@ func (s *Service) PublishWorkerHeartbeatNow(ctx context.Context, requiredAgents 
 		return ErrServiceWorkerDirectoryUnavailable
 	}
 	publishCtx, cancel := context.WithTimeout(ctx, serviceWorkerHeartbeatTimeout)
+	s.heartbeatPublishMu.Lock()
 	heartbeat, omitted := s.workerHeartbeatSnapshot(publishCtx, requiredAgents...)
 	err := queue.HeartbeatWorker(publishCtx, s.workerID, heartbeat)
+	s.heartbeatPublishMu.Unlock()
 	cancel()
 	if err != nil {
 		return err
@@ -1344,8 +1351,10 @@ func (s *Service) PublishWorkerHeartbeatNow(ctx context.Context, requiredAgents 
 
 func (s *Service) publishWorkerHeartbeat(ctx context.Context, queue serviceWorkerHeartbeatQueue) {
 	publishCtx, cancel := context.WithTimeout(ctx, serviceWorkerHeartbeatTimeout)
+	s.heartbeatPublishMu.Lock()
 	heartbeat, omitted := s.workerHeartbeatSnapshot(publishCtx)
 	err := queue.HeartbeatWorker(publishCtx, s.workerID, heartbeat)
+	s.heartbeatPublishMu.Unlock()
 	cancel()
 	s.heartbeatMu.Lock()
 	if err == nil {
