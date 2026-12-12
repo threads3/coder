@@ -82,6 +82,17 @@ type ServiceConfig struct {
 	// exported workspace, so even a loopback listener must require proof that
 	// the caller can read the operator's state directory.
 	Token string
+	// WorkspaceWarning, when non-nil, reports a startup workspace that could
+	// not be registered and allows NewService to continue with the remaining
+	// workspaces. This hook is only for scan-generated inventories: durable
+	// task records can outlive the process and one record that is currently
+	// unrunnable (for example beyond the placement-filter bound) must not make
+	// every other workspace unavailable after restart. Embedded callers that
+	// pass an explicit static inventory should leave the hook nil so invalid
+	// configuration remains a construction error. Dynamic scan warnings use
+	// the same error text because the unregistered workspace can be retried on
+	// a later scan without rewriting any task state.
+	WorkspaceWarning func(ServiceWorkspace, error)
 }
 
 // Service owns the x/serve kernel plus every lazily constructed workspace
@@ -536,7 +547,10 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 	}
 	for _, workspace := range workspaces {
 		if err := service.RegisterWorkspace(workspace); err != nil {
-			return fail(err)
+			if cfg.WorkspaceWarning == nil {
+				return fail(err)
+			}
+			cfg.WorkspaceWarning(workspace, err)
 		}
 	}
 	server, err := serve.New(serve.Config{

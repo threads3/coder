@@ -120,7 +120,15 @@ func workerCommand(ctx context.Context, args []string, stdout, stderr io.Writer)
 		_ = store.Close()
 		return fail(fmt.Errorf("create worker-local service credential: %w", err))
 	}
-	service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: *workers, Token: token}, workspaces)
+	service, err := t3.NewService(t3.ServiceConfig{
+		Store: store, Workers: *workers, Token: token,
+		// Worker startup scans the same durable inventory as service startup.
+		// Keep one currently unschedulable record as a warning instead of
+		// preventing every other local workspace from joining the pool.
+		WorkspaceWarning: func(workspace t3.ServiceWorkspace, err error) {
+			warnings = append(warnings, fmt.Errorf("register %s: %w", workspace.Name, err))
+		},
+	}, workspaces)
 	if err != nil {
 		return fail(err)
 	}

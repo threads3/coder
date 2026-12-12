@@ -98,6 +98,55 @@ func TestServiceDynamicWorkspaceExpandsPlacementFilter(t *testing.T) {
 	}
 }
 
+// TestServiceStartupPlacementCapacityCanRemainPartial reproduces the restart
+// failure caused by a durable intake record beyond the framework's 1024-key
+// placement bound. Static embedding remains strict, while scan-generated CLI
+// inventories can report the single unrunnable workspace and still start every
+// other agent instead of turning one saved record into a fleet-wide outage.
+func TestServiceStartupPlacementCapacityCanRemainPartial(t *testing.T) {
+	lockFn := func(context.Context) (func() error, error) {
+		return func() error { return nil }, nil
+	}
+	workdir := t.TempDir()
+	workspaces := make([]ServiceWorkspace, 0, 1025)
+	for i := 0; i < 1025; i++ {
+		workspaces = append(workspaces, ServiceWorkspace{
+			Name:   fmt.Sprintf("task-%04d", i),
+			Config: Config{Workdir: workdir},
+			Lock:   lockFn,
+		})
+	}
+	newStore := func() *ServiceStore {
+		store, err := OpenServiceStore(filepath.Join(t.TempDir(), "sessions", "service", "coder.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+
+	strictStore := newStore()
+	if _, err := NewService(ServiceConfig{Store: strictStore, DisableWorkers: true, Token: "test-token"}, workspaces); err == nil ||
+		!strings.Contains(err.Error(), "maximum 1024") {
+		t.Fatalf("strict startup error %v", err)
+	}
+
+	partialStore := newStore()
+	warnings := []error{}
+	service, err := NewService(ServiceConfig{
+		Store: partialStore, DisableWorkers: true, Token: "test-token",
+		WorkspaceWarning: func(workspace ServiceWorkspace, err error) {
+			warnings = append(warnings, fmt.Errorf("register %s: %w", workspace.Name, err))
+		},
+	}, workspaces)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	if len(warnings) != 1 || !strings.Contains(warnings[0].Error(), "task-1024") || !strings.Contains(warnings[0].Error(), "maximum 1024") {
+		t.Fatalf("partial startup warnings %v", warnings)
+	}
+}
+
 // TestServicePlacementHostIsStableAndFailClosed covers the local execution
 // identity that makes placement keys meaningful across process restarts. The
 // random file must be stable for every service/worker opening the same
