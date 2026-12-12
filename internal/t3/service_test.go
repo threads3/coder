@@ -138,6 +138,74 @@ func TestServiceStoreEndpointIsNonSecretAndTargetSensitive(t *testing.T) {
 	}
 }
 
+func TestServiceStoreEndpointPostgreSQLOptionsAndTLS(t *testing.T) {
+	endpoint := func(dsn string) string {
+		t.Helper()
+		got, err := ServiceStoreEndpoint(ServiceStoreConfig{Backend: ServiceStoreBackendPostgres, DSN: dsn})
+		if err != nil {
+			t.Fatalf("endpoint for %q: %v", dsn, err)
+		}
+		return got
+	}
+	plain := endpoint("postgres://user:password@db.example.internal/coder")
+	for _, dsn := range []string{
+		"postgres://user:password@db.example.internal/coder?sslmode=disable",
+		"postgres://user:password@db.example.internal/coder?sslmode=verify-full",
+		"postgres://user:password@db.example.internal/coder?sslmode=require",
+		// Transport/TLS negotiation can create same-host fallback entries in pgx,
+		// and unrelated server runtime options do not move the logical schema.
+		"postgres://user:password@db.example.internal/coder?options=-c%20statement_timeout%3D1000",
+	} {
+		if got := endpoint(dsn); got != plain {
+			t.Fatalf("credential/transport-only edit changed endpoint\nfirst %q\ngot   %q", plain, got)
+		}
+	}
+
+	withoutSearchPath := plain
+	for _, dsn := range []string{
+		"postgres://user:password@db.example.internal/coder?options=-c%20search_path%3Dagent",
+		"postgres://user:password@db.example.internal/coder?options=-csearch_path%3Dagent",
+		"postgres://user:password@db.example.internal/coder?options=--search_path%3Dagent",
+		"postgres://user:password@db.example.internal/coder?options=-c%20SEARCH_PATH%3Dagent",
+	} {
+		got := endpoint(dsn)
+		if got == withoutSearchPath {
+			t.Fatalf("options search_path invisible in endpoint for %q: %q", dsn, got)
+		}
+		if want := endpoint("postgres://user:password@db.example.internal/coder?search_path=agent"); got != want {
+			t.Fatalf("canonical options endpoint %q differs from direct endpoint %q", got, want)
+		}
+	}
+
+	if got, want := endpoint("postgres://user:password@db.example.internal/coder?SEARCH_PATH=agent"), endpoint("postgres://user:password@db.example.internal/coder?search_path=agent"); got != want {
+		t.Fatalf("case-insensitive direct search_path mismatch: got %q want %q", got, want)
+	}
+	if _, err := ServiceStoreEndpoint(ServiceStoreConfig{Backend: ServiceStoreBackendPostgres, DSN: "postgres://user:password@db.example.internal/coder?search_path=one&SEARCH_PATH=two"}); err == nil {
+		t.Fatal("conflicting duplicate search_path spellings unexpectedly accepted")
+	}
+	// PostgreSQL options are not shell syntax: quote characters remain part of
+	// the GUC value. Preserve them so a quoted schema search path canonicalizes
+	// to the same value the server actually reports rather than to shell-stripped
+	// text.
+	quoted := endpoint("postgres://user:password@db.example.internal/coder?options=-c%20search_path%3D%27quoted%27")
+	if want := endpoint("postgres://user:password@db.example.internal/coder?search_path=%27quoted%27"); quoted != want {
+		t.Fatalf("quoted options search_path mismatch: got %q want %q", quoted, want)
+	}
+
+	// PostgreSQL startup parameters follow last-assignment-wins inside options,
+	// while a direct search_path parameter has precedence over options. These
+	// comparisons are what keep a genuine schema move fail-closed without
+	// blocking password/TLS rotation on the same database.
+	last := endpoint("postgres://user:password@db.example.internal/coder?options=-c%20search_path%3Done%20-c%20search_path%3Dtwo")
+	if want := endpoint("postgres://user:password@db.example.internal/coder?search_path=two"); last != want {
+		t.Fatalf("last options assignment mismatch: got %q want %q", last, want)
+	}
+	direct := endpoint("postgres://user:password@db.example.internal/coder?search_path=direct&options=-c%20search_path%3Doptions")
+	if want := endpoint("postgres://user:password@db.example.internal/coder?search_path=direct"); direct != want {
+		t.Fatalf("direct search_path precedence mismatch: got %q want %q", direct, want)
+	}
+}
+
 // TestNetworkStoreOpenErrorRedactsQueryPassword reproduces pgx's valid-URL
 // parse diagnostic for a query-string password. Startup prints backend errors
 // to stderr, so the credential must not survive in that operational text.

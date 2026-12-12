@@ -208,8 +208,24 @@ func ServiceStoreEndpoint(cfg ServiceStoreConfig) (string, error) {
 			return "", fmt.Errorf("parse postgres service store endpoint: %w", sanitizeServiceStoreError(err, cfg.DSN))
 		}
 		conn := parsed.ConnConfig
-		parts = append(parts, conn.Host, fmt.Sprint(conn.Port), conn.Database, conn.RuntimeParams["search_path"])
+		searchPath, err := postgresEndpointSearchPath(conn.RuntimeParams)
+		if err != nil {
+			return "", fmt.Errorf("parse postgres service store search path: %w", err)
+		}
+		parts = append(parts, conn.Host, fmt.Sprint(conn.Port), conn.Database, searchPath)
+		// pgx represents the default sslmode=prefer as a second connection attempt
+		// to the same host/port without TLS. Those transport fallbacks are not extra
+		// logical databases, while explicitly repeated or distinct multi-host entries
+		// are part of the target inventory. Deduplicating exact host/port pairs makes
+		// a TLS hardening edit keep the same endpoint without discarding real
+		// failover topology.
+		seenTargets := map[string]struct{}{conn.Host + "\x00" + fmt.Sprint(conn.Port): {}}
 		for _, fallback := range conn.Fallbacks {
+			key := fallback.Host + "\x00" + fmt.Sprint(fallback.Port)
+			if _, duplicate := seenTargets[key]; duplicate {
+				continue
+			}
+			seenTargets[key] = struct{}{}
 			parts = append(parts, fallback.Host, fmt.Sprint(fallback.Port))
 		}
 	case ServiceStoreBackendMySQL:
@@ -226,6 +242,139 @@ func ServiceStoreEndpoint(cfg ServiceStoreConfig) (string, error) {
 		return "", err
 	}
 	return string(raw), nil
+}
+
+// postgresEndpointSearchPath derives the search path that actually controls
+// unqualified table lookup. PostgreSQL gives a direct search_path startup
+// parameter precedence over `-c`/`--` assignments inside options; when direct
+// input is absent, later options assignments win. The comparison must follow
+// that server behavior exactly: treating options as invisible would let a
+// schema migration pass as the same endpoint, while treating unrelated TLS or
+// credential edits as schema changes would strand valid tasks.
+func postgresEndpointSearchPath(params map[string]string) (string, error) {
+	// PostgreSQL GUC names are case-insensitive even though pgx preserves the
+	// caller's RuntimeParams key spelling. Duplicate spellings with different
+	// values are ambiguous because map ordering cannot tell which startup
+	// parameter the server will retain; fail closed rather than inventing a
+	// logical schema identity for a configuration that may flip by process.
+	direct := ""
+	directPresent := false
+	for key, value := range params {
+		if !strings.EqualFold(key, "search_path") {
+			continue
+		}
+		if directPresent && direct != value {
+			return "", errors.New("postgres config contains conflicting search_path parameters")
+		}
+		direct, directPresent = value, true
+	}
+	if directPresent {
+		return direct, nil
+	}
+	options := params["options"]
+	if options == "" {
+		return "", nil
+	}
+	return postgresOptionsSearchPath(options)
+}
+
+// postgresOptionsSearchPath extracts the effective search_path assignments
+// from PostgreSQL's server-side options string. The server accepts the long
+// `--name=value` form plus both compact and separate `-c` spellings; GUC names
+// are case-insensitive and the last assignment wins. Unknown unrelated options
+// are deliberately ignored because they do not change where unqualified
+// framework tables resolve.
+func postgresOptionsSearchPath(options string) (string, error) {
+	tokens, err := splitPostgresOptions(options)
+	if err != nil {
+		return "", err
+	}
+	value := ""
+	assignment := func(text string) (string, bool) {
+		key, val, ok := strings.Cut(text, "=")
+		if !ok || !strings.EqualFold(key, "search_path") {
+			return "", false
+		}
+		return val, true
+	}
+	for i := 0; i < len(tokens); i++ {
+		token := tokens[i]
+		if strings.HasPrefix(token, "--") {
+			if val, ok := assignment(strings.TrimPrefix(token, "--")); ok {
+				value = val
+			}
+			continue
+		}
+		if strings.HasPrefix(token, "-c") && token != "-c" {
+			if val, ok := assignment(strings.TrimPrefix(token, "-c")); ok {
+				value = val
+			}
+			continue
+		}
+		if token == "-c" && i+1 < len(tokens) {
+			if val, ok := assignment(tokens[i+1]); ok {
+				value = val
+			}
+			// Consume the value token even when it is another -c setting. It cannot
+			// itself be an option flag in the server-accepted separate form, and
+			// skipping it prevents `search_path` there from being examined twice.
+			i++
+		}
+	}
+	return value, nil
+}
+
+// splitPostgresOptions tokenizes PostgreSQL's server-side options string.
+// PostgreSQL uses ASCII whitespace separators and backslash escaping; quote
+// characters are ordinary bytes rather than shell-style grouping. That detail
+// matters because `-c search_path='schema'` really does include the quotes in
+// the GUC value. Tokenizing like a shell would canonicalize the wrong logical
+// schema and could hide a real migration or report a false one.
+func splitPostgresOptions(options string) ([]string, error) {
+	var tokens []string
+	var token strings.Builder
+	tokenStarted := false
+	escaped := false
+	isSpace := func(b byte) bool {
+		switch b {
+		case ' ', '\t', '\n', '\r', '\v', '\f':
+			return true
+		default:
+			return false
+		}
+	}
+	finish := func() {
+		if tokenStarted {
+			tokens = append(tokens, token.String())
+			token.Reset()
+			tokenStarted = false
+		}
+	}
+	for i := 0; i < len(options); i++ {
+		b := options[i]
+		if escaped {
+			token.WriteByte(b)
+			tokenStarted = true
+			escaped = false
+			continue
+		}
+		if b == '\\' {
+			escaped = true
+			tokenStarted = true
+			continue
+		}
+		if isSpace(b) {
+			finish()
+			continue
+		}
+		token.WriteByte(b)
+		tokenStarted = true
+	}
+	if escaped {
+		return nil, errors.New("postgres options end with an unfinished escape")
+	}
+	finish()
+	return tokens, nil
 }
 
 // ServiceStoreFingerprint identifies the exact configured backend endpoint for
