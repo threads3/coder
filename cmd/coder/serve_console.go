@@ -213,7 +213,7 @@ func summarizeRemoteServiceTask(remote t3.ServiceRemoteWorkspace, remoteRegister
 	return serviceTaskSummary{
 		TaskID:           remote.Name,
 		Agent:            remote.Name,
-		Thread:           metadata[t3.ServiceWorkspaceMetadataThread],
+		Thread:           t3.ServiceWorkspaceRoutingThread(metadata),
 		Repository:       metadata[t3.ServiceWorkspaceMetadataRepository],
 		Workspace:        metadata[t3.ServiceWorkspaceMetadataWorkspace],
 		InPlace:          inPlace,

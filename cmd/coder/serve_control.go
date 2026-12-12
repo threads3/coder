@@ -537,7 +537,7 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 			writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
 			return
 		}
-		thread = remote.Metadata[t3.ServiceWorkspaceMetadataThread]
+		thread = t3.ServiceWorkspaceRoutingThread(remote.Metadata)
 		if thread == "" {
 			writeServiceError(w, http.StatusConflict, errors.New("remote task heartbeat does not carry a service thread"))
 			return
@@ -753,7 +753,11 @@ func serviceWorkspaceMetadata(item workspace.Workspace) map[string]string {
 	}
 	put(t3.ServiceWorkspaceMetadataRepository, item.Repository)
 	put(t3.ServiceWorkspaceMetadataWorkspace, item.Path)
-	put(t3.ServiceWorkspaceMetadataThread, item.Thread)
+	canonicalThread := t3.ServiceThreadID(item.ID)
+	put(t3.ServiceWorkspaceMetadataThread, canonicalThread)
+	if item.Thread != canonicalThread {
+		put(t3.ServiceWorkspaceMetadataActiveThread, item.Thread)
+	}
 	put(t3.ServiceWorkspaceMetadataIssueURL, item.IssueURL)
 	put(t3.ServiceWorkspaceMetadataIssueRepo, item.IssueRepository)
 	put(t3.ServiceWorkspaceMetadataIssueTitle, item.IssueTitle)
@@ -892,6 +896,9 @@ func scanServiceWorkspaces(ctx context.Context, state string, service *t3.Servic
 		}
 		if err := service.RegisterWorkspace(exported); err != nil {
 			if errors.Is(err, t3.ErrServiceWorkspaceExists) {
+				if refreshErr := service.UpdateWorkspaceMetadata(item.ID, exported.Metadata); refreshErr != nil {
+					warnings = append(warnings, fmt.Errorf("refresh %s metadata: %w", item.ID, refreshErr))
+				}
 				continue
 			}
 			warnings = append(warnings, fmt.Errorf("register %s: %w", item.ID, err))

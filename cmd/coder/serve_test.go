@@ -2074,7 +2074,8 @@ func TestServiceControlRemoteWorkspaceRevisionExecutesOnRemoteWorker(t *testing.
 
 	remoteStore, controlStore := openCrossDomainServiceStores(t)
 	const taskID = "task-remotecontrol"
-	thread := t3.ServiceThreadID(taskID)
+	canonicalThread := t3.ServiceThreadID(taskID)
+	thread := canonicalThread + "-fork"
 	remoteWorkdir := t.TempDir()
 	lock := func(context.Context) (func() error, error) {
 		return func() error { return nil }, nil
@@ -2091,7 +2092,8 @@ func TestServiceControlRemoteWorkspaceRevisionExecutesOnRemoteWorker(t *testing.
 		},
 		Lock: lock,
 		Metadata: map[string]string{
-			t3.ServiceWorkspaceMetadataThread:         thread,
+			t3.ServiceWorkspaceMetadataThread:         canonicalThread,
+			t3.ServiceWorkspaceMetadataActiveThread:   thread,
 			t3.ServiceWorkspaceMetadataRepository:     "/remote/repo",
 			t3.ServiceWorkspaceMetadataWorkspace:      remoteWorkdir,
 			t3.ServiceWorkspaceMetadataSessionBackend: workspace.SessionBackendSharedSQL,

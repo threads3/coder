@@ -41,11 +41,14 @@ const (
 	serviceWorkerHeartbeatTimeout = 5 * time.Second
 
 	// Service workspace metadata keys are deliberately simple because the
-	// metadata object is already scoped to one coder capability. Keep the
-	// values immutable: remote control planes use them as assignment/display
-	// evidence and must not receive a stale mutable policy snapshot that local
-	// reload logic would no longer honor.
+	// metadata object is already scoped to one coder capability. `thread` is
+	// the immutable canonical root used to prove that the capability really is
+	// the named service task; `active_thread` is the current fork-aware input
+	// target and may change when the operator explicitly forks the task. The
+	// distinction prevents a fork from either looking like borrowed-thread
+	// evidence or leaving later revisions pinned to the pre-fork conversation.
 	ServiceWorkspaceMetadataThread         = "thread"
+	ServiceWorkspaceMetadataActiveThread   = "active_thread"
 	ServiceWorkspaceMetadataRepository     = "repository"
 	ServiceWorkspaceMetadataWorkspace      = "workspace"
 	ServiceWorkspaceMetadataInPlace        = "in_place"
@@ -77,9 +80,12 @@ const (
 type ServiceWorkspace struct {
 	Name   string
 	Config Config
-	// Metadata is a small immutable product-owned string map published with
-	// the worker capability heartbeat. It is intended for non-secret display
-	// and routing facts such as the canonical service thread. Do not store
+	// Metadata is a small product-owned string map published with the worker
+	// capability heartbeat. It is intended for non-secret display and routing
+	// facts such as the canonical service thread and current fork-aware input
+	// thread. Policy and secrets still do not belong here: local reload remains
+	// authoritative, and heartbeat data is operational evidence rather than an
+	// enforcement boundary. Do not store
 	// credentials, local tokens, or large content here: the object is plaintext
 	// operational SQL data shared by every control plane and worker in the
 	// service store scope.
@@ -1289,6 +1295,38 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	s.factories = append(s.factories, factory)
 	s.factoriesMu.Unlock()
 	return nil
+}
+
+// UpdateWorkspaceMetadata refreshes the mutable display/routing facts for an
+// already registered scan workspace. Registration of execution code remains
+// intentionally immutable, but the active thread is operator-controlled state:
+// `/fork` must be visible in the next heartbeat without tearing down queued
+// rows or replacing the agent factory. Validation is repeated because scan
+// input comes from durable task files rather than trusted process memory.
+func (s *Service) UpdateWorkspaceMetadata(name string, in map[string]string) error {
+	metadata, err := validateServiceWorkspaceMetadata(name, in)
+	if err != nil {
+		return err
+	}
+	s.bindingsMu.Lock()
+	defer s.bindingsMu.Unlock()
+	if _, ok := s.bindings[name]; !ok {
+		return fmt.Errorf("service workspace agent %q is not registered", name)
+	}
+	s.workspaceMetadata[name] = metadata
+	return nil
+}
+
+// ServiceWorkspaceRoutingThread selects the thread that new operator input
+// should target. The canonical root remains required identity evidence, while
+// an active fork—when present—is the correct continuation because the operator
+// deliberately moved the task there. Older workers that do not publish the
+// active key continue to route to the canonical thread.
+func ServiceWorkspaceRoutingThread(metadata map[string]string) string {
+	if active := metadata[ServiceWorkspaceMetadataActiveThread]; active != "" {
+		return active
+	}
+	return metadata[ServiceWorkspaceMetadataThread]
 }
 
 // EnqueuePrompt queues new user input for a registered workspace agent under
