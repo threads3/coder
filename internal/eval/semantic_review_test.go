@@ -50,16 +50,18 @@ func TestAnalyzeSemanticReviewEvidencePartitionsBadOutcomes(t *testing.T) {
 
 func TestParseSemanticReviewReportRejectsContradictions(t *testing.T) {
 	for name, text := range map[string]string{
-		"pass with findings": `{"verdict":"pass","findings":[{"severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
-		"unknown field":      `{"verdict":"pass","findings":[],"extra":true}`,
-		"missing findings":   `{"verdict":"pass"}`,
-		"bad enum":           `{"verdict":"pass","findings":[{"severity":"critical","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
-		"empty inconclusive": `{"verdict":"inconclusive","findings":[]}`,
-		"missing summary":    `{"verdict":"pass","findings":[]}`,
-		"capitalized key":    `{"Verdict":"pass","summary":"checked","findings":[]}`,
-		"duplicate key":      `{"verdict":"concerns","verdict":"pass","summary":"checked","findings":[]}`,
-		"trailing prose":     `{"verdict":"pass","findings":[]} done`,
-		"markdown fence":     "```json\n{\"verdict\":\"pass\",\"findings\":[]}\n```",
+		"pass with findings":      `{"verdict":"pass","findings":[{"severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
+		"unknown field":           `{"verdict":"pass","findings":[],"extra":true}`,
+		"missing findings":        `{"verdict":"pass"}`,
+		"bad enum":                `{"verdict":"pass","findings":[{"severity":"critical","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
+		"empty inconclusive":      `{"verdict":"inconclusive","findings":[]}`,
+		"missing summary":         `{"verdict":"pass","findings":[]}`,
+		"capitalized key":         `{"Verdict":"pass","summary":"checked","findings":[]}`,
+		"duplicate key":           `{"verdict":"concerns","verdict":"pass","summary":"checked","findings":[]}`,
+		"capitalized finding key": `{"verdict":"concerns","summary":"checked","findings":[{"Severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
+		"duplicate finding key":   `{"verdict":"concerns","summary":"checked","findings":[{"severity":"verification_gap","severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
+		"trailing prose":          `{"verdict":"pass","findings":[]} done`,
+		"markdown fence":          "```json\n{\"verdict\":\"pass\",\"findings\":[]}\n```",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, ok := parseSemanticReviewReport(text); ok {
