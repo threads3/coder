@@ -103,6 +103,15 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 				if err != nil {
 					return fmt.Errorf("open service store for assignment retirement: %w", err)
 				}
+				migration, migrationErr := store.ServiceMigration(ctx, id)
+				if migrationErr == nil && migration.State != t3.ServiceMigrationCompleted && migration.State != t3.ServiceMigrationCancelled {
+					_ = store.Close()
+					return fmt.Errorf("%w: checkout migration is %s", t3.ErrServiceMigrationConflict, migration.State)
+				}
+				if migrationErr != nil && !errors.Is(migrationErr, t3.ErrServiceMigrationNotFound) {
+					_ = store.Close()
+					return fmt.Errorf("inspect checkout migration before cleanup: %w", migrationErr)
+				}
 				_, revokeErr := t3.RevokeStoreWorkerAssignment(ctx, store, id)
 				closeErr := store.Close()
 				if err := errors.Join(revokeErr, closeErr); err != nil {

@@ -593,7 +593,12 @@ type ServiceStore struct {
 	// is allowed to use, including while already admitted rows drain after a
 	// protected configuration rotation.
 	artifacts *ServiceArtifactStore
-	db        io.Closer
+	// migrations is the product-owned checkout-migration coordination table. It
+	// shares the service connection for the same lifecycle reason as artifacts:
+	// a worker that is legitimately draining after endpoint rotation must still
+	// observe the exact migration row generation embedded in its open store.
+	migrations *ServiceMigrationStore
+	db         io.Closer
 }
 
 // OpenServiceStore opens the historical SQLite shared service database. It is
@@ -669,7 +674,12 @@ func openConfiguredServiceStore(ctx context.Context, cfg ServiceStoreConfig, sql
 		_ = backend.closer.Close()
 		return nil, err
 	}
-	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, fingerprint: fingerprint, artifacts: artifacts, db: backend.closer}, nil
+	migrations, err := newServiceMigrationStore(openCtx, backend.writer, backend.dialect, serviceSQLScope)
+	if err != nil {
+		_ = backend.closer.Close()
+		return nil, err
+	}
+	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, fingerprint: fingerprint, artifacts: artifacts, migrations: migrations, db: backend.closer}, nil
 }
 
 // executionPlacementKey derives the opaque equality token shared by every

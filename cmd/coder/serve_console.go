@@ -138,6 +138,7 @@ type serviceTaskDetailResponse struct {
 	Artifacts           serviceArtifactsSummary       `json:"artifacts"`
 	RestoreHistory      []workspace.RestoreAuditEntry `json:"restore_history,omitempty"`
 	RestoreHistoryError string                        `json:"restore_history_error,omitempty"`
+	Migration           *t3.ServiceMigration          `json:"migration,omitempty"`
 }
 
 // installConsole registers the human console and its product read APIs. The
@@ -460,8 +461,24 @@ func (c serviceControl) taskAssignment(ctx context.Context, id string) (t3.Servi
 	return assignment, true, nil
 }
 
+func (c serviceControl) taskMigration(ctx context.Context, id string) (*t3.ServiceMigration, error) {
+	migration, err := c.service.ServiceMigration(ctx, id)
+	if errors.Is(err, t3.ErrServiceMigrationNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &migration, nil
+}
+
 func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	migration, migrationErr := c.taskMigration(r.Context(), id)
+	if migrationErr != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read checkout migration: %w", migrationErr))
+		return
+	}
 	assignment, hasAssignment, assignmentErr := c.taskAssignment(r.Context(), id)
 	if assignmentErr != nil {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read worker assignment: %w", assignmentErr))
@@ -486,6 +503,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 			writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
 				serviceTaskSummary: withServiceAssignment(summarizeServiceAssignmentTask(assignment), assignment, true),
 				RemoteLimitation:   "only the durable assignment lifecycle row remains visible on this control plane; local task metadata and remote checkout files are unavailable, so reinstatement requires a worker domain that still scans the same task identity",
+				Migration:          migration,
 			})
 			return
 		}
@@ -494,6 +512,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 			serviceTaskSummary: summary,
 			RemoteLimitation:   "remote workspace checkout files and checkpoint restore remain unavailable on this control plane; transcript, approvals, cancellation, revision and replicated review artifacts use the shared durable SQL state",
 			Artifacts:          c.readRemoteServiceArtifactSummary(r.Context(), id),
+			Migration:          migration,
 		})
 		return
 	}
@@ -508,6 +527,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 		Artifacts:           readServiceArtifactSummary(c.state, id),
 		RestoreHistory:      history,
 		RestoreHistoryError: historyError,
+		Migration:           migration,
 	})
 }
 

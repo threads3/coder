@@ -216,10 +216,12 @@ func serviceArtifactReplicationNeeded(ctx context.Context, state, id, publisher 
 		}
 		if errors.Is(statErr, os.ErrNotExist) {
 			// Only the domain that published a replica may tombstone it. Migration
-			// deliberately does not copy task artifact files, so absence in a new
-			// execution domain is not evidence that the old domain's review history
-			// vanished; treating it as such would erase exactly the remote patch and
-			// evidence the operator still needs to inspect.
+			// transport is asynchronous, so absence in a new execution domain is not
+			// evidence that the old domain's review history
+			// vanished; a migration target may also legitimately wait for its checkout
+			// package import before those files exist. Treating absence as deletion
+			// would erase exactly the remote patch and evidence the operator still
+			// needs to inspect.
 			if !metaMissing && meta.Publisher == publisher {
 				return true, nil
 			}

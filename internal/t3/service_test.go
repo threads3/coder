@@ -341,6 +341,58 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if err := heartbeatQueue.RemoveWorker(ctx, "worker-network-smoke"); err != nil {
 				t.Fatal(err)
 			}
+			// Migration coordination and placement tombstones are likewise
+			// product-owned SQL. Exercise one owned export transition and one exact
+			// placement lookup because MySQL identifier collation/placeholder
+			// expansion differs materially from SQLite even when the state machine
+			// itself is backend-independent.
+			migrationTask := fmt.Sprintf("task-migration-smoke-%d", time.Now().UnixNano())
+			if _, err := store.StartServiceMigration(ctx, migrationTask, store.placementKey, "coder-exec-target-smoke"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ActivateServiceMigration(ctx, migrationTask); err != nil {
+				t.Fatal(err)
+			}
+			if _, claimed, err := store.ClaimServiceMigration(ctx, migrationTask, ServiceMigrationExport, "worker-network-smoke"); err != nil || !claimed {
+				t.Fatalf("network migration claim claimed=%v err=%v", claimed, err)
+			}
+			if err := store.RenewServiceMigrationClaim(ctx, migrationTask, "worker-network-smoke", ServiceMigrationExporting); err != nil {
+				t.Fatalf("network migration renewal: %v", err)
+			}
+			if _, err := store.CompleteServiceMigrationExport(ctx, migrationTask, "worker-network-smoke", "migration-smoke.pkg", "0123456789abcdef01234567"); err != nil {
+				t.Fatal(err)
+			}
+			if _, claimed, err := store.ClaimServiceMigration(ctx, migrationTask, ServiceMigrationExported, "worker-network-smoke"); err != nil || !claimed {
+				t.Fatalf("network migration import claim claimed=%v err=%v", claimed, err)
+			}
+			if _, err := store.RecordServiceMigrationImportSafety(ctx, migrationTask, "worker-network-smoke", "0123456789abcdef01234568"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CompleteServiceMigrationImport(ctx, migrationTask, "worker-network-smoke", "0123456789abcdef01234568"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CompleteServiceMigration(ctx, migrationTask); err != nil {
+				t.Fatal(err)
+			}
+			// Restarting a terminal row exercises the update-shaped start path
+			// rather than only initial INSERT; cancellation then covers the
+			// non-worker control transition on both network dialects.
+			if _, err := store.StartServiceMigration(ctx, migrationTask, store.placementKey, "coder-exec-target-smoke"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CancelServiceMigration(ctx, migrationTask); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CompleteCancelledServiceMigration(ctx, migrationTask); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.DecommissionServicePlacement(ctx, "coder-exec-retired-smoke"); err != nil {
+				t.Fatal(err)
+			}
+			retired, err := store.ServicePlacementDecommissioned(ctx, "coder-exec-retired-smoke")
+			if err != nil || !retired {
+				t.Fatalf("network placement decommission lookup=%v err=%v", retired, err)
+			}
 		})
 	}
 }

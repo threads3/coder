@@ -46,6 +46,10 @@ func restoreTaskCheckpointWithArtifactHistory(ctx context.Context, state string,
 			out.Artifacts[key] = artifact
 		}
 	}
+	if err := validateLocalWorkspaceRoutingForRestore(ctx, state, item, target); err != nil {
+		out.Err = err
+		return out
+	}
 	cfg, err := taskConfig(state, item)
 	if err != nil {
 		out.Err = err

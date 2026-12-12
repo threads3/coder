@@ -195,16 +195,37 @@ type serviceRestoreResponse struct {
 
 type serviceAssignmentRequest struct {
 	Placement string `json:"placement"`
+	// Source is optional disambiguating evidence for the first migration of a
+	// task scanned by multiple execution domains before any durable assignment
+	// exists. Reinstatement ignores it; migration stores it only as the initial
+	// immutable source half of the workflow row.
+	Source string `json:"source,omitempty"`
 }
 
 // serviceAssignmentResponse returns the committed lifecycle row plus an
-// explicit scope notice. The notice is part of the API contract because both
-// revocation and migration are easy to over-read as file or queue operations:
-// neither copies remote bytes nor rewrites already queued placement pins.
+// explicit scope notice. The notice is part of the API contract because
+// revocation/reinstatement is easy to over-read as a file or queue operation:
+// it neither copies remote bytes nor rewrites already queued placement pins.
 type serviceAssignmentResponse struct {
 	TaskID     string                     `json:"task_id"`
 	Assignment t3.ServiceWorkerAssignment `json:"assignment"`
 	Notice     string                     `json:"notice"`
+}
+
+type serviceMigrationResponse struct {
+	TaskID    string              `json:"task_id"`
+	Migration t3.ServiceMigration `json:"migration"`
+	Notice    string              `json:"notice"`
+}
+
+type servicePlacementDecommissionRequest struct {
+	Placement string `json:"placement"`
+}
+
+type servicePlacementDecommissionResponse struct {
+	Placement string    `json:"placement"`
+	Notice    string    `json:"notice"`
+	CreatedAt time.Time `json:"created_at,omitempty"`
 }
 
 // handler installs the control plane under /coder/ and leaves every other
@@ -221,6 +242,10 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("POST /coder/v1/tasks/{id}/assignment/revoke", operatorAuth(token, http.HandlerFunc(c.revokeAssignment)))
 	mux.Handle("POST /coder/v1/tasks/{id}/assignment/migrate", operatorAuth(token, http.HandlerFunc(c.migrateAssignment)))
 	mux.Handle("POST /coder/v1/tasks/{id}/assignment/reinstate", operatorAuth(token, http.HandlerFunc(c.reinstateAssignment)))
+	mux.Handle("POST /coder/v1/tasks/{id}/migration/retry", operatorAuth(token, http.HandlerFunc(c.retryMigration)))
+	mux.Handle("POST /coder/v1/tasks/{id}/migration/cancel", operatorAuth(token, http.HandlerFunc(c.cancelMigration)))
+	mux.Handle("GET /coder/v1/placements/decommissioned", operatorAuth(token, http.HandlerFunc(c.decommissionedPlacements)))
+	mux.Handle("POST /coder/v1/placements/decommission", operatorAuth(token, http.HandlerFunc(c.decommissionPlacement)))
 	mux.Handle("/", framework)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Product endpoints routed outside the framework need the same rotation
@@ -252,13 +277,13 @@ func controlStoreMutation(r *http.Request) bool {
 		return false
 	}
 	path := r.URL.Path
-	if path == "/coder/v1/tasks/intake" {
+	if path == "/coder/v1/tasks/intake" || path == "/coder/v1/placements/decommission" {
 		return true
 	}
 	if !strings.HasPrefix(path, "/coder/v1/tasks/") {
 		return false
 	}
-	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore") || strings.Contains(path, "/assignment/")
+	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore") || strings.Contains(path, "/assignment/") || strings.Contains(path, "/migration/")
 }
 
 func validOperatorToken(r *http.Request, token string) bool {
@@ -312,11 +337,14 @@ func writeServiceAssignmentError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, t3.ErrServiceWorkerAssignmentInvalidPlacement):
 		writeServiceError(w, http.StatusBadRequest, err)
-	case errors.Is(err, t3.ErrServiceWorkerAssignmentNotFound):
+	case errors.Is(err, t3.ErrServiceWorkerAssignmentNotFound), errors.Is(err, t3.ErrServiceMigrationNotFound):
 		writeServiceError(w, http.StatusNotFound, err)
 	case errors.Is(err, t3.ErrServiceWorkerAssignmentConflict),
 		errors.Is(err, t3.ErrServiceWorkerAssignmentRevoked),
-		errors.Is(err, t3.ErrServiceWorkerAssignmentTargetNotAdvertised):
+		errors.Is(err, t3.ErrServiceWorkerAssignmentMigrating),
+		errors.Is(err, t3.ErrServiceWorkerAssignmentTargetNotAdvertised),
+		errors.Is(err, t3.ErrServiceMigrationConflict),
+		errors.Is(err, t3.ErrServiceMigrationSourceNotAdvertised):
 		writeServiceError(w, http.StatusConflict, err)
 	case errors.Is(err, t3.ErrServiceWorkerAssignmentUnavailable):
 		writeServiceError(w, http.StatusNotImplemented, err)
@@ -341,6 +369,10 @@ func (c serviceControl) revokeAssignment(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	id := r.PathValue("id")
+	if err := c.service.RequireNoUnresolvedServiceMigration(r.Context(), id); err != nil {
+		writeServiceAssignmentError(w, err)
+		return
+	}
 	assignment, err := c.service.RevokeServiceWorkerAssignment(r.Context(), id)
 	if err != nil {
 		writeServiceAssignmentError(w, err)
@@ -349,11 +381,11 @@ func (c serviceControl) revokeAssignment(w http.ResponseWriter, r *http.Request)
 	writeServiceAssignmentResult(w, id, assignment, "assignment retired for new input; already queued work keeps its original placement and remote files/artifacts are not deleted")
 }
 
-// migrateAssignment moves only future routing authority. The service requires
-// target heartbeat evidence for the same task before committing the SQL
-// compare-and-swap, then synchronization re-imports the process-local registry
-// entry. This endpoint deliberately does not promise checkout transfer or
-// rewrite already queued rows.
+// migrateAssignment now starts explicit checkout migration rather than
+// flipping routing metadata alone. The endpoint is asynchronous because drain,
+// package export/import and final routing release belong to workers in the
+// source/target execution domains; the SQL migration row is the authoritative
+// progress/cancellation state polled by the console.
 func (c serviceControl) migrateAssignment(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("assignment migrate requires POST"))
@@ -364,12 +396,44 @@ func (c serviceControl) migrateAssignment(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := r.PathValue("id")
-	assignment, err := c.service.MigrateServiceWorkerAssignment(r.Context(), id, request.Placement)
+	migration, err := c.service.StartServiceCheckoutMigration(r.Context(), id, request.Placement, request.Source)
 	if err != nil {
 		writeServiceAssignmentError(w, err)
 		return
 	}
-	writeServiceAssignmentResult(w, id, assignment, "assignment migrated for new input only; already queued work keeps its original placement and no checkout or artifact bytes were copied")
+	writeServiceJSON(w, http.StatusAccepted, serviceMigrationResponse{TaskID: id, Migration: migration, Notice: "checkout migration started; new input is frozen while already admitted work drains, then checkpoint and review artifacts are transported explicitly"})
+}
+
+func (c serviceControl) retryMigration(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("migration retry requires POST"))
+		return
+	}
+	id := r.PathValue("id")
+	migration, err := c.service.RetryServiceMigration(r.Context(), id)
+	if err != nil {
+		writeServiceAssignmentError(w, err)
+		return
+	}
+	notice := "migration retry queued; a fresh export package must be published before import"
+	if migration.State == t3.ServiceMigrationExported {
+		notice = "migration retry queued; target import will resume with the already published immutable package"
+	}
+	writeServiceJSON(w, http.StatusAccepted, serviceMigrationResponse{TaskID: id, Migration: migration, Notice: notice})
+}
+
+func (c serviceControl) cancelMigration(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("migration cancel requires POST"))
+		return
+	}
+	id := r.PathValue("id")
+	migration, err := c.service.CancelServiceMigration(r.Context(), id)
+	if err != nil {
+		writeServiceAssignmentError(w, err)
+		return
+	}
+	writeServiceJSON(w, http.StatusAccepted, serviceMigrationResponse{TaskID: id, Migration: migration, Notice: "migration cancellation requested while no worker owns a package step; routing is released back to the source after the control-plane handshake"})
 }
 
 // reinstateAssignment is the deliberate inverse of retirement. Heartbeat
@@ -386,12 +450,46 @@ func (c serviceControl) reinstateAssignment(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	id := r.PathValue("id")
+	if err := c.service.RequireNoUnresolvedServiceMigration(r.Context(), id); err != nil {
+		writeServiceAssignmentError(w, err)
+		return
+	}
 	assignment, err := c.service.ReinstateServiceWorkerAssignment(r.Context(), id, request.Placement)
 	if err != nil {
 		writeServiceAssignmentError(w, err)
 		return
 	}
 	writeServiceAssignmentResult(w, id, assignment, "assignment reinstated for new input; remote checkout/artifact availability remains the worker domain's responsibility")
+}
+
+func (c serviceControl) decommissionedPlacements(w http.ResponseWriter, r *http.Request) {
+	rows, err := c.service.ListServicePlacementDecommissions(r.Context())
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeServiceJSON(w, http.StatusOK, map[string]any{"placements": rows})
+}
+
+// decommissionPlacement is the final placement-retirement step, intentionally
+// separate from task migration. Migration moves routing authority; this durable
+// tombstone then prevents a forgotten worker process with the old random
+// placement identity from rejoining the fleet. Because the identity is opaque
+// and random, retirement is permanent rather than reversible.
+func (c serviceControl) decommissionPlacement(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("placement decommission requires POST"))
+		return
+	}
+	var request servicePlacementDecommissionRequest
+	if !decodeServiceJSON(w, r, &request) {
+		return
+	}
+	if err := c.service.DecommissionServicePlacement(r.Context(), request.Placement); err != nil {
+		writeServiceAssignmentError(w, err)
+		return
+	}
+	writeServiceJSON(w, http.StatusOK, servicePlacementDecommissionResponse{Placement: request.Placement, Notice: "placement permanently decommissioned; workers using it will shut down or refuse to start"})
 }
 
 // restore is the console's destructive undo boundary. It combines three
@@ -1001,6 +1099,19 @@ func recordServiceArtifactError(state, id, kind string, artifactErr error) {
 // records later skipped as invalid. Operators need that denominator to tell
 // "nothing new on disk" apart from "records exist but could not be exported".
 func scanServiceWorkspaces(ctx context.Context, state string, service *t3.Service, tokenFile string) (registered, scanned int, warnings []error) {
+	return scanServiceWorkspacesWithMigrationControl(ctx, state, service, tokenFile, false)
+}
+
+// scanServiceWorkspacesWithMigrations is the execution-plane scan variant used
+// only by worker processes. Control-plane scan/admission endpoints deliberately
+// use the wrapper above: a --workers 0 service may discover and coordinate
+// migration rows, but it must not mutate checkouts merely because an operator
+// pressed scan in the console.
+func scanServiceWorkspacesWithMigrations(ctx context.Context, state string, service *t3.Service, tokenFile string) (registered, scanned int, warnings []error) {
+	return scanServiceWorkspacesWithMigrationControl(ctx, state, service, tokenFile, true)
+}
+
+func scanServiceWorkspacesWithMigrationControl(ctx context.Context, state string, service *t3.Service, tokenFile string, executeMigrations bool) (registered, scanned int, warnings []error) {
 	items, listWarnings := workspace.ListPartial(state)
 	warnings = append(warnings, listWarnings...)
 	scanned = len(items) + len(listWarnings)
@@ -1088,6 +1199,15 @@ func scanServiceWorkspaces(ctx context.Context, state string, service *t3.Servic
 	}
 	if inventoryReadable && ctx.Err() == nil {
 		service.NoteWorkspaceScan(constructible)
+	}
+	// Migration work is scan-driven because worker processes already perform a
+	// bounded inventory loop on every machine. Claims remain SQL compare-and-swap
+	// operations, so overlapping same-domain worker scans cannot duplicate
+	// ownership even when their intervals overlap.
+	if executeMigrations {
+		if err := processServiceMigrations(ctx, state, service); err != nil {
+			warnings = append(warnings, fmt.Errorf("process service migrations: %w", err))
+		}
 	}
 	return registered, scanned, warnings
 }

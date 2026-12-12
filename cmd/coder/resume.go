@@ -53,6 +53,9 @@ func resumeCommand(ctx context.Context, args []string, stdout, stderr io.Writer)
 	if w.Thread == "" || w.ApprovalMode == "" || w.Model == "" {
 		return fail(errors.New("task does not have recorded session settings"))
 	}
+	if err := validateLocalWorkspaceRouting(ctx, state, w); err != nil {
+		return fail(err)
+	}
 	cfg, err := taskConfig(state, w)
 	if err != nil {
 		return fail(err)

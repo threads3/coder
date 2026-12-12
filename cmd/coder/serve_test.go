@@ -2559,3 +2559,40 @@ func TestServiceControlArtifactSurvivesControlPlaneRestartWithoutHeartbeat(t *te
 		t.Fatalf("offline replicated artifact %d: %s", code, body)
 	}
 }
+
+func TestServiceControlPlacementDecommissionAPI(t *testing.T) {
+	state := t.TempDir()
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "control-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	control := serviceControl{state: state, service: service}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+
+	placement := service.ExecutionPlacement()
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/placements/decommission", "control-token", map[string]string{"placement": placement}); code != http.StatusOK {
+		t.Fatalf("decommission placement %d: %s", code, body)
+	}
+	code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/placements/decommissioned", "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list decommissioned placements %d: %s", code, body)
+	}
+	var listed struct {
+		Placements []t3.ServicePlacementDecommission `json:"placements"`
+	}
+	if err := json.Unmarshal(body, &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Placements) != 1 || listed.Placements[0].Placement != placement {
+		t.Fatalf("decommissioned placements %+v", listed.Placements)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/task-missing/migration/retry", "control-token", nil); code != http.StatusNotFound {
+		t.Fatalf("missing migration retry %d: %s", code, body)
+	}
+}

@@ -287,3 +287,45 @@ func createRestoreArtifactTemp(root *os.Root, dir string) (*os.File, string, err
 	}
 	return nil, "", errors.New("allocate temporary restore artifact name")
 }
+
+// SyncDirectoryChain durability-flushes directory metadata for paths inside a
+// task root, including every ancestor up to that root. File data Sync alone is
+// not enough for migration/restore evidence: a host crash can otherwise lose
+// the rename or newly created parent directory even though the file bytes were
+// flushed. The platform-specific directory implementation is shared with the
+// immutable restore-artifact copies.
+func SyncDirectoryChain(root *os.Root, paths ...string) error {
+	seen := map[string]bool{}
+	ordered := []string{"."}
+	seen["."] = true
+	for _, input := range paths {
+		path := filepath.Clean(input)
+		if path == "" || path == "." {
+			continue
+		}
+		for path != "." && path != string(filepath.Separator) && !seen[path] {
+			ordered = append(ordered, path)
+			seen[path] = true
+			parent := filepath.Dir(path)
+			if parent == path {
+				break
+			}
+			path = parent
+		}
+	}
+	for _, path := range ordered {
+		dir, err := root.Open(path)
+		if err != nil {
+			return fmt.Errorf("open directory %q for sync: %w", path, err)
+		}
+		syncErr := syncRestoreArtifactDirectory(dir)
+		closeErr := dir.Close()
+		if syncErr != nil {
+			return fmt.Errorf("sync directory %q: %w", path, syncErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close directory %q after sync: %w", path, closeErr)
+		}
+	}
+	return nil
+}

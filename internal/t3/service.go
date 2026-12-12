@@ -162,8 +162,9 @@ type Service struct {
 	store    *ServiceStore
 	// controlPlaneOnly records the explicit zero-worker product mode. x/serve
 	// uses the same flag to stop queue consumers; coder additionally needs it
-	// at the HTTP edge because framework stream=true requests intentionally
-	// execute in request context rather than entering the distributable queue.
+	// at the HTTP edge to choose the split-plane rejection wording and worker
+	// heartbeat behavior; request-context execution is rejected in every mode
+	// because migration drain cannot observe it.
 	controlPlaneOnly bool
 	// token is retained only to authenticate the small control-plane streaming
 	// rejection before x/serve routing. Normal requests still authenticate and
@@ -215,6 +216,19 @@ type Service struct {
 	remoteCancel context.CancelFunc
 	remoteDone   chan struct{}
 	remoteSyncMu sync.Mutex
+	// Migration reconciliation is a tiny control loop over durable compare-and-
+	// swap rows. It runs independently of console polling so restart/cancellation
+	// and the final routing-authority transition cannot strand an otherwise
+	// completed checkout transport.
+	migrationCancel context.CancelFunc
+	migrationDone   chan struct{}
+	// migrationLifecycleMu serializes operator lifecycle decisions inside one
+	// service process. SQL compare-and-swap remains the cross-process authority,
+	// but migration start/cancel/retry and placement decommission otherwise form
+	// a reciprocal-check race even when their individual row transitions are
+	// correct. Keeping the ordering primitive here avoids mixing product policy
+	// into the framework's assignment table.
+	migrationLifecycleMu sync.Mutex
 	// Durable assignment rows—not a process-local denial map—are the migration
 	// tombstone authority. Keeping that state in memory would make control-plane
 	// restart a silent amnesia boundary, so synchronization below consults the
@@ -714,6 +728,9 @@ type serviceWorkerAssignmentQueue interface {
 	ListWorkerAssignments(context.Context) ([]serve.SQLWorkerAssignment, error)
 	EnsureWorkerAssignment(context.Context, string, string) (serve.SQLWorkerAssignment, error)
 	MigrateWorkerAssignment(context.Context, string, string, string) (serve.SQLWorkerAssignment, error)
+	BeginWorkerAssignmentMigration(context.Context, string, string) (serve.SQLWorkerAssignment, error)
+	CompleteWorkerAssignmentMigration(context.Context, string, string, string) (serve.SQLWorkerAssignment, error)
+	AbortWorkerAssignmentMigration(context.Context, string, string) (serve.SQLWorkerAssignment, error)
 	ReinstateWorkerAssignment(context.Context, string, string) (serve.SQLWorkerAssignment, error)
 	RevokeWorkerAssignment(context.Context, string) (serve.SQLWorkerAssignment, error)
 }
@@ -734,8 +751,9 @@ type ServiceWorkerAssignment struct {
 const (
 	// ServiceWorkerAssignmentActive and ServiceWorkerAssignmentRevoked mirror
 	// the framework's durable states without letting cmd/coder import x/serve.
-	ServiceWorkerAssignmentActive  = serve.SQLWorkerAssignmentActive
-	ServiceWorkerAssignmentRevoked = serve.SQLWorkerAssignmentRevoked
+	ServiceWorkerAssignmentActive    = serve.SQLWorkerAssignmentActive
+	ServiceWorkerAssignmentRevoked   = serve.SQLWorkerAssignmentRevoked
+	ServiceWorkerAssignmentMigrating = serve.SQLWorkerAssignmentMigrating
 )
 
 var (
@@ -746,9 +764,10 @@ var (
 	ErrServiceWorkerAssignmentUnavailable = errors.New("service worker assignment lifecycle is unavailable for this queue")
 	// These aliases preserve exact errors.Is identity with the framework
 	// sentinels while keeping coder's x/serve import inside internal/t3.
-	ErrServiceWorkerAssignmentNotFound = serve.ErrWorkerAssignmentNotFound
-	ErrServiceWorkerAssignmentConflict = serve.ErrWorkerAssignmentConflict
-	ErrServiceWorkerAssignmentRevoked  = serve.ErrWorkerAssignmentRevoked
+	ErrServiceWorkerAssignmentNotFound  = serve.ErrWorkerAssignmentNotFound
+	ErrServiceWorkerAssignmentConflict  = serve.ErrWorkerAssignmentConflict
+	ErrServiceWorkerAssignmentRevoked   = serve.ErrWorkerAssignmentRevoked
+	ErrServiceWorkerAssignmentMigrating = serve.ErrWorkerAssignmentMigrating
 	// ErrServiceWorkerAssignmentTargetNotAdvertised rejects migration or
 	// reinstatement to a placement that has not advertised this exact task in a
 	// worker heartbeat. Durable metadata migration must never be mistaken for
@@ -838,6 +857,11 @@ func validateServiceWorkerAssignmentPlacement(placement string) error {
 // compare-and-swap. Discovery synchronization remains fail-closed until the
 // overlap disappears.
 func (s *Service) requireAdvertisedAssignmentTarget(ctx context.Context, agent, placement string) error {
+	if retired, err := s.store.ServicePlacementDecommissioned(ctx, placement); err != nil {
+		return fmt.Errorf("inspect target placement decommission: %w", err)
+	} else if retired {
+		return fmt.Errorf("%w: target placement is permanently decommissioned", ErrServiceWorkerAssignmentTargetNotAdvertised)
+	}
 	entries, err := s.WorkerDirectory(ctx)
 	if err != nil {
 		return err
@@ -863,6 +887,7 @@ func (s *Service) requireAdvertisedAssignmentTarget(ctx context.Context, agent, 
 	metadataKeys := map[string]bool{}
 	matched := 0
 	unusable := false
+	pathMismatch := false
 	for _, worker := range entries {
 		for _, capability := range worker.Agents {
 			if capability.Name != agent || capability.Placement != placement {
@@ -883,6 +908,7 @@ func (s *Service) requireAdvertisedAssignmentTarget(ctx context.Context, agent, 
 			}
 			if requiredWorkdir != "" && filepath.Clean(metadata[ServiceWorkspaceMetadataWorkspace]) != filepath.Clean(requiredWorkdir) {
 				unusable = true
+				pathMismatch = true
 				continue
 			}
 			metadataKeys[canonicalServiceMetadataKey(metadata)] = true
@@ -895,6 +921,9 @@ func (s *Service) requireAdvertisedAssignmentTarget(ctx context.Context, agent, 
 	// the scan, but coder must not pick one byte shape implicitly as part of a
 	// routing-authority mutation.
 	if matched == 0 || unusable || len(metadataKeys) != 1 {
+		if pathMismatch {
+			return fmt.Errorf("%w: %s target checkout path does not match immutable thread workspace %q", ErrServiceWorkerAssignmentTargetNotAdvertised, agent, requiredWorkdir)
+		}
 		return fmt.Errorf("%w: %s", ErrServiceWorkerAssignmentTargetNotAdvertised, agent)
 	}
 	return nil
@@ -1322,8 +1351,20 @@ func (s *Service) DiscoverRemoteWorkspaces(ctx context.Context) (ServiceRemoteWo
 	}
 	candidates := map[string]*candidate{}
 	warnings := map[string]bool{}
+	decommissioned := map[string]bool{}
+	if rows, err := s.store.ListServicePlacementDecommissions(ctx); err == nil {
+		for _, row := range rows {
+			decommissioned[row.Placement] = true
+		}
+	} else {
+		return ServiceRemoteWorkspaceDiscovery{}, fmt.Errorf("inspect placement decommissions: %w", err)
+	}
 	for _, worker := range entries {
 		for _, capability := range worker.Agents {
+			if capability.Placement != "" && decommissioned[capability.Placement] {
+				warnings["remote workspace "+capability.Name+" is advertised by a decommissioned placement and cannot be assigned"] = true
+				continue
+			}
 			if local[capability.Name] {
 				// Same-domain workers normally advertise the same scanned inventory
 				// as the control plane; that is redundancy, not a migration conflict.
@@ -1624,6 +1665,12 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 		Queue:          cfg.Store.Queue,
 		Workers:        cfg.Workers,
 		DisableWorkers: cfg.DisableWorkers,
+		// coder's execution domains are durable distributed workers rather than
+		// optional local catalog hints. Placement-bearing local admissions must
+		// therefore use the same atomic assignment authority as remote ones:
+		// migration holds and cleanup tombstones cannot be bypassed merely
+		// because the admitting process can construct the workspace factory.
+		WorkerAssignmentAdmission: true,
 		// v0 exposes only the native REST/SSE kernel. Compatibility adapters
 		// (Responses, AG-UI, A2A, JSON-RPC) are additional protocol risk and do
 		// not add worker-pool semantics needed by coder's first service slice.
@@ -1656,6 +1703,7 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 	service.server = server
 	service.startWorkerHeartbeat()
 	service.startRemoteWorkspaceSync()
+	service.startMigrationReconciliation()
 	return service, nil
 }
 
@@ -1796,13 +1844,11 @@ func (s *Service) EnqueuePrompt(ctx context.Context, agentName, thread, prompt s
 		assignment, assignmentErr := assignments.WorkerAssignment(ctx, agentName)
 		switch {
 		case assignmentErr == nil && assignment.State == serve.SQLWorkerAssignmentRevoked:
-			// Framework assignment validation is intentionally remote-entry scoped:
-			// ordinary local factories predate the lifecycle table and must keep
-			// working without first-use assignment rows. Product revision/intake
-			// admission nevertheless crosses this explicit boundary, so a durable
-			// tombstone must close it even while the local factory remains available
-			// for already queued drain. Active/missing rows do not constrain local
-			// execution; local construction still wins same-name discovery conflicts.
+			// The framework's assignment-aware admission transaction is the
+			// authoritative fence. This product precheck exists so ordinary
+			// revision/intake callers receive the stable revoked error even when
+			// validation fails before queue publication; the local factory remains
+			// registered only so already admitted work can drain.
 			return "", fmt.Errorf("%w: %s remains retired", ErrServiceWorkerAssignmentRevoked, agentName)
 		case assignmentErr != nil && !errors.Is(assignmentErr, serve.ErrWorkerAssignmentNotFound):
 			return "", fmt.Errorf("read worker assignment before prompt admission: %w", assignmentErr)
@@ -1927,40 +1973,45 @@ func (s *Service) CheckStoreConfigCurrent() error {
 // network listener and shutdown lifecycle.
 func (s *Service) Handler() http.Handler {
 	handler := s.server.Handler()
-	if s.controlPlaneOnly {
-		framework := handler
-		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Several x/serve operations are synchronous request-context work by
-			// design: streaming runs/resumes, non-background approval resumes, and
-			// non-background outcome reconciliation. That is appropriate for an
-			// embedded service but would punch a hole through coder's explicit
-			// split-plane mode: the control plane would still construct a coding
-			// agent and run shell tools merely because the caller chose one of those
-			// compatibility shapes. Durable queue admission remains available for
-			// runs, background resumes and background reconciles, so reject only
-			// non-distributable execution and keep thread, approval projection,
-			// polling and cancellation operations intact.
-			if controlPlaneExecutionEndpoint(r) != "" {
-				// Authenticate before resume classification can inspect up to the
-				// bounded JSON body. Otherwise even a rejected request would give an
-				// unauthenticated caller a small memory/CPU amplification primitive.
-				if !validOperatorBearer(r, s.token) {
-					w.Header().Set("WWW-Authenticate", `Bearer realm="coder"`)
-					http.Error(w, "missing or invalid operator bearer token", http.StatusUnauthorized)
-					return
+	framework := handler
+	handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Several x/serve operations are synchronous request-context work by
+		// design: streaming runs/resumes, non-background approval resumes, and
+		// non-background outcome reconciliation. coder deliberately does not
+		// expose those compatibility shapes on any service mode. They are not
+		// represented in the durable queue, so checkout migration drain could
+		// not observe or fence them; on an explicit zero-worker control plane
+		// they would also reconstruct and execute a coding agent in the wrong
+		// process. Durable queue admission remains available for runs,
+		// background resumes and background reconciles, while thread,
+		// approval projection, polling and cancellation operations stay
+		// available unchanged.
+		if controlPlaneExecutionEndpoint(r) != "" {
+			// Authenticate before resume classification can inspect up to the
+			// bounded JSON body. Otherwise even a rejected request would give an
+			// unauthenticated caller a small memory/CPU amplification primitive.
+			if !validOperatorBearer(r, s.token) {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="coder"`)
+				http.Error(w, "missing or invalid operator bearer token", http.StatusUnauthorized)
+				return
+			}
+			if controlPlaneDirectExecution(r) {
+				message := "coder service does not execute coding workflows in request context; submit durable background work to worker processes"
+				if s.controlPlaneOnly {
+					message = "control-plane service does not execute coding workflows in request context; submit background work to independent coder worker processes"
 				}
-				if controlPlaneDirectExecution(r) {
-					message := "control-plane service does not execute coding workflows in request context; submit background work to independent coder worker processes"
-					if controlPlaneExecutionEndpoint(r) == "reconcile" {
+				if controlPlaneExecutionEndpoint(r) == "reconcile" {
+					message = "coder service does not reconcile outcome-unknown effects in request context; submit a background reconcile to worker processes"
+					if s.controlPlaneOnly {
 						message = "control-plane service does not reconcile outcome-unknown effects in request context; submit a background reconcile to independent coder worker processes"
 					}
-					http.Error(w, message, http.StatusConflict)
-					return
 				}
+				http.Error(w, message, http.StatusConflict)
+				return
 			}
-			framework.ServeHTTP(w, r)
-		})
-	}
+		}
+		framework.ServeHTTP(w, r)
+	})
 	guarded := handler
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Framework POSTs are the durable write/admission surface in coder's
@@ -2131,6 +2182,12 @@ func (s *Service) Close() error {
 	// not removed yet: while x/serve drains or interrupts in-flight work the
 	// worker genuinely still exists, and deleting it early would make a slow
 	// close indistinguishable from a process with no executor.
+	if s.migrationCancel != nil {
+		s.migrationCancel()
+	}
+	if s.migrationDone != nil {
+		<-s.migrationDone
+	}
 	if s.remoteCancel != nil {
 		s.remoteCancel()
 	}
@@ -2225,4 +2282,21 @@ func (s *Service) ServiceArtifactMetadata(ctx context.Context, task, name string
 // older admitted work is still draining through the original store.
 func (s *Service) ReplaceServiceArtifacts(ctx context.Context, task string, snapshots []ServiceArtifactSnapshot) error {
 	return s.store.ReplaceServiceArtifacts(ctx, task, snapshots)
+}
+
+// ListServiceArtifactMetadata exposes the bounded per-task metadata projection
+// needed by migration crash cleanup without turning artifact transport into a
+// general object-store listing API for cmd.
+func (s *Service) ListServiceArtifactMetadata(ctx context.Context, task string) ([]ServiceArtifactMeta, error) {
+	return s.store.ListServiceArtifactMetadata(ctx, task)
+}
+
+// ExecutionPlacement exposes the store-level execution-domain token before a
+// Service is constructed. Worker startup uses it to reject a permanently
+// decommissioned domain before opening queue consumers or publishing heartbeat.
+func (s *ServiceStore) ExecutionPlacement() string {
+	if s == nil {
+		return ""
+	}
+	return s.placementKey
 }
