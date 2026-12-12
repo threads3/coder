@@ -112,11 +112,19 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 					_ = store.Close()
 					return fmt.Errorf("inspect checkout migration before cleanup: %w", migrationErr)
 				}
-				if migrationErr == nil && migration.State == t3.ServiceMigrationCompleted && migration.TargetPlacement != store.ExecutionPlacement() {
-					// Migration moves task-scoped routing authority, while checkout
-					// cleanup is filesystem-local. Removing the old source copy must
-					// not revoke the live target assignment merely because both scans
-					// intentionally reuse the same durable task identity.
+				assignment, assignmentErr := t3.ReadStoreWorkerAssignment(ctx, store, id)
+				if assignmentErr != nil && !errors.Is(assignmentErr, t3.ErrServiceWorkerAssignmentNotFound) {
+					_ = store.Close()
+					return fmt.Errorf("inspect current worker assignment before cleanup: %w", assignmentErr)
+				}
+				foreignAssignment := assignmentErr == nil && assignment.Placement != "" && assignment.Placement != store.ExecutionPlacement() &&
+					(assignment.State == t3.ServiceWorkerAssignmentActive || assignment.State == t3.ServiceWorkerAssignmentMigrating)
+				if foreignAssignment {
+					// Migration/reinstatement moves task-scoped routing authority,
+					// while checkout cleanup is filesystem-local. Removing a copy that
+					// is not the current assignment placement must not revoke live
+					// routing merely because both scans reuse the same task identity.
+					// Terminal migration rows are history and cannot make this decision.
 					_ = store.Close()
 					return nil
 				}
