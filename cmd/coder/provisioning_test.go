@@ -593,3 +593,32 @@ func TestRemoteProvisionRecoveryAcceptsUnchangedPolicy(t *testing.T) {
 		t.Fatalf("recovery with unchanged policy: %v", err)
 	}
 }
+
+// TestProvisionCloneCancellationDoesNotDeleteCache reproduces the destructive
+// cancellation edge in cache recovery. A valid clone may already be shared Git
+// metadata for a published task worktree. Context cancellation is a reason to
+// stop before mutation, never evidence that the cache is partial or empty.
+func TestProvisionCloneCancellationDoesNotDeleteCache(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	origin := provisionTestRepo(t, root, "cancel-cache-origin")
+	state := filepath.Join(root, "state")
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloneURL := (&url.URL{Scheme: "file", Path: origin}).String()
+	cache, err := materializeProvisionClone(ctx, state, taskID, cloneURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = materializeProvisionClone(cancelled, state, taskID, cloneURL)
+	if err == nil {
+		t.Fatal("cancelled clone materialization unexpectedly succeeded")
+	}
+	if !workspace.IsGitWorktree(ctx, cache) {
+		t.Fatalf("cancellation destroyed provision clone cache at %q", cache)
+	}
+}

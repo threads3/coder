@@ -129,6 +129,14 @@ func materializeProvisionClone(ctx context.Context, state, task, source string) 
 		// provision-owned, so reset and clone again instead of pinning that unborn
 		// state forever after the upstream gains its first commit.
 	}
+	// Cancellation is never evidence that the cache is incomplete. This matters
+	// even before workspace.json publication, and it is critical after first
+	// admission: the task worktree may use this clone as its shared Git metadata
+	// directory, so deleting it merely because a deadline interrupted the probe
+	// would destroy the published checkout's recovery evidence.
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	cacheDir := filepath.Dir(path)
 	// TaskDir validates the canonical state root but not this sibling cache,
 	// because the cache does not exist on ordinary tasks. Refuse symlinked
@@ -147,6 +155,9 @@ func materializeProvisionClone(ctx context.Context, state, task, source string) 
 		if parent == current || filepath.Base(current) == "provision-sources" {
 			break
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	if err := os.RemoveAll(cacheDir); err != nil {
 		return "", fmt.Errorf("reset incomplete provision clone cache: %w", err)
