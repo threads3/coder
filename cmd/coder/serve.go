@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
@@ -39,6 +40,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	governance := addBudgetFlags(flags)
 	safetyFlags := addPolicyFlags(flags)
 	sandbox := addSandboxFlags(flags)
+	issuePollInterval := flags.Duration("issue-poll-interval", 30*time.Second, "GitHub issue watch poll interval (0 disables hosted issue polling)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -46,8 +48,8 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return 1
 	}
 	fail := func(err error) int { return commandError(ctx, stderr, err) }
-	if flags.NArg() != 0 || *workers < 0 {
-		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--token-file <path>] [--model provider:name] [--approve-mode mode] [run governance flags]"))
+	if flags.NArg() != 0 || *workers < 0 || *issuePollInterval < 0 || *issuePollInterval != 0 && *issuePollInterval < 5*time.Second {
+		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--token-file <path>] [--model provider:name] [--approve-mode mode] [--issue-poll-interval 30s] [run governance flags]; issue poll interval must be 0 or at least 5s"))
 	}
 	if err := t3.ValidateApprovalMode(*mode); err != nil {
 		return fail(err)
@@ -162,6 +164,33 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		// performs checkout mutation itself.
 		close(migrationWorkDone)
 	}
+	// Hosted GitHub issue polling is control-plane coordination, not checkout
+	// mutation. It therefore runs even in --workers 0 mode: the poller only reads
+	// issue metadata and atomically writes dedupe/provisioning rows; the target
+	// worker remains responsible for clone, model resolution, and execution.
+	issueWatchCtx, stopIssueWatches := context.WithCancel(context.Background())
+	issueWatchDone := make(chan struct{})
+	if *issuePollInterval != 0 {
+		issueReporter := newWorkerWarningReporter(stderr)
+		githubClient := codergithub.ClientFromEnv()
+		go func() {
+			defer close(issueWatchDone)
+			ticker := time.NewTicker(*issuePollInterval)
+			defer ticker.Stop()
+			for {
+				if err := processServiceIssueWatches(issueWatchCtx, service, githubClient); err != nil && issueWatchCtx.Err() == nil {
+					issueReporter.report([]error{err})
+				}
+				select {
+				case <-issueWatchCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	} else {
+		close(issueWatchDone)
+	}
 	// Embedded workers are an execution domain just like independent `coder
 	// worker` processes. Watch the permanent tombstone even though the control
 	// plane shares this process; once retired, heartbeats/registration must stop
@@ -207,6 +236,10 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	fmt.Fprintf(stderr, "coder service listening on http://%s (%d workspace agents, %s; token file %s)\n", listener.Addr(), len(workspaces), workerDescription, *tokenFile)
 	var runErr error
 	shutdownHTTP := func() {
+		// Stop hosted intake automation before graceful HTTP shutdown begins. An
+		// in-flight poll is allowed to unwind, but no new GitHub round should keep
+		// admitting work while the control plane is trying to close its stores.
+		stopIssueWatches()
 		// Close the restore gate before HTTP shutdown starts. A request goroutine
 		// that is already inside rollback is counted to completion; one that is
 		// scheduled only after this point rejects before mutation, so waiting
@@ -245,6 +278,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	<-migrationWorkDone
 	stopRetireWatch()
 	<-retireWatchDone
+	<-issueWatchDone
 	closeErr := service.Close()
 	if err := errors.Join(runErr, closeErr); err != nil && ctx.Err() == nil {
 		return fail(err)

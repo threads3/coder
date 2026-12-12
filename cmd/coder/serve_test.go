@@ -428,6 +428,9 @@ func TestServiceControlRotationBlocksMutation(t *testing.T) {
 	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/task-rotated/assignment/revoke", "control-token", nil); code != http.StatusConflict {
 		t.Fatalf("rotated assignment revoke %d: %s", code, body)
 	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/issue-watches", "control-token", map[string]string{"repo": "threads3/coder", "placement": "coder-exec-target"}); code != http.StatusConflict {
+		t.Fatalf("rotated issue watch create %d: %s", code, body)
+	}
 	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "", intake); code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated rotation probe %d: %s", code, body)
 	}

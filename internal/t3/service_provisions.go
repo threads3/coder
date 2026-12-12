@@ -174,6 +174,12 @@ func newServiceProvisionStore(ctx context.Context, db *sql.DB, d log.SQLDialect,
 	if _, err := db.ExecContext(ctx, serviceLifecycleLockDDL(d)); err != nil {
 		return nil, fmt.Errorf("initialize service lifecycle lock schema: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, serviceIssueWatchDDL(d)); err != nil {
+		return nil, fmt.Errorf("initialize service issue watch schema: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, serviceIssueIntakeDDL(d)); err != nil {
+		return nil, fmt.Errorf("initialize service issue intake schema: %w", err)
+	}
 	insert := "INSERT INTO coder_service_lifecycle_locks (scope,revision) VALUES (?,0)"
 	if d == log.MySQL {
 		insert = "INSERT IGNORE" + insert[len("INSERT"):]

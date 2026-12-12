@@ -2,6 +2,7 @@ package github
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -115,5 +116,63 @@ func TestTruncateBytesDoesNotSplitUTF8(t *testing.T) {
 	truncated, ok := truncateBytes(strings.Repeat("a", 9)+"界"+strings.Repeat("b", 20), 11)
 	if !ok || strings.ContainsRune(truncated, '\uFFFD') {
 		t.Fatalf("invalid UTF-8 truncation %q", truncated)
+	}
+}
+
+func TestListOpenIssuesFiltersPullRequests(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/threads3/coder/issues" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("labels") != "coder" || r.URL.Query().Get("state") != "open" {
+			t.Errorf("unexpected query %s", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `[
+		  {"number":7,"title":"Issue","html_url":"https://github.com/threads3/coder/issues/7","state":"open","user":{"login":"a"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0},
+		  {"number":8,"title":"PR","html_url":"https://github.com/threads3/coder/pull/8","state":"open","user":{"login":"a"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0,"pull_request":{}}
+		]`)
+	}))
+	defer server.Close()
+	issues, err := (Client{BaseURL: server.URL}).ListOpenIssues(t.Context(), "threads3", "coder", "coder", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 1 || issues[0].Reference.Number != 7 || issues[0].Title != "Issue" {
+		t.Fatalf("open issues = %+v", issues)
+	}
+}
+
+func TestParseRepositoryPath(t *testing.T) {
+	owner, repo, err := ParseRepositoryPath("Threads3/Coder")
+	if err != nil || owner != "threads3" || repo != "coder" {
+		t.Fatalf("parse repository = %q %q %v", owner, repo, err)
+	}
+	for _, invalid := range []string{"", "threads3", "threads3/coder/extra", "https://github.com/threads3/coder", "/coder", "threads3/"} {
+		if _, _, err := ParseRepositoryPath(invalid); err == nil {
+			t.Errorf("accepted invalid repository path %q", invalid)
+		}
+	}
+}
+
+func TestListOpenIssuesPaginationKeepsFixedPageWindows(t *testing.T) {
+	var pages []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pages = append(pages, r.URL.Query().Get("page")+":"+r.URL.Query().Get("per_page"))
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("page") != "1" {
+			fmt.Fprint(w, `[]`)
+			return
+		}
+		fmt.Fprint(w, `[{"number":7,"title":"Issue","html_url":"https://github.com/threads3/coder/issues/7","state":"open","user":{"login":"a"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0}]`)
+	}))
+	defer server.Close()
+	issues, err := (Client{BaseURL: server.URL}).ListOpenIssues(t.Context(), "threads3", "coder", "coder", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 1 || len(pages) != 1 || pages[0] != "1:100" {
+		t.Fatalf("pagination issues=%+v pages=%v", issues, pages)
 	}
 }

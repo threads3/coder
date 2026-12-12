@@ -76,6 +76,19 @@ func validGitHubName(name string) bool {
 	return name != "" && name != "." && name != ".." && !strings.HasPrefix(name, "-") && namePattern.MatchString(name)
 }
 
+// ParseRepositoryPath validates the operator-facing owner/repository spelling
+// used by polling watches. It is deliberately not a URL parser: automation only
+// supports canonical github.com repositories in v0, and keeping host/scheme out
+// of this identity prevents a token configured for GitHub from being reflected
+// toward an operator-supplied enterprise or lookalike host.
+func ParseRepositoryPath(raw string) (string, string, error) {
+	parts := strings.Split(strings.TrimSpace(raw), "/")
+	if len(parts) != 2 || !validGitHubName(parts[0]) || !validGitHubName(parts[1]) {
+		return "", "", errors.New("repository must use owner/name form on github.com")
+	}
+	return strings.ToLower(parts[0]), strings.ToLower(parts[1]), nil
+}
+
 // Client reads the GitHub REST API. Token is never written to task records,
 // prompts, logs, or artifacts; it exists only in the CLI process memory and is
 // scrubbed from model-controlled shell subprocesses by the normal coder safety
@@ -102,16 +115,21 @@ type User struct {
 	Login string `json:"login"`
 }
 
+type labelResponse struct {
+	Name string `json:"name"`
+}
+
 type issueResponse struct {
-	Number    int       `json:"number"`
-	Title     string    `json:"title"`
-	Body      string    `json:"body"`
-	HTMLURL   string    `json:"html_url"`
-	State     string    `json:"state"`
-	User      User      `json:"user"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Comments  int       `json:"comments"`
+	Number    int             `json:"number"`
+	Title     string          `json:"title"`
+	Body      string          `json:"body"`
+	HTMLURL   string          `json:"html_url"`
+	State     string          `json:"state"`
+	User      User            `json:"user"`
+	CreatedAt time.Time       `json:"created_at"`
+	UpdatedAt time.Time       `json:"updated_at"`
+	Comments  int             `json:"comments"`
+	Labels    []labelResponse `json:"labels"`
 	// PullRequest is the API's discriminator between issues and pull requests.
 	// Pull-request URLs share the /issues API endpoint, so accepting them here
 	// would silently turn review metadata into an issue-intake prompt.
@@ -137,6 +155,10 @@ type Issue struct {
 	CreatedAt time.Time
 	UpdatedAt time.Time
 	Comments  []Comment
+	// Labels are retained only for intake admission rechecks. They are not
+	// prompt content because label membership is operator routing policy rather
+	// than issue-author task data.
+	Labels []string
 	// TruncatedComments counts comments omitted by the intake cap. It is part
 	// of the prompt so the model knows the visible thread is not necessarily
 	// complete instead of silently treating a slice as the whole conversation.
@@ -149,6 +171,78 @@ type Comment struct {
 	HTMLURL   string
 	CreatedAt time.Time
 	UpdatedAt time.Time
+}
+
+// OpenIssueSummary is the small discovery result needed before deciding
+// whether a durable intake row already exists. Body and comments are deliberately
+// absent: polling must not fetch untrusted prompt content for issues that are
+// already deduplicated, and list output is not the input authority.
+type OpenIssueSummary struct {
+	Reference Reference
+	Title     string
+	HTMLURL   string
+	UpdatedAt time.Time
+}
+
+// ListOpenIssues discovers open non-pull-request issues carrying one label.
+// The limit is an explicit API/rate boundary rather than a semantic claim that
+// larger repositories have no more matching issues; callers must document the
+// cap they choose. GitHub's issues endpoint also returns pull requests, so the
+// pull_request discriminator is filtered here before any automation can treat
+// review input as issue intake.
+func (c Client) ListOpenIssues(ctx context.Context, owner, repo, label string, limit int) ([]OpenIssueSummary, error) {
+	if !validGitHubName(owner) || !validGitHubName(repo) {
+		return nil, errors.New("invalid GitHub owner or repository name")
+	}
+	if label == "" || len(label) > 1024 || strings.IndexFunc(label, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return nil, errors.New("invalid GitHub issue label")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		return nil, errors.New("GitHub issue poll limit exceeds 500")
+	}
+	if strings.TrimSpace(c.BaseURL) == "" {
+		c.BaseURL = defaultBaseURL
+	}
+	base := strings.TrimRight(c.BaseURL, "/")
+	out := []OpenIssueSummary{}
+	for page := 1; len(out) < limit; page++ {
+		// Keep GitHub's page size constant even when fewer results remain needed.
+		// Shrinking per_page near the limit would change what page N means and
+		// could overlap earlier items while skipping later ones. Trimming below is
+		// cheaper and keeps pagination semantics exact.
+		const perPage = 100
+		query := url.Values{}
+		query.Set("state", "open")
+		query.Set("labels", label)
+		query.Set("per_page", strconv.Itoa(perPage))
+		query.Set("page", strconv.Itoa(page))
+		endpoint := fmt.Sprintf("%s/repos/%s/%s/issues?%s", base, url.PathEscape(owner), url.PathEscape(repo), query.Encode())
+		var items []issueResponse
+		if err := c.getJSON(ctx, endpoint, &items); err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			if item.PullRequest != nil {
+				continue
+			}
+			out = append(out, OpenIssueSummary{
+				Reference: Reference{Owner: owner, Repo: repo, Number: item.Number},
+				Title:     item.Title,
+				HTMLURL:   item.HTMLURL,
+				UpdatedAt: item.UpdatedAt,
+			})
+		}
+		if len(items) < perPage {
+			break
+		}
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 // FetchIssue reads an issue and up to 100 comments, retaining the latest 20
@@ -196,6 +290,10 @@ func (c Client) FetchIssue(ctx context.Context, ref Reference) (Issue, error) {
 	if truncated < 0 {
 		truncated = 0
 	}
+	labels := make([]string, 0, len(issueJSON.Labels))
+	for _, label := range issueJSON.Labels {
+		labels = append(labels, label.Name)
+	}
 	return Issue{
 		Reference:         ref,
 		Title:             issueJSON.Title,
@@ -206,6 +304,7 @@ func (c Client) FetchIssue(ctx context.Context, ref Reference) (Issue, error) {
 		CreatedAt:         issueJSON.CreatedAt,
 		UpdatedAt:         issueJSON.UpdatedAt,
 		Comments:          comments,
+		Labels:            labels,
 		TruncatedComments: truncated,
 	}, nil
 }

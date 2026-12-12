@@ -421,6 +421,43 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if err != nil || completedProvision.State != ServiceProvisionCompleted || completedProvision.Warning != "checkpoint warning" {
 				t.Fatalf("network provision completion %+v err=%v", completedProvision, err)
 			}
+			// Hosted issue polling adds two more product-owned tables. Exercise the
+			// exact primary-key lookup, JSON template round trip, atomic issue dedupe
+			// insertion, and duplicate no-op on both network dialects; these queries
+			// use MySQL's binary collation expansion and PostgreSQL placeholder
+			// rebinding paths that SQLite cannot fully validate.
+			suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+			watch := ServiceIssueWatch{
+				ID: "watch-network-smoke-" + suffix, State: ServiceIssueWatchEnabled,
+				Owner: "threads3", Repo: "coder", Label: "coder",
+				TargetPlacement: store.placementKey,
+				Template:        ServiceProvisionSpec{Version: 1, SourceKind: ServiceProvisionSourceClone, Source: "https://github.com/threads3/coder.git", Model: "openai:test", ApprovalMode: "ask"},
+			}
+			if _, err := store.CreateServiceIssueWatch(ctx, watch); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.RecordServiceIssueWatchPoll(ctx, watch.ID, errors.New("network smoke")); err != nil {
+				t.Fatal(err)
+			}
+			issueNumber := int(time.Now().UnixNano()%2000000000 + 1)
+			issueTask := "task-issue-smoke-" + suffix
+			issueSpec := spec
+			issueSpec.Prompt = "issue 网络 smoke"
+			issueSpec.IssueURL = fmt.Sprintf("https://github.com/threads3/coder/issues/%d", issueNumber)
+			issueSpec.IssueRepository = "threads3/coder"
+			issueSpec.IssueNumber = issueNumber
+			intake := ServiceIssueIntake{
+				Key: ServiceIssueIntakeKey("threads3", "coder", issueNumber), Owner: "threads3", Repo: "coder", Number: issueNumber,
+				WatchID: watch.ID, Task: issueTask, IssueURL: issueSpec.IssueURL, IssueTitle: "network smoke",
+			}
+			if _, created, err := store.StartServiceProvisionForIssue(ctx, issueTask, store.placementKey, issueSpec, intake); err != nil || !created {
+				t.Fatalf("network issue admission created=%v err=%v", created, err)
+			}
+			duplicateIntake := intake
+			duplicateIntake.Task = issueTask + "-duplicate"
+			if _, created, err := store.StartServiceProvisionForIssue(ctx, duplicateIntake.Task, store.placementKey, issueSpec, duplicateIntake); err != nil || created {
+				t.Fatalf("network duplicate issue admission created=%v err=%v", created, err)
+			}
 
 			// Restarting a terminal row exercises the update-shaped start path
 			// rather than only initial INSERT; cancellation then covers the
