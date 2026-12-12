@@ -207,7 +207,16 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 		t.Cleanup(func() { _ = service.Close() })
 		return service
 	}
-	sourceService := newService(openStore("source-identity"), false)
+	sourceStore := openStore("source-identity")
+	sourceService := newService(sourceStore, false)
+	// Checkout migration normally applies to a task whose first-use routing
+	// authority already exists at the source. Create that row before the target
+	// and control-plane services start their discovery loops; otherwise either
+	// side of the deliberately overlapping pre-migration scan can win a race and
+	// make the test exercise operator conflict recovery rather than migration.
+	if _, err := t3.EnsureStoreWorkerAssignment(ctx, sourceStore, sourceWorkspace.ID, sourceService.ExecutionPlacement()); err != nil {
+		t.Fatal(err)
+	}
 	targetService := newService(openStore("target-identity"), false)
 	controlService := newService(openStore("control-identity"), true)
 	if sourceService.ExecutionPlacement() == targetService.ExecutionPlacement() {

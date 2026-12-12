@@ -1059,6 +1059,23 @@ func storeWorkerAssignmentQueue(store *ServiceStore) (serviceWorkerAssignmentQue
 	return queue, nil
 }
 
+// EnsureStoreWorkerAssignment is the non-service lifecycle primitive used by
+// tests and setup paths that intentionally do not start heartbeats or
+// synchronization loops. It preserves the framework's first-use compare-and-
+// create semantics: an existing conflicting row is returned as an error rather
+// than overwritten by this helper.
+func EnsureStoreWorkerAssignment(ctx context.Context, store *ServiceStore, agent, placement string) (ServiceWorkerAssignment, error) {
+	queue, err := storeWorkerAssignmentQueue(store)
+	if err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	assignment, err := queue.EnsureWorkerAssignment(ctx, agent, placement)
+	if err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	return convertServiceWorkerAssignment(assignment), nil
+}
+
 // ReadStoreWorkerAssignment is the non-service lifecycle read used by CLI and
 // tests that intentionally do not start heartbeats or synchronization loops.
 func ReadStoreWorkerAssignment(ctx context.Context, store *ServiceStore, agent string) (ServiceWorkerAssignment, error) {
