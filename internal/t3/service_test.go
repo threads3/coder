@@ -234,6 +234,15 @@ func TestNetworkStoreOpenErrorRedactsQueryPassword(t *testing.T) {
 // network backends. Offline CI skips it because operator credentials and a
 // database server are intentionally not part of the standard test contract;
 // threads3's own integration suites cover the deeper store behavior.
+func mustServiceMigrationRevisionForTest(t *testing.T, store *ServiceStore, ctx context.Context, task string) int64 {
+	t.Helper()
+	migration, err := store.ServiceMigration(ctx, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return migration.Revision
+}
+
 func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -353,7 +362,7 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if _, err := store.ActivateServiceMigration(ctx, migrationTask); err != nil {
 				t.Fatal(err)
 			}
-			if _, claimed, err := store.ClaimServiceMigration(ctx, migrationTask, ServiceMigrationExport, "worker-network-smoke"); err != nil || !claimed {
+			if _, claimed, err := store.ClaimServiceMigration(ctx, migrationTask, ServiceMigrationExport, "worker-network-smoke", mustServiceMigrationRevisionForTest(t, store, ctx, migrationTask)); err != nil || !claimed {
 				t.Fatalf("network migration claim claimed=%v err=%v", claimed, err)
 			}
 			if err := store.RenewServiceMigrationClaim(ctx, migrationTask, "worker-network-smoke", ServiceMigrationExporting); err != nil {
@@ -362,7 +371,7 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if _, err := store.CompleteServiceMigrationExport(ctx, migrationTask, "worker-network-smoke", "migration-smoke.pkg", "0123456789abcdef01234567"); err != nil {
 				t.Fatal(err)
 			}
-			if _, claimed, err := store.ClaimServiceMigration(ctx, migrationTask, ServiceMigrationExported, "worker-network-smoke"); err != nil || !claimed {
+			if _, claimed, err := store.ClaimServiceMigration(ctx, migrationTask, ServiceMigrationExported, "worker-network-smoke", mustServiceMigrationRevisionForTest(t, store, ctx, migrationTask)); err != nil || !claimed {
 				t.Fatalf("network migration import claim claimed=%v err=%v", claimed, err)
 			}
 			if _, err := store.RecordServiceMigrationImportSafety(ctx, migrationTask, "worker-network-smoke", "0123456789abcdef01234568"); err != nil {

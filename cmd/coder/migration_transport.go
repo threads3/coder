@@ -1021,7 +1021,7 @@ func processServiceMigrations(ctx context.Context, state string, service *t3.Ser
 			if active {
 				continue
 			}
-			claimedMigration, claimed, claimErr := service.ClaimServiceMigration(ctx, migration.Task, t3.ServiceMigrationExport, workerID)
+			claimedMigration, claimed, claimErr := service.ClaimServiceMigration(ctx, migration.Task, t3.ServiceMigrationExport, workerID, migration.Revision)
 			if claimErr != nil || !claimed {
 				out = errors.Join(out, claimErr)
 				continue
@@ -1044,7 +1044,7 @@ func processServiceMigrations(ctx context.Context, state string, service *t3.Ser
 			if migration.TargetPlacement != placement {
 				continue
 			}
-			claimedMigration, claimed, claimErr := service.ClaimServiceMigration(ctx, migration.Task, t3.ServiceMigrationExported, workerID)
+			claimedMigration, claimed, claimErr := service.ClaimServiceMigration(ctx, migration.Task, t3.ServiceMigrationExported, workerID, migration.Revision)
 			if claimErr != nil || !claimed {
 				out = errors.Join(out, claimErr)
 				continue

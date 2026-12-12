@@ -400,6 +400,10 @@ func (s *ServiceMigrationStore) transition(ctx context.Context, task, setSQL, co
 }
 
 func (s *ServiceMigrationStore) transitionOwned(ctx context.Context, task, worker, setSQL, conflictMessage string, args []any, from ...string) (ServiceMigration, error) {
+	return s.transitionOwnedRevision(ctx, task, worker, 0, setSQL, conflictMessage, args, from...)
+}
+
+func (s *ServiceMigrationStore) transitionOwnedRevision(ctx context.Context, task, worker string, expectedRevision int64, setSQL, conflictMessage string, args []any, from ...string) (ServiceMigration, error) {
 	if len(from) == 0 {
 		return ServiceMigration{}, errors.New("service migration transition requires a source state")
 	}
@@ -423,6 +427,15 @@ func (s *ServiceMigrationStore) transitionOwned(ctx context.Context, task, worke
 		// old worker could overwrite the retrying worker merely by completing late.
 		where += " AND " + s.store.eq("worker_id")
 		allArgs = append(allArgs, s.store.eqArgs(worker)...)
+	}
+	if expectedRevision != 0 {
+		// Workers act on a migration snapshot obtained from a scan. Comparing the
+		// row revision in the same SQL update makes that snapshot part of the
+		// fencing contract: a cancelled/replaced migration can otherwise return
+		// to the same semantic state with a different target before a stale scan
+		// claims it.
+		where += " AND revision=?"
+		allArgs = append(allArgs, expectedRevision)
 	}
 	update := "UPDATE coder_service_migrations SET " + setSQL + ",revision=revision+1,updated_ms=? WHERE " + where
 	tx, err := s.store.db.BeginTx(ctx, nil)
@@ -461,7 +474,10 @@ func (s *ServiceMigrationStore) Activate(ctx context.Context, task string) (Serv
 // Claim assigns one pending step to a worker. Worker identity is diagnostic
 // and fencing metadata only: the conditional SQL transition, not the process
 // ID, is what prevents two scanners from owning the same step.
-func (s *ServiceMigrationStore) Claim(ctx context.Context, task, expectedState, worker string) (ServiceMigration, bool, error) {
+func (s *ServiceMigrationStore) Claim(ctx context.Context, task, expectedState, worker string, expectedRevision int64) (ServiceMigration, bool, error) {
+	if expectedRevision <= 0 {
+		return ServiceMigration{}, false, errors.New("service migration claim requires the scanned row revision")
+	}
 	if expectedState != ServiceMigrationExport && expectedState != ServiceMigrationExported {
 		return ServiceMigration{}, false, errors.New("service migration can only claim export or import work")
 	}
@@ -472,7 +488,7 @@ func (s *ServiceMigrationStore) Claim(ctx context.Context, task, expectedState, 
 	if expectedState == ServiceMigrationExported {
 		next = ServiceMigrationImporting
 	}
-	m, err := s.transition(ctx, task, "migration_state='"+next+"',worker_id=?", "migration step is no longer available", []any{worker}, expectedState)
+	m, err := s.transitionOwnedRevision(ctx, task, "", expectedRevision, "migration_state='"+next+"',worker_id=?", "migration step is no longer available", []any{worker}, expectedState)
 	if errors.Is(err, ErrServiceMigrationConflict) {
 		current, readErr := s.Get(ctx, task)
 		if readErr != nil {
@@ -711,12 +727,12 @@ func (s *ServiceStore) ActivateServiceMigration(ctx context.Context, task string
 	return store.Activate(ctx, task)
 }
 
-func (s *ServiceStore) ClaimServiceMigration(ctx context.Context, task, state, worker string) (ServiceMigration, bool, error) {
+func (s *ServiceStore) ClaimServiceMigration(ctx context.Context, task, state, worker string, expectedRevision int64) (ServiceMigration, bool, error) {
 	store, err := s.serviceMigrations()
 	if err != nil {
 		return ServiceMigration{}, false, err
 	}
-	return store.Claim(ctx, task, state, worker)
+	return store.Claim(ctx, task, state, worker, expectedRevision)
 }
 
 func (s *ServiceStore) CompleteServiceMigrationExport(ctx context.Context, task, worker, artifactName, checkpointID string) (ServiceMigration, error) {

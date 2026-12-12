@@ -8,6 +8,15 @@ import (
 	"time"
 )
 
+func claimServiceMigrationForTest(t *testing.T, store *ServiceStore, ctx context.Context, task, state, worker string) (ServiceMigration, bool, error) {
+	t.Helper()
+	migration, err := store.ServiceMigration(ctx, task)
+	if err != nil {
+		return ServiceMigration{}, false, err
+	}
+	return store.ClaimServiceMigration(ctx, task, state, worker, migration.Revision)
+}
+
 // TestServiceMigrationStoreLifecycle covers the coordination machine rather
 // than the filesystem package format. Worker and control-plane transitions are
 // deliberately exercised out of the same SQL store because independent coder
@@ -31,18 +40,18 @@ func TestServiceMigrationStoreLifecycle(t *testing.T) {
 	if m, err = store.ActivateServiceMigration(ctx, "task-move"); err != nil || m.State != ServiceMigrationExport {
 		t.Fatalf("activate migration = %+v, %v", m, err)
 	}
-	claimed, ok, err := store.ClaimServiceMigration(ctx, "task-move", ServiceMigrationExport, "worker-source")
+	claimed, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-move", ServiceMigrationExport, "worker-source")
 	if err != nil || !ok || claimed.State != ServiceMigrationExporting || claimed.WorkerID != "worker-source" {
 		t.Fatalf("claim export = %+v %v %v", claimed, ok, err)
 	}
-	if _, ok, err := store.ClaimServiceMigration(ctx, "task-move", ServiceMigrationExport, "worker-other"); err != nil || ok {
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-move", ServiceMigrationExport, "worker-other"); err != nil || ok {
 		t.Fatalf("second export claim = %v %v", ok, err)
 	}
 	exported, err := store.CompleteServiceMigrationExport(ctx, "task-move", "worker-source", "migration-task-move.bin", "0123456789abcdef01234567")
 	if err != nil || exported.State != ServiceMigrationExported || exported.ArtifactName == "" {
 		t.Fatalf("complete export = %+v, %v", exported, err)
 	}
-	claimed, ok, err = store.ClaimServiceMigration(ctx, "task-move", ServiceMigrationExported, "worker-target")
+	claimed, ok, err = claimServiceMigrationForTest(t, store, ctx, "task-move", ServiceMigrationExported, "worker-target")
 	if err != nil || !ok || claimed.State != ServiceMigrationImporting {
 		t.Fatalf("claim import = %+v %v %v", claimed, ok, err)
 	}
@@ -79,7 +88,7 @@ func TestServiceMigrationCancelAndStaleRequeue(t *testing.T) {
 	if _, err := store.ActivateServiceMigration(ctx, "task-cancel"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimServiceMigration(ctx, "task-cancel", ServiceMigrationExport, "worker-source"); err != nil || !ok {
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-cancel", ServiceMigrationExport, "worker-source"); err != nil || !ok {
 		t.Fatalf("claim export = %v %v", ok, err)
 	}
 	if _, err := store.CancelServiceMigration(ctx, "task-cancel"); !errors.Is(err, ErrServiceMigrationConflict) {
@@ -108,7 +117,7 @@ func TestServiceMigrationCancelAndStaleRequeue(t *testing.T) {
 	if _, err := store.ActivateServiceMigration(ctx, "task-cancel"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimServiceMigration(ctx, "task-cancel", ServiceMigrationExport, "worker-stale"); err != nil || !ok {
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-cancel", ServiceMigrationExport, "worker-stale"); err != nil || !ok {
 		t.Fatalf("claim stale export = %v %v", ok, err)
 	}
 	if err := store.RequeueStaleServiceMigrationClaims(ctx, time.Now().Add(time.Second)); err != nil {
@@ -134,7 +143,7 @@ func TestServiceMigrationFailedExportCanCancelBeforePackage(t *testing.T) {
 	if _, err := store.ActivateServiceMigration(ctx, "task-failed-export"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimServiceMigration(ctx, "task-failed-export", ServiceMigrationExport, "worker-source"); err != nil || !ok {
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-failed-export", ServiceMigrationExport, "worker-source"); err != nil || !ok {
 		t.Fatalf("claim export = %v %v", ok, err)
 	}
 	if _, err := store.FailServiceMigration(ctx, "task-failed-export", "worker-source", errors.New("checkpoint failed")); err != nil {
@@ -186,6 +195,60 @@ func TestServicePlacementDecommissionRequiresMovedAssignments(t *testing.T) {
 	}
 }
 
+func TestServiceMigrationClaimRejectsStaleReplacementSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+	if _, err := store.StartServiceMigration(ctx, "task-replaced", "source", "old-target"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ActivateServiceMigration(ctx, "task-replaced"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-replaced", ServiceMigrationExport, "source-worker"); err != nil || !ok {
+		t.Fatalf("claim first export = %v %v", ok, err)
+	}
+	if _, err := store.CompleteServiceMigrationExport(ctx, "task-replaced", "source-worker", "old-package", "old-checkpoint"); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := store.ServiceMigration(ctx, "task-replaced")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CancelServiceMigration(ctx, "task-replaced"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CompleteCancelledServiceMigration(ctx, "task-replaced"); err != nil {
+		t.Fatal(err)
+	}
+	// Replacing the cancelled migration can legitimately reuse the same semantic
+	// exported state after a fresh export. The revision is the only proof that
+	// the worker's scan still names the same target generation.
+	if _, err := store.StartServiceMigration(ctx, "task-replaced", "source", "new-target"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ActivateServiceMigration(ctx, "task-replaced"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-replaced", ServiceMigrationExport, "source-worker"); err != nil || !ok {
+		t.Fatalf("claim replacement export = %v %v", ok, err)
+	}
+	if _, err := store.CompleteServiceMigrationExport(ctx, "task-replaced", "source-worker", "new-package", "new-checkpoint"); err != nil {
+		t.Fatal(err)
+	}
+	current, ok, err := store.ClaimServiceMigration(ctx, "task-replaced", ServiceMigrationExported, "old-target-worker", stale.Revision)
+	if err != nil || ok {
+		t.Fatalf("stale replacement import claim = %+v %v %v", current, ok, err)
+	}
+	if current.TargetPlacement != "new-target" || current.WorkerID != "source-worker" {
+		t.Fatalf("stale claim stole replacement import: %+v", current)
+	}
+}
+
 func TestServiceMigrationRetryResumesPublishedPackageImport(t *testing.T) {
 	dir := t.TempDir()
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
@@ -200,13 +263,13 @@ func TestServiceMigrationRetryResumesPublishedPackageImport(t *testing.T) {
 	if _, err := store.ActivateServiceMigration(ctx, "task-retry-import"); err != nil {
 		t.Fatal(err)
 	}
-	if _, claimed, err := store.ClaimServiceMigration(ctx, "task-retry-import", ServiceMigrationExport, "source-worker"); err != nil || !claimed {
+	if _, claimed, err := claimServiceMigrationForTest(t, store, ctx, "task-retry-import", ServiceMigrationExport, "source-worker"); err != nil || !claimed {
 		t.Fatalf("claim export claimed=%v err=%v", claimed, err)
 	}
 	if _, err := store.CompleteServiceMigrationExport(ctx, "task-retry-import", "source-worker", "package", "checkpoint"); err != nil {
 		t.Fatal(err)
 	}
-	if _, claimed, err := store.ClaimServiceMigration(ctx, "task-retry-import", ServiceMigrationExported, "target-worker"); err != nil || !claimed {
+	if _, claimed, err := claimServiceMigrationForTest(t, store, ctx, "task-retry-import", ServiceMigrationExported, "target-worker"); err != nil || !claimed {
 		t.Fatalf("claim import claimed=%v err=%v", claimed, err)
 	}
 	if _, err := store.RecordServiceMigrationImportSafety(ctx, "task-retry-import", "target-worker", "target-safety"); err != nil {
@@ -238,7 +301,7 @@ func TestServiceMigrationRetryFailedExportStartsFresh(t *testing.T) {
 	if _, err := store.ActivateServiceMigration(ctx, "task-retry-export"); err != nil {
 		t.Fatal(err)
 	}
-	if _, claimed, err := store.ClaimServiceMigration(ctx, "task-retry-export", ServiceMigrationExport, "source-worker"); err != nil || !claimed {
+	if _, claimed, err := claimServiceMigrationForTest(t, store, ctx, "task-retry-export", ServiceMigrationExport, "source-worker"); err != nil || !claimed {
 		t.Fatalf("claim export claimed=%v err=%v", claimed, err)
 	}
 	if _, err := store.FailServiceMigration(ctx, "task-retry-export", "source-worker", errors.New("bundle failed")); err != nil {
@@ -267,13 +330,13 @@ func TestServiceMigrationFailedImportCanCancelBeforeMutation(t *testing.T) {
 	if _, err := store.ActivateServiceMigration(ctx, "task-failed-import"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimServiceMigration(ctx, "task-failed-import", ServiceMigrationExport, "worker-source"); err != nil || !ok {
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-failed-import", ServiceMigrationExport, "worker-source"); err != nil || !ok {
 		t.Fatalf("claim export = %v %v", ok, err)
 	}
 	if _, err := store.CompleteServiceMigrationExport(ctx, "task-failed-import", "worker-source", "package", "checkpoint"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimServiceMigration(ctx, "task-failed-import", ServiceMigrationExported, "worker-target"); err != nil || !ok {
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-failed-import", ServiceMigrationExported, "worker-target"); err != nil || !ok {
 		t.Fatalf("claim import = %v %v", ok, err)
 	}
 	if _, err := store.FailServiceMigration(ctx, "task-failed-import", "worker-target", errors.New("package validation failed")); err != nil {
@@ -299,13 +362,13 @@ func TestServiceMigrationFailedImportCannotCancelAfterSafetyCheckpoint(t *testin
 	if _, err := store.ActivateServiceMigration(ctx, "task-failed-import-mutating"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimServiceMigration(ctx, "task-failed-import-mutating", ServiceMigrationExport, "worker-source"); err != nil || !ok {
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-failed-import-mutating", ServiceMigrationExport, "worker-source"); err != nil || !ok {
 		t.Fatalf("claim export = %v %v", ok, err)
 	}
 	if _, err := store.CompleteServiceMigrationExport(ctx, "task-failed-import-mutating", "worker-source", "package", "checkpoint"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimServiceMigration(ctx, "task-failed-import-mutating", ServiceMigrationExported, "worker-target"); err != nil || !ok {
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-failed-import-mutating", ServiceMigrationExported, "worker-target"); err != nil || !ok {
 		t.Fatalf("claim import = %v %v", ok, err)
 	}
 	if _, err := store.RecordServiceMigrationImportSafety(ctx, "task-failed-import-mutating", "worker-target", "target-safety"); err != nil {
@@ -337,7 +400,7 @@ func TestServiceMigrationCancelRemovesFailedExportPackageAttempts(t *testing.T) 
 	if _, err := store.ActivateServiceMigration(ctx, "task-cancel-artifact"); err != nil {
 		t.Fatal(err)
 	}
-	claimed, claimedOK, err := store.ClaimServiceMigration(ctx, "task-cancel-artifact", ServiceMigrationExport, "worker-source")
+	claimed, claimedOK, err := claimServiceMigrationForTest(t, store, ctx, "task-cancel-artifact", ServiceMigrationExport, "worker-source")
 	if err != nil || !claimedOK {
 		t.Fatalf("claim export claimed=%v err=%v", claimedOK, err)
 	}

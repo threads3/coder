@@ -418,6 +418,15 @@ func TestInspectServiceMigrationPackageRejectsUnsafeAndUnknownEntries(t *testing
 	}
 }
 
+func mustMigrationRevision(t *testing.T, store *t3.ServiceStore, ctx context.Context, task string) int64 {
+	t.Helper()
+	migration, err := store.ServiceMigration(ctx, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return migration.Revision
+}
+
 func TestServiceMigrationExportImportCompletionRequiresClaimOwner(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "service.db")
@@ -436,7 +445,7 @@ func TestServiceMigrationExportImportCompletionRequiresClaimOwner(t *testing.T) 
 	if _, err := store.ActivateServiceMigration(ctx, "task-owner"); err != nil {
 		t.Fatal(err)
 	}
-	if _, claimed, err := store.ClaimServiceMigration(ctx, "task-owner", t3.ServiceMigrationExport, "worker-a"); err != nil || !claimed {
+	if _, claimed, err := store.ClaimServiceMigration(ctx, "task-owner", t3.ServiceMigrationExport, "worker-a", mustMigrationRevision(t, store, ctx, "task-owner")); err != nil || !claimed {
 		t.Fatalf("claim export claimed=%v err=%v", claimed, err)
 	}
 	if _, err := store.CompleteServiceMigrationExport(ctx, "task-owner", "worker-b", "artifact", "checkpoint"); !errors.Is(err, t3.ErrServiceMigrationConflict) {
@@ -445,7 +454,7 @@ func TestServiceMigrationExportImportCompletionRequiresClaimOwner(t *testing.T) 
 	if _, err := store.CompleteServiceMigrationExport(ctx, "task-owner", "worker-a", "artifact", "checkpoint"); err != nil {
 		t.Fatalf("owning worker complete export: %v", err)
 	}
-	if _, claimed, err := store.ClaimServiceMigration(ctx, "task-owner", t3.ServiceMigrationExported, "worker-a"); err != nil || !claimed {
+	if _, claimed, err := store.ClaimServiceMigration(ctx, "task-owner", t3.ServiceMigrationExported, "worker-a", mustMigrationRevision(t, store, ctx, "task-owner")); err != nil || !claimed {
 		t.Fatalf("claim import claimed=%v err=%v", claimed, err)
 	}
 	if err := store.RenewServiceMigrationClaim(ctx, "task-owner", "worker-a", t3.ServiceMigrationImporting); err != nil {

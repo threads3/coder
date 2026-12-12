@@ -502,8 +502,8 @@ func (s *Service) WorkerID() string {
 	return s.workerID
 }
 
-func (s *Service) ClaimServiceMigration(ctx context.Context, task, state, worker string) (ServiceMigration, bool, error) {
-	return s.store.ClaimServiceMigration(ctx, task, state, worker)
+func (s *Service) ClaimServiceMigration(ctx context.Context, task, state, worker string, expectedRevision int64) (ServiceMigration, bool, error) {
+	return s.store.ClaimServiceMigration(ctx, task, state, worker, expectedRevision)
 }
 
 func (s *Service) RenewServiceMigrationClaim(ctx context.Context, task, worker, state string) error {
