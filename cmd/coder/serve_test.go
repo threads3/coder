@@ -1882,6 +1882,21 @@ func TestWriteServiceIssueArtifactsAfterCancellation(t *testing.T) {
 	if raw, err := os.ReadFile(filepath.Join(taskDir, "artifact-errors.jsonl")); err == nil && len(raw) != 0 {
 		t.Fatalf("artifact errors after cancellation: %s", raw)
 	}
+
+	// A fork is the task's active continuation, not an unrelated REST thread.
+	// Evidence from that fork must still refresh the same issue artifacts while
+	// arbitrary operator-created threads remain excluded by the check above.
+	if err := os.Remove(filepath.Join(taskDir, "evidence.json")); err != nil {
+		t.Fatal(err)
+	}
+	w.Thread = t3.ServiceThreadID(w.ID) + "-fork"
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	writeServiceIssueArtifacts(cancelled, state, w.ID, w.Thread, t3.Result{}, "")
+	if _, err := os.Stat(filepath.Join(taskDir, "evidence.json")); err != nil {
+		t.Fatalf("forked run evidence: %v", err)
+	}
 }
 
 func TestServiceConsoleAndTaskAPIs(t *testing.T) {

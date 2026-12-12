@@ -808,13 +808,6 @@ type serviceArtifactError struct {
 // failures are appended to a local diagnostic file instead of rewriting the
 // run outcome or causing a replay loop.
 func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, result t3.Result, expectedStoreFingerprint string) {
-	if thread != t3.ServiceThreadID(id) {
-		// Workspace agents can also serve operator-created REST threads. Those
-		// threads are not the issue's canonical execution history, so merging
-		// their commands would misrepresent unrelated work as verification for
-		// the issue patch.
-		return
-	}
 	// Operators cancel runs precisely when they still need a trustworthy local
 	// review artifact. Artifact generation therefore gets a bounded
 	// cancellation-independent context; without it the first Git metadata read
@@ -824,6 +817,15 @@ func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, r
 	w, err := workspace.Open(artifactCtx, state, id)
 	if err != nil {
 		recordServiceArtifactError(state, id, "open", err)
+		return
+	}
+	if thread != t3.ServiceThreadID(id) && thread != w.Thread {
+		// Workspace agents can also serve operator-created REST threads. Those
+		// threads are not the issue's canonical execution history, so merging
+		// their commands would misrepresent unrelated work as verification for
+		// the issue patch. The active workspace thread is different: `/fork`
+		// deliberately moves the task conversation there, and later approved or
+		// revised execution is still evidence for the same issue.
 		return
 	}
 	if w.IssueURL == "" {
