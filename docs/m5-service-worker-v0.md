@@ -137,6 +137,8 @@ local/operator/<task-id>
 
 这使 CLI 创建的 thread 与 REST 认证命名空间一致。新任务还把 durable agent identity 写成任务 ID；否则 CLI 线程会记录泛化的 `coder` agent，service 无法安全判断它属于哪个 workspace。service 的 token 具有本地 operator 的 admin scope；多租户隔离不是 v0 能力。
 
+共享 SQL service store 的交互式 `/fork` 也留在同一命名空间：用户提供的裸 fork 名会映射为 `local/operator/<task-id>/fork/<name>`，无参数 `/fork` 会在同一位置生成随机 fork ID；显式提供已经合法的服务命名空间 ID 则保持原样。legacy JSONL 会话不改变 x/code 的精确 fork 语义。fork 会复制已提交对话 entry，因此 issue evidence 的 cursor 合并按 immutable entry ID 排除已在父线程审查过的副本；只有 fork 点之后的新执行才能把测试输出计为新证据，避免旧 pass 掩盖 fork 后同命令失败。
+
 REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 coder 的 `ThreadMetadata` 钩子写入 agent 对应 workspace 的绝对 `workdir`。空 thread ID 会在钩子中 fail-closed，因为 workspace 绑定必须稳定可审计。
 
 ## Workspace 执行互斥
