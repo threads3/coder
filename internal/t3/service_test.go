@@ -785,7 +785,19 @@ func TestRestoreCheckpointScansPausedServiceThreads(t *testing.T) {
 	restoreCfg := cfg
 	restoreCfg.SessionStorePath = ""
 	serviceStorePath := cfg.SessionStorePath
-	_, err = RestoreCheckpoint(t.Context(), restoreCfg, ServiceThreadID("task-service"), checkpoint, serviceStorePath)
+	serviceStore, closer, err := openSQLThreadStore(serviceStorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	// Network service backends cannot be represented as a SQLite path. Passing
+	// a missing SQLite compatibility path plus the caller-owned store mirrors
+	// restoreTaskCheckpointWithArtifactHistory: before the Store source existed,
+	// the empty/missing path view was all restore inspected and this pending
+	// service-only approval was invisible.
+	missingSQLite := filepath.Join(t.TempDir(), "missing-service.db")
+	_, err = RestoreCheckpoint(t.Context(), restoreCfg, ServiceThreadID("task-service"), checkpoint,
+		RestoreStoreSource{Path: missingSQLite}, RestoreStoreSource{Store: serviceStore})
 	if err == nil || !strings.Contains(err.Error(), "waiting for an answer") {
 		t.Fatalf("restore error = %v", err)
 	}

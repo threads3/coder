@@ -341,6 +341,15 @@ func openSQLThreadStoreConfig(ctx context.Context, cfg ServiceStoreConfig, sqlit
 	return threads, backend.closer, nil
 }
 
+// OpenServiceThreadStore opens only the thread-log half of an explicitly
+// loaded service-store configuration. It is exported for destructive safety
+// preflights such as restore, which must scan the current network service
+// database without creating queue rows or placement identity as a side effect.
+// The caller owns the returned closer.
+func OpenServiceThreadStore(ctx context.Context, cfg ServiceStoreConfig, sqlitePath string) (log.Store, io.Closer, error) {
+	return openSQLThreadStoreConfig(ctx, cfg, sqlitePath)
+}
+
 // openSQLThreadStore opens only the SQLite thread-log half of the service
 // database. It remains the fast path for tests and for the historical default
 // configuration, whose path is the only backend-specific value legacy task

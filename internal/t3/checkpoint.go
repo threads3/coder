@@ -58,17 +58,29 @@ func CreateCheckpoint(ctx context.Context, dir string) (string, error) {
 	return cp.ID, nil
 }
 
+// RestoreStoreSource is one additional durable thread backend included in a
+// destructive restore preflight. Path is the historical SQLite spelling and is
+// opened/closed by RestoreCheckpoint; Store is an already-open caller-owned
+// network SQL backend. Store sources are treated as shared service databases
+// and are scanned for every thread whose workdir metadata matches the checkout.
+type RestoreStoreSource struct {
+	Path  string
+	Store log.Store
+}
+
 // RestoreCheckpoint rolls back a task checkout only after inspecting every
 // durable thread backend that could still explain writes to that checkout.
-// additionalStorePaths exists for pre-service task records: their original CLI
+// additionalStores exist for pre-service task records: their original CLI
 // history lives in the legacy per-project JSONL store, while any later service
 // conversation for the same workspace lives in the shared SQL database. The
-// CLI and console pass the service database path explicitly so this function
-// does not have to infer product state-directory layout from Config. Missing
-// additional databases are skipped because their absence proves no service
-// thread exists; present but unreadable/corrupt databases fail closed.
-func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, additionalStorePaths ...string) (CheckpointRestore, error) {
-	return RestoreCheckpointWithHook(ctx, cfg, thread, id, nil, additionalStorePaths...)
+// CLI and console pass the service database explicitly so this function does
+// not have to infer product state-directory layout from Config. Missing SQLite
+// files are skipped because their absence proves no service thread exists;
+// present but unreadable/corrupt databases fail closed. Network stores are
+// supplied already open so backend configuration and credentials remain owned
+// by the product layer.
+func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, additionalStores ...RestoreStoreSource) (CheckpointRestore, error) {
+	return RestoreCheckpointWithHook(ctx, cfg, thread, id, nil, additionalStores...)
 }
 
 // RestoreCheckpointWithHook is RestoreCheckpoint plus one product audit seam.
@@ -78,7 +90,7 @@ func RestoreCheckpoint(ctx context.Context, cfg Config, thread, id string, addit
 // checkpoint that might later fail to be created. A hook error aborts before
 // mutation; the already-created safety checkpoint is still returned so the
 // caller can audit the precise pre-restore state.
-func RestoreCheckpointWithHook(ctx context.Context, cfg Config, thread, id string, beforeUndo func(context.Context, string) error, additionalStorePaths ...string) (CheckpointRestore, error) {
+func RestoreCheckpointWithHook(ctx context.Context, cfg Config, thread, id string, beforeUndo func(context.Context, string) error, additionalStores ...RestoreStoreSource) (CheckpointRestore, error) {
 	// Validate the target before creating the mandatory safety backup. An
 	// operator typo or corrupt task record must not add a new checkpoint ref and
 	// then fail only inside UndoCheckpoint.
@@ -123,7 +135,15 @@ func RestoreCheckpointWithHook(ctx context.Context, cfg Config, thread, id strin
 		close  func() error
 	}
 	views := []storeView{{store: env.Store, shared: store != nil}}
-	for _, path := range additionalStorePaths {
+	for _, source := range additionalStores {
+		if source.Store != nil {
+			if source.Path != "" {
+				return CheckpointRestore{}, errors.New("restore store source path and object are mutually exclusive")
+			}
+			views = append(views, storeView{store: source.Store, shared: true})
+			continue
+		}
+		path := source.Path
 		if path == "" {
 			continue
 		}
