@@ -3,6 +3,7 @@ package t3
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -146,5 +147,21 @@ func TestServiceProvisionBlocksPlacementDecommission(t *testing.T) {
 	}
 	if err := service.DecommissionServicePlacement(ctx, "coder-exec-retire"); err != nil {
 		t.Fatalf("decommission after cancellation: %v", err)
+	}
+}
+
+// TestServiceProvisionPromptBoundMatchesIssueIntake reproduces the oversized
+// real intake case: GitHub issue bodies plus the product's instructions can be
+// much larger than a small hand-written prompt. The provisioning row must keep
+// a deterministic bound for SQL/memory safety, but that bound has to match the
+// supported issue-intake product surface instead of rejecting ordinary long
+// issues before the prompt ever reaches durable queue input.
+func TestServiceProvisionPromptBoundMatchesIssueIntake(t *testing.T) {
+	spec := testProvisionSpec()
+	// Non-ASCII text is intentional: the limit is byte-based durable storage,
+	// not a character count that would look larger in an ASCII-only test.
+	spec.Prompt = strings.Repeat("边界", 40_000)
+	if err := validateServiceProvisionSpec(spec); err != nil {
+		t.Fatalf("realistic long issue prompt rejected: %v", err)
 	}
 }

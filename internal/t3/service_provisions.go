@@ -41,7 +41,7 @@ var (
 )
 
 const (
-	serviceProvisionMaxSpecBytes  = 64 * 1024
+	serviceProvisionMaxSpecBytes  = 384 * 1024
 	serviceProvisionMaxErrorBytes = 4096
 	serviceProvisionMaxFieldBytes = 4096
 	// Claim renewal uses the same operational cadence as migration package
@@ -98,8 +98,8 @@ func serviceProvisionDDL(d log.SQLDialect) string {
 	key, specType, opts := "TEXT", "TEXT", ""
 	if d == log.MySQL {
 		key, opts = "VARCHAR(191)", " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"
-		// MySQL TEXT is one byte smaller than the 64 KiB portable spec bound;
-		// MEDIUMTEXT keeps validation rather than the database as the boundary.
+		// MySQL TEXT is far smaller than the portable multi-hundred-KiB spec
+		// bound; MEDIUMTEXT keeps validation rather than the database as the boundary.
 		specType = "MEDIUMTEXT"
 	}
 	return `CREATE TABLE IF NOT EXISTS coder_service_provisions (
@@ -187,7 +187,7 @@ func validateServiceProvisionSpec(spec ServiceProvisionSpec) error {
 	if err := validateServiceProvisionText("source", spec.Source, serviceProvisionMaxFieldBytes, true); err != nil {
 		return err
 	}
-	if err := validateServiceProvisionText("prompt", spec.Prompt, 32*1024, true); err != nil {
+	if err := validateServiceProvisionText("prompt", spec.Prompt, 256*1024, true); err != nil {
 		return err
 	}
 	// Model and approval mode are part of the exact launch snapshot. Missing
