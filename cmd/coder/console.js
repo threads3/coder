@@ -2123,6 +2123,8 @@ function resetOperationalReadModels() {
   state.workerFetchError = '';
   state.workerNotice = '';
   state.decommissionedPlacements = [];
+  state.provisions = [];
+  state.provisionFetchError = '';
   state.statuses.clear();
   state.runs.clear();
   state.transcripts.clear();
@@ -2136,6 +2138,7 @@ function resetOperationalReadModels() {
   state.selectedDetail = null;
   $('workerNotice').textContent = defaultWorkerNotice;
   renderWorkers();
+  renderProvisions();
   renderTasks([]);
   renderDetail();
 }
