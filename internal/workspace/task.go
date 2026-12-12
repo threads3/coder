@@ -46,6 +46,169 @@ func TaskDir(state, id string) (string, error) {
 	return taskPath(state, id)
 }
 
+// CanonicalStateDir returns one caller-supplied worker state root after the
+// same symlink resolution used for task paths. It is intentionally separate
+// from StateDir, which discovers the default state home; provisioning cache
+// siblings must validate the explicit root they were given rather than
+// rediscovering process-global configuration.
+func CanonicalStateDir(state string) (string, error) {
+	return resolvePath(state)
+}
+
+// ProvisionSourceRepositoryPath returns the worker-managed clone repository
+// for one remote-intake task. The layout is owned here rather than in the
+// provisioning command because workspace cleanup must later prove that a
+// repository being deleted is exactly this provision-owned cache and not an
+// operator checkout that merely happens to be nearby.
+func ProvisionSourceRepositoryPath(state, id string) (string, error) {
+	task, err := taskPath(state, id)
+	if err != nil {
+		return "", err
+	}
+	stateRoot := filepath.Dir(filepath.Dir(task))
+	return filepath.Join(stateRoot, "provision-sources", id, "repository"), nil
+}
+
+// provisionSourceCacheForRepository recognizes any repository whose exact
+// layout is provision-sources/<owner>/repository under this worker state. The
+// current task is deliberately not part of recognition: shared cleanup must
+// also understand a cache created for another task, because coder workspaces
+// can legally share one parent repository through linked worktrees.
+func provisionSourceCacheForRepository(state, repository string) (owner, cacheRoot, cacheRepository string, owned bool, err error) {
+	stateRoot, err := resolvePath(state)
+	if err != nil {
+		return "", "", "", false, err
+	}
+	repository, err = resolvePath(repository)
+	if err != nil {
+		return "", "", "", false, err
+	}
+	sourcesRoot := filepath.Join(stateRoot, "provision-sources")
+	rel, err := filepath.Rel(sourcesRoot, repository)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", "", "", false, nil
+	}
+	owner, leaf, ok := strings.Cut(rel, string(os.PathSeparator))
+	if !ok || leaf != "repository" || strings.Contains(leaf, string(os.PathSeparator)) {
+		return "", "", "", false, nil
+	}
+	if _, err := taskPath(state, owner); err != nil {
+		return "", "", "", false, nil
+	}
+	return owner, filepath.Join(sourcesRoot, owner), repository, true, nil
+}
+
+// lockProvisionSourceCache serializes preparation and cleanup for tasks that
+// share one provision-owned parent repository. The owner task lock cannot
+// express this relationship: a second task has its own ID, while the object at
+// risk is the shared cache. The cache lock is held across Git worktree
+// registration/removal and the sharing scan, so cleanup cannot delete metadata
+// between observing "no users" and a concurrent task adding itself as a user.
+func lockProvisionSourceCache(ctx context.Context, state, repository string) (func() error, bool, error) {
+	owner, _, _, owned, err := provisionSourceCacheForRepository(state, repository)
+	if err != nil {
+		return nil, false, err
+	}
+	if !owned {
+		return nil, false, nil
+	}
+	// Task IDs contain a hyphen, while cache lock keys deliberately stay in the
+	// narrower portable alphanumeric alphabet. The numeric suffix is already
+	// unique; the lowercase source prefix merely avoids collisions with digest-
+	// shaped mirror cache keys sharing the same lock namespace.
+	key := "source" + strings.TrimPrefix(owner, "task-")
+	unlock, err := LockProvisioningCache(ctx, state, key)
+	if err != nil {
+		return nil, false, err
+	}
+	return unlock, true, nil
+}
+
+// provisionSourceCacheInUse is the fail-closed sharing check before cache
+// deletion. Linked worktree registration catches non-coder Git users of the
+// repository, while workspace records catch in-place tasks whose checkout is
+// the repository root itself and therefore do not add a second worktree entry.
+// Corrupt inventory records are treated as possible sharing evidence: preserving
+// a cache is a bounded disk leak, while deleting shared metadata is data loss.
+func provisionSourceCacheInUse(ctx context.Context, state, currentTask, repository string) (bool, error) {
+	repository, err := resolvePath(repository)
+	if err != nil {
+		return false, err
+	}
+	list, err := git(ctx, repository, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return false, fmt.Errorf("inspect provision source worktree registrations: %w", err)
+	}
+	for item := range strings.SplitSeq(list, "\x00") {
+		entry, ok := strings.CutPrefix(item, "worktree ")
+		if !ok {
+			continue
+		}
+		entry, err = resolvePath(entry)
+		if err != nil {
+			return false, err
+		}
+		if entry != repository {
+			return true, nil
+		}
+	}
+	tasks, warnings := ListPartial(state)
+	if len(warnings) != 0 {
+		return true, nil
+	}
+	for _, item := range tasks {
+		if item.ID == currentTask {
+			continue
+		}
+		if item.Repository == repository {
+			return true, nil
+		}
+		resolved, err := resolvePath(item.Repository)
+		if err == nil && resolved == repository {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// cleanupProvisionSourceCache removes a per-task clone cache only when no
+// workspace or registered Git worktree still depends on it. Ownership usually
+// belongs to the task being cleaned, but shared-repository recovery is
+// deliberately possible: when the original owner's record has already been
+// removed, cleanup of the last dependent task may collect the cache. Unknown
+// or corrupt sharing evidence preserves the cache because a bounded disk leak
+// is recoverable while deleting shared Git metadata is not.
+func cleanupProvisionSourceCache(ctx context.Context, state, id, repository string) error {
+	_, cacheRoot, _, owned, err := provisionSourceCacheForRepository(state, repository)
+	if err != nil {
+		return err
+	}
+	if !owned {
+		return nil
+	}
+	inUse, err := provisionSourceCacheInUse(ctx, state, id, repository)
+	if err != nil {
+		return err
+	}
+	if inUse {
+		return nil
+	}
+	for current := cacheRoot; ; current = filepath.Dir(current) {
+		info, statErr := os.Lstat(current)
+		if statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("provision source cache path %q must not relocate through a symlink", current)
+		}
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
+		parent := filepath.Dir(current)
+		if parent == current || filepath.Base(current) == "provision-sources" {
+			break
+		}
+	}
+	return os.RemoveAll(cacheRoot)
+}
+
 func record(state, id string) (Workspace, error) {
 	task, err := taskPath(state, id)
 	if err != nil {
@@ -233,6 +396,25 @@ func LockProvisioning(ctx context.Context, state, id string) (func() error, erro
 	return lockWithID(ctx, state, id, "provision-"+id)
 }
 
+// LockProvisioningCache serializes use and garbage collection of one worker-
+// local provisioning cache object that is shared across task IDs (currently a
+// clone mirror keyed by exact source URL). The key must already be a bounded
+// alphanumeric digest supplied by the provisioning implementation; accepting
+// raw URLs here would either violate the portable log-ID alphabet or disclose
+// source path spellings in the lock directory. Like other task locks this is a
+// crash-released local filesystem mutex, not the SQL ownership authority.
+func LockProvisioningCache(ctx context.Context, state, key string) (func() error, error) {
+	if len(key) == 0 || len(key) > 128 || strings.ContainsFunc(key, func(r rune) bool {
+		return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z')
+	}) {
+		return nil, fmt.Errorf("invalid provisioning cache lock key %q", key)
+	}
+	if _, err := resolvePath(filepath.Join(state, "tasks")); err != nil {
+		return nil, err
+	}
+	return lockWithID(ctx, state, "task-provisioning-cache", "provision-cache-"+key)
+}
+
 func lockWithID(ctx context.Context, state, taskID, lockID string) (func() error, error) {
 	tasks, err := resolvePath(filepath.Join(state, "tasks"))
 	if err != nil {
@@ -276,6 +458,18 @@ func CleanupWithHook(ctx context.Context, state, id string, retire func(context.
 	if err != nil {
 		return err
 	}
+	// Serialize the whole cleanliness validation/removal/cache-deletion sequence
+	// with any concurrent preparation that uses the same provision-owned parent
+	// repository. Acquiring before the first mutation is important: contention
+	// must fail closed while the worktree is still intact, not after removal has
+	// already made cleanup non-atomic.
+	cacheUnlock, cacheLocked, err := lockProvisionSourceCache(ctx, state, w.Repository)
+	if err != nil {
+		return fmt.Errorf("lock shared provision source cache before cleanup: %w", err)
+	}
+	if cacheLocked {
+		defer func() { _ = cacheUnlock() }()
+	}
 	if !w.InPlace {
 		dirty, err := git(ctx, w.Path, "status", "--porcelain=v1", "--untracked-files=all", "--ignored", "--ignore-submodules=none")
 		if err != nil {
@@ -293,8 +487,40 @@ func CleanupWithHook(ctx context.Context, state, id string, retire func(context.
 				return err
 			}
 		}
+		// A stash makes both porcelain status and HEAD look clean even though the
+		// operator deliberately preserved work in repository refs. For ordinary
+		// repositories that ref survives cleanup because only the linked worktree
+		// is removed. A provision-owned source cache is different: successful
+		// cleanup deletes the repository itself, so the same validation would
+		// silently destroy the stash. Check this before the first destructive
+		// filesystem operation; the exact ownership test must match the later
+		// cache deletion rule rather than merely guessing from the task ID.
+		cacheRepository, err := ProvisionSourceRepositoryPath(state, id)
+		if err != nil {
+			return err
+		}
+		if w.Repository == cacheRepository {
+			stashRefs, err := git(ctx, w.Repository, "for-each-ref", "--format=%(refname)", "refs/stash")
+			if err != nil {
+				return fmt.Errorf("inspect provision source stash refs: %w", err)
+			}
+			if strings.TrimSpace(stashRefs) != "" {
+				return errors.New("task repository contains stashed changes; restore or drop them before cleanup")
+			}
+		}
 		if _, err := git(ctx, w.Repository, "worktree", "remove", "--", w.Path); err != nil {
 			return err
+		}
+		// Clone-backed remote intake keeps its parent repository inside worker
+		// state solely so the task worktree has Git metadata. Once Git has
+		// removed that worktree registration and checkout, retaining the clone is
+		// pure disk pressure rather than recovery evidence. Delete it before the
+		// workspace record disappears. File deletion and record removal cannot be
+		// one atomic operation, so a failure here remains operator-visible through
+		// the surviving record even though the checkout removal itself cannot be
+		// rolled back.
+		if err := cleanupProvisionSourceCache(ctx, state, id, w.Repository); err != nil {
+			return fmt.Errorf("remove provision source cache: %w", err)
 		}
 	} else if retire != nil {
 		if err := retire(ctx); err != nil {

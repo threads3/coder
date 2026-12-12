@@ -177,6 +177,18 @@ func PrepareWithID(ctx context.Context, dir, state string, inPlace bool, id stri
 	if err != nil {
 		return Workspace{}, err
 	}
+	// A provision clone can be the parent repository for more than one linked
+	// workspace. Serialize registration with cleanup of that cache before any
+	// Git mutation; otherwise cleanup could scan an apparently unused cache and
+	// delete it while this preparation is between worktree registration and
+	// workspace.json publication.
+	cacheUnlock, cacheLocked, err := lockProvisionSourceCache(ctx, state, root)
+	if err != nil {
+		return Workspace{}, fmt.Errorf("lock shared provision source cache: %w", err)
+	}
+	if cacheLocked {
+		defer func() { _ = cacheUnlock() }()
+	}
 	base, err := git(ctx, root, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return Workspace{}, fmt.Errorf("resolve starting commit: %w", err)
@@ -371,6 +383,45 @@ func CloneRepository(ctx context.Context, source, dest string) error {
 	return err
 }
 
+// CloneMirrorRepository creates a bare mirror of source at dest. Provisioning
+// uses mirrors only as worker-local object caches; the mirror is never the
+// task checkout and its refs are not routing or audit evidence. Keeping this
+// as a fixed-argv helper preserves the same no-shell/no-hooks execution rule
+// as ordinary clones while letting callers reuse one large upstream object
+// store across multiple remote-intake tasks.
+func CloneMirrorRepository(ctx context.Context, source, dest string) error {
+	_, err := git(ctx, "", "clone", "--mirror", "--", source, dest)
+	return err
+}
+
+// FetchMirrorRepository refreshes an existing bare mirror from its origin.
+// The caller is responsible for cache locking and for deciding whether stale
+// mirror contents are acceptable; this helper intentionally fails rather than
+// silently converting an unreachable upstream into a successful reuse.
+func FetchMirrorRepository(ctx context.Context, mirror string) error {
+	_, err := git(ctx, mirror, "fetch", "--prune", "origin")
+	return err
+}
+
+// IsBareGitRepository reports whether path is a structurally readable bare
+// repository. It is deliberately weaker than a full object-database fsck:
+// provisioning treats the mirror as an opportunistic cache, while the exact
+// object requirements are still proved by the subsequent task clone.
+func IsBareGitRepository(ctx context.Context, path string) bool {
+	bare, err := git(ctx, path, "rev-parse", "--is-bare-repository")
+	return err == nil && strings.TrimSpace(bare) == "true"
+}
+
+// CloneRepositoryWithReference clones source while using reference as an
+// object cache. `--dissociate` is mandatory rather than optional: after the
+// clone completes, the task repository must own copies of every object it can
+// reach so cache garbage collection or mirror corruption can never invalidate
+// a published checkout underneath durable execution evidence.
+func CloneRepositoryWithReference(ctx context.Context, source, reference, dest string) error {
+	_, err := git(ctx, "", "clone", "--reference", reference, "--dissociate", "--", source, dest)
+	return err
+}
+
 func git(ctx context.Context, dir string, args ...string) (string, error) {
 	out, err := runGit(ctx, dir, false, args...)
 	return strings.TrimSuffix(out, "\n"), err
@@ -390,6 +441,13 @@ func runGit(ctx context.Context, dir string, offline bool, args ...string) (stri
 func runGitEnv(ctx context.Context, dir string, offline bool, extraEnv []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=" + os.DevNull}, args...)...)
 	cmd.Dir = dir
+	// Git can spawn transport helpers such as ssh that inherit its output pipes.
+	// Killing the direct git process on cancellation does not always close those
+	// grandchildren immediately, and cmd.Output would otherwise wait for pipe EOF
+	// forever. A short WaitDelay keeps cancellation bounded without changing
+	// successful command semantics; Git operations here do not intentionally
+	// delegate output to long-lived helper processes.
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(entry string) bool {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {

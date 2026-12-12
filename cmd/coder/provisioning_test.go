@@ -222,6 +222,264 @@ func TestRemoteProvisionCloneEndToEnd(t *testing.T) {
 	}
 }
 
+// TestRemoteProvisionCloneMirrorReuseAndCleanup covers the operational cache
+// contract that makes repeated large-repository intake viable: exact-source
+// mirrors are shared across tasks, task clones dissociate before mirror garbage
+// collection, expired mirror removal cannot damage published checkouts, and
+// workspace cleanup removes the per-task clone cache only after Git worktree
+// removal succeeds.
+func TestRemoteProvisionCloneMirrorReuseAndCleanup(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	ctx := context.Background()
+	root := t.TempDir()
+	repo := provisionTestRepo(t, root, "shared-mirror-origin")
+	control, target, targetPlacement, targetState := provisionTestServices(t, root)
+	cloneURL := (&url.URL{Scheme: "file", Path: repo}).String()
+	provisionOne := func() workspace.Workspace {
+		t.Helper()
+		taskID, err := workspace.GenerateTaskID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := control.StartRemoteServiceProvision(ctx, taskID, targetPlacement, provisionTestSpec(t3.ServiceProvisionSourceClone, cloneURL)); err != nil {
+			t.Fatal(err)
+		}
+		if err := processServiceProvisions(ctx, targetState, target, ""); err != nil {
+			t.Fatal(err)
+		}
+		row, err := control.ServiceProvision(ctx, taskID)
+		if err != nil || row.State != t3.ServiceProvisionCompleted {
+			t.Fatalf("mirror provision %s = %+v, %v", taskID, row, err)
+		}
+		item, err := workspace.Open(ctx, targetState, taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+	first := provisionOne()
+	second := provisionOne()
+
+	mirror, err := provisionMirrorForSource(targetState, cloneURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !workspace.IsBareGitRepository(ctx, mirror.repository) {
+		t.Fatalf("expected exact-source mirror at %q", mirror.repository)
+	}
+	stored, err := os.ReadFile(mirror.sourceFile)
+	if err != nil || string(stored) != cloneURL {
+		t.Fatalf("mirror source marker = %q, %v", stored, err)
+	}
+	mirrorRoot := filepath.Dir(mirror.root)
+	entries, err := os.ReadDir(mirrorRoot)
+	if err != nil || len(entries) != 1 || entries[0].Name() != mirror.key {
+		t.Fatalf("mirror cache entries = %#v, %v; want exactly %s", entries, err, mirror.key)
+	}
+	// --dissociate is a safety invariant, not a performance detail: mirror GC
+	// may delete the cache while task workspaces remain active review evidence.
+	for _, item := range []workspace.Workspace{first, second} {
+		alternates := filepath.Join(item.Repository, ".git", "objects", "info", "alternates")
+		if _, err := os.Lstat(alternates); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("task clone %s retains mirror alternates dependency: %v", item.ID, err)
+		}
+	}
+
+	// Expire the shared mirror and run the same maintenance path used by worker
+	// scans. Deleting it must be independent of both task clones because their
+	// objects were copied during clone construction.
+	old := time.Now().Add(-(provisionMirrorRetention + time.Hour))
+	if err := os.Chtimes(mirror.usedFile, old, old); err != nil {
+		t.Fatal(err)
+	}
+	invalidMirror := filepath.Join(mirrorRoot, "foreign-cache-name")
+	if err := os.MkdirAll(invalidMirror, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupProvisionMirrors(ctx, targetState); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(invalidMirror); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("foreign mirror cache entry after cleanup: %v", err)
+	}
+	if _, err := os.Stat(mirror.root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expired mirror cache after cleanup: %v", err)
+	}
+	for _, item := range []workspace.Workspace{first, second} {
+		if _, err := workspace.Open(ctx, targetState, item.ID); err != nil {
+			t.Fatalf("mirror cleanup damaged task %s: %v", item.ID, err)
+		}
+		if content, err := os.ReadFile(filepath.Join(item.Path, "sample.txt")); err != nil || string(content) != "provisioned\n" {
+			t.Fatalf("task %s content after mirror cleanup = %q, %v", item.ID, content, err)
+		}
+	}
+
+	// Successful workspace cleanup owns the final per-task source lifecycle:
+	// once the worktree registration is gone, the provision clone cache is not
+	// audit evidence and must not leak one repository copy per completed task.
+	for _, item := range []workspace.Workspace{first, second} {
+		cacheRoot := filepath.Dir(item.Repository)
+		if err := workspace.Cleanup(ctx, targetState, item.ID); err != nil {
+			t.Fatalf("cleanup provisioned workspace %s: %v", item.ID, err)
+		}
+		if _, err := os.Stat(cacheRoot); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("provision source cache for %s after cleanup: %v", item.ID, err)
+		}
+	}
+}
+
+// TestProvisionCleanupPreservesStashedChanges reproduces the hidden data-loss
+// case in clean-worktree validation: git stash push makes the checkout clean
+// without making the operator's edit disposable. Because a provisioned cache
+// is also the repository that stores refs/stash, cleanup must fail before
+// worktree removal rather than deleting that repository as pure cache.
+func TestProvisionCleanupPreservesStashedChanges(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	ctx := context.Background()
+	root := t.TempDir()
+	repo := provisionTestRepo(t, root, "stash-cleanup-origin")
+	control, target, targetPlacement, targetState := provisionTestServices(t, root)
+	cloneURL := (&url.URL{Scheme: "file", Path: repo}).String()
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.StartRemoteServiceProvision(ctx, taskID, targetPlacement, provisionTestSpec(t3.ServiceProvisionSourceClone, cloneURL)); err != nil {
+		t.Fatal(err)
+	}
+	if err := processServiceProvisions(ctx, targetState, target, ""); err != nil {
+		t.Fatal(err)
+	}
+	item, err := workspace.Open(ctx, targetState, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(item.Path, "sample.txt"), []byte("operator stash\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, item.Path, "stash", "push", "-m", "operator work")
+	if err := workspace.Cleanup(ctx, targetState, taskID); err == nil {
+		t.Fatal("cleanup succeeded while provision repository held a stash")
+	}
+	if !workspace.IsGitWorktree(ctx, item.Path) {
+		t.Fatalf("stash-safe cleanup removed the worktree before failing")
+	}
+	if stash := migrationTestGit(t, item.Repository, "stash", "list"); !strings.Contains(stash, "operator work") {
+		t.Fatalf("operator stash missing after failed cleanup: %q", stash)
+	}
+}
+
+// TestProvisionCleanupPreservesSharedCloneRepository reproduces the shared-
+// metadata edge: a second task can legitimately use the first task's clone as
+// its parent repository. The first task's exact cache-ownership rule must not
+// turn cleanup into deletion of metadata still referenced by that second
+// worktree. Once both tasks are cleaned, the last cleanup should collect the
+// provision-owned cache rather than leaking it forever.
+func TestProvisionCleanupPreservesSharedCloneRepository(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	ctx := context.Background()
+	root := t.TempDir()
+	repo := provisionTestRepo(t, root, "shared-clone-cleanup-origin")
+	control, target, targetPlacement, targetState := provisionTestServices(t, root)
+	cloneURL := (&url.URL{Scheme: "file", Path: repo}).String()
+	firstID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.StartRemoteServiceProvision(ctx, firstID, targetPlacement, provisionTestSpec(t3.ServiceProvisionSourceClone, cloneURL)); err != nil {
+		t.Fatal(err)
+	}
+	if err := processServiceProvisions(ctx, targetState, target, ""); err != nil {
+		t.Fatal(err)
+	}
+	first, err := workspace.Open(ctx, targetState, firstID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := workspace.PrepareWithID(ctx, first.Repository, targetState, false, secondID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := workspace.Cleanup(ctx, targetState, firstID); err != nil {
+		t.Fatalf("cleanup first shared clone task: %v", err)
+	}
+	if _, err := workspace.Open(ctx, targetState, second.ID); err != nil {
+		t.Fatalf("first cleanup broke second shared clone task: %v", err)
+	}
+	if err := workspace.Cleanup(ctx, targetState, second.ID); err != nil {
+		t.Fatalf("cleanup final shared clone task: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(first.Repository)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("shared provision source cache after final cleanup: %v", err)
+	}
+}
+
+// TestProvisionMirrorExactSourceReset proves the digest directory is not by
+// itself proof of repository identity. A corrupted or foreign source marker
+// makes the cache invalid; provisioning must reset that provision-owned mirror
+// rather than borrowing objects across repository boundaries.
+func TestProvisionMirrorExactSourceReset(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	origin := provisionTestRepo(t, root, "exact-source-origin")
+	state := filepath.Join(root, "state")
+	cloneURL := (&url.URL{Scheme: "file", Path: origin}).String()
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := materializeProvisionClone(ctx, state, taskID, cloneURL); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := provisionMirrorForSource(state, cloneURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mirror.sourceFile, []byte("file:///foreign-repository"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secondID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := materializeProvisionClone(ctx, state, secondID, cloneURL); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := os.ReadFile(mirror.sourceFile)
+	if err != nil || string(stored) != cloneURL {
+		t.Fatalf("foreign mirror marker was not reset: %q, %v", stored, err)
+	}
+
+	// A symlinked marker is likewise invalid cache shape. Reuse must not follow
+	// it and write outside the worker state tree; the provision-owned mirror is
+	// reset instead, leaving the external target absent.
+	outside := filepath.Join(root, "outside-marker")
+	if err := os.Remove(mirror.sourceFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, mirror.sourceFile); err != nil {
+		t.Fatal(err)
+	}
+	thirdID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := materializeProvisionClone(ctx, state, thirdID, cloneURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(outside); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlinked mirror marker escaped worker state: %v", err)
+	}
+	stored, err = os.ReadFile(mirror.sourceFile)
+	if err != nil || string(stored) != cloneURL {
+		t.Fatalf("symlinked mirror marker was not reset: %q, %v", stored, err)
+	}
+}
+
 // TestRemoteProvisionExplicitRetry covers operator recovery after a failed
 // materialization. The failed row is durable evidence, explicit retry returns
 // it to pending, and the worker can then create the same preallocated task ID
@@ -621,6 +879,72 @@ func TestProvisionCloneCancellationDoesNotDeleteCache(t *testing.T) {
 	}
 	if !workspace.IsGitWorktree(ctx, cache) {
 		t.Fatalf("cancellation destroyed provision clone cache at %q", cache)
+	}
+}
+
+// TestProvisionCloneCancellationSkipsFallbackReset reproduces the retry-erasure
+// race at the exact destructive boundary: the initial cache reset has finished
+// and the mirror clone is stalled when cancellation arrives. A retry may then
+// populate the same provision-owned directory as soon as the outer worker lock
+// is released, so post-cancellation fallback must not remove that directory
+// merely to try a direct clone.
+func TestProvisionCloneCancellationSkipsFallbackReset(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloneURL := "ssh://git@" + listener.Addr().String() + "/owner/repo.git"
+	clonePath, err := provisionClonePath(state, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := materializeProvisionClone(ctx, state, taskID, cloneURL)
+		done <- err
+	}()
+	var conn net.Conn
+	select {
+	case conn = <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stalled clone did not connect")
+	}
+	defer conn.Close()
+	// Connection acceptance proves the initial pre-clone reset has already run.
+	// The marker stands in for retry output that can appear immediately after
+	// the outer provisioning lock is released; it is deliberately inside the
+	// provision-owned cache because that is exactly the directory fallback reset
+	// used to remove after cancellation.
+	marker := filepath.Join(filepath.Dir(clonePath), "retry-marker")
+	if err := os.WriteFile(marker, []byte("retry"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("cancelled mirror clone unexpectedly succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled clone materialization did not finish")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("cancelled fallback reset removed retry marker: %v", err)
 	}
 }
 
