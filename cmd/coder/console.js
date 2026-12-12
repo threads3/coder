@@ -3,6 +3,11 @@
 const state = {
   token: sessionStorage.getItem('coder-console-token') || '',
   tasks: [],
+  workers: [],
+  workerDiagnostics: '',
+  workerRemoteSyncError: '',
+  workerFetchError: '',
+  workerNotice: '',
   statuses: new Map(),
   runs: new Map(),
   transcripts: new Map(),
@@ -37,6 +42,11 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+// The worker notice is static explanatory copy until authenticated discovery
+// replaces it. Keep the initial value so clearing the operator token can
+// remove every piece of authenticated operational data without depending on
+// another successful read from the service.
+const defaultWorkerNotice = $('workerNotice').textContent;
 
 function loopbackHost() {
   const h = location.hostname;
@@ -107,8 +117,19 @@ async function refreshTasks() {
   if (!state.token || state.refreshing) return;
   state.refreshing = true;
   try {
+    // Worker discovery and task metadata are independent read models. A worker
+    // endpoint failure must not hide the existing task list because discovery
+    // is operational evidence rather than execution authority.
+    const workersPromise = api('/coder/v1/workers').catch((err) => ({ workers: [], fetch_error: err.message }));
     const data = await api('/coder/v1/tasks');
+    const workers = await workersPromise;
     state.tasks = data.tasks || [];
+    state.workers = workers.workers || [];
+    state.workerDiagnostics = workers.heartbeat_error || '';
+    state.workerRemoteSyncError = workers.remote_sync_error || '';
+    state.workerFetchError = workers.fetch_error || '';
+    state.workerNotice = workers.remote_execution_notice || '';
+    renderWorkers();
     renderTasks(data.warnings || []);
     await Promise.all(state.tasks.filter((task) => task.thread_id).map(refreshThreadStatus));
     renderTasks(data.warnings || []);
@@ -118,6 +139,59 @@ async function refreshTasks() {
     setMessage(err.message);
   } finally {
     state.refreshing = false;
+  }
+}
+
+function heartbeatAgeText(seconds) {
+  if (seconds < 2) return 'just now';
+  if (seconds < 90) return seconds + 's ago';
+  return Math.floor(seconds / 60) + 'm ago';
+}
+
+function renderWorkers() {
+  const rows = $('workerRows');
+  rows.textContent = '';
+  const diagnostics = $('workerDiagnostics');
+  const diagnosticParts = [];
+  if (state.workerFetchError) diagnosticParts.push('worker directory refresh failed: ' + state.workerFetchError);
+  if (state.workerDiagnostics) diagnosticParts.push('local worker heartbeat: ' + state.workerDiagnostics);
+  if (state.workerRemoteSyncError) diagnosticParts.push('remote assignment sync: ' + state.workerRemoteSyncError);
+  diagnostics.textContent = diagnosticParts.join('\n');
+  diagnostics.style.color = diagnosticParts.length ? '#92400e' : '';
+  if (state.workerNotice) $('workerNotice').textContent = state.workerNotice;
+  if (!state.workers.length) {
+    const tr = el('tr');
+    const td = el('td', 'empty', 'No worker heartbeats retained. Independent workers may not be running yet.');
+    td.colSpan = 5;
+    tr.appendChild(td);
+    rows.appendChild(tr);
+    return;
+  }
+  for (const worker of state.workers) {
+    const tr = el('tr');
+    const id = el('td');
+    id.appendChild(el('div', 'key', worker.id || '(missing worker id)'));
+
+    const stateCell = el('td');
+    stateCell.appendChild(statusBadge(worker.stale ? 'stale' : 'live'));
+    if (worker.stale) stateCell.appendChild(el('div', 'muted small', 'stale is not proof of shutdown'));
+
+    const domains = el('td');
+    const placements = Array.isArray(worker.placements) ? worker.placements : [];
+    domains.appendChild(el('div', 'key', placements.length ? placements.join('\n') : '(none advertised)'));
+
+    const capabilities = el('td');
+    const agents = Array.isArray(worker.agents) ? worker.agents : [];
+    capabilities.appendChild(el('div', '', agents.length + ' workspace agent' + (agents.length === 1 ? '' : 's')));
+    if (agents.length) {
+      const names = agents.slice(0, 4).map((agent) => agent.name).join(', ');
+      capabilities.appendChild(el('div', 'muted small', names + (agents.length > 4 ? ' …' : '')));
+    }
+
+    const heartbeat = el('td', '', heartbeatAgeText(worker.age_seconds || 0));
+    heartbeat.appendChild(el('div', 'muted small', worker.heartbeat_at || ''));
+    tr.append(id, stateCell, domains, capabilities, heartbeat);
+    rows.appendChild(tr);
   }
 }
 
@@ -148,7 +222,7 @@ function renderTasks(warnings) {
     });
     id.appendChild(open);
     id.appendChild(el('div', 'key', task.task_id));
-    id.appendChild(el('div', 'muted', task.in_place ? 'in-place' : 'worktree'));
+    id.appendChild(el('div', 'muted', task.remote ? 'remote worker' : (task.in_place ? 'in-place' : 'worktree')));
 
     const status = el('td');
     const thread = state.statuses.get(task.task_id);
@@ -158,9 +232,11 @@ function renderTasks(warnings) {
 
     const issue = el('td');
     issue.appendChild(el('div', '', taskLabel(task)));
-    issue.appendChild(el('div', 'muted', (task.model || 'default model') + ' · ' + (task.approval_mode || 'default mode')));
+    issue.appendChild(el('div', 'muted', task.remote ? 'remote assignment' : ((task.model || 'default model') + ' · ' + (task.approval_mode || 'default mode'))));
 
-    const registered = el('td', '', task.registered ? 'yes' : 'no');
+    let registrationText = task.registered ? 'local' : 'no';
+    if (task.remote) registrationText = (task.remote_registered ? 'remote' : 'remote pending') + (task.remote_stale ? ' · stale' : '');
+    const registered = el('td', '', registrationText);
     tr.append(id, status, issue, registered);
     rows.appendChild(tr);
   }
@@ -777,7 +853,16 @@ function renderDetail() {
   metaRow(dl, 'issue', detail.issue_url);
   metaRow(dl, 'published', detail.published_url);
   metaRow(dl, 'checkpoint', detail.checkpoint_id);
-  metaRow(dl, 'registered', detail.registered ? 'yes' : 'no');
+  metaRow(dl, 'registered', detail.registered ? 'local' : (detail.remote_registered ? 'remote' : 'no'));
+  if (detail.remote) {
+    metaRow(dl, 'remote placement', detail.remote_placement);
+    metaRow(dl, 'remote workers', (detail.remote_workers || []).join(', '));
+    metaRow(dl, 'heartbeat', detail.remote_stale ? 'stale' : 'live');
+  }
+  if (detail.remote_limitation) metaRow(dl, 'remote limitation', detail.remote_limitation);
+  for (const id of ['loadPatchButton', 'loadPatchMetaButton', 'loadEvidenceButton']) {
+    $(id).disabled = !!detail.remote;
+  }
 
   renderTranscript(state.transcripts.get(detail.task_id));
   renderRuns(state.runs.get(detail.task_id) || { items: [] });
@@ -1648,16 +1733,17 @@ function updateRestoreControls() {
   const button = $('restoreButton');
   const hint = $('restoreHint');
   if (!button || !hint) return;
-  const available = !!(detail.task_id && detail.checkpoint_id && !detail.in_place);
+  const available = !!(detail.task_id && detail.checkpoint_id && !detail.in_place && !detail.remote);
   button.disabled = !available || state.restoringCheckpoint;
   // Audit-entry recovery buttons are rendered independently of the primary
   // restore button, so update them here as well. This prevents a second
   // rollback from being submitted while the first one is still inside the
   // server's workspace-lock critical section.
   document.querySelectorAll('.restore-safety-button').forEach((recover) => {
-    recover.disabled = !detail.task_id || detail.in_place || !detail.checkpoint_id || state.restoringCheckpoint;
+    recover.disabled = !detail.task_id || detail.remote || detail.in_place || !detail.checkpoint_id || state.restoringCheckpoint;
   });
   if (!detail.task_id) hint.textContent = '';
+  else if (detail.remote) hint.textContent = 'Restore is disabled because checkout files remain on the remote worker.';
   else if (detail.in_place) hint.textContent = 'Restore is disabled for in-place tasks.';
   else if (!detail.checkpoint_id) hint.textContent = 'This task has no recorded checkpoint.';
   else if (state.restoringCheckpoint) hint.textContent = 'Restoring checkpoint…';
@@ -1773,8 +1859,36 @@ async function submitRevision(event) {
   }
 }
 
-function saveToken() {
+function resetOperationalReadModels() {
   abortTranscriptStream();
+  state.tasks = [];
+  state.workers = [];
+  state.workerDiagnostics = '';
+  state.workerRemoteSyncError = '';
+  state.workerFetchError = '';
+  state.workerNotice = '';
+  state.statuses.clear();
+  state.runs.clear();
+  state.transcripts.clear();
+  state.cancelingRuns.clear();
+  state.pendingRenderKey = '';
+  state.approvalDrafts.clear();
+  state.reconcileDrafts.clear();
+  state.openArtifact = '';
+  state.openArtifactTask = '';
+  state.selected = '';
+  state.selectedDetail = null;
+  $('workerNotice').textContent = defaultWorkerNotice;
+  renderWorkers();
+  renderTasks([]);
+  renderDetail();
+}
+
+function saveToken() {
+  // Rotating credentials is a trust boundary even before the next authenticated
+  // read finishes. Remove the previous token's task/worker projections first so
+  // a slow or failed refresh cannot present them under the new credential.
+  resetOperationalReadModels();
   state.token = $('tokenInput').value.trim();
   if (state.token) sessionStorage.setItem('coder-console-token', state.token);
   else sessionStorage.removeItem('coder-console-token');
@@ -1783,20 +1897,9 @@ function saveToken() {
 }
 
 function clearToken() {
-  abortTranscriptStream();
   state.token = '';
   sessionStorage.removeItem('coder-console-token');
-  state.tasks = [];
-  state.statuses.clear();
-  state.runs.clear();
-  state.transcripts.clear();
-  state.cancelingRuns.clear();
-  state.pendingRenderKey = '';
-  state.approvalDrafts.clear();
-  state.selected = '';
-  state.selectedDetail = null;
-  renderTasks([]);
-  renderDetail();
+  resetOperationalReadModels();
   setMessage('token cleared', false);
 }
 

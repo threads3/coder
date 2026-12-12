@@ -340,3 +340,13 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .evidence-command.pending { border-left: 4px solid #d97706; }
 .evidence-list { margin: .3rem 0 .5rem; padding-left: 1.25rem; }
 .evidence-list.bad { color: #991b1b; font-weight: 700; }
+
+#workerDiagnostics { color: #92400e; font-size: .84rem; margin-bottom: .35rem; white-space: pre-wrap; }
+#workerPoolCard .key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: .74rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.badge.live { background: #dcfce7; color: #166534; }
+.badge.stale { background: #fef3c7; color: #92400e; }

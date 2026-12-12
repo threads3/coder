@@ -483,6 +483,9 @@ func (s *session) Close() error {
 func (s *session) interactiveConfig(thread string) tui.Config {
 	return tui.Config{
 		Agent: s.a, Workdir: s.a.Env.Workdir, Thread: thread, Model: s.model, ApprovalMode: s.mode,
+		ForkThreadID: func(thread, requested string) string {
+			return serviceForkThreadID(s.cfg, thread, requested)
+		},
 		SetModel: s.rebuild,
 		SetApprovalMode: func(mode code.ApprovalMode) (*code.Agent, error) {
 			mode, err := code.ParseApprovalMode(string(mode))

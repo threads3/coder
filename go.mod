@@ -6,9 +6,9 @@ require (
 	charm.land/bubbletea/v2 v2.2.0
 	github.com/go-sql-driver/mysql v1.10.1
 	github.com/jackc/pgx/v5 v5.9.2
-	github.com/threads3/threads3 v0.4.1-0.20261212024013-52d7e76c957a
-	github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212024013-52d7e76c957a
-	github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212024013-52d7e76c957a
+	github.com/threads3/threads3 v0.4.1-0.20261212065752-91bb868817d3
+	github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212065752-91bb868817d3
+	github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212065752-91bb868817d3
 	mvdan.cc/sh/v3 v3.14.1
 )
 
@@ -47,7 +47,7 @@ require (
 	github.com/muesli/cancelreader v0.2.2 // indirect
 	github.com/rivo/uniseg v0.4.8-0.20261110175422-3a370411ca06 // indirect
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2 // indirect
-	github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261212024013-52d7e76c957a
+	github.com/threads3/threads3/integrations/store/sqlite v0.4.1-0.20261212065752-91bb868817d3
 	github.com/xo/terminfo v1.0.0 // indirect
 	github.com/yuin/goldmark v1.8.7 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect

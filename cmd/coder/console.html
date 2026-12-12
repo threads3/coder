@@ -54,6 +54,16 @@
     <pre id="intakeResult" class="output hidden"></pre>
   </section>
 
+  <section class="card" id="workerPoolCard">
+    <h2>Worker pool</h2>
+    <p class="muted small" id="workerNotice">Operational worker discovery and explicit placement-bound remote assignment across the shared service store. Rows support control of pre-existing scanned remote workspaces; they are not proof of liveness, remote intake support, artifact transport, checkout restore, or a security boundary.</p>
+    <div id="workerDiagnostics"></div>
+    <table>
+      <thead><tr><th>Worker</th><th>State</th><th>Execution domains</th><th>Workspace capabilities</th><th>Heartbeat</th></tr></thead>
+      <tbody id="workerRows"></tbody>
+    </table>
+  </section>
+
   <main class="layout">
     <section class="card tasks-card">
       <h2>Tasks</h2>

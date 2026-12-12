@@ -3,6 +3,7 @@ package t3
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -286,6 +287,43 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 				t.Fatalf("network queue task %+v", got)
 			}
 			if err := lease.Done(ctx); err != nil {
+				t.Fatal(err)
+			}
+			// Worker discovery is the cross-machine piece layered on the shared
+			// backend, so smoke it here too rather than only in SQLite unit tests.
+			// The small metadata object must round-trip byte-exactly; it is how
+			// coder carries canonical thread identity without teaching x/serve
+			// product semantics.
+			heartbeatQueue := store.Queue.(interface {
+				HeartbeatWorker(context.Context, string, serve.SQLWorkerHeartbeat) error
+				ListWorkers(context.Context) ([]serve.SQLWorkerDirectoryEntry, error)
+				RemoveWorker(context.Context, string) error
+			})
+			metadata := json.RawMessage(`{"thread":"` + thread + `"}`)
+			if err := heartbeatQueue.HeartbeatWorker(ctx, "worker-network-smoke", serve.SQLWorkerHeartbeat{
+				Placements: []string{store.placementKey},
+				Agents:     []serve.SQLWorkerAgent{{Name: "task-smoke", Placement: store.placementKey, Metadata: metadata}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			workers, err := heartbeatQueue.ListWorkers(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen := false
+			for _, worker := range workers {
+				if worker.ID != "worker-network-smoke" {
+					continue
+				}
+				seen = true
+				if len(worker.Agents) != 1 || string(worker.Agents[0].Metadata) != string(metadata) {
+					t.Fatalf("network worker heartbeat %+v", worker)
+				}
+			}
+			if !seen {
+				t.Fatalf("network worker heartbeat missing: %+v", workers)
+			}
+			if err := heartbeatQueue.RemoveWorker(ctx, "worker-network-smoke"); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -1309,5 +1347,455 @@ func TestControlPlaneDirectExecutionClassification(t *testing.T) {
 				t.Fatalf("request body changed from %q to %q", test.body, restored)
 			}
 		})
+	}
+}
+
+func TestServiceWorkerDirectoryLifecycle(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{
+		Store:                   store,
+		Workers:                 1,
+		Token:                   "worker-directory-test",
+		WorkerHeartbeatInterval: 10 * time.Millisecond,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = service.Close()
+		}
+	}()
+
+	waitForEntry := func(match func(ServiceWorkerDirectoryEntry) bool) ServiceWorkerDirectoryEntry {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			entries, err := service.WorkerDirectory(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if match(entry) {
+					return entry
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		entries, _ := service.WorkerDirectory(t.Context())
+		t.Fatalf("worker directory entry did not appear: %+v", entries)
+		return ServiceWorkerDirectoryEntry{}
+	}
+
+	initial := waitForEntry(func(entry ServiceWorkerDirectoryEntry) bool { return len(entry.Agents) == 0 })
+	if !strings.HasPrefix(initial.ID, "worker-") || len(initial.Placements) != 1 || initial.Placements[0] == "" {
+		t.Fatalf("initial worker heartbeat %+v", initial)
+	}
+	if age := time.Since(initial.HeartbeatAt); age < 0 || age > 5*time.Second {
+		t.Fatalf("worker heartbeat age %s for %+v", age, initial)
+	}
+
+	lock := func(context.Context) (func() error, error) {
+		return func() error { return nil }, nil
+	}
+	if err := service.RegisterWorkspace(ServiceWorkspace{
+		Name:   "task-remote",
+		Config: Config{Workdir: t.TempDir()},
+		Lock:   lock,
+		Metadata: map[string]string{
+			ServiceWorkspaceMetadataThread:     ServiceThreadID("task-remote"),
+			ServiceWorkspaceMetadataRepository: "/remote/repo",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Remote admission entries are control-plane routing metadata only. The
+	// local worker heartbeat must not claim that it can construct them.
+	if err := service.registry.RegisterRemote(serve.AgentInfo{Name: "task-elsewhere", Placement: "coder-exec-elsewhere"}); err != nil {
+		t.Fatal(err)
+	}
+	registered := waitForEntry(func(entry ServiceWorkerDirectoryEntry) bool {
+		for _, agent := range entry.Agents {
+			if agent.Name == "task-remote" {
+				return true
+			}
+		}
+		return false
+	})
+	if len(registered.Agents) != 1 || registered.Agents[0].Placement != initial.Placements[0] {
+		t.Fatalf("registered worker capabilities %+v", registered)
+	}
+	var advertised map[string]string
+	if err := json.Unmarshal(registered.Agents[0].Metadata, &advertised); err != nil {
+		t.Fatalf("worker metadata is not JSON: %v", err)
+	}
+	if advertised[ServiceWorkspaceMetadataThread] != ServiceThreadID("task-remote") || advertised[ServiceWorkspaceMetadataRepository] != "/remote/repo" {
+		t.Fatalf("worker metadata %+v", advertised)
+	}
+	if errText, errAt := service.WorkerHeartbeatError(); errText != "" || !errAt.IsZero() {
+		t.Fatalf("worker heartbeat error %q at %s", errText, errAt)
+	}
+	workerID := registered.ID
+	if err := service.Close(); err != nil {
+		t.Fatalf("close service with worker unregister: %v", err)
+	}
+	closed = true
+
+	// A control-plane-only reader must still be able to inspect the shared
+	// directory, and graceful worker shutdown must have removed its row rather
+	// than leaving a false live executor advertisement behind.
+	readerStore, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := NewService(ServiceConfig{Store: readerStore, DisableWorkers: true, Token: "worker-directory-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	entries, err := reader.WorkerDirectory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.ID == workerID {
+			t.Fatalf("gracefully closed worker remained registered: %+v", entries)
+		}
+	}
+}
+
+func TestServiceRemoteWorkspaceDiscoveryAndAdmission(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{
+		Store:                   store,
+		DisableWorkers:          true,
+		Token:                   "remote-discovery-test",
+		WorkerHeartbeatInterval: 10 * time.Millisecond,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	queue, ok := store.Queue.(interface {
+		HeartbeatWorker(context.Context, string, serve.SQLWorkerHeartbeat) error
+	})
+	if !ok {
+		t.Fatal("service store queue does not expose worker heartbeats")
+	}
+	metadata := json.RawMessage(`{"thread":"` + ServiceThreadID("task-remote") + `","repository":"/remote/repo"}`)
+	if err := queue.HeartbeatWorker(t.Context(), "worker-remote", serve.SQLWorkerHeartbeat{
+		Placements: []string{"coder-exec-remote-domain"},
+		Agents: []serve.SQLWorkerAgent{{
+			Name: "task-remote", Placement: "coder-exec-remote-domain", Metadata: metadata,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	discovery, err := service.DiscoverRemoteWorkspaces(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(discovery.Warnings) != 0 || len(discovery.Workspaces) != 1 {
+		t.Fatalf("remote discovery %+v", discovery)
+	}
+	remote := discovery.Workspaces[0]
+	if remote.Name != "task-remote" || remote.Placement != "coder-exec-remote-domain" || len(remote.Workers) != 1 || remote.Workers[0] != "worker-remote" {
+		t.Fatalf("remote workspace %+v", remote)
+	}
+	if remote.Metadata[ServiceWorkspaceMetadataThread] != ServiceThreadID("task-remote") || remote.Metadata[ServiceWorkspaceMetadataRepository] != "/remote/repo" {
+		t.Fatalf("remote metadata %+v", remote.Metadata)
+	}
+	if service.WorkspaceRegistered("task-remote") {
+		t.Fatal("remote capability was misreported as locally constructible")
+	}
+	if !service.RemoteWorkspaceRegistered("task-remote") {
+		t.Fatal("remote capability was not imported for admission")
+	}
+
+	runID, err := service.EnqueuePrompt(t.Context(), "task-remote", ServiceThreadID("task-remote"), "continue remotely")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The control plane's own SQLQueue correctly cannot dequeue the foreign
+	// placement because its worker filter is local even though workers are
+	// disabled. Inspect the durable side table directly instead: admission must
+	// have pinned the remote equality token there for the owning worker domain.
+	db, err := sql.Open("sqlite", "file:"+ServiceStorePath(state)+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var placement, agentName string
+	if err := db.QueryRowContext(t.Context(), `SELECT serve_queue.agent, serve_queue_placement.placement FROM serve_queue JOIN serve_queue_placement ON serve_queue.scope=serve_queue_placement.scope AND serve_queue.id=serve_queue_placement.id WHERE serve_queue.scope=? AND serve_queue.id=?`, serviceSQLScope, runID).Scan(&agentName, &placement); err != nil {
+		t.Fatal(err)
+	}
+	if agentName != "task-remote" || placement != "coder-exec-remote-domain" {
+		t.Fatalf("remote admission side table agent=%q placement=%q, want run %q", agentName, placement, runID)
+	}
+}
+
+func TestServiceRemoteWorkspaceRejectsPlacementConflict(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "remote-conflict-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	queue := store.Queue.(interface {
+		HeartbeatWorker(context.Context, string, serve.SQLWorkerHeartbeat) error
+	})
+	// Registration is optimistic because directory rows can be observed
+	// incrementally. First admit the sole visible placement, then introduce the
+	// contradictory row: synchronization must revoke the earlier admission
+	// instead of letting observation order become a routing decision.
+	if err := queue.HeartbeatWorker(t.Context(), "worker-0", serve.SQLWorkerHeartbeat{
+		Placements: []string{"coder-exec-a"},
+		Agents:     []serve.SQLWorkerAgent{{Name: "task-conflict", Placement: "coder-exec-a"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !service.RemoteWorkspaceRegistered("task-conflict") {
+		t.Fatal("single-placement remote workspace was not initially admitted")
+	}
+	if err := queue.HeartbeatWorker(t.Context(), "worker-1", serve.SQLWorkerHeartbeat{
+		Placements: []string{"coder-exec-b"},
+		Agents:     []serve.SQLWorkerAgent{{Name: "task-conflict", Placement: "coder-exec-b"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	discovery, err := service.DiscoverRemoteWorkspaces(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(discovery.Workspaces) != 0 || len(discovery.Conflicts) != 1 || len(discovery.Warnings) == 0 {
+		t.Fatalf("conflicting discovery %+v", discovery)
+	}
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if service.RemoteWorkspaceRegistered("task-conflict") {
+		t.Fatal("conflicting remote workspace was admitted")
+	}
+}
+
+func TestServiceRemoteWorkspaceRejectsBorrowedThreadMetadata(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "remote-thread-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	queue := store.Queue.(interface {
+		HeartbeatWorker(context.Context, string, serve.SQLWorkerHeartbeat) error
+	})
+	metadata := json.RawMessage(`{"thread":"` + ServiceThreadID("task-other") + `"}`)
+	if err := queue.HeartbeatWorker(t.Context(), "worker-borrowed", serve.SQLWorkerHeartbeat{
+		Placements: []string{"coder-exec-remote"},
+		Agents:     []serve.SQLWorkerAgent{{Name: "task-borrowed", Placement: "coder-exec-remote", Metadata: metadata}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	discovery, err := service.DiscoverRemoteWorkspaces(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(discovery.Workspaces) != 0 || len(discovery.Warnings) == 0 {
+		t.Fatalf("borrowed-thread discovery %+v", discovery)
+	}
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if service.RemoteWorkspaceRegistered("task-borrowed") {
+		t.Fatal("borrowed thread metadata was admitted for assignment")
+	}
+}
+
+func TestServiceRemoteWorkspacePlacementChangeRequiresMigration(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "remote-migration-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	queue := store.Queue.(interface {
+		HeartbeatWorker(context.Context, string, serve.SQLWorkerHeartbeat) error
+	})
+	heartbeat := func(placement string) {
+		t.Helper()
+		if err := queue.HeartbeatWorker(t.Context(), "worker-moving", serve.SQLWorkerHeartbeat{
+			Placements: []string{placement},
+			Agents:     []serve.SQLWorkerAgent{{Name: "task-moving", Placement: placement}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heartbeat("coder-exec-before")
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !service.RemoteWorkspaceRegistered("task-moving") {
+		t.Fatal("initial remote workspace was not admitted")
+	}
+	heartbeat("coder-exec-after")
+	err = service.SyncRemoteWorkspaces(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "without explicit migration") {
+		t.Fatalf("placement migration sync error %v", err)
+	}
+	if service.RemoteWorkspaceRegistered("task-moving") {
+		t.Fatal("placement migration silently retargeted remote admission")
+	}
+}
+
+func TestServiceRemoteWorkspacePlacementMigrationStaysRevoked(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "remote-migration-tombstone-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	queue := store.Queue.(interface {
+		HeartbeatWorker(context.Context, string, serve.SQLWorkerHeartbeat) error
+	})
+	heartbeat := func(placement string) {
+		t.Helper()
+		if err := queue.HeartbeatWorker(t.Context(), "worker-moving", serve.SQLWorkerHeartbeat{
+			Placements: []string{placement},
+			Agents:     []serve.SQLWorkerAgent{{Name: "task-moving", Placement: placement}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heartbeat("coder-exec-before")
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	heartbeat("coder-exec-after")
+	if err := service.SyncRemoteWorkspaces(t.Context()); err == nil {
+		t.Fatal("first unauthorized placement migration was accepted")
+	}
+	// The revocation must not become a one-sync amnesia window: seeing the same
+	// replacement placement again is still migration evidence, not a fresh
+	// assignment trusted merely because the original registry entry was removed.
+	if err := service.SyncRemoteWorkspaces(t.Context()); err == nil {
+		t.Fatal("replacement placement was silently accepted on the next sync")
+	}
+	if service.RemoteWorkspaceRegistered("task-moving") {
+		t.Fatal("replacement placement was admitted after migration revocation")
+	}
+}
+
+func TestReadServiceTranscriptSkipsEvidenceCopiedIntoFork(t *testing.T) {
+	store := log.NewMemory()
+	root := "local/operator/task-fork-evidence"
+	message := func(id, command, output string) []log.Entry {
+		use := schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{{
+			Type: schema.BlockToolUse, ToolCallID: id, ToolName: "bash", Input: json.RawMessage(`{"command":` + strconv.Quote(command) + `}`),
+		}}}
+		result := schema.Message{Role: schema.RoleUser, Content: []schema.Block{{
+			Type: schema.BlockToolResult, ToolCallID: id, Content: []schema.Block{{Type: schema.BlockText, Text: output}},
+		}}}
+		useEntry, err := log.Message.New(use)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resultEntry, err := log.Message.New(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []log.Entry{useEntry, resultEntry}
+	}
+	appendEntries := func(thread string, entries ...log.Entry) {
+		t.Helper()
+		h, err := store.Open(t.Context(), thread, log.ReadWrite)
+		if errors.Is(err, log.ErrNotFound) {
+			h, err = store.Create(t.Context(), log.Header{ID: thread})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Append(t.Context(), entries...); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	appendEntries(root, message("run-tests", "go test ./...", "copied pass")...)
+	first, err := ReadServiceTranscript(t.Context(), store, root, nil)
+	if err != nil || len(first.Calls) != 1 {
+		t.Fatalf("initial transcript %#v err=%v", first.Calls, err)
+	}
+	src, err := store.Open(t.Context(), root, log.ReadOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forkHandle, err := log.Fork(t.Context(), store, src, "", log.Header{ID: root + "/fork/review"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := src.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := forkHandle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	appendEntries(root+"/fork/review", message("run-tests", "go test ./...", "failed rerun")...)
+
+	second, err := ReadServiceTranscript(t.Context(), store, root+"/fork/review", first.Cursors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Calls) != 1 || second.Calls[0].OutputText != "failed rerun" {
+		t.Fatalf("copied fork evidence contaminated transcript %#v", second.Calls)
+	}
+}
+
+func TestServiceForkThreadIDMapping(t *testing.T) {
+	shared := Config{AgentName: "task-fork", SessionStorePath: "coder.db"}
+	if got := serviceForkThreadID(Config{}, "task-fork", "bare"); got != "bare" {
+		t.Fatalf("legacy fork mapping changed exact framework ID: %q", got)
+	}
+	if got := serviceForkThreadID(shared, ServiceThreadID("task-fork"), "bare"); got != ServiceThreadID("task-fork")+"/fork/bare" {
+		t.Fatalf("bare service fork mapped to %q", got)
+	}
+	explicit := ServiceThreadID("other-task") + "/custom"
+	if got := serviceForkThreadID(shared, ServiceThreadID("task-fork"), explicit); got != explicit {
+		t.Fatalf("explicit service fork rewritten to %q", got)
+	}
+	generated := serviceForkThreadID(shared, ServiceThreadID("task-fork")+"/fork/one", "")
+	if !strings.HasPrefix(generated, ServiceThreadID("task-fork")+"/fork/fork-") || len(generated) <= len(ServiceThreadID("task-fork")+"/fork/fork-") {
+		t.Fatalf("plain fork did not generate a nested random service ID: %q", generated)
 	}
 }

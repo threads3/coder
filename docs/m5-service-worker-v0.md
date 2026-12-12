@@ -1,4 +1,4 @@
-# M5：单宿主 service/worker v0 边界
+# M5：service/worker v0 边界
 
 ## 目标
 
@@ -10,7 +10,7 @@
 - 新增 `coder worker`，不开放 HTTP 控制面，只在同一共享 SQL queue 上运行 worker，并周期性扫描任务记录注册 workspace agent；同一宿主机可运行多个独立 worker 进程组成小型 worker 池，也可以承接 `--workers 0` 控制面提交的 durable queue work。
 - 新启动任务记录在共享 SQLite thread store 中；`coder resume`、`coder task revise` 和 service worker 可以使用同一份会话日志。
 - service 默认使用同一个 SQLite 数据库中的 durable SQL queue；也可通过受保护的 `service-store.json` 选择 PostgreSQL 或 MySQL 共享 SQL 后端。worker 崩溃后未确认的队列项可以重新租用，线程写所有权由 SQL lease 跨进程保护。队列 admission 会为每个 workspace agent 写入 opaque execution-domain placement key（稳定本地 placement host 派生），worker 的 SQL dequeue 只可见匹配 key 或 legacy 无 placement 的工作。coder worker 通过扫描同一 operator inventory 获得能力，而不是按单个 workspace 分配；因此正确的异构边界是本地执行域。每个域只使用一个 key，scan/intake 新增 workspace 不增加 filter cardinality，也就不会让新 intake 与已有 queued work 竞争有界的 placement slot。
-- 每个任务 workspace 作为一个 service agent 暴露，agent 名为任务 ID。
+- 每个任务 workspace 作为一个 service agent 暴露，agent 名为任务 ID。执行型 service/`coder worker` 会通过共享 SQL worker directory 周期发布随机 process-instance worker ID、execution-domain placements、可构造 agent 和小型非 secret metadata（包括 canonical thread、仓库/路径和 issue 显示字段）。纯控制面不伪造本地执行能力；它把这些心跳合并为远程 workspace discovery，并用 threads3 的显式 remote registration 做 placement-bound admission。对于远程机器上已经存在并被该机器 worker 扫描到的任务，控制台可以列出任务并共享控制 transcript、审批、取消和 revision；真实 checkout mutation 仍只发生在拥有该 workspace 的远程 worker 上。
 - service 创建 thread 时通过 `ThreadMetadata` 写入精确 `workdir`；`x/code` 对共享 store 中缺少 workspace 绑定的 thread fail-closed。
 - 每次 invocation、streaming、resume 或 reconcile 都持有对应 workspace 的 coder 锁，避免 service 与 CLI 同时修改同一 checkout；steering 只写 durable 会话 inbox，不直接接触 checkout。
 - 服务要求本地 operator bearer token；token 只写入 `operator-token` 文件，不打印到终端。
@@ -23,7 +23,8 @@
 v0 仍不是完整托管 worker 池：
 
 - 不自动轮询或接收 GitHub issue；intake 必须是一次显式 authenticated API 调用。控制台也只能使用这组 API 和 x/serve REST/SSE，不能绕过 durable log。
-- 执行仍只支持单宿主 inventory/loopback。PostgreSQL/MySQL backend 只证明共享 SQL 存储和队列可以在网络数据库上运行；`coder worker` 的“池”仍是扫描同一本地任务 inventory 的多进程扩展，不是多机放置。另一台机器上的 worker 会有不同 execution-domain placement key，也没有本地 workspace 构造能力；跨机 worker 调度、远程 workspace 注册/分配、TLS/OIDC、多租户 quota 和远程 sandbox 仍是后续切片，因此网络 backend 不代表远程执行能力。
+- 跨机能力只覆盖“远程机器上预先存在、且被远程 `coder worker` 扫描注册”的 workspace。共享 PostgreSQL/MySQL 让控制面可以发现这些能力、把 revision/审批/取消放入带远程 placement 的 durable queue，并读取同一份 thread log；它不自动克隆仓库、不传输 workspace 文件、不传输 patch/evidence artifact，也不能在控制面执行 checkpoint restore。控制台会明确禁用远程 artifact/restore 操作。
+- worker heartbeat 是 operational discovery，不是 liveness lease、安全边界或长期迁移注册表。崩溃 worker 的 row 可有界保留以便区分优雅退出和失联；控制面导入的 remote registration 是进程内 admission cache，worker 长时间离线且 heartbeat 被 retention 清理后，重启的控制面可能需要 worker 重新上报才能再次发现该任务。跨机迁移、退役、远程 intake/clone、artifact transport、TLS/OIDC、多租户 quota 和远程 sandbox 仍是后续切片。
 - 服务启动后创建的**已有任务之外的旧 JSONL 会话不会迁移**。`workspace.json` 空 `session_backend` 表示 legacy per-project JSONL；新任务写入 `session_backend: shared-sql`。legacy workspace 仍可被 service 用于新 thread，但旧 thread 不会出现在 SQL store 中。
 - service 控制面的动态扫描仍是显式 API 操作；service 本身不做后台 watcher。独立 `coder worker` 为了发现并执行新 intake 的队列项，会按 `--scan-interval` 在本地任务记录上周期性扫描，但扫描只注册 agent，不会自行创建输入或绕过 queue admission。
 - `coder serve` 不替换人工发布/审批边界；REST approve/reconcile 只是同一 durable approval/audit 机制的服务入口，控制台不会替 operator 推断 outcome-unknown verdict。
@@ -59,9 +60,11 @@ v0 仍不是完整托管 worker 池：
 所选数据库同时保存：
 
 - `log.NewSQL` 的 durable thread log；
-- `serve.NewSQLQueue` 的 run queue、共享 run rows 和 queue placement side table。
+- `serve.NewSQLQueue` 的 run queue、共享 run rows、queue placement side table 和 worker directory rows。
 
 同目录的 `placement-host-id` 是稳定随机本地执行域身份（0600，不是凭据）：service 与 worker 用它派生 opaque execution-domain placement key。创建时先完整写入并同步临时文件，再用不覆盖现有文件的 hard link 原子发布最终路径，避免并发/崩溃暴露空身份；文件损坏会让服务启动 fail-closed，因为静默换身份会把已排队工作 stranded 在旧 key 下。
+
+执行型进程默认每 2 秒替换自己的 worker heartbeat snapshot， graceful close 再 best-effort 删除该行。一个 heartbeat 包含 worker 级 placement filter、当前 registry 中真实可构造的 agent，以及每个 agent 的小型字符串 metadata；显式 remote admission entry 会被故意过滤，避免控制面把“可路由到别处”误报成“本地可执行”。metadata 是共享 SQL 中的明文操作数据，只允许 canonical thread、仓库/路径和 issue 显示字段这类非 secret 事实，不能放 token、DSN 或大内容。多个同 placement worker 可合法服务同一 agent；不同 placement 同时声称同一远程 agent 会被视为冲突并拒绝新 assignment，而不是任选一个执行域。已导入 assignment 后续发现 placement 变化也按未授权迁移处理并关闭新输入 admission；当前没有隐式迁移权限，必须等待后续显式迁移/退役工具。
 
 该路径故意位于 threads3 `sessions` 子树内。`x/code` 已对整个 sessions 子树做 shell 读拒绝；把数据库放到 config 目录其他位置会让离线 shell 的宽宿主读视图看到 transcript/审批内容。
 
@@ -106,18 +109,19 @@ scan/intake 两个写端点和控制台读端点都与 `/v1` 使用同一个 ope
 
 新增产品 API：
 
-- `GET /coder/v1/tasks`：列出 durable task record、注册状态和扫描警告；不为列表强行验证每个 live Git checkout，避免一个坏 worktree 隐藏其他任务。
-- `GET /coder/v1/tasks/{id}`：返回单个任务元数据和 patch/evidence/artifact-error 摘要。
+- `GET /coder/v1/tasks`：列出 durable task record、注册状态和扫描警告；不为列表强行验证每个 live Git checkout，避免一个坏 worktree 隐藏其他任务。共享 worker directory 中可安全 assignment 的远程 workspace 也会以 `remote` 投影合并列出，包含 placement、advertising workers、heartbeat staleness 和 remote registration 状态；同一 ID 的本地记录优先，冲突/缺 placement/metadata 异常以 warning 显示。
+- `GET /coder/v1/workers`：列出 worker heartbeat、placement、agent capability/metadata、heartbeat age/stale 显示、本地 heartbeat 发布错误和远程 assignment sync 错误。响应明确说明远程控制边界；staleness 只是控制台显示启发式，执行安全仍来自 SQL queue lease、placement equality 和 workspace lock。
+- `GET /coder/v1/tasks/{id}`：返回单个任务元数据和 patch/evidence/artifact-error 摘要。远程任务返回同一 thread/display 元数据，但明确标注 `remote_limitation`：checkout 文件、patch/evidence artifact 和 checkpoint restore 不在控制面可用。
 - `GET /coder/v1/tasks/{id}/artifacts/{patch.diff,patch.json,evidence.json}`：只暴露三个明确 review artifact，不是通用文件 API。控制台把 `patch.diff` 渲染为按文件分组的彩色 unified diff，把 `evidence.json` 渲染为计数、exact successful command、pending/failed command 和 claims 的结构化审查视图；渲染只使用 `textContent`/DOM 文本节点，patch metadata 和解析失败内容仍显示 inert raw fallback，evidence 的原始 JSON 也保留在折叠区，浏览器视图不替代完整 artifact。
 - `GET /coder/v1/tasks/{id}/restore-artifacts/{index}/{before|after}/{name}`：只暴露 restore audit 明确索引的历史 artifact。服务端重新读取审计、校验固定 artifact key 和条目 metadata，并在发送前重新计算 byte count/SHA-256；digest 不匹配会拒绝渲染，避免本地损坏被误认为 rollback 时保存的证据。
-- `POST /coder/v1/tasks/{id}/revise`：在线程处于 input boundary 时，把显式 operator revision prompt 包装后放入 durable queue；非 ready、未注册或空 prompt 会被明确拒绝。
+- `POST /coder/v1/tasks/{id}/revise`：在线程处于 input boundary 时，把显式 operator revision prompt 包装后放入 durable queue；非 ready、未注册或空 prompt 会被明确拒绝。远程任务不要求本地 checkout 存在，但要求 heartbeat metadata 带 canonical service thread、远程 agent 已作为 placement-bound remote registration 导入，并同样通过 input-boundary 检查；queue row 在 admission 时固定远程 placement，因此只能由对应 execution-domain 的 worker 执行。
 - `POST /coder/v1/tasks/{id}/restore`：把非 in-place 任务 worktree 回滚到 operator 显式提交的有效 checkpoint。初始任务 checkpoint 和后续 restore 前生成的 safety checkpoint 都是合法目标；目标必须存在于此 worktree 的 per-worktree checkpoint namespace，不存在或格式错误会在创建任何新 backup 前拒绝；服务端先通过 agent 级 operational run projection 拒绝 queued/running/未知状态工作，再获取同一 workspace 执行锁并复查；rollback 前还会用 threads3 的只读进程租约投影拒绝仍可能写入 checkout 的 managed background bash 进程；真正覆盖文件前必须成功创建当前 worktree 的 safety checkpoint，创建失败则 restore fail-closed。完成后任务目录追加 `restore-history.jsonl`，记录目标 checkpoint、pre-restore safety checkpoint、状态和 artifact 警告；CLI 可用 `coder task restore <task-id> [checkpoint]` 显式恢复有效 safety checkpoint；审计用于发现，不是恢复权限门槛；控制台详情页展示同一审计历史，并允许把每条记录中的精确 safety checkpoint 作为显式目标反向恢复。对 M5 之前留下的 legacy 任务记录，restore 会同时检查原 JSONL 线程日志和服务共享 SQL 日志，避免只看见空 JSONL 而漏掉服务侧暂停审批或 outcome-unknown effect。rollback 接受后使用取消独立上下文，并由 service shutdown 门禁等待已接受的 rollback 完成，避免浏览器断线、HTTP graceful shutdown 超时或进程退出把文件恢复截成半截；不施加任意秒级超时，因为大 worktree 可能合法超过它；`patch.diff` 会在同一把锁内刷新为 rollback 后的当前 diff，`evidence.json` 仍保留撤销前真实执行的历史证据。
 
 restore 还保留任务目录内的 artifact 历史：safety checkpoint 创建后、Undo 覆盖任何文件前，服务端/CLI 会先刷新当前 patch artifact，再把精确的 `patch.diff`、`patch.json` 和可选 `evidence.json` 复制到 `restore-artifacts/<safety-checkpoint>/before/`；成功 rollback 后刷新当前 patch，并复制到同一命名空间的 `after/`。如果 rollback 前 patch 提取失败，旧的 mutable patch 文件不会被误标成“before”快照，因为它可能描述更早状态；`evidence.json` 仍是历史执行审计，可以独立保留。审计条目的 `artifacts` 映射记录每个快照的 byte count 和 SHA-256；rollback 前已存在/已成功提取的 artifact 若复制失败，会在 Undo 开始前 fail-closed；此时 safety checkpoint 已存在但 worktree 尚未被覆盖，operator 修复任务目录后可以重试。rollback 后的历史副本或当前 patch 刷新失败只能写入 artifact warning，因为 worktree rollback 已完成；Git safety checkpoint 仍是 byte 级恢复机制。顶层 artifact 后续仍可被新执行替换，`restore-artifacts` 中的副本不会被覆盖。
 
 控制台现在可以逐项回答工具审批。按钮仍然只是调用认证后的框架接口 `POST /v1/threads/{id}/resume`，并始终使用 `background: true`：HTTP 请求只等待 durable queue admission 并返回 run id，真正写审批答案和继续 workflow 都由 service worker 执行。因此刷新或关闭浏览器不会把长任务执行绑定到请求生命周期；同一答案在 SQL queue 重试时由 threads3 的 durable resume 精确去重。控制台一次只构造一个叶子审批的答案；delegated task envelope 会展开嵌套审批，但不会用一次点击批量批准所有子调用。当审批请求显式允许 `edit`/`respond` 时，控制台也提供对应决策：`edit` 要求 operator 输入完整替换 args JSON，浏览器只做 JSON 语法校验并按原文拼接进 durable resume，避免大整数或数字写法经 JavaScript 对象往返后变化；`respond` 要求非空 operator 文本，明确不执行工具并把该文本作为成功 tool result 返回给模型；它只是 operator 声明，不会生成 shell/test 执行证据，测试通过声明仍由 evidence 机制独立校验。两者都需要逐次确认，不会批量回答其他审批。outcome-unknown 副作用有独立的 applied/rerun 控制：控制台展示框架投影中的 effect payload（包括该 effect 启动时的原始工具输入/命令）和精确 `effect_id`，operator 必须自行检查 workspace/外部系统后选择 “Effect happened” 或 “Effect did not happen”，可填写 audit note 和可选 result JSON。控制台从不根据文件是否存在、命令文本或模型输出猜测 verdict；`applied` 表示该次副作用已发生且不会重跑，`not-applied` 会重跑该次副作用。请求始终使用 `background: true`，并携带精确 `effect_id` 与按 `(thread,key,effect_id)` 确定的 `write_id`：浏览器刷新或 admission 响应丢失后的手动重试会重放同一个逻辑 verdict，而 rerun 产生的新 attempt 不会被旧 verdict 误答。result JSON 在浏览器中只做形状校验，不会经 JavaScript 对象往返序列化，因此大整数数字写法仍原样进入 threads3 的精确 JSON 队列。turn-limit checkpoint 不是工具审批，控制台显示为独立的 continue/stop 决策并发送 durable boolean answer；`continue` 只购买一个新的有界 turn block，`stop` 只放弃当前 input，不改变后续输入或工具审批策略。控制台还提供显式 revision 表单，但它调用产品端点 `POST /coder/v1/tasks/{id}/revise`，而不是直接调用通用 run API：服务端先确认线程处于 input boundary，再把 operator 文本包装成 coder 的 revision prompt，确保粘贴的 GitHub review/issue 内容仍是不可信数据。线程状态来自 `GET /v1/threads/{id}` 的框架投影，因此显示的是 durable thread 的 ready/running/paused/outcome_unknown 状态，而不是独立的任务状态机。
 
-控制台详情页的 Restore checkpoint 按钮调用上述产品 restore 端点，而不是直接操作 Git 或 SQLite。按钮只在非 in-place 且存在记录 checkpoint 时可用，并需要浏览器确认；服务端返回 conflict 时，操作员应先等待或取消对应 queued/running run；若冲突来自 managed background process，应先等待该进程退出或通过后续 agent turn 显式停止它。控制台把主按钮或审计行中的精确 checkpoint 作为显式目标提交；这不是权限门槛，因为同一 operator 已通过 CLI 拥有相同恢复能力，但它防止一键默认动作代替人工选择。service 成功后响应也携带新的 pre-restore safety checkpoint；控制台审计视图展示目标、safety checkpoint、状态、警告和每条记录的 before/after artifact 按钮（按钮标题含审计 digest），历史 patch/evidence 复用同一结构化渲染但来自 immutable snapshot；控制台还为每条有 safety checkpoint 的记录提供 “Recover pre-restore state” 按钮，反向恢复同样走服务端预检、强制备份和审计追加。该操作不是 admission lock：rollback 第二次检查后新 admitted 的运行会被 workspace 锁排在 rollback 完成之后执行，真正防止交叉写文件的是同一执行锁。若操作员已经打开 `patch.diff`/`patch.json`，成功后控制台会重新加载该 artifact；若服务端报告 artifact 刷新失败，控制台会清空可能过期的字节而不是继续展示 rollback 前 diff。
+控制台详情页的 Restore checkpoint 按钮调用上述产品 restore 端点，而不是直接操作 Git 或 SQLite。按钮只在本地非 in-place 且存在记录 checkpoint 的任务上可用；远程任务会显示限制并禁用 restore/artifact 按钮，因为 checkout 和 artifact 仍在远程 worker 文件系统。按钮需要浏览器确认；服务端返回 conflict 时，操作员应先等待或取消对应 queued/running run；若冲突来自 managed background process，应先等待该进程退出或通过后续 agent turn 显式停止它。控制台把主按钮或审计行中的精确 checkpoint 作为显式目标提交；这不是权限门槛，因为同一 operator 已通过 CLI 拥有相同恢复能力，但它防止一键默认动作代替人工选择。service 成功后响应也携带新的 pre-restore safety checkpoint；控制台审计视图展示目标、safety checkpoint、状态、警告和每条记录的 before/after artifact 按钮（按钮标题含审计 digest），历史 patch/evidence 复用同一结构化渲染但来自 immutable snapshot；控制台还为每条有 safety checkpoint 的记录提供 “Recover pre-restore state” 按钮，反向恢复同样走服务端预检、强制备份和审计追加。该操作不是 admission lock：rollback 第二次检查后新 admitted 的运行会被 workspace 锁排在 rollback 完成之后执行，真正防止交叉写文件的是同一执行锁。若操作员已经打开 `patch.diff`/`patch.json`，成功后控制台会重新加载该 artifact；若服务端报告 artifact 刷新失败，控制台会清空可能过期的字节而不是继续展示 rollback 前 diff。
 
 控制台详情页还提供实时 transcript：它先通过认证后的 `GET /v1/threads/{id}/entries` 读取有界 recent tail（首屏最多 400 条），随后优先连接 `GET /v1/threads/{id}/entries/stream`。该 SSE 是服务端对 authoritative durable log 的 follower，可以观察独立 worker 正在执行的 durable background run；coder 使用的 SQLite SQL store 支持 ranged entries，长连接只按批读取当前范围，不为每个控制台订阅复制完整线程。浏览器 `EventSource` 不能携带 Authorization header，因此控制台使用自定义 fetch stream 解析 SSE，并用 immutable entry `Seq` 作为断线恢复 cursor。控制台仍按不可变 entry 的 parent 链重建 active branch，并渲染 user/assistant/injected 消息、tool use 和 tool result；它有意不直接读 SQLite，也不把 execution entries 解释成另一个状态机。若旧部署没有该端点、连接失败或首次 tail 尚未建立，有界 entries polling 作为兼容/故障回退；较慢的详情刷新仍用于 reconcile run/artifact 等非 entry 投影。fork/branch 通过 parent 链重新投影；大文本和 tool input/output 只在视觉上截断；浏览器 JSON 投影不是字节级 forensic export，完整精确内容仍以 durable entries API/CLI 为准。transcript 可包含敏感命令和输出，只保存在当前浏览器内存和当前任务选择中，切换任务或清除 token 会丢弃缓存并关闭流。
 
@@ -133,6 +137,8 @@ local/operator/<task-id>
 
 这使 CLI 创建的 thread 与 REST 认证命名空间一致。新任务还把 durable agent identity 写成任务 ID；否则 CLI 线程会记录泛化的 `coder` agent，service 无法安全判断它属于哪个 workspace。service 的 token 具有本地 operator 的 admin scope；多租户隔离不是 v0 能力。
 
+共享 SQL service store 的交互式 `/fork` 也留在同一命名空间：用户提供的裸 fork 名会映射为 `local/operator/<task-id>/fork/<name>`，无参数 `/fork` 会在同一位置生成随机 fork ID；显式提供已经合法的服务命名空间 ID 则保持原样。legacy JSONL 会话不改变 x/code 的精确 fork 语义。fork 会复制已提交对话 entry，因此 issue evidence 的 cursor 合并按 immutable entry ID 排除已在父线程审查过的副本；只有 fork 点之后的新执行才能把测试输出计为新证据，避免旧 pass 掩盖 fork 后同命令失败。
+
 REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 coder 的 `ThreadMetadata` 钩子写入 agent 对应 workspace 的绝对 `workdir`。空 thread ID 会在钩子中 fail-closed，因为 workspace 绑定必须稳定可审计。
 
 ## Workspace 执行互斥
@@ -143,7 +149,7 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 - `Resume` / `Reconcile`：锁覆盖该操作；`Steer` 不加 workspace 锁，因为它只写会话 inbox/input，真正消费 steering 的 active invocation 已持有锁；
 - run 因审批暂停并返回后锁释放，因此 operator 可以恢复审批。
 
-这与 CLI 使用同一个 crash-released workspace lock。多进程 worker 池可以安全共享同一宿主机的 queue；同一 checkout 的执行仍被该锁序列化。SQL placement filter 负责让 worker 不领取其他执行域的 workspace work，但它不是分布式锁或远程 workspace 分发机制；多机器执行仍需要后续共享网络 SQL backend 和明确的远程注册/分配语义。
+这与 CLI 使用同一个 crash-released workspace lock。多进程 worker 池可以安全共享同一宿主机的 queue；同一 checkout 的执行仍被该锁序列化。SQL placement filter 负责让 worker 不领取其他执行域的 workspace work；远程 registration 只把 admission 显式绑定到该 placement，不是分布式锁、远程 workspace 分发机制或 artifact transport。跨机 revision/approval/cancel 之所以可用，是因为 control-plane API 只写共享 durable queue/log，而文件 mutation 仍发生在远程 worker 的本地锁内。
 
 ## 恢复和崩溃语义
 
@@ -154,5 +160,6 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 
 ## 后续切片建议
 
-1. 跨机 worker 注册/分配：在已有 execution-domain placement 和共享 PostgreSQL/MySQL service store 上增加远程 workspace 注册、显式 assignment/domain 语义和迁移工具，而不是把共享数据库误认为远程执行能力。
-2. TLS/OIDC 或多租户 principal 后再开放非 loopback listener。
+1. 跨机迁移和退役工具：把当前 heartbeat 驱动的 operational assignment 提升为显式 durable assignment/migration 记录，处理 checkout 迁移、冲突解除和 worker decommission，而不是依赖 heartbeat retention 或进程内 registration cache。
+2. 远程 intake/clone 与 artifact transport：让控制面能创建远程 workspace 并审查远程生成的 patch/evidence，同时保持 evidence provenance 和 digest 边界。
+3. TLS/OIDC 或多租户 principal 后再开放非 loopback listener。
