@@ -116,6 +116,14 @@ func TestServiceProvisionCancelRetryAndStaleRequeue(t *testing.T) {
 	if err != nil || requeued.State != ServiceProvisionPending || requeued.Revision <= reclaimed.Revision {
 		t.Fatalf("requeued provision = %+v, %v", requeued, err)
 	}
+	// A stale requeue returns the row to the same pending spelling as fresh
+	// intake, but it is not cancellation-safe: the earlier claimant may already
+	// have mutated provision-owned files or reached queue admission before its
+	// process stopped renewing. The row must therefore remember that it was
+	// claimed at least once instead of using state alone as cancellation proof.
+	if _, err := store.CancelPendingServiceProvision(ctx, "task-retry"); !errors.Is(err, ErrServiceProvisionConflict) {
+		t.Fatalf("cancel stale-requeued claimed provision error = %v", err)
+	}
 }
 
 // TestServiceProvisionBlocksPlacementDecommission pins the lifecycle ordering

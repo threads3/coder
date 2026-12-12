@@ -90,8 +90,14 @@ type ServiceProvision struct {
 	Error           string               `json:"error,omitempty"`
 	Warning         string               `json:"warning,omitempty"`
 	Revision        int64                `json:"revision"`
-	CreatedAt       time.Time            `json:"created_at"`
-	UpdatedAt       time.Time            `json:"updated_at"`
+	// ClaimCount is durable ever-claimed evidence. Pending alone is ambiguous:
+	// fresh intake has never touched a worker, while stale-claim recovery also
+	// returns to pending after filesystem mutation or queue admission may have
+	// begun. Cancellation uses this counter to remain fail-closed in the second
+	// case even though the state string is identical.
+	ClaimCount int64     `json:"claim_count"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 func serviceProvisionDDL(d log.SQLDialect) string {
@@ -112,6 +118,7 @@ func serviceProvisionDDL(d log.SQLDialect) string {
     run_id ` + key + ` NOT NULL,
     provision_error VARCHAR(4096) NOT NULL,
     provision_warning VARCHAR(4096) NOT NULL,
+    claim_count BIGINT NOT NULL,
     revision BIGINT NOT NULL,
     created_ms BIGINT NOT NULL,
     updated_ms BIGINT NOT NULL,
@@ -272,6 +279,9 @@ func validateServiceProvision(p ServiceProvision) error {
 	if err := validateServiceProvisionText("warning", p.Warning, serviceProvisionMaxErrorBytes, false); err != nil {
 		return err
 	}
+	if p.ClaimCount < 0 {
+		return errors.New("service provision claim count must not be negative")
+	}
 	return nil
 }
 
@@ -364,7 +374,7 @@ func scanServiceProvision(scanner interface{ Scan(...any) error }, task string) 
 	var p ServiceProvision
 	var specJSON string
 	var createdMS, updatedMS int64
-	if err := scanner.Scan(&p.State, &p.TargetPlacement, &specJSON, &p.WorkerID, &p.RunID, &p.Error, &p.Warning, &p.Revision, &createdMS, &updatedMS); err != nil {
+	if err := scanner.Scan(&p.State, &p.TargetPlacement, &specJSON, &p.WorkerID, &p.RunID, &p.Error, &p.Warning, &p.ClaimCount, &p.Revision, &createdMS, &updatedMS); err != nil {
 		return ServiceProvision{}, err
 	}
 	if len(specJSON) > serviceProvisionMaxSpecBytes {
@@ -382,7 +392,7 @@ func scanServiceProvision(scanner interface{ Scan(...any) error }, task string) 
 	return p, nil
 }
 
-const serviceProvisionColumns = "provision_state,target_placement,spec_json,worker_id,run_id,provision_error,provision_warning,revision,created_ms,updated_ms"
+const serviceProvisionColumns = "provision_state,target_placement,spec_json,worker_id,run_id,provision_error,provision_warning,claim_count,revision,created_ms,updated_ms"
 
 func (s *ServiceProvisionStore) getFrom(ctx context.Context, queryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
@@ -429,7 +439,7 @@ func (s *ServiceProvisionStore) List(ctx context.Context) ([]ServiceProvision, e
 		var p ServiceProvision
 		var specJSON string
 		var createdMS, updatedMS int64
-		if err := rows.Scan(&task, &p.State, &p.TargetPlacement, &specJSON, &p.WorkerID, &p.RunID, &p.Error, &p.Warning, &p.Revision, &createdMS, &updatedMS); err != nil {
+		if err := rows.Scan(&task, &p.State, &p.TargetPlacement, &specJSON, &p.WorkerID, &p.RunID, &p.Error, &p.Warning, &p.ClaimCount, &p.Revision, &createdMS, &updatedMS); err != nil {
 			return nil, fmt.Errorf("scan service provision: %w", err)
 		}
 		if len(specJSON) > serviceProvisionMaxSpecBytes {
@@ -477,7 +487,7 @@ func (s *ServiceProvisionStore) ListPendingForPlacement(ctx context.Context, pla
 		var p ServiceProvision
 		var specJSON string
 		var createdMS, updatedMS int64
-		if err := rows.Scan(&task, &p.State, &p.TargetPlacement, &specJSON, &p.WorkerID, &p.RunID, &p.Error, &p.Warning, &p.Revision, &createdMS, &updatedMS); err != nil {
+		if err := rows.Scan(&task, &p.State, &p.TargetPlacement, &specJSON, &p.WorkerID, &p.RunID, &p.Error, &p.Warning, &p.ClaimCount, &p.Revision, &createdMS, &updatedMS); err != nil {
 			return nil, fmt.Errorf("scan pending service provision: %w", err)
 		}
 		if err := json.Unmarshal([]byte(specJSON), &p.Spec); err != nil {
@@ -514,7 +524,7 @@ func (s *ServiceProvisionStore) Start(ctx context.Context, task, target string, 
 		return ServiceProvision{}, err
 	}
 	nowSQL := s.store.nowSQL()
-	insert := "INSERT INTO coder_service_provisions (scope,task_id,provision_state,target_placement,spec_json,worker_id,run_id,provision_error,provision_warning,revision,created_ms,updated_ms) VALUES (?,?,'pending',?,?,'','','','',1," + nowSQL + "," + nowSQL + ")"
+	insert := "INSERT INTO coder_service_provisions (scope,task_id,provision_state,target_placement,spec_json,worker_id,run_id,provision_error,provision_warning,claim_count,revision,created_ms,updated_ms) VALUES (?,?,'pending',?,?,'','','','',0,1," + nowSQL + "," + nowSQL + ")"
 	args := []any{s.store.scope, task, target, string(specJSON)}
 	if _, err := s.store.db.ExecContext(ctx, s.store.query(insert), args...); err != nil {
 		// Duplicate preallocation is a semantic conflict, but SQL can also fail
@@ -581,7 +591,7 @@ func (s *ServiceProvisionStore) Claim(ctx context.Context, task, worker string, 
 	if err := validateServiceMigrationKey("worker", worker); err != nil {
 		return ServiceProvision{}, false, err
 	}
-	p, err := s.transitionOwnedRevision(ctx, task, "", expectedRevision, "provision_state='provisioning',worker_id=?,provision_error=''", "provision is no longer pending", []any{worker}, ServiceProvisionPending)
+	p, err := s.transitionOwnedRevision(ctx, task, "", expectedRevision, "provision_state='provisioning',worker_id=?,provision_error='',claim_count=claim_count+1", "provision is no longer pending", []any{worker}, ServiceProvisionPending)
 	if errors.Is(err, ErrServiceProvisionConflict) {
 		current, readErr := s.Get(ctx, task)
 		if readErr != nil {
@@ -668,7 +678,15 @@ func (s *ServiceProvisionStore) CancelPending(ctx context.Context, task string) 
 	if err != nil {
 		return ServiceProvision{}, err
 	}
-	return s.transitionOwnedRevision(ctx, task, "", current.Revision, "provision_state='cancelled',provision_error=''", "only a pending provision can be cancelled", nil, ServiceProvisionPending)
+	if current.State == ServiceProvisionPending && current.ClaimCount != 0 {
+		// This pending row is stale-claim recovery, not never-started intake.
+		// The original claimant may have died after clone/filesystem mutation or
+		// after queue admission but before completion; declaring cancellation now
+		// would be a false lifecycle statement even if no second worker has yet
+		// reclaimed the row.
+		return current, fmt.Errorf("%w: provision was already claimed and may have begun execution", ErrServiceProvisionConflict)
+	}
+	return s.transitionOwnedRevision(ctx, task, "", current.Revision, "provision_state='cancelled',provision_error=''", "only a never-claimed pending provision can be cancelled", nil, ServiceProvisionPending)
 }
 
 // RequeueStaleClaims returns abandoned claimed rows to pending. Retry is safe
