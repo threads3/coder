@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -135,7 +136,7 @@ func TestListOpenIssuesFiltersPullRequests(t *testing.T) {
 		]`)
 	}))
 	defer server.Close()
-	issues, err := (Client{BaseURL: server.URL}).ListOpenIssues(t.Context(), "threads3", "coder", "coder", 100)
+	issues, err := (Client{BaseURL: server.URL}).ListOpenIssues(t.Context(), "threads3", "coder", "coder", time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,11 +169,35 @@ func TestListOpenIssuesPaginationKeepsFixedPageWindows(t *testing.T) {
 		fmt.Fprint(w, `[{"id":7007,"number":7,"title":"Issue","html_url":"https://github.com/threads3/coder/issues/7","state":"open","user":{"login":"a"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0}]`)
 	}))
 	defer server.Close()
-	issues, err := (Client{BaseURL: server.URL}).ListOpenIssues(t.Context(), "threads3", "coder", "coder", 1)
+	issues, err := (Client{BaseURL: server.URL}).ListOpenIssues(t.Context(), "threads3", "coder", "coder", time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(issues) != 1 || len(pages) != 1 || pages[0] != "1:100" {
 		t.Fatalf("pagination issues=%+v pages=%v", issues, pages)
+	}
+}
+
+// TestListOpenIssuesReachesEndBeyondFiveHundred is the starvation regression
+// shape: five hundred newer matching issues can remain open forever, but they
+// must not prevent pagination from reaching the older five-hundred-first row.
+func TestListOpenIssuesReachesEndBeyondFiveHundred(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		start := (page - 1) * 100
+		items := []map[string]any{}
+		for i := start; i < start+100 && i < 501; i++ {
+			number := 501 - i
+			items = append(items, map[string]any{"id": 1000 + number, "number": number, "title": "issue"})
+		}
+		_ = json.NewEncoder(w).Encode(items)
+	}))
+	defer server.Close()
+	issues, err := (Client{BaseURL: server.URL}).ListOpenIssues(t.Context(), "owner", "repo", "coder", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 501 || issues[len(issues)-1].Reference.Number != 1 {
+		t.Fatalf("full scan len=%d last=%+v", len(issues), issues[len(issues)-1])
 	}
 }

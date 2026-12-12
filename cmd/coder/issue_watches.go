@@ -5,14 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
-
-const serviceIssuePollLimit = 500
 
 // cloneServiceProvisionSpec copies the small slices embedded in a durable
 // watch template before filling issue-specific input. Sharing slice memory with
@@ -26,12 +25,33 @@ func cloneServiceProvisionSpec(spec t3.ServiceProvisionSpec) t3.ServiceProvision
 	return out
 }
 
-// processServiceIssueWatches performs one bounded polling round. It is hosted
-// intake automation, not a GitHub write path: the control plane only reads
-// open issues and atomically admits durable provisioning rows. Clone execution
+// serviceIssueWatchPoller carries only an in-memory incremental-scan
+// optimization. It is never correctness authority: process restart forgets the
+// high-water mark and performs a full scan again, while SQL dedupe remains the
+// exactly-once admission boundary for overlapping or repeated GitHub results.
+type serviceIssueWatchScanState struct {
+	highWater time.Time
+	lastFull  time.Time
+}
+
+type serviceIssueWatchPoller struct {
+	scans map[string]serviceIssueWatchScanState
+}
+
+func newServiceIssueWatchPoller() *serviceIssueWatchPoller {
+	return &serviceIssueWatchPoller{scans: make(map[string]serviceIssueWatchScanState)}
+}
+
+// processServiceIssueWatches performs one polling round. It is hosted intake
+// automation, not a GitHub write path: the control plane only reads open
+// issues and atomically admits durable provisioning rows. Clone execution
 // remains on the target worker, while duplicate GitHub results converge on the
-// issue-intake key inside shared SQL.
+// immutable issue-intake key inside shared SQL.
 func processServiceIssueWatches(ctx context.Context, service *t3.Service, client codergithub.Client) error {
+	return newServiceIssueWatchPoller().process(ctx, service, client)
+}
+
+func (p *serviceIssueWatchPoller) process(ctx context.Context, service *t3.Service, client codergithub.Client) error {
 	watches, err := service.ListServiceIssueWatches(ctx)
 	if err != nil {
 		return fmt.Errorf("list service issue watches: %w", err)
@@ -41,7 +61,31 @@ func processServiceIssueWatches(ctx context.Context, service *t3.Service, client
 		if watch.State != t3.ServiceIssueWatchEnabled {
 			continue
 		}
-		pollErr := processServiceIssueWatch(ctx, service, client, watch)
+		scan := p.scans[watch.ID]
+		// Incremental since queries are only a rate optimization over a mutable
+		// dataset. Even after one succeeds, periodic full scans bound the damage
+		// from a row shifted past a page boundary while that earlier scan was in
+		// flight; without this backstop a never-updated issue could be missed
+		// forever after the high-water mark moved beyond it.
+		forceFull := scan.lastFull.IsZero() || time.Since(scan.lastFull) >= time.Hour
+		since := scan.highWater
+		if forceFull {
+			since = time.Time{}
+		}
+		maxUpdated, pollErr := processServiceIssueWatch(ctx, service, client, watch, since)
+		if pollErr == nil {
+			if forceFull {
+				scan.lastFull = time.Now()
+			}
+			if !maxUpdated.IsZero() {
+				// GitHub timestamps have second precision and list output is a moving
+				// snapshot. Rewinding slightly makes the next inclusive `since` query
+				// overlap known rows; dedupe absorbs those repeats, while a missed row
+				// would be permanent starvation.
+				scan.highWater = maxUpdated.Add(-2 * time.Second)
+			}
+			p.scans[watch.ID] = scan
+		}
 		if err := service.RecordServiceIssueWatchPoll(ctx, watch.ID, pollErr); err != nil && ctx.Err() == nil && !errors.Is(err, t3.ErrServiceIssueWatchNotFound) {
 			failures = append(failures, fmt.Errorf("record issue watch %s poll: %w", watch.ID, err))
 		}
@@ -52,19 +96,23 @@ func processServiceIssueWatches(ctx context.Context, service *t3.Service, client
 	return errors.Join(failures...)
 }
 
-func processServiceIssueWatch(ctx context.Context, service *t3.Service, client codergithub.Client, watch t3.ServiceIssueWatch) error {
-	summaries, err := client.ListOpenIssues(ctx, watch.Owner, watch.Repo, watch.Label, serviceIssuePollLimit)
+func processServiceIssueWatch(ctx context.Context, service *t3.Service, client codergithub.Client, watch t3.ServiceIssueWatch, since time.Time) (time.Time, error) {
+	summaries, err := client.ListOpenIssues(ctx, watch.Owner, watch.Repo, watch.Label, since)
 	if err != nil {
-		return fmt.Errorf("list open issues for %s/%s: %w", watch.Owner, watch.Repo, err)
+		return time.Time{}, fmt.Errorf("list open issues for %s/%s: %w", watch.Owner, watch.Repo, err)
 	}
+	var maxUpdated time.Time
 	var failures []error
 	for _, summary := range summaries {
+		if summary.UpdatedAt.After(maxUpdated) {
+			maxUpdated = summary.UpdatedAt
+		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return maxUpdated, ctx.Err()
 		}
 		exists, err := service.ServiceIssueIntakeExists(ctx, summary.ID)
 		if err != nil {
-			return err
+			return maxUpdated, err
 		}
 		if exists {
 			continue
@@ -98,7 +146,7 @@ func processServiceIssueWatch(ctx context.Context, service *t3.Service, client c
 			failures = append(failures, fmt.Errorf("admit issue %d: %w", issue.Reference.Number, err))
 		}
 	}
-	return errors.Join(failures...)
+	return maxUpdated, errors.Join(failures...)
 }
 
 // admitServiceIssue fills the exact immutable issue snapshot into the watch's

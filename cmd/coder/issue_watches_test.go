@@ -8,9 +8,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
@@ -251,5 +254,147 @@ func TestServiceIssueWatchCloneEndToEnd(t *testing.T) {
 	content, err := os.ReadFile(filepath.Join(item.Path, "sample.txt"))
 	if err != nil || string(content) != "provisioned\n" {
 		t.Fatalf("watched clone content = %q, %v", content, err)
+	}
+}
+
+// TestServiceIssueWatchReachesOlderIssueBehindDedupedNewer reproduces the
+// starvation case that a capped discovery page cannot see: the newest 500
+// matching issues are already admitted but remain open, and the 501st older
+// issue must still reach the atomic intake boundary instead of being hidden
+// behind them on every later poll.
+func TestServiceIssueWatchReachesOlderIssueBehindDedupedNewer(t *testing.T) {
+	state := t.TempDir()
+	service := newIssueWatchTestService(t, state)
+	watch, err := validateServiceIssueWatchRequest(serviceIssueWatchRequest{
+		Repo: "threads3/coder", Placement: "coder-exec-target",
+	}, issueWatchTestLaunch())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch, err = service.CreateServiceIssueWatch(t.Context(), watch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := watch.Template
+	spec.Prompt = "already admitted newer issue"
+	for number := 2; number <= 501; number++ {
+		task := fmt.Sprintf("task-prefill-%d", number)
+		issueID := int64(1000 + number)
+		intake := t3.ServiceIssueIntake{
+			Key: t3.ServiceIssueIntakeKey(issueID), Owner: "threads3", Repo: "coder", Number: number, IssueID: issueID,
+			WatchID: watch.ID, WatchRevision: watch.Revision, Task: task,
+			IssueURL: fmt.Sprintf("https://github.com/threads3/coder/issues/%d", number), IssueTitle: "prefilled",
+		}
+		if _, created, err := service.StartRemoteServiceProvisionForIssue(t.Context(), task, watch.TargetPlacement, spec, intake); err != nil || !created {
+			t.Fatalf("prefill %d created=%v err=%v", number, created, err)
+		}
+	}
+
+	var detailFetches atomic.Int32
+	githubServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/repos/threads3/coder/issues":
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			start := (page - 1) * 100
+			items := make([]map[string]any, 0, 100)
+			for i := start; i < start+100 && i < 501; i++ {
+				number := 501 - i
+				items = append(items, map[string]any{
+					"id": 1000 + number, "number": number, "title": "issue", "state": "open",
+					"html_url":   fmt.Sprintf("https://github.com/threads3/coder/issues/%d", number),
+					"user":       map[string]string{"login": "reporter"},
+					"created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(items)
+		case r.URL.Path == "/repos/threads3/coder/issues/1":
+			detailFetches.Add(1)
+			fmt.Fprint(w, `{"id":1001,"number":1,"title":"Oldest","body":"fix oldest","html_url":"https://github.com/threads3/coder/issues/1","state":"open","user":{"login":"reporter"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0,"labels":[{"name":"coder"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer githubServer.Close()
+
+	if err := processServiceIssueWatches(t.Context(), service, codergithub.Client{BaseURL: githubServer.URL}); err != nil {
+		t.Fatal(err)
+	}
+	provisions, err := service.ListServiceProvisions(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(provisions) != 501 {
+		t.Fatalf("provisions after scan = %d, want 501", len(provisions))
+	}
+	oldest := false
+	for _, provision := range provisions {
+		if provision.Spec.IssueNumber == 1 {
+			oldest = true
+		}
+	}
+	if !oldest || detailFetches.Load() != 1 {
+		t.Fatalf("oldest admitted=%v detail fetches=%d", oldest, detailFetches.Load())
+	}
+}
+
+// TestServiceIssueWatchPollerUsesOverlapHighWater pins the in-memory rate
+// optimization: a completed scan may use GitHub's inclusive `since` filter,
+// but only after the first full scan has established durable dedupe coverage.
+// Restarting the process intentionally discards this optimization and scans
+// fully again rather than risking permanent omission.
+func TestServiceIssueWatchPollerUsesOverlapHighWater(t *testing.T) {
+	state := t.TempDir()
+	service := newIssueWatchTestService(t, state)
+	watch, err := validateServiceIssueWatchRequest(serviceIssueWatchRequest{
+		Repo: "threads3/coder", Placement: "coder-exec-target",
+	}, issueWatchTestLaunch())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.CreateServiceIssueWatch(t.Context(), watch); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	sinceQueries := []string{}
+	githubServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/threads3/coder/issues":
+			mu.Lock()
+			sinceQueries = append(sinceQueries, r.URL.Query().Get("since"))
+			mu.Unlock()
+			fmt.Fprint(w, `[{"id":7007,"number":7,"title":"Fix cache","html_url":"https://github.com/threads3/coder/issues/7","state":"open","user":{"login":"reporter"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0}]`)
+		case "/repos/threads3/coder/issues/7":
+			fmt.Fprint(w, `{"id":7007,"number":7,"title":"Fix cache","body":"Race in cache","html_url":"https://github.com/threads3/coder/issues/7","state":"open","user":{"login":"reporter"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0,"labels":[{"name":"coder"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer githubServer.Close()
+	poller := newServiceIssueWatchPoller()
+	client := codergithub.Client{BaseURL: githubServer.URL}
+	if err := poller.process(t.Context(), service, client); err != nil {
+		t.Fatal(err)
+	}
+	if err := poller.process(t.Context(), service, client); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(sinceQueries) != 2 || sinceQueries[0] != "" || sinceQueries[1] == "" {
+		mu.Unlock()
+		t.Fatalf("since queries = %v", sinceQueries)
+	}
+	mu.Unlock()
+	scan := poller.scans[watch.ID]
+	scan.lastFull = time.Now().Add(-2 * time.Hour)
+	poller.scans[watch.ID] = scan
+	if err := poller.process(t.Context(), service, client); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sinceQueries) != 3 || sinceQueries[2] != "" {
+		t.Fatalf("periodic full-scan since queries = %v", sinceQueries)
 	}
 }

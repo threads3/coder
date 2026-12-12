@@ -190,41 +190,43 @@ type OpenIssueSummary struct {
 	UpdatedAt time.Time
 }
 
-// ListOpenIssues discovers open non-pull-request issues carrying one label.
-// The limit is an explicit API/rate boundary rather than a semantic claim that
-// larger repositories have no more matching issues; callers must document the
-// cap they choose. GitHub's issues endpoint also returns pull requests, so the
-// pull_request discriminator is filtered here before any automation can treat
-// review input as issue intake.
-func (c Client) ListOpenIssues(ctx context.Context, owner, repo, label string, limit int) ([]OpenIssueSummary, error) {
+// ListOpenIssues discovers every open non-pull-request issue carrying one
+// label. A bounded first page cannot be the intake authority: already admitted
+// newer issues remain open and would otherwise fill every later poll forever,
+// starving older matching issues. The optional since timestamp is only a
+// caller-owned incremental-scan optimization; because it is inclusive and SQL
+// dedupe remains authoritative, overlap is safe while omission is not.
+// GitHub's issues endpoint also returns pull requests, so the pull_request
+// discriminator is filtered here before any automation can treat review input
+// as issue intake.
+func (c Client) ListOpenIssues(ctx context.Context, owner, repo, label string, since time.Time) ([]OpenIssueSummary, error) {
 	if !validGitHubName(owner) || !validGitHubName(repo) {
 		return nil, errors.New("invalid GitHub owner or repository name")
 	}
 	if label == "" || len(label) > 1024 || strings.IndexFunc(label, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
 		return nil, errors.New("invalid GitHub issue label")
 	}
-	if limit <= 0 {
-		limit = 100
-	}
-	if limit > 500 {
-		return nil, errors.New("GitHub issue poll limit exceeds 500")
-	}
 	if strings.TrimSpace(c.BaseURL) == "" {
 		c.BaseURL = defaultBaseURL
 	}
 	base := strings.TrimRight(c.BaseURL, "/")
 	out := []OpenIssueSummary{}
-	for page := 1; len(out) < limit; page++ {
-		// Keep GitHub's page size constant even when fewer results remain needed.
-		// Shrinking per_page near the limit would change what page N means and
-		// could overlap earlier items while skipping later ones. Trimming below is
-		// cheaper and keeps pagination semantics exact.
+	for page := 1; ; page++ {
+		// Keep GitHub's maximum page size constant. Shrinking per_page near a
+		// caller's desired count would change what page N means and can overlap
+		// earlier items while skipping later ones; intake correctness depends on
+		// reaching the end of the matching set instead.
 		const perPage = 100
 		query := url.Values{}
 		query.Set("state", "open")
 		query.Set("labels", label)
 		query.Set("per_page", strconv.Itoa(perPage))
 		query.Set("page", strconv.Itoa(page))
+		query.Set("sort", "created")
+		query.Set("direction", "desc")
+		if !since.IsZero() {
+			query.Set("since", since.UTC().Format(time.RFC3339))
+		}
 		endpoint := fmt.Sprintf("%s/repos/%s/%s/issues?%s", base, url.PathEscape(owner), url.PathEscape(repo), query.Encode())
 		var items []issueResponse
 		if err := c.getJSON(ctx, endpoint, &items); err != nil {
@@ -245,9 +247,6 @@ func (c Client) ListOpenIssues(ctx context.Context, owner, repo, label string, l
 		if len(items) < perPage {
 			break
 		}
-	}
-	if len(out) > limit {
-		out = out[:limit]
 	}
 	return out, nil
 }

@@ -180,12 +180,13 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if *issuePollInterval != 0 {
 		issueReporter := newWorkerWarningReporter(stderr)
 		githubClient := codergithub.ClientFromEnv()
+		issuePoller := newServiceIssueWatchPoller()
 		go func() {
 			defer close(issueWatchDone)
 			ticker := time.NewTicker(*issuePollInterval)
 			defer ticker.Stop()
 			for {
-				if err := processServiceIssueWatches(issueWatchCtx, service, githubClient); err != nil && issueWatchCtx.Err() == nil {
+				if err := issuePoller.process(issueWatchCtx, service, githubClient); err != nil && issueWatchCtx.Err() == nil {
 					issueReporter.report([]error{err})
 				}
 				select {
