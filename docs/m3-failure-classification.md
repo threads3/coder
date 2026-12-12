@@ -115,3 +115,5 @@ patch 卫生整体良好但有一个极端 outlier：
 ## 后续实现注记
 
 2026-12-12 的 stable scratch 里程碑已经针对第 2 项落地：任务和评测的 `$TMPDIR` 依赖缓存可跨取消后的进程重开保留，任务 cleanup/一次性评测结束仍会删除该缓存。本文上面的分类保持原证据快照不变；它说明当时为什么优先做该里程碑，而不是声称该问题仍存在。
+
+第 1 项 baseline 对比机制已在 [coder#18](https://github.com/threads3/coder/pull/18) 落地：评测为每题提供 pristine baseline worktree，并明确禁止只为对比而在 patch 工作区做破坏性 checkout/restore/clean。第 3 项测试证据识别也在 [#11](https://github.com/threads3/coder/pull/11)、[#18](https://github.com/threads3/coder/pull/18)、[#22](https://github.com/threads3/coder/pull/22)、[#38](https://github.com/threads3/coder/pull/38) 和 [#39](https://github.com/threads3/coder/pull/39) 中持续增强，仍是保守启发式而不是完备 shell 语义证明。第 4 项细粒度语义审查见 `docs/m3-semantic-review.md`；其结论仍不支持把 repo map/LSP 作为下一项默认实现。
