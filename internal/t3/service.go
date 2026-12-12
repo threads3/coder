@@ -900,6 +900,7 @@ func (s *Service) requireAdvertisedAssignmentTarget(ctx context.Context, agent, 
 	}
 	metadataKeys := map[string]bool{}
 	matched := 0
+	unusable := false
 	pathMismatch := false
 	for _, worker := range entries {
 		for _, capability := range worker.Agents {
@@ -1127,7 +1128,7 @@ func (s *Service) workerHeartbeatLoop(ctx context.Context, queue serviceWorkerHe
 // workspace appears in the directory only when this process can actually
 // construct it, while the execution-domain placement remains visible even when
 // the local inventory is currently empty.
-func (s *Service) workerHeartbeatSnapshot() (serve.SQLWorkerHeartbeat, int) {
+func (s *Service) workerHeartbeatSnapshot(requiredAgents ...string) (serve.SQLWorkerHeartbeat, int) {
 	placements := []string{}
 	if s.store.placementKey != "" {
 		placements = append(placements, s.store.placementKey)
@@ -1178,6 +1179,25 @@ func (s *Service) workerHeartbeatSnapshot() (serve.SQLWorkerHeartbeat, int) {
 		}
 		agents = append(agents, advertised)
 	}
+	if len(requiredAgents) != 0 {
+		priority := make(map[string]int, len(requiredAgents))
+		for index, name := range requiredAgents {
+			if _, exists := priority[name]; !exists {
+				priority[name] = index
+			}
+		}
+		sort.SliceStable(agents, func(i, j int) bool {
+			_, iRequired := priority[agents[i].Name]
+			_, jRequired := priority[agents[j].Name]
+			if iRequired != jRequired {
+				return iRequired
+			}
+			if iRequired && priority[agents[i].Name] != priority[agents[j].Name] {
+				return priority[agents[i].Name] < priority[agents[j].Name]
+			}
+			return false
+		})
+	}
 	return boundWorkerHeartbeat(serve.SQLWorkerHeartbeat{Placements: placements, Agents: agents})
 }
 
@@ -1223,8 +1243,11 @@ func boundWorkerHeartbeat(snapshot serve.SQLWorkerHeartbeat) (serve.SQLWorkerHea
 // directory row after migration changes routing-visible metadata. The background
 // heartbeat loop is sufficient for ordinary scans, but migration completion is a
 // routing cutover: waiting one interval could admit a revision to the stale
-// pre-import active thread.
-func (s *Service) PublishWorkerHeartbeatNow(ctx context.Context) error {
+// pre-import active thread. requiredAgents are prioritized inside the bounded
+// row; unrelated inventory omitted by the fixed SQL directory bound remains a
+// background diagnostic and must not roll back or strand an already imported
+// checkout whose own capability was published.
+func (s *Service) PublishWorkerHeartbeatNow(ctx context.Context, requiredAgents ...string) error {
 	if s.controlPlaneOnly {
 		return errors.New("control-plane-only service has no worker heartbeat to publish")
 	}
@@ -1233,13 +1256,22 @@ func (s *Service) PublishWorkerHeartbeatNow(ctx context.Context) error {
 		return ErrServiceWorkerDirectoryUnavailable
 	}
 	publishCtx, cancel := context.WithTimeout(ctx, serviceWorkerHeartbeatTimeout)
-	heartbeat, omitted := s.workerHeartbeatSnapshot()
+	heartbeat, omitted := s.workerHeartbeatSnapshot(requiredAgents...)
 	err := queue.HeartbeatWorker(publishCtx, s.workerID, heartbeat)
 	cancel()
 	if err != nil {
 		return err
 	}
-	if omitted != 0 {
+	published := make(map[string]bool, len(heartbeat.Agents))
+	for _, agent := range heartbeat.Agents {
+		published[agent.Name] = true
+	}
+	for _, required := range requiredAgents {
+		if !published[required] {
+			return fmt.Errorf("worker heartbeat omits required migration capability %s beyond SQL directory bounds", required)
+		}
+	}
+	if omitted != 0 && len(requiredAgents) == 0 {
 		return fmt.Errorf("worker heartbeat omits %d workspace capabilities beyond SQL directory bounds", omitted)
 	}
 	return nil
@@ -1936,7 +1968,6 @@ func (s *Service) AssignedRemoteWorkspaceRoutingThread(ctx context.Context, agen
 	var newest time.Time
 	metadata := map[string]string{}
 	found := false
-	unusable := false
 	for _, worker := range entries {
 		for _, capability := range worker.Agents {
 			if capability.Name != agent || capability.Placement != assignment.Placement {

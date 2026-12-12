@@ -3,6 +3,7 @@ package t3
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -594,5 +595,55 @@ func TestRetargetedSourceHeartbeatRemainsMigrationEvidence(t *testing.T) {
 	}
 	if err := service.requireAdvertisedAssignmentTarget(ctx, agent, store.placementKey); err != nil {
 		t.Fatalf("retained source checkout cannot validate reverse migration target: %v", err)
+	}
+}
+
+// TestPublishWorkerHeartbeatNowPrioritizesMigrationCutover isolates the
+// directory-boundary case that must not strand an imported checkout: unrelated
+// scan inventory can exceed the SQL heartbeat bound, but the migrated task
+// itself must still be synchronously visible before routing cutover.
+func TestPublishWorkerHeartbeatNowPrioritizesMigrationCutover(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, Workers: 1, Token: "test-token", WorkerHeartbeatInterval: time.Hour}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	lock := func(context.Context) (func() error, error) { return func() error { return nil }, nil }
+	names := make([]string, 0, serviceWorkerHeartbeatMaxAgents+1)
+	for i := 0; i < serviceWorkerHeartbeatMaxAgents; i++ {
+		name := fmt.Sprintf("a%04d", i)
+		names = append(names, name)
+		if err := service.RegisterWorkspace(ServiceWorkspace{Name: name, Config: Config{Workdir: dir}, Lock: lock}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const required = "zz-migration-cutover"
+	names = append(names, required)
+	if err := service.RegisterWorkspace(ServiceWorkspace{Name: required, Config: Config{Workdir: dir}, Lock: lock}); err != nil {
+		t.Fatal(err)
+	}
+	service.NoteWorkspaceScan(names)
+	if err := service.PublishWorkerHeartbeatNow(t.Context(), required); err != nil {
+		t.Fatalf("synchronous migration heartbeat with unrelated omissions: %v", err)
+	}
+	entries, err := service.WorkerDirectory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishedRequired := false
+	for _, entry := range entries {
+		for _, capability := range entry.Agents {
+			if capability.Name == required {
+				publishedRequired = true
+			}
+		}
+	}
+	if !publishedRequired {
+		t.Fatalf("required migration capability missing from published heartbeat: %+v", entries)
 	}
 }

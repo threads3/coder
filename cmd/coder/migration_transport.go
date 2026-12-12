@@ -972,7 +972,7 @@ func importServiceMigration(ctx context.Context, state string, service *t3.Servi
 	if err := service.UpdateWorkspaceMetadata(item.ID, exported.Metadata); err != nil {
 		return fmt.Errorf("refresh migrated workspace heartbeat metadata: %w", err)
 	}
-	if err := service.PublishWorkerHeartbeatNow(ctx); err != nil {
+	if err := service.PublishWorkerHeartbeatNow(ctx, item.ID); err != nil {
 		return fmt.Errorf("publish migrated workspace heartbeat before routing completion: %w", err)
 	}
 	// Current review artifacts describe the bytes being replaced, so package
