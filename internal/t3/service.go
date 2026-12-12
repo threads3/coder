@@ -2170,3 +2170,27 @@ func (s *Service) Close() error {
 	}
 	return err
 }
+
+// ReadServiceArtifact exposes a verified replicated review artifact through
+// the service boundary. The framework kernel remains unaware of coder's
+// product artifact schema; console endpoints consume this method only after
+// their ordinary operator authentication and remote-task validation.
+func (s *Service) ReadServiceArtifact(ctx context.Context, task, name string) (ServiceArtifact, error) {
+	return s.store.ReadServiceArtifact(ctx, task, name)
+}
+
+// ServiceArtifactMetadata exposes only size/integrity metadata for console
+// summaries. Keeping this separate prevents every detail refresh from copying
+// a potentially large patch.diff merely to know whether it exists and how large it is.
+func (s *Service) ServiceArtifactMetadata(ctx context.Context, task, name string) (ServiceArtifactMeta, error) {
+	return s.store.ServiceArtifactMetadata(ctx, task, name)
+}
+
+// ReplaceServiceArtifacts publishes one atomic artifact snapshot through the
+// exact backend generation owned by this service process. Scan-based workers
+// use this rather than reopening service-store.json so a configuration
+// rotation cannot split review artifacts into the replacement database while
+// older admitted work is still draining through the original store.
+func (s *Service) ReplaceServiceArtifacts(ctx context.Context, task string, snapshots []ServiceArtifactSnapshot) error {
+	return s.store.ReplaceServiceArtifacts(ctx, task, snapshots)
+}
