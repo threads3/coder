@@ -80,15 +80,22 @@
       <div id="detailContent" class="hidden">
         <dl id="detailMeta"></dl>
         <h3>Worker assignment</h3>
-        <p class="muted small">Durable routing lifecycle for placement-bound work. Retire closes new-input admission without deleting remote files; migrate/reinstate require the target worker domain to advertise the same scanned workspace. Existing queued rows keep their original placement, and neither operation copies checkouts or local workspace files. Fixed review artifacts already replicated to the shared service store remain review history.</p>
+        <p class="muted small">Durable routing lifecycle for placement-bound work. Retire closes new-input admission without deleting remote files. Migrate now starts an explicit checkout migration: new input is frozen, admitted work drains, and a bounded checkpoint package plus fixed review/restore artifacts is transported to the target worker domain. Reinstate only reopens a retired assignment and never copies files. Existing queued rows keep their original placement.</p>
         <div id="assignmentMeta" class="muted small"></div>
         <div class="row">
+          <input id="assignmentSource" type="text" placeholder="source placement (optional when assigned)">
           <input id="assignmentPlacement" type="text" placeholder="target execution-domain placement">
           <button id="assignmentMigrateButton" type="button">Migrate</button>
           <button id="assignmentReinstateButton" type="button">Reinstate</button>
           <button id="assignmentRevokeButton" type="button" class="danger">Retire</button>
         </div>
         <div id="assignmentHint" class="muted small"></div>
+        <div id="migrationMeta" class="muted small"></div>
+        <div class="row">
+          <button id="migrationRetryButton" type="button" class="secondary">Retry migration</button>
+          <button id="migrationCancelButton" type="button" class="secondary">Cancel migration</button>
+        </div>
+        <div id="migrationHint" class="muted small"></div>
         <h3>Restore checkpoint</h3>
         <p class="muted small">Rollback this task worktree to its recorded checkpoint. The service first captures a safety checkpoint of the current worktree so the rollback itself has a recovery ref. It rejects restore while queued or running work—or a managed background process that may still write—is active; test evidence remains historical audit data, while the patch artifact is refreshed to the post-restore workspace state. Each audit entry can also submit its exact pre-restore safety checkpoint as a new explicit restore target.</p>
         <div class="row">

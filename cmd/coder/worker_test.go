@@ -482,3 +482,86 @@ func TestWorkerCommandRejectsTokenInsideExportedWorkspace(t *testing.T) {
 		t.Fatalf("worker token-location error %q", stderr.String())
 	}
 }
+
+func TestWorkerCommandRefusesDecommissionedPlacement(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("CODER_HOME", state)
+	store, err := t3.OpenServiceStoreForState(t.Context(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placement := store.ExecutionPlacement()
+	if err := store.DecommissionServicePlacement(t.Context(), placement); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureServiceToken(filepath.Join(state, "threads3", "sessions", "service", "operator-token")); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := workerCommand(t.Context(), []string{"--scan-interval", "10ms"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("worker exit=%d stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "decommissioned") {
+		t.Fatalf("worker shutdown output missing decommission reason: %q", stderr.String())
+	}
+}
+
+func TestServeCommandRefusesDecommissionedEmbeddedPlacement(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("CODER_HOME", state)
+	store, err := t3.OpenServiceStoreForState(t.Context(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placement := store.ExecutionPlacement()
+	if err := store.DecommissionServicePlacement(t.Context(), placement); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureServiceToken(filepath.Join(state, "threads3", "sessions", "service", "operator-token")); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := serveCommand(t.Context(), []string{"--addr", "127.0.0.1:0"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("serve exit=%d stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "decommissioned") {
+		t.Fatalf("serve startup output missing decommission reason: %q", stderr.String())
+	}
+}
+
+func TestExecutionCapableServiceRejectsRequestContextExecution(t *testing.T) {
+	state := t.TempDir()
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: 1, Token: "worker-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	api := httptest.NewServer(service.Handler())
+	defer api.Close()
+
+	// Even an execution-capable embedded service must not expose x/serve's
+	// request-context compatibility execution shapes. Those invocations never
+	// become durable queue rows, so checkout migration drain cannot wait for or
+	// fence them. The pre-framework 409 (rather than a missing-thread 404) is
+	// the regression signal here.
+	for _, path := range []string{
+		"/v1/threads/thread/runs?stream=true",
+		"/v1/threads/thread/resume",
+		"/v1/threads/thread/reconcile",
+	} {
+		code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+path, "worker-token", map[string]any{"prompt": "stream", "answers": map[string]any{}, "key": "effect", "verdict": map[string]any{"applied": true}})
+		if code != http.StatusConflict || !strings.Contains(string(body), "request context") {
+			t.Fatalf("request-context execution %s: code=%d body=%s", path, code, body)
+		}
+	}
+}

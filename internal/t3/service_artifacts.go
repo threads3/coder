@@ -396,6 +396,48 @@ func (s *ServiceArtifactStore) Metadata(ctx context.Context, task, name string) 
 	return meta, nil
 }
 
+// ListMetadata returns the integrity projection for every replicated artifact
+// belonging to one task. Migration cleanup uses this bounded product-owned
+// listing because crash recovery must remove older package attempts as well as
+// the exact revision that ultimately committed; ordinary console reads still
+// use the fixed single-artifact Metadata/Read paths.
+func (s *ServiceArtifactStore) ListMetadata(ctx context.Context, task string) ([]ServiceArtifactMeta, error) {
+	if s == nil || s.store == nil {
+		return nil, errors.New("service artifact store is closed")
+	}
+	if err := validateServiceArtifactTask(task); err != nil {
+		return nil, err
+	}
+	where := s.store.eq("scope") + " AND " + s.store.eq("task_id")
+	args := s.store.eqArgs(s.store.scope, task)
+	rows, err := s.store.db.QueryContext(ctx, s.store.query("SELECT name,publisher,bytes,sha256,chunk_count,updated_ms,source_mtime_ns FROM coder_service_artifacts WHERE "+where+" ORDER BY name"), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list service artifact metadata: %w", err)
+	}
+	defer rows.Close()
+	out := []ServiceArtifactMeta{}
+	for rows.Next() {
+		var meta ServiceArtifactMeta
+		var updatedMS, sourceNS int64
+		var chunks int64
+		if err := rows.Scan(&meta.Name, &meta.Publisher, &meta.Bytes, &meta.SHA256, &chunks, &updatedMS, &sourceNS); err != nil {
+			return nil, fmt.Errorf("scan service artifact metadata: %w", err)
+		}
+		if meta.Bytes < 0 || meta.Bytes > ServiceArtifactTransportMaxBytes || chunks < 0 || chunks != (meta.Bytes+serviceArtifactChunkBytes-1)/serviceArtifactChunkBytes {
+			return nil, errors.New("service artifact metadata is corrupt")
+		}
+		meta.Task = task
+		meta.Chunks = int(chunks)
+		meta.UpdatedAt = time.UnixMilli(updatedMS).UTC()
+		meta.SourceModTime = time.Unix(0, sourceNS).UTC()
+		out = append(out, meta)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate service artifact metadata: %w", err)
+	}
+	return out, nil
+}
+
 // Read reassembles and verifies one artifact. The digest check is deliberately
 // part of the read rather than only of publication: SQL operational state can
 // be repaired or copied by hand, and serving bytes whose hash differs from the
@@ -469,6 +511,16 @@ func (s *ServiceStore) ServiceArtifactMetadata(ctx context.Context, task, name s
 		return ServiceArtifactMeta{}, errors.New("service artifact transport is unavailable")
 	}
 	return s.artifacts.Metadata(ctx, task, name)
+}
+
+// ListServiceArtifactMetadata delegates per-task metadata listing to the
+// backend-owned transport. It is intended for bounded lifecycle cleanup, not
+// as a general object-store browser API.
+func (s *ServiceStore) ListServiceArtifactMetadata(ctx context.Context, task string) ([]ServiceArtifactMeta, error) {
+	if s == nil || s.artifacts == nil {
+		return nil, errors.New("service artifact transport is unavailable")
+	}
+	return s.artifacts.ListMetadata(ctx, task)
 }
 
 // ReadServiceArtifact delegates verified reads to the backend-owned transport.

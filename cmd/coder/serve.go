@@ -95,6 +95,16 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return fail(err)
 	}
+	if *workers != 0 {
+		if retired, err := store.ServicePlacementDecommissioned(ctx, store.ExecutionPlacement()); err != nil {
+			_ = store.Close()
+			return fail(fmt.Errorf("inspect embedded worker placement decommission: %w", err))
+		} else if retired {
+			_ = store.Close()
+			fmt.Fprintf(stderr, "coder serve: placement %s is decommissioned; refusing to start embedded workers\n", store.ExecutionPlacement())
+			return 0
+		}
+	}
 	for _, warning := range warnings {
 		fmt.Fprintln(stderr, "coder serve:", warning)
 	}
@@ -118,6 +128,68 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return fail(err)
 	}
 	control := serviceControl{state: state, service: service, launch: launch, tokenFile: *tokenFile, restoreOps: newServiceRestoreTracker()}
+	// Embedded serve intentionally has no workspace filesystem watcher, but an
+	// already admitted migration cannot wait for a manual scan on the only
+	// process capable of importing it. This loop handles only claimed migration
+	// rows; registration/discovery remains the explicit scan boundary. SQL
+	// compare-and-swap claims make overlap with independent worker scans safe.
+	migrationCtx, stopMigrationWork := context.WithCancel(context.Background())
+	migrationWorkDone := make(chan struct{})
+	if *workers != 0 {
+		migrationReporter := newWorkerWarningReporter(stderr)
+		go func() {
+			defer close(migrationWorkDone)
+			ticker := time.NewTicker(2 * time.Second)
+			defer ticker.Stop()
+			for {
+				if err := processServiceMigrations(migrationCtx, state, service); err != nil {
+					migrationReporter.report([]error{err})
+				}
+				select {
+				case <-migrationCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	} else {
+		// Keep shutdown ownership simple while preserving the split-plane
+		// invariant: a pure control plane can coordinate migration rows but never
+		// performs checkout mutation itself.
+		close(migrationWorkDone)
+	}
+	// Embedded workers are an execution domain just like independent `coder
+	// worker` processes. Watch the permanent tombstone even though the control
+	// plane shares this process; once retired, heartbeats/registration must stop
+	// instead of silently continuing to drain or advertise the old placement.
+	decommissioned := make(chan struct{})
+	retireWatchCtx, stopRetireWatch := context.WithCancel(context.Background())
+	retireWatchDone := make(chan struct{})
+	if *workers != 0 {
+		retireReporter := newWorkerWarningReporter(stderr)
+		go func() {
+			defer close(retireWatchDone)
+			ticker := time.NewTicker(2 * time.Second)
+			defer ticker.Stop()
+			for {
+				retired, err := service.ServicePlacementDecommissioned(retireWatchCtx, service.ExecutionPlacement())
+				if err != nil {
+					retireReporter.report([]error{fmt.Errorf("inspect embedded worker placement decommission: %w", err)})
+				} else if retired {
+					fmt.Fprintf(stderr, "coder serve: placement %s was decommissioned; shutting down embedded workers\n", service.ExecutionPlacement())
+					close(decommissioned)
+					return
+				}
+				select {
+				case <-retireWatchCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	} else {
+		close(retireWatchDone)
+	}
 	server := &http.Server{
 		Handler:           control.handler(token, service.Handler()),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -130,8 +202,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	fmt.Fprintf(stderr, "coder service listening on http://%s (%d workspace agents, %s; token file %s)\n", listener.Addr(), len(workspaces), workerDescription, *tokenFile)
 	var runErr error
-	select {
-	case <-ctx.Done():
+	shutdownHTTP := func() {
 		// Close the restore gate before HTTP shutdown starts. A request goroutine
 		// that is already inside rollback is counted to completion; one that is
 		// scheduled only after this point rejects before mutation, so waiting
@@ -146,6 +217,12 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			// cancel the durable workers rather than waiting forever for HTTP.
 			_ = server.Close()
 		}
+	}
+	select {
+	case <-ctx.Done():
+		shutdownHTTP()
+	case <-decommissioned:
+		shutdownHTTP()
 	case err := <-serveErr:
 		control.closeRestoresForShutdown()
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -160,6 +237,10 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	// process exit in the middle of Git/file restoration is exactly the partial
 	// rollback this endpoint exists to prevent.
 	control.waitRestores()
+	stopMigrationWork()
+	<-migrationWorkDone
+	stopRetireWatch()
+	<-retireWatchDone
 	closeErr := service.Close()
 	if err := errors.Join(runErr, closeErr); err != nil && ctx.Err() == nil {
 		return fail(err)

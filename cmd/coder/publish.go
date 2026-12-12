@@ -182,6 +182,9 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := validateLocalWorkspaceRouting(ctx, state, w); err != nil {
+		return err
+	}
 	evidence, evidenceErr := loadPublishEvidence(state, w.ID)
 	client := publishGitHubClient()
 	if w.PublishedURL != "" {

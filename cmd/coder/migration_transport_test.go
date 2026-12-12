@@ -1,0 +1,779 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/workspace"
+	"github.com/threads3/threads3/log"
+)
+
+func migrationTestGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	// Hosted CI images intentionally have no interactive Git identity. The
+	// fixture nevertheless creates real publication-recovery commits with
+	// commit-tree, so pin a deterministic in-process identity rather than
+	// depending on or mutating the runner's global Git configuration.
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Coder Test",
+		"GIT_AUTHOR_EMAIL=coder@test.invalid",
+		"GIT_COMMITTER_NAME=Coder Test",
+		"GIT_COMMITTER_EMAIL=coder@test.invalid",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func waitForMigrationCondition(t *testing.T, text string, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", text)
+}
+
+// TestServiceCheckoutMigrationTransportEndToEnd exercises the complete durable
+// workflow without model execution: control-plane hold, source package export,
+// target package import, routing completion and preservation of target-local
+// workspace metadata. The two execution domains deliberately use distinct
+// SQLite placement identities over one shared database file; SQLite is still
+// not presented as a cross-machine network store, but it gives the test the
+// same compare-and-swap backend semantics as PostgreSQL/MySQL.
+func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	sourceRepo := filepath.Join(root, "source-repo")
+	if err := os.Mkdir(sourceRepo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, sourceRepo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(sourceRepo, "sample.txt"), []byte("original\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, sourceRepo, "add", "sample.txt")
+	migrationTestGit(t, sourceRepo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	baseTree := migrationTestGit(t, sourceRepo, "rev-parse", "HEAD^{tree}")
+	publishedCommit := migrationTestGit(t, sourceRepo, "commit-tree", baseTree, "-p", "HEAD", "-m", "reviewed publication")
+	pendingCommit := migrationTestGit(t, sourceRepo, "commit-tree", baseTree, "-p", publishedCommit, "-m", "interrupted publication update")
+
+	sourceState := filepath.Join(root, "source-state")
+	targetState := filepath.Join(root, "target-state")
+	sourceWorkspace, err := workspace.Prepare(ctx, sourceRepo, sourceState, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceWorkspace.Thread = t3.ServiceThreadID(sourceWorkspace.ID)
+	sourceWorkspace.SessionBackend = workspace.SessionBackendSharedSQL
+	sourceWorkspace.SessionStoreBackend = t3.ServiceStoreBackendSQLite
+	sourceWorkspace.Model = "test-model"
+	sourceWorkspace.ApprovalMode = "auto"
+	sourceWorkspace.Checkpoint = "aaaaaaaaaaaaaaaaaaaaaaaa"
+	sourceWorkspace.PublishedURL = "https://example.invalid/review"
+	sourceWorkspace.PublishedBranch = "coder/publication/test"
+	sourceWorkspace.PublishedCommit = publishedCommit
+	sourceWorkspace.PublishPendingCommits = []string{pendingCommit}
+	sourceWorkspace.PublishUpdatedAt = time.Unix(1730000100, 0).UTC()
+	sourceWorkspace.PublishedAt = time.Unix(1730000000, 0).UTC()
+	if err := sourceWorkspace.Save(sourceState); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clone only the base repository. The migration bundle must supply the
+	// checkpoint objects for source edits rather than relying on target-local
+	// object sharing or an ordinary remote fetch.
+	targetRepo := filepath.Join(root, "target-repo")
+	migrationTestGit(t, root, "clone", "-q", sourceRepo, targetRepo)
+	targetPath := filepath.Join(targetState, "tasks", sourceWorkspace.ID, "worktree")
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, targetRepo, "worktree", "add", "--detach", targetPath, sourceWorkspace.Base)
+	targetWorkspace := sourceWorkspace
+	targetWorkspace.Repository = targetRepo
+	targetWorkspace.Path = targetPath
+	targetWorkspace.GitCommonDir = migrationTestGit(t, targetPath, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	targetWorkspace.Checkpoint = "bbbbbbbbbbbbbbbbbbbbbbbb"
+	// Scan copies can predate operator-mutable session state. Migration must
+	// transport the source's current thread/approval mode rather than failing
+	// merely because this target record is stale.
+	targetWorkspace.Thread = sourceWorkspace.Thread + "-stale"
+	targetWorkspace.ApprovalMode = "plan"
+	targetWorkspace.PublishedURL = ""
+	targetWorkspace.PublishedBranch = ""
+	targetWorkspace.PublishedCommit = ""
+	targetWorkspace.PublishPendingCommits = []string{"stale"}
+	targetWorkspace.PublishedAt = time.Time{}
+	targetWorkspace.PublishUpdatedAt = time.Time{}
+	if err := os.MkdirAll(filepath.Join(targetState, "tasks", targetWorkspace.ID), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := targetWorkspace.Save(targetState); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(sourceWorkspace.Path, "sample.txt"), []byte("migrated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceWorkspace.Path, "untracked.txt"), []byte("carried\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetPath, "sample.txt"), []byte("target-local-divergence\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sourceTaskDir := filepath.Join(sourceState, "tasks", sourceWorkspace.ID)
+	targetTaskDir := filepath.Join(targetState, "tasks", sourceWorkspace.ID)
+	if err := os.WriteFile(filepath.Join(targetTaskDir, "evidence.json"), []byte("stale target evidence\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleRestoreDir := filepath.Join(targetTaskDir, workspace.RestoreArtifactDirectory, "bbbbbbbbbbbbbbbbbbbbbbbb", workspace.RestoreArtifactBefore)
+	if err := os.MkdirAll(staleRestoreDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staleRestoreDir, "patch.diff"), []byte("stale restore artifact\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetTaskDir, "restore-history.jsonl"), []byte(`{"time":"2026-01-01T00:00:00Z","checkpoint":"cccccccccccccccccccccccc","safety_checkpoint":"dddddddddddddddddddddddd","status":"restored"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	historicalCheckpoint, err := t3.CreateCheckpoint(ctx, sourceWorkspace.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	historicalSafety, err := t3.CreateCheckpoint(ctx, sourceWorkspace.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceTaskDir, "patch.diff"), []byte("diff evidence\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	history := fmt.Sprintf(`{"time":"2025-01-01T00:00:00Z","checkpoint":%q,"safety_checkpoint":%q,"status":"restored"}`+"\n", historicalCheckpoint, historicalSafety)
+	if err := os.WriteFile(filepath.Join(sourceTaskDir, "restore-history.jsonl"), []byte(history), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restoreDir := filepath.Join(sourceTaskDir, workspace.RestoreArtifactDirectory, historicalSafety, workspace.RestoreArtifactBefore)
+	if err := os.MkdirAll(restoreDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(restoreDir, "patch.diff"), []byte("immutable rollback diff\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(root, "service.db")
+	openStore := func(identity string) *t3.ServiceStore {
+		t.Helper()
+		identityDir := filepath.Join(root, identity)
+		if err := os.MkdirAll(identityDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		store, err := t3.OpenServiceStoreWithPlacementIdentity(dbPath, identityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	newService := func(store *t3.ServiceStore, disableWorkers bool) *t3.Service {
+		t.Helper()
+		cfg := t3.ServiceConfig{Store: store, DisableWorkers: disableWorkers, Token: "test-token", WorkerHeartbeatInterval: 20 * time.Millisecond}
+		if !disableWorkers {
+			cfg.Workers = 1
+		}
+		service, err := t3.NewService(cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = service.Close() })
+		return service
+	}
+	sourceStore := openStore("source-identity")
+	sourceService := newService(sourceStore, false)
+	// Checkout migration normally applies to a task whose first-use routing
+	// authority already exists at the source. Create that row before the target
+	// and control-plane services start their discovery loops; otherwise either
+	// side of the deliberately overlapping pre-migration scan can win a race and
+	// make the test exercise operator conflict recovery rather than migration.
+	if _, err := t3.EnsureStoreWorkerAssignment(ctx, sourceStore, sourceWorkspace.ID, sourceService.ExecutionPlacement()); err != nil {
+		t.Fatal(err)
+	}
+	targetService := newService(openStore("target-identity"), false)
+	controlService := newService(openStore("control-identity"), true)
+	if sourceService.ExecutionPlacement() == targetService.ExecutionPlacement() {
+		t.Fatal("test placement identities must be distinct")
+	}
+	for _, registration := range []struct {
+		service *t3.Service
+		state   string
+	}{
+		{sourceService, sourceState},
+		{targetService, targetState},
+	} {
+		registered, err := serviceWorkspaceFor(ctx, registration.state, sourceWorkspace.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The test intentionally shares one SQLite file across synthetic execution
+		// domains; production uses network SQL for that topology. Registration's
+		// endpoint consistency check is therefore cleared only in this fixture,
+		// while every migration/artifact compare-and-swap still uses the shared DB.
+		registered.Config.ExpectedServiceStoreFingerprint = ""
+		if err := registration.service.RegisterWorkspace(registered); err != nil {
+			t.Fatal(err)
+		}
+		registration.service.NoteWorkspaceScan([]string{sourceWorkspace.ID})
+	}
+
+	waitForMigrationCondition(t, "source and target heartbeats", func() bool {
+		entries, err := controlService.WorkerDirectory(ctx)
+		if err != nil {
+			return false
+		}
+		seen := map[string]bool{}
+		for _, entry := range entries {
+			for _, capability := range entry.Agents {
+				if capability.Name == sourceWorkspace.ID {
+					seen[capability.Placement] = true
+				}
+			}
+		}
+		return seen[sourceService.ExecutionPlacement()] && seen[targetService.ExecutionPlacement()]
+	})
+
+	migration, err := controlService.StartServiceCheckoutMigration(ctx, sourceWorkspace.ID, targetService.ExecutionPlacement(), sourceService.ExecutionPlacement())
+	if err != nil {
+		t.Fatalf("start migration: %v", err)
+	}
+	if migration.State != t3.ServiceMigrationHold && migration.State != t3.ServiceMigrationExport {
+		t.Fatalf("initial migration state %q", migration.State)
+	}
+
+	if err := controlService.ReconcileServiceMigrations(ctx); err != nil {
+		t.Fatalf("activate migration hold: %v", err)
+	}
+	if _, err := sourceService.EnqueuePrompt(ctx, sourceWorkspace.ID, sourceWorkspace.Thread, "must not cross migration hold"); !errors.Is(err, t3.ErrServiceWorkerAssignmentMigrating) {
+		t.Fatalf("local placement admission bypassed migration hold: %v", err)
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if err := controlService.ReconcileServiceMigrations(ctx); err != nil {
+			t.Fatalf("reconcile migration: %v", err)
+		}
+		if err := processServiceMigrations(ctx, sourceState, sourceService); err != nil {
+			t.Fatalf("process source migration: %v", err)
+		}
+		if err := processServiceMigrations(ctx, targetState, targetService); err != nil {
+			t.Fatalf("process target migration: %v", err)
+		}
+		migration, err = controlService.ServiceMigration(ctx, sourceWorkspace.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if migration.State == t3.ServiceMigrationCompleted {
+			break
+		}
+		if migration.State == t3.ServiceMigrationFailed || migration.State == t3.ServiceMigrationCancelled {
+			t.Fatalf("migration reached terminal state %q: %s", migration.State, migration.Error)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("migration did not complete; last row %+v", migration)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	entries, err := controlService.WorkerDirectory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migratedHeartbeatOK := false
+	for _, entry := range entries {
+		for _, capability := range entry.Agents {
+			if capability.Name != sourceWorkspace.ID || capability.Placement != targetService.ExecutionPlacement() {
+				continue
+			}
+			metadata := map[string]string{}
+			if err := json.Unmarshal(capability.Metadata, &metadata); err != nil {
+				t.Fatalf("decode migrated target heartbeat metadata: %v", err)
+			}
+			migratedHeartbeatOK = t3.ServiceWorkspaceRoutingThread(metadata) == sourceWorkspace.Thread
+		}
+	}
+	if !migratedHeartbeatOK {
+		t.Fatalf("target heartbeat did not publish migrated active thread %q", sourceWorkspace.Thread)
+	}
+	// The source service intentionally retains its old checkout/factory for
+	// drain evidence, but once assignment authority moves it must act as an
+	// admission client of the target rather than failing every revision with a
+	// source-placement conflict. Make the target's operator fork visible only in
+	// its heartbeat; the retained source workspace.json still names the root, so
+	// revision routing must follow authoritative target metadata rather than the
+	// stale local file.
+	if err := sourceService.ReconcileServiceMigrations(ctx); err != nil {
+		t.Fatalf("reconcile migrated source admission registration: %v", err)
+	}
+	seedStore, err := t3.OpenServiceStoreWithPlacementIdentity(dbPath, filepath.Join(root, "seed-identity"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forkThread := sourceWorkspace.Thread + "-fork"
+	for _, thread := range []string{sourceWorkspace.Thread, forkThread} {
+		handle, err := seedStore.Threads.Create(ctx, log.Header{ID: thread, Meta: map[string]string{
+			"agent": sourceWorkspace.ID, "thread": thread, "workdir": targetPath,
+		}})
+		if err != nil {
+			_ = seedStore.Close()
+			t.Fatal(err)
+		}
+		if err := handle.Close(); err != nil {
+			_ = seedStore.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := seedStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	migratedItem, err := workspace.Open(ctx, targetState, sourceWorkspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migratedItem.Thread = forkThread
+	if err := migratedItem.Save(targetState); err != nil {
+		t.Fatal(err)
+	}
+	migratedExport, err := serviceWorkspaceFor(ctx, targetState, sourceWorkspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := targetService.UpdateWorkspaceMetadata(sourceWorkspace.ID, migratedExport.Metadata); err != nil {
+		t.Fatal(err)
+	}
+	if err := targetService.PublishWorkerHeartbeatNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	control := serviceControl{state: sourceState, service: sourceService}
+	api := httptest.NewServer(control.handler("test-token", sourceService.Handler()))
+	defer api.Close()
+	code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/"+sourceWorkspace.ID+"/revise", "test-token", map[string]string{"prompt": "post-migration revision"})
+	if code != 202 {
+		t.Fatalf("post-migration revise through source console %d: %s", code, body)
+	}
+	var revision struct {
+		Thread string `json:"thread"`
+	}
+	if err := json.Unmarshal(body, &revision); err != nil {
+		t.Fatal(err)
+	}
+	if revision.Thread != forkThread {
+		t.Fatalf("post-migration revision thread %q, want authoritative target fork %q", revision.Thread, forkThread)
+	}
+	discovery, err := sourceService.DiscoverRemoteWorkspaces(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	discoveredTarget := false
+	for _, remote := range discovery.Workspaces {
+		if remote.Name == sourceWorkspace.ID && remote.Placement == targetService.ExecutionPlacement() {
+			discoveredTarget = true
+		}
+	}
+	if !discoveredTarget {
+		t.Fatalf("source discovery hid migrated target: %+v", discovery)
+	}
+
+	artifactMetadata, err := controlService.ListServiceArtifactMetadata(ctx, sourceWorkspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patchPublisher := ""
+	for _, meta := range artifactMetadata {
+		if strings.HasPrefix(meta.Name, "migration-") {
+			t.Fatalf("completed migration package artifact was not removed: %+v", meta)
+		}
+		if meta.Name == "patch.diff" {
+			patchPublisher = meta.Publisher
+		}
+	}
+	if patchPublisher != targetService.ExecutionPlacement() {
+		t.Fatalf("migrated patch publisher=%q, want target placement %q", patchPublisher, targetService.ExecutionPlacement())
+	}
+	assignment, err := controlService.WorkerAssignment(ctx, sourceWorkspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assignment.Placement != targetService.ExecutionPlacement() || assignment.State != t3.ServiceWorkerAssignmentActive {
+		t.Fatalf("assignment after migration = %+v", assignment)
+	}
+	migrated, err := os.ReadFile(filepath.Join(targetPath, "sample.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(migrated) != "migrated\n" {
+		t.Fatalf("target sample.txt = %q", migrated)
+	}
+	carried, err := os.ReadFile(filepath.Join(targetPath, "untracked.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(carried) != "carried\n" {
+		t.Fatalf("target untracked.txt = %q", carried)
+	}
+	migratedPatch, err := os.ReadFile(filepath.Join(targetState, "tasks", sourceWorkspace.ID, "patch.diff"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(migratedPatch) != "diff evidence\n" {
+		t.Fatalf("target patch.diff = %q", migratedPatch)
+	}
+	if _, err := os.Stat(filepath.Join(targetState, "tasks", sourceWorkspace.ID, "evidence.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale target evidence survived migration: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(targetState, "tasks", sourceWorkspace.ID, workspace.RestoreArtifactDirectory, "bbbbbbbbbbbbbbbbbbbbbbbb", workspace.RestoreArtifactBefore, "patch.diff")); err != nil {
+		t.Fatalf("target pre-migration restore artifact was not preserved: %v", err)
+	}
+	migratedRollbackPatch, err := os.ReadFile(filepath.Join(targetState, "tasks", sourceWorkspace.ID, workspace.RestoreArtifactDirectory, historicalSafety, workspace.RestoreArtifactBefore, "patch.diff"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(migratedRollbackPatch) != "immutable rollback diff\n" {
+		t.Fatalf("target restore artifact = %q", migratedRollbackPatch)
+	}
+	audit, err := workspace.ReadRestoreAudit(targetState, sourceWorkspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(audit) < 4 || audit[len(audit)-1].Status != "migration-restored" || audit[len(audit)-1].SafetyCheckpoint == "" {
+		t.Fatalf("migration restore audit missing safety record: %+v", audit)
+	}
+	if audit[len(audit)-2].Status != "migration-started" || audit[len(audit)-2].SafetyCheckpoint != audit[len(audit)-1].SafetyCheckpoint {
+		t.Fatalf("migration restore audit missing pre-mutation safety record: %+v", audit)
+	}
+	foundTargetAudit := false
+	foundSourceAudit := false
+	for _, entry := range audit {
+		if entry.SafetyCheckpoint == "dddddddddddddddddddddddd" {
+			foundTargetAudit = true
+		}
+		if entry.SafetyCheckpoint == historicalSafety {
+			foundSourceAudit = true
+		}
+	}
+	if !foundTargetAudit || !foundSourceAudit {
+		t.Fatalf("migration dropped source/target restore audit: %+v", audit)
+	}
+	for _, id := range []string{historicalCheckpoint, historicalSafety} {
+		commitRef, indexRef, metaRef, err := t3.CheckpointRefs(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range []string{commitRef, indexRef, metaRef} {
+			if err := workspace.MigrationObjectExists(ctx, targetPath, ref); err != nil {
+				t.Fatalf("historical checkpoint %s ref %s was not transported: %v", id, ref, err)
+			}
+		}
+	}
+	reopened, err := workspace.Open(ctx, targetState, sourceWorkspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.Path != targetPath || reopened.Repository != targetRepo {
+		t.Fatalf("migration overwrote target-local workspace metadata: %+v", reopened)
+	}
+	if reopened.Checkpoint != migration.CheckpointID {
+		t.Fatalf("target workspace checkpoint=%q, want migrated checkpoint %q", reopened.Checkpoint, migration.CheckpointID)
+	}
+	if reopened.Thread != forkThread || reopened.ApprovalMode != sourceWorkspace.ApprovalMode ||
+		reopened.PublishedURL != sourceWorkspace.PublishedURL || reopened.PublishedBranch != sourceWorkspace.PublishedBranch ||
+		reopened.PublishedCommit != sourceWorkspace.PublishedCommit || len(reopened.PublishPendingCommits) != 1 ||
+		reopened.PublishPendingCommits[0] != pendingCommit || !reopened.PublishedAt.Equal(sourceWorkspace.PublishedAt) ||
+		!reopened.PublishUpdatedAt.Equal(sourceWorkspace.PublishUpdatedAt) {
+		t.Fatalf("migration did not transport mutable session/publication state: %+v", reopened)
+	}
+	migrationTestGit(t, targetPath, "cat-file", "-e", publishedCommit+"^{commit}")
+	migrationTestGit(t, targetPath, "cat-file", "-e", pendingCommit+"^{commit}")
+}
+
+func TestInspectServiceMigrationPackageRejectsUnsafeAndUnknownEntries(t *testing.T) {
+	build := func(name string) []byte {
+		t.Helper()
+		var compressed bytes.Buffer
+		gz := gzip.NewWriter(&compressed)
+		tw := tar.NewWriter(gz)
+		write := func(entryName string, data []byte) {
+			t.Helper()
+			if err := tw.WriteHeader(&tar.Header{Name: entryName, Mode: 0o600, Size: int64(len(data))}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		manifest, err := json.Marshal(serviceMigrationManifest{Version: serviceMigrationPackageVersion, Task: "task-test", CheckpointID: "0123456789abcdef01234567"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		write("manifest.json", manifest)
+		write("migration.bundle", []byte("bundle"))
+		write("workspace.json", []byte("{}"))
+		write(name, []byte("bad"))
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return compressed.Bytes()
+	}
+	for _, name := range []string{"../escape", "absolute/../..//x", "restore-artifacts/evil/name", "unexpected.bin"} {
+		if _, _, err := inspectServiceMigrationPackage(build(name)); err == nil {
+			t.Fatalf("package entry %q unexpectedly accepted", name)
+		}
+	}
+}
+
+func mustMigrationRevision(t *testing.T, store *t3.ServiceStore, ctx context.Context, task string) int64 {
+	t.Helper()
+	migration, err := store.ServiceMigration(ctx, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return migration.Revision
+}
+
+func TestServiceMigrationExportImportCompletionRequiresClaimOwner(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "service.db")
+	identity := filepath.Join(t.TempDir(), "identity")
+	if err := os.MkdirAll(identity, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := t3.OpenServiceStoreWithPlacementIdentity(dbPath, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.StartServiceMigration(ctx, "task-owner", "source-placement", "target-placement"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ActivateServiceMigration(ctx, "task-owner"); err != nil {
+		t.Fatal(err)
+	}
+	if _, claimed, err := store.ClaimServiceMigration(ctx, "task-owner", t3.ServiceMigrationExport, "worker-a", mustMigrationRevision(t, store, ctx, "task-owner")); err != nil || !claimed {
+		t.Fatalf("claim export claimed=%v err=%v", claimed, err)
+	}
+	if _, err := store.CompleteServiceMigrationExport(ctx, "task-owner", "worker-b", "artifact", "checkpoint"); !errors.Is(err, t3.ErrServiceMigrationConflict) {
+		t.Fatalf("foreign worker completed export: %v", err)
+	}
+	if _, err := store.CompleteServiceMigrationExport(ctx, "task-owner", "worker-a", "artifact", "checkpoint"); err != nil {
+		t.Fatalf("owning worker complete export: %v", err)
+	}
+	if _, claimed, err := store.ClaimServiceMigration(ctx, "task-owner", t3.ServiceMigrationExported, "worker-a", mustMigrationRevision(t, store, ctx, "task-owner")); err != nil || !claimed {
+		t.Fatalf("claim import claimed=%v err=%v", claimed, err)
+	}
+	if err := store.RenewServiceMigrationClaim(ctx, "task-owner", "worker-a", t3.ServiceMigrationImporting); err != nil {
+		t.Fatalf("owning worker renew import claim: %v", err)
+	}
+	if err := store.RenewServiceMigrationClaim(ctx, "task-owner", "worker-b", t3.ServiceMigrationImporting); !errors.Is(err, t3.ErrServiceMigrationConflict) {
+		t.Fatalf("foreign worker renewed import claim: %v", err)
+	}
+	if _, err := store.RecordServiceMigrationImportSafety(ctx, "task-owner", "worker-b", "safety"); !errors.Is(err, t3.ErrServiceMigrationConflict) {
+		t.Fatalf("foreign worker recorded import safety: %v", err)
+	}
+	if _, err := store.RecordServiceMigrationImportSafety(ctx, "task-owner", "worker-a", "safety"); err != nil {
+		t.Fatalf("owning worker record import safety: %v", err)
+	}
+}
+
+func TestControlPlaneScanDoesNotExecuteMigrationRows(t *testing.T) {
+	ctx := context.Background()
+	state := t.TempDir()
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "migration-scan-control-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	if _, err := store.StartServiceMigration(ctx, "task-no-local-workspace", store.ExecutionPlacement(), "target-placement"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ActivateServiceMigration(ctx, "task-no-local-workspace"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, warnings := scanServiceWorkspaces(ctx, state, service, ""); len(warnings) != 0 {
+		t.Fatalf("control-plane scan warnings: %v", warnings)
+	}
+	migration, err := store.ServiceMigration(ctx, "task-no-local-workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migration.State != t3.ServiceMigrationExport {
+		t.Fatalf("control-plane scan changed migration state to %q", migration.State)
+	}
+}
+
+func TestMigrationRestoreHistoryExtractionStagesBeforeAtomicMerge(t *testing.T) {
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	tw := tar.NewWriter(gz)
+	source := []byte("{\"id\":\"source\"}\n")
+	if err := tw.WriteHeader(&tar.Header{Name: "restore-history.jsonl", Mode: 0o600, Size: int64(len(source))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(source); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	taskDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(taskDir, "restore-history.jsonl"), []byte("{\"id\":\"target\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(taskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := extractServiceMigrationFiles(compressed.Bytes(), root); err != nil {
+		t.Fatal(err)
+	}
+	// This is the crash window that previously lost audit data: bulk extraction
+	// has finished but the merge has not run. The original target audit must
+	// still be complete, with transported bytes isolated under a staging name.
+	current, err := root.ReadFile("restore-history.jsonl")
+	if err != nil || string(current) != "{\"id\":\"target\"}\n" {
+		t.Fatalf("target history before merge = %q, %v", current, err)
+	}
+	staged, err := root.ReadFile(serviceMigrationRestoreHistoryStaging)
+	if err != nil || string(staged) != string(source) {
+		t.Fatalf("staged source history = %q, %v", staged, err)
+	}
+	if err := mergeServiceMigrationRestoreHistory(root); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := root.ReadFile("restore-history.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(merged) != "{\"id\":\"source\"}\n{\"id\":\"target\"}\n" {
+		t.Fatalf("merged restore history = %q", merged)
+	}
+	if _, err := root.Stat(serviceMigrationRestoreHistoryStaging); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged restore history cleanup error = %v", err)
+	}
+}
+
+func TestStripTransportedRestoreHistoryPrefix(t *testing.T) {
+	source := []byte("{\"id\":1}\n")
+	target := append(append([]byte(nil), source...), []byte("{\"id\":2}\n")...)
+	if got := stripTransportedRestoreHistoryPrefix(target, source); string(got) != "{\"id\":2}\n" {
+		t.Fatalf("strip merged source prefix = %q", got)
+	}
+	independent := []byte("{\"id\":0}\n")
+	if got := stripTransportedRestoreHistoryPrefix(independent, source); string(got) != string(independent) {
+		t.Fatalf("independent audit changed = %q", got)
+	}
+}
+
+// TestMigrationPackageToleratesPrunedPublicationObjects reproduces the normal
+// Git object-lifecycle edge for publication recovery metadata. Once the object
+// is gone locally it is already unusable to publish retry logic; that loss must
+// not make the otherwise intact checkout impossible to migrate.
+func TestMigrationPackageToleratesPrunedPublicationObjects(t *testing.T) {
+	ctx := context.Background()
+	state, repo := t.TempDir(), t.TempDir()
+	migrationTestGit(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("sample\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, repo, "add", "sample.txt")
+	migrationTestGit(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	item, err := workspace.Prepare(ctx, repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.PublishedCommit = "0123456789abcdef0123456789abcdef01234567"
+	item.PublishPendingCommits = []string{"89abcdef012345670123456789abcdef01234567"}
+	if err := item.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	checkpointID, err := t3.CreateCheckpoint(ctx, item.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := buildServiceMigrationPackage(ctx, state, item, checkpointID)
+	if err != nil {
+		t.Fatalf("build migration package with pruned publication objects: %v", err)
+	}
+	manifest, _, err := inspectServiceMigrationPackage(pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.PublicationCommitIDs) != 0 {
+		t.Fatalf("pruned publication objects were recorded as transported: %+v", manifest.PublicationCommitIDs)
+	}
+}
+
+// TestMigrationPackageToleratesPrunedPublicationObject reproduces the object-
+// lifetime edge of publication recovery metadata. The object ID is useful
+// provenance even after local GC makes the object unavailable; losing that
+// already-unrecoverable object must not make the whole checkout unmigratable.
+func TestMigrationPackageToleratesPrunedPublicationObject(t *testing.T) {
+	ctx := context.Background()
+	state, repo := t.TempDir(), t.TempDir()
+	migrationTestGit(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, repo, "add", "sample.txt")
+	migrationTestGit(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	item, err := workspace.Prepare(ctx, repo, state, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.Thread = t3.ServiceThreadID(item.ID)
+	item.SessionBackend = workspace.SessionBackendSharedSQL
+	baseTree := migrationTestGit(t, repo, "rev-parse", "HEAD^{tree}")
+	item.PublishedCommit = migrationTestGit(t, repo, "commit-tree", baseTree, "-p", "HEAD", "-m", "pruned publication")
+	if err := item.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	checkpointID, err := t3.CreateCheckpoint(ctx, item.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, repo, "prune", "--expire=now")
+	if err := workspace.MigrationObjectExists(ctx, item.Path, item.PublishedCommit+"^{commit}"); err == nil {
+		t.Fatal("test fixture publication object is still present after prune")
+	}
+	if _, err := buildServiceMigrationPackage(ctx, state, item, checkpointID); err != nil {
+		t.Fatalf("migration package with pruned publication object: %v", err)
+	}
+}

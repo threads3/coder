@@ -138,6 +138,7 @@ type serviceTaskDetailResponse struct {
 	Artifacts           serviceArtifactsSummary       `json:"artifacts"`
 	RestoreHistory      []workspace.RestoreAuditEntry `json:"restore_history,omitempty"`
 	RestoreHistoryError string                        `json:"restore_history_error,omitempty"`
+	Migration           *t3.ServiceMigration          `json:"migration,omitempty"`
 }
 
 // installConsole registers the human console and its product read APIs. The
@@ -206,6 +207,28 @@ func summarizeServiceTask(w workspace.Workspace, registered bool) serviceTaskSum
 		Registered:      registered,
 		PublishedAt:     w.PublishedAt,
 	}
+}
+
+// summarizeLocalServiceTask overlays authoritative remote routing state onto a
+// local checkout record after migration. The retained file remains valuable for
+// artifacts and checkpoint history, but its mutable Thread field freezes at the
+// export snapshot; showing it as current would make console transcript and
+// approval controls target the pre-migration branch.
+func (c serviceControl) summarizeLocalServiceTask(ctx context.Context, item workspace.Workspace, registered bool) serviceTaskSummary {
+	summary := summarizeServiceTask(item, registered)
+	thread, remoteAuthority, err := c.service.AssignedRemoteWorkspaceRoutingThread(ctx, item.ID)
+	if !remoteAuthority {
+		return summary
+	}
+	if err != nil {
+		// An empty thread is deliberately safer than a known-stale local thread:
+		// console actions requiring a thread disable instead of silently operating
+		// on the pre-migration branch while the authoritative heartbeat is bad.
+		summary.Thread = ""
+		return summary
+	}
+	summary.Thread = thread
+	return summary
 }
 
 // summarizeRemoteServiceTask projects immutable heartbeat metadata into the
@@ -339,7 +362,7 @@ func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
 	for _, item := range items {
 		shown[item.ID] = true
 		assignment, hasAssignment := assignments[item.ID]
-		out.Tasks = append(out.Tasks, withServiceAssignment(summarizeServiceTask(item, c.service.WorkspaceRegistered(item.ID)), assignment, hasAssignment))
+		out.Tasks = append(out.Tasks, withServiceAssignment(c.summarizeLocalServiceTask(r.Context(), item, c.service.WorkspaceRegistered(item.ID)), assignment, hasAssignment))
 	}
 	for _, warning := range warnings {
 		out.Warnings = append(out.Warnings, warning.Error())
@@ -460,8 +483,24 @@ func (c serviceControl) taskAssignment(ctx context.Context, id string) (t3.Servi
 	return assignment, true, nil
 }
 
+func (c serviceControl) taskMigration(ctx context.Context, id string) (*t3.ServiceMigration, error) {
+	migration, err := c.service.ServiceMigration(ctx, id)
+	if errors.Is(err, t3.ErrServiceMigrationNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &migration, nil
+}
+
 func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	migration, migrationErr := c.taskMigration(r.Context(), id)
+	if migrationErr != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read checkout migration: %w", migrationErr))
+		return
+	}
 	assignment, hasAssignment, assignmentErr := c.taskAssignment(r.Context(), id)
 	if assignmentErr != nil {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read worker assignment: %w", assignmentErr))
@@ -486,6 +525,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 			writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
 				serviceTaskSummary: withServiceAssignment(summarizeServiceAssignmentTask(assignment), assignment, true),
 				RemoteLimitation:   "only the durable assignment lifecycle row remains visible on this control plane; local task metadata and remote checkout files are unavailable, so reinstatement requires a worker domain that still scans the same task identity",
+				Migration:          migration,
 			})
 			return
 		}
@@ -494,6 +534,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 			serviceTaskSummary: summary,
 			RemoteLimitation:   "remote workspace checkout files and checkpoint restore remain unavailable on this control plane; transcript, approvals, cancellation, revision and replicated review artifacts use the shared durable SQL state",
 			Artifacts:          c.readRemoteServiceArtifactSummary(r.Context(), id),
+			Migration:          migration,
 		})
 		return
 	}
@@ -502,12 +543,13 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 	if historyErr != nil {
 		historyError = historyErr.Error()
 	}
-	summary := withServiceAssignment(summarizeServiceTask(item, c.service.WorkspaceRegistered(id)), assignment, hasAssignment)
+	summary := withServiceAssignment(c.summarizeLocalServiceTask(r.Context(), item, c.service.WorkspaceRegistered(id)), assignment, hasAssignment)
 	writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
 		serviceTaskSummary:  summary,
 		Artifacts:           readServiceArtifactSummary(c.state, id),
 		RestoreHistory:      history,
 		RestoreHistoryError: historyError,
+		Migration:           migration,
 	})
 }
 

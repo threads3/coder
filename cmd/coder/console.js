@@ -8,6 +8,7 @@ const state = {
   workerRemoteSyncError: '',
   workerFetchError: '',
   workerNotice: '',
+  decommissionedPlacements: [],
   statuses: new Map(),
   runs: new Map(),
   transcripts: new Map(),
@@ -122,14 +123,17 @@ async function refreshTasks() {
     // endpoint failure must not hide the existing task list because discovery
     // is operational evidence rather than execution authority.
     const workersPromise = api('/coder/v1/workers').catch((err) => ({ workers: [], fetch_error: err.message }));
+    const decommissionedPromise = api('/coder/v1/placements/decommissioned').catch(() => ({ placements: [] }));
     const data = await api('/coder/v1/tasks');
     const workers = await workersPromise;
+    const decommissioned = await decommissionedPromise;
     state.tasks = data.tasks || [];
     state.workers = workers.workers || [];
     state.workerDiagnostics = workers.heartbeat_error || '';
     state.workerRemoteSyncError = workers.remote_sync_error || '';
     state.workerFetchError = workers.fetch_error || '';
     state.workerNotice = workers.remote_execution_notice || '';
+    state.decommissionedPlacements = decommissioned.placements || [];
     renderWorkers();
     renderTasks(data.warnings || []);
     await Promise.all(state.tasks.filter((task) => task.thread_id).map(refreshThreadStatus));
@@ -157,6 +161,7 @@ function renderWorkers() {
   if (state.workerFetchError) diagnosticParts.push('worker directory refresh failed: ' + state.workerFetchError);
   if (state.workerDiagnostics) diagnosticParts.push('local worker heartbeat: ' + state.workerDiagnostics);
   if (state.workerRemoteSyncError) diagnosticParts.push('remote assignment sync: ' + state.workerRemoteSyncError);
+  if (state.decommissionedPlacements.length) diagnosticParts.push('decommissioned placements: ' + state.decommissionedPlacements.map((row) => row.placement).join(', '));
   diagnostics.textContent = diagnosticParts.join('\n');
   diagnostics.style.color = diagnosticParts.length ? '#92400e' : '';
   if (state.workerNotice) $('workerNotice').textContent = state.workerNotice;
@@ -180,6 +185,17 @@ function renderWorkers() {
     const domains = el('td');
     const placements = Array.isArray(worker.placements) ? worker.placements : [];
     domains.appendChild(el('div', 'key', placements.length ? placements.join('\n') : '(none advertised)'));
+    const retired = new Set(state.decommissionedPlacements.map((row) => row.placement));
+    for (const placement of placements) {
+      if (retired.has(placement)) {
+        domains.appendChild(el('div', 'muted small', placement + ' permanently decommissioned'));
+        continue;
+      }
+      const button = el('button', 'secondary small', 'Decommission ' + placement);
+      button.type = 'button';
+      button.addEventListener('click', () => decommissionPlacement(placement));
+      domains.appendChild(button);
+    }
 
     const capabilities = el('td');
     const agents = Array.isArray(worker.agents) ? worker.agents : [];
@@ -193,6 +209,17 @@ function renderWorkers() {
     heartbeat.appendChild(el('div', 'muted small', worker.heartbeat_at || ''));
     tr.append(id, stateCell, domains, capabilities, heartbeat);
     rows.appendChild(tr);
+  }
+}
+
+async function decommissionPlacement(placement) {
+  if (!confirm('Permanently decommission execution domain ' + placement + '? All task assignments must already be migrated away; workers using it will shut down or refuse to start.')) return;
+  try {
+    const result = await api('/coder/v1/placements/decommission', { method: 'POST', body: { placement } });
+    setMessage(result.notice || 'placement decommissioned', false);
+    refreshTasks();
+  } catch (err) {
+    setMessage(err.message);
   }
 }
 
@@ -797,7 +824,7 @@ function renderRestoreHistory(entries, historyError) {
   // not renumber the audit entries.
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
-    const row = el('div', 'restore-entry ' + (entry.status === 'restored' ? '' : 'failed'));
+    const row = el('div', 'restore-entry ' + (entry.status === 'failed' ? 'failed' : ''));
     row.appendChild(el('div', 'approval-title', (entry.status || 'unknown') + ' · ' + (entry.time || 'unknown time')));
     row.appendChild(el('div', 'key', 'target checkpoint ' + entry.checkpoint));
     row.appendChild(el('div', 'key', 'pre-restore safety checkpoint ' + entry.safety_checkpoint));
@@ -841,24 +868,38 @@ function renderAssignmentControls(detail) {
   const meta = $('assignmentMeta');
   const hint = $('assignmentHint');
   const input = $('assignmentPlacement');
+  const sourceInput = $('assignmentSource');
   const migrate = $('assignmentMigrateButton');
   const reinstate = $('assignmentReinstateButton');
   const revoke = $('assignmentRevokeButton');
+  const migrationMeta = $('migrationMeta');
+  const migrationHint = $('migrationHint');
+  const migrationRetry = $('migrationRetryButton');
+  const migrationCancel = $('migrationCancelButton');
+  const migration = detail && detail.migration;
+  const migrationActive = !!migration && migration.state !== 'completed' && migration.state !== 'failed' && migration.state !== 'cancelled';
+  const migrationUnresolved = !!migration && migration.state !== 'completed' && migration.state !== 'cancelled';
   if (!detail) {
     meta.textContent = '';
     hint.textContent = '';
+    migrationMeta.textContent = '';
+    migrationHint.textContent = '';
     input.value = '';
     input.dataset.taskId = '';
-    migrate.disabled = reinstate.disabled = revoke.disabled = true;
+    sourceInput.value = '';
+    sourceInput.dataset.taskId = '';
+    migrate.disabled = reinstate.disabled = revoke.disabled = migrationRetry.disabled = migrationCancel.disabled = true;
     return;
   }
   if (input.dataset.taskId !== detail.task_id) {
     input.dataset.taskId = detail.task_id;
-    input.value = detail.assignment_placement || detail.remote_placement || '';
+    input.value = detail.remote_placement || detail.assignment_placement || '';
+    sourceInput.dataset.taskId = detail.task_id;
+    sourceInput.value = detail.assignment_placement || detail.remote_placement || '';
   }
   if (!detail.assignment_state) {
     meta.textContent = 'No durable assignment row exists for this task identity.';
-    hint.textContent = detail.remote ? 'Wait for worker synchronization to import the first assignment.' : 'Assignment rows are created for placement-bound remote work or explicit retirement.';
+    hint.textContent = detail.remote ? 'Wait for worker synchronization to import the first assignment.' : 'Assignment rows are created on the first placement-bound durable admission or explicit retirement.';
   } else {
     const placement = detail.assignment_placement || '(no authorized execution domain)';
     meta.textContent = detail.assignment_state + ' · revision ' + detail.assignment_revision + ' · placement ' + placement + (detail.assignment_updated_at ? ' · updated ' + detail.assignment_updated_at : '');
@@ -871,16 +912,54 @@ function renderAssignmentControls(detail) {
     }
   }
   const retired = detail.assignment_state === 'revoked';
-  migrate.disabled = state.mutatingAssignment || !detail.assignment_state || retired;
-  reinstate.disabled = state.mutatingAssignment || !retired;
-  revoke.disabled = state.mutatingAssignment || retired;
-  input.disabled = state.mutatingAssignment || (!detail.assignment_state && !detail.remote);
+  if (migration) {
+    const pieces = [migration.state, 'revision ' + migration.revision, 'source ' + migration.source_placement, 'target ' + migration.target_placement];
+    if (migration.checkpoint_id) pieces.push('checkpoint ' + migration.checkpoint_id);
+    if (migration.target_safety_checkpoint) pieces.push('target safety ' + migration.target_safety_checkpoint);
+    if (migration.error) pieces.push('error: ' + migration.error);
+    migrationMeta.textContent = pieces.join(' · ');
+    if (migration.state === 'failed') {
+      migrationHint.textContent = 'Migration failed and still owns routing recovery; retry it or use the recorded target safety checkpoint before starting another lifecycle operation.';
+    } else {
+      migrationHint.textContent = migrationActive ? 'Checkout migration owns routing until it completes or is cancelled; import begins only after the exported checkpoint package reaches the target.' : 'Migration reached a terminal state.';
+    }
+  } else {
+    migrationMeta.textContent = 'No checkout migration row.';
+    migrationHint.textContent = 'Migration freezes new input, drains admitted work, then transports checkpoint and review artifacts explicitly.';
+  }
+  migrationRetry.disabled = state.mutatingAssignment || !migration || migration.state !== 'failed';
+  migrationCancel.disabled = state.mutatingAssignment || !migration || migration.state === 'completed' || migration.state === 'cancelled' || migration.state === 'exporting' || migration.state === 'importing' || migration.state === 'imported' || migration.state === 'cancelling' || (migration.state === 'failed' && !!migration.target_safety_checkpoint);
+  migrate.disabled = state.mutatingAssignment || retired || migrationUnresolved;
+  reinstate.disabled = state.mutatingAssignment || !retired || migrationUnresolved;
+  revoke.disabled = state.mutatingAssignment || retired || migrationUnresolved;
+  input.disabled = state.mutatingAssignment || migrationUnresolved;
+  sourceInput.disabled = input.disabled;
+}
+
+async function mutateMigration(action) {
+  const detail = state.selectedDetail;
+  if (!detail || state.mutatingAssignment) return;
+  if (action === 'cancel' && !confirm('Cancel checkout migration for ' + detail.task_id + ' while no worker owns a package step?')) return;
+  state.mutatingAssignment = true;
+  renderAssignmentControls(detail);
+  try {
+    const result = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/migration/' + action, { method: 'POST' });
+    setMessage(result.notice || 'migration updated', false);
+    await refreshDetail(true);
+    refreshTasks();
+  } catch (err) {
+    setMessage(err.message);
+  } finally {
+    state.mutatingAssignment = false;
+    if (state.selectedDetail) renderAssignmentControls(state.selectedDetail);
+  }
 }
 
 async function mutateAssignment(action) {
   const detail = state.selectedDetail;
   if (!detail || state.mutatingAssignment) return;
   const placement = $('assignmentPlacement').value.trim();
+  const source = $('assignmentSource').value.trim();
   if (action === 'revoke' && !confirm('Retire durable assignment for ' + detail.task_id + '? New input and rediscovery will stay blocked until explicit reinstatement. Remote files and already queued work are not deleted.')) return;
   if (action !== 'revoke' && !placement) {
     setMessage('target execution-domain placement is required');
@@ -890,7 +969,7 @@ async function mutateAssignment(action) {
   renderAssignmentControls(detail);
   try {
     const options = { method: 'POST' };
-    if (action !== 'revoke') options.body = { placement };
+    if (action !== 'revoke') options.body = action === 'migrate' ? { placement, source } : { placement };
     const result = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/assignment/' + action, options);
     setMessage(result.notice || 'assignment updated', false);
     await refreshDetail(true);
@@ -1934,6 +2013,7 @@ function resetOperationalReadModels() {
   state.workerRemoteSyncError = '';
   state.workerFetchError = '';
   state.workerNotice = '';
+  state.decommissionedPlacements = [];
   state.statuses.clear();
   state.runs.clear();
   state.transcripts.clear();
@@ -1981,6 +2061,8 @@ function install() {
   $('assignmentMigrateButton').addEventListener('click', () => mutateAssignment('migrate'));
   $('assignmentReinstateButton').addEventListener('click', () => mutateAssignment('reinstate'));
   $('assignmentRevokeButton').addEventListener('click', () => mutateAssignment('revoke'));
+  $('migrationRetryButton').addEventListener('click', () => mutateMigration('retry'));
+  $('migrationCancelButton').addEventListener('click', () => mutateMigration('cancel'));
   $('loadPatchButton').addEventListener('click', () => loadArtifact('patch.diff'));
   $('loadPatchMetaButton').addEventListener('click', () => loadArtifact('patch.json'));
   $('loadEvidenceButton').addEventListener('click', () => loadArtifact('evidence.json'));

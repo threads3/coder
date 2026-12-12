@@ -268,3 +268,40 @@ func checkGitEnvironment() error {
 	}
 	return nil
 }
+
+// CheckpointRefs exposes the exact portable refs for host-owned migration
+// transport while keeping x/serve and workspace types out of cmd/coder. The
+// returned names are commit/index/meta order from x/code.
+func CheckpointRefs(id string) (string, string, string, error) {
+	return code.CheckpointRefs(id)
+}
+
+// UndoCheckpoint applies an already materialized checkpoint without performing
+// RestoreCheckpoint's operator-facing preflight. Migration import is one of the
+// few legitimate callers: it performs product-level package validation, target
+// safety checkpointing and workspace serialization before this raw Git restore.
+func UndoCheckpoint(ctx context.Context, dir, id string) error {
+	if err := checkGitEnvironment(); err != nil {
+		return err
+	}
+	return code.UndoCheckpoint(ctx, dir, id)
+}
+
+// CountManagedProcesses exposes the process-lease preflight without performing
+// a restore. Migration package export/import uses it because durable run state
+// intentionally does not include supervised background shells that are allowed
+// to outlive their originating turn.
+func CountManagedProcesses(ctx context.Context, cfg Config) (int, error) {
+	store, closeStore, err := configuredThreadStore(ctx, cfg)
+	if err != nil {
+		return 0, err
+	}
+	if closeStore != nil {
+		defer closeStore()
+	}
+	env, err := code.Prepare(code.Config{Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: code.ModeAsk, SessionStore: store})
+	if err != nil {
+		return 0, err
+	}
+	return codingtools.CountActiveProcesses(filepath.Join(env.SessionDir, "processes"))
+}

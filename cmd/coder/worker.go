@@ -64,7 +64,7 @@ func (r *workerWarningReporter) report(warnings []error) {
 // sense: scanning only makes an agent constructible; it never submits input or
 // starts work by itself.
 func scanWorkerWorkspaces(ctx context.Context, state string, service *t3.Service, tokenFile string, reporter *workerWarningReporter) int {
-	registered, _, warnings := scanServiceWorkspaces(ctx, state, service, tokenFile)
+	registered, _, warnings := scanServiceWorkspacesWithMigrations(ctx, state, service, tokenFile)
 	reporter.report(warnings)
 	return registered
 }
@@ -115,6 +115,18 @@ func workerCommand(ctx context.Context, args []string, stdout, stderr io.Writer)
 	if err != nil {
 		return fail(err)
 	}
+	// A decommission tombstone is permanent and checked before opening queue
+	// consumers. Otherwise an operator could migrate every task away, retire the
+	// domain, and still have a forgotten process resume heartbeat/admission the
+	// next time it starts with the same placement identity.
+	if retired, err := store.ServicePlacementDecommissioned(ctx, store.ExecutionPlacement()); err != nil {
+		_ = store.Close()
+		return fail(fmt.Errorf("inspect worker placement decommission: %w", err))
+	} else if retired {
+		_ = store.Close()
+		fmt.Fprintf(stderr, "coder worker: placement %s is decommissioned; refusing to start\n", store.ExecutionPlacement())
+		return 0
+	}
 	token, err := ephemeralWorkerToken()
 	if err != nil {
 		_ = store.Close()
@@ -147,6 +159,18 @@ func workerCommand(ctx context.Context, args []string, stdout, stderr io.Writer)
 			// though the command context reports cancellation.
 			return 0
 		case <-ticker.C:
+			retired, err := service.ServicePlacementDecommissioned(ctx, service.ExecutionPlacement())
+			if err != nil {
+				reporter.report([]error{fmt.Errorf("inspect worker placement decommission: %w", err)})
+				continue
+			}
+			if retired {
+				fmt.Fprintf(stderr, "coder worker: placement %s was decommissioned; shutting down\n", service.ExecutionPlacement())
+				if err := service.Close(); err != nil {
+					return fail(err)
+				}
+				return 0
+			}
 			if registered := scanWorkerWorkspaces(ctx, state, service, *tokenFile, reporter); registered != 0 {
 				fmt.Fprintf(stderr, "coder worker: registered %d workspace agents\n", registered)
 			}
