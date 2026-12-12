@@ -20,6 +20,13 @@ import (
 	"github.com/threads3/coder/internal/workspace"
 )
 
+// serveHTTP is a narrow test seam around the blocking HTTP listener loop. Tests
+// use it to inject the abnormal listener failure path; production behavior is
+// exactly http.Server.Serve and no service state passes through the hook.
+var serveHTTP = func(server *http.Server, listener net.Listener) error {
+	return server.Serve(listener)
+}
+
 // serveCommand runs coder's single-operator worker service. It exposes
 // existing workspaces, explicit dynamic intake/scan, the framework REST/SSE
 // kernel, and a small operator console over one shared SQL thread log and
@@ -228,7 +235,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	serveErr := make(chan error, 1)
-	go func() { serveErr <- server.Serve(listener) }()
+	go func() { serveErr <- serveHTTP(server, listener) }()
 	workerDescription := fmt.Sprintf("%d embedded workers", *workers)
 	if *workers == 0 {
 		workerDescription = "control-plane only (execution requires independent coder worker processes)"
@@ -261,6 +268,10 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	case <-decommissioned:
 		shutdownHTTP()
 	case err := <-serveErr:
+		// An abnormal listener failure bypasses graceful HTTP shutdown, but it is
+		// still service shutdown. Stop hosted polling before waiting on its done
+		// channel; otherwise the process can hang forever with no listener.
+		stopIssueWatches()
 		control.closeRestoresForShutdown()
 		if !errors.Is(err, http.ErrServerClosed) {
 			runErr = err

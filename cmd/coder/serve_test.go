@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -56,6 +57,41 @@ func (b *lockedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+func TestServeCommandListenerFailureStopsIssuePoller(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("CODER_HOME", state)
+	failServe := make(chan struct{})
+	oldServeHTTP := serveHTTP
+	serveHTTP = func(server *http.Server, listener net.Listener) error {
+		<-failServe
+		return errors.New("injected listener failure")
+	}
+	defer func() { serveHTTP = oldServeHTTP }()
+	var stdout bytes.Buffer
+	var stderr lockedBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- serveCommand(context.Background(), []string{"--addr", "127.0.0.1:0", "--workers", "0", "--issue-poll-interval", "5s"}, &stdout, &stderr)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(stderr.String(), "control-plane only") {
+		if time.Now().After(deadline) {
+			close(failServe)
+			t.Fatalf("service did not start: %s", stderr.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(failServe)
+	select {
+	case <-done:
+		// The exact nonzero status is owned by commandError; this regression only
+		// requires the process path to unwind instead of waiting forever for an
+		// issue poller whose HTTP listener is already gone.
+	case <-time.After(2 * time.Second):
+		t.Fatal("listener failure left service shutdown waiting for issue polling")
+	}
 }
 
 func TestServeCommandControlPlaneWorkerFlag(t *testing.T) {
