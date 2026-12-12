@@ -13,6 +13,7 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -832,6 +833,24 @@ func (s *Service) requireAdvertisedAssignmentTarget(ctx context.Context, agent, 
 	if err != nil {
 		return err
 	}
+	// Existing shared-SQL threads bind the exact checkout path in their durable
+	// header. x/code enforces that binding again before every invoke/resume, so
+	// moving routing authority to a same-task scan at a different path would only
+	// produce a migration whose revisions and approvals are guaranteed to fail.
+	// A missing root thread means there is no durable path binding yet (for
+	// example queue-first setup); otherwise the target scan must use the same
+	// cleaned absolute spelling as the thread it claims it can execute.
+	requiredWorkdir := ""
+	threadInfo, statErr := s.store.Threads.Stat(ctx, ServiceThreadID(agent))
+	switch {
+	case statErr == nil:
+		requiredWorkdir = threadInfo.Header.Meta["workdir"]
+	case errors.Is(statErr, log.ErrNotFound):
+		// First-use remote routing has no existing execution binding to preserve.
+		// Admission will create and bind the thread in the target domain.
+	default:
+		return fmt.Errorf("inspect canonical thread workspace binding: %w", statErr)
+	}
 	metadataKeys := map[string]bool{}
 	matched := 0
 	unusable := false
@@ -850,6 +869,10 @@ func (s *Service) requireAdvertisedAssignmentTarget(ctx context.Context, agent, 
 				// merely the same mutable task-name string. coder workers always publish
 				// the canonical thread binding; accepting a missing binding here would
 				// let an older or malformed scan satisfy evidence it never proved.
+				unusable = true
+				continue
+			}
+			if requiredWorkdir != "" && filepath.Clean(metadata[ServiceWorkspaceMetadataWorkspace]) != filepath.Clean(requiredWorkdir) {
 				unusable = true
 				continue
 			}

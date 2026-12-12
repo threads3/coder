@@ -1957,3 +1957,63 @@ func TestServiceRemoteWorkspaceMigrationAllowsOverlappingTargetEvidence(t *testi
 		t.Fatal("target placement was not admitted after source overlap disappeared")
 	}
 }
+
+func TestServiceRemoteWorkspaceMigrationRequiresThreadWorkspacePath(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "remote-migration-workdir-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	const agent = "task-workdir-migration"
+	thread := ServiceThreadID(agent)
+	boundWorkdir := t.TempDir()
+	handle, err := store.Threads.Create(t.Context(), log.Header{ID: thread, Meta: map[string]string{
+		"agent": agent, "thread": thread, "workdir": boundWorkdir,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	queue := store.Queue.(interface {
+		HeartbeatWorker(context.Context, string, serve.SQLWorkerHeartbeat) error
+	})
+	heartbeat := func(placement, workspacePath string) {
+		t.Helper()
+		metadata, err := json.Marshal(map[string]string{
+			ServiceWorkspaceMetadataThread:    thread,
+			ServiceWorkspaceMetadataWorkspace: workspacePath,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := queue.HeartbeatWorker(t.Context(), "worker-workdir", serve.SQLWorkerHeartbeat{
+			Placements: []string{placement},
+			Agents:     []serve.SQLWorkerAgent{{Name: agent, Placement: placement, Metadata: metadata}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heartbeat("coder-exec-before", boundWorkdir)
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	heartbeat("coder-exec-after", t.TempDir())
+	if _, err := service.MigrateServiceWorkerAssignment(t.Context(), agent, "coder-exec-after"); !errors.Is(err, ErrServiceWorkerAssignmentTargetNotAdvertised) {
+		t.Fatalf("migration to a different checkout path: %v", err)
+	}
+	heartbeat("coder-exec-after", boundWorkdir)
+	migrated, err := service.MigrateServiceWorkerAssignment(t.Context(), agent, "coder-exec-after")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migrated.Placement != "coder-exec-after" {
+		t.Fatalf("matching-workdir migration %+v", migrated)
+	}
+}
