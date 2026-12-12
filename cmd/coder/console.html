@@ -56,7 +56,7 @@
 
   <section class="card" id="workerPoolCard">
     <h2>Worker pool</h2>
-    <p class="muted small" id="workerNotice">Operational worker discovery and explicit placement-bound remote assignment across the shared service store. Rows support control of pre-existing scanned remote workspaces; they are not proof of liveness, remote intake support, artifact transport, checkout restore, or a security boundary.</p>
+    <p class="muted small" id="workerNotice">Operational worker discovery and explicit placement-bound remote assignment across the shared service store. Rows support control of pre-existing scanned remote workspaces; they are not proof of liveness, remote intake support, checkout restore, or a security boundary; fixed review artifacts may be replicated through the shared service store.</p>
     <div id="workerDiagnostics"></div>
     <table>
       <thead><tr><th>Worker</th><th>State</th><th>Execution domains</th><th>Workspace capabilities</th><th>Heartbeat</th></tr></thead>
@@ -80,7 +80,7 @@
       <div id="detailContent" class="hidden">
         <dl id="detailMeta"></dl>
         <h3>Worker assignment</h3>
-        <p class="muted small">Durable routing lifecycle for placement-bound work. Retire closes new-input admission without deleting remote files; migrate/reinstate require the target worker domain to advertise the same scanned workspace. Existing queued rows keep their original placement, and neither operation copies checkouts, patches, evidence or other artifacts.</p>
+        <p class="muted small">Durable routing lifecycle for placement-bound work. Retire closes new-input admission without deleting remote files; migrate/reinstate require the target worker domain to advertise the same scanned workspace. Existing queued rows keep their original placement, and neither operation copies checkouts or local workspace files. Fixed review artifacts already replicated to the shared service store remain review history.</p>
         <div id="assignmentMeta" class="muted small"></div>
         <div class="row">
           <input id="assignmentPlacement" type="text" placeholder="target execution-domain placement">

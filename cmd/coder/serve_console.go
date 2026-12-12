@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"embed"
@@ -120,6 +121,11 @@ type serviceArtifactsSummary struct {
 	Patch          servicePatchSummary    `json:"patch"`
 	Evidence       serviceEvidenceSummary `json:"evidence"`
 	ArtifactErrors int                    `json:"artifact_errors"`
+	// ArtifactErrorDetails carries the newest few diagnostics rather than only
+	// a count. Without the text, a remote operator would know that replication
+	// or generation failed but would have no way to see why because the raw
+	// artifact-errors.jsonl file intentionally is not a public artifact API.
+	ArtifactErrorDetails []string `json:"artifact_error_details,omitempty"`
 }
 
 type serviceTaskDetailResponse struct {
@@ -398,7 +404,7 @@ func (c serviceControl) workers(w http.ResponseWriter, r *http.Request) {
 	out := serviceWorkersResponse{
 		Workers:               make([]serviceWorkerStatus, 0, len(entries)),
 		RemoteAssignment:      true,
-		RemoteExecutionNotice: "remote control covers pre-existing scanned workspaces through the shared thread log; remote intake, artifact transport and checkout restore are not implemented",
+		RemoteExecutionNotice: "remote control covers pre-existing scanned workspaces through the shared thread log; fixed review artifacts replicate through the shared service store, while remote intake and checkout restore are not implemented",
 	}
 	for _, entry := range entries {
 		age := now.Sub(entry.HeartbeatAt)
@@ -473,7 +479,8 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 		summary := withServiceAssignment(summarizeRemoteServiceTask(remote, c.service.RemoteWorkspaceRegistered(id), time.Now().UTC()), assignment, hasAssignment)
 		writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
 			serviceTaskSummary: summary,
-			RemoteLimitation:   "remote workspace files, patch artifacts, evidence artifacts and checkpoint restore are unavailable on this control plane; transcript, approvals, cancellation and revision use the shared durable thread",
+			RemoteLimitation:   "remote workspace checkout files and checkpoint restore remain unavailable on this control plane; transcript, approvals, cancellation, revision and replicated review artifacts use the shared durable SQL state",
+			Artifacts:          c.readRemoteServiceArtifactSummary(r.Context(), id),
 		})
 		return
 	}
@@ -489,6 +496,66 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 		RestoreHistory:      history,
 		RestoreHistoryError: historyError,
 	})
+}
+
+// summarizeServiceArtifactParts converts the small metadata artifacts into the
+// console summary once patch presence/size and a bounded reader have been
+// supplied by either the local filesystem or the remote SQL transport. Keeping
+// the parsing backend-independent is important for provenance: a remote
+// replica must produce exactly the same counts as the artifact file that the
+// execution domain wrote, rather than a subtly different console projection.
+func summarizeServiceArtifactParts(patchAvailable bool, patchSize int64, readArtifact func(string) ([]byte, error)) serviceArtifactsSummary {
+	var out serviceArtifactsSummary
+	if patchAvailable {
+		out.Patch.Available = true
+		out.Patch.SizeBytes = patchSize
+	}
+	if raw, err := readArtifact("patch.json"); err == nil {
+		var patch workspace.PatchArtifact
+		if json.Unmarshal(raw, &patch) == nil {
+			out.Patch.Empty = patch.Empty
+			out.Patch.GeneratedAt = patch.GeneratedAt
+			out.Patch.Files = len(patch.Files)
+			out.Patch.ExcludedFiles = len(patch.ExcludedFiles)
+		}
+	}
+	if raw, err := readArtifact("evidence.json"); err == nil {
+		var evidence issueEvidenceArtifact
+		if json.Unmarshal(raw, &evidence) == nil && validateIssueEvidenceArtifact(evidence) == nil {
+			out.Evidence = serviceEvidenceSummary{
+				Available:          true,
+				GeneratedAt:        evidence.GeneratedAt,
+				AttemptedCommands:  len(evidence.AttemptedCommands),
+				SuccessfulCommands: len(evidence.SuccessfulCommands),
+				PendingCommands:    len(evidence.PendingCommands),
+				Claims:             len(evidence.Claims),
+				FalseClaims:        evidence.FalseClaims,
+			}
+		}
+	}
+	if raw, err := readArtifact("artifact-errors.jsonl"); err == nil {
+		lines := strings.Split(string(raw), "\n")
+		for _, line := range lines {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			out.ArtifactErrors++
+			var diagnostic serviceArtifactError
+			text := line
+			if json.Unmarshal([]byte(line), &diagnostic) == nil && diagnostic.Error != "" {
+				text = diagnostic.Time.Format(time.RFC3339) + " " + diagnostic.Kind + ": " + diagnostic.Error
+			}
+			out.ArtifactErrorDetails = append(out.ArtifactErrorDetails, truncateRunes(text, 500))
+		}
+		// The console needs the newest actionable diagnostics, not an unbounded
+		// copy of a long-lived append-only log. Keep the total count exact while
+		// bounding detail text in every detail refresh.
+		if len(out.ArtifactErrorDetails) > 5 {
+			out.ArtifactErrorDetails = append([]string(nil), out.ArtifactErrorDetails[len(out.ArtifactErrorDetails)-5:]...)
+		}
+	}
+	return out
 }
 
 // readServiceArtifactSummary is metadata-only by design. The console can then
@@ -534,41 +601,50 @@ func readServiceArtifactSummary(state, id string) serviceArtifactsSummary {
 		}
 		return raw, nil
 	}
+	patchAvailable := false
+	patchSize := int64(0)
 	if info, err := root.Lstat("patch.diff"); err == nil && info.Mode().IsRegular() {
-		out.Patch.Available = true
-		out.Patch.SizeBytes = info.Size()
+		patchAvailable = true
+		patchSize = info.Size()
 	}
-	if raw, err := readArtifact("patch.json"); err == nil {
-		var patch workspace.PatchArtifact
-		if json.Unmarshal(raw, &patch) == nil {
-			out.Patch.Empty = patch.Empty
-			out.Patch.GeneratedAt = patch.GeneratedAt
-			out.Patch.Files = len(patch.Files)
-			out.Patch.ExcludedFiles = len(patch.ExcludedFiles)
+	return summarizeServiceArtifactParts(patchAvailable, patchSize, readArtifact)
+}
+
+// readRemoteServiceArtifactSummary projects the verified SQL replica with the
+// same parser used for local files. patch.diff remains metadata-only; the three
+// small JSON/diagnostic artifacts are already digest-verified by Read and are
+// capped again here so a valid but unexpectedly large transport object cannot
+// make task-detail polling expensive.
+func (c serviceControl) readRemoteServiceArtifactSummary(ctx context.Context, id string) serviceArtifactsSummary {
+	patchAvailable := false
+	patchSize := int64(0)
+	if meta, err := c.service.ServiceArtifactMetadata(ctx, id, "patch.diff"); err == nil {
+		patchAvailable = true
+		patchSize = meta.Bytes
+	}
+	const maxSummaryArtifactBytes = 16 << 20
+	readArtifact := func(name string) ([]byte, error) {
+		artifact, err := c.service.ReadServiceArtifact(ctx, id, name)
+		if err != nil {
+			return nil, err
 		}
-	}
-	if raw, err := readArtifact("evidence.json"); err == nil {
-		var evidence issueEvidenceArtifact
-		if json.Unmarshal(raw, &evidence) == nil && validateIssueEvidenceArtifact(evidence) == nil {
-			out.Evidence = serviceEvidenceSummary{
-				Available:          true,
-				GeneratedAt:        evidence.GeneratedAt,
-				AttemptedCommands:  len(evidence.AttemptedCommands),
-				SuccessfulCommands: len(evidence.SuccessfulCommands),
-				PendingCommands:    len(evidence.PendingCommands),
-				Claims:             len(evidence.Claims),
-				FalseClaims:        evidence.FalseClaims,
-			}
+		if len(artifact.Data) > maxSummaryArtifactBytes {
+			return nil, errors.New("remote artifact exceeds summary size limit")
 		}
+		return artifact.Data, nil
 	}
-	if raw, err := readArtifact("artifact-errors.jsonl"); err == nil {
-		for _, line := range strings.Split(string(raw), "\n") {
-			if strings.TrimSpace(line) != "" {
-				out.ArtifactErrors++
-			}
-		}
+	return summarizeServiceArtifactParts(patchAvailable, patchSize, readArtifact)
+}
+
+func serviceArtifactContentType(name string) (string, bool) {
+	switch name {
+	case "patch.diff":
+		return "text/plain; charset=utf-8", true
+	case "patch.json", "evidence.json":
+		return "application/json; charset=utf-8", true
+	default:
+		return "", false
 	}
-	return out
 }
 
 // taskArtifact serves exactly the three review artifacts the console knows how
@@ -581,20 +657,32 @@ func (c serviceControl) taskArtifact(w http.ResponseWriter, r *http.Request) {
 	if _, err := workspace.Open(r.Context(), c.state, id); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if remote, ok, remoteErr := c.remoteWorkspace(r.Context(), id); remoteErr == nil && ok && remote.Name != "" {
-				writeServiceError(w, http.StatusConflict, errors.New("remote workspace artifacts are not transported to this control plane"))
+				contentType, valid := serviceArtifactContentType(name)
+				if !valid {
+					writeServiceError(w, http.StatusNotFound, errors.New("unknown artifact"))
+					return
+				}
+				artifact, readErr := c.service.ReadServiceArtifact(r.Context(), id, name)
+				if errors.Is(readErr, t3.ErrServiceArtifactNotFound) {
+					writeServiceError(w, http.StatusNotFound, errors.New("remote artifact replica is unavailable"))
+					return
+				}
+				if readErr != nil {
+					writeServiceError(w, http.StatusConflict, fmt.Errorf("remote artifact replica is corrupt or unavailable: %w", readErr))
+					return
+				}
+				w.Header().Set("Content-Type", contentType)
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.Header().Set("Cache-Control", "no-store")
+				http.ServeContent(w, r, name, artifact.Meta.UpdatedAt, bytes.NewReader(artifact.Data))
 				return
 			}
 		}
 		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
 		return
 	}
-	var contentType string
-	switch name {
-	case "patch.diff":
-		contentType = "text/plain; charset=utf-8"
-	case "patch.json", "evidence.json":
-		contentType = "application/json; charset=utf-8"
-	default:
+	contentType, valid := serviceArtifactContentType(name)
+	if !valid {
 		writeServiceError(w, http.StatusNotFound, errors.New("unknown artifact"))
 		return
 	}

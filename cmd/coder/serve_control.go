@@ -921,6 +921,16 @@ func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, r
 	// would fail immediately with the invocation's already-cancelled context.
 	artifactCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
+	transport := false
+	defer func() {
+		// Transport is deliberately deferred until after every generation branch,
+		// including branches that record an artifact error and return early. That
+		// makes the replicated artifact-errors.jsonl the remote counterpart of the
+		// local diagnostic instead of hiding why patch/evidence stopped moving.
+		if transport {
+			transportArtifactsForTask(artifactCtx, state, id, expectedStoreFingerprint)
+		}
+	}()
 	w, err := workspace.Open(artifactCtx, state, id)
 	if err != nil {
 		recordServiceArtifactError(state, id, "open", err)
@@ -938,6 +948,7 @@ func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, r
 	if w.IssueURL == "" {
 		return
 	}
+	transport = true
 	if _, patchError := writeIssuePatchArtifact(artifactCtx, state, w, io.Discard); patchError != "" {
 		recordServiceArtifactError(state, id, "patch", errors.New(patchError))
 	}
@@ -993,6 +1004,12 @@ func scanServiceWorkspaces(ctx context.Context, state string, service *t3.Servic
 	items, listWarnings := workspace.ListPartial(state)
 	warnings = append(warnings, listWarnings...)
 	scanned = len(items) + len(listWarnings)
+	transportBackend := false
+	if transportCfg, err := t3.LoadServiceStoreConfig(state); err != nil {
+		warnings = append(warnings, fmt.Errorf("artifact transport config unavailable: %w", err))
+	} else {
+		transportBackend = serviceArtifactTransportEnabled(transportCfg.Backend)
+	}
 	constructible := make([]string, 0, len(items))
 	for _, item := range items {
 		exported, err := serviceWorkspaceFor(ctx, state, item.ID)
@@ -1004,20 +1021,43 @@ func scanServiceWorkspaces(ctx context.Context, state string, service *t3.Servic
 			warnings = append(warnings, fmt.Errorf("skip %s: %w", item.ID, err))
 			continue
 		}
+		constructibleNow := false
 		if err := service.RegisterWorkspace(exported); err != nil {
 			if errors.Is(err, t3.ErrServiceWorkspaceExists) {
 				if refreshErr := service.UpdateWorkspaceMetadata(item.ID, exported.Metadata); refreshErr != nil {
 					warnings = append(warnings, fmt.Errorf("refresh %s metadata: %w", item.ID, refreshErr))
-					continue
+				} else {
+					constructibleNow = true
 				}
-				constructible = append(constructible, item.ID)
-				continue
+			} else {
+				warnings = append(warnings, fmt.Errorf("register %s: %w", item.ID, err))
 			}
-			warnings = append(warnings, fmt.Errorf("register %s: %w", item.ID, err))
+		} else {
+			constructibleNow = true
+			registered++
+		}
+		// Artifact replication is intentionally independent of constructibility.
+		// Revocation closes only future input admission; already admitted drain may
+		// still finish and publish its final review artifact. Likewise a store
+		// rotation makes registration fail closed, but this service's existing
+		// backend generation remains the correct transport for work it already
+		// admitted. Scan replication is the recovery path for a publication that
+		// was transiently unavailable at run completion.
+		if transportBackend {
+			needed, freshnessErr := serviceArtifactReplicationNeeded(ctx, state, item.ID, service.ServiceArtifactMetadata)
+			switch {
+			case freshnessErr != nil:
+				warnings = append(warnings, fmt.Errorf("inspect %s artifact transport freshness: %w", item.ID, freshnessErr))
+			case needed:
+				if transportErr := transportArtifactsForTaskThroughService(ctx, service, state, item.ID); transportErr != nil {
+					warnings = append(warnings, fmt.Errorf("replicate %s review artifacts: %w", item.ID, transportErr))
+				}
+			}
+		}
+		if !constructibleNow {
 			continue
 		}
 		constructible = append(constructible, item.ID)
-		registered++
 	}
 	// A missing/deleted record cannot be unregistered because x/serve factories
 	// remain responsible for already admitted drain, but it must immediately

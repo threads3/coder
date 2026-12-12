@@ -2261,9 +2261,40 @@ func TestServiceControlRemoteWorkspaceRevisionExecutesOnRemoteWorker(t *testing.
 	if code != http.StatusConflict {
 		t.Fatalf("remote restore %d: %s", code, body)
 	}
-	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+taskID+"/artifacts/patch.diff", "control-token", nil)
-	if code != http.StatusConflict {
+	// SQLite cross-domain tests model the replication rows explicitly. Production
+	// workers publish them automatically for PostgreSQL/MySQL service stores;
+	// the console read path itself is backend-independent.
+	artifactURL := api.URL + "/coder/v1/tasks/" + taskID + "/artifacts/patch.diff"
+	code, body = serviceControlRequest(t, api.Client(), "GET", artifactURL, "control-token", nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("unreplicated remote artifact %d: %s", code, body)
+	}
+	replicaPatch := []byte("diff --git a/remote.txt b/remote.txt\n+approved remotely\n")
+	replicaPatchMeta := []byte(`{"generated_at":"2026-01-01T00:00:00Z","empty":false,"files":["remote.txt"],"base_commit":"base"}`)
+	replicaEvidence := []byte(`{"version":1,"attempted_commands":["go test ./..."],"successful_commands":["go test ./..."],"false_claims":0}`)
+	replicaErrors := []byte("artifact warning\n")
+	if err := controlStore.ReplaceServiceArtifacts(t.Context(), taskID, []t3.ServiceArtifactSnapshot{
+		{Name: "patch.diff", Data: replicaPatch, Present: true},
+		{Name: "patch.json", Data: replicaPatchMeta, Present: true},
+		{Name: "evidence.json", Data: replicaEvidence, Present: true},
+		{Name: "artifact-errors.jsonl", Data: replicaErrors, Present: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", artifactURL, "control-token", nil)
+	if code != http.StatusOK || !bytes.Equal(body, replicaPatch) {
 		t.Fatalf("remote artifact %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+taskID, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("remote detail with artifacts %d: %s", code, body)
+	}
+	var remoteDetail serviceTaskDetailResponse
+	if err := json.Unmarshal(body, &remoteDetail); err != nil {
+		t.Fatal(err)
+	}
+	if !remoteDetail.Artifacts.Patch.Available || remoteDetail.Artifacts.Patch.Files != 1 || !remoteDetail.Artifacts.Evidence.Available || remoteDetail.Artifacts.Evidence.SuccessfulCommands != 1 || remoteDetail.Artifacts.ArtifactErrors != 1 || len(remoteDetail.Artifacts.ArtifactErrorDetails) != 1 || !strings.Contains(remoteDetail.Artifacts.ArtifactErrorDetails[0], "artifact warning") {
+		t.Fatalf("remote artifact summary mismatch: %+v", remoteDetail.Artifacts)
 	}
 
 	// Graceful worker shutdown removes the heartbeat row. The control plane
