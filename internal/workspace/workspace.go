@@ -41,9 +41,16 @@ type Workspace struct {
 	// this marker only prevents a later operator configuration change from
 	// making resume silently search the wrong database family.
 	SessionStoreBackend string `json:"session_store_backend,omitempty"`
-	Model               string `json:"model,omitempty"`
-	ApprovalMode        string `json:"approval_mode,omitempty"`
-	Checkpoint          string `json:"checkpoint_id,omitempty"`
+	// SessionStoreEndpoint is the non-secret logical network endpoint (host or
+	// socket plus database/schema identity, never the password) selected at
+	// launch. It lets resume and restore distinguish credential rotation on the
+	// same database from pointing the same backend family at a different
+	// database. SQLite leaves it empty because the fixed service path is already
+	// part of the local state layout.
+	SessionStoreEndpoint string `json:"session_store_endpoint,omitempty"`
+	Model                string `json:"model,omitempty"`
+	ApprovalMode         string `json:"approval_mode,omitempty"`
+	Checkpoint           string `json:"checkpoint_id,omitempty"`
 	// Budget and fallback settings are launch-time product policy. They must
 	// live in the durable task record rather than only in the first CLI process:
 	// coder resume reconstructs the session in a new process and would otherwise

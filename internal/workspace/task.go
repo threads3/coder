@@ -78,7 +78,9 @@ func record(state, id string) (Workspace, error) {
 		(w.Thread != "" && (len(w.Thread) > 256 || !threadID.MatchString(w.Thread))) ||
 		(w.SessionBackend != "" && w.SessionBackend != SessionBackendSharedSQL) ||
 		(w.SessionStoreBackend != "" && (w.SessionBackend != SessionBackendSharedSQL ||
-			(w.SessionStoreBackend != "sqlite" && w.SessionStoreBackend != "postgres" && w.SessionStoreBackend != "mysql"))) {
+			(w.SessionStoreBackend != "sqlite" && w.SessionStoreBackend != "postgres" && w.SessionStoreBackend != "mysql"))) ||
+		(w.SessionStoreEndpoint != "" && (len(w.SessionStoreEndpoint) > 512 ||
+			(w.SessionStoreBackend != "postgres" && w.SessionStoreBackend != "mysql"))) {
 		return Workspace{}, errors.New("invalid task workspace record")
 	}
 	return w, nil

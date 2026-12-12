@@ -568,6 +568,11 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskWorkspace.SessionStoreBackend = storeCfg.Backend
+	taskWorkspace.SessionStoreEndpoint, err = t3.ServiceStoreEndpoint(storeCfg)
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("parse service store endpoint: %w", err))
+		return
+	}
 	checkpointErr := launch.apply(r.Context(), &taskWorkspace)
 	if issue.Reference.Number != 0 {
 		taskWorkspace.IssueURL = issue.HTMLURL

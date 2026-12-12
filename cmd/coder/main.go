@@ -134,6 +134,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(err)
 	}
 	w.SessionStoreBackend = storeCfg.Backend
+	w.SessionStoreEndpoint, err = t3.ServiceStoreEndpoint(storeCfg)
+	if err != nil {
+		return fail(err)
+	}
 	launch := taskLaunchSettings{
 		Model:            resolvedModel,
 		ApprovalMode:     *mode,

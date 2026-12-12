@@ -224,3 +224,36 @@ func TestInPlaceTasksShareCheckoutLock(t *testing.T) {
 		t.Fatalf("second in-place lock err = %v", err)
 	}
 }
+
+func TestRecordRejectsInvalidSessionStoreEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		backend  string
+		endpoint string
+	}{
+		{name: "sqlite marker", backend: "sqlite", endpoint: `["sqlite"]`},
+		{name: "oversized marker", backend: "postgres", endpoint: strings.Repeat("x", 513)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			id := "task-storeendpoint"
+			task, err := taskPath(state, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(task, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			w := Workspace{
+				ID: id, Path: filepath.Join(task, "worktree"), Repository: t.TempDir(), Base: "base",
+				SessionBackend: SessionBackendSharedSQL, SessionStoreBackend: tc.backend, SessionStoreEndpoint: tc.endpoint,
+			}
+			if err := w.Save(state); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := record(state, id); err == nil || !strings.Contains(err.Error(), "invalid task workspace record") {
+				t.Fatalf("record error = %v", err)
+			}
+		})
+	}
+}

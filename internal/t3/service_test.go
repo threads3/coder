@@ -110,6 +110,34 @@ func TestOpenServiceStoreForStateUsesExplicitSQLiteConfig(t *testing.T) {
 	}
 }
 
+// TestServiceStoreEndpointIsNonSecretAndTargetSensitive proves the migration
+// marker does not persist the password while still distinguishing the logical
+// database targets that determine where unqualified schema tables live.
+func TestServiceStoreEndpointIsNonSecretAndTargetSensitive(t *testing.T) {
+	cfg := ServiceStoreConfig{Backend: ServiceStoreBackendPostgres, DSN: "postgres://user:secret-password@db.example.internal:5433/coder?search_path=agent"}
+	first, err := ServiceStoreEndpoint(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(first, "secret-password") {
+		t.Fatalf("endpoint leaked password: %q", first)
+	}
+	rotated, err := ServiceStoreEndpoint(ServiceStoreConfig{Backend: ServiceStoreBackendPostgres, DSN: "postgres://user:rotated-password@db.example.internal:5433/coder?search_path=agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != rotated {
+		t.Fatalf("password-only rotation changed endpoint %q vs %q", first, rotated)
+	}
+	other, err := ServiceStoreEndpoint(ServiceStoreConfig{Backend: ServiceStoreBackendPostgres, DSN: "postgres://user:rotated-password@db.example.internal:5433/other?search_path=agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == other {
+		t.Fatalf("different database produced same endpoint %q", first)
+	}
+}
+
 // TestNetworkStoreOpenErrorRedactsQueryPassword reproduces pgx's valid-URL
 // parse diagnostic for a query-string password. Startup prints backend errors
 // to stderr, so the credential must not survive in that operational text.

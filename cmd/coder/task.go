@@ -190,6 +190,20 @@ func taskConfig(state string, w workspace.Workspace) (t3.Config, error) {
 		if recordedBackend != storeCfg.Backend {
 			return t3.Config{}, fmt.Errorf("task uses %s service store but current backend is %s; backend migration is not supported", recordedBackend, storeCfg.Backend)
 		}
+		currentEndpoint, err := t3.ServiceStoreEndpoint(storeCfg)
+		if err != nil {
+			return t3.Config{}, err
+		}
+		if recordedBackend != t3.ServiceStoreBackendSQLite {
+			// Password-only rotation keeps the same logical endpoint and may
+			// proceed after service restart. A changed host/socket/database or
+			// PostgreSQL search_path is a different store for the unqualified
+			// log/queue tables, so opening it would look like missing history
+			// rather than the migration mistake it is.
+			if w.SessionStoreEndpoint == "" || w.SessionStoreEndpoint != currentEndpoint {
+				return t3.Config{}, fmt.Errorf("task uses a different %s service store endpoint; backend migration is not supported", recordedBackend)
+			}
+		}
 		cfg.ExpectedServiceStoreFingerprint = t3.ServiceStoreFingerprint(storeCfg, t3.ServiceStorePath(state))
 		if storeCfg.Backend == t3.ServiceStoreBackendSQLite {
 			cfg.SessionStorePath = t3.ServiceStorePath(state)

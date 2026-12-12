@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	gomysql "github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgxpool"
 	storemysql "github.com/threads3/threads3/integrations/store/mysql"
 	storepostgres "github.com/threads3/threads3/integrations/store/postgres"
 	"github.com/threads3/threads3/integrations/store/sqlite"
@@ -185,6 +187,45 @@ type serviceSQLBackend struct {
 	writer  *sql.DB
 	dialect log.SQLDialect
 	closer  io.Closer
+}
+
+// ServiceStoreEndpoint returns the non-secret logical database endpoint used
+// for migration detection in task records. It intentionally excludes passwords
+// and TLS/credentials parameters: rotating a password for the same database is
+// operational configuration, while pointing at another host, socket, database
+// or PostgreSQL search_path is a different logical store for unqualified
+// schema tables. The canonical JSON array avoids separator-escaping ambiguity.
+// SQLite returns empty because its durable task records already live beside the
+// moving state directory and are protected by the fixed service path instead.
+func ServiceStoreEndpoint(cfg ServiceStoreConfig) (string, error) {
+	parts := []string{cfg.Backend}
+	switch cfg.Backend {
+	case ServiceStoreBackendSQLite:
+		return "", nil
+	case ServiceStoreBackendPostgres:
+		parsed, err := pgxpool.ParseConfig(cfg.DSN)
+		if err != nil {
+			return "", fmt.Errorf("parse postgres service store endpoint: %w", sanitizeServiceStoreError(err, cfg.DSN))
+		}
+		conn := parsed.ConnConfig
+		parts = append(parts, conn.Host, fmt.Sprint(conn.Port), conn.Database, conn.RuntimeParams["search_path"])
+		for _, fallback := range conn.Fallbacks {
+			parts = append(parts, fallback.Host, fmt.Sprint(fallback.Port))
+		}
+	case ServiceStoreBackendMySQL:
+		parsed, err := gomysql.ParseDSN(cfg.DSN)
+		if err != nil {
+			return "", fmt.Errorf("parse mysql service store endpoint: %w", sanitizeServiceStoreError(err, cfg.DSN))
+		}
+		parts = append(parts, parsed.Net, parsed.Addr, parsed.DBName)
+	default:
+		return "", errors.New("service store backend must be sqlite, postgres, or mysql")
+	}
+	raw, err := json.Marshal(parts)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 // ServiceStoreFingerprint identifies the exact configured backend endpoint for
