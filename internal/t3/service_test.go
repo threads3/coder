@@ -433,9 +433,11 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 				TargetPlacement: store.placementKey,
 				Template:        ServiceProvisionSpec{Version: 1, SourceKind: ServiceProvisionSourceClone, Source: "https://github.com/threads3/coder.git", Model: "openai:test", ApprovalMode: "ask"},
 			}
-			if _, err := store.CreateServiceIssueWatch(ctx, watch); err != nil {
+			createdWatch, err := store.CreateServiceIssueWatch(ctx, watch)
+			if err != nil {
 				t.Fatal(err)
 			}
+			watch = createdWatch
 			if err := store.RecordServiceIssueWatchPoll(ctx, watch.ID, errors.New("network smoke")); err != nil {
 				t.Fatal(err)
 			}
