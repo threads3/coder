@@ -1046,6 +1046,33 @@ func (s *Service) DiscoverRemoteWorkspaces(ctx context.Context) (ServiceRemoteWo
 	return out, nil
 }
 
+func cloneServiceRemoteWorkspace(in ServiceRemoteWorkspace) ServiceRemoteWorkspace {
+	in.Workers = append([]string(nil), in.Workers...)
+	if in.Metadata != nil {
+		metadata := make(map[string]string, len(in.Metadata))
+		for key, value := range in.Metadata {
+			metadata[key] = value
+		}
+		in.Metadata = metadata
+	}
+	return in
+}
+
+// LastRemoteWorkspaces returns the newest cached worker-directory snapshots
+// sorted by task name. Callers must combine these with RemoteWorkspaceRegistered:
+// cache retention is read-model continuity only, while revoked migration or
+// conflicting-placement evidence must remain unable to route new input.
+func (s *Service) LastRemoteWorkspaces() []ServiceRemoteWorkspace {
+	s.remoteMu.RLock()
+	out := make([]ServiceRemoteWorkspace, 0, len(s.remoteSnapshots))
+	for _, workspace := range s.remoteSnapshots {
+		out = append(out, cloneServiceRemoteWorkspace(workspace))
+	}
+	s.remoteMu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
 // SyncRemoteWorkspaces imports currently discoverable assignments into the
 // process-local x/serve registry. Registration is intentionally stable once
 // imported: a worker restart is normal durable-queue operation, so a missing
@@ -1113,6 +1140,14 @@ func (s *Service) SyncRemoteWorkspaces(ctx context.Context) error {
 		}
 	}
 	s.remoteMu.Lock()
+	if err == nil {
+		if s.remoteSnapshots == nil {
+			s.remoteSnapshots = map[string]ServiceRemoteWorkspace{}
+		}
+		for _, workspace := range discovery.Workspaces {
+			s.remoteSnapshots[workspace.Name] = cloneServiceRemoteWorkspace(workspace)
+		}
+	}
 	if syncErr == nil {
 		s.remoteErr = ""
 		s.remoteErrAt = time.Time{}

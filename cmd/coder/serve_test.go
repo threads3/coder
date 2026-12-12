@@ -2247,4 +2247,26 @@ func TestServiceControlRemoteWorkspaceRevisionExecutesOnRemoteWorker(t *testing.
 	if code != http.StatusConflict {
 		t.Fatalf("remote artifact %d: %s", code, body)
 	}
+
+	// Graceful worker shutdown removes the heartbeat row. The control plane
+	// already imported this remote admission and synchronized the last worker
+	// snapshot, so the console must keep read-only task/transcript access and
+	// render the assignment as stale rather than making the task vanish.
+	remoteService.Close()
+	time.Sleep(50 * time.Millisecond)
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks", "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("remote tasks after worker shutdown %d: %s", code, body)
+	}
+	var shutdownTasks serviceTasksResponse
+	if err := json.Unmarshal(body, &shutdownTasks); err != nil {
+		t.Fatal(err)
+	}
+	if len(shutdownTasks.Tasks) != 1 || !shutdownTasks.Tasks[0].Remote || !shutdownTasks.Tasks[0].RemoteRegistered {
+		t.Fatalf("remote task disappeared after worker shutdown: %+v", shutdownTasks.Tasks)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+taskID, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("remote detail after worker shutdown %d: %s", code, body)
+	}
 }

@@ -230,16 +230,26 @@ func summarizeRemoteServiceTask(remote t3.ServiceRemoteWorkspace, remoteRegister
 	}
 }
 
-// remoteWorkspace finds one currently discovered remote capability by task ID.
-// Discovery is reread rather than cached in task rows because worker ownership
-// and conflicting advertisements are operational state that can change while
-// the control plane is running.
+// remoteWorkspace finds one remote capability by task ID. A live heartbeat is
+// preferred because worker ownership and conflicts are operational state, but
+// an imported registration intentionally survives restart/shutdown gaps. In
+// that gap the newest synchronized snapshot remains valid read-only display
+// evidence; it never resurrects execution by itself because queue placement
+// still waits for an executor in the remote domain.
 func (c serviceControl) remoteWorkspace(ctx context.Context, id string) (t3.ServiceRemoteWorkspace, bool, error) {
 	discovery, err := c.service.DiscoverRemoteWorkspaces(ctx)
 	if err != nil {
 		return t3.ServiceRemoteWorkspace{}, false, err
 	}
 	for _, remote := range discovery.Workspaces {
+		if remote.Name == id {
+			return remote, true, nil
+		}
+	}
+	if !c.service.RemoteWorkspaceRegistered(id) {
+		return t3.ServiceRemoteWorkspace{}, false, nil
+	}
+	for _, remote := range c.service.LastRemoteWorkspaces() {
 		if remote.Name == id {
 			return remote, true, nil
 		}
@@ -269,15 +279,29 @@ func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
 	discovery, err := c.service.DiscoverRemoteWorkspaces(r.Context())
 	if err != nil {
 		out.Warnings = append(out.Warnings, "remote worker discovery unavailable: "+err.Error())
-	} else {
-		now := time.Now().UTC()
+	}
+	now := time.Now().UTC()
+	seenRemote := make(map[string]bool)
+	if err == nil {
 		out.Warnings = append(out.Warnings, discovery.Warnings...)
 		for _, remote := range discovery.Workspaces {
 			if localIDs[remote.Name] {
 				continue
 			}
+			seenRemote[remote.Name] = true
 			out.Tasks = append(out.Tasks, summarizeRemoteServiceTask(remote, c.service.RemoteWorkspaceRegistered(remote.Name), now))
 		}
+	}
+	// Registration is intentionally stable across worker restarts. Mirror that
+	// lifecycle in the list read model with cached snapshots; otherwise a
+	// graceful heartbeat-row removal would make an existing remote task vanish
+	// even though its queued transcript, approvals and future revisions remain
+	// valid durable operations waiting for the worker domain to return.
+	for _, remote := range c.service.LastRemoteWorkspaces() {
+		if seenRemote[remote.Name] || localIDs[remote.Name] || !c.service.RemoteWorkspaceRegistered(remote.Name) {
+			continue
+		}
+		out.Tasks = append(out.Tasks, summarizeRemoteServiceTask(remote, true, now))
 	}
 	writeServiceJSON(w, http.StatusOK, out)
 }
