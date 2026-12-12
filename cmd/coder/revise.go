@@ -89,7 +89,7 @@ func reviseTask(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	if err != nil {
 		return fail(err)
 	}
-	probe, err := t3.Open(cfg)
+	probe, err := t3.OpenContext(ctx, cfg)
 	if err != nil {
 		return fail(err)
 	}

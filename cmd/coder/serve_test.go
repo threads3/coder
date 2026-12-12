@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,29 +37,68 @@ func TestValidateLoopbackAddr(t *testing.T) {
 	}
 }
 
+// lockedBuffer lets a test wait for serveCommand's startup line while the
+// command goroutine still owns cancellation and shutdown output. bytes.Buffer
+// itself is not safe for that cross-goroutine handoff under the race detector.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestServeCommandControlPlaneWorkerFlag(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("CODER_HOME", state)
 	ctx, cancel := context.WithCancel(context.Background())
-	// Cancel before startup so the command exercises flag parsing, service
-	// construction and listener setup without leaving a test HTTP server alive.
+	var stdout bytes.Buffer
+	var stderr lockedBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- serveCommand(ctx, []string{"--addr", "127.0.0.1:0", "--workers", "0"}, &stdout, &stderr)
+	}()
+	// Schema constructors honor the startup context now, so cancellation before
+	// construction is an open error rather than a successful listener startup.
+	// Cancel only after the service reports its control-plane mode; that still
+	// exercises flag parsing, construction and listener setup without leaking
+	// the test HTTP server.
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(stderr.String(), "control-plane only") {
+		select {
+		case code := <-done:
+			t.Fatalf("service exited before startup output: code=%d stderr=%q", code, stderr.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("startup output did not disclose control-plane mode: %s", stderr.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	cancel()
-	var stdout, stderr bytes.Buffer
-	code := serveCommand(ctx, []string{"--addr", "127.0.0.1:0", "--workers", "0"}, &stdout, &stderr)
-	if strings.Contains(stderr.String(), "usage:") {
-		t.Fatalf("zero control-plane workers rejected as usage error: %s", stderr.String())
-	}
-	if !strings.Contains(stderr.String(), "control-plane only") {
-		t.Fatalf("startup output did not disclose control-plane mode: %s", stderr.String())
-	}
-	if code != 130 {
-		t.Fatalf("pre-cancelled service exit code %d, want cancellation code 130", code)
+	select {
+	case code := <-done:
+		if code != 130 {
+			t.Fatalf("cancelled service exit code %d, want cancellation code 130", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("service did not exit after cancellation")
 	}
 
 	stdout.Reset()
-	stderr.Reset()
-	if code := serveCommand(context.Background(), []string{"--workers", "-1"}, &stdout, &stderr); code == 0 || !strings.Contains(stderr.String(), "usage:") {
-		t.Fatalf("negative workers code=%d stderr=%q", code, stderr.String())
+	var usageStderr bytes.Buffer
+	if code := serveCommand(context.Background(), []string{"--workers", "-1"}, &stdout, &usageStderr); code == 0 || !strings.Contains(usageStderr.String(), "usage:") {
+		t.Fatalf("negative workers code=%d stderr=%q", code, usageStderr.String())
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("serve usage wrote stdout: %q", stdout.String())

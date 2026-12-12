@@ -257,7 +257,18 @@ func ResolveModel(s string) (string, error) {
 // task worktree rather than only after the session adapter opens.
 func ValidateBudget(b Budget) error { return b.validate() }
 
+// Open preserves the original convenience constructor for embedders that do
+// not have a startup context. Production CLI commands use OpenContext so a
+// user cancellation or command deadline also reaches network service-store
+// schema initialization instead of only later agent execution.
 func Open(cfg Config) (Session, error) {
+	return OpenContext(context.Background(), cfg)
+}
+
+// OpenContext constructs a session while honoring ctx through backend-specific
+// store initialization. The context is used only for construction; the returned
+// session's runs still receive their own caller contexts.
+func OpenContext(ctx context.Context, cfg Config) (Session, error) {
 	mode, err := code.ParseApprovalMode(cfg.ApprovalMode)
 	if err != nil {
 		return nil, err
@@ -277,7 +288,7 @@ func Open(cfg Config) (Session, error) {
 			return nil, fmt.Errorf("safety shadow root %q must be absolute", root)
 		}
 	}
-	store, closeStore, err := configuredThreadStore(cfg)
+	store, closeStore, err := configuredThreadStore(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}

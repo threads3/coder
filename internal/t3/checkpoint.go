@@ -114,7 +114,7 @@ func RestoreCheckpointWithHook(ctx context.Context, cfg Config, thread, id strin
 		}
 		return CheckpointRestore{}, fmt.Errorf("inspect checkpoint %s: %w", id, err)
 	}
-	store, closeStore, err := configuredThreadStore(cfg)
+	store, closeStore, err := configuredThreadStore(ctx, cfg)
 	if err != nil {
 		return CheckpointRestore{}, err
 	}

@@ -148,7 +148,7 @@ func ServiceThreadID(taskID string) string {
 // store is owned by the caller (the service process); path/config forms are
 // opened and owned by the returned closer. Returning nil for both selects
 // x/code's legacy per-project JSONL store.
-func configuredThreadStore(cfg Config) (log.Store, func() error, error) {
+func configuredThreadStore(ctx context.Context, cfg Config) (log.Store, func() error, error) {
 	forms := 0
 	for _, present := range []bool{cfg.SessionStore != nil, cfg.SessionStorePath != "", cfg.SessionStoreConfig != nil} {
 		if present {
@@ -169,7 +169,7 @@ func configuredThreadStore(cfg Config) (log.Store, func() error, error) {
 		return threads, closer.Close, nil
 	}
 	if cfg.SessionStoreConfig != nil {
-		threads, closer, err := openSQLThreadStoreConfig(context.Background(), *cfg.SessionStoreConfig, "")
+		threads, closer, err := openSQLThreadStoreConfig(ctx, *cfg.SessionStoreConfig, "")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -179,10 +179,10 @@ func configuredThreadStore(cfg Config) (log.Store, func() error, error) {
 }
 
 // serviceSQLBackend is the small common surface coder needs from the three
-// threads3 SQL integrations. log.NewSQL and serve.NewSQLQueue deliberately use
-// the writer pool: queue admission/lease mutation and log ownership are write
-// path operations, and keeping one adapter object per backend avoids copying
-// dialect-specific DSN or migration logic into coder.
+// threads3 SQL integrations. log.NewSQLContext and serve.NewSQLQueueContext
+// deliberately use the writer pool: queue admission/lease mutation and log
+// ownership are write path operations, and keeping one adapter object per
+// backend avoids copying dialect-specific DSN or migration logic into coder.
 type serviceSQLBackend struct {
 	writer  *sql.DB
 	dialect log.SQLDialect
@@ -279,10 +279,12 @@ func sanitizeServiceStoreError(err error, dsn string) error {
 	return errors.New(text)
 }
 
-// serviceStoreOpenTimeout bounds network connection and schema initialization
-// when a standalone CLI command has no caller context to carry one. The schema
-// is small and additive; hanging forever in resume/restore would look like a
-// local deadlock rather than the operational database outage it is.
+// serviceStoreOpenTimeout is the outer bound for network connection plus
+// schema initialization. Callers may impose an earlier deadline or cancellation;
+// this bounded context also keeps a standalone CLI resume/restore from looking
+// like a local deadlock when the operational database is unavailable. The
+// schema is small and additive, so fifteen seconds is deliberately generous
+// rather than a latency target.
 const serviceStoreOpenTimeout = 15 * time.Second
 
 func openServiceSQLBackend(ctx context.Context, cfg ServiceStoreConfig, sqlitePath string) (*serviceSQLBackend, error) {
@@ -329,11 +331,13 @@ func openServiceSQLBackend(ctx context.Context, cfg ServiceStoreConfig, sqlitePa
 // service backend. Standalone CLI commands use it so they do not create queue
 // metadata or placement identity merely to resume or inspect one task.
 func openSQLThreadStoreConfig(ctx context.Context, cfg ServiceStoreConfig, sqlitePath string) (log.Store, io.Closer, error) {
-	backend, err := openServiceSQLBackend(ctx, cfg, sqlitePath)
+	openCtx, cancel := context.WithTimeout(ctx, serviceStoreOpenTimeout)
+	defer cancel()
+	backend, err := openServiceSQLBackend(openCtx, cfg, sqlitePath)
 	if err != nil {
 		return nil, nil, err
 	}
-	threads, err := log.NewSQL(backend.writer, backend.dialect, serviceSQLScope)
+	threads, err := log.NewSQLContext(openCtx, backend.writer, backend.dialect, serviceSQLScope)
 	if err != nil {
 		_ = backend.closer.Close()
 		return nil, nil, err
@@ -408,7 +412,9 @@ func OpenServiceStoreForState(ctx context.Context, state string) (*ServiceStore,
 }
 
 func openConfiguredServiceStore(ctx context.Context, cfg ServiceStoreConfig, sqlitePath, identityDir string) (*ServiceStore, error) {
-	backend, err := openServiceSQLBackend(ctx, cfg, sqlitePath)
+	openCtx, cancel := context.WithTimeout(ctx, serviceStoreOpenTimeout)
+	defer cancel()
+	backend, err := openServiceSQLBackend(openCtx, cfg, sqlitePath)
 	if err != nil {
 		return nil, err
 	}
@@ -417,12 +423,12 @@ func openConfiguredServiceStore(ctx context.Context, cfg ServiceStoreConfig, sql
 	// through a symlinked CODER_HOME would hash the link spelling while later
 	// task reconstruction hashes the canonical spelling of the same database.
 	fingerprint := ServiceStoreFingerprint(cfg, sqlitePath)
-	threads, err := log.NewSQL(backend.writer, backend.dialect, serviceSQLScope)
+	threads, err := log.NewSQLContext(openCtx, backend.writer, backend.dialect, serviceSQLScope)
 	if err != nil {
 		_ = backend.closer.Close()
 		return nil, err
 	}
-	queue, err := serve.NewSQLQueue(backend.writer, backend.dialect, serviceSQLScope)
+	queue, err := serve.NewSQLQueueContext(openCtx, backend.writer, backend.dialect, serviceSQLScope)
 	if err != nil {
 		_ = backend.closer.Close()
 		return nil, err
