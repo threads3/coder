@@ -1135,7 +1135,7 @@ func (s *Service) workerHeartbeatLoop(ctx context.Context, queue serviceWorkerHe
 // workspace appears in the directory only when this process can actually
 // construct it, while the execution-domain placement remains visible even when
 // the local inventory is currently empty.
-func (s *Service) workerHeartbeatSnapshot(requiredAgents ...string) (serve.SQLWorkerHeartbeat, int) {
+func (s *Service) workerHeartbeatSnapshot(ctx context.Context, requiredAgents ...string) (serve.SQLWorkerHeartbeat, int) {
 	placements := []string{}
 	if s.store.placementKey != "" {
 		placements = append(placements, s.store.placementKey)
@@ -1186,13 +1186,29 @@ func (s *Service) workerHeartbeatSnapshot(requiredAgents ...string) (serve.SQLWo
 		}
 		agents = append(agents, advertised)
 	}
-	if len(requiredAgents) != 0 {
-		priority := make(map[string]int, len(requiredAgents))
-		for index, name := range requiredAgents {
-			if _, exists := priority[name]; !exists {
-				priority[name] = index
+	priority := make(map[string]int, len(requiredAgents))
+	for index, name := range requiredAgents {
+		if _, exists := priority[name]; !exists {
+			priority[name] = index
+		}
+	}
+	// Durable assignment rows are stronger evidence than a one-shot migration
+	// publication: once routing authority names this execution domain, every
+	// later ordinary heartbeat must keep that task inside the bounded directory
+	// row. Otherwise the synchronous cutover row would be overwritten by the
+	// next lexicographic inventory snapshot and remote consoles would lose the
+	// very task whose migration had just completed.
+	assignedPriority := map[string]bool{}
+	if assignmentQueue, assignmentQueueErr := s.workerAssignments(); assignmentQueueErr == nil {
+		if assignmentRows, listErr := assignmentQueue.ListWorkerAssignments(ctx); listErr == nil {
+			for _, assignment := range assignmentRows {
+				if assignment.Placement == s.store.placementKey && (assignment.State == serve.SQLWorkerAssignmentActive || assignment.State == serve.SQLWorkerAssignmentMigrating) {
+					assignedPriority[assignment.Agent] = true
+				}
 			}
 		}
+	}
+	if len(priority) != 0 || len(assignedPriority) != 0 {
 		sort.SliceStable(agents, func(i, j int) bool {
 			_, iRequired := priority[agents[i].Name]
 			_, jRequired := priority[agents[j].Name]
@@ -1201,6 +1217,11 @@ func (s *Service) workerHeartbeatSnapshot(requiredAgents ...string) (serve.SQLWo
 			}
 			if iRequired && priority[agents[i].Name] != priority[agents[j].Name] {
 				return priority[agents[i].Name] < priority[agents[j].Name]
+			}
+			iAssigned := assignedPriority[agents[i].Name]
+			jAssigned := assignedPriority[agents[j].Name]
+			if iAssigned != jAssigned {
+				return iAssigned
 			}
 			return false
 		})
@@ -1263,7 +1284,7 @@ func (s *Service) PublishWorkerHeartbeatNow(ctx context.Context, requiredAgents 
 		return ErrServiceWorkerDirectoryUnavailable
 	}
 	publishCtx, cancel := context.WithTimeout(ctx, serviceWorkerHeartbeatTimeout)
-	heartbeat, omitted := s.workerHeartbeatSnapshot(requiredAgents...)
+	heartbeat, omitted := s.workerHeartbeatSnapshot(publishCtx, requiredAgents...)
 	err := queue.HeartbeatWorker(publishCtx, s.workerID, heartbeat)
 	cancel()
 	if err != nil {
@@ -1286,7 +1307,7 @@ func (s *Service) PublishWorkerHeartbeatNow(ctx context.Context, requiredAgents 
 
 func (s *Service) publishWorkerHeartbeat(ctx context.Context, queue serviceWorkerHeartbeatQueue) {
 	publishCtx, cancel := context.WithTimeout(ctx, serviceWorkerHeartbeatTimeout)
-	heartbeat, omitted := s.workerHeartbeatSnapshot()
+	heartbeat, omitted := s.workerHeartbeatSnapshot(publishCtx)
 	err := queue.HeartbeatWorker(publishCtx, s.workerID, heartbeat)
 	cancel()
 	s.heartbeatMu.Lock()

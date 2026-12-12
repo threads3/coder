@@ -652,4 +652,21 @@ func TestPublishWorkerHeartbeatNowPrioritizesMigrationCutover(t *testing.T) {
 	if !publishedRequired {
 		t.Fatalf("required migration capability missing from published heartbeat: %+v", entries)
 	}
+	assignments, err := service.workerAssignments()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assignments.EnsureWorkerAssignment(t.Context(), required, store.placementKey); err != nil {
+		t.Fatal(err)
+	}
+	ordinary, _ := service.workerHeartbeatSnapshot(t.Context())
+	ordinaryHasRequired := false
+	for _, capability := range ordinary.Agents {
+		if capability.Name == required {
+			ordinaryHasRequired = true
+		}
+	}
+	if !ordinaryHasRequired {
+		t.Fatalf("ordinary heartbeat would overwrite the prioritized migration cutover row; bounded agents end with %+v", ordinary.Agents[len(ordinary.Agents)-3:])
+	}
 }

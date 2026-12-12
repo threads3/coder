@@ -2146,7 +2146,7 @@ func TestServiceRegistrationAfterScanRemainsHeartbeatVisible(t *testing.T) {
 	if err := service.RegisterWorkspace(ServiceWorkspace{Name: "task-intake-after-scan", Config: Config{Workdir: t.TempDir()}, Lock: lock}); err != nil {
 		t.Fatal(err)
 	}
-	heartbeat, _ := service.workerHeartbeatSnapshot()
+	heartbeat, _ := service.workerHeartbeatSnapshot(t.Context())
 	for _, capability := range heartbeat.Agents {
 		if capability.Name == "task-intake-after-scan" {
 			return

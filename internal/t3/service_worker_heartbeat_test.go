@@ -26,7 +26,7 @@ func TestWorkerHeartbeatSnapshotDegradesOversizedInventory(t *testing.T) {
 	for i := 0; i < 1025; i++ {
 		service.registry.RegisterInfo(serve.AgentInfo{Name: fmt.Sprintf("task-%04d", i)}, factory)
 	}
-	snapshot, omitted := service.workerHeartbeatSnapshot()
+	snapshot, omitted := service.workerHeartbeatSnapshot(t.Context())
 	if len(snapshot.Agents) != serviceWorkerHeartbeatMaxAgents || omitted != 1 {
 		t.Fatalf("heartbeat degradation kept %d agents and omitted %d", len(snapshot.Agents), omitted)
 	}
