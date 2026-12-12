@@ -256,6 +256,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("POST /coder/v1/tasks/{id}/assignment/reinstate", operatorAuth(token, http.HandlerFunc(c.reinstateAssignment)))
 	mux.Handle("POST /coder/v1/tasks/{id}/migration/retry", operatorAuth(token, http.HandlerFunc(c.retryMigration)))
 	mux.Handle("POST /coder/v1/tasks/{id}/migration/cancel", operatorAuth(token, http.HandlerFunc(c.cancelMigration)))
+	mux.Handle("POST /coder/v1/tasks/{id}/migration/unlock", operatorAuth(token, http.HandlerFunc(c.unlockMigration)))
 	mux.Handle("GET /coder/v1/placements/decommissioned", operatorAuth(token, http.HandlerFunc(c.decommissionedPlacements)))
 	mux.Handle("POST /coder/v1/placements/decommission", operatorAuth(token, http.HandlerFunc(c.decommissionPlacement)))
 	mux.Handle("/", framework)
@@ -449,6 +450,25 @@ func (c serviceControl) cancelMigration(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeServiceJSON(w, http.StatusAccepted, serviceMigrationResponse{TaskID: id, Migration: migration, Notice: "migration cancellation requested while no worker owns a package step; routing is released back to the source after the control-plane handshake"})
+}
+
+// unlockMigration records the operator's decision to abandon a failed
+// destructive import. The endpoint itself never touches the remote checkout:
+// the target worker claims the durable row, restores the first pre-import
+// checkpoint plus pre-import workspace metadata, and only then reuses the
+// ordinary cancellation handshake that releases routing to the source.
+func (c serviceControl) unlockMigration(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("migration unlock requires POST"))
+		return
+	}
+	id := r.PathValue("id")
+	migration, err := c.service.RequestServiceMigrationUnlock(r.Context(), id)
+	if err != nil {
+		writeServiceAssignmentError(w, err)
+		return
+	}
+	writeServiceJSON(w, http.StatusAccepted, serviceMigrationResponse{TaskID: id, Migration: migration, Notice: "migration unlock requested; the target worker will restore the pre-import checkpoint and workspace metadata before routing is released back to the source"})
 }
 
 // reinstateAssignment is the deliberate inverse of retirement. Heartbeat

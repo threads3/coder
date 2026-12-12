@@ -434,6 +434,46 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if _, err := store.CompleteCancelledServiceMigration(ctx, migrationTask); err != nil {
 				t.Fatal(err)
 			}
+			// Unlock recovery adds a second worker-claimed write path on top of the
+			// ordinary cancellation handshake. Exercise the exact dialect-specific
+			// compare-and-swap sequence here: post-mutation failure, operator unlock,
+			// target claim/renewal, completion into cancelling, and terminal cancel.
+			if _, err := store.StartServiceMigration(ctx, migrationTask, store.placementKey, "coder-exec-target-smoke"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ActivateServiceMigration(ctx, migrationTask); err != nil {
+				t.Fatal(err)
+			}
+			if _, claimed, err := store.ClaimServiceMigration(ctx, migrationTask, ServiceMigrationExport, "worker-network-smoke", mustServiceMigrationRevisionForTest(t, store, ctx, migrationTask)); err != nil || !claimed {
+				t.Fatalf("network unlock export claim claimed=%v err=%v", claimed, err)
+			}
+			if _, err := store.CompleteServiceMigrationExport(ctx, migrationTask, "worker-network-smoke", "migration-unlock-smoke.pkg", "0123456789abcdef01234569"); err != nil {
+				t.Fatal(err)
+			}
+			if _, claimed, err := store.ClaimServiceMigration(ctx, migrationTask, ServiceMigrationExported, "worker-network-smoke", mustServiceMigrationRevisionForTest(t, store, ctx, migrationTask)); err != nil || !claimed {
+				t.Fatalf("network unlock import claim claimed=%v err=%v", claimed, err)
+			}
+			if _, err := store.RecordServiceMigrationImportSafety(ctx, migrationTask, "worker-network-smoke", "0123456789abcdef01234570"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.FailServiceMigration(ctx, migrationTask, "worker-network-smoke", errors.New("post-mutation network smoke failure")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.RequestServiceMigrationUnlock(ctx, migrationTask); err != nil {
+				t.Fatal(err)
+			}
+			if _, claimed, err := store.ClaimServiceMigration(ctx, migrationTask, ServiceMigrationUnlock, "worker-network-smoke", mustServiceMigrationRevisionForTest(t, store, ctx, migrationTask)); err != nil || !claimed {
+				t.Fatalf("network unlock claim claimed=%v err=%v", claimed, err)
+			}
+			if err := store.RenewServiceMigrationClaim(ctx, migrationTask, "worker-network-smoke", ServiceMigrationUnlocking); err != nil {
+				t.Fatalf("network unlock renewal: %v", err)
+			}
+			if _, err := store.CompleteServiceMigrationUnlock(ctx, migrationTask, "worker-network-smoke"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CompleteCancelledServiceMigration(ctx, migrationTask); err != nil {
+				t.Fatal(err)
+			}
 			if err := store.DecommissionServicePlacement(ctx, "coder-exec-retired-smoke"); err != nil {
 				t.Fatal(err)
 			}

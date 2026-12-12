@@ -727,3 +727,98 @@ func TestHeartbeatOmitsDeletedCheckout(t *testing.T) {
 		}
 	}
 }
+
+// TestServiceMigrationUnlockLifecycle pins the explicit post-mutation recovery
+// branch: cancellation cannot guess whether import mutated the target, unlock
+// is target-worker work rather than a control-plane filesystem write, and its
+// successful completion deliberately reuses the ordinary cancellation
+// handshake instead of creating a second routing-release protocol.
+func TestServiceMigrationUnlockLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+	if _, err := store.StartServiceMigration(ctx, "task-unlock", "coder-exec-source", "coder-exec-target"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ActivateServiceMigration(ctx, "task-unlock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-unlock", ServiceMigrationExport, "worker-source"); err != nil || !ok {
+		t.Fatalf("claim export = %v %v", ok, err)
+	}
+	if _, err := store.CompleteServiceMigrationExport(ctx, "task-unlock", "worker-source", "migration.bin", "0123456789abcdef01234567"); err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-unlock", ServiceMigrationExported, "worker-target")
+	if err != nil || !ok || claimed.State != ServiceMigrationImporting {
+		t.Fatalf("claim import = %+v %v %v", claimed, ok, err)
+	}
+	safety := "fedcba9876543210fedcba98"
+	if _, err := store.RecordServiceMigrationImportSafety(ctx, "task-unlock", "worker-target", safety); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := store.FailServiceMigration(ctx, "task-unlock", "worker-target", errors.New("import failed after mutation"))
+	if err != nil || failed.State != ServiceMigrationFailed {
+		t.Fatalf("fail import = %+v, %v", failed, err)
+	}
+	if _, err := store.CancelServiceMigration(ctx, "task-unlock"); !errors.Is(err, ErrServiceMigrationConflict) {
+		t.Fatalf("cancel after safety checkpoint error = %v", err)
+	}
+
+	unlock, err := store.RequestServiceMigrationUnlock(ctx, "task-unlock")
+	if err != nil || unlock.State != ServiceMigrationUnlock || unlock.TargetSafetyCheckpoint != safety {
+		t.Fatalf("request unlock = %+v, %v", unlock, err)
+	}
+	// Retry is the explicit escape hatch before rollback commits. It returns to
+	// the immutable package import while retaining the first pre-import safety
+	// checkpoint instead of treating the branch choice itself as destructive.
+	retried, err := store.RetryServiceMigration(ctx, "task-unlock")
+	if err != nil || retried.State != ServiceMigrationExported || retried.TargetSafetyCheckpoint != safety {
+		t.Fatalf("retry unlock branch = %+v, %v", retried, err)
+	}
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-unlock", ServiceMigrationExported, "worker-target"); err != nil || !ok {
+		t.Fatalf("reclaim import = %v %v", ok, err)
+	}
+	if _, err := store.FailServiceMigration(ctx, "task-unlock", "worker-target", errors.New("import failed again")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RequestServiceMigrationUnlock(ctx, "task-unlock"); err != nil {
+		t.Fatal(err)
+	}
+	claimedUnlock, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-unlock", ServiceMigrationUnlock, "worker-target")
+	if err != nil || !ok || claimedUnlock.State != ServiceMigrationUnlocking {
+		t.Fatalf("claim unlock = %+v %v %v", claimedUnlock, ok, err)
+	}
+	if err := store.RequeueStaleServiceMigrationClaims(ctx, time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	requeued, err := store.ServiceMigration(ctx, "task-unlock")
+	if err != nil || requeued.State != ServiceMigrationUnlock || requeued.WorkerID != "" {
+		t.Fatalf("stale unlock requeue = %+v, %v", requeued, err)
+	}
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-unlock", ServiceMigrationUnlock, "worker-target"); err != nil || !ok {
+		t.Fatalf("reclaim unlock = %v %v", ok, err)
+	}
+	unlockFailed, err := store.FailServiceMigrationUnlock(ctx, "task-unlock", "worker-target", errors.New("target restore failed"))
+	if err != nil || unlockFailed.State != ServiceMigrationUnlockFailed {
+		t.Fatalf("fail unlock = %+v, %v", unlockFailed, err)
+	}
+	if _, err := store.RequestServiceMigrationUnlock(ctx, "task-unlock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := claimServiceMigrationForTest(t, store, ctx, "task-unlock", ServiceMigrationUnlock, "worker-target"); err != nil || !ok {
+		t.Fatalf("claim retried unlock = %v %v", ok, err)
+	}
+	cancelling, err := store.CompleteServiceMigrationUnlock(ctx, "task-unlock", "worker-target")
+	if err != nil || cancelling.State != ServiceMigrationCancelling {
+		t.Fatalf("complete unlock = %+v, %v", cancelling, err)
+	}
+	cancelled, err := store.CompleteCancelledServiceMigration(ctx, "task-unlock")
+	if err != nil || cancelled.State != ServiceMigrationCancelled {
+		t.Fatalf("complete cancellation after unlock = %+v, %v", cancelled, err)
+	}
+}

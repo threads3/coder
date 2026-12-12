@@ -32,6 +32,7 @@ const (
 	serviceMigrationManifestMaxBytes            = 1 << 20
 	serviceMigrationPackageMaxCheckpointIDs     = 1024
 	serviceMigrationRestoreHistoryStaging       = ".migration-restore-history.source"
+	serviceMigrationTargetWorkspaceBackupPrefix = ".migration-target-workspace-"
 )
 
 // serviceMigrationManifest is the small audited header of a migration package.
@@ -636,6 +637,110 @@ func writeMigrationPackageFile(root *os.Root, name string, input io.Reader, size
 	return nil
 }
 
+// migrationTargetWorkspaceBackupName keys the pre-import task record to the
+// immutable migration checkpoint rather than to the task alone. A later
+// migration generation therefore cannot mistake the previous generation's
+// recovery metadata for its own pre-import state.
+func migrationTargetWorkspaceBackupName(checkpoint string) string {
+	return serviceMigrationTargetWorkspaceBackupPrefix + checkpoint + ".json"
+}
+
+// writeMigrationTargetWorkspaceBackupOnce preserves the exact target-local
+// workspace.json bytes before the first destructive import mutation. The file
+// is created with no-replace semantics because retrying a partially applied
+// import must not overwrite the original target metadata with the migrated
+// metadata written by that partial attempt. An existing object is therefore
+// left untouched; unlock validates it before trusting it.
+func writeMigrationTargetWorkspaceBackupOnce(root *os.Root, checkpoint string, workspaceJSON []byte) error {
+	name := migrationTargetWorkspaceBackupName(checkpoint)
+	if len(workspaceJSON) == 0 || len(workspaceJSON) > serviceMigrationManifestMaxBytes {
+		return errors.New("migration target workspace record backup exceeds fixed bounds")
+	}
+	if info, err := root.Lstat(name); err == nil {
+		if !info.Mode().IsRegular() {
+			return errors.New("migration target workspace backup exists and is not a regular file")
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect migration target workspace backup: %w", err)
+	}
+	var random [8]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return err
+	}
+	tmp := ".migration-workspace-backup-" + hex.EncodeToString(random[:]) + ".tmp"
+	file, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	cleanup := func() {
+		_ = file.Close()
+		_ = root.Remove(tmp)
+	}
+	var writeErr error
+	if _, err := file.Write(workspaceJSON); err != nil {
+		writeErr = err
+	} else if err := file.Sync(); err != nil {
+		writeErr = err
+	}
+	if err := file.Close(); writeErr == nil {
+		writeErr = err
+	}
+	if writeErr != nil {
+		cleanup()
+		return fmt.Errorf("write migration target workspace backup: %w", writeErr)
+	}
+	// Hard-link publication is the no-replace half of the atomic-write idiom:
+	// the temporary inode is complete and synced before the recovery name can
+	// become visible, while an already-published first attempt always wins.
+	if err := root.Link(tmp, name); err != nil {
+		cleanup()
+		if errors.Is(err, os.ErrExist) {
+			return nil
+		}
+		return fmt.Errorf("publish migration target workspace backup: %w", err)
+	}
+	if err := root.Remove(tmp); err != nil {
+		return fmt.Errorf("remove temporary migration target workspace backup: %w", err)
+	}
+	// Undo begins immediately after this point. The backup is useful after a
+	// host crash only if the directory entry itself is durable, not merely the
+	// file bytes inside a still-volatile inode.
+	if err := workspace.SyncDirectoryChain(root); err != nil {
+		return fmt.Errorf("sync migration target workspace backup directory: %w", err)
+	}
+	return nil
+}
+
+// readMigrationTargetWorkspaceBackup validates the preserved target record
+// against the current immutable task identity/policy before unlock uses it to
+// reverse import-time metadata mutation. validateMigrationWorkspaceRecord is
+// reused deliberately: the same fields that must match the migration package
+// are exactly the fields rollback may not silently rewrite. Target-local
+// topology is then compared separately because the package validator
+// intentionally ignores it.
+func readMigrationTargetWorkspaceBackup(root *os.Root, checkpoint string, current workspace.Workspace) (workspace.Workspace, []byte, error) {
+	name := migrationTargetWorkspaceBackupName(checkpoint)
+	raw, err := root.ReadFile(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return workspace.Workspace{}, nil, errors.New("migration target pre-import workspace metadata backup is missing")
+	}
+	if err != nil {
+		return workspace.Workspace{}, nil, fmt.Errorf("read migration target workspace backup: %w", err)
+	}
+	if len(raw) > serviceMigrationManifestMaxBytes {
+		return workspace.Workspace{}, nil, errors.New("migration target workspace backup exceeds fixed bounds")
+	}
+	backup, err := validateMigrationWorkspaceRecord(raw, current)
+	if err != nil {
+		return workspace.Workspace{}, nil, fmt.Errorf("validate migration target workspace backup: %w", err)
+	}
+	if backup.Repository != current.Repository || backup.Path != current.Path || backup.GitCommonDir != current.GitCommonDir {
+		return workspace.Workspace{}, nil, errors.New("migration target workspace backup does not match target-local checkout topology")
+	}
+	return backup, raw, nil
+}
+
 func extractServiceMigrationBundle(data []byte) (string, error) {
 	gz, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
@@ -953,17 +1058,48 @@ func importServiceMigration(ctx context.Context, state string, service *t3.Servi
 	if err := validateMigrationRestoreArtifactConflicts(artifact.Data, root, packageEntries); err != nil {
 		return err
 	}
-	safety, err := t3.CreateCheckpoint(ctx, item.Path)
-	if err != nil {
-		return fmt.Errorf("create migration target safety checkpoint: %w", err)
+	safety := migration.TargetSafetyCheckpoint
+	if safety == "" {
+		// The first destructive attempt is the only one that can still know the
+		// target's pre-import workspace metadata. Preserve those exact bytes before
+		// creating/recording the safety checkpoint: once the SQL safety field exists,
+		// a previous process may already have started Undo and the mutable metadata
+		// on disk can no longer be assumed to be pre-import evidence.
+		workspaceJSON, err := root.ReadFile("workspace.json")
+		if err != nil {
+			return fmt.Errorf("read pre-import target workspace record: %w", err)
+		}
+		if err := writeMigrationTargetWorkspaceBackupOnce(root, migration.CheckpointID, workspaceJSON); err != nil {
+			return err
+		}
+		safety, err = t3.CreateCheckpoint(ctx, item.Path)
+		if err != nil {
+			return fmt.Errorf("create migration target safety checkpoint: %w", err)
+		}
+		if _, err := service.RecordServiceMigrationImportSafety(ctx, migration.Task, service.WorkerID(), safety); err != nil {
+			return fmt.Errorf("record migration target safety checkpoint before mutation: %w", err)
+		}
 	}
-	if _, err := service.RecordServiceMigrationImportSafety(ctx, migration.Task, service.WorkerID(), safety); err != nil {
-		return fmt.Errorf("record migration target safety checkpoint before mutation: %w", err)
+	// Prove ownership after acquiring the workspace lock and immediately before
+	// the first destructive mutation, even when the safety checkpoint already
+	// exists. A stale import worker can otherwise wait behind an unlock rollback,
+	// reacquire the lock with an otherwise valid immutable package, and overwrite
+	// that rollback; rejecting only the later SQL completion would be too late.
+	// Renewal is the fencing write here because it changes no semantic migration
+	// state while atomically verifying state and worker ownership.
+	if err := service.RenewServiceMigrationClaim(ctx, migration.Task, service.WorkerID(), t3.ServiceMigrationImporting); err != nil {
+		return fmt.Errorf("confirm migration import ownership before mutation: %w", err)
 	}
-	// The SQL row names only the latest retry's safety checkpoint. Append the
-	// pre-mutation pointer to local audit before Undo as well; otherwise a crash
-	// during the destructive operation followed by another retry could overwrite
-	// the row and lose the only durable ID needed to inspect the pre-import state.
+	// Retry must never replace the first pre-import safety checkpoint with a
+	// checkpoint of the partially migrated target. The metadata backup is not
+	// required for deterministic import itself: it is needed only if the
+	// operator later chooses the explicit unlock branch, and unlock validates
+	// it again before using it. Making import depend on that recovery artifact
+	// would turn its accidental deletion into a permanent migration deadlock.
+	// The SQL row names the first pre-import safety checkpoint for this migration
+	// generation. Append the same pointer to local audit before Undo as well; the
+	// audit survives later operator inspection even when a retry crashes before it
+	// can complete the coordination-row transition.
 	if err := workspace.AppendRestoreAudit(state, migration.Task, workspace.RestoreAuditEntry{
 		Checkpoint:       migration.CheckpointID,
 		SafetyCheckpoint: safety,
@@ -1068,6 +1204,121 @@ func importServiceMigration(ctx context.Context, state string, service *t3.Servi
 		return fmt.Errorf("replicate migrated review artifacts before routing completion: %w", err)
 	}
 	_, err = service.CompleteServiceMigrationImport(ctx, migration.Task, service.WorkerID(), safety)
+	return err
+}
+
+// unlockServiceMigration performs the target-owned half of the explicit
+// conflict-resolution branch. It is intentionally more than a Git undo: import
+// also rewrote mutable workspace.json session/publication fields, so abandoning
+// the migration must restore the exact pre-import metadata backup as well as
+// the worktree bytes. The operation remains retryable; a crash or SQL ownership
+// loss after local restoration merely causes the same checkpoint and backup to
+// be applied again.
+func unlockServiceMigration(ctx context.Context, state string, service *t3.Service, migration t3.ServiceMigration) error {
+	if migration.TargetSafetyCheckpoint == "" {
+		return errors.New("migration unlock requires the pre-import target safety checkpoint")
+	}
+	unlock, err := workspace.Lock(ctx, state, migration.Task)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	item, err := workspace.Open(ctx, state, migration.Task)
+	if err != nil {
+		return fmt.Errorf("reopen locked migration unlock target workspace: %w", err)
+	}
+	if item.InPlace {
+		return errors.New("in-place workspaces cannot be migration unlock targets")
+	}
+	taskDir, err := workspace.TaskDir(state, migration.Task)
+	if err != nil {
+		return fmt.Errorf("validate migration unlock target task directory: %w", err)
+	}
+	root, err := os.OpenRoot(taskDir)
+	if err != nil {
+		return fmt.Errorf("open migration unlock target task directory: %w", err)
+	}
+	defer root.Close()
+	backupItem, backupRaw, err := readMigrationTargetWorkspaceBackup(root, migration.CheckpointID, item)
+	if err != nil {
+		return err
+	}
+	// Unlike import, unlock moves in the opposite direction from retry. A worker
+	// whose claim was requeued while it was partitioned must therefore prove it
+	// still owns the live unlock row after acquiring the workspace lock and
+	// immediately before the first destructive restore mutation. Otherwise a
+	// stale unlocker could wait behind a retried import and then undo that
+	// import even though the operator had already abandoned rollback.
+	if err := service.RenewServiceMigrationClaim(ctx, migration.Task, service.WorkerID(), t3.ServiceMigrationUnlocking); err != nil {
+		return fmt.Errorf("confirm migration unlock ownership before mutation: %w", err)
+	}
+
+	restore := restoreTaskCheckpointWithArtifactHistoryOptions(ctx, state, backupItem, migration.TargetSafetyCheckpoint, io.Discard, taskRestoreOptions{
+		ValidateRouting: false,
+		SessionStore:    service.ThreadStore(),
+		// Migration v0 deliberately requires active threads and the target scan
+		// checkout to use the same absolute workdir spelling across machines. A
+		// shared-store scan therefore cannot distinguish a paused source approval
+		// (which belongs to the untouched source machine and is precisely what the
+		// operator will answer after routing is released) from target-local durable
+		// state. Rolling back to the first pre-import checkpoint is safe for the
+		// latter too because it moves the target back toward the bytes those threads
+		// expected; the migration package state being discarded is foreign to them.
+		SkipThreadStatePreflight: true,
+	})
+	appendAudit := func(status string, cause error) error {
+		if restore.Restore.SafetyCheckpoint == "" {
+			// Restore creates the mandatory safety checkpoint before mutation. Its
+			// absence proves no rollback mutation began, so there is no partial
+			// post-unlock state that must be pointed to by append-only audit.
+			return nil
+		}
+		entry := workspace.RestoreAuditEntry{
+			Checkpoint:       migration.TargetSafetyCheckpoint,
+			SafetyCheckpoint: restore.Restore.SafetyCheckpoint,
+			Status:           status,
+			ArtifactWarning:  restore.ArtifactWarning,
+			Artifacts:        restore.Artifacts,
+		}
+		if cause != nil {
+			entry.Error = cause.Error()
+		}
+		return workspace.AppendRestoreAudit(state, migration.Task, entry)
+	}
+	if restore.Err != nil {
+		err := restore.Err
+		if auditErr := appendAudit("failed", err); auditErr != nil {
+			err = errors.Join(err, fmt.Errorf("append failed migration unlock audit: %w", auditErr))
+		}
+		return err
+	}
+
+	// Undo restored the checkout but not the task record: import may already
+	// have replaced workspace.json with the source session's mutable thread,
+	// approval, checkpoint and publication fields. Put back the exact validated
+	// pre-import bytes before the SQL row is allowed to release routing back to
+	// the source. Failure here is retryable even though Undo already ran.
+	if err := writeMigrationPackageFile(root, "workspace.json", bytes.NewReader(backupRaw), int64(len(backupRaw)), 0o600, time.Now().UTC()); err != nil {
+		err = fmt.Errorf("restore pre-import target workspace metadata: %w", err)
+		if auditErr := appendAudit("failed", err); auditErr != nil {
+			err = errors.Join(err, fmt.Errorf("append failed migration unlock audit: %w", auditErr))
+		}
+		return err
+	}
+	if err := workspace.SyncDirectoryChain(root); err != nil {
+		err = fmt.Errorf("sync migration unlock target metadata: %w", err)
+		if auditErr := appendAudit("failed", err); auditErr != nil {
+			err = errors.Join(err, fmt.Errorf("append failed migration unlock audit: %w", auditErr))
+		}
+		return err
+	}
+	if err := appendAudit("migration-unlocked", nil); err != nil {
+		return fmt.Errorf("append migration unlock audit: %w", err)
+	}
+	// The local rollback is complete and durable before this transition. Entering
+	// cancelling hands routing release/package cleanup back to the idempotent
+	// control-plane reconciliation path used by ordinary cancellation.
+	_, err = service.CompleteServiceMigrationUnlock(ctx, migration.Task, service.WorkerID())
 	return err
 }
 
@@ -1183,6 +1434,29 @@ func processServiceMigrations(ctx context.Context, state string, service *t3.Ser
 				}
 				_, failErr := service.FailServiceMigration(ctx, migration.Task, workerID, err)
 				out = errors.Join(out, fmt.Errorf("import migration %s: %w", migration.Task, err), failErr)
+			}
+		case t3.ServiceMigrationUnlock:
+			if migration.TargetPlacement != placement {
+				continue
+			}
+			claimedMigration, claimed, claimErr := service.ClaimServiceMigration(ctx, migration.Task, t3.ServiceMigrationUnlock, workerID, migration.Revision)
+			if claimErr != nil || !claimed {
+				out = errors.Join(out, claimErr)
+				continue
+			}
+			if err := runClaimedMigrationStep(ctx, service, migration.Task, workerID, t3.ServiceMigrationUnlocking, func() error {
+				return unlockServiceMigration(ctx, state, service, claimedMigration)
+			}); err != nil {
+				if migrationStepInterrupted(ctx, err) {
+					// Unlock is re-enterable for the same reason as import: both the
+					// checkpoint target and the metadata backup are immutable for
+					// this migration generation. Shutdown therefore stays a stale
+					// claim recovery event rather than an operator-visible failure.
+					out = errors.Join(out, fmt.Errorf("unlock migration %s interrupted: %w", migration.Task, err))
+					continue
+				}
+				_, failErr := service.FailServiceMigrationUnlock(ctx, migration.Task, workerID, err)
+				out = errors.Join(out, fmt.Errorf("unlock migration %s: %w", migration.Task, err), failErr)
 			}
 		}
 	}
@@ -1325,7 +1599,8 @@ func validateLocalWorkspaceRoutingForRestore(ctx context.Context, state string, 
 	if err != nil {
 		return strictErr
 	}
-	if migration.State == t3.ServiceMigrationFailed && migration.TargetPlacement == store.ExecutionPlacement() && migration.TargetSafetyCheckpoint != "" && target == migration.TargetSafetyCheckpoint {
+	if (migration.State == t3.ServiceMigrationFailed || migration.State == t3.ServiceMigrationUnlock || migration.State == t3.ServiceMigrationUnlocking || migration.State == t3.ServiceMigrationUnlockFailed) &&
+		migration.TargetPlacement == store.ExecutionPlacement() && migration.TargetSafetyCheckpoint != "" && target == migration.TargetSafetyCheckpoint {
 		return nil
 	}
 	return strictErr

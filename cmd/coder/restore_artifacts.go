@@ -8,6 +8,7 @@ import (
 
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
+	"github.com/threads3/threads3/log"
 )
 
 // taskRestoreResult carries the artifact history collected around the actual
@@ -34,6 +35,31 @@ type taskRestoreResult struct {
 // Splitting those steps across CLI/service callers would let one path preserve
 // stale bytes while appearing to offer the same audit guarantee.
 func restoreTaskCheckpointWithArtifactHistory(ctx context.Context, state string, item workspace.Workspace, target string, stderr io.Writer) taskRestoreResult {
+	return restoreTaskCheckpointWithArtifactHistoryOptions(ctx, state, item, target, stderr, taskRestoreOptions{ValidateRouting: true})
+}
+
+// taskRestoreOptions separates operator-initiated restore from migration-owned
+// recovery. Operator restores need the product routing guard because they are
+// outside the migration state machine; migration unlock has already claimed
+// the durable recovery row and holds the workspace lock, so re-evaluating that
+// guard against a separately opened store would add a second, potentially
+// inconsistent control-plane view rather than another safety check.
+// SessionStore similarly lets a service worker perform durable-thread
+// preflights against the exact process-open shared backend instead of
+// accidentally opening an empty SQLite file in distributed test/deployment
+// layouts where the shared database is not under the worker's state directory.
+type taskRestoreOptions struct {
+	ValidateRouting bool
+	SessionStore    log.Store
+	// SkipThreadStatePreflight is used only by migration-owned reverse recovery.
+	// It does not skip process leases, checkpoint resolution, safety capture or
+	// artifact preservation; it only suppresses the shared-store approval/effect
+	// scan that cannot distinguish same-path source threads from target-local
+	// threads in v0's required cross-machine path convention.
+	SkipThreadStatePreflight bool
+}
+
+func restoreTaskCheckpointWithArtifactHistoryOptions(ctx context.Context, state string, item workspace.Workspace, target string, stderr io.Writer, options taskRestoreOptions) taskRestoreResult {
 	out := taskRestoreResult{Artifacts: map[string]workspace.RestoreArtifactFile{}}
 	var warnings []string
 	addWarning := func(prefix, detail string) {
@@ -46,14 +72,25 @@ func restoreTaskCheckpointWithArtifactHistory(ctx context.Context, state string,
 			out.Artifacts[key] = artifact
 		}
 	}
-	if err := validateLocalWorkspaceRoutingForRestore(ctx, state, item, target); err != nil {
-		out.Err = err
-		return out
+	if options.ValidateRouting {
+		if err := validateLocalWorkspaceRoutingForRestore(ctx, state, item, target); err != nil {
+			out.Err = err
+			return out
+		}
 	}
 	cfg, err := taskConfig(state, item)
 	if err != nil {
 		out.Err = err
 		return out
+	}
+	if options.SessionStore != nil {
+		// Restore preflight correctness depends on scanning the backend that
+		// actually contains service admissions. Injecting the worker's process-open
+		// store is therefore stronger than reconstructing a local path/config form,
+		// especially when one shared SQL database is outside the worker state dir.
+		cfg.SessionStore = options.SessionStore
+		cfg.SessionStorePath = ""
+		cfg.SessionStoreConfig = nil
 	}
 	// The hook runs after every durable-thread/process safety check and after
 	// the mandatory whole-worktree safety checkpoint exists, but before Undo
@@ -85,27 +122,33 @@ func restoreTaskCheckpointWithArtifactHistory(ctx context.Context, state string,
 		}
 		return nil
 	}
-	additionalStores := []t3.RestoreStoreSource{{Path: t3.ServiceStorePath(state)}}
-	storeCfg, err := t3.LoadServiceStoreConfig(state)
-	if err != nil {
-		out.Err = fmt.Errorf("load service store config for restore preflight: %w", err)
-		return out
-	}
-	if item.SessionBackend != workspace.SessionBackendSharedSQL && storeCfg.Backend != t3.ServiceStoreBackendSQLite {
-		// A pre-service record's primary x/code store is its per-project JSONL
-		// history. The SQLite path above cannot stand in for a network service
-		// backend, so scan the currently configured network database explicitly;
-		// otherwise a paused service-only approval would be invisible exactly in
-		// the configuration this backend introduced.
-		threads, closer, err := t3.OpenServiceThreadStore(ctx, storeCfg, t3.ServiceStorePath(state))
+	additionalStores := []t3.RestoreStoreSource{}
+	if options.SessionStore == nil {
+		additionalStores = append(additionalStores, t3.RestoreStoreSource{Path: t3.ServiceStorePath(state)})
+		storeCfg, err := t3.LoadServiceStoreConfig(state)
 		if err != nil {
-			out.Err = fmt.Errorf("open network service store for restore preflight: %w", err)
+			out.Err = fmt.Errorf("load service store config for restore preflight: %w", err)
 			return out
 		}
-		defer closer.Close()
-		additionalStores = append(additionalStores, t3.RestoreStoreSource{Store: threads})
+		if item.SessionBackend != workspace.SessionBackendSharedSQL && storeCfg.Backend != t3.ServiceStoreBackendSQLite {
+			// A pre-service record's primary x/code store is its per-project JSONL
+			// history. The SQLite path above cannot stand in for a network service
+			// backend, so scan the currently configured network database explicitly;
+			// otherwise a paused service-only approval would be invisible exactly in
+			// the configuration this backend introduced.
+			threads, closer, err := t3.OpenServiceThreadStore(ctx, storeCfg, t3.ServiceStorePath(state))
+			if err != nil {
+				out.Err = fmt.Errorf("open network service store for restore preflight: %w", err)
+				return out
+			}
+			defer closer.Close()
+			additionalStores = append(additionalStores, t3.RestoreStoreSource{Store: threads})
+		}
 	}
-	restored, err := t3.RestoreCheckpointWithHook(ctx, cfg, item.Thread, target, beforeUndo, additionalStores...)
+	restored, err := t3.RestoreCheckpointWithHookOptions(ctx, cfg, item.Thread, target, t3.RestoreCheckpointOptions{
+		BeforeUndo:               beforeUndo,
+		SkipThreadStatePreflight: options.SkipThreadStatePreflight,
+	}, additionalStores...)
 	out.Restore = restored
 	out.Err = err
 	if err != nil {
