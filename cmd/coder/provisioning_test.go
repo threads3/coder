@@ -328,6 +328,47 @@ func TestRemoteProvisionCloneMirrorReuseAndCleanup(t *testing.T) {
 	}
 }
 
+// TestProvisionCleanupPreservesStashedChanges reproduces the hidden data-loss
+// case in clean-worktree validation: git stash push makes the checkout clean
+// without making the operator's edit disposable. Because a provisioned cache
+// is also the repository that stores refs/stash, cleanup must fail before
+// worktree removal rather than deleting that repository as pure cache.
+func TestProvisionCleanupPreservesStashedChanges(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	ctx := context.Background()
+	root := t.TempDir()
+	repo := provisionTestRepo(t, root, "stash-cleanup-origin")
+	control, target, targetPlacement, targetState := provisionTestServices(t, root)
+	cloneURL := (&url.URL{Scheme: "file", Path: repo}).String()
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.StartRemoteServiceProvision(ctx, taskID, targetPlacement, provisionTestSpec(t3.ServiceProvisionSourceClone, cloneURL)); err != nil {
+		t.Fatal(err)
+	}
+	if err := processServiceProvisions(ctx, targetState, target, ""); err != nil {
+		t.Fatal(err)
+	}
+	item, err := workspace.Open(ctx, targetState, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(item.Path, "sample.txt"), []byte("operator stash\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, item.Path, "stash", "push", "-m", "operator work")
+	if err := workspace.Cleanup(ctx, targetState, taskID); err == nil {
+		t.Fatal("cleanup succeeded while provision repository held a stash")
+	}
+	if !workspace.IsGitWorktree(ctx, item.Path) {
+		t.Fatalf("stash-safe cleanup removed the worktree before failing")
+	}
+	if stash := migrationTestGit(t, item.Repository, "stash", "list"); !strings.Contains(stash, "operator work") {
+		t.Fatalf("operator stash missing after failed cleanup: %q", stash)
+	}
+}
+
 // TestProvisionMirrorExactSourceReset proves the digest directory is not by
 // itself proof of repository identity. A corrupted or foreign source marker
 // makes the cache invalid; provisioning must reset that provision-owned mirror

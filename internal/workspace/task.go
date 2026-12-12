@@ -367,6 +367,27 @@ func CleanupWithHook(ctx context.Context, state, id string, retire func(context.
 				return err
 			}
 		}
+		// A stash makes both porcelain status and HEAD look clean even though the
+		// operator deliberately preserved work in repository refs. For ordinary
+		// repositories that ref survives cleanup because only the linked worktree
+		// is removed. A provision-owned source cache is different: successful
+		// cleanup deletes the repository itself, so the same validation would
+		// silently destroy the stash. Check this before the first destructive
+		// filesystem operation; the exact ownership test must match the later
+		// cache deletion rule rather than merely guessing from the task ID.
+		cacheRepository, err := ProvisionSourceRepositoryPath(state, id)
+		if err != nil {
+			return err
+		}
+		if w.Repository == cacheRepository {
+			stashRefs, err := git(ctx, w.Repository, "for-each-ref", "--format=%(refname)", "refs/stash")
+			if err != nil {
+				return fmt.Errorf("inspect provision source stash refs: %w", err)
+			}
+			if strings.TrimSpace(stashRefs) != "" {
+				return errors.New("task repository contains stashed changes; restore or drop them before cleanup")
+			}
+		}
 		if _, err := git(ctx, w.Repository, "worktree", "remove", "--", w.Path); err != nil {
 			return err
 		}
