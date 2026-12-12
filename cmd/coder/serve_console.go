@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
 
@@ -29,29 +31,63 @@ var consoleAssets embed.FS
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 type serviceTaskSummary struct {
-	TaskID          string    `json:"task_id"`
-	Agent           string    `json:"agent"`
-	Thread          string    `json:"thread_id,omitempty"`
-	Repository      string    `json:"repository"`
-	Workspace       string    `json:"workspace"`
-	InPlace         bool      `json:"in_place"`
-	Model           string    `json:"model,omitempty"`
-	ApprovalMode    string    `json:"approval_mode,omitempty"`
-	SessionBackend  string    `json:"session_backend,omitempty"`
-	IssueURL        string    `json:"issue_url,omitempty"`
-	IssueRepository string    `json:"issue_repository,omitempty"`
-	IssueNumber     int       `json:"issue_number,omitempty"`
-	IssueTitle      string    `json:"issue_title,omitempty"`
-	PublishedURL    string    `json:"published_url,omitempty"`
-	Checkpoint      string    `json:"checkpoint_id,omitempty"`
-	Registered      bool      `json:"registered"`
-	PublishedAt     time.Time `json:"published_at,omitempty"`
+	TaskID           string    `json:"task_id"`
+	Agent            string    `json:"agent"`
+	Thread           string    `json:"thread_id,omitempty"`
+	Repository       string    `json:"repository"`
+	Workspace        string    `json:"workspace"`
+	InPlace          bool      `json:"in_place"`
+	Model            string    `json:"model,omitempty"`
+	ApprovalMode     string    `json:"approval_mode,omitempty"`
+	SessionBackend   string    `json:"session_backend,omitempty"`
+	IssueURL         string    `json:"issue_url,omitempty"`
+	IssueRepository  string    `json:"issue_repository,omitempty"`
+	IssueNumber      int       `json:"issue_number,omitempty"`
+	IssueTitle       string    `json:"issue_title,omitempty"`
+	PublishedURL     string    `json:"published_url,omitempty"`
+	Checkpoint       string    `json:"checkpoint_id,omitempty"`
+	Registered       bool      `json:"registered"`
+	Remote           bool      `json:"remote,omitempty"`
+	RemotePlacement  string    `json:"remote_placement,omitempty"`
+	RemoteWorkers    []string  `json:"remote_workers,omitempty"`
+	RemoteStale      bool      `json:"remote_stale,omitempty"`
+	RemoteRegistered bool      `json:"remote_registered,omitempty"`
+	PublishedAt      time.Time `json:"published_at,omitempty"`
 }
 
 type serviceTasksResponse struct {
 	Tasks    []serviceTaskSummary `json:"tasks"`
 	Warnings []string             `json:"warnings,omitempty"`
 }
+
+// serviceWorkerStatus is the console-facing projection of one operational
+// worker heartbeat. AgeSeconds/Stale are approximate local control-plane
+// observations, not authoritative leases: remote machine clocks can differ and
+// execution safety still comes from SQL queue leases, placement filtering and
+// workspace locks rather than this discovery row.
+type serviceWorkerStatus struct {
+	ID          string                  `json:"id"`
+	Placements  []string                `json:"placements"`
+	Agents      []t3.ServiceWorkerAgent `json:"agents"`
+	HeartbeatAt time.Time               `json:"heartbeat_at"`
+	AgeSeconds  int64                   `json:"age_seconds"`
+	Stale       bool                    `json:"stale"`
+}
+
+type serviceWorkersResponse struct {
+	Workers               []serviceWorkerStatus `json:"workers"`
+	HeartbeatError        string                `json:"heartbeat_error,omitempty"`
+	HeartbeatErrorAt      time.Time             `json:"heartbeat_error_at,omitempty"`
+	RemoteSyncError       string                `json:"remote_sync_error,omitempty"`
+	RemoteSyncErrorAt     time.Time             `json:"remote_sync_error_at,omitempty"`
+	RemoteAssignment      bool                  `json:"remote_assignment"`
+	RemoteExecutionNotice string                `json:"remote_execution_notice"`
+}
+
+// serviceWorkerStaleAfter is a display heuristic for the production two-second
+// heartbeat interval. It is intentionally several intervals wide so one slow
+// network write does not make a healthy worker flap in the console.
+const serviceWorkerStaleAfter = 10 * time.Second
 
 type servicePatchSummary struct {
 	Available     bool      `json:"available"`
@@ -80,6 +116,11 @@ type serviceArtifactsSummary struct {
 
 type serviceTaskDetailResponse struct {
 	serviceTaskSummary
+	// RemoteLimitation is explicit product evidence rather than a hidden empty
+	// artifact view: transcript/approval/revision control works through the
+	// shared thread log, but checkout files and generated artifacts remain on
+	// the remote worker machine in this milestone.
+	RemoteLimitation    string                        `json:"remote_limitation,omitempty"`
 	Artifacts           serviceArtifactsSummary       `json:"artifacts"`
 	RestoreHistory      []workspace.RestoreAuditEntry `json:"restore_history,omitempty"`
 	RestoreHistoryError string                        `json:"restore_history_error,omitempty"`
@@ -95,6 +136,7 @@ func (c serviceControl) installConsole(mux *http.ServeMux, token string) {
 	})
 	mux.HandleFunc("GET /coder/console/", serveConsoleAsset)
 	mux.Handle("GET /coder/v1/tasks", operatorAuth(token, http.HandlerFunc(c.tasks)))
+	mux.Handle("GET /coder/v1/workers", operatorAuth(token, http.HandlerFunc(c.workers)))
 	mux.Handle("GET /coder/v1/tasks/{id}", operatorAuth(token, http.HandlerFunc(c.taskDetail)))
 	mux.Handle("GET /coder/v1/tasks/{id}/artifacts/{name}", operatorAuth(token, http.HandlerFunc(c.taskArtifact)))
 	mux.Handle("GET /coder/v1/tasks/{id}/restore-artifacts/{index}/{side}/{name}", operatorAuth(token, http.HandlerFunc(c.taskRestoreArtifact)))
@@ -152,18 +194,140 @@ func summarizeServiceTask(w workspace.Workspace, registered bool) serviceTaskSum
 	}
 }
 
+// summarizeRemoteServiceTask projects immutable heartbeat metadata into the
+// same task shape the console already renders. Registered remains false by
+// design: that field means locally constructible, while RemoteRegistered is
+// the separate admission fact for placement-bound remote work.
+func summarizeRemoteServiceTask(remote t3.ServiceRemoteWorkspace, remoteRegistered bool, now time.Time) serviceTaskSummary {
+	metadata := remote.Metadata
+	issueNumber, _ := strconv.Atoi(metadata[t3.ServiceWorkspaceMetadataIssueNumber])
+	inPlace := metadata[t3.ServiceWorkspaceMetadataInPlace] == "true"
+	age := now.Sub(remote.HeartbeatAt)
+	if age < 0 {
+		age = 0
+	}
+	workers := append([]string(nil), remote.Workers...)
+	if workers == nil {
+		workers = []string{}
+	}
+	return serviceTaskSummary{
+		TaskID:           remote.Name,
+		Agent:            remote.Name,
+		Thread:           metadata[t3.ServiceWorkspaceMetadataThread],
+		Repository:       metadata[t3.ServiceWorkspaceMetadataRepository],
+		Workspace:        metadata[t3.ServiceWorkspaceMetadataWorkspace],
+		InPlace:          inPlace,
+		SessionBackend:   metadata[t3.ServiceWorkspaceMetadataSessionBackend],
+		IssueURL:         metadata[t3.ServiceWorkspaceMetadataIssueURL],
+		IssueRepository:  metadata[t3.ServiceWorkspaceMetadataIssueRepo],
+		IssueNumber:      issueNumber,
+		IssueTitle:       metadata[t3.ServiceWorkspaceMetadataIssueTitle],
+		Remote:           true,
+		RemotePlacement:  remote.Placement,
+		RemoteWorkers:    workers,
+		RemoteStale:      age > serviceWorkerStaleAfter,
+		RemoteRegistered: remoteRegistered,
+	}
+}
+
+// remoteWorkspace finds one currently discovered remote capability by task ID.
+// Discovery is reread rather than cached in task rows because worker ownership
+// and conflicting advertisements are operational state that can change while
+// the control plane is running.
+func (c serviceControl) remoteWorkspace(ctx context.Context, id string) (t3.ServiceRemoteWorkspace, bool, error) {
+	discovery, err := c.service.DiscoverRemoteWorkspaces(ctx)
+	if err != nil {
+		return t3.ServiceRemoteWorkspace{}, false, err
+	}
+	for _, remote := range discovery.Workspaces {
+		if remote.Name == id {
+			return remote, true, nil
+		}
+	}
+	return t3.ServiceRemoteWorkspace{}, false, nil
+}
+
 // tasks lists durable task records without validating each live Git checkout.
 // Console rendering must remain useful while one worktree is temporarily moved
 // or broken; the detail endpoint performs the stricter workspace.Open check.
 func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
 	items, warnings := workspace.ListPartial(c.state)
 	out := serviceTasksResponse{Tasks: make([]serviceTaskSummary, 0, len(items))}
+	localIDs := make(map[string]bool, len(items))
 	for _, item := range items {
+		localIDs[item.ID] = true
 		out.Tasks = append(out.Tasks, summarizeServiceTask(item, c.service.WorkspaceRegistered(item.ID)))
 	}
 	for _, warning := range warnings {
 		out.Warnings = append(out.Warnings, warning.Error())
 	}
+	// Remote rows are additive rather than a substitute for local records. If a
+	// workspace exists in both inventories, the local record wins because it
+	// carries authoritative artifact/checkpoint metadata. A cross-placement
+	// duplicate is ambiguous migration evidence and is surfaced through discovery
+	// warnings rather than silently retargeting input to the remote machine.
+	discovery, err := c.service.DiscoverRemoteWorkspaces(r.Context())
+	if err != nil {
+		out.Warnings = append(out.Warnings, "remote worker discovery unavailable: "+err.Error())
+	} else {
+		now := time.Now().UTC()
+		out.Warnings = append(out.Warnings, discovery.Warnings...)
+		for _, remote := range discovery.Workspaces {
+			if localIDs[remote.Name] {
+				continue
+			}
+			out.Tasks = append(out.Tasks, summarizeRemoteServiceTask(remote, c.service.RemoteWorkspaceRegistered(remote.Name), now))
+		}
+	}
+	writeServiceJSON(w, http.StatusOK, out)
+}
+
+// workers lists operational execution capability discovered through the
+// shared SQL service store. It deliberately does not infer remote intake or
+// workspace materialization support: a row proves only that one worker process
+// recently advertised exact placement/agent construction capability. Artifact
+// transport, remote checkout creation and non-loopback transport security are
+// separate later milestones.
+func (c serviceControl) workers(w http.ResponseWriter, r *http.Request) {
+	entries, err := c.service.WorkerDirectory(r.Context())
+	if errors.Is(err, t3.ErrServiceWorkerDirectoryUnavailable) {
+		writeServiceError(w, http.StatusNotImplemented, err)
+		return
+	}
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("list service workers: %w", err))
+		return
+	}
+	now := time.Now().UTC()
+	out := serviceWorkersResponse{
+		Workers:               make([]serviceWorkerStatus, 0, len(entries)),
+		RemoteAssignment:      true,
+		RemoteExecutionNotice: "remote control covers pre-existing scanned workspaces through the shared thread log; remote intake, artifact transport and checkout restore are not implemented",
+	}
+	for _, entry := range entries {
+		age := now.Sub(entry.HeartbeatAt)
+		if age < 0 {
+			age = 0
+		}
+		placements := append([]string(nil), entry.Placements...)
+		if placements == nil {
+			placements = []string{}
+		}
+		agents := append([]t3.ServiceWorkerAgent(nil), entry.Agents...)
+		if agents == nil {
+			agents = []t3.ServiceWorkerAgent{}
+		}
+		out.Workers = append(out.Workers, serviceWorkerStatus{
+			ID:          entry.ID,
+			Placements:  placements,
+			Agents:      agents,
+			HeartbeatAt: entry.HeartbeatAt,
+			AgeSeconds:  int64(age / time.Second),
+			Stale:       age > serviceWorkerStaleAfter,
+		})
+	}
+	out.HeartbeatError, out.HeartbeatErrorAt = c.service.WorkerHeartbeatError()
+	out.RemoteSyncError, out.RemoteSyncErrorAt = c.service.RemoteWorkspaceSyncError()
 	writeServiceJSON(w, http.StatusOK, out)
 }
 
@@ -171,7 +335,23 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	item, err := workspace.Open(r.Context(), c.state, id)
 	if err != nil {
-		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+		if !errors.Is(err, os.ErrNotExist) {
+			writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+			return
+		}
+		remote, ok, remoteErr := c.remoteWorkspace(r.Context(), id)
+		if remoteErr != nil {
+			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("discover remote task: %w", remoteErr))
+			return
+		}
+		if !ok {
+			writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+			return
+		}
+		writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
+			serviceTaskSummary: summarizeRemoteServiceTask(remote, c.service.RemoteWorkspaceRegistered(id), time.Now().UTC()),
+			RemoteLimitation:   "remote workspace files, patch artifacts, evidence artifacts and checkpoint restore are unavailable on this control plane; transcript, approvals, cancellation and revision use the shared durable thread",
+		})
 		return
 	}
 	history, historyErr := workspace.ReadRestoreAudit(c.state, id)
@@ -275,6 +455,12 @@ func (c serviceControl) taskArtifact(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	name := r.PathValue("name")
 	if _, err := workspace.Open(r.Context(), c.state, id); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if remote, ok, remoteErr := c.remoteWorkspace(r.Context(), id); remoteErr == nil && ok && remote.Name != "" {
+				writeServiceError(w, http.StatusConflict, errors.New("remote workspace artifacts are not transported to this control plane"))
+				return
+			}
+		}
 		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
 		return
 	}
@@ -337,6 +523,12 @@ func (c serviceControl) taskArtifact(w http.ResponseWriter, r *http.Request) {
 func (c serviceControl) taskRestoreArtifact(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if _, err := workspace.Open(r.Context(), c.state, id); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if remote, ok, remoteErr := c.remoteWorkspace(r.Context(), id); remoteErr == nil && ok && remote.Name != "" {
+				writeServiceError(w, http.StatusConflict, errors.New("remote restore artifacts are not transported to this control plane"))
+				return
+			}
+		}
 		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
 		return
 	}

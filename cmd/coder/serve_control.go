@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -333,6 +334,12 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	item, err := workspace.Open(r.Context(), c.state, id)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if remote, ok, remoteErr := c.remoteWorkspace(r.Context(), id); remoteErr == nil && ok && remote.Name != "" {
+				writeServiceError(w, http.StatusConflict, errors.New("remote workspace files are not locally available; checkpoint restore is not implemented"))
+				return
+			}
+		}
 		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
 		return
 	}
@@ -498,19 +505,49 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	item, err := workspace.Open(r.Context(), c.state, id)
-	if err != nil {
-		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
-		return
+	thread := ""
+	if err == nil {
+		thread = item.Thread
+		if thread == "" {
+			writeServiceError(w, http.StatusConflict, errors.New("task does not have a service thread"))
+			return
+		}
+		if !c.service.WorkspaceRegistered(id) {
+			writeServiceError(w, http.StatusConflict, errors.New("task workspace is not registered; run scan first"))
+			return
+		}
+	} else {
+		if !errors.Is(err, os.ErrNotExist) {
+			writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+			return
+		}
+		// Remote revision uses the same product safety rules as local revision,
+		// but assignment evidence comes from the shared worker directory rather
+		// than a local checkout record. Synchronize first so a just-started
+		// worker does not depend on the background loop's next tick. A conflict
+		// or missing heartbeat remains fail-closed at the exact registration
+		// check below even if another workspace produced a synchronization error.
+		_ = c.service.SyncRemoteWorkspaces(r.Context())
+		remote, ok, remoteErr := c.remoteWorkspace(r.Context(), id)
+		if remoteErr != nil {
+			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("discover remote task: %w", remoteErr))
+			return
+		}
+		if !ok {
+			writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+			return
+		}
+		thread = remote.Metadata[t3.ServiceWorkspaceMetadataThread]
+		if thread == "" {
+			writeServiceError(w, http.StatusConflict, errors.New("remote task heartbeat does not carry a service thread"))
+			return
+		}
+		if !c.service.RemoteWorkspaceRegistered(id) {
+			writeServiceError(w, http.StatusConflict, errors.New("remote task workspace is not safely registered for assignment"))
+			return
+		}
 	}
-	if item.Thread == "" {
-		writeServiceError(w, http.StatusConflict, errors.New("task does not have a service thread"))
-		return
-	}
-	if !c.service.WorkspaceRegistered(id) {
-		writeServiceError(w, http.StatusConflict, errors.New("task workspace is not registered; run scan first"))
-		return
-	}
-	ready, err := c.service.InputReady(r.Context(), item.Thread)
+	ready, err := c.service.InputReady(r.Context(), thread)
 	if errors.Is(err, t3.ErrServiceThreadNotFound) {
 		writeServiceError(w, http.StatusConflict, err)
 		return
@@ -523,12 +560,12 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, http.StatusConflict, errors.New("task thread is not at an input boundary"))
 		return
 	}
-	runID, err := c.service.EnqueuePrompt(r.Context(), id, item.Thread, revisionPrompt(prompt))
+	runID, err := c.service.EnqueuePrompt(r.Context(), id, thread, revisionPrompt(prompt))
 	if err != nil {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("queue revision run: %w", err))
 		return
 	}
-	writeServiceJSON(w, http.StatusAccepted, serviceReviseResponse{TaskID: id, Thread: item.Thread, RunID: runID, Status: "queued"})
+	writeServiceJSON(w, http.StatusAccepted, serviceReviseResponse{TaskID: id, Thread: thread, RunID: runID, Status: "queued"})
 }
 
 // scan is the explicit dynamic-registration boundary for tasks created by a
@@ -695,6 +732,37 @@ func validateDynamicServiceToken(tokenFile string, exported t3.ServiceWorkspace)
 	return validateServiceTokenLocation(tokenFile, []t3.ServiceWorkspace{exported})
 }
 
+// serviceWorkspaceMetadata selects immutable non-secret facts that a remote
+// control plane may need in order to correlate a worker capability with the
+// canonical durable thread and display the task accurately. Mutable policy
+// such as approval mode is deliberately omitted: local reload remains
+// authoritative, and copying it into a heartbeat would make stale operational
+// metadata look like enforcement state.
+func serviceWorkspaceMetadata(item workspace.Workspace) map[string]string {
+	metadata := map[string]string{
+		t3.ServiceWorkspaceMetadataInPlace:        strconv.FormatBool(item.InPlace),
+		t3.ServiceWorkspaceMetadataSessionBackend: item.SessionBackend,
+	}
+	put := func(key, value string) {
+		// Display facts are useful only when they fit the bounded operational
+		// heartbeat. Omitting an unusually long path/title is safer than either
+		// truncating it into a misleading value or rejecting the entire workspace.
+		if value != "" && len(value) <= t3.ServiceWorkspaceMetadataValueLimit {
+			metadata[key] = value
+		}
+	}
+	put(t3.ServiceWorkspaceMetadataRepository, item.Repository)
+	put(t3.ServiceWorkspaceMetadataWorkspace, item.Path)
+	put(t3.ServiceWorkspaceMetadataThread, item.Thread)
+	put(t3.ServiceWorkspaceMetadataIssueURL, item.IssueURL)
+	put(t3.ServiceWorkspaceMetadataIssueRepo, item.IssueRepository)
+	put(t3.ServiceWorkspaceMetadataIssueTitle, item.IssueTitle)
+	if item.IssueNumber != 0 {
+		metadata[t3.ServiceWorkspaceMetadataIssueNumber] = strconv.Itoa(item.IssueNumber)
+	}
+	return metadata
+}
+
 // serviceWorkspaceFor builds one exported workspace with the same lock and
 // reload closures used by startup scanning. The ID is copied into a local
 // variable before either closure is created so later loop iteration cannot
@@ -704,9 +772,14 @@ func serviceWorkspaceFor(ctx context.Context, state, id string) (t3.ServiceWorks
 	if err != nil {
 		return t3.ServiceWorkspace{}, err
 	}
+	item, err := workspace.Open(ctx, state, id)
+	if err != nil {
+		return t3.ServiceWorkspace{}, err
+	}
 	return t3.ServiceWorkspace{
-		Name:   id,
-		Config: cfg,
+		Name:     id,
+		Config:   cfg,
+		Metadata: serviceWorkspaceMetadata(item),
 		Lock: func(ctx context.Context) (func() error, error) {
 			return workspace.Lock(ctx, state, id)
 		},

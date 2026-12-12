@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -429,6 +430,94 @@ func TestServiceControlRotationBlocksMutation(t *testing.T) {
 	}
 	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/scan", "control-token", nil); code != http.StatusOK {
 		t.Fatalf("scan after rotation %d: %s", code, body)
+	}
+}
+
+func TestServiceControlWorkersDirectory(t *testing.T) {
+	state := t.TempDir()
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{
+		Store:                   store,
+		Workers:                 1,
+		Token:                   "control-token",
+		WorkerHeartbeatInterval: 10 * time.Millisecond,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	control := serviceControl{state: state, service: service}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+
+	if code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/workers", "", nil); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated workers %d: %s", code, body)
+	}
+	var workers serviceWorkersResponse
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/workers", "control-token", nil)
+		if code != http.StatusOK {
+			t.Fatalf("workers %d: %s", code, body)
+		}
+		if err := json.Unmarshal(body, &workers); err != nil {
+			t.Fatal(err)
+		}
+		if len(workers.Workers) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("worker heartbeat did not appear: %+v", workers)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	worker := workers.Workers[0]
+	if !workers.RemoteAssignment || workers.RemoteExecutionNotice == "" {
+		t.Fatalf("workers response missing honest remote-assignment boundary: %+v", workers)
+	}
+	if worker.ID == "" || len(worker.Placements) != 1 || len(worker.Agents) != 0 || worker.Stale || worker.HeartbeatAt.IsZero() {
+		t.Fatalf("worker status %+v", worker)
+	}
+	if workers.HeartbeatError != "" {
+		t.Fatalf("worker heartbeat error %+v", workers)
+	}
+
+	lock := func(context.Context) (func() error, error) {
+		return func() error { return nil }, nil
+	}
+	if err := service.RegisterWorkspace(t3.ServiceWorkspace{Name: "task-visible", Config: t3.Config{Workdir: t.TempDir()}, Lock: lock, Metadata: map[string]string{t3.ServiceWorkspaceMetadataThread: t3.ServiceThreadID("task-visible")}}); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/workers", "control-token", nil)
+		if code != http.StatusOK {
+			t.Fatalf("workers refresh %d: %s", code, body)
+		}
+		if err := json.Unmarshal(body, &workers); err != nil {
+			t.Fatal(err)
+		}
+		if len(workers.Workers) == 1 && len(workers.Workers[0].Agents) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("workspace capability did not appear: %+v", workers)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	agent := workers.Workers[0].Agents[0]
+	if agent.Name != "task-visible" || agent.Placement != workers.Workers[0].Placements[0] {
+		t.Fatalf("worker agent capability %+v in %+v", agent, workers.Workers[0])
+	}
+	var metadata map[string]string
+	if err := json.Unmarshal(agent.Metadata, &metadata); err != nil {
+		t.Fatalf("worker agent metadata is not JSON: %v", err)
+	}
+	if metadata[t3.ServiceWorkspaceMetadataThread] != t3.ServiceThreadID("task-visible") {
+		t.Fatalf("worker agent metadata %+v", metadata)
 	}
 }
 
@@ -1922,5 +2011,238 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	unknownURL := api.URL + "/coder/v1/tasks/" + url.PathEscape(item.ID) + "/artifacts/workspace.json"
 	if code, body := serviceControlRequest(t, api.Client(), "GET", unknownURL, "control-token", nil); code != http.StatusNotFound {
 		t.Fatalf("workspace record exposed as artifact %d: %s", code, body)
+	}
+}
+
+func openCrossDomainServiceStores(t *testing.T) (*t3.ServiceStore, *t3.ServiceStore) {
+	t.Helper()
+	root := t.TempDir()
+	domainA := filepath.Join(root, "domain-a")
+	domainB := filepath.Join(root, "domain-b")
+	for _, dir := range []string{domainA, domainB} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Both service objects open the same SQLite database file, while their
+	// placement identity directories are deliberately distinct. SQLite itself
+	// remains single-host storage; this is the local test model for the queue
+	// semantics that PostgreSQL/MySQL provide across real machines.
+	sharedPath := filepath.Join(root, "shared-coder.db")
+	remoteStore, err := t3.OpenServiceStoreWithPlacementIdentity(sharedPath, domainA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controlStore, err := t3.OpenServiceStoreWithPlacementIdentity(sharedPath, domainB)
+	if err != nil {
+		_ = remoteStore.Close()
+		t.Fatal(err)
+	}
+	return remoteStore, controlStore
+}
+
+func TestServiceControlRemoteWorkspaceRevisionExecutesOnRemoteWorker(t *testing.T) {
+	requests := make(chan []byte, 4)
+	var requestCount atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		select {
+		case requests <- append([]byte(nil), raw...):
+		default:
+		}
+		if requestCount.Add(1) == 1 {
+			writeChatCompletionFixture(w, map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{
+				"index": 0, "id": "remote-write", "type": "function",
+				"function": map[string]string{"name": "write_file", "arguments": `{"path":"remote.txt","content":"approved remotely"}`},
+			}}}, "tool_calls")
+			return
+		}
+		writeChatCompletionFixture(w, map[string]any{"role": "assistant", "content": "remote revision complete"}, "stop")
+	}))
+	defer provider.Close()
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	t.Setenv("THREADS3_OPENAI_API", "chat")
+
+	remoteStore, controlStore := openCrossDomainServiceStores(t)
+	const taskID = "task-remotecontrol"
+	thread := t3.ServiceThreadID(taskID)
+	remoteWorkdir := t.TempDir()
+	lock := func(context.Context) (func() error, error) {
+		return func() error { return nil }, nil
+	}
+	remoteService, err := t3.NewService(t3.ServiceConfig{
+		Store:                   remoteStore,
+		Workers:                 1,
+		Token:                   "remote-token",
+		WorkerHeartbeatInterval: 10 * time.Millisecond,
+	}, []t3.ServiceWorkspace{{
+		Name: taskID,
+		Config: t3.Config{
+			Workdir: remoteWorkdir, ConfigDir: t.TempDir(), Model: "openai:fixture", ApprovalMode: "ask",
+		},
+		Lock: lock,
+		Metadata: map[string]string{
+			t3.ServiceWorkspaceMetadataThread:         thread,
+			t3.ServiceWorkspaceMetadataRepository:     "/remote/repo",
+			t3.ServiceWorkspaceMetadataWorkspace:      remoteWorkdir,
+			t3.ServiceWorkspaceMetadataSessionBackend: workspace.SessionBackendSharedSQL,
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remoteService.Close()
+	controlService, err := t3.NewService(t3.ServiceConfig{
+		Store:                   controlStore,
+		DisableWorkers:          true,
+		Token:                   "control-token",
+		WorkerHeartbeatInterval: 10 * time.Millisecond,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controlService.Close()
+
+	// The thread is an empty ready input boundary before the operator revises
+	// it. Creating it through the shared store is important: queue admission
+	// alone must not become the mechanism that fabricates a remote binding.
+	handle, err := controlStore.Threads.Create(t.Context(), log.Header{ID: thread, Meta: map[string]string{
+		"agent": taskID, "thread": thread, "workdir": remoteWorkdir,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handle.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	control := serviceControl{state: t.TempDir(), service: controlService}
+	api := httptest.NewServer(control.handler("control-token", controlService.Handler()))
+	defer api.Close()
+
+	var tasks serviceTasksResponse
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks", "control-token", nil)
+		if code != http.StatusOK {
+			t.Fatalf("tasks %d: %s", code, body)
+		}
+		if err := json.Unmarshal(body, &tasks); err != nil {
+			t.Fatal(err)
+		}
+		if len(tasks.Tasks) == 1 && tasks.Tasks[0].RemoteRegistered {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("remote task did not become visible/registered: %+v", tasks)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	remoteTask := tasks.Tasks[0]
+	if !remoteTask.Remote || remoteTask.Registered || remoteTask.Thread != thread || remoteTask.RemotePlacement == "" || len(remoteTask.RemoteWorkers) == 0 {
+		t.Fatalf("remote task projection %+v", remoteTask)
+	}
+
+	code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+taskID, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("remote detail %d: %s", code, body)
+	}
+	var detail serviceTaskDetailResponse
+	if err := json.Unmarshal(body, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if !detail.Remote || detail.RemoteLimitation == "" || detail.Artifacts.Patch.Available || len(detail.RestoreHistory) != 0 {
+		t.Fatalf("remote detail projection %+v", detail)
+	}
+
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/"+taskID+"/revise", "control-token", map[string]string{"prompt": "apply the reviewed fix"})
+	if code != http.StatusAccepted {
+		t.Fatalf("remote revise %d: %s", code, body)
+	}
+	select {
+	case raw := <-requests:
+		if !bytes.Contains(raw, []byte("apply the reviewed fix")) || !bytes.Contains(raw, []byte("untrusted task data")) {
+			t.Fatalf("remote execution prompt did not preserve guarded revision wrapping: %s", raw)
+		}
+	case <-time.After(5 * time.Second):
+		runsURL := api.URL + "/v1/threads/" + url.PathEscape(thread) + "/runs"
+		code, body := serviceControlRequest(t, api.Client(), "GET", runsURL, "control-token", nil)
+		t.Fatalf("remote worker did not execute the control-plane revision; runs %d: %s", code, body)
+	}
+
+	// Approval control is the important cross-machine property: the control
+	// plane reads the pending durable decision and admits only the answer. The
+	// remote worker owns the checkout and performs the approved write after the
+	// placement-bound resume row reaches it.
+	threadURL := api.URL + "/v1/threads/" + url.PathEscape(thread)
+	var projection struct {
+		Status  string `json:"status"`
+		Pending []struct {
+			Key string `json:"key"`
+		} `json:"pending"`
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for {
+		code, body = serviceControlRequest(t, api.Client(), "GET", threadURL, "control-token", nil)
+		if code != http.StatusOK {
+			t.Fatalf("remote thread projection %d: %s", code, body)
+		}
+		if err := json.Unmarshal(body, &projection); err != nil {
+			t.Fatal(err)
+		}
+		if projection.Status == "paused" && len(projection.Pending) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("remote approval did not become pending: %s", body)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	resume := map[string]any{
+		"background": true,
+		"answers": map[string]any{
+			projection.Pending[0].Key: map[string]string{"type": "approve"},
+		},
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", threadURL+"/resume", "control-token", resume)
+	if code != http.StatusAccepted {
+		t.Fatalf("remote approval resume %d: %s", code, body)
+	}
+	var admitted struct {
+		Run string `json:"run"`
+	}
+	if err := json.Unmarshal(body, &admitted); err != nil || admitted.Run == "" {
+		t.Fatalf("remote approval admission %s (%v)", body, err)
+	}
+	select {
+	case <-requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("remote worker did not continue after the control-plane approval")
+	}
+	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", thread, admitted.Run, "done")
+	written, err := os.ReadFile(filepath.Join(remoteWorkdir, "remote.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(written) != "approved remotely" {
+		t.Fatalf("remote approved file content %q", written)
+	}
+
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/"+taskID+"/restore", "control-token", map[string]string{"checkpoint": "0123456789abcdef01234567"})
+	if code != http.StatusConflict {
+		t.Fatalf("remote restore %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+taskID+"/artifacts/patch.diff", "control-token", nil)
+	if code != http.StatusConflict {
+		t.Fatalf("remote artifact %d: %s", code, body)
 	}
 }

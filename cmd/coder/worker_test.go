@@ -70,7 +70,7 @@ func TestScanWorkerWorkspacesRegistersNewTasksIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: 1, Token: "worker-test-token"}, nil)
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: 1, Token: "worker-test-token", WorkerHeartbeatInterval: 10 * time.Millisecond}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +88,35 @@ func TestScanWorkerWorkspacesRegistersNewTasksIdempotently(t *testing.T) {
 	}
 	if registered := scanWorkerWorkspaces(t.Context(), state, service, tokenFile, reporter); registered != 0 {
 		t.Fatalf("second scan registered %d duplicate workspaces", registered)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		entries, err := service.WorkerDirectory(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := false
+		for _, entry := range entries {
+			for _, capability := range entry.Agents {
+				if capability.Name != recorded.ID {
+					continue
+				}
+				var metadata map[string]string
+				if err := json.Unmarshal(capability.Metadata, &metadata); err != nil {
+					t.Fatalf("scanned workspace metadata is not JSON: %v", err)
+				}
+				if metadata[t3.ServiceWorkspaceMetadataThread] == t3.ServiceThreadID(recorded.ID) && metadata[t3.ServiceWorkspaceMetadataRepository] == repo {
+					seen = true
+				}
+			}
+		}
+		if seen {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("scanned workspace metadata heartbeat did not appear: %+v", entries)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if count := strings.Count(stderr.String(), "task-corrupt"); count != 1 {
 		t.Fatalf("corrupt-record warning repeated %d times: %s", count, stderr.String())
