@@ -1228,6 +1228,18 @@ func (s *Service) workerHeartbeatSnapshot(ctx context.Context, requiredAgents ..
 			}
 		}
 	}
+	// Checkout migration has a short interval in which the target must remain
+	// advertised but assignment routing has not completed yet. Include those
+	// durable target rows as well; otherwise a background heartbeat that happens
+	// between the synchronous pre-cutover publication and routing completion
+	// could still overwrite the migration capability at the directory bound.
+	if migrationRows, listErr := s.store.ListServiceMigrations(ctx); listErr == nil {
+		for _, migration := range migrationRows {
+			if migration.TargetPlacement == s.store.placementKey && migration.State != ServiceMigrationCancelled {
+				assignedPriority[migration.Task] = true
+			}
+		}
+	}
 	if len(priority) != 0 || len(assignedPriority) != 0 {
 		sort.SliceStable(agents, func(i, j int) bool {
 			_, iRequired := priority[agents[i].Name]

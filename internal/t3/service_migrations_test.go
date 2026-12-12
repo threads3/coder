@@ -656,6 +656,19 @@ func TestPublishWorkerHeartbeatNowPrioritizesMigrationCutover(t *testing.T) {
 	if !publishedRequired {
 		t.Fatalf("required migration capability missing from published heartbeat: %+v", entries)
 	}
+	if _, err := store.StartServiceMigration(t.Context(), required, "coder-exec-previous-source", store.placementKey); err != nil {
+		t.Fatal(err)
+	}
+	preCutover, _ := service.workerHeartbeatSnapshot(t.Context())
+	preCutoverHasRequired := false
+	for _, capability := range preCutover.Agents {
+		if capability.Name == required {
+			preCutoverHasRequired = true
+		}
+	}
+	if !preCutoverHasRequired {
+		t.Fatal("ordinary heartbeat omitted the migration target before assignment completion")
+	}
 	assignments, err := service.workerAssignments()
 	if err != nil {
 		t.Fatal(err)
