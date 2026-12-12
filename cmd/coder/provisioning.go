@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -97,21 +99,286 @@ func validateProvisionCloneSource(raw string) error {
 // ownership unambiguous: only this provisioning lifecycle may reset that
 // directory, and user repositories outside the state tree are never deleted.
 func provisionClonePath(state, task string) (string, error) {
-	taskDir, err := workspace.TaskDir(state, task)
+	// Keep the command-layer spelling delegated to workspace storage ownership:
+	// cleanup must recognize this exact path later before it is allowed to
+	// delete anything, so duplicating the derivation here would create a
+	// dangerous layout drift point.
+	return workspace.ProvisionSourceRepositoryPath(state, task)
+}
+
+// provisionMirrorRetention bounds how long an idle source mirror may occupy
+// worker disk. Seven days keeps repeated intake of the same large repository
+// fast across ordinary operator iteration without making the cache effectively
+// permanent. Because task clones are created with --dissociate, deleting an
+// expired mirror cannot invalidate any checkout that already borrowed objects
+// from it during clone construction.
+const provisionMirrorRetention = 7 * 24 * time.Hour
+
+type provisionMirrorCache struct {
+	key        string
+	root       string
+	repository string
+	sourceFile string
+	usedFile   string
+}
+
+// provisionMirrorForSource derives the worker-local mirror identity from the
+// exact validated source spelling. A SHA-256 digest avoids putting repository
+// paths or hostnames in filesystem names; the exact source is still stored in
+// source.txt and checked before reuse so an astronomically unlikely digest
+// collision is fail-closed cache corruption rather than cross-repository
+// object reuse.
+func provisionMirrorForSource(state, source string) (provisionMirrorCache, error) {
+	stateRoot, err := workspace.CanonicalStateDir(state)
 	if err != nil {
-		return "", err
+		return provisionMirrorCache{}, err
 	}
-	// TaskDir is <state>/tasks/<id>. Deriving the sibling cache from that
-	// validated path rather than concatenating state manually preserves the
-	// same task-ID and symlink validation rules.
-	stateRoot := filepath.Dir(filepath.Dir(taskDir))
-	return filepath.Join(stateRoot, "provision-sources", task, "repository"), nil
+	sum := sha256.Sum256([]byte(source))
+	key := hex.EncodeToString(sum[:])
+	root := filepath.Join(stateRoot, "provision-mirrors", key)
+	return provisionMirrorCache{
+		key:        key,
+		root:       root,
+		repository: filepath.Join(root, "repository.git"),
+		sourceFile: filepath.Join(root, "source.txt"),
+		usedFile:   filepath.Join(root, "last-used"),
+	}, nil
+}
+
+// validateProvisionCacheAncestry refuses symlink relocation before any cache
+// reset. The collection directory itself (provision-sources or
+// provision-mirrors) is the trusted boundary; every existing component below
+// it must be a real directory/file path component, never a symlink selected
+// by a local attacker or a corrupted previous run.
+func validateProvisionCacheAncestry(cacheDir, collection string) error {
+	for current := cacheDir; ; current = filepath.Dir(current) {
+		info, statErr := os.Lstat(current)
+		if statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("provision cache path %q must not relocate through a symlink", current)
+		}
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
+		parent := filepath.Dir(current)
+		if parent == current || filepath.Base(current) == collection {
+			break
+		}
+	}
+	return nil
+}
+
+// lockProvisionMirror waits for the cache mutex. Unlike task materialization,
+// where contention proves another owner is making progress and the loser can
+// simply abandon its stale SQL claim, mirror contention has no per-task lock
+// to fall back to. The operation context is still the fixed provisioning
+// deadline, so a wedged owner cannot queue this worker forever.
+func lockProvisionMirror(ctx context.Context, state, key string) (func() error, error) {
+	for {
+		unlock, err := workspace.LockProvisioningCache(ctx, state, key)
+		if err == nil {
+			return unlock, nil
+		}
+		if !workspace.LockInUse(err) {
+			return nil, err
+		}
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// provisionMirrorShapeValid checks cache object types without following
+// symlinks. This is distinct from ancestry validation: RemoveAll never follows
+// a child symlink during reset, but fetch/source-marker/last-used operations
+// would follow one during reuse. Treating such a cache as invalid makes the
+// subsequent reset safe and prevents worker-state corruption from redirecting
+// Git or file writes outside provision-mirrors.
+func provisionMirrorShapeValid(mirror provisionMirrorCache) bool {
+	repository, err := os.Lstat(mirror.repository)
+	if err != nil || !repository.IsDir() || repository.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	for _, path := range []string{mirror.sourceFile, mirror.usedFile} {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			// source.txt is validated separately because it is required for exact
+			// reuse; last-used may legitimately be absent in a cache written by an
+			// interrupted or older implementation.
+			if path == mirror.usedFile {
+				continue
+			}
+		}
+		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// ensureProvisionMirror creates or refreshes the exact-source mirror and
+// returns with its mutex still held. The caller must keep that mutex through
+// the reference clone: cleanup uses the same mutex, so the mirror cannot be
+// deleted while Git is reading objects from it. The mirror is an availability
+// cache only. A corrupt or foreign cache is reset inside the provision-owned
+// directory. A fetch failure is returned instead of silently reusing a stale
+// source snapshot; the caller may still choose a direct clone that contacts the
+// authoritative source rather than the mirror.
+func ensureProvisionMirror(ctx context.Context, state, source string) (provisionMirrorCache, func() error, error) {
+	mirror, err := provisionMirrorForSource(state, source)
+	if err != nil {
+		return provisionMirrorCache{}, nil, err
+	}
+	unlock, err := lockProvisionMirror(ctx, state, mirror.key)
+	if err != nil {
+		return provisionMirrorCache{}, nil, fmt.Errorf("lock provision mirror cache: %w", err)
+	}
+	usable := provisionMirrorShapeValid(mirror) && workspace.IsBareGitRepository(ctx, mirror.repository)
+	if usable {
+		stored, readErr := os.ReadFile(mirror.sourceFile)
+		usable = readErr == nil && string(stored) == source
+	}
+	if !usable {
+		if err := validateProvisionCacheAncestry(mirror.root, "provision-mirrors"); err != nil {
+			_ = unlock()
+			return provisionMirrorCache{}, nil, err
+		}
+		if err := os.RemoveAll(mirror.root); err != nil {
+			_ = unlock()
+			return provisionMirrorCache{}, nil, fmt.Errorf("reset invalid provision mirror cache: %w", err)
+		}
+		if err := os.MkdirAll(mirror.root, 0o700); err != nil {
+			_ = unlock()
+			return provisionMirrorCache{}, nil, err
+		}
+		if err := workspace.CloneMirrorRepository(ctx, source, mirror.repository); err != nil {
+			_ = unlock()
+			return provisionMirrorCache{}, nil, err
+		}
+		if err := os.WriteFile(mirror.sourceFile, []byte(source), 0o600); err != nil {
+			_ = unlock()
+			return provisionMirrorCache{}, nil, fmt.Errorf("record provision mirror source: %w", err)
+		}
+	} else if err := workspace.FetchMirrorRepository(ctx, mirror.repository); err != nil {
+		_ = unlock()
+		return provisionMirrorCache{}, nil, fmt.Errorf("refresh provision mirror: %w", err)
+	}
+	// last-used is operational cache metadata, not evidence needed for clone
+	// correctness. Updating it while holding the cache mutex gives cleanup a
+	// stable retention decision without a second write-serialization protocol.
+	now := time.Now()
+	if err := os.WriteFile(mirror.usedFile, []byte(now.UTC().Format(time.RFC3339Nano)), 0o600); err != nil {
+		_ = unlock()
+		return provisionMirrorCache{}, nil, fmt.Errorf("record provision mirror use: %w", err)
+	}
+	return mirror, unlock, nil
+}
+
+func validProvisionMirrorKey(key string) bool {
+	if len(key) != sha256.Size*2 {
+		return false
+	}
+	for _, r := range key {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// cleanupProvisionMirrors deletes invalid or retention-expired mirror caches.
+// It deliberately uses non-blocking lock acquisition: an active clone is a
+// reason to leave the mirror untouched, not a scan failure. Deletion is safe
+// for completed clones because reference cloning always uses --dissociate;
+// the mirror never remains an alternate object dependency of a task checkout.
+func cleanupProvisionMirrors(ctx context.Context, state string) error {
+	stateRoot, err := workspace.CanonicalStateDir(state)
+	if err != nil {
+		return err
+	}
+	root := filepath.Join(stateRoot, "provision-mirrors")
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		key := entry.Name()
+		mirrorRoot := filepath.Join(root, key)
+		if !validProvisionMirrorKey(key) {
+			// Foreign names cannot participate in the implementation's lock
+			// namespace because cache locks deliberately accept only digest-shaped
+			// keys. They are still inside the provision-owned collection, so remove
+			// them after ancestry validation rather than emitting the same scan
+			// warning forever.
+			if err := validateProvisionCacheAncestry(mirrorRoot, "provision-mirrors"); err != nil {
+				errs = append(errs, err)
+			} else if err := os.RemoveAll(mirrorRoot); err != nil {
+				errs = append(errs, fmt.Errorf("remove invalid provision mirror cache %s: %w", key, err))
+			}
+			continue
+		}
+		unlock, lockErr := workspace.LockProvisioningCache(ctx, state, key)
+		if lockErr != nil {
+			if workspace.LockInUse(lockErr) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("lock provision mirror %s for cleanup: %w", key, lockErr))
+			continue
+		}
+		remove := false
+		repository := filepath.Join(mirrorRoot, "repository.git")
+		sourceFile := filepath.Join(mirrorRoot, "source.txt")
+		usedFile := filepath.Join(mirrorRoot, "last-used")
+		storedSource, sourceErr := os.ReadFile(sourceFile)
+		used, usedErr := os.Stat(usedFile)
+		switch {
+		case !provisionMirrorShapeValid(provisionMirrorCache{root: mirrorRoot, repository: repository, sourceFile: sourceFile, usedFile: usedFile}) || !workspace.IsBareGitRepository(ctx, repository) || sourceErr != nil || len(storedSource) == 0:
+			// A crash between clone --mirror and source publication leaves a
+			// structurally ambiguous cache. It is provision-owned and not yet
+			// proven exact-source, so retaining it has no recovery value.
+			remove = true
+		case usedErr == nil && time.Since(used.ModTime()) > provisionMirrorRetention:
+			remove = true
+		case usedErr != nil && errors.Is(usedErr, os.ErrNotExist):
+			// Old or interrupted caches may predate the marker. Use the mirror
+			// directory timestamp as the last observable activity; if that is
+			// also unreadable, fail closed and remove the provision-owned cache.
+			activity, activityErr := os.Stat(repository)
+			remove = activityErr != nil || time.Since(activity.ModTime()) > provisionMirrorRetention
+		}
+		if remove {
+			if err := validateProvisionCacheAncestry(mirrorRoot, "provision-mirrors"); err != nil {
+				errs = append(errs, err)
+			} else if err := os.RemoveAll(mirrorRoot); err != nil {
+				errs = append(errs, fmt.Errorf("remove provision mirror cache %s: %w", key, err))
+			}
+		}
+		if err := unlock(); err != nil {
+			errs = append(errs, fmt.Errorf("release provision mirror cleanup lock %s: %w", key, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // materializeProvisionClone returns a reusable clone cache path. A complete
 // clone is idempotently reused after a worker crash. A partial clone is removed
 // only because it is inside the provision-owned cache; the function never
-// retries by deleting the operator's original repository.
+// retries by deleting the operator's original repository. New clones first try
+// the exact-source worker mirror so repeated intake of a large repository does
+// not copy the full object database over the network for every task. Mirror
+// use is opportunistic rather than a second source authority: the final clone
+// still reads refs from the requested source, and fallback to a direct clone
+// preserves intake availability if the local cache is corrupt or unavailable.
 func materializeProvisionClone(ctx context.Context, state, task, source string) (string, error) {
 	if err := validateProvisionCloneSource(source); err != nil {
 		return "", err
@@ -140,33 +407,51 @@ func materializeProvisionClone(ctx context.Context, state, task, source string) 
 	cacheDir := filepath.Dir(path)
 	// TaskDir validates the canonical state root but not this sibling cache,
 	// because the cache does not exist on ordinary tasks. Refuse symlinked
-	// cache ancestry before the only destructive reset in provisioning; the
-	// worker must never let a pre-planted link redirect RemoveAll outside the
-	// provision-owned state subtree.
-	for current := cacheDir; ; current = filepath.Dir(current) {
-		info, statErr := os.Lstat(current)
-		if statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("provision clone cache path %q must not relocate through a symlink", current)
+	// cache ancestry before the destructive reset; the worker must never let a
+	// pre-planted link redirect RemoveAll outside the provision-owned subtree.
+	if err := validateProvisionCacheAncestry(cacheDir, "provision-sources"); err != nil {
+		return "", err
+	}
+	resetCache := func() error {
+		if err := os.RemoveAll(cacheDir); err != nil {
+			return fmt.Errorf("reset incomplete provision clone cache: %w", err)
 		}
-		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-			return "", statErr
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			return err
 		}
-		parent := filepath.Dir(current)
-		if parent == current || filepath.Base(current) == "provision-sources" {
-			break
-		}
+		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := os.RemoveAll(cacheDir); err != nil {
-		return "", fmt.Errorf("reset incomplete provision clone cache: %w", err)
-	}
-	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+	if err := resetCache(); err != nil {
 		return "", err
 	}
-	if err := workspace.CloneRepository(ctx, source, path); err != nil {
-		return "", err
+	// The mirror is only an object cache. Even when it is healthy, Git still
+	// contacts the original source for the authoritative ref advertisement;
+	// --dissociate then copies the selected objects into the task clone. Thus a
+	// later mirror cleanup cannot invalidate a published task checkout, and a
+	// corrupt mirror cannot silently choose different repository content.
+	mirror, unlockMirror, mirrorErr := ensureProvisionMirror(ctx, state, source)
+	cloneErr := mirrorErr
+	if mirrorErr == nil {
+		cloneErr = workspace.CloneRepositoryWithReference(ctx, source, mirror.repository, path)
+		if err := unlockMirror(); err != nil && cloneErr == nil {
+			cloneErr = fmt.Errorf("release provision mirror cache lock: %w", err)
+		}
+	}
+	if cloneErr != nil {
+		// A mirror failure is operational cache state, not proof that the source
+		// itself is unusable. Remove only the partial per-task clone and retry
+		// once without the reference. This preserves availability for the first
+		// intake on a worker with corrupt cache state while keeping every error
+		// visible if the source itself is genuinely unreachable.
+		if resetErr := resetCache(); resetErr != nil {
+			return "", fmt.Errorf("mirror-assisted clone failed: %v; reset partial task clone: %v", cloneErr, resetErr)
+		}
+		if directErr := workspace.CloneRepository(ctx, source, path); directErr != nil {
+			return "", fmt.Errorf("mirror-assisted clone failed: %v; direct clone failed: %w", cloneErr, directErr)
+		}
 	}
 	if !workspace.IsGitWorktree(ctx, path) {
 		return "", errors.New("clone completed but did not produce the expected worktree")
@@ -450,6 +735,11 @@ func processServiceProvisions(ctx context.Context, state string, service *t3.Ser
 	if err := service.CheckStoreConfigCurrent(); err != nil {
 		return err
 	}
+	// Mirror garbage collection is deliberately best-effort scan maintenance:
+	// a corrupt cache must not block direct-clone fallback or admission of new
+	// work. Any cleanup error is joined into the scan warning set after the
+	// provisioning rows themselves have been processed.
+	mirrorCleanupErr := cleanupProvisionMirrors(ctx, state)
 	retired, err := service.ServicePlacementDecommissioned(ctx, service.ExecutionPlacement())
 	if err != nil {
 		return fmt.Errorf("inspect provision target decommission: %w", err)
@@ -462,6 +752,9 @@ func processServiceProvisions(ctx context.Context, state string, service *t3.Ser
 		return fmt.Errorf("list claimable service provisions: %w", err)
 	}
 	var errs []error
+	if mirrorCleanupErr != nil {
+		errs = append(errs, fmt.Errorf("clean provision mirror caches: %w", mirrorCleanupErr))
+	}
 	for _, row := range rows {
 		claimed, ok, err := service.ClaimServiceProvision(ctx, row.Task, row.Revision)
 		if err != nil {

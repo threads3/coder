@@ -371,6 +371,45 @@ func CloneRepository(ctx context.Context, source, dest string) error {
 	return err
 }
 
+// CloneMirrorRepository creates a bare mirror of source at dest. Provisioning
+// uses mirrors only as worker-local object caches; the mirror is never the
+// task checkout and its refs are not routing or audit evidence. Keeping this
+// as a fixed-argv helper preserves the same no-shell/no-hooks execution rule
+// as ordinary clones while letting callers reuse one large upstream object
+// store across multiple remote-intake tasks.
+func CloneMirrorRepository(ctx context.Context, source, dest string) error {
+	_, err := git(ctx, "", "clone", "--mirror", "--", source, dest)
+	return err
+}
+
+// FetchMirrorRepository refreshes an existing bare mirror from its origin.
+// The caller is responsible for cache locking and for deciding whether stale
+// mirror contents are acceptable; this helper intentionally fails rather than
+// silently converting an unreachable upstream into a successful reuse.
+func FetchMirrorRepository(ctx context.Context, mirror string) error {
+	_, err := git(ctx, mirror, "fetch", "--prune", "origin")
+	return err
+}
+
+// IsBareGitRepository reports whether path is a structurally readable bare
+// repository. It is deliberately weaker than a full object-database fsck:
+// provisioning treats the mirror as an opportunistic cache, while the exact
+// object requirements are still proved by the subsequent task clone.
+func IsBareGitRepository(ctx context.Context, path string) bool {
+	bare, err := git(ctx, path, "rev-parse", "--is-bare-repository")
+	return err == nil && strings.TrimSpace(bare) == "true"
+}
+
+// CloneRepositoryWithReference clones source while using reference as an
+// object cache. `--dissociate` is mandatory rather than optional: after the
+// clone completes, the task repository must own copies of every object it can
+// reach so cache garbage collection or mirror corruption can never invalidate
+// a published checkout underneath durable execution evidence.
+func CloneRepositoryWithReference(ctx context.Context, source, reference, dest string) error {
+	_, err := git(ctx, "", "clone", "--reference", reference, "--dissociate", "--", source, dest)
+	return err
+}
+
 func git(ctx context.Context, dir string, args ...string) (string, error) {
 	out, err := runGit(ctx, dir, false, args...)
 	return strings.TrimSuffix(out, "\n"), err

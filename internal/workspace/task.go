@@ -46,6 +46,61 @@ func TaskDir(state, id string) (string, error) {
 	return taskPath(state, id)
 }
 
+// CanonicalStateDir returns one caller-supplied worker state root after the
+// same symlink resolution used for task paths. It is intentionally separate
+// from StateDir, which discovers the default state home; provisioning cache
+// siblings must validate the explicit root they were given rather than
+// rediscovering process-global configuration.
+func CanonicalStateDir(state string) (string, error) {
+	return resolvePath(state)
+}
+
+// ProvisionSourceRepositoryPath returns the worker-managed clone repository
+// for one remote-intake task. The layout is owned here rather than in the
+// provisioning command because workspace cleanup must later prove that a
+// repository being deleted is exactly this provision-owned cache and not an
+// operator checkout that merely happens to be nearby.
+func ProvisionSourceRepositoryPath(state, id string) (string, error) {
+	task, err := taskPath(state, id)
+	if err != nil {
+		return "", err
+	}
+	stateRoot := filepath.Dir(filepath.Dir(task))
+	return filepath.Join(stateRoot, "provision-sources", id, "repository"), nil
+}
+
+// cleanupProvisionSourceCache removes the per-task clone cache only after the
+// task worktree has been removed successfully. The repository comparison is
+// exact and path-validated: cleanup must never infer cache ownership merely
+// from the task ID, because a path-source remote intake or a migrated/restored
+// workspace can legitimately use an operator repository outside the worker
+// state tree. This function deliberately does not remove the parent
+// provision-sources/<task> directory when ownership does not match.
+func cleanupProvisionSourceCache(state, id, repository string) error {
+	cacheRepository, err := ProvisionSourceRepositoryPath(state, id)
+	if err != nil {
+		return err
+	}
+	if repository != cacheRepository {
+		return nil
+	}
+	cacheRoot := filepath.Dir(cacheRepository)
+	for current := cacheRoot; ; current = filepath.Dir(current) {
+		info, statErr := os.Lstat(current)
+		if statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("provision source cache path %q must not relocate through a symlink", current)
+		}
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
+		parent := filepath.Dir(current)
+		if parent == current || filepath.Base(current) == "provision-sources" {
+			break
+		}
+	}
+	return os.RemoveAll(cacheRoot)
+}
+
 func record(state, id string) (Workspace, error) {
 	task, err := taskPath(state, id)
 	if err != nil {
@@ -233,6 +288,25 @@ func LockProvisioning(ctx context.Context, state, id string) (func() error, erro
 	return lockWithID(ctx, state, id, "provision-"+id)
 }
 
+// LockProvisioningCache serializes use and garbage collection of one worker-
+// local provisioning cache object that is shared across task IDs (currently a
+// clone mirror keyed by exact source URL). The key must already be a bounded
+// alphanumeric digest supplied by the provisioning implementation; accepting
+// raw URLs here would either violate the portable log-ID alphabet or disclose
+// source path spellings in the lock directory. Like other task locks this is a
+// crash-released local filesystem mutex, not the SQL ownership authority.
+func LockProvisioningCache(ctx context.Context, state, key string) (func() error, error) {
+	if len(key) == 0 || len(key) > 128 || strings.ContainsFunc(key, func(r rune) bool {
+		return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z')
+	}) {
+		return nil, fmt.Errorf("invalid provisioning cache lock key %q", key)
+	}
+	if _, err := resolvePath(filepath.Join(state, "tasks")); err != nil {
+		return nil, err
+	}
+	return lockWithID(ctx, state, "task-provisioning-cache", "provision-cache-"+key)
+}
+
 func lockWithID(ctx context.Context, state, taskID, lockID string) (func() error, error) {
 	tasks, err := resolvePath(filepath.Join(state, "tasks"))
 	if err != nil {
@@ -295,6 +369,17 @@ func CleanupWithHook(ctx context.Context, state, id string, retire func(context.
 		}
 		if _, err := git(ctx, w.Repository, "worktree", "remove", "--", w.Path); err != nil {
 			return err
+		}
+		// Clone-backed remote intake keeps its parent repository inside worker
+		// state solely so the task worktree has Git metadata. Once Git has
+		// removed that worktree registration and checkout, retaining the clone is
+		// pure disk pressure rather than recovery evidence. Delete it before the
+		// workspace record disappears. File deletion and record removal cannot be
+		// one atomic operation, so a failure here remains operator-visible through
+		// the surviving record even though the checkout removal itself cannot be
+		// rolled back.
+		if err := cleanupProvisionSourceCache(state, id, w.Repository); err != nil {
+			return fmt.Errorf("remove provision source cache: %w", err)
 		}
 	} else if retire != nil {
 		if err := retire(ctx); err != nil {
