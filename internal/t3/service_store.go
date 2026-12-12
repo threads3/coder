@@ -587,7 +587,13 @@ type ServiceStore struct {
 	// reject a reloaded service configuration that changed underneath this
 	// long-lived process. It is intentionally never rendered in errors.
 	fingerprint string
-	db          io.Closer
+	// artifacts is the product-owned review transport in the same logical SQL
+	// database. It borrows backend.writer rather than opening a second pool so
+	// artifact reads observe the exact backend generation this service process
+	// is allowed to use, including while already admitted rows drain after a
+	// protected configuration rotation.
+	artifacts *ServiceArtifactStore
+	db        io.Closer
 }
 
 // OpenServiceStore opens the historical SQLite shared service database. It is
@@ -658,7 +664,12 @@ func openConfiguredServiceStore(ctx context.Context, cfg ServiceStoreConfig, sql
 		_ = backend.closer.Close()
 		return nil, fmt.Errorf("initialize service placement filter: %w", err)
 	}
-	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, fingerprint: fingerprint, db: backend.closer}, nil
+	artifacts, err := newServiceArtifactStore(openCtx, backend.writer, backend.dialect, serviceSQLScope, placementKey, nil)
+	if err != nil {
+		_ = backend.closer.Close()
+		return nil, err
+	}
+	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, fingerprint: fingerprint, artifacts: artifacts, db: backend.closer}, nil
 }
 
 // executionPlacementKey derives the opaque equality token shared by every

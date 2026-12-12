@@ -289,6 +289,21 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if err := lease.Done(ctx); err != nil {
 				t.Fatal(err)
 			}
+			// Artifact transport is product-owned SQL beside the queue. Exercise a
+			// multi-chunk binary payload here because SQLite unit tests cannot catch
+			// PostgreSQL BYTEA/MySQL LONGBLOB driver and placeholder differences.
+			artifactTask := fmt.Sprintf("task-artifact-smoke-%d", time.Now().UnixNano())
+			artifactBytes := bytes.Repeat([]byte{0, 1, 2, 3, 255}, serviceArtifactChunkBytes/5+101)
+			if err := store.ReplaceServiceArtifacts(ctx, artifactTask, []ServiceArtifactSnapshot{{Name: "patch.diff", Data: artifactBytes, Present: true}}); err != nil {
+				t.Fatal(err)
+			}
+			artifact, err := store.ReadServiceArtifact(ctx, artifactTask, "patch.diff")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(artifact.Data, artifactBytes) || artifact.Meta.Chunks < 2 {
+				t.Fatalf("network artifact replica len=%d chunks=%d", len(artifact.Data), artifact.Meta.Chunks)
+			}
 			// Worker discovery is the cross-machine piece layered on the shared
 			// backend, so smoke it here too rather than only in SQLite unit tests.
 			// The small metadata object must round-trip byte-exactly; it is how

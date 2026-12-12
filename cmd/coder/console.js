@@ -929,9 +929,6 @@ function renderDetail() {
     metaRow(dl, 'heartbeat', detail.remote_stale ? 'stale' : 'live');
   }
   if (detail.remote_limitation) metaRow(dl, 'remote limitation', detail.remote_limitation);
-  for (const id of ['loadPatchButton', 'loadPatchMetaButton', 'loadEvidenceButton']) {
-    $(id).disabled = !!detail.remote;
-  }
 
   renderTranscript(state.transcripts.get(detail.task_id));
   renderRuns(state.runs.get(detail.task_id) || { items: [] });
@@ -1514,6 +1511,7 @@ function renderArtifactSummary(artifacts) {
     ? 'evidence: ' + evidence.successful_commands + ' successful / ' + evidence.attempted_commands + ' attempted / ' + evidence.pending_commands + ' pending, false claims ' + evidence.false_claims
     : 'evidence: unavailable');
   if (artifacts.artifact_errors) lines.push('artifact errors: ' + artifacts.artifact_errors);
+  for (const detail of artifacts.artifact_error_details || []) lines.push('artifact error: ' + detail);
   box.appendChild(el('div', 'muted', lines.join('\n')));
   box.style.whiteSpace = 'pre-wrap';
 }
