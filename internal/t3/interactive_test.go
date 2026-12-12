@@ -56,6 +56,56 @@ type modelRequest struct {
 	} `json:"tools"`
 }
 
+// requestSystemText concatenates the system prompt fragments visible in one
+// OpenAI fixture request. The adapter and framework may split system content
+// into more than one message; tests care about the composed product contract,
+// not that wire-level partitioning.
+func requestSystemText(req modelRequest) string {
+	var all strings.Builder
+	for _, message := range req.Messages {
+		if message.Role != "system" {
+			continue
+		}
+		var text string
+		if err := json.Unmarshal(message.Content, &text); err == nil {
+			all.WriteString(text)
+		}
+	}
+	return all.String()
+}
+
+// requestToolText concatenates tool-result text in one fixture request. Some
+// providers encode tool results as structured content rather than a plain JSON
+// string, so unparsable content is retained in raw form instead of being
+// silently dropped from a capability/evidence assertion.
+func requestToolText(req modelRequest) string {
+	var all strings.Builder
+	for _, message := range req.Messages {
+		if message.Role != "tool" {
+			continue
+		}
+		var text string
+		if err := json.Unmarshal(message.Content, &text); err == nil {
+			all.WriteString(text)
+		} else {
+			all.Write(message.Content)
+		}
+		all.WriteByte('\n')
+	}
+	return all.String()
+}
+
+// requestToolNames flattens the OpenAI tool declarations into a set. Tests use
+// it to prove capability boundaries rather than to pin incidental declaration
+// order or JSON-schema formatting.
+func requestToolNames(req modelRequest) map[string]bool {
+	names := map[string]bool{}
+	for _, decl := range req.Tools {
+		names[decl.Function.Name] = true
+	}
+	return names
+}
+
 func interactiveFixture(t *testing.T, handle func(http.ResponseWriter, *http.Request, modelRequest)) *session {
 	t.Helper()
 	return interactiveFixtureMode(t, "ask", handle)

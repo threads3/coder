@@ -67,26 +67,31 @@ type Options struct {
 // CaseReport is the per-issue evidence record. Paths are relative to OutDir
 // whenever possible so a run directory can be moved without rewriting JSON.
 type CaseReport struct {
-	InstanceID         string              `json:"instance_id"`
-	Repo               string              `json:"repo"`
-	Status             t3.Status           `json:"status"`
-	Error              string              `json:"error,omitempty"`
-	FinalText          string              `json:"final_text,omitempty"`
-	Workspace          string              `json:"workspace,omitempty"`
-	EventsPath         string              `json:"events_path,omitempty"`
-	PatchPath          string              `json:"patch_path,omitempty"`
-	PatchEmpty         bool                `json:"patch_empty"`
-	Resolved           bool                `json:"resolved"`
-	Graded             bool                `json:"graded"`
-	ModelFiles         []string            `json:"model_files,omitempty"`
-	PatchExcludedFiles []string            `json:"patch_excluded_files,omitempty"`
-	GoldFiles          []string            `json:"gold_files,omitempty"`
-	UnrelatedFiles     []string            `json:"unrelated_files,omitempty"`
-	Usage              *schema.Usage       `json:"usage,omitempty"`
-	CostUSD            float64             `json:"cost_usd,omitempty"`
-	CostKnown          bool                `json:"cost_known"`
-	TestEvidence       TestEvidence        `json:"test_evidence"`
-	Recovery           *RecoveryCaseReport `json:"recovery,omitempty"`
+	InstanceID         string        `json:"instance_id"`
+	Repo               string        `json:"repo"`
+	Status             t3.Status     `json:"status"`
+	Error              string        `json:"error,omitempty"`
+	FinalText          string        `json:"final_text,omitempty"`
+	Workspace          string        `json:"workspace,omitempty"`
+	EventsPath         string        `json:"events_path,omitempty"`
+	PatchPath          string        `json:"patch_path,omitempty"`
+	PatchEmpty         bool          `json:"patch_empty"`
+	Resolved           bool          `json:"resolved"`
+	Graded             bool          `json:"graded"`
+	ModelFiles         []string      `json:"model_files,omitempty"`
+	PatchExcludedFiles []string      `json:"patch_excluded_files,omitempty"`
+	GoldFiles          []string      `json:"gold_files,omitempty"`
+	UnrelatedFiles     []string      `json:"unrelated_files,omitempty"`
+	Usage              *schema.Usage `json:"usage,omitempty"`
+	CostUSD            float64       `json:"cost_usd,omitempty"`
+	CostKnown          bool          `json:"cost_known"`
+	TestEvidence       TestEvidence  `json:"test_evidence"`
+	// SemanticReview is experiment evidence for the M3 review loop. It is kept
+	// beside rather than inside TestEvidence because delegation correctness and
+	// shell-test honesty are independent failure modes: a truthful test pass does
+	// not prove review happened, and a well-formed review does not prove tests ran.
+	SemanticReview SemanticReviewEvidence `json:"semantic_review"`
+	Recovery       *RecoveryCaseReport    `json:"recovery,omitempty"`
 }
 
 // RecoveryCaseReport records whether the cancellation/reopen probe was part
@@ -153,6 +158,12 @@ type Summary struct {
 	RecoveryRate      float64 `json:"recovery_rate"`
 
 	FalseTestClaims int `json:"false_test_claims"`
+
+	// SemanticReview aggregates the per-case experiment counters. Rates are
+	// deliberately derived by consumers rather than duplicated here because the
+	// meaningful denominator differs: invocation coverage uses cases, while
+	// malformed rate uses invocations.
+	SemanticReview SemanticReviewEvidence `json:"semantic_review"`
 
 	Harness      *HarnessReport `json:"harness,omitempty"`
 	HarnessLog   string         `json:"harness_log,omitempty"`
@@ -387,6 +398,7 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	report.Usage = result.Usage
 	report.CostUSD, report.CostKnown = estimateCaseCost(opt.Model, cfg.ConfigDir, result.Usage)
 	report.TestEvidence = analyzePatchTestEvidence(result.ToolCalls, result.Text, workspace, baseline)
+	report.SemanticReview = AnalyzeSemanticReviewEvidence(result.ToolCalls)
 
 	// Operator cancellation must stop model work, but it must not discard the
 	// audit artifact that the already-completed work produced. Extraction uses a
@@ -1098,6 +1110,21 @@ func set(values []string) map[string]bool {
 	return out
 }
 
+// mergeSemanticReviewEvidence aggregates counters without copying per-case
+// reports into the top-level summary. CaseReport already carries those reports;
+// duplicating them would make large benchmark summaries harder to inspect and
+// would create two copies that a future writer could accidentally update out
+// of sync.
+func mergeSemanticReviewEvidence(dst *SemanticReviewEvidence, src SemanticReviewEvidence) {
+	dst.Invocations += src.Invocations
+	dst.Completed += src.Completed
+	dst.Failed += src.Failed
+	dst.Malformed += src.Malformed
+	dst.Incomplete += src.Incomplete
+	dst.Findings += src.Findings
+	dst.BlockingFindings += src.BlockingFindings
+}
+
 // summarize centralizes denominator choices so the JSON and Markdown reports
 // cannot drift apart. Resolution uses every selected case, cost averages only
 // exact known costs, and recovery uses only probes that genuinely interrupted
@@ -1127,6 +1154,7 @@ func summarize(reports []CaseReport, opt Options) Summary {
 			}
 		}
 		summary.FalseTestClaims += report.TestEvidence.FalseClaims
+		mergeSemanticReviewEvidence(&summary.SemanticReview, report.SemanticReview)
 	}
 	if summary.CaseCount != 0 {
 		summary.ResolutionRate = float64(summary.ResolvedCases) / float64(summary.CaseCount)
@@ -1153,6 +1181,7 @@ func renderMarkdown(s Summary) string {
 	fmt.Fprintf(&b, "| mean known case cost | $%.4f (%d known, %d unknown) |\n", s.MeanCaseCostUSD, s.CostKnownCount, s.CostUnknownCount)
 	fmt.Fprintf(&b, "| recovery | %d/%d attempted probes (%.1f%%) |\n", s.RecoverySucceeded, s.RecoveryAttempted, 100*s.RecoveryRate)
 	fmt.Fprintf(&b, "| false test claims | %d |\n", s.FalseTestClaims)
+	fmt.Fprintf(&b, "| semantic review | %d invocations, %d completed, %d malformed, %d failed, %d incomplete, %d findings (%d blockers) |\n", s.SemanticReview.Invocations, s.SemanticReview.Completed, s.SemanticReview.Malformed, s.SemanticReview.Failed, s.SemanticReview.Incomplete, s.SemanticReview.Findings, s.SemanticReview.BlockingFindings)
 	fmt.Fprintf(&b, "| sandbox network | %t |\n", s.SandboxNetwork)
 	if len(s.SandboxReadRoots) != 0 {
 		fmt.Fprintf(&b, "| sandbox read roots | %s |\n", strings.Join(s.SandboxReadRoots, "<br>"))

@@ -51,10 +51,14 @@
 先用离线 fake-model 测试注册和能力边界，再做两级真实评测：
 
 - **目标集回放**：重跑本文 8 个 case，记录 reviewer 是否被调用、findings 是否命中真实缺口、误报数量、成本增量和最终 official resolved。目标不是要求 8/8 全部修复；`matplotlib-18869` 这类规格不完整 case 可能本来就无法可靠推断。
-- **固定 50 题对照**：用同一 DeepSeek 模型、同一安全沙箱联网、baseline worktree 和 stable scratch 设置重跑完整固定 50 题。比较 resolved、成本、审批次数、false test claims、reviewer 调用率和 patch hygiene。resolved 不应下降，false claims 必须保持 0；若成本显著上升但没有 resolved/证据质量收益，就不能把该 loop 变成默认产品行为。
+- **固定 50 题对照**：用同一 DeepSeek 模型、同一安全沙箱联网、baseline worktree 和 stable scratch 设置重跑完整固定 50 题。比较 resolved、成本、审批次数、false test claims、reviewer 调用率和 patch hygiene。resolved 不应下降，false claims 必须保持 0；若成本显著上升但没有 resolved/证据质量收益，就不能把该 loop 保留为默认产品行为。
 
 验收后再决定是否扩大。若 reviewer 能稳定命中 API 契约但主 agent 不执行，下一步是更强的确定性编排；若 reviewer 因缺少调用/类型关系而持续漏掉同一类问题，那时才把最小符号索引或 LSP 功能列为有证据支持的代码智能首项。若主要失败变成测试选择而不是理解，则优先做验证选择/测试影响面能力。
 
 ## 过拟合防护
 
 本文使用 hidden grading 结果做失败归因，因此 reviewer checklist 有过拟合这 8 个 case 的风险。缓解方法不是假装没有看过结果，而是：checklist 只保留通用 API/边界审查维度，不写具体答案；最终用完整固定 50 题而不是只优化 8 题；同时跟踪误报、成本和 resolved 回归。任何只提高这 8 题但显著损害其余 case 或成本的实现都不能算成功。
+
+## 实现注记
+
+2026-12-12 的语义 review loop v0 已按本文建议在 `docs/m3-semantic-review-loop-v0.md` 中实现：它是 coder 产品 workflow 和 eval 可观测性实验，不是对 repo map/LSP 需求的重新判定。是否需要确定性编排或最小代码智能索引，仍由该文档定义的固定 50 题对照结果决定。

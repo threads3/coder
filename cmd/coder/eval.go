@@ -127,6 +127,7 @@ func evalCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		fmt.Fprintf(stdout, "coder eval summary: %s\n", filepath.Join(*out, "summary.json"))
 		fmt.Fprintf(stdout, "resolved: %d/%d (%.1f%%)\n", summary.ResolvedCases, summary.CaseCount, 100*summary.ResolutionRate)
 		fmt.Fprintf(stdout, "false test claims: %d\n", summary.FalseTestClaims)
+		fmt.Fprintf(stdout, "semantic review: %d invocations, %d completed, %d malformed\n", summary.SemanticReview.Invocations, summary.SemanticReview.Completed, summary.SemanticReview.Malformed)
 	}
 	if err != nil {
 		return fail(err)
