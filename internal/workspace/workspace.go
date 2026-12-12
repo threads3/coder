@@ -351,7 +351,6 @@ func RemoveWorktreeRegistration(ctx context.Context, root, path string) error {
 }
 
 // IsGitWorktree reports whether path is a usable non-bare Git worktree. Remote
-// IsGitWorktree reports whether path is a usable non-bare Git worktree. Remote
 // provisioning uses this as an idempotence check for its managed clone cache:
 // a completely cloned repository may be reused after a worker crash, while a
 // partial or corrupt directory is reset inside that provision-owned cache.
