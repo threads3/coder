@@ -1235,7 +1235,12 @@ func (s *Service) workerHeartbeatSnapshot(ctx context.Context, requiredAgents ..
 	// could still overwrite the migration capability at the directory bound.
 	if migrationRows, listErr := s.store.ListServiceMigrations(ctx); listErr == nil {
 		for _, migration := range migrationRows {
-			if migration.TargetPlacement == s.store.placementKey && migration.State != ServiceMigrationCancelled {
+			if migration.TargetPlacement != s.store.placementKey {
+				continue
+			}
+			switch migration.State {
+			case ServiceMigrationHold, ServiceMigrationExport, ServiceMigrationExporting, ServiceMigrationExported,
+				ServiceMigrationImporting, ServiceMigrationImported, ServiceMigrationCancelling:
 				assignedPriority[migration.Task] = true
 			}
 		}
