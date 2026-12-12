@@ -1080,6 +1080,16 @@ func importServiceMigration(ctx context.Context, state string, service *t3.Servi
 			return fmt.Errorf("record migration target safety checkpoint before mutation: %w", err)
 		}
 	}
+	// Prove ownership after acquiring the workspace lock and immediately before
+	// the first destructive mutation, even when the safety checkpoint already
+	// exists. A stale import worker can otherwise wait behind an unlock rollback,
+	// reacquire the lock with an otherwise valid immutable package, and overwrite
+	// that rollback; rejecting only the later SQL completion would be too late.
+	// Renewal is the fencing write here because it changes no semantic migration
+	// state while atomically verifying state and worker ownership.
+	if err := service.RenewServiceMigrationClaim(ctx, migration.Task, service.WorkerID(), t3.ServiceMigrationImporting); err != nil {
+		return fmt.Errorf("confirm migration import ownership before mutation: %w", err)
+	}
 	// Retry must never replace the first pre-import safety checkpoint with a
 	// checkpoint of the partially migrated target. The metadata backup is not
 	// required for deterministic import itself: it is needed only if the
