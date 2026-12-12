@@ -441,6 +441,15 @@ func materializeProvisionClone(ctx context.Context, state, task, source string) 
 		}
 	}
 	if cloneErr != nil {
+		// Cancellation ends this attempt's ownership of the per-task cache shape.
+		// The outer worker may make the row visible to a retry before this helper's
+		// goroutine has fully unwound, so a post-cancellation fallback must never
+		// begin another destructive reset of the shared directory. Keeping the
+		// partial cache is safe: a later non-cancelled attempt still performs its
+		// own pre-clone reset before mutation.
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		// A mirror failure is operational cache state, not proof that the source
 		// itself is unusable. Remove only the partial per-task clone and retry
 		// once without the reference. This preserves availability for the first
@@ -699,21 +708,32 @@ func executeServiceProvisionWithRenewalDeadline(ctx context.Context, state strin
 		case <-ticker.C:
 			if renewErr := service.RenewServiceProvisionClaim(ctx, provision.Task); renewErr != nil {
 				cancel()
-				// Do not wait indefinitely for local work to notice cancellation:
-				// the renewal ownership conflict is already the terminal truth for
-				// this claimant. Every later admission step still uses opCtx, so a
-				// genuinely stuck operation cannot use this return as permission to
-				// publish new work after losing the SQL claim.
+				// Ownership loss is terminal for this claimant, but returning before
+				// the local operation unwinds would release the provisioning lock while
+				// stale filesystem mutation is still in flight. Git execution is
+				// context-cancelled (including a bounded wait for orphaned transport
+				// pipes), so waiting here is the correctness-preserving tradeoff: a
+				// wedged local operation keeps the task lock and blocks conflicting
+				// mutation rather than racing a retry.
+				<-done
 				return "", "", fmt.Errorf("renew provision claim: %w", renewErr)
 			}
 		case <-opCtx.Done():
 			// The result channel gets priority when cancellation and completion
 			// race; a successful durable admission must not be re-labelled as a
-			// timeout merely because the select observed the deadline first.
+			// timeout merely because the select observed the deadline first. If the
+			// result is not ready, still wait for the local operation to unwind
+			// before returning. The caller releases the task provisioning lock on
+			// this return path, and asynchronous reset/removal must never outlive
+			// that lock where a retry can reuse the same directory.
 			select {
 			case result := <-done:
 				return result.runID, result.warning, result.err
 			default:
+			}
+			result := <-done
+			if result.err == nil {
+				return result.runID, result.warning, nil
 			}
 			if ctx.Err() == nil && errors.Is(opCtx.Err(), context.DeadlineExceeded) {
 				return "", "", fmt.Errorf("provision execution exceeded fixed %s deadline", timeout)

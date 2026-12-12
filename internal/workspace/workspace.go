@@ -441,6 +441,13 @@ func runGit(ctx context.Context, dir string, offline bool, args ...string) (stri
 func runGitEnv(ctx context.Context, dir string, offline bool, extraEnv []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=" + os.DevNull}, args...)...)
 	cmd.Dir = dir
+	// Git can spawn transport helpers such as ssh that inherit its output pipes.
+	// Killing the direct git process on cancellation does not always close those
+	// grandchildren immediately, and cmd.Output would otherwise wait for pipe EOF
+	// forever. A short WaitDelay keeps cancellation bounded without changing
+	// successful command semantics; Git operations here do not intentionally
+	// delegate output to long-lived helper processes.
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(entry string) bool {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {

@@ -882,6 +882,72 @@ func TestProvisionCloneCancellationDoesNotDeleteCache(t *testing.T) {
 	}
 }
 
+// TestProvisionCloneCancellationSkipsFallbackReset reproduces the retry-erasure
+// race at the exact destructive boundary: the initial cache reset has finished
+// and the mirror clone is stalled when cancellation arrives. A retry may then
+// populate the same provision-owned directory as soon as the outer worker lock
+// is released, so post-cancellation fallback must not remove that directory
+// merely to try a direct clone.
+func TestProvisionCloneCancellationSkipsFallbackReset(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloneURL := "ssh://git@" + listener.Addr().String() + "/owner/repo.git"
+	clonePath, err := provisionClonePath(state, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := materializeProvisionClone(ctx, state, taskID, cloneURL)
+		done <- err
+	}()
+	var conn net.Conn
+	select {
+	case conn = <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stalled clone did not connect")
+	}
+	defer conn.Close()
+	// Connection acceptance proves the initial pre-clone reset has already run.
+	// The marker stands in for retry output that can appear immediately after
+	// the outer provisioning lock is released; it is deliberately inside the
+	// provision-owned cache because that is exactly the directory fallback reset
+	// used to remove after cancellation.
+	marker := filepath.Join(filepath.Dir(clonePath), "retry-marker")
+	if err := os.WriteFile(marker, []byte("retry"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("cancelled mirror clone unexpectedly succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled clone materialization did not finish")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("cancelled fallback reset removed retry marker: %v", err)
+	}
+}
+
 // TestRemoteProvisionRetryRetiredPlacementHTTPConflict reproduces the operator
 // API mapping for the permanent lifecycle rejection. The underlying conflict
 // is expected operator-visible state, not an internal server failure; the REST
