@@ -835,7 +835,7 @@ func writeServiceProvisionError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, t3.ErrServiceProvisionNotFound):
 		status = http.StatusNotFound
-	case errors.Is(err, t3.ErrServiceProvisionConflict):
+	case errors.Is(err, t3.ErrServiceProvisionConflict), errors.Is(err, t3.ErrServiceWorkerAssignmentConflict):
 		status = http.StatusConflict
 	}
 	writeServiceError(w, status, err)

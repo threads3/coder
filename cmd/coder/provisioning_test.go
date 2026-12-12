@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -620,5 +621,56 @@ func TestProvisionCloneCancellationDoesNotDeleteCache(t *testing.T) {
 	}
 	if !workspace.IsGitWorktree(ctx, cache) {
 		t.Fatalf("cancellation destroyed provision clone cache at %q", cache)
+	}
+}
+
+// TestRemoteProvisionRetryRetiredPlacementHTTPConflict reproduces the operator
+// API mapping for the permanent lifecycle rejection. The underlying conflict
+// is expected operator-visible state, not an internal server failure; the REST
+// surface must preserve that distinction for console clients.
+func TestRemoteProvisionRetryRetiredPlacementHTTPConflict(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	store, err := t3.OpenServiceStoreForState(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "control-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = service.Close() })
+	control := serviceControl{state: state, service: service, launch: taskLaunchSettings{Model: "openai:coder-fixture", ApprovalMode: "ask"}}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+	placement := "coder-exec-retired-target"
+	code, raw := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", map[string]any{
+		"repo": filepath.Join(root, "missing-on-control-plane"), "placement": placement, "prompt": "retry retired placement",
+	})
+	if code != http.StatusAccepted {
+		t.Fatalf("remote intake %d: %s", code, raw)
+	}
+	var intake serviceIntakeResponse
+	if err := json.Unmarshal(raw, &intake); err != nil {
+		t.Fatal(err)
+	}
+	started, err := service.ServiceProvision(ctx, intake.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := store.ClaimServiceProvision(ctx, intake.TaskID, "worker-retired", started.Revision)
+	if err != nil || !ok {
+		t.Fatalf("claim retired API row = %v %v", ok, err)
+	}
+	if _, err := store.FailServiceProvision(ctx, intake.TaskID, "worker-retired", claimed.Revision, errors.New("clone failed")); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.DecommissionServicePlacement(ctx, placement); err != nil {
+		t.Fatal(err)
+	}
+	code, raw = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/provisions/"+intake.TaskID+"/retry", "control-token", nil)
+	if code != http.StatusConflict {
+		t.Fatalf("retired provision retry HTTP status = %d: %s", code, raw)
 	}
 }
