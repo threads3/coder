@@ -206,6 +206,11 @@ type Service struct {
 	// filter the catalog.
 	scanInitialized   bool
 	scanConstructible map[string]bool
+	// admissionRetargets records tasks whose durable assignment completed migration
+	// away from this execution domain while their local factory must remain registered
+	// for already admitted drain rows. The retargeted registration is admission
+	// routing metadata only; it is deliberately hidden from heartbeat constructibility.
+	admissionRetargets map[string]string
 
 	// Remote synchronization is separate from heartbeat publication: a pure
 	// control plane publishes no execution capability, but it must still import
@@ -1131,7 +1136,8 @@ func (s *Service) workerHeartbeatSnapshot() (serve.SQLWorkerHeartbeat, int) {
 			continue
 		}
 		s.bindingsMu.RLock()
-		scanFiltered := s.scanInitialized && !s.scanConstructible[info.Name]
+		_, admissionRetargeted := s.admissionRetargets[info.Name]
+		scanFiltered := admissionRetargeted || (s.scanInitialized && !s.scanConstructible[info.Name])
 		metadata := s.workspaceMetadata[info.Name]
 		s.bindingsMu.RUnlock()
 		if scanFiltered {
@@ -1361,6 +1367,20 @@ func (s *Service) DiscoverRemoteWorkspaces(ctx context.Context) (ServiceRemoteWo
 	if err != nil {
 		return ServiceRemoteWorkspaceDiscovery{}, err
 	}
+	assignmentPlacements := map[string]string{}
+	if assignments, assignmentErr := s.workerAssignments(); assignmentErr == nil {
+		rows, listErr := assignments.ListWorkerAssignments(ctx)
+		if listErr != nil {
+			return ServiceRemoteWorkspaceDiscovery{}, fmt.Errorf("list worker assignments before remote discovery: %w", listErr)
+		}
+		for _, row := range rows {
+			if row.State == serve.SQLWorkerAssignmentActive {
+				assignmentPlacements[row.Agent] = row.Placement
+			}
+		}
+	} else if !errors.Is(assignmentErr, ErrServiceWorkerAssignmentUnavailable) {
+		return ServiceRemoteWorkspaceDiscovery{}, fmt.Errorf("inspect worker assignment lifecycle before remote discovery: %w", assignmentErr)
+	}
 	s.bindingsMu.RLock()
 	local := make(map[string]bool, len(s.bindings))
 	for name := range s.bindings {
@@ -1392,16 +1412,22 @@ func (s *Service) DiscoverRemoteWorkspaces(ctx context.Context) (ServiceRemoteWo
 				continue
 			}
 			if local[capability.Name] {
-				// Same-domain workers normally advertise the same scanned inventory
-				// as the control plane; that is redundancy, not a migration conflict.
-				// A different placement for a locally constructible name means two
-				// execution domains claim the same task identity. Local construction
-				// remains authoritative, but the operator must see that remote input
-				// routing is ambiguous instead of silently losing the duplicate.
-				if capability.Placement != "" && capability.Placement != s.store.placementKey {
-					warnings["remote workspace "+capability.Name+" is also locally registered; remote advertisement from another placement is ignored"] = true
+				// A retained source checkout normally hides duplicate remote
+				// advertisements because local construction is less ambiguous.
+				// Completed checkout migration is the explicit exception: the durable
+				// assignment row has already chosen the target, while the source
+				// registration remains only so admitted rows can drain. In that case
+				// the authoritative target advertisement must remain visible instead
+				// of being swallowed by the stale local scan copy.
+				authoritativePlacement, hasAuthoritativeAssignment := assignmentPlacements[capability.Name]
+				migratedTarget := hasAuthoritativeAssignment && authoritativePlacement != "" &&
+					authoritativePlacement != s.store.placementKey && capability.Placement == authoritativePlacement
+				if !migratedTarget {
+					if capability.Placement != "" && capability.Placement != s.store.placementKey {
+						warnings["remote workspace "+capability.Name+" is also locally registered; remote advertisement from another placement is ignored"] = true
+					}
+					continue
 				}
-				continue
 			}
 			if capability.Placement == "" {
 				warnings["remote workspace "+capability.Name+" has no placement and cannot be safely assigned"] = true
@@ -1672,6 +1698,7 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 		workerHeartbeatInterval: heartbeatInterval,
 		bindings:                map[string]string{},
 		workspaceMetadata:       map[string]map[string]string{},
+		admissionRetargets:      map[string]string{},
 	}
 	fail := func(err error) (*Service, error) {
 		_ = service.Close()

@@ -301,6 +301,29 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 	if !migratedHeartbeatOK {
 		t.Fatalf("target heartbeat did not publish migrated active thread %q", sourceWorkspace.Thread)
 	}
+	// The source service intentionally retains its old checkout/factory for
+	// drain evidence, but once assignment authority moves it must act as an
+	// admission client of the target rather than failing every revision with a
+	// source-placement conflict.
+	if err := sourceService.ReconcileServiceMigrations(ctx); err != nil {
+		t.Fatalf("reconcile migrated source admission registration: %v", err)
+	}
+	if _, err := sourceService.EnqueuePrompt(ctx, sourceWorkspace.ID, sourceWorkspace.Thread, "post-migration revision"); err != nil {
+		t.Fatalf("post-migration admission through source console: %v", err)
+	}
+	discovery, err := sourceService.DiscoverRemoteWorkspaces(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	discoveredTarget := false
+	for _, remote := range discovery.Workspaces {
+		if remote.Name == sourceWorkspace.ID && remote.Placement == targetService.ExecutionPlacement() {
+			discoveredTarget = true
+		}
+	}
+	if !discoveredTarget {
+		t.Fatalf("source discovery hid migrated target: %+v", discovery)
+	}
 
 	artifactMetadata, err := controlService.ListServiceArtifactMetadata(ctx, sourceWorkspace.ID)
 	if err != nil {

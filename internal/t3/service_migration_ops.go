@@ -337,6 +337,89 @@ func (s *Service) finishCancelledMigration(ctx context.Context, migration Servic
 	return err
 }
 
+// retargetWorkspaceAdmission replaces only the admission placement metadata of
+// a retained local factory. The factory itself must remain registered so rows
+// admitted before migration can drain in the source domain, but after routing
+// authority moves away new input must carry the target placement. x/serve's
+// worker placement filter prevents this process from leasing those target rows;
+// constructing them locally would be exactly the stale-checkout bug migration
+// exists to prevent.
+func (s *Service) retargetWorkspaceAdmission(agent, placement string) error {
+	if err := validateServiceMigrationKey("placement", placement); err != nil {
+		return err
+	}
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closed {
+		return errors.New("service is closed")
+	}
+	s.factoriesMu.Lock()
+	var factory *workspaceAgentFactory
+	for _, candidate := range s.factories {
+		if candidate.name == agent {
+			factory = candidate
+			break
+		}
+	}
+	s.factoriesMu.Unlock()
+	if factory == nil {
+		return nil
+	}
+	var info serve.AgentInfo
+	for _, candidate := range s.registry.Catalog() {
+		if candidate.Name == agent && !candidate.Remote {
+			info = candidate
+			break
+		}
+	}
+	if info.Name == "" {
+		return nil
+	}
+	info.Placement = placement
+	s.registry.RegisterInfo(info, factory.build)
+	s.bindingsMu.Lock()
+	if placement == s.store.placementKey {
+		delete(s.admissionRetargets, agent)
+		if s.scanInitialized {
+			if s.scanConstructible == nil {
+				s.scanConstructible = map[string]bool{}
+			}
+			// Restoration means migration authority returned to this execution
+			// domain. The next scan remains authoritative for deletion, but the
+			// checkout was constructible enough to complete that migration.
+			s.scanConstructible[agent] = true
+		}
+	} else {
+		s.admissionRetargets[agent] = placement
+		if s.scanInitialized && s.scanConstructible != nil {
+			s.scanConstructible[agent] = false
+		}
+	}
+	s.bindingsMu.Unlock()
+	return nil
+}
+
+// reconcileMigratedWorkspaceAdmission derives process-local registration
+// retargeting from the durable assignment row after migration completion. This
+// recovery is intentionally repeatable because service processes can restart or
+// be different machines from the controller that completed the assignment.
+func (s *Service) reconcileMigratedWorkspaceAdmission(ctx context.Context, migration ServiceMigration) error {
+	if migration.State != ServiceMigrationImported && migration.State != ServiceMigrationCompleted {
+		return nil
+	}
+	assignment, err := s.WorkerAssignment(ctx, migration.Task)
+	if errors.Is(err, ErrServiceWorkerAssignmentNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read migrated assignment admission placement: %w", err)
+	}
+	if assignment.State != ServiceWorkerAssignmentActive {
+		return nil
+	}
+	return s.retargetWorkspaceAdmission(migration.Task, assignment.Placement)
+}
+
 // finishImportedMigration moves routing authority only after the target worker
 // has committed the imported state. Completing the framework migration first is
 // deliberate: if this process crashes between the two compare-and-swaps, the
@@ -353,6 +436,9 @@ func (s *Service) finishImportedMigration(ctx context.Context, migration Service
 		}
 	} else if assignment.State != serve.SQLWorkerAssignmentActive || assignment.Placement != migration.TargetPlacement {
 		return fmt.Errorf("%w: durable assignment is not the migration hold or completed target", ErrServiceWorkerAssignmentConflict)
+	}
+	if err := s.retargetWorkspaceAdmission(migration.Task, migration.TargetPlacement); err != nil {
+		return fmt.Errorf("retarget local admission after migration: %w", err)
 	}
 	// The package is transport, not long-term evidence: once import committed,
 	// the checkpoint lives in the target Git repository and review bytes live in
@@ -392,6 +478,9 @@ func (s *Service) ReconcileServiceMigrations(ctx context.Context) error {
 			// repeat the bounded prefix cleanup opportunistically instead of
 			// letting that narrow crash window strand large SQL objects forever.
 			stepErr = s.removeServiceMigrationPackageArtifacts(ctx, migration)
+		}
+		if stepErr == nil {
+			stepErr = s.reconcileMigratedWorkspaceAdmission(ctx, migration)
 		}
 		if stepErr == nil {
 			switch migration.State {
