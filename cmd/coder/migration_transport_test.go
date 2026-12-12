@@ -535,6 +535,62 @@ func TestControlPlaneScanDoesNotExecuteMigrationRows(t *testing.T) {
 	}
 }
 
+func TestMigrationRestoreHistoryExtractionStagesBeforeAtomicMerge(t *testing.T) {
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	tw := tar.NewWriter(gz)
+	source := []byte("{\"id\":\"source\"}\n")
+	if err := tw.WriteHeader(&tar.Header{Name: "restore-history.jsonl", Mode: 0o600, Size: int64(len(source))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(source); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	taskDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(taskDir, "restore-history.jsonl"), []byte("{\"id\":\"target\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(taskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := extractServiceMigrationFiles(compressed.Bytes(), root); err != nil {
+		t.Fatal(err)
+	}
+	// This is the crash window that previously lost audit data: bulk extraction
+	// has finished but the merge has not run. The original target audit must
+	// still be complete, with transported bytes isolated under a staging name.
+	current, err := root.ReadFile("restore-history.jsonl")
+	if err != nil || string(current) != "{\"id\":\"target\"}\n" {
+		t.Fatalf("target history before merge = %q, %v", current, err)
+	}
+	staged, err := root.ReadFile(serviceMigrationRestoreHistoryStaging)
+	if err != nil || string(staged) != string(source) {
+		t.Fatalf("staged source history = %q, %v", staged, err)
+	}
+	if err := mergeServiceMigrationRestoreHistory(root); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := root.ReadFile("restore-history.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(merged) != "{\"id\":\"source\"}\n{\"id\":\"target\"}\n" {
+		t.Fatalf("merged restore history = %q", merged)
+	}
+	if _, err := root.Stat(serviceMigrationRestoreHistoryStaging); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged restore history cleanup error = %v", err)
+	}
+}
+
 func TestStripTransportedRestoreHistoryPrefix(t *testing.T) {
 	source := []byte("{\"id\":1}\n")
 	target := append(append([]byte(nil), source...), []byte("{\"id\":2}\n")...)

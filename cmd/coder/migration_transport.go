@@ -31,6 +31,7 @@ const (
 	serviceMigrationPackageMaxUncompressedBytes = 256 << 20
 	serviceMigrationManifestMaxBytes            = 1 << 20
 	serviceMigrationPackageMaxCheckpointIDs     = 1024
+	serviceMigrationRestoreHistoryStaging       = ".migration-restore-history.source"
 )
 
 // serviceMigrationManifest is the small audited header of a migration package.
@@ -603,11 +604,7 @@ func writeMigrationPackageFile(root *os.Root, name string, input io.Reader, size
 			return err
 		}
 	}
-	if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-		cleanup()
-		return err
-	}
-	if err := root.Rename(tmp, name); err != nil {
+	if err := replaceMigrationPackageFile(root, tmp, name); err != nil {
 		cleanup()
 		return err
 	}
@@ -681,10 +678,68 @@ func extractServiceMigrationFiles(data []byte, root *os.Root) error {
 			}
 			continue
 		}
-		if err := writeMigrationPackageFile(root, header.Name, tr, header.Size, header.Mode, header.ModTime); err != nil {
+		name := header.Name
+		if name == "restore-history.jsonl" {
+			// Never replace the target's append-only audit directly during bulk
+			// extraction. Stage the transported source bytes first; a later atomic
+			// merge can then crash anywhere without a window in which neither the
+			// old target history nor the merged replacement exists.
+			name = serviceMigrationRestoreHistoryStaging
+		}
+		if err := writeMigrationPackageFile(root, name, tr, header.Size, header.Mode, header.ModTime); err != nil {
 			return fmt.Errorf("extract migration entry %q: %w", header.Name, err)
 		}
 	}
+}
+
+// mergeServiceMigrationRestoreHistory atomically combines the staged source
+// audit with whatever target audit exists after the destructive checkpoint has
+// been applied. The source file is staged rather than extracted over the target
+// precisely so crash recovery retains at least one complete copy at every step.
+func mergeServiceMigrationRestoreHistory(root *os.Root) error {
+	var sourceHistory []byte
+	sourceExists := false
+	if raw, err := root.ReadFile(serviceMigrationRestoreHistoryStaging); err == nil {
+		if len(raw) > 16<<20 {
+			return errors.New("transported migration restore history exceeds 16 MiB merge bound")
+		}
+		sourceHistory = raw
+		sourceExists = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read staged migration restore history: %w", err)
+	}
+	var targetHistory []byte
+	targetExists := false
+	if raw, err := root.ReadFile("restore-history.jsonl"); err == nil {
+		if len(raw) > 16<<20 {
+			return errors.New("migration target restore history exceeds 16 MiB merge bound")
+		}
+		targetHistory = raw
+		targetExists = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read migration target restore history: %w", err)
+	}
+	if sourceExists {
+		targetHistory = stripTransportedRestoreHistoryPrefix(targetHistory, sourceHistory)
+	}
+	if sourceExists || targetExists {
+		merged := append([]byte(nil), sourceHistory...)
+		targetHistory = bytes.TrimLeft(targetHistory, "\r\n")
+		if len(merged) != 0 && len(targetHistory) != 0 && merged[len(merged)-1] != '\n' {
+			merged = append(merged, '\n')
+		}
+		merged = append(merged, targetHistory...)
+		if len(merged) != 0 && merged[len(merged)-1] != '\n' {
+			merged = append(merged, '\n')
+		}
+		if err := writeMigrationPackageFile(root, "restore-history.jsonl", bytes.NewReader(merged), int64(len(merged)), 0o600, time.Now().UTC()); err != nil {
+			return fmt.Errorf("write merged migration restore history: %w", err)
+		}
+	}
+	if err := root.Remove(serviceMigrationRestoreHistoryStaging); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove staged migration restore history: %w", err)
+	}
+	return nil
 }
 
 // stripTransportedRestoreHistoryPrefix removes the source history already
@@ -923,19 +978,11 @@ func importServiceMigration(ctx context.Context, state string, service *t3.Servi
 	// Current review artifacts describe the bytes being replaced, so package
 	// omission is meaningful for them and stale target copies must not survive.
 	// Restore audit history is different: it is append-only operator evidence,
-	// not a description of the current patch. Preserve the target's audit bytes
-	// and immutable restore-artifact namespaces, then merge the transported
-	// source history before recording this migration restore itself.
-	var targetRestoreHistory []byte
-	if raw, err := root.ReadFile("restore-history.jsonl"); err == nil {
-		if len(raw) > 16<<20 {
-			return errors.New("migration target restore history exceeds 16 MiB merge bound")
-		}
-		targetRestoreHistory = append([]byte(nil), raw...)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("read migration target restore history: %w", err)
-	}
-	for _, name := range []string{"patch.diff", "patch.json", "evidence.json", "artifact-errors.jsonl", "restore-history.jsonl"} {
+	// not a description of the current patch. Keep the existing target file in
+	// place while extraction stages the transported source history separately;
+	// the final merge is one atomic replacement, so a crash cannot strand the
+	// task with neither audit copy.
+	for _, name := range []string{"patch.diff", "patch.json", "evidence.json", "artifact-errors.jsonl"} {
 		if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove stale migration target artifact %s: %w", name, err)
 		}
@@ -943,57 +990,8 @@ func importServiceMigration(ctx context.Context, state string, service *t3.Servi
 	if err := extractServiceMigrationFiles(artifact.Data, root); err != nil {
 		return err
 	}
-	if len(targetRestoreHistory) != 0 {
-		if _, ok := packageEntries["restore-history.jsonl"]; ok {
-			sourceHistory, historyErr := readServiceMigrationPackageEntry(artifact.Data, "restore-history.jsonl", 16<<20)
-			if historyErr != nil {
-				return fmt.Errorf("read transported restore history for retry merge: %w", historyErr)
-			}
-			targetRestoreHistory = stripTransportedRestoreHistoryPrefix(targetRestoreHistory, sourceHistory)
-		}
-		file, err := root.OpenFile("restore-history.jsonl", os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
-		if err != nil {
-			return fmt.Errorf("open merged migration restore history: %w", err)
-		}
-		// JSONL audit readers treat blank lines as corruption. Write exactly one
-		// record separator when the transported history does not already end at a
-		// line boundary, never an unconditional extra blank line.
-		info, statErr := file.Stat()
-		if statErr != nil {
-			_ = file.Close()
-			return fmt.Errorf("stat merged migration restore history: %w", statErr)
-		}
-		if info.Size() != 0 {
-			last := make([]byte, 1)
-			if _, err := file.ReadAt(last, info.Size()-1); err != nil {
-				_ = file.Close()
-				return fmt.Errorf("inspect merged migration restore history boundary: %w", err)
-			}
-			if last[0] != '\n' {
-				if _, err := file.Write([]byte("\n")); err != nil {
-					_ = file.Close()
-					return fmt.Errorf("separate merged migration restore history: %w", err)
-				}
-			}
-		}
-		targetRestoreHistory = bytes.TrimLeft(targetRestoreHistory, "\r\n")
-		if _, err := file.Write(targetRestoreHistory); err != nil {
-			_ = file.Close()
-			return fmt.Errorf("merge migration target restore history: %w", err)
-		}
-		if len(targetRestoreHistory) != 0 && targetRestoreHistory[len(targetRestoreHistory)-1] != '\n' {
-			if _, err := file.Write([]byte("\n")); err != nil {
-				_ = file.Close()
-				return fmt.Errorf("terminate merged migration restore history: %w", err)
-			}
-		}
-		if err := file.Sync(); err != nil {
-			_ = file.Close()
-			return fmt.Errorf("sync merged migration restore history: %w", err)
-		}
-		if err := file.Close(); err != nil {
-			return fmt.Errorf("close merged migration restore history: %w", err)
-		}
+	if err := mergeServiceMigrationRestoreHistory(root); err != nil {
+		return err
 	}
 	// Migration import is a destructive restore even though its target bytes are
 	// reconstructed from a checkpoint rather than chosen interactively. Append
