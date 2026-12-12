@@ -292,6 +292,12 @@ func postgresOptionsSearchPath(options string) (string, error) {
 	value := ""
 	assignment := func(text string) (string, bool) {
 		key, val, ok := strings.Cut(text, "=")
+		// PostgreSQL command-line options follow the server's long-option spelling
+		// convention: hyphens in a GUC name are aliases for underscores. This is
+		// different from direct startup-packet parameters, where search-path is
+		// rejected as an unknown GUC; normalizing here is therefore scoped strictly
+		// to the -c/-- options parser.
+		key = strings.ReplaceAll(key, "-", "_")
 		if !ok || !strings.EqualFold(key, "search_path") {
 			return "", false
 		}

@@ -167,6 +167,9 @@ func TestServiceStoreEndpointPostgreSQLOptionsAndTLS(t *testing.T) {
 		"postgres://user:password@db.example.internal/coder?options=-csearch_path%3Dagent",
 		"postgres://user:password@db.example.internal/coder?options=--search_path%3Dagent",
 		"postgres://user:password@db.example.internal/coder?options=-c%20SEARCH_PATH%3Dagent",
+		"postgres://user:password@db.example.internal/coder?options=-c%20search-path%3Dagent",
+		"postgres://user:password@db.example.internal/coder?options=-csearch-path%3Dagent",
+		"postgres://user:password@db.example.internal/coder?options=--search-path%3Dagent",
 	} {
 		got := endpoint(dsn)
 		if got == withoutSearchPath {
