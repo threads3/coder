@@ -2048,3 +2048,33 @@ func TestServiceEnqueuePromptRejectsRevokedLocalAssignment(t *testing.T) {
 		t.Fatalf("revoked local revision admission error %v", err)
 	}
 }
+
+func TestServiceRegistrationAfterScanRemainsHeartbeatVisible(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "post-scan-registration-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	// Embedded workers do not rescan automatically. An empty completed scan
+	// followed by explicit intake must therefore be unioned into the scan's
+	// constructibility evidence instead of being filtered forever.
+	service.NoteWorkspaceScan(nil)
+	lock := func(context.Context) (func() error, error) {
+		return func() error { return nil }, nil
+	}
+	if err := service.RegisterWorkspace(ServiceWorkspace{Name: "task-intake-after-scan", Config: Config{Workdir: t.TempDir()}, Lock: lock}); err != nil {
+		t.Fatal(err)
+	}
+	heartbeat, _ := service.workerHeartbeatSnapshot()
+	for _, capability := range heartbeat.Agents {
+		if capability.Name == "task-intake-after-scan" {
+			return
+		}
+	}
+	t.Fatalf("post-scan intake missing from heartbeat %+v", heartbeat.Agents)
+}

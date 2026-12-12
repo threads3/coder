@@ -1710,6 +1710,16 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	}, factory.build)
 	s.bindings[workspace.Name] = agentCfg.Workdir
 	s.workspaceMetadata[workspace.Name] = metadata
+	if s.scanInitialized {
+		// Explicit intake/registration is newer constructibility evidence than the
+		// last inventory scan. Without this union, one scan would permanently hide
+		// every later intake on embedded workers, which intentionally do not run a
+		// background filesystem watcher.
+		if s.scanConstructible == nil {
+			s.scanConstructible = map[string]bool{}
+		}
+		s.scanConstructible[workspace.Name] = true
+	}
 	s.bindingsMu.Unlock()
 
 	s.factoriesMu.Lock()
