@@ -136,7 +136,27 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 				return nil
 			}
 		}
-		return workspace.CleanupWithHook(ctx, state, id, retire)
+		beforeDelete := func(ctx context.Context) error {
+			// Stable scratch is rebuildable cache state, but it is still host
+			// disk consumption. Remove it before the worktree disappears because
+			// x/code needs the canonical project path to derive the cache root.
+			// Do this before assignment retirement: if retirement fails, losing
+			// only the rebuildable cache leaves the task less optimized but still
+			// correct, whereas a retired-but-not-deleted task is a routing state
+			// the operator must explicitly recover.
+			cfg, err := taskConfigWithStoreValidation(state, w, false)
+			if err != nil {
+				return fmt.Errorf("reconstruct task config before stable scratch cleanup: %w", err)
+			}
+			if err := t3.RemoveStableScratch(cfg); err != nil {
+				return fmt.Errorf("remove stable task scratch before cleanup: %w", err)
+			}
+			if retire != nil {
+				return retire(ctx)
+			}
+			return nil
+		}
+		return workspace.CleanupWithHook(ctx, state, id, beforeDelete)
 	}
 	if action == "patch" {
 		w, err := workspace.Open(ctx, state, id)
@@ -219,6 +239,13 @@ func taskConfig(state string, w workspace.Workspace) (t3.Config, error) {
 func taskConfigWithStoreValidation(state string, w workspace.Workspace, validateStore bool) (t3.Config, error) {
 	cfg := t3.Config{Workdir: w.Path, ConfigDir: filepath.Join(state, "threads3"), Model: w.Model,
 		ApprovalMode: w.ApprovalMode, GitCommonDir: w.GitCommonDir, AgentName: w.ID,
+		// The task ID is the stable execution-domain key for rebuildable shell
+		// scratch. x/code scopes it further by project and config directory.
+		// coder's workspace lock serializes foreground invocations in one local
+		// checkout; managed background commands may still overlap a later turn by
+		// design, so this key deliberately shares only rebuildable cache state and
+		// never correctness or user-data authority.
+		StableScratchKey: w.ID,
 		Budget: t3.Budget{
 			MaxTurns:        w.BudgetMaxTurns,
 			MaxInputTokens:  w.BudgetMaxInputTokens,

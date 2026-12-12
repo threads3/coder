@@ -69,6 +69,16 @@ func (b Budget) framework() (deep.BudgetConfig, bool) {
 
 type Config struct {
 	Workdir, ConfigDir, Model, ApprovalMode, GitCommonDir string
+	// StableScratchKey opts this session into the framework's host-managed
+	// scratch lifecycle. Empty keeps the safer default: every constructed agent
+	// receives an ephemeral TMPDIR child that disappears on final Close. A
+	// non-empty key instead keeps rebuildable dependency caches and scratch
+	// build products available when the same task is reopened after cancellation,
+	// approval, or process restart. The key is scoped by the project and config
+	// directory in x/code; callers remain responsible for serializing executions
+	// that share it (or deliberately limiting it to rebuildable shared cache
+	// state) and for removing the cache when the owning task is deleted.
+	StableScratchKey string
 	// AgentName is the durable service identity written to newly created
 	// top-level threads. Ordinary CLI sessions keep the empty default "coder";
 	// task-backed configs use the task ID so a thread started by the CLI can
@@ -400,6 +410,7 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 	}
 	coding := code.Config{
 		Name: name, Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
+		StableScratchKey: cfg.StableScratchKey,
 		SessionStore:     cfg.SessionStore,
 		Rules:            rules,
 		SandboxNetwork:   cfg.SandboxNetwork,
@@ -444,6 +455,45 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 func isWithin(root, path string) bool {
 	rel, err := filepath.Rel(root, path)
 	return err == nil && filepath.IsLocal(rel)
+}
+
+// stableScratchEnvironment prepares the same canonical project/config path
+// view used to construct agents. Cleanup deliberately goes through x/code
+// rather than joining scratch path segments itself: the framework owns the
+// internal layout and its validation rejects malformed symlink-shaped cache
+// state instead of deleting operator data.
+func stableScratchEnvironment(cfg Config) (*code.Environment, error) {
+	if cfg.StableScratchKey == "" {
+		return nil, errors.New("stable scratch key is empty")
+	}
+	return code.Prepare(code.Config{Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: code.ModeAsk})
+}
+
+// StableScratchDir exposes the canonical host-keyed scratch path for tests
+// and lifecycle code without duplicating x/code's digest namespace. It does
+// not create the cache leaf itself, although Prepare maintains the ordinary
+// project session/scratch scaffolding just as session construction does.
+func StableScratchDir(cfg Config) (string, error) {
+	env, err := stableScratchEnvironment(cfg)
+	if err != nil {
+		return "", err
+	}
+	return env.StableScratchDir(cfg.StableScratchKey)
+}
+
+// RemoveStableScratch implements coder's host cleanup obligation for a
+// task-owned stable scratch key. Missing cache state is success so cleanup
+// remains idempotent after a crash; malformed non-directory state is left in
+// place and reported by x/code rather than being treated as a disposable cache.
+func RemoveStableScratch(cfg Config) error {
+	if cfg.StableScratchKey == "" {
+		return nil
+	}
+	env, err := stableScratchEnvironment(cfg)
+	if err != nil {
+		return err
+	}
+	return env.RemoveStableScratch(cfg.StableScratchKey)
 }
 
 type gitMetadataSandbox struct {

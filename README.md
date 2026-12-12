@@ -116,9 +116,9 @@ coder 默认叠加两类内置保护。第一类是敏感文件保护：`.env`�
 
 对 shell 而言，`ask` 无法交互回答，凡是能转换为字面目录/文件前缀的 ask/deny 文件规则都会在沙箱中 fail-closed 隐藏；纯通配规则仍由文件工具强制执行，shell 侧应配合 `tool_rules` 或内置扫描保护。重叠规则里的宽泛 allow 不会编译成 shell 读例外，因为 Linux 沙箱重挂父目录可能连带暴露受保护子文件；唯一例外是内置扫描路径本身——当首条命中规则显式允许相应操作时，coder 不会为该已扫描文件添加 shell 隐藏。启动扫描遇到不可读目录不会阻止任务启动；由于 Unix 的 execute-without-read 目录仍可能让 shell 打开其中已知文件名，coder 会把该目录本身 fail-closed 隐藏，而不是把它当作空目录。
 
-显式 allow 不能放开 coder 对 web 工具的硬拒绝。shell 和固定参数 Git 检查工具不会继承名称中含 KEY、TOKEN、SECRET、PASSWORD、CREDENTIAL 或 AUTH 等片段的宿主环境变量，因此模型提供商凭据不会默认出现在沙箱命令里；临时文件统一使用每个 agent 实例私有的 `TMPDIR`，并在最终关闭时清理。Linux bubblewrap 还有两个底层边界：对尚不存在的单个文件施加写拒绝无法阻止创建它（目录级 `/**` 规则不受影响）；用 `/dev/null` 隐藏已跟踪的敏感文件会让沙箱内的 `git status` 把该文件显示为已修改，尽管宿主工作区没有被改动。
+显式 allow 不能放开 coder 对 web 工具的硬拒绝。shell 和固定参数 Git 检查工具不会继承名称中含 KEY、TOKEN、SECRET、PASSWORD、CREDENTIAL 或 AUTH 等片段的宿主环境变量，因此模型提供商凭据不会默认出现在沙箱命令里。普通无任务会话的临时文件仍使用每个 agent 实例私有的 `TMPDIR`，并在最终关闭时清理；任务和评测使用按任务稳定 keyed 的可重建 scratch，使 `$TMPDIR` 中的 venv、package cache 和 scratch build 产物在取消/审批后重开进程时仍可用。`coder task cleanup` 会删除对应任务 scratch；评测默认随一次性工作区清理，`--keep-workspaces` 会保留以便检查。稳定 scratch 是缓存而不是用户数据，也不是跨租户隔离边界。Linux bubblewrap 还有两个底层边界：对尚不存在的单个文件施加写拒绝无法阻止创建它（目录级 `/**` 规则不受影响）；用 `/dev/null` 隐藏已跟踪的敏感文件会让沙箱内的 `git status` 把该文件显示为已修改，尽管宿主工作区没有被改动。
 
-启动命令和 `coder eval` 还支持 `--sandbox-network`，允许沙箱内 shell 使用出站网络安装依赖；网络化沙箱会同时收紧宿主机可读范围，避免联网命令把任意宿主文件带出。宿主工具链如果在工作区之外（例如 pyenv），用可重复的 `--sandbox-read-root /absolute/path` 显式授予只读访问；评测 prompt 会要求 agent 把依赖安装到 `$TMPDIR` 内的 venv/target，而不是申请 `outside_sandbox`。普通任务的网络设置和读根会写入 `workspace.json`，`coder resume` 继续使用启动时的同一份隔离语义。
+启动命令和 `coder eval` 还支持 `--sandbox-network`，允许沙箱内 shell 使用出站网络安装依赖；网络化沙箱会同时收紧宿主机可读范围，避免联网命令把任意宿主文件带出。宿主工具链如果在工作区之外（例如 pyenv），用可重复的 `--sandbox-read-root /absolute/path` 显式授予只读访问；评测 prompt 会要求 agent 把依赖安装到 `$TMPDIR` 内的 venv/target，而不是申请 `outside_sandbox`。普通任务的网络设置和读根会写入 `workspace.json`，`coder resume` 继续使用启动时的同一份隔离语义；同一任务的稳定 scratch 也继续使用启动时 keyed 的依赖缓存。
 
 ### 运行预算和模型回退
 
@@ -177,7 +177,7 @@ coder eval --out /path/to/eval-output --model openai:gpt-5 --concurrency 1 \
   --sandbox-network
 ```
 
-命令为每题创建独立 checkout，提取未提交补丁，调用官方 Dockerized SWE-bench harness 评分，并在输出目录写入 `predictions.jsonl`、逐题事件流、`summary.json` 和 `summary.md`。指标包括解决率、相对黄金补丁的文件级无关修改、按 token 估算的单题成本、取消后重开恢复成功率，以及“没有成功测试证据却声称测试通过”的次数；最后一项非零时命令以失败退出。默认删除逐题工作区，仅保留补丁和证据；可用 `--keep-workspaces` 保留。CI 单测不访问 Hugging Face、GitHub、Docker 或真实模型。
+命令为每题创建独立 checkout，提取未提交补丁，调用官方 Dockerized SWE-bench harness 评分，并在输出目录写入 `predictions.jsonl`、逐题事件流、`summary.json` 和 `summary.md`。指标包括解决率、相对黄金补丁的文件级无关修改、按 token 估算的单题成本、取消后重开恢复成功率，以及“没有成功测试证据却声称测试通过”的次数；最后一项非零时命令以失败退出。默认删除逐题工作区和稳定 scratch，仅保留补丁和证据；可用 `--keep-workspaces` 同时保留 checkout 与依赖缓存以便检查。CI 单测不访问 Hugging Face、GitHub、Docker 或真实模型。
 
 ## 开发
 
