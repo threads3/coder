@@ -201,3 +201,33 @@ func TestListOpenIssuesReachesEndBeyondFiveHundred(t *testing.T) {
 		t.Fatalf("full scan len=%d last=%+v", len(issues), issues[len(issues)-1])
 	}
 }
+
+// TestListOpenIssuesStreamsLargeAuthorContent reproduces the large-backlog
+// failure mode of GitHub list responses: issue list objects can carry long
+// markdown bodies, so intake must not discard all earlier discoveries merely
+// because a later 100-issue page exceeds a convenient whole-response byte cap.
+func TestListOpenIssuesStreamsLargeAuthorContent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("page") {
+		case "1":
+			items := make([]map[string]any, 0, 100)
+			for i := 0; i < 100; i++ {
+				items = append(items, map[string]any{"id": 1000 + i, "number": i + 1, "title": "first page"})
+			}
+			_ = json.NewEncoder(w).Encode(items)
+		case "2":
+			fmt.Fprintf(w, `[{"id":2001,"number":101,"title":"large","body":%q}]`, strings.Repeat("x", 5<<20))
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	defer server.Close()
+	issues, err := (Client{BaseURL: server.URL}).ListOpenIssues(t.Context(), "owner", "repo", "coder", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 101 || issues[100].ID != 2001 {
+		t.Fatalf("streamed large page len=%d last=%+v", len(issues), issues[len(issues)-1])
+	}
+}

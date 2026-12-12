@@ -137,6 +137,20 @@ type issueResponse struct {
 	PullRequest *json.RawMessage `json:"pull_request"`
 }
 
+// issueSummaryResponse is the streaming list-page shape. Unlike issueResponse
+// it deliberately omits body and other long author-controlled fields: intake
+// only needs immutable identity/discovery metadata here, and buffering a whole
+// 100-issue page just to discard those strings can make one large page hide
+// every later issue behind a fixed response-size cutoff.
+type issueSummaryResponse struct {
+	ID          int64            `json:"id"`
+	Number      int              `json:"number"`
+	Title       string           `json:"title"`
+	HTMLURL     string           `json:"html_url"`
+	UpdatedAt   time.Time        `json:"updated_at"`
+	PullRequest *json.RawMessage `json:"pull_request"`
+}
+
 type commentResponse struct {
 	Body      string    `json:"body"`
 	HTMLURL   string    `json:"html_url"`
@@ -228,8 +242,8 @@ func (c Client) ListOpenIssues(ctx context.Context, owner, repo, label string, s
 			query.Set("since", since.UTC().Format(time.RFC3339))
 		}
 		endpoint := fmt.Sprintf("%s/repos/%s/%s/issues?%s", base, url.PathEscape(owner), url.PathEscape(repo), query.Encode())
-		var items []issueResponse
-		if err := c.getJSON(ctx, endpoint, &items); err != nil {
+		items, err := c.getIssueSummaryPage(ctx, endpoint)
+		if err != nil {
 			return nil, err
 		}
 		for _, item := range items {
@@ -317,6 +331,19 @@ func (c Client) FetchIssue(ctx context.Context, ref Reference) (Issue, error) {
 }
 
 func (c Client) getJSON(ctx context.Context, endpoint string, out any) error {
+	resp, err := c.doGet(ctx, endpoint)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	decoder := json.NewDecoder(io.LimitReader(resp.Body, 4<<20))
+	if err := decoder.Decode(out); err != nil {
+		return fmt.Errorf("decode GitHub issue response: %w", err)
+	}
+	return nil
+}
+
+func (c Client) doGet(ctx context.Context, endpoint string) (*http.Response, error) {
 	client := c.HTTPClient
 	if client == nil {
 		// CLI intake must fail rather than occupy a task forever when GitHub or
@@ -326,7 +353,7 @@ func (c Client) getJSON(ctx context.Context, endpoint string, out any) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
@@ -335,16 +362,65 @@ func (c Client) getJSON(ctx context.Context, endpoint string, out any) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("read GitHub issue: %w", err)
+		return nil, fmt.Errorf("read GitHub issue: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("read GitHub issue: %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	return resp, nil
+}
+
+// getIssueSummaryPage decodes one array element at a time. GitHub issue list
+// objects can include long markdown bodies even though polling needs only the
+// immutable object ID and discovery metadata; a whole-page byte cap therefore
+// turns one large later page into permanent intake starvation. RawMessage is
+// scoped to one element, not the page, so memory use stays proportional to the
+// largest issue object rather than cumulative page bytes while unknown fields
+// such as body are discarded.
+func (c Client) getIssueSummaryPage(ctx context.Context, endpoint string) ([]issueSummaryResponse, error) {
+	resp, err := c.doGet(ctx, endpoint)
+	if err != nil {
+		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("read GitHub issue: %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	decoder := json.NewDecoder(resp.Body)
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, fmt.Errorf("decode GitHub issue list start: %w", err)
 	}
-	decoder := json.NewDecoder(io.LimitReader(resp.Body, 4<<20))
-	if err := decoder.Decode(out); err != nil {
-		return fmt.Errorf("decode GitHub issue response: %w", err)
+	if delim, ok := token.(json.Delim); !ok || delim != '[' {
+		return nil, errors.New("decode GitHub issue list start: response is not an array")
 	}
-	return nil
+	items := []issueSummaryResponse{}
+	for decoder.More() {
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			return nil, fmt.Errorf("decode GitHub issue list item: %w", err)
+		}
+		var item issueSummaryResponse
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return nil, fmt.Errorf("decode GitHub issue list item fields: %w", err)
+		}
+		items = append(items, item)
+		if len(items) > 100 {
+			return nil, errors.New("decode GitHub issue list: page exceeds requested 100 items")
+		}
+	}
+	token, err = decoder.Token()
+	if err != nil {
+		return nil, fmt.Errorf("decode GitHub issue list end: %w", err)
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != ']' {
+		return nil, errors.New("decode GitHub issue list end: array is not closed")
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return nil, errors.New("decode GitHub issue list: trailing data after array")
+		}
+		return nil, fmt.Errorf("decode GitHub issue list trailing data: %w", err)
+	}
+	return items, nil
 }
