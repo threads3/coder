@@ -239,6 +239,17 @@ func Lock(ctx context.Context, state, id string) (func() error, error) {
 }
 
 func Cleanup(ctx context.Context, state, id string) error {
+	return CleanupWithHook(ctx, state, id, nil)
+}
+
+// CleanupWithHook runs retire exactly once after every non-destructive
+// cleanliness validation has passed and immediately before the first
+// destructive removal. The ordering matters for shared-SQL service tasks: if
+// retirement fails, cleanup must fail closed before deleting either the
+// worktree or workspace.json. The inverse ordering cannot be atomic because
+// files and SQL are separate systems, so a later filesystem failure may still
+// leave the task retired but recoverable only through explicit reinstatement.
+func CleanupWithHook(ctx context.Context, state, id string, retire func(context.Context) error) error {
 	w, err := Open(ctx, state, id)
 	if err != nil {
 		return err
@@ -255,7 +266,16 @@ func Cleanup(ctx context.Context, state, id string) error {
 		if dirty != "" || head != w.Base {
 			return errors.New("task worktree contains changes, ignored files, or commits; preserve them before cleanup")
 		}
+		if retire != nil {
+			if err := retire(ctx); err != nil {
+				return err
+			}
+		}
 		if _, err := git(ctx, w.Repository, "worktree", "remove", "--", w.Path); err != nil {
+			return err
+		}
+	} else if retire != nil {
+		if err := retire(ctx); err != nil {
 			return err
 		}
 	}

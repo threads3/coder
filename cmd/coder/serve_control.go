@@ -193,6 +193,20 @@ type serviceRestoreResponse struct {
 	PatchRefreshed bool `json:"patch_refreshed"`
 }
 
+type serviceAssignmentRequest struct {
+	Placement string `json:"placement"`
+}
+
+// serviceAssignmentResponse returns the committed lifecycle row plus an
+// explicit scope notice. The notice is part of the API contract because both
+// revocation and migration are easy to over-read as file or queue operations:
+// neither copies remote bytes nor rewrites already queued placement pins.
+type serviceAssignmentResponse struct {
+	TaskID     string                     `json:"task_id"`
+	Assignment t3.ServiceWorkerAssignment `json:"assignment"`
+	Notice     string                     `json:"notice"`
+}
+
 // handler installs the control plane under /coder/ and leaves every other
 // path to the framework service. The product endpoints share the same bearer
 // credential as x/serve but authenticate independently because the outer mux
@@ -204,6 +218,9 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("POST /coder/v1/tasks/scan", operatorAuth(token, http.HandlerFunc(c.scan)))
 	mux.Handle("POST /coder/v1/tasks/{id}/revise", operatorAuth(token, http.HandlerFunc(c.revise)))
 	mux.Handle("POST /coder/v1/tasks/{id}/restore", operatorAuth(token, http.HandlerFunc(c.restore)))
+	mux.Handle("POST /coder/v1/tasks/{id}/assignment/revoke", operatorAuth(token, http.HandlerFunc(c.revokeAssignment)))
+	mux.Handle("POST /coder/v1/tasks/{id}/assignment/migrate", operatorAuth(token, http.HandlerFunc(c.migrateAssignment)))
+	mux.Handle("POST /coder/v1/tasks/{id}/assignment/reinstate", operatorAuth(token, http.HandlerFunc(c.reinstateAssignment)))
 	mux.Handle("/", framework)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Product endpoints routed outside the framework need the same rotation
@@ -241,7 +258,7 @@ func controlStoreMutation(r *http.Request) bool {
 	if !strings.HasPrefix(path, "/coder/v1/tasks/") {
 		return false
 	}
-	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore")
+	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore") || strings.Contains(path, "/assignment/")
 }
 
 func validOperatorToken(r *http.Request, token string) bool {
@@ -289,6 +306,92 @@ func decodeServiceJSON(w http.ResponseWriter, r *http.Request, value any) bool {
 		return false
 	}
 	return true
+}
+
+func writeServiceAssignmentError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, t3.ErrServiceWorkerAssignmentInvalidPlacement):
+		writeServiceError(w, http.StatusBadRequest, err)
+	case errors.Is(err, t3.ErrServiceWorkerAssignmentNotFound):
+		writeServiceError(w, http.StatusNotFound, err)
+	case errors.Is(err, t3.ErrServiceWorkerAssignmentConflict),
+		errors.Is(err, t3.ErrServiceWorkerAssignmentRevoked),
+		errors.Is(err, t3.ErrServiceWorkerAssignmentTargetNotAdvertised):
+		writeServiceError(w, http.StatusConflict, err)
+	case errors.Is(err, t3.ErrServiceWorkerAssignmentUnavailable):
+		writeServiceError(w, http.StatusNotImplemented, err)
+	default:
+		writeServiceError(w, http.StatusInternalServerError, err)
+	}
+}
+
+func writeServiceAssignmentResult(w http.ResponseWriter, id string, assignment t3.ServiceWorkerAssignment, notice string) {
+	writeServiceJSON(w, http.StatusOK, serviceAssignmentResponse{TaskID: id, Assignment: assignment, Notice: notice})
+}
+
+// revokeAssignment is the explicit retirement primitive for a task identity.
+// It is intentionally not tied to local workspace deletion: remote operators
+// need a lifecycle tombstone even when all checkout bytes remain on the remote
+// machine, and CLI cleanup uses the same primitive before deleting local
+// metadata. Existing queued rows keep their admission-time placement and may
+// drain; new admission is what becomes fail-closed.
+func (c serviceControl) revokeAssignment(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("assignment revoke requires POST"))
+		return
+	}
+	id := r.PathValue("id")
+	assignment, err := c.service.RevokeServiceWorkerAssignment(r.Context(), id)
+	if err != nil {
+		writeServiceAssignmentError(w, err)
+		return
+	}
+	writeServiceAssignmentResult(w, id, assignment, "assignment retired for new input; already queued work keeps its original placement and remote files/artifacts are not deleted")
+}
+
+// migrateAssignment moves only future routing authority. The service requires
+// target heartbeat evidence for the same task before committing the SQL
+// compare-and-swap, then synchronization re-imports the process-local registry
+// entry. This endpoint deliberately does not promise checkout transfer or
+// rewrite already queued rows.
+func (c serviceControl) migrateAssignment(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("assignment migrate requires POST"))
+		return
+	}
+	var request serviceAssignmentRequest
+	if !decodeServiceJSON(w, r, &request) {
+		return
+	}
+	id := r.PathValue("id")
+	assignment, err := c.service.MigrateServiceWorkerAssignment(r.Context(), id, request.Placement)
+	if err != nil {
+		writeServiceAssignmentError(w, err)
+		return
+	}
+	writeServiceAssignmentResult(w, id, assignment, "assignment migrated for new input only; already queued work keeps its original placement and no checkout or artifact bytes were copied")
+}
+
+// reinstateAssignment is the deliberate inverse of retirement. Heartbeat
+// rediscovery never resurrects a revoked row because cleanup could otherwise
+// be undone by a stale worker scan; this endpoint requires fresh same-task
+// target evidence before making the identity routable again.
+func (c serviceControl) reinstateAssignment(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("assignment reinstate requires POST"))
+		return
+	}
+	var request serviceAssignmentRequest
+	if !decodeServiceJSON(w, r, &request) {
+		return
+	}
+	id := r.PathValue("id")
+	assignment, err := c.service.ReinstateServiceWorkerAssignment(r.Context(), id, request.Placement)
+	if err != nil {
+		writeServiceAssignmentError(w, err)
+		return
+	}
+	writeServiceAssignmentResult(w, id, assignment, "assignment reinstated for new input; remote checkout/artifact availability remains the worker domain's responsibility")
 }
 
 // restore is the console's destructive undo boundary. It combines three

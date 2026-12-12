@@ -205,15 +205,11 @@ type Service struct {
 	remoteCancel context.CancelFunc
 	remoteDone   chan struct{}
 	remoteSyncMu sync.Mutex
-	// remotePlacementDenials is the process-local tombstone for an unauthorized
-	// placement migration. The registry entry alone cannot carry this evidence:
-	// revocation removes exactly that entry, so without a tombstone the next
-	// sync would mistake the replacement placement for a brand-new assignment
-	// and silently retarget operator input. The map is protected by
-	// remoteSyncMu and intentionally survives missing heartbeats until explicit
-	// migration tooling exists (or the operator restarts this control plane).
-	remotePlacementDenials map[string]string
-	remoteMu               sync.RWMutex
+	// Durable assignment rows—not a process-local denial map—are the migration
+	// tombstone authority. Keeping that state in memory would make control-plane
+	// restart a silent amnesia boundary, so synchronization below consults the
+	// SQL lifecycle row before every import.
+	remoteMu sync.RWMutex
 	// remoteSnapshots is the newest successfully parsed worker-directory view
 	// of each remote capability. It is deliberately process-local display and
 	// routing evidence, not admission authority: only the registry decides
@@ -698,6 +694,313 @@ type serviceWorkerDirectoryQueue interface {
 	ListWorkers(context.Context) ([]serve.SQLWorkerDirectoryEntry, error)
 }
 
+// serviceWorkerAssignmentQueue is the optional durable lifecycle surface
+// implemented by the framework SQL queue. It is separate from the directory
+// interface deliberately: heartbeats are operational discovery evidence, while
+// these rows are the compare-and-swap authority that decides whether a task
+// identity may move between execution domains.
+type serviceWorkerAssignmentQueue interface {
+	WorkerAssignment(context.Context, string) (serve.SQLWorkerAssignment, error)
+	ListWorkerAssignments(context.Context) ([]serve.SQLWorkerAssignment, error)
+	EnsureWorkerAssignment(context.Context, string, string) (serve.SQLWorkerAssignment, error)
+	MigrateWorkerAssignment(context.Context, string, string, string) (serve.SQLWorkerAssignment, error)
+	ReinstateWorkerAssignment(context.Context, string, string) (serve.SQLWorkerAssignment, error)
+	RevokeWorkerAssignment(context.Context, string) (serve.SQLWorkerAssignment, error)
+}
+
+// ServiceWorkerAssignment is the product-facing copy of one durable routing
+// lifecycle row. It is scheduling authority only: it neither proves that a
+// worker is alive nor copies the checkout/artifacts that make the task
+// constructible in its placement domain.
+type ServiceWorkerAssignment struct {
+	Agent     string    `json:"agent"`
+	Placement string    `json:"placement,omitempty"`
+	State     string    `json:"state"`
+	Revision  int64     `json:"revision"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+const (
+	// ServiceWorkerAssignmentActive and ServiceWorkerAssignmentRevoked mirror
+	// the framework's durable states without letting cmd/coder import x/serve.
+	ServiceWorkerAssignmentActive  = serve.SQLWorkerAssignmentActive
+	ServiceWorkerAssignmentRevoked = serve.SQLWorkerAssignmentRevoked
+)
+
+var (
+	// ErrServiceWorkerAssignmentUnavailable means the injected queue is not a
+	// lifecycle-capable SQL queue. Remote admission fails closed in that case
+	// because process-local registration alone is no longer accepted as routing
+	// authority across control-plane restarts.
+	ErrServiceWorkerAssignmentUnavailable = errors.New("service worker assignment lifecycle is unavailable for this queue")
+	// These aliases preserve exact errors.Is identity with the framework
+	// sentinels while keeping coder's x/serve import inside internal/t3.
+	ErrServiceWorkerAssignmentNotFound = serve.ErrWorkerAssignmentNotFound
+	ErrServiceWorkerAssignmentConflict = serve.ErrWorkerAssignmentConflict
+	ErrServiceWorkerAssignmentRevoked  = serve.ErrWorkerAssignmentRevoked
+	// ErrServiceWorkerAssignmentTargetNotAdvertised rejects migration or
+	// reinstatement to a placement that has not advertised this exact task in a
+	// worker heartbeat. Durable metadata migration must never be mistaken for
+	// checkout materialization: the target domain must already prove that it
+	// scanned the same task identity before routing authority may move.
+	ErrServiceWorkerAssignmentTargetNotAdvertised = errors.New("target execution domain has not advertised this workspace")
+	// ErrServiceWorkerAssignmentInvalidPlacement mirrors the framework's
+	// portable placement-key contract at the product boundary so HTTP callers
+	// receive a client error instead of an opaque storage failure.
+	ErrServiceWorkerAssignmentInvalidPlacement = errors.New("invalid worker assignment placement")
+)
+
+func convertServiceWorkerAssignment(in serve.SQLWorkerAssignment) ServiceWorkerAssignment {
+	return ServiceWorkerAssignment{
+		Agent:     in.Agent,
+		Placement: in.Placement,
+		State:     in.State,
+		Revision:  in.Revision,
+		CreatedAt: in.CreatedAt,
+		UpdatedAt: in.UpdatedAt,
+	}
+}
+
+func (s *Service) workerAssignments() (serviceWorkerAssignmentQueue, error) {
+	queue, ok := s.store.Queue.(serviceWorkerAssignmentQueue)
+	if !ok {
+		return nil, ErrServiceWorkerAssignmentUnavailable
+	}
+	return queue, nil
+}
+
+// WorkerAssignment reads the durable lifecycle row for one task. A missing row
+// means the task identity has never been assigned or retired; it is different
+// from a revoked tombstone, whose empty placement still forbids rediscovery.
+func (s *Service) WorkerAssignment(ctx context.Context, agent string) (ServiceWorkerAssignment, error) {
+	queue, err := s.workerAssignments()
+	if err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	assignment, err := queue.WorkerAssignment(ctx, agent)
+	if err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	return convertServiceWorkerAssignment(assignment), nil
+}
+
+// ListWorkerAssignments exposes every lifecycle row in this service scope.
+// Console projections need revoked rows as well as active rows because cleanup
+// can intentionally delete local task metadata while its remote-routing
+// tombstone must remain visible and explain why rediscovery is suppressed.
+func (s *Service) ListWorkerAssignments(ctx context.Context) ([]ServiceWorkerAssignment, error) {
+	queue, err := s.workerAssignments()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := queue.ListWorkerAssignments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ServiceWorkerAssignment, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, convertServiceWorkerAssignment(row))
+	}
+	return out, nil
+}
+
+// validateServiceWorkerAssignmentPlacement mirrors the framework placement-key
+// contract. The byte budget is intentional (not characters): placement is an
+// exact SQL equality token, unlike the separately character-bounded queue
+// scope used for the shared service namespace.
+func validateServiceWorkerAssignmentPlacement(placement string) error {
+	if placement == "" || len(placement) > 191 || !utf8.ValidString(placement) || strings.ContainsRune(placement, '\x00') {
+		return fmt.Errorf("%w: placement must be non-empty valid UTF-8 without NUL and at most 191 bytes", ErrServiceWorkerAssignmentInvalidPlacement)
+	}
+	return nil
+}
+
+// requireAdvertisedAssignmentTarget proves that the requested execution domain
+// currently advertises this exact task capability. It intentionally reads the
+// raw worker directory rather than DiscoverRemoteWorkspaces' merged candidate
+// list: overlap between old and new domains is a normal migration transition,
+// and the merged view marks that overlap as a conflict even though the explicit
+// operator operation is precisely how the conflict is resolved. Target-side
+// evidence itself is still strict—every advertisement used here must carry the
+// same task name/placement and a consistent metadata canonical form—while a
+// simultaneous source-domain advertisement neither authorizes nor blocks the
+// compare-and-swap. Discovery synchronization remains fail-closed until the
+// overlap disappears.
+func (s *Service) requireAdvertisedAssignmentTarget(ctx context.Context, agent, placement string) error {
+	entries, err := s.WorkerDirectory(ctx)
+	if err != nil {
+		return err
+	}
+	metadataKeys := map[string]bool{}
+	matched := 0
+	unusable := false
+	for _, worker := range entries {
+		for _, capability := range worker.Agents {
+			if capability.Name != agent || capability.Placement != placement {
+				continue
+			}
+			metadata, metadataErr := serviceWorkerMetadataStrings(capability)
+			if metadataErr != nil {
+				unusable = true
+				continue
+			}
+			if metadata[ServiceWorkspaceMetadataThread] != ServiceThreadID(agent) {
+				// Migration authority must move the same durable task identity, not
+				// merely the same mutable task-name string. coder workers always publish
+				// the canonical thread binding; accepting a missing binding here would
+				// let an older or malformed scan satisfy evidence it never proved.
+				unusable = true
+				continue
+			}
+			metadataKeys[canonicalServiceMetadataKey(metadata)] = true
+			matched++
+		}
+	}
+	// No usable target row means migration would authorize a domain that has not
+	// even scanned the task. Multiple inconsistent target-side metadata objects
+	// are also rejected: the operator may still choose to migrate after fixing
+	// the scan, but coder must not pick one byte shape implicitly as part of a
+	// routing-authority mutation.
+	if matched == 0 || unusable || len(metadataKeys) != 1 {
+		return fmt.Errorf("%w: %s", ErrServiceWorkerAssignmentTargetNotAdvertised, agent)
+	}
+	return nil
+}
+
+func finishServiceAssignmentMutation[T any](s *Service, agent string, assignment T, err error) (T, error) {
+	if err == nil {
+		// Registry entries are process-local admission caches keyed by the placement
+		// that was valid when they were imported. Any lifecycle mutation invalidates
+		// that cache even when the new durable row would accept the same placement:
+		// dropping it lets the next synchronization re-import from one authoritative
+		// row instead of accidentally preserving stale routing metadata.
+		s.registry.UnregisterRemote(agent)
+	}
+	return assignment, err
+}
+
+// RevokeServiceWorkerAssignment tombstones the durable routing lifecycle for
+// one task without touching any checkout. Existing queued rows keep the exact
+// placement they were admitted with and may still drain in that domain; this
+// operation closes new-input admission and future heartbeat rediscovery. It is
+// deliberately available without a live heartbeat because cleanup must be able
+// to retire a task after its workers have stopped.
+func (s *Service) RevokeServiceWorkerAssignment(ctx context.Context, agent string) (ServiceWorkerAssignment, error) {
+	queue, err := s.workerAssignments()
+	if err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	assignment, err := queue.RevokeWorkerAssignment(ctx, agent)
+	return finishServiceAssignmentMutation(s, agent, convertServiceWorkerAssignment(assignment), err)
+}
+
+// MigrateServiceWorkerAssignment explicitly moves new-input routing authority
+// to a target execution domain that already advertises the same task. It does
+// not rewrite already queued rows and does not copy checkout files, generated
+// artifacts, patches or evidence. Those rows and bytes remain lifecycle-
+// independent durable/local state; migration is exactly the operator-visible
+// compare-and-swap that replaces the older fail-closed implicit-migration
+// denial.
+func (s *Service) MigrateServiceWorkerAssignment(ctx context.Context, agent, target string) (ServiceWorkerAssignment, error) {
+	if err := validateServiceWorkerAssignmentPlacement(target); err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	queue, err := s.workerAssignments()
+	if err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	current, err := queue.WorkerAssignment(ctx, agent)
+	if err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	if current.State == serve.SQLWorkerAssignmentActive && current.Placement == target {
+		// Retrying an already committed migration is intentionally idempotent.
+		// Requiring fresh target evidence here would make a completed migration
+		// impossible to confirm after the target worker temporarily stops.
+		return convertServiceWorkerAssignment(current), nil
+	}
+	if err := s.requireAdvertisedAssignmentTarget(ctx, agent, target); err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	if current.State == serve.SQLWorkerAssignmentRevoked {
+		return convertServiceWorkerAssignment(current), fmt.Errorf("%w: explicit reinstatement is required before migration", ErrServiceWorkerAssignmentRevoked)
+	}
+	assignment, err := queue.MigrateWorkerAssignment(ctx, agent, current.Placement, target)
+	return finishServiceAssignmentMutation(s, agent, convertServiceWorkerAssignment(assignment), err)
+}
+
+// ReinstateServiceWorkerAssignment reverses an operator tombstone into a
+// placement that currently advertises the same task. Rediscovery never performs
+// this resurrection implicitly: cleanup may have lost its checkout deletion
+// race or been issued by mistake, but only this explicit lifecycle operation
+// may make the task routable again.
+func (s *Service) ReinstateServiceWorkerAssignment(ctx context.Context, agent, target string) (ServiceWorkerAssignment, error) {
+	if err := validateServiceWorkerAssignmentPlacement(target); err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	queue, err := s.workerAssignments()
+	if err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	current, err := queue.WorkerAssignment(ctx, agent)
+	if err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	if current.State == serve.SQLWorkerAssignmentActive {
+		if current.Placement == target {
+			return convertServiceWorkerAssignment(current), nil
+		}
+		return convertServiceWorkerAssignment(current), fmt.Errorf("%w: active assignments require migration rather than reinstatement", ErrServiceWorkerAssignmentConflict)
+	}
+	if err := s.requireAdvertisedAssignmentTarget(ctx, agent, target); err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	assignment, err := queue.ReinstateWorkerAssignment(ctx, agent, target)
+	return finishServiceAssignmentMutation(s, agent, convertServiceWorkerAssignment(assignment), err)
+}
+
+func storeWorkerAssignmentQueue(store *ServiceStore) (serviceWorkerAssignmentQueue, error) {
+	if store == nil {
+		return nil, errors.New("service store is required")
+	}
+	queue, ok := store.Queue.(serviceWorkerAssignmentQueue)
+	if !ok {
+		return nil, ErrServiceWorkerAssignmentUnavailable
+	}
+	return queue, nil
+}
+
+// ReadStoreWorkerAssignment is the non-service lifecycle read used by CLI and
+// tests that intentionally do not start heartbeats or synchronization loops.
+func ReadStoreWorkerAssignment(ctx context.Context, store *ServiceStore, agent string) (ServiceWorkerAssignment, error) {
+	queue, err := storeWorkerAssignmentQueue(store)
+	if err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	assignment, err := queue.WorkerAssignment(ctx, agent)
+	if err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	return convertServiceWorkerAssignment(assignment), nil
+}
+
+// RevokeStoreWorkerAssignment is the non-service lifecycle primitive used by
+// destructive CLI cleanup. Opening a full Service here would publish a worker
+// heartbeat and start background synchronization as side effects; cleanup only
+// needs the one authoritative tombstone write in the already configured store.
+func RevokeStoreWorkerAssignment(ctx context.Context, store *ServiceStore, agent string) (ServiceWorkerAssignment, error) {
+	queue, err := storeWorkerAssignmentQueue(store)
+	if err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	assignment, err := queue.RevokeWorkerAssignment(ctx, agent)
+	if err != nil {
+		return ServiceWorkerAssignment{}, err
+	}
+	return convertServiceWorkerAssignment(assignment), nil
+}
+
 // newServiceWorkerID creates the random process-instance identity used in the
 // operational worker directory. Randomness is important because concurrent
 // worker processes on one host scan the same execution domain; making the
@@ -1110,12 +1413,12 @@ func (s *Service) LastRemoteWorkspaces() []ServiceRemoteWorkspace {
 }
 
 // SyncRemoteWorkspaces imports currently discoverable assignments into the
-// process-local x/serve registry. Registration is intentionally stable once
-// imported: a worker restart is normal durable-queue operation, so a missing
-// heartbeat must not erase admission knowledge and turn queued follow-ups into
-// agent-not-found errors. Rediscovery may refresh the same placement, but a
-// changed placement is a migration rather than routine heartbeat data and is
-// revoked fail-closed until explicit migration tooling exists. Local
+// process-local x/serve registry. Registration remains stable across missing
+// heartbeats because worker restart is normal durable-queue operation, but the
+// durable assignment row is now the lifecycle authority: first import creates
+// that row atomically, matching rediscovery refreshes it, a revoked row is a
+// tombstone rediscovery must never resurrect, and a different active placement
+// closes admission until the operator uses explicit migration. Local
 // construction always wins a same-name conflict because executing code must
 // not be downgraded by directory data.
 func (s *Service) SyncRemoteWorkspaces(ctx context.Context) error {
@@ -1136,42 +1439,53 @@ func (s *Service) SyncRemoteWorkspaces(ctx context.Context) error {
 		for _, name := range discovery.Conflicts {
 			s.registry.UnregisterRemote(name)
 		}
-		registeredPlacement := map[string]string{}
-		for _, info := range s.registry.Catalog() {
-			if info.Remote {
-				registeredPlacement[info.Name] = info.Placement
-			}
-		}
-		for _, workspace := range discovery.Workspaces {
-			if previous, denied := s.remotePlacementDenials[workspace.Name]; denied {
-				// Keep the denial sticky after revocation. Otherwise removing the
-				// registry entry would erase the only evidence that the current
-				// placement is a replacement, and the very next sync would accept
-				// it as if it were the first trustworthy observation.
-				s.registry.UnregisterRemote(workspace.Name)
-				syncErr = errors.Join(syncErr, fmt.Errorf("remote workspace %q changed placement from %q without explicit migration and remains revoked", workspace.Name, previous))
-				continue
-			}
-			if previous, ok := registeredPlacement[workspace.Name]; ok && previous != workspace.Placement {
-				// A changed placement is a migration, not routine rediscovery. There
-				// is deliberately no implicit migration authority in worker directory
-				// data: revoke new-input admission and require an explicit future
-				// migration operation rather than silently retargeting operator input.
-				s.registry.UnregisterRemote(workspace.Name)
-				if s.remotePlacementDenials == nil {
-					s.remotePlacementDenials = map[string]string{}
+		assignments, assignmentsErr := s.workerAssignments()
+		if assignmentsErr != nil {
+			// A directory without lifecycle rows cannot safely support remote
+			// admission across process restarts. Remove process-local remote entries
+			// rather than letting older in-memory observations act as authority.
+			for _, info := range s.registry.Catalog() {
+				if info.Remote {
+					s.registry.UnregisterRemote(info.Name)
 				}
-				s.remotePlacementDenials[workspace.Name] = previous
-				syncErr = errors.Join(syncErr, fmt.Errorf("remote workspace %q changed placement from %q to %q without explicit migration", workspace.Name, previous, workspace.Placement))
-				continue
 			}
-			if err := s.registry.RegisterRemote(serve.AgentInfo{
-				Name:         workspace.Name,
-				Description:  "remote coder workspace",
-				Capabilities: []string{"coding", "workspace", "remote"},
-				Placement:    workspace.Placement,
-			}); err != nil {
-				syncErr = errors.Join(syncErr, err)
+			syncErr = errors.Join(syncErr, assignmentsErr)
+		} else {
+			for _, workspace := range discovery.Workspaces {
+				assignment, ensureErr := assignments.EnsureWorkerAssignment(ctx, workspace.Name, workspace.Placement)
+				if ensureErr != nil {
+					s.registry.UnregisterRemote(workspace.Name)
+					if errors.Is(ensureErr, serve.ErrWorkerAssignmentRevoked) {
+						// Retirement is a valid operator lifecycle state, not a
+						// synchronization malfunction. Suppressing the registry entry is
+						// sufficient; the console exposes the tombstone explicitly, and a
+						// permanent sync error would falsely look like infrastructure
+						// degradation for as long as the worker continues to scan files.
+						continue
+					}
+					if errors.Is(ensureErr, serve.ErrWorkerAssignmentConflict) {
+						syncErr = errors.Join(syncErr, fmt.Errorf("remote workspace %q is assigned to a different execution domain; explicit migration is required", workspace.Name))
+					} else {
+						syncErr = errors.Join(syncErr, fmt.Errorf("synchronize durable assignment for remote workspace %q: %w", workspace.Name, ensureErr))
+					}
+					continue
+				}
+				if assignment.State != serve.SQLWorkerAssignmentActive || assignment.Placement != workspace.Placement {
+					// EnsureWorkerAssignment already enforces this invariant. Keep a
+					// defensive fail-closed check because the registry entry below is
+					// the exact placement copied into future queue rows.
+					s.registry.UnregisterRemote(workspace.Name)
+					syncErr = errors.Join(syncErr, fmt.Errorf("remote workspace %q returned inconsistent durable assignment state", workspace.Name))
+					continue
+				}
+				if err := s.registry.RegisterRemote(serve.AgentInfo{
+					Name:         workspace.Name,
+					Description:  "remote coder workspace",
+					Capabilities: []string{"coding", "workspace", "remote"},
+					Placement:    workspace.Placement,
+				}); err != nil {
+					syncErr = errors.Join(syncErr, err)
+				}
 			}
 		}
 	}

@@ -83,7 +83,26 @@ func manageTask(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	defer unlock()
 	if action == "cleanup" {
-		return workspace.Cleanup(ctx, state, id)
+		w, err := workspace.Open(ctx, state, id)
+		if err != nil {
+			return err
+		}
+		var retire func(context.Context) error
+		if w.SessionBackend == workspace.SessionBackendSharedSQL {
+			retire = func(ctx context.Context) error {
+				store, err := t3.OpenServiceStoreForState(ctx, state)
+				if err != nil {
+					return fmt.Errorf("open service store for assignment retirement: %w", err)
+				}
+				_, revokeErr := t3.RevokeStoreWorkerAssignment(ctx, store, id)
+				closeErr := store.Close()
+				if err := errors.Join(revokeErr, closeErr); err != nil {
+					return fmt.Errorf("retire durable worker assignment before cleanup: %w", err)
+				}
+				return nil
+			}
+		}
+		return workspace.CleanupWithHook(ctx, state, id, retire)
 	}
 	if action == "patch" {
 		w, err := workspace.Open(ctx, state, id)

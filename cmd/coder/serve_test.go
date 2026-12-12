@@ -425,6 +425,9 @@ func TestServiceControlRotationBlocksMutation(t *testing.T) {
 	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", intake); code != http.StatusConflict {
 		t.Fatalf("rotated intake %d: %s", code, body)
 	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/task-rotated/assignment/revoke", "control-token", nil); code != http.StatusConflict {
+		t.Fatalf("rotated assignment revoke %d: %s", code, body)
+	}
 	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "", intake); code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated rotation probe %d: %s", code, body)
 	}
@@ -2283,5 +2286,134 @@ func TestServiceControlRemoteWorkspaceRevisionExecutesOnRemoteWorker(t *testing.
 	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+taskID, "control-token", nil)
 	if code != http.StatusOK {
 		t.Fatalf("remote detail after worker shutdown %d: %s", code, body)
+	}
+}
+
+func TestServiceControlAssignmentLifecycleEndpoints(t *testing.T) {
+	remoteStore, controlStore := openCrossDomainServiceStores(t)
+	const taskID = "task-lifecycleapi"
+	canonicalThread := t3.ServiceThreadID(taskID)
+	remoteWorkdir := t.TempDir()
+	lock := func(context.Context) (func() error, error) {
+		return func() error { return nil }, nil
+	}
+	remoteService, err := t3.NewService(t3.ServiceConfig{
+		Store:                   remoteStore,
+		Workers:                 1,
+		Token:                   "remote-token",
+		WorkerHeartbeatInterval: 10 * time.Millisecond,
+	}, []t3.ServiceWorkspace{{
+		Name: taskID,
+		Config: t3.Config{
+			Workdir: remoteWorkdir, ConfigDir: t.TempDir(), Model: "openai:fixture", ApprovalMode: "ask",
+		},
+		Lock: lock,
+		Metadata: map[string]string{
+			t3.ServiceWorkspaceMetadataThread:         canonicalThread,
+			t3.ServiceWorkspaceMetadataRepository:     "/remote/repo",
+			t3.ServiceWorkspaceMetadataWorkspace:      remoteWorkdir,
+			t3.ServiceWorkspaceMetadataSessionBackend: workspace.SessionBackendSharedSQL,
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remoteService.Close()
+	controlService, err := t3.NewService(t3.ServiceConfig{
+		Store:                   controlStore,
+		DisableWorkers:          true,
+		Token:                   "control-token",
+		WorkerHeartbeatInterval: 10 * time.Millisecond,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controlService.Close()
+	control := serviceControl{state: t.TempDir(), service: controlService}
+	api := httptest.NewServer(control.handler("control-token", controlService.Handler()))
+	defer api.Close()
+
+	var remoteTask serviceTaskSummary
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks", "control-token", nil)
+		if code != http.StatusOK {
+			t.Fatalf("tasks %d: %s", code, body)
+		}
+		var tasks serviceTasksResponse
+		if err := json.Unmarshal(body, &tasks); err != nil {
+			t.Fatal(err)
+		}
+		if len(tasks.Tasks) == 1 && tasks.Tasks[0].RemoteRegistered && tasks.Tasks[0].AssignmentState == t3.ServiceWorkerAssignmentActive {
+			remoteTask = tasks.Tasks[0]
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("remote assignment did not become visible: %+v", tasks)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if remoteTask.AssignmentPlacement != remoteTask.RemotePlacement || remoteTask.AssignmentRevision != 1 {
+		t.Fatalf("initial assignment projection %+v", remoteTask)
+	}
+
+	assignmentURL := api.URL + "/coder/v1/tasks/" + taskID + "/assignment"
+	code, body := serviceControlRequest(t, api.Client(), "POST", assignmentURL+"/migrate", "control-token", map[string]string{"placement": "coder-exec-unscanned"})
+	if code != http.StatusConflict {
+		t.Fatalf("migration without target evidence %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", assignmentURL+"/revoke", "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("revoke assignment %d: %s", code, body)
+	}
+	var mutation serviceAssignmentResponse
+	if err := json.Unmarshal(body, &mutation); err != nil {
+		t.Fatal(err)
+	}
+	if mutation.Assignment.State != t3.ServiceWorkerAssignmentRevoked || mutation.Notice == "" {
+		t.Fatalf("revoke response %+v", mutation)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+taskID, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("revoked detail %d: %s", code, body)
+	}
+	var detail serviceTaskDetailResponse
+	if err := json.Unmarshal(body, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.AssignmentState != t3.ServiceWorkerAssignmentRevoked || detail.RemoteRegistered {
+		t.Fatalf("revoked detail projection %+v", detail)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/"+taskID+"/revise", "control-token", map[string]string{"prompt": "must not route"})
+	if code != http.StatusConflict {
+		t.Fatalf("revise after revoke %d: %s", code, body)
+	}
+
+	code, body = serviceControlRequest(t, api.Client(), "POST", assignmentURL+"/reinstate", "control-token", map[string]string{"placement": remoteTask.RemotePlacement})
+	if code != http.StatusOK {
+		t.Fatalf("reinstate assignment %d: %s", code, body)
+	}
+	if err := json.Unmarshal(body, &mutation); err != nil {
+		t.Fatal(err)
+	}
+	if mutation.Assignment.State != t3.ServiceWorkerAssignmentActive || mutation.Assignment.Placement != remoteTask.RemotePlacement {
+		t.Fatalf("reinstate response %+v", mutation)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for {
+		code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+taskID, "control-token", nil)
+		if code != http.StatusOK {
+			t.Fatalf("reinstated detail %d: %s", code, body)
+		}
+		if err := json.Unmarshal(body, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if detail.RemoteRegistered && detail.AssignmentState == t3.ServiceWorkerAssignmentActive {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reinstated assignment was not re-imported: %+v", detail)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

@@ -1665,7 +1665,7 @@ func TestServiceRemoteWorkspacePlacementChangeRequiresMigration(t *testing.T) {
 	}
 	heartbeat("coder-exec-after")
 	err = service.SyncRemoteWorkspaces(t.Context())
-	if err == nil || !strings.Contains(err.Error(), "without explicit migration") {
+	if err == nil || !strings.Contains(err.Error(), "explicit migration is required") {
 		t.Fatalf("placement migration sync error %v", err)
 	}
 	if service.RemoteWorkspaceRegistered("task-moving") {
@@ -1673,13 +1673,13 @@ func TestServiceRemoteWorkspacePlacementChangeRequiresMigration(t *testing.T) {
 	}
 }
 
-func TestServiceRemoteWorkspacePlacementMigrationStaysRevoked(t *testing.T) {
+func TestServiceRemoteWorkspaceAssignmentLifecycle(t *testing.T) {
 	state := t.TempDir()
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "remote-migration-tombstone-test"}, nil)
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "remote-assignment-lifecycle-test"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1687,11 +1687,12 @@ func TestServiceRemoteWorkspacePlacementMigrationStaysRevoked(t *testing.T) {
 	queue := store.Queue.(interface {
 		HeartbeatWorker(context.Context, string, serve.SQLWorkerHeartbeat) error
 	})
+	metadata := json.RawMessage(`{"thread":"` + ServiceThreadID("task-moving") + `"}`)
 	heartbeat := func(placement string) {
 		t.Helper()
 		if err := queue.HeartbeatWorker(t.Context(), "worker-moving", serve.SQLWorkerHeartbeat{
 			Placements: []string{placement},
-			Agents:     []serve.SQLWorkerAgent{{Name: "task-moving", Placement: placement}},
+			Agents:     []serve.SQLWorkerAgent{{Name: "task-moving", Placement: placement, Metadata: metadata}},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1700,18 +1701,111 @@ func TestServiceRemoteWorkspacePlacementMigrationStaysRevoked(t *testing.T) {
 	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	assignment, err := service.WorkerAssignment(t.Context(), "task-moving")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assignment.State != ServiceWorkerAssignmentActive || assignment.Placement != "coder-exec-before" || assignment.Revision != 1 {
+		t.Fatalf("initial assignment %+v", assignment)
+	}
+
 	heartbeat("coder-exec-after")
 	if err := service.SyncRemoteWorkspaces(t.Context()); err == nil {
-		t.Fatal("first unauthorized placement migration was accepted")
-	}
-	// The revocation must not become a one-sync amnesia window: seeing the same
-	// replacement placement again is still migration evidence, not a fresh
-	// assignment trusted merely because the original registry entry was removed.
-	if err := service.SyncRemoteWorkspaces(t.Context()); err == nil {
-		t.Fatal("replacement placement was silently accepted on the next sync")
+		t.Fatal("unauthorized placement migration was accepted")
 	}
 	if service.RemoteWorkspaceRegistered("task-moving") {
-		t.Fatal("replacement placement was admitted after migration revocation")
+		t.Fatal("replacement placement was admitted before explicit migration")
+	}
+	if _, err := service.MigrateServiceWorkerAssignment(t.Context(), "task-moving", "coder-exec-unscanned"); !errors.Is(err, ErrServiceWorkerAssignmentTargetNotAdvertised) {
+		t.Fatalf("migration without target scan evidence: %v", err)
+	}
+	migrated, err := service.MigrateServiceWorkerAssignment(t.Context(), "task-moving", "coder-exec-after")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migrated.State != ServiceWorkerAssignmentActive || migrated.Placement != "coder-exec-after" || migrated.Revision != assignment.Revision+1 {
+		t.Fatalf("migrated assignment %+v from %+v", migrated, assignment)
+	}
+	if service.RemoteWorkspaceRegistered("task-moving") {
+		t.Fatal("stale pre-migration remote registration survived assignment mutation")
+	}
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !service.RemoteWorkspaceRegistered("task-moving") {
+		t.Fatal("explicitly migrated placement was not re-imported")
+	}
+
+	revoked, err := service.RevokeServiceWorkerAssignment(t.Context(), "task-moving")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revoked.State != ServiceWorkerAssignmentRevoked || revoked.Revision != migrated.Revision+1 {
+		t.Fatalf("revoked assignment %+v from %+v", revoked, migrated)
+	}
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatalf("revoked rediscovery should be a valid retired state, not a sync failure: %v", err)
+	}
+	if service.RemoteWorkspaceRegistered("task-moving") {
+		t.Fatal("heartbeat rediscovery resurrected a revoked assignment")
+	}
+	if _, err := service.MigrateServiceWorkerAssignment(t.Context(), "task-moving", "coder-exec-after"); !errors.Is(err, ErrServiceWorkerAssignmentRevoked) {
+		t.Fatalf("migration of revoked assignment: %v", err)
+	}
+	reinstated, err := service.ReinstateServiceWorkerAssignment(t.Context(), "task-moving", "coder-exec-after")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reinstated.State != ServiceWorkerAssignmentActive || reinstated.Placement != "coder-exec-after" || reinstated.Revision != revoked.Revision+1 {
+		t.Fatalf("reinstated assignment %+v from %+v", reinstated, revoked)
+	}
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !service.RemoteWorkspaceRegistered("task-moving") {
+		t.Fatal("explicitly reinstated placement was not admitted")
+	}
+}
+
+func TestServiceRemoteWorkspaceRevokeBeforeDiscoveryTombstone(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "remote-assignment-tombstone-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	// Revocation before the first heartbeat creates an empty-placement durable
+	// tombstone. This is the cleanup race the lifecycle table exists to close:
+	// first discovery must lose to an already recorded retirement instead of
+	// recreating routing authority after the operator removed the task.
+	if _, err := service.RevokeServiceWorkerAssignment(t.Context(), "task-retired"); err != nil {
+		t.Fatal(err)
+	}
+	queue := store.Queue.(interface {
+		HeartbeatWorker(context.Context, string, serve.SQLWorkerHeartbeat) error
+	})
+	if err := queue.HeartbeatWorker(t.Context(), "worker-retired", serve.SQLWorkerHeartbeat{
+		Placements: []string{"coder-exec-remote"},
+		Agents:     []serve.SQLWorkerAgent{{Name: "task-retired", Placement: "coder-exec-remote"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatalf("retired first discovery should be suppressed without a sync failure: %v", err)
+	}
+	assignment, err := service.WorkerAssignment(t.Context(), "task-retired")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assignment.State != ServiceWorkerAssignmentRevoked || assignment.Placement != "" {
+		t.Fatalf("first discovery mutated retirement tombstone %+v", assignment)
+	}
+	if service.RemoteWorkspaceRegistered("task-retired") {
+		t.Fatal("first discovery resurrected a retired assignment")
 	}
 }
 
@@ -1797,5 +1891,69 @@ func TestServiceForkThreadIDMapping(t *testing.T) {
 	generated := serviceForkThreadID(shared, ServiceThreadID("task-fork")+"/fork/one", "")
 	if !strings.HasPrefix(generated, ServiceThreadID("task-fork")+"/fork/fork-") || len(generated) <= len(ServiceThreadID("task-fork")+"/fork/fork-") {
 		t.Fatalf("plain fork did not generate a nested random service ID: %q", generated)
+	}
+}
+
+func TestServiceRemoteWorkspaceMigrationAllowsOverlappingTargetEvidence(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "remote-overlap-migration-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	queue := store.Queue.(interface {
+		HeartbeatWorker(context.Context, string, serve.SQLWorkerHeartbeat) error
+		RemoveWorker(context.Context, string) error
+	})
+	metadata := json.RawMessage(`{"thread":"` + ServiceThreadID("task-overlap") + `"}`)
+	heartbeat := func(worker, placement string) {
+		t.Helper()
+		if err := queue.HeartbeatWorker(t.Context(), worker, serve.SQLWorkerHeartbeat{
+			Placements: []string{placement},
+			Agents:     []serve.SQLWorkerAgent{{Name: "task-overlap", Placement: placement, Metadata: metadata}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heartbeat("worker-before", "coder-exec-before")
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	heartbeat("worker-after", "coder-exec-after")
+	discovery, err := service.DiscoverRemoteWorkspaces(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(discovery.Conflicts) != 1 {
+		t.Fatalf("overlapping discovery %+v", discovery)
+	}
+	// The merged discovery conflict must not make deliberate migration impossible:
+	// target-side raw evidence is exact and consistent, while synchronization will
+	// remain fail-closed until the source scan disappears.
+	migrated, err := service.MigrateServiceWorkerAssignment(t.Context(), "task-overlap", "coder-exec-after")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migrated.Placement != "coder-exec-after" {
+		t.Fatalf("overlapping migration %+v", migrated)
+	}
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatalf("conflicting heartbeat suppression should not be a synchronization failure: %v", err)
+	}
+	if service.RemoteWorkspaceRegistered("task-overlap") {
+		t.Fatal("conflicting post-migration discovery was admitted")
+	}
+	if err := queue.RemoveWorker(t.Context(), "worker-before"); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SyncRemoteWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !service.RemoteWorkspaceRegistered("task-overlap") {
+		t.Fatal("target placement was not admitted after source overlap disappeared")
 	}
 }

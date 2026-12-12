@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"errors"
 	"net/url"
 	"os"
@@ -286,5 +287,50 @@ func TestRecordAcceptsLongValidSessionStoreEndpoint(t *testing.T) {
 	}
 	if got.SessionStoreEndpoint != endpoint {
 		t.Fatalf("endpoint round trip mismatch: %q vs %q", got.SessionStoreEndpoint, endpoint)
+	}
+}
+
+func TestCleanupWithHookRunsAfterValidationAndBlocksDeletion(t *testing.T) {
+	state := t.TempDir()
+	repo := filepath.Join(t.TempDir(), "repo")
+	mustGit(t, t.TempDir(), "init", "-q", repo)
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("sample"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repo, "add", "sample.txt")
+	commit(t, repo)
+	w := Workspace{ID: "task-cleanuphook", Repository: repo, Path: repo, Base: mustGit(t, repo, "rev-parse", "HEAD"), InPlace: true}
+	if err := os.MkdirAll(filepath.Join(state, "tasks", w.ID), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	recordPath := filepath.Join(state, "tasks", w.ID, "workspace.json")
+	hookErr := errors.New("retirement unavailable")
+	called := 0
+	if err := CleanupWithHook(t.Context(), state, w.ID, func(context.Context) error {
+		called++
+		return hookErr
+	}); !errors.Is(err, hookErr) {
+		t.Fatalf("cleanup hook error %v", err)
+	}
+	if called != 1 {
+		t.Fatalf("cleanup hook called %d times", called)
+	}
+	if _, err := os.Stat(recordPath); err != nil {
+		t.Fatalf("failed retirement still removed workspace record: %v", err)
+	}
+	if err := CleanupWithHook(t.Context(), state, w.ID, func(context.Context) error {
+		called++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if called != 2 {
+		t.Fatalf("successful cleanup hook calls = %d", called)
+	}
+	if _, err := os.Stat(recordPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("workspace record after cleanup: %v", err)
 	}
 }
