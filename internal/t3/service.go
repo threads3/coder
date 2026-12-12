@@ -82,17 +82,6 @@ type ServiceConfig struct {
 	// exported workspace, so even a loopback listener must require proof that
 	// the caller can read the operator's state directory.
 	Token string
-	// WorkspaceWarning, when non-nil, reports a startup workspace that could
-	// not be registered and allows NewService to continue with the remaining
-	// workspaces. This hook is only for scan-generated inventories: durable
-	// task records can outlive the process and one record that is currently
-	// unrunnable (for example beyond the placement-filter bound) must not make
-	// every other workspace unavailable after restart. Embedded callers that
-	// pass an explicit static inventory should leave the hook nil so invalid
-	// configuration remains a construction error. Dynamic scan warnings use
-	// the same error text because the unregistered workspace can be retried on
-	// a later scan without rewriting any task state.
-	WorkspaceWarning func(ServiceWorkspace, error)
 }
 
 // Service owns the x/serve kernel plus every lazily constructed workspace
@@ -114,14 +103,8 @@ type Service struct {
 	// prevents the rejection itself from becoming an unauthenticated oracle.
 	token string
 
-	bindingsMu sync.RWMutex
-	bindings   map[string]string
-	// placements maps public workspace agent names to their opaque queue
-	// placement keys. lifecycleMu serializes every mutation. A separate mutex
-	// would not make the operation more correct: the registry insertion, thread
-	// binding and filter replacement must be ordered as one registration
-	// transaction even though the framework registry itself has no rollback.
-	placements  map[string]string
+	bindingsMu  sync.RWMutex
+	bindings    map[string]string
 	factoriesMu sync.Mutex
 	factories   []*workspaceAgentFactory
 	lifecycleMu sync.Mutex
@@ -138,13 +121,6 @@ var ErrServiceWorkspaceExists = errors.New("service workspace agent already regi
 // sentinel to distinguish stale task metadata from an internal projection
 // failure without coupling their error mapping to one storage implementation.
 var ErrServiceThreadNotFound = errors.New("service thread not found")
-
-// serviceMaxPlacementKeys mirrors the documented SQLQueue placement-filter
-// contract in threads3. coder pins an exact framework revision, so keeping
-// this precheck synchronized is deliberate: validating the count before a
-// registry insertion is what lets registration order remain fail-closed even
-// though x/serve registries have no rollback operation.
-const serviceMaxPlacementKeys = 1024
 
 type workspaceAgentFactory struct {
 	cfg     Config
@@ -533,7 +509,6 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 		controlPlaneOnly: cfg.DisableWorkers,
 		token:            cfg.Token,
 		bindings:         map[string]string{},
-		placements:       map[string]string{},
 	}
 	fail := func(err error) (*Service, error) {
 		_ = service.Close()
@@ -542,22 +517,9 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 	if cfg.Token == "" {
 		return fail(errors.New("service bearer token is required"))
 	}
-	// coder services are always placement-filtered, even before their first
-	// successful scan. Without this explicit empty snapshot a worker that has
-	// no locally constructible workspaces would retain the framework's
-	// historical unfiltered behavior and repeatedly lease rows belonging to
-	// other execution domains. Empty does not mean unfiltered in the framework:
-	// it permits only rows admitted without placement, which keeps legacy
-	// pre-placement queue rows drainable.
-	if err := cfg.Store.SetQueuePlacementFilter(); err != nil {
-		return fail(fmt.Errorf("initialize empty service placement filter: %w", err))
-	}
 	for _, workspace := range workspaces {
 		if err := service.RegisterWorkspace(workspace); err != nil {
-			if cfg.WorkspaceWarning == nil {
-				return fail(err)
-			}
-			cfg.WorkspaceWarning(workspace, err)
+			return fail(err)
 		}
 	}
 	server, err := serve.New(serve.Config{
@@ -599,24 +561,6 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 	return service, nil
 }
 
-// servicePlacementKeySet returns the sorted union of existing workspace keys
-// and one newly registered key. Sorting is not semantically required by SQL
-// membership, but it keeps the operational filter deterministic across map
-// iteration order; exact duplicate keys still collapse before the framework's
-// distinct-key bound is enforced.
-func servicePlacementKeySet(existing map[string]string, additional string) []string {
-	unique := map[string]struct{}{additional: {}}
-	for _, placement := range existing {
-		unique[placement] = struct{}{}
-	}
-	keys := make([]string, 0, len(unique))
-	for placement := range unique {
-		keys = append(keys, placement)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 // RegisterWorkspace atomically adds one workspace agent to the service catalog
 // and thread-binding table. Dynamic intake uses the same validation as startup
 // registration; replacing an existing agent in place would make in-flight and
@@ -652,15 +596,7 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 		s.bindingsMu.Unlock()
 		return fmt.Errorf("%s: %w", workspace.Name, ErrServiceWorkspaceExists)
 	}
-	placement := workspacePlacementKey(s.store.placementHost, workspace.Name, agentCfg.Workdir)
-	keys := servicePlacementKeySet(s.placements, placement)
-	// Check the framework's documented bound before publishing the factory.
-	// Registry insertion cannot be rolled back, so capacity must be decided
-	// while this registration is still completely invisible.
-	if len(keys) > serviceMaxPlacementKeys {
-		s.bindingsMu.Unlock()
-		return fmt.Errorf("service placement filter for %s has %d keys, maximum %d", workspace.Name, len(keys), serviceMaxPlacementKeys)
-	}
+	placement := s.store.placementKey
 	s.registry.RegisterInfo(serve.AgentInfo{
 		Name:         workspace.Name,
 		Description:  "coder workspace " + agentCfg.Workdir,
@@ -668,18 +604,6 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 		Placement:    placement,
 	}, factory.build)
 	s.bindings[workspace.Name] = agentCfg.Workdir
-	s.placements[workspace.Name] = placement
-	// Widen only after publication. A worker therefore cannot lease a row for
-	// this workspace before its factory exists; during the tiny update window
-	// the row simply remains invisible, which is fail-closed. Keys are SHA-256
-	// hex generated above and the count was prechecked, so the validation error
-	// path in SetQueuePlacementFilter is unreachable for operator input. Any
-	// error still returned indicates a framework/service invariant violation,
-	// not something a scan warning can safely repair by dropping the workspace.
-	if err := s.store.SetQueuePlacementFilter(keys...); err != nil {
-		s.bindingsMu.Unlock()
-		return fmt.Errorf("update service placement filter for %s: %w", workspace.Name, err)
-	}
 	s.bindingsMu.Unlock()
 
 	s.factoriesMu.Lock()

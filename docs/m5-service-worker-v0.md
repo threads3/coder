@@ -9,7 +9,7 @@
 - 新增 `coder serve`，在 loopback 地址提供 threads3 原生 REST/SSE 内核和 coder 产品级任务控制 API。`--workers` 为正数时 service 内嵌执行；显式 `--workers 0` 会把该进程固定为纯控制面，仍负责认证、注册、intake/admission、控制台和运行查询/取消，但不消费队列，并拒绝会在请求上下文本地执行 coding agent 的 streaming run/resume、非后台 resume 和非后台 outcome reconcile；后台 reconcile 是 durable admission，可由独立 worker 执行。
 - 新增 `coder worker`，不开放 HTTP 控制面，只在同一共享 SQL queue 上运行 worker，并周期性扫描任务记录注册 workspace agent；同一宿主机可运行多个独立 worker 进程组成小型 worker 池，也可以承接 `--workers 0` 控制面提交的 durable queue work。
 - 新启动任务记录在共享 SQLite thread store 中；`coder resume`、`coder task revise` 和 service worker 可以使用同一份会话日志。
-- service 使用同一个 SQLite 数据库中的 durable SQL queue；worker 崩溃后未确认的队列项可以重新租用，线程写所有权由 SQL lease 跨进程保护。队列 admission 会为每个 workspace agent 写入 opaque placement key（稳定本地 placement host、workspace agent 名与路径的 SHA-256），worker 的 SQL dequeue 只可见匹配 key 或 legacy 无 placement 的工作；scan/intake 动态注册新 workspace 时会原子扩展本进程 filter，避免异构 worker 先租约再释放 foreign row。filter 最多接受 1024 个 distinct workspace key；超过后注册会明确失败，而不是让 worker 反复重试一条 SQL 无法准备的查询。启动扫描遇到这种持久化超额记录时会报告 warning 并继续注册其他 workspace，避免一个 intake 后才发现超限的任务在重启后阻断整个服务。
+- service 使用同一个 SQLite 数据库中的 durable SQL queue；worker 崩溃后未确认的队列项可以重新租用，线程写所有权由 SQL lease 跨进程保护。队列 admission 会为每个 workspace agent 写入 opaque execution-domain placement key（稳定本地 placement host 派生），worker 的 SQL dequeue 只可见匹配 key 或 legacy 无 placement 的工作。coder worker 通过扫描同一 operator inventory 获得能力，而不是按单个 workspace 分配；因此正确的异构边界是本地执行域。每个域只使用一个 key，scan/intake 新增 workspace 不增加 filter cardinality，也就不会让新 intake 与已有 queued work 竞争有界的 placement slot。
 - 每个任务 workspace 作为一个 service agent 暴露，agent 名为任务 ID。
 - service 创建 thread 时通过 `ThreadMetadata` 写入精确 `workdir`；`x/code` 对共享 store 中缺少 workspace 绑定的 thread fail-closed。
 - 每次 invocation、streaming、resume 或 reconcile 都持有对应 workspace 的 coder 锁，避免 service 与 CLI 同时修改同一 checkout；steering 只写 durable 会话 inbox，不直接接触 checkout。
@@ -41,7 +41,7 @@ v0 仍不是完整托管 worker 池：
 - `log.NewSQL` 的 durable thread log；
 - `serve.NewSQLQueue` 的 run queue、共享 run rows 和 queue placement side table。
 
-同目录的 `placement-host-id` 是稳定随机本地执行域身份（0600，不是凭据）：service 与 worker 用它、workspace agent 名和路径派生 opaque placement key。创建时先完整写入并同步临时文件，再用不覆盖现有文件的 hard link 原子发布最终路径，避免并发/崩溃暴露空身份；文件损坏会让服务启动 fail-closed，因为静默换身份会把已排队工作 stranded 在旧 key 下。
+同目录的 `placement-host-id` 是稳定随机本地执行域身份（0600，不是凭据）：service 与 worker 用它派生 opaque execution-domain placement key。创建时先完整写入并同步临时文件，再用不覆盖现有文件的 hard link 原子发布最终路径，避免并发/崩溃暴露空身份；文件损坏会让服务启动 fail-closed，因为静默换身份会把已排队工作 stranded 在旧 key 下。
 
 该路径故意位于 threads3 `sessions` 子树内。`x/code` 已对整个 sessions 子树做 shell 读拒绝；把数据库放到 config 目录其他位置会让离线 shell 的宽宿主读视图看到 transcript/审批内容。
 
@@ -123,7 +123,7 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 - `Resume` / `Reconcile`：锁覆盖该操作；`Steer` 不加 workspace 锁，因为它只写会话 inbox/input，真正消费 steering 的 active invocation 已持有锁；
 - run 因审批暂停并返回后锁释放，因此 operator 可以恢复审批。
 
-这与 CLI 使用同一个 crash-released workspace lock。多进程 worker 池可以安全共享同一宿主机的 queue；同一 checkout 的执行仍被该锁序列化。SQL placement filter 负责让 worker 不领取自己不能构造的 workspace work，但它不是分布式锁或远程 workspace 分发机制；多机器执行仍需要后续共享网络 SQL backend 和明确的远程注册/分配语义。
+这与 CLI 使用同一个 crash-released workspace lock。多进程 worker 池可以安全共享同一宿主机的 queue；同一 checkout 的执行仍被该锁序列化。SQL placement filter 负责让 worker 不领取其他执行域的 workspace work，但它不是分布式锁或远程 workspace 分发机制；多机器执行仍需要后续共享网络 SQL backend 和明确的远程注册/分配语义。
 
 ## 恢复和崩溃语义
 

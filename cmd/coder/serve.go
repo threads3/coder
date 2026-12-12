@@ -95,6 +95,9 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return fail(err)
 	}
+	for _, warning := range warnings {
+		fmt.Fprintln(stderr, "coder serve:", warning)
+	}
 	service, err := t3.NewService(t3.ServiceConfig{
 		Store: store, Workers: *workers, Token: token,
 		// Zero is a deliberate CLI choice here because the flag default is four.
@@ -102,19 +105,9 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		// ServiceConfig cannot accidentally turn an embedded service into a
 		// control-plane-only process.
 		DisableWorkers: *workers == 0,
-		// The startup inventory is scan-generated durable state rather than a
-		// static operator configuration. One task that currently exceeds the
-		// placement-filter budget must not make every other workspace
-		// unavailable after restart; report it and leave it for a later scan.
-		WorkspaceWarning: func(workspace t3.ServiceWorkspace, err error) {
-			warnings = append(warnings, fmt.Errorf("register %s: %w", workspace.Name, err))
-		},
 	}, workspaces)
 	if err != nil {
 		return fail(err)
-	}
-	for _, warning := range warnings {
-		fmt.Fprintln(stderr, "coder serve:", warning)
 	}
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {

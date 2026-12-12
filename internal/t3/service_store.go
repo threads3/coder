@@ -3,7 +3,6 @@ package t3
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -82,13 +81,19 @@ type ServiceStore struct {
 	Queue   serve.Queue
 	// placementHost is the stable random identity of the local execution
 	// domain using this database. It is not a secret and never leaves the
-	// service directory except as an input to opaque workspace placement
-	// hashes; making it random rather than a host name avoids both machine
+	// service directory except as the opaque execution-domain placement
+	// identity; making it random rather than a host name avoids both machine
 	// renames and accidental collisions between two machines with the same
 	// hostname or state path.
 	placementHost string
-	sqlQueue      *serve.SQLQueue
-	db            io.Closer
+	// placementKey is the single queue equality token for this execution
+	// domain. coder workers discover their capabilities by scanning the same
+	// operator inventory rather than receiving per-workspace assignments, so
+	// the useful heterogeneous boundary is the domain itself. Keeping one key
+	// per domain avoids unbounded per-workspace filter cardinality while still
+	// preventing another host's workers from dequeueing rows they cannot run.
+	placementKey string
+	db           io.Closer
 }
 
 // OpenServiceStore opens the shared service database, creating the small
@@ -117,34 +122,27 @@ func OpenServiceStore(path string) (*ServiceStore, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, sqlQueue: queue, db: db}, nil
-}
-
-// SetQueuePlacementFilter atomically replaces the workspace placement keys
-// this process may dequeue. internal/t3 keeps the concrete framework type
-// behind this small method so cmd/coder never imports x/serve merely to
-// update scheduling state after a dynamic workspace scan.
-func (s *ServiceStore) SetQueuePlacementFilter(placements ...string) error {
-	if s == nil || s.sqlQueue == nil {
-		return errors.New("service SQL queue is required for placement filtering")
+	placementKey := executionPlacementKey(placementHost)
+	// Install the execution-domain filter before any service or worker can use
+	// the queue. The generated token is printable ASCII and far below the
+	// framework's key bound, so a validation error here can only mean a broken
+	// framework/service invariant and must fail startup rather than silently
+	// reverting to the historical unfiltered queue.
+	if err := queue.SetPlacementFilter(placementKey); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize service placement filter: %w", err)
 	}
-	return s.sqlQueue.SetPlacementFilter(placements...)
+	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, db: db}, nil
 }
 
-// workspacePlacementKey derives the opaque equality token shared by the
-// control plane that admits a workspace run and every worker on the same local
-// execution domain. The public workspace name and path are hashed rather than
-// copied so queue metadata discloses neither task naming nor operator directory
-// layout. Both inputs matter: the name distinguishes multiple task agents that
-// happen to share one checkout, while the path prevents a same-named stale
-// record on another machine from matching an unrelated local directory. Hash
-// input also includes the stable random placement host because two machines may
-// use the same absolute path spelling for unrelated checkouts. SHA-256 hex is
-// short enough for the framework's 191-byte key bound and is valid portable
-// UTF-8.
-func workspacePlacementKey(host, name, workdir string) string {
-	sum := sha256.Sum256([]byte(host + "\x00" + name + "\x00" + filepath.Clean(workdir)))
-	return "ws-" + hex.EncodeToString(sum[:])
+// executionPlacementKey derives the opaque equality token shared by every
+// control-plane admission and worker in one local execution domain. The random
+// host identity already hides machine names, operator paths and task names, so
+// no per-workspace hash input is needed. Prefixing the 64 hex characters keeps
+// the framework equality token self-describing while remaining valid portable
+// UTF-8 and far below its 191-byte bound.
+func executionPlacementKey(host string) string {
+	return "coder-exec-" + host
 }
 
 // ensureServicePlacementHost reads or creates the stable random identity for

@@ -27,12 +27,14 @@ import (
 	"github.com/threads3/threads3/x/serve"
 )
 
-// TestServiceDynamicWorkspaceExpandsPlacementFilter proves the product wiring
-// behind dynamic scan/intake rather than repeating the framework's SQL unit
-// test: a row admitted for a not-yet-registered workspace must remain
-// invisible to this worker, then become claimable atomically after
-// RegisterWorkspace installs that workspace's key.
-func TestServiceDynamicWorkspaceExpandsPlacementFilter(t *testing.T) {
+// TestServicePlacementScopesWorkspaceAdmission proves the product boundary
+// behind workspace-aware queue placement: rows for another execution domain
+// stay invisible, while every workspace admitted by this control plane carries
+// the stable local domain key and remains visible without a per-workspace
+// filter update. Using one domain key is deliberate because coder workers scan
+// the same operator inventory; per-workspace keys would add unbounded filter
+// cardinality without adding a capability distinction inside that scan domain.
+func TestServicePlacementScopesWorkspaceAdmission(t *testing.T) {
 	ctx := context.Background()
 	store, err := OpenServiceStore(filepath.Join(t.TempDir(), "sessions", "service", "coder.db"))
 	if err != nil {
@@ -48,42 +50,47 @@ func TestServiceDynamicWorkspaceExpandsPlacementFilter(t *testing.T) {
 	}
 	defer service.Close()
 
-	workdirB := t.TempDir()
-	placementB := workspacePlacementKey(store.placementHost, "task-b", workdirB)
-	queued := serve.Task{
-		ID: "run-dynamic-placement", Agent: "task-b", Thread: ServiceThreadID("task-b"),
-		Placement: placementB, Input: agent.Prompt("hello"),
+	foreign := serve.Task{
+		ID: "run-foreign-placement", Agent: "task-foreign", Thread: ServiceThreadID("task-foreign"),
+		Placement: "coder-exec-" + strings.Repeat("f", 64), Input: agent.Prompt("foreign"),
 	}
-	if err := store.Queue.Enqueue(ctx, queued); err != nil {
+	if err := store.Queue.Enqueue(ctx, foreign); err != nil {
 		t.Fatal(err)
 	}
 	wait, cancel := context.WithTimeout(ctx, 60*time.Millisecond)
 	if _, err := store.Queue.Dequeue(wait); !errors.Is(err, context.DeadlineExceeded) {
 		cancel()
-		t.Fatalf("unregistered workspace visibility error %v", err)
+		t.Fatalf("foreign execution-domain visibility error %v", err)
 	}
 	cancel()
 
-	if err := service.RegisterWorkspace(ServiceWorkspace{Name: "task-b", Config: Config{Workdir: workdirB}, Lock: lockFn}); err != nil {
+	// Admission must copy the registered execution-domain key rather than
+	// letting work through as legacy unconstrained queue state.
+	admittedID, err := service.EnqueuePrompt(ctx, "task-a", ServiceThreadID("task-a"), "hello")
+	if err != nil {
 		t.Fatal(err)
 	}
 	wait, cancel = context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	lease, err := store.Queue.Dequeue(wait)
 	if err != nil {
-		t.Fatalf("registered workspace did not expand placement filter: %v", err)
+		t.Fatalf("local execution-domain row was not visible: %v", err)
 	}
-	if got := lease.Task(); got.ID != queued.ID || got.Placement != placementB {
-		t.Fatalf("dynamic workspace lease %+v", got)
+	if got := lease.Task(); got.ID != admittedID || got.Placement != store.placementKey {
+		t.Fatalf("admitted workspace lease %+v, want id %q placement %q", got, admittedID, store.placementKey)
 	}
 	if err := lease.Done(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	// Admission must copy the registered product key, not merely let the row
-	// through as legacy unconstrained work. This assertion is what ties the
-	// dequeue-visible key above to AgentInfo.Placement on the service catalog.
-	admittedID, err := service.EnqueuePrompt(ctx, "task-b", ServiceThreadID("task-b"), "hello again")
+	// Dynamic scan/intake registers additional workspaces in the same scan
+	// domain. They intentionally share that domain key, so adding a task never
+	// changes SQL filter cardinality or competes with already queued work for
+	// one of a bounded number of placement slots.
+	if err := service.RegisterWorkspace(ServiceWorkspace{Name: "task-b", Config: Config{Workdir: t.TempDir()}, Lock: lockFn}); err != nil {
+		t.Fatal(err)
+	}
+	admittedID, err = service.EnqueuePrompt(ctx, "task-b", ServiceThreadID("task-b"), "hello again")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,60 +98,11 @@ func TestServiceDynamicWorkspaceExpandsPlacementFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := lease.Task(); got.ID != admittedID || got.Placement != placementB {
-		t.Fatalf("admitted workspace lease %+v, want id %q placement %q", got, admittedID, placementB)
+	if got := lease.Task(); got.ID != admittedID || got.Placement != store.placementKey {
+		t.Fatalf("dynamic workspace lease %+v, want id %q placement %q", got, admittedID, store.placementKey)
 	}
 	if err := lease.Done(ctx); err != nil {
 		t.Fatal(err)
-	}
-}
-
-// TestServiceStartupPlacementCapacityCanRemainPartial reproduces the restart
-// failure caused by a durable intake record beyond the framework's 1024-key
-// placement bound. Static embedding remains strict, while scan-generated CLI
-// inventories can report the single unrunnable workspace and still start every
-// other agent instead of turning one saved record into a fleet-wide outage.
-func TestServiceStartupPlacementCapacityCanRemainPartial(t *testing.T) {
-	lockFn := func(context.Context) (func() error, error) {
-		return func() error { return nil }, nil
-	}
-	workdir := t.TempDir()
-	workspaces := make([]ServiceWorkspace, 0, 1025)
-	for i := 0; i < 1025; i++ {
-		workspaces = append(workspaces, ServiceWorkspace{
-			Name:   fmt.Sprintf("task-%04d", i),
-			Config: Config{Workdir: workdir},
-			Lock:   lockFn,
-		})
-	}
-	newStore := func() *ServiceStore {
-		store, err := OpenServiceStore(filepath.Join(t.TempDir(), "sessions", "service", "coder.db"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return store
-	}
-
-	strictStore := newStore()
-	if _, err := NewService(ServiceConfig{Store: strictStore, DisableWorkers: true, Token: "test-token"}, workspaces); err == nil ||
-		!strings.Contains(err.Error(), "maximum 1024") {
-		t.Fatalf("strict startup error %v", err)
-	}
-
-	partialStore := newStore()
-	warnings := []error{}
-	service, err := NewService(ServiceConfig{
-		Store: partialStore, DisableWorkers: true, Token: "test-token",
-		WorkspaceWarning: func(workspace ServiceWorkspace, err error) {
-			warnings = append(warnings, fmt.Errorf("register %s: %w", workspace.Name, err))
-		},
-	}, workspaces)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.Close()
-	if len(warnings) != 1 || !strings.Contains(warnings[0].Error(), "task-1024") || !strings.Contains(warnings[0].Error(), "maximum 1024") {
-		t.Fatalf("partial startup warnings %v", warnings)
 	}
 }
 
