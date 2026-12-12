@@ -494,6 +494,12 @@ func TestServicePlacementDecommissionRequiresQueueDrain(t *testing.T) {
 	if err := service.DecommissionServicePlacement(ctx, service.ExecutionPlacement()); err != nil {
 		t.Fatalf("drained placement decommission: %v", err)
 	}
+	if err := service.RegisterWorkspace(ServiceWorkspace{Name: "task-after-decommission", Config: Config{Workdir: t.TempDir()}, Lock: lockFn}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.EnqueuePrompt(ctx, "task-after-decommission", ServiceThreadID("task-after-decommission"), "must not queue"); !errors.Is(err, ErrServiceWorkerAssignmentConflict) {
+		t.Fatalf("first-use admission after placement decommission error = %v", err)
+	}
 }
 
 func TestMigrationSourceInferenceIgnoresControlPlaneConstructibility(t *testing.T) {

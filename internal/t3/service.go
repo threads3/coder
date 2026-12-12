@@ -1853,6 +1853,26 @@ func (s *Service) EnqueuePrompt(ctx context.Context, agentName, thread, prompt s
 		case assignmentErr != nil && !errors.Is(assignmentErr, serve.ErrWorkerAssignmentNotFound):
 			return "", fmt.Errorf("read worker assignment before prompt admission: %w", assignmentErr)
 		}
+		// Decommission tombstones live outside the framework assignment table
+		// because they retire an entire execution-domain token rather than one
+		// task. Close the first-use/local-admission edge here as well: otherwise
+		// a control-plane-only process that still scans a checkout could create
+		// new routing authority for a placement whose workers correctly refuse
+		// to start. Existing assignments for another placement remain unaffected.
+		retired, retiredErr := s.store.ServicePlacementDecommissioned(ctx, s.store.placementKey)
+		if retiredErr != nil {
+			return "", fmt.Errorf("inspect local placement decommission before prompt admission: %w", retiredErr)
+		}
+		if retired {
+			s.bindingsMu.RLock()
+			_, locallyConstructible := s.bindings[agentName]
+			s.bindingsMu.RUnlock()
+			assignedToRetiredLocal := assignmentErr == nil && assignment.Placement == s.store.placementKey
+			firstUseLocal := errors.Is(assignmentErr, serve.ErrWorkerAssignmentNotFound) && locallyConstructible
+			if assignedToRetiredLocal || firstUseLocal {
+				return "", fmt.Errorf("%w: placement %s is decommissioned", ErrServiceWorkerAssignmentConflict, s.store.placementKey)
+			}
+		}
 	}
 	return s.server.EnqueueRunAs(ctx, serviceTenant, serviceUser, agentName, thread, deep.UserMessages(deep.UserText(prompt)))
 }
