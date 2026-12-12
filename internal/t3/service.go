@@ -1782,6 +1782,22 @@ func (s *Service) EnqueuePrompt(ctx context.Context, agentName, thread, prompt s
 	if err := s.CheckStoreConfigCurrent(); err != nil {
 		return "", err
 	}
+	if assignments, err := s.workerAssignments(); err == nil {
+		assignment, assignmentErr := assignments.WorkerAssignment(ctx, agentName)
+		switch {
+		case assignmentErr == nil && assignment.State == serve.SQLWorkerAssignmentRevoked:
+			// Framework assignment validation is intentionally remote-entry scoped:
+			// ordinary local factories predate the lifecycle table and must keep
+			// working without first-use assignment rows. Product revision/intake
+			// admission nevertheless crosses this explicit boundary, so a durable
+			// tombstone must close it even while the local factory remains available
+			// for already queued drain. Active/missing rows do not constrain local
+			// execution; local construction still wins same-name discovery conflicts.
+			return "", fmt.Errorf("%w: %s remains retired", ErrServiceWorkerAssignmentRevoked, agentName)
+		case assignmentErr != nil && !errors.Is(assignmentErr, serve.ErrWorkerAssignmentNotFound):
+			return "", fmt.Errorf("read worker assignment before prompt admission: %w", assignmentErr)
+		}
+	}
 	return s.server.EnqueueRunAs(ctx, serviceTenant, serviceUser, agentName, thread, deep.UserMessages(deep.UserText(prompt)))
 }
 

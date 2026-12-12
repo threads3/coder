@@ -665,7 +665,11 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 	}
 	runID, err := c.service.EnqueuePrompt(r.Context(), id, thread, revisionPrompt(prompt))
 	if err != nil {
-		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("queue revision run: %w", err))
+		if errors.Is(err, t3.ErrServiceWorkerAssignmentRevoked) {
+			writeServiceError(w, http.StatusConflict, err)
+		} else {
+			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("queue revision run: %w", err))
+		}
 		return
 	}
 	writeServiceJSON(w, http.StatusAccepted, serviceReviseResponse{TaskID: id, Thread: thread, RunID: runID, Status: "queued"})

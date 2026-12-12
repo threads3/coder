@@ -2017,3 +2017,34 @@ func TestServiceRemoteWorkspaceMigrationRequiresThreadWorkspacePath(t *testing.T
 		t.Fatalf("matching-workdir migration %+v", migrated)
 	}
 }
+
+func TestServiceEnqueuePromptRejectsRevokedLocalAssignment(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "local-retired-revision-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	lock := func(context.Context) (func() error, error) {
+		return func() error { return nil }, nil
+	}
+	if err := service.RegisterWorkspace(ServiceWorkspace{
+		Name:   "task-retired-local",
+		Config: Config{Workdir: t.TempDir()},
+		Lock:   lock,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RevokeServiceWorkerAssignment(t.Context(), "task-retired-local"); err != nil {
+		t.Fatal(err)
+	}
+	// The local factory intentionally remains registered for already admitted
+	// drain, but new product input must observe the tombstone before queueing.
+	if _, err := service.EnqueuePrompt(t.Context(), "task-retired-local", ServiceThreadID("task-retired-local"), "must not queue"); !errors.Is(err, ErrServiceWorkerAssignmentRevoked) {
+		t.Fatalf("revoked local revision admission error %v", err)
+	}
+}

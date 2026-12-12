@@ -2439,3 +2439,60 @@ func TestServiceControlAssignmentLifecycleEndpoints(t *testing.T) {
 		t.Fatalf("offline retired detail lost routing metadata %+v", detail)
 	}
 }
+
+func TestServiceControlReviseRejectsRevokedLocalAssignment(t *testing.T) {
+	state := t.TempDir()
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "control-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	const taskID = "task-localretired"
+	thread := t3.ServiceThreadID(taskID)
+	repo := initWorkerPoolRepo(t)
+	workdir := repo
+	record := workspace.Workspace{
+		ID:             taskID,
+		Repository:     repo,
+		Path:           workdir,
+		Base:           gitTest(t, repo, "rev-parse", "HEAD"),
+		InPlace:        true,
+		Thread:         thread,
+		SessionBackend: workspace.SessionBackendSharedSQL,
+	}
+	if err := os.MkdirAll(filepath.Join(state, "tasks", taskID), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := record.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := store.Threads.Create(t.Context(), log.Header{ID: thread, Meta: map[string]string{
+		"agent": taskID, "thread": thread, "workdir": workdir,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lock := func(context.Context) (func() error, error) {
+		return func() error { return nil }, nil
+	}
+	if err := service.RegisterWorkspace(t3.ServiceWorkspace{Name: taskID, Config: t3.Config{Workdir: workdir}, Lock: lock}); err != nil {
+		t.Fatal(err)
+	}
+	control := serviceControl{state: state, service: service}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+	if _, err := service.RevokeServiceWorkerAssignment(t.Context(), taskID); err != nil {
+		t.Fatal(err)
+	}
+	code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/"+taskID+"/revise", "control-token", map[string]string{"prompt": "must not queue"})
+	if code != http.StatusConflict {
+		t.Fatalf("revise after local retirement %d: %s", code, body)
+	}
+}
