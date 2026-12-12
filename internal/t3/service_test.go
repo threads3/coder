@@ -2154,3 +2154,65 @@ func TestServiceRegistrationAfterScanRemainsHeartbeatVisible(t *testing.T) {
 	}
 	t.Fatalf("post-scan intake missing from heartbeat %+v", heartbeat.Agents)
 }
+
+// TestAuthoritativeRoutingThreadRejectsForkEvidenceConflict reproduces the
+// multi-worker cutover race in which the importing worker has already learned
+// the fork while another worker at the same placement still publishes its
+// cached pre-import workspace metadata. Heartbeat recency is not metadata
+// freshness, so choosing the newest row can route input into the obsolete fork.
+func TestAuthoritativeRoutingThreadRejectsForkEvidenceConflict(t *testing.T) {
+	state := t.TempDir()
+	store, err := OpenServiceStore(ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "routing-conflict-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	ctx := t.Context()
+	const agent = "task-fork-routing-conflict"
+	const placement = "coder-exec-fork-target"
+	thread := ServiceThreadID(agent)
+	assignments, err := service.workerAssignments()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assignments.EnsureWorkerAssignment(ctx, agent, placement); err != nil {
+		t.Fatal(err)
+	}
+	queue := store.Queue.(interface {
+		HeartbeatWorker(context.Context, string, serve.SQLWorkerHeartbeat) error
+	})
+	heartbeat := func(worker string, metadata map[string]string) {
+		t.Helper()
+		raw, err := json.Marshal(metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := queue.HeartbeatWorker(ctx, worker, serve.SQLWorkerHeartbeat{
+			Placements: []string{placement},
+			Agents:     []serve.SQLWorkerAgent{{Name: agent, Placement: placement, Metadata: raw}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heartbeat("worker-imported", map[string]string{
+		ServiceWorkspaceMetadataThread:       thread,
+		ServiceWorkspaceMetadataActiveThread: thread + "-fork",
+	})
+	// Make the stale cached scan strictly newer than the correct importing scan;
+	// heartbeat write time must not be confused with workspace-file scan time.
+	time.Sleep(25 * time.Millisecond)
+	heartbeat("worker-cached", map[string]string{
+		ServiceWorkspaceMetadataThread: thread,
+	})
+	got, remoteAuthority, err := service.AssignedRemoteWorkspaceRoutingThread(ctx, agent)
+	if !remoteAuthority {
+		t.Fatal("remote assignment did not engage routing authority")
+	}
+	if err == nil {
+		t.Fatalf("conflicting target heartbeats selected routing thread %q instead of failing closed", got)
+	}
+}

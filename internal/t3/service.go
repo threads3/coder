@@ -1972,9 +1972,7 @@ func (s *Service) AssignedRemoteWorkspaceRoutingThread(ctx context.Context, agen
 	if err != nil {
 		return "", true, fmt.Errorf("list worker directory for authoritative routing thread: %w", err)
 	}
-	var newest time.Time
-	metadata := map[string]string{}
-	found := false
+	routingThreads := map[string]bool{}
 	for _, worker := range entries {
 		for _, capability := range worker.Agents {
 			if capability.Name != agent || capability.Placement != assignment.Placement {
@@ -1993,19 +1991,26 @@ func (s *Service) AssignedRemoteWorkspaceRoutingThread(ctx context.Context, agen
 			if candidate[ServiceWorkspaceMetadataThread] != ServiceThreadID(agent) {
 				continue
 			}
-			if !found || worker.HeartbeatAt.After(newest) {
-				found = true
-				newest = worker.HeartbeatAt
-				metadata = candidate
+			thread := ServiceWorkspaceRoutingThread(candidate)
+			if thread != "" {
+				routingThreads[thread] = true
 			}
 		}
 	}
-	if !found {
+	if len(routingThreads) == 0 {
 		return "", true, fmt.Errorf("%w: authoritative target has no usable heartbeat for %s", ErrServiceWorkerAssignmentTargetNotAdvertised, agent)
 	}
-	thread := ServiceWorkspaceRoutingThread(metadata)
-	if thread == "" {
-		return "", true, fmt.Errorf("%w: authoritative target heartbeat does not carry a service thread for %s", ErrServiceWorkerAssignmentTargetNotAdvertised, agent)
+	if len(routingThreads) != 1 {
+		// Heartbeat timestamps describe when a worker process wrote its cache, not
+		// when that worker scanned workspace.json. During fork/import cutover one
+		// worker can therefore publish newer but older-content metadata. Choosing
+		// the newest row would be an unsafe guess; operators can rescan or stop the
+		// stale worker, after which the target evidence becomes unambiguous again.
+		return "", true, fmt.Errorf("%w: authoritative target workers disagree about the active thread for %s", ErrServiceWorkerAssignmentTargetNotAdvertised, agent)
+	}
+	thread := ""
+	for candidate := range routingThreads {
+		thread = candidate
 	}
 	return thread, true, nil
 }
