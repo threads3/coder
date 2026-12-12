@@ -312,7 +312,6 @@ func RepositoryHead(ctx context.Context, path string) (string, error) {
 }
 
 // RemoveWorktreeRegistration removes one exact registered worktree when its
-// RemoveWorktreeRegistration removes one exact registered worktree when its
 // parent lifecycle has already proved the checkout is disposable. Provisioning
 // needs this before deleting an unpublished partial task: RemoveAll alone
 // leaves Git's registration behind, and a later retry then cannot recreate the

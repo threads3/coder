@@ -462,3 +462,52 @@ func TestRemoteProvisionRetryRefreshesEmptyClone(t *testing.T) {
 		t.Fatalf("retried empty clone provision = %+v", completed)
 	}
 }
+
+// TestRemoteProvisionRecoveryPreservesInitialCheckpoint reproduces the crash
+// window after first-input admission but before the provisioning row reached
+// completed. The first run may already have edited the worktree. Recovery must
+// treat workspace.json as the immutable launch record in that case; recapturing
+// a “starting” checkpoint from the modified checkout would make default undo
+// preserve edits that happened after admission.
+func TestRemoteProvisionRecoveryPreservesInitialCheckpoint(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	ctx := context.Background()
+	root := t.TempDir()
+	repo := provisionTestRepo(t, root, "checkpoint-recovery-repo")
+	control, target, targetPlacement, targetState := provisionTestServices(t, root)
+	taskID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	provision, err := control.StartRemoteServiceProvision(ctx, taskID, targetPlacement, provisionTestSpec(t3.ServiceProvisionSourcePath, repo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := processServiceProvisions(ctx, targetState, target, ""); err != nil {
+		t.Fatal(err)
+	}
+	before, err := workspace.Open(ctx, targetState, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Checkpoint == "" {
+		t.Fatal("initial provision missing checkpoint")
+	}
+	if err := os.WriteFile(filepath.Join(before.Path, "sample.txt"), []byte("edited after admission\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runID, _, err := executeServiceProvision(ctx, targetState, target, "", provision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runID == "" {
+		t.Fatal("recovery did not reach queue admission")
+	}
+	after, err := workspace.Open(ctx, targetState, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Checkpoint != before.Checkpoint {
+		t.Fatalf("recovery checkpoint = %q, want original %q", after.Checkpoint, before.Checkpoint)
+	}
+}

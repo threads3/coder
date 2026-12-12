@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -256,26 +258,45 @@ func executeServiceProvision(ctx context.Context, state string, service *t3.Serv
 		SandboxReadRoots: append([]string(nil), spec.SandboxReadRoots...),
 		Policy:           append([]byte(nil), spec.Policy...),
 	}
-	checkpointErr := launch.apply(ctx, &taskWorkspace)
-	if checkpointErr != nil {
-		warning = checkpointErr.Error()
-	}
-	taskWorkspace.SessionBackend = workspace.SessionBackendSharedSQL
-	storeCfg, err := t3.LoadServiceStoreConfig(state)
-	if err != nil {
-		return "", "", fmt.Errorf("load target service store config: %w", err)
-	}
-	taskWorkspace.SessionStoreBackend = storeCfg.Backend
-	taskWorkspace.SessionStoreEndpoint, err = t3.ServiceStoreEndpoint(storeCfg)
-	if err != nil {
-		return "", "", fmt.Errorf("parse target service store endpoint: %w", err)
-	}
-	taskWorkspace.IssueURL = spec.IssueURL
-	taskWorkspace.IssueRepository = spec.IssueRepository
-	taskWorkspace.IssueNumber = spec.IssueNumber
-	taskWorkspace.IssueTitle = spec.IssueTitle
-	if err := taskWorkspace.Save(state); err != nil {
-		return "", "", fmt.Errorf("save provisioned task record: %w", err)
+	// PrepareWithID publishes workspace.json before launch.apply has run, so
+	// the file alone cannot distinguish "crash before launch capture" from
+	// "fully admitted provisioning record". Model and approval mode are required
+	// launch fields and are written only by the atomic post-launch Save: neither
+	// means pre-launch recovery may still apply them; both means the initial
+	// checkpoint is already frozen evidence and must never be recaptured after
+	// the first queue admission. A lone field is impossible through the atomic
+	// write path and therefore indicates tampered or corrupt evidence.
+	hasModel := taskWorkspace.Model != ""
+	hasApprovalMode := taskWorkspace.ApprovalMode != ""
+	switch {
+	case hasModel && hasApprovalMode:
+		if err := validateProvisionedLaunchRecord(taskWorkspace, launch, spec); err != nil {
+			return "", "", err
+		}
+	case hasModel || hasApprovalMode:
+		return "", "", errors.New("existing task record has incomplete launch evidence")
+	default:
+		checkpointErr := launch.apply(ctx, &taskWorkspace)
+		if checkpointErr != nil {
+			warning = checkpointErr.Error()
+		}
+		taskWorkspace.SessionBackend = workspace.SessionBackendSharedSQL
+		storeCfg, err := t3.LoadServiceStoreConfig(state)
+		if err != nil {
+			return "", "", fmt.Errorf("load target service store config: %w", err)
+		}
+		taskWorkspace.SessionStoreBackend = storeCfg.Backend
+		taskWorkspace.SessionStoreEndpoint, err = t3.ServiceStoreEndpoint(storeCfg)
+		if err != nil {
+			return "", "", fmt.Errorf("parse target service store endpoint: %w", err)
+		}
+		taskWorkspace.IssueURL = spec.IssueURL
+		taskWorkspace.IssueRepository = spec.IssueRepository
+		taskWorkspace.IssueNumber = spec.IssueNumber
+		taskWorkspace.IssueTitle = spec.IssueTitle
+		if err := taskWorkspace.Save(state); err != nil {
+			return "", "", fmt.Errorf("save provisioned task record: %w", err)
+		}
 	}
 
 	exported, err := serviceWorkspaceFor(ctx, state, provision.Task)
@@ -299,6 +320,31 @@ func executeServiceProvision(ctx context.Context, state string, service *t3.Serv
 	return runID, warning, nil
 }
 
+// validateProvisionedLaunchRecord proves that an already published workspace
+// record belongs to this exact provisioning specification before recovery
+// reuses it. Thread is deliberately absent because operator forking may advance
+// that mutable active-thread pointer after admission; all compared fields are
+// immutable launch evidence. Most importantly the checkpoint is not recomputed
+// here: once queue admission may have happened, user or model edits can already
+// exist, and replacing the original pre-run checkpoint would make ordinary undo
+// preserve work it is supposed to remove.
+func validateProvisionedLaunchRecord(w workspace.Workspace, launch taskLaunchSettings, spec t3.ServiceProvisionSpec) error {
+	if w.Model != launch.Model || w.ApprovalMode != launch.ApprovalMode ||
+		w.BudgetMaxTurns != launch.Budget.MaxTurns || w.BudgetMaxInputTokens != launch.Budget.MaxInputTokens ||
+		w.BudgetMaxOutputTokens != launch.Budget.MaxOutputTokens || w.BudgetMaxDuration != launch.Budget.MaxDuration ||
+		w.BudgetMaxCostUSD != launch.Budget.MaxCostUSD ||
+		!slices.Equal(w.FallbackModels, launch.FallbackModels) ||
+		w.SandboxNetwork != launch.SandboxNetwork || !slices.Equal(w.SandboxReadRoots, launch.SandboxReadRoots) ||
+		!bytes.Equal(w.Policy, launch.Policy) ||
+		w.SessionBackend != workspace.SessionBackendSharedSQL ||
+		w.IssueURL != spec.IssueURL || w.IssueRepository != spec.IssueRepository ||
+		w.IssueNumber != spec.IssueNumber || w.IssueTitle != spec.IssueTitle {
+		return fmt.Errorf("existing task record does not match provisioned launch specification")
+	}
+	return nil
+}
+
+// executeServiceProvisionWithRenewal keeps the SQL claim alive while clone or
 // executeServiceProvisionWithRenewal keeps the SQL claim alive while clone or
 // worktree creation is in progress. Losing renewal ownership cancels local work
 // before completion: continuing after another worker owns the row could turn a
