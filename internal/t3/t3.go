@@ -182,6 +182,12 @@ const (
 	Cancelled     Status = "cancelled"
 )
 
+// SemanticReviewSubagent is the stable task type the product workflow uses
+// for its final read-only semantic patch review. Eval evidence keys off this
+// name, so keeping it in the adapter prevents the prompt registration and the
+// benchmark measurement from drifting apart.
+const SemanticReviewSubagent = "semantic_review"
+
 // ToolCall is one committed tool invocation reconstructed from the durable
 // conversation. Input and output remain available because evaluation evidence
 // often depends on details that are not present in the compact JSONL events,
@@ -386,18 +392,31 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 		// broad repository reading should be isolated from the editing agent's
 		// shell/write capabilities. The framework enforces ReadOnly as a hard
 		// boundary; the prompt below only shapes how the child reports evidence.
-		deep.WithSubAgents(deep.SubAgent{
-			Name:         "explore",
-			Description:  "Read-only workspace exploration and evidence gathering",
-			SystemPrompt: explorationPrompt,
-			// An explicitly empty tool list is intentional: nil would inherit
-			// the parent's shell/process/web tools before ReadOnly filtered them.
-			// Workspace exploration should expose only the read-only filesystem
-			// tools plus deep's internal planning/context tools, not merely rely
-			// on policy denials after a broad parent tool set was inherited.
-			Tools:    []tool.Tool{},
-			ReadOnly: true,
-		}),
+		deep.WithSubAgents(
+			deep.SubAgent{
+				Name:         "explore",
+				Description:  "Read-only workspace exploration and evidence gathering",
+				SystemPrompt: explorationPrompt,
+				// An explicitly empty tool list is intentional: nil would inherit
+				// the parent's shell/process/web tools before ReadOnly filtered them.
+				// Workspace exploration should expose only the read-only filesystem
+				// tools plus deep's internal planning/context tools, not merely rely
+				// on policy denials after a broad parent tool set was inherited.
+				Tools:    []tool.Tool{},
+				ReadOnly: true,
+			},
+			deep.SubAgent{
+				Name:         SemanticReviewSubagent,
+				Description:  "Read-only final patch review for API contracts and semantic edge cases",
+				SystemPrompt: semanticReviewPrompt,
+				// The reviewer gets the same intentionally narrow read-only surface as
+				// exploration. It must inspect repository evidence, not execute the
+				// patch or become a second editing agent; execution remains serialized
+				// in the parent where shell evidence can be attributed and audited.
+				Tools:    []tool.Tool{},
+				ReadOnly: true,
+			},
+		),
 	}
 	rules := []policy.Rule{
 		{Tool: "web_fetch", Decision: policy.DecisionDeny},

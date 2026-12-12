@@ -31,6 +31,10 @@ coder --issue https://github.com/owner/repo/issues/123 --output jsonl
 
 同一运行或恢复结束时还会原子写入 `evidence.json`，JSONL 的 `run.finished` 事件带 `evidence_file`。它复用评测的严格识别器，根据 committed shell 工具轨迹记录 `attempted_commands`、`failed_commands`、`successful_commands`、测试通过 `claims` 和 `false_claims`；助手自述永远不是证据，明确命名 runner 的通过声明必须由同一 runner 的真实通过支持。证据会跨审批/取消后的恢复合并，历史虚假声明不会因后来测试通过而抹掉。审批中的测试命令通过 `pending_commands` 的 `(subtask_id, tool-call ID)` 映射和恢复后的结果配对；这只是关联状态，不是额外执行证据。Go 空 `-run` 过滤的零退出输出不会单独算作成功；`go test -json` 需要 per-test pass 事件。artifact 只保存规范化命令和声明，不保存完整输出；v0 也不会把原始命令上传到 PR 正文。设计边界见 [docs/m4-issue-evidence-v0.md](docs/m4-issue-evidence-v0.md)。
 
+### 语义补丁审查
+
+行为性代码补丁在首轮验证后、最终回答前会委托一次只读 `semantic_review` 子智能体。它根据用户目标、候选 diff 和已观察验证结果检查 API 契约、边界输入和框架生命周期语义；不能写文件、执行 shell、访问网络或递归委派。reviewer 的报告保留在 durable transcript 中，用严格 JSON 表达 findings；它是审查信号，不替代真实测试或人工 review。文档型或非行为性变更可跳过该额外步骤。设计边界见 [docs/m3-semantic-review-loop-v0.md](docs/m3-semantic-review-loop-v0.md)。
+
 ### 管理任务
 
 ```sh

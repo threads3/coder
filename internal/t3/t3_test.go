@@ -160,61 +160,24 @@ func TestExploreSubAgentIsRegisteredReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	systemText := func(req modelRequest) string {
-		var all strings.Builder
-		for _, message := range req.Messages {
-			if message.Role != "system" {
-				continue
-			}
-			var text string
-			if err := json.Unmarshal(message.Content, &text); err == nil {
-				all.WriteString(text)
-			}
-		}
-		return all.String()
-	}
-	toolText := func(req modelRequest) string {
-		var all strings.Builder
-		for _, message := range req.Messages {
-			if message.Role != "tool" {
-				continue
-			}
-			var text string
-			if err := json.Unmarshal(message.Content, &text); err == nil {
-				all.WriteString(text)
-			} else {
-				all.Write(message.Content)
-			}
-			all.WriteByte('\n')
-		}
-		return all.String()
-	}
-	toolNames := func(req modelRequest) map[string]bool {
-		names := map[string]bool{}
-		for _, decl := range req.Tools {
-			names[decl.Function.Name] = true
-		}
-		return names
-	}
-
 	var requests atomic.Int32
 	var sawParentGuidance, sawChildPrompt, sawFileEvidence atomic.Bool
 	var childTools atomic.Value
 	s := interactiveFixtureAt(t, workdir, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
 		switch requests.Add(1) {
 		case 1:
-			sawParentGuidance.Store(strings.Contains(systemText(req), "read-only explore sub-agent"))
+			sawParentGuidance.Store(strings.Contains(requestSystemText(req), "read-only explore sub-agent"))
 			sseTool(w, "delegate-explore", "task", `{"description":"Inspect notes.txt","subagent_type":"explore"}`)
 		case 2:
-			sawChildPrompt.Store(strings.Contains(systemText(req), "read-only exploration sub-agent"))
-			childTools.Store(toolNames(req))
+			sawChildPrompt.Store(strings.Contains(requestSystemText(req), "read-only exploration sub-agent"))
+			childTools.Store(requestToolNames(req))
 			sseTool(w, "explore-read", "read_file", `{"path":"notes.txt"}`)
 		case 3:
-			sawFileEvidence.Store(strings.Contains(toolText(req), "explore evidence"))
+			sawFileEvidence.Store(strings.Contains(requestToolText(req), "explore evidence"))
 			sseReply(w, map[string]any{"content": "report: notes contain explore evidence"}, "stop")
 		case 4:
-			if !strings.Contains(toolText(req), "report: notes contain explore evidence") {
-				t.Errorf("parent did not receive the exploration report: %q", toolText(req))
+			if !strings.Contains(requestToolText(req), "report: notes contain explore evidence") {
+				t.Errorf("parent did not receive the exploration report: %q", requestToolText(req))
 			}
 			sseReply(w, map[string]any{"content": "Exploration complete."}, "stop")
 		default:
@@ -242,6 +205,77 @@ func TestExploreSubAgentIsRegisteredReadOnly(t *testing.T) {
 		if names[unwanted] {
 			t.Errorf("explore exposes unsafe or out-of-scope tool %s in %v", unwanted, names)
 		}
+	}
+}
+
+func TestSemanticReviewSubAgentIsRegisteredReadOnly(t *testing.T) {
+	workdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workdir, "contract.txt"), []byte("id_for_label returns None when no ID is available\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reportJSON := `{"verdict":"concerns","summary":"candidate may violate the documented sentinel","findings":[{"severity":"blocker","category":"api_contract","evidence":"contract.txt documents None as the no-ID sentinel","recommendation":"return None and verify the exact sentinel","confidence":"high"}]}`
+
+	var requests atomic.Int32
+	var sawParentGuidance, sawChildPrompt, sawFileEvidence atomic.Bool
+	var childTools atomic.Value
+	s := interactiveFixtureAt(t, workdir, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		switch requests.Add(1) {
+		case 1:
+			system := requestSystemText(req)
+			sawParentGuidance.Store(strings.Contains(system, "semantic_review") && strings.Contains(system, "exactly one self-contained review"))
+			sseTool(w, "delegate-review", "task", `{"description":"Goal: implement the documented no-ID sentinel. Diff: return empty string from id_for_label. Verification: focused rendering test passed. Uncertainty: exact sentinel semantics.","subagent_type":"semantic_review"}`)
+		case 2:
+			system := requestSystemText(req)
+			sawChildPrompt.Store(strings.Contains(system, "read-only semantic patch reviewer") && strings.Contains(system, "exactly one JSON object"))
+			childTools.Store(requestToolNames(req))
+			sseTool(w, "review-read", "read_file", `{"path":"contract.txt"}`)
+		case 3:
+			sawFileEvidence.Store(strings.Contains(requestToolText(req), "returns None"))
+			sseReply(w, map[string]any{"content": reportJSON}, "stop")
+		case 4:
+			if !strings.Contains(requestToolText(req), `"verdict":"concerns"`) {
+				t.Errorf("parent did not receive the semantic review report: %q", requestToolText(req))
+			}
+			sseReply(w, map[string]any{"content": "Review finding resolved."}, "stop")
+		default:
+			t.Error("unexpected extra model request")
+			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
+		}
+	})
+	result, err := s.Run(t.Context(), "semantic-review-fixture", "Review the behavioral patch", func(Event) error { return nil })
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if requests.Load() != 4 || !sawParentGuidance.Load() || !sawChildPrompt.Load() || !sawFileEvidence.Load() {
+		t.Fatalf("requests=%d parentGuidance=%v childPrompt=%v evidence=%v", requests.Load(), sawParentGuidance.Load(), sawChildPrompt.Load(), sawFileEvidence.Load())
+	}
+	names, ok := childTools.Load().(map[string]bool)
+	if !ok {
+		t.Fatal("semantic review request did not expose its tool set")
+	}
+	for _, want := range []string{"read_file", "list_dir", "glob", "grep"} {
+		if !names[want] {
+			t.Errorf("semantic_review missing read-only tool %s in %v", want, names)
+		}
+	}
+	for _, unwanted := range []string{"write_file", "edit_file", "delete", "apply_patch", "bash", "bash_output", "kill_process", "task", "web_fetch", "web_search"} {
+		if names[unwanted] {
+			t.Errorf("semantic_review exposes unsafe or out-of-scope tool %s in %v", unwanted, names)
+		}
+	}
+
+	// The benchmark analyzer consumes committed parent task calls rather than
+	// streaming lifecycle events. This assertion pins that substrate: the parent
+	// call carries both the semantic_review input type and the child's strict
+	// JSON report as ordinary durable tool evidence.
+	var reviewCall *ToolCall
+	for i := range result.ToolCalls {
+		if result.ToolCalls[i].Name == "task" && strings.Contains(string(result.ToolCalls[i].Input), `"subagent_type":"semantic_review"`) {
+			reviewCall = &result.ToolCalls[i]
+		}
+	}
+	if reviewCall == nil || !strings.Contains(reviewCall.OutputText, `"verdict":"concerns"`) {
+		t.Fatalf("committed semantic review call %+v", result.ToolCalls)
 	}
 }
 
@@ -670,22 +704,6 @@ func TestBackgroundProcessLifecycle(t *testing.T) {
 		t.Skip("exec sandbox unavailable")
 	}
 	procPattern := regexp.MustCompile(`proc_[0-9a-f]{32}`)
-	toolText := func(req modelRequest) string {
-		var all strings.Builder
-		for _, message := range req.Messages {
-			if message.Role != "tool" {
-				continue
-			}
-			var text string
-			if err := json.Unmarshal(message.Content, &text); err == nil {
-				all.WriteString(text)
-			} else {
-				all.Write(message.Content)
-			}
-			all.WriteByte('\n')
-		}
-		return all.String()
-	}
 	toolArgs := func(v map[string]any) string {
 		data, err := json.Marshal(v)
 		if err != nil {
@@ -703,15 +721,15 @@ func TestBackgroundProcessLifecycle(t *testing.T) {
 				"command": "printf 'ready\\n'; sleep 30", "run_in_background": true,
 			}))
 		case 2:
-			procID := procPattern.FindString(toolText(req))
+			procID := procPattern.FindString(requestToolText(req))
 			if procID == "" {
-				t.Errorf("background start result had no process id: %q", toolText(req))
+				t.Errorf("background start result had no process id: %q", requestToolText(req))
 				sseReply(w, map[string]any{"content": "missing process"}, "stop")
 				return
 			}
 			sseTool(w, "bash-output", "bash_output", toolArgs(map[string]any{"process_id": procID}))
 		case 3:
-			text := toolText(req)
+			text := requestToolText(req)
 			sawOutput.Store(strings.Contains(text, "ready") && strings.Contains(text, "status=running"))
 			if !sawOutput.Load() {
 				t.Errorf("bash_output did not observe running process output: %q", text)
@@ -724,7 +742,7 @@ func TestBackgroundProcessLifecycle(t *testing.T) {
 			}
 			sseTool(w, "bash-kill", "kill_process", toolArgs(map[string]any{"process_id": procID}))
 		case 4:
-			text := toolText(req)
+			text := requestToolText(req)
 			sawKill.Store(strings.Contains(text, ": killed"))
 			if !sawKill.Load() {
 				t.Errorf("kill_process did not report killed: %q", text)
