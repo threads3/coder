@@ -62,6 +62,9 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 	}
 	migrationTestGit(t, sourceRepo, "add", "sample.txt")
 	migrationTestGit(t, sourceRepo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	baseTree := migrationTestGit(t, sourceRepo, "rev-parse", "HEAD^{tree}")
+	publishedCommit := migrationTestGit(t, sourceRepo, "commit-tree", baseTree, "-p", "HEAD", "-m", "reviewed publication")
+	pendingCommit := migrationTestGit(t, sourceRepo, "commit-tree", baseTree, "-p", publishedCommit, "-m", "interrupted publication update")
 
 	sourceState := filepath.Join(root, "source-state")
 	targetState := filepath.Join(root, "target-state")
@@ -76,7 +79,10 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 	sourceWorkspace.ApprovalMode = "auto"
 	sourceWorkspace.Checkpoint = "aaaaaaaaaaaaaaaaaaaaaaaa"
 	sourceWorkspace.PublishedURL = "https://example.invalid/review"
-	sourceWorkspace.PublishedCommit = "0123456789abcdef0123456789abcdef01234567"
+	sourceWorkspace.PublishedBranch = "coder/publication/test"
+	sourceWorkspace.PublishedCommit = publishedCommit
+	sourceWorkspace.PublishPendingCommits = []string{pendingCommit}
+	sourceWorkspace.PublishUpdatedAt = time.Unix(1730000100, 0).UTC()
 	sourceWorkspace.PublishedAt = time.Unix(1730000000, 0).UTC()
 	if err := sourceWorkspace.Save(sourceState); err != nil {
 		t.Fatal(err)
@@ -103,8 +109,11 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 	targetWorkspace.Thread = sourceWorkspace.Thread + "-stale"
 	targetWorkspace.ApprovalMode = "plan"
 	targetWorkspace.PublishedURL = ""
+	targetWorkspace.PublishedBranch = ""
 	targetWorkspace.PublishedCommit = ""
+	targetWorkspace.PublishPendingCommits = []string{"stale"}
 	targetWorkspace.PublishedAt = time.Time{}
+	targetWorkspace.PublishUpdatedAt = time.Time{}
 	if err := os.MkdirAll(filepath.Join(targetState, "tasks", targetWorkspace.ID), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -374,10 +383,14 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 		t.Fatalf("target workspace checkpoint=%q, want migrated checkpoint %q", reopened.Checkpoint, migration.CheckpointID)
 	}
 	if reopened.Thread != sourceWorkspace.Thread || reopened.ApprovalMode != sourceWorkspace.ApprovalMode ||
-		reopened.PublishedURL != sourceWorkspace.PublishedURL || reopened.PublishedCommit != sourceWorkspace.PublishedCommit ||
-		!reopened.PublishedAt.Equal(sourceWorkspace.PublishedAt) {
+		reopened.PublishedURL != sourceWorkspace.PublishedURL || reopened.PublishedBranch != sourceWorkspace.PublishedBranch ||
+		reopened.PublishedCommit != sourceWorkspace.PublishedCommit || len(reopened.PublishPendingCommits) != 1 ||
+		reopened.PublishPendingCommits[0] != pendingCommit || !reopened.PublishedAt.Equal(sourceWorkspace.PublishedAt) ||
+		!reopened.PublishUpdatedAt.Equal(sourceWorkspace.PublishUpdatedAt) {
 		t.Fatalf("migration did not transport mutable session/publication state: %+v", reopened)
 	}
+	migrationTestGit(t, targetPath, "cat-file", "-e", publishedCommit+"^{commit}")
+	migrationTestGit(t, targetPath, "cat-file", "-e", pendingCommit+"^{commit}")
 }
 
 func TestInspectServiceMigrationPackageRejectsUnsafeAndUnknownEntries(t *testing.T) {

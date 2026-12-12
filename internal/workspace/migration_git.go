@@ -7,10 +7,12 @@ import (
 	"strings"
 )
 
-// CreateMigrationBundle writes a Git bundle containing exactly refs. When
-// baseCommit is non-empty it is added as a negative prerequisite so transport
-// does not copy the repository objects already implied by the workspace's
-// recorded base. The command is fixed-argv and offline: bundle transport is a
+// CreateMigrationBundle writes a Git bundle containing exactly the requested
+// positive revisions. Refs remain fetchable transport anchors, while additional
+// commit IDs make unreferenced publication-recovery objects reachable in the
+// bundle. When baseCommit is non-empty it is added as a negative prerequisite
+// so transport does not copy repository objects already implied by the
+// workspace's recorded base. The command is fixed-argv and offline: bundle transport is a
 // local Git object operation, never repository-configured hook execution or a
 // network fetch.
 func CreateMigrationBundle(ctx context.Context, dir, output, baseCommit string, refs []string) error {

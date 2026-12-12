@@ -111,6 +111,50 @@ func migrationPackageCheckpointIDs(ctx context.Context, state string, item works
 	return ids, nil
 }
 
+func validMigrationCommitID(commit string) bool {
+	if len(commit) != 40 && len(commit) != 64 {
+		return false
+	}
+	for _, r := range commit {
+		if r >= '0' && r <= '9' || r >= 'a' && r <= 'f' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// migrationPublicationCommitIDs returns the exact local commit objects that
+// make publication retry/outcome-unknown recovery meaningful. They are often
+// unreferenced after the temporary publish worktree is removed, so checkpoint
+// refs alone do not keep them reachable in a migration bundle.
+func migrationPublicationCommitIDs(item workspace.Workspace) ([]string, error) {
+	seen := map[string]bool{}
+	ids := []string{}
+	add := func(commit string) error {
+		if commit == "" {
+			return nil
+		}
+		if !validMigrationCommitID(commit) {
+			return fmt.Errorf("workspace publication commit %q is invalid", commit)
+		}
+		if !seen[commit] {
+			seen[commit] = true
+			ids = append(ids, commit)
+		}
+		return nil
+	}
+	if err := add(item.PublishedCommit); err != nil {
+		return nil, err
+	}
+	for _, commit := range item.PublishPendingCommits {
+		if err := add(commit); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
+}
+
 // buildServiceMigrationPackage serializes exactly the product-owned state that
 // makes one coder workspace resumable/reviewable at the target. It is not a
 // generic checkout copy: ordinary repository bytes are reconstructed by Git,
@@ -138,6 +182,11 @@ func buildServiceMigrationPackage(ctx context.Context, state string, item worksp
 			}
 		}
 	}
+	publicationCommitIDs, err := migrationPublicationCommitIDs(item)
+	if err != nil {
+		return nil, err
+	}
+	bundleRevisions := append(append([]string(nil), refs...), publicationCommitIDs...)
 	bundleFile, err := os.CreateTemp("", "coder-migration-*.bundle")
 	if err != nil {
 		return nil, err
@@ -154,7 +203,7 @@ func buildServiceMigrationPackage(ctx context.Context, state string, item worksp
 	if err := os.Remove(bundlePath); err != nil {
 		return nil, err
 	}
-	if err := workspace.CreateMigrationBundle(ctx, item.Path, bundlePath, item.Base, refs); err != nil {
+	if err := workspace.CreateMigrationBundle(ctx, item.Path, bundlePath, item.Base, bundleRevisions); err != nil {
 		return nil, err
 	}
 	bundle, err := os.ReadFile(bundlePath)
@@ -781,6 +830,15 @@ func importServiceMigration(ctx context.Context, state string, service *t3.Servi
 			return fmt.Errorf("migration package did not materialize %s: %w", ref, err)
 		}
 	}
+	publicationCommitIDs, err := migrationPublicationCommitIDs(packageWorkspace)
+	if err != nil {
+		return fmt.Errorf("validate transported publication metadata: %w", err)
+	}
+	for _, commit := range publicationCommitIDs {
+		if err := workspace.MigrationObjectExists(ctx, item.Path, commit+"^{commit}"); err != nil {
+			return fmt.Errorf("migration package did not materialize publication commit %s: %w", commit, err)
+		}
+	}
 	cfg, err := taskConfig(state, item)
 	if err != nil {
 		return fmt.Errorf("reconstruct migration target task config: %w", err)
@@ -844,8 +902,11 @@ func importServiceMigration(ctx context.Context, state string, service *t3.Servi
 	// the exact reviewed patch had already been published and could turn a
 	// subsequent publish retry into a duplicate remote operation.
 	item.PublishedURL = packageWorkspace.PublishedURL
+	item.PublishedBranch = packageWorkspace.PublishedBranch
 	item.PublishedCommit = packageWorkspace.PublishedCommit
 	item.PublishedAt = packageWorkspace.PublishedAt
+	item.PublishPendingCommits = append([]string(nil), packageWorkspace.PublishPendingCommits...)
+	item.PublishUpdatedAt = packageWorkspace.PublishUpdatedAt
 	if err := item.Save(state); err != nil {
 		return fmt.Errorf("record migrated checkpoint in target workspace: %w", err)
 	}
