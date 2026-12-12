@@ -285,6 +285,8 @@ func (c serviceControl) remoteWorkspace(ctx context.Context, id string) (t3.Serv
 			return remote, true, nil
 		}
 	}
+	assigned := false
+	assignmentPlacement := ""
 	if !c.service.RemoteWorkspaceRegistered(id) {
 		// Retirement removes admission but must not erase the last synchronized
 		// read-only routing metadata. The durable lifecycle row is enough to prove
@@ -292,17 +294,28 @@ func (c serviceControl) remoteWorkspace(ctx context.Context, id string) (t3.Serv
 		// snapshot here preserves transcript/run lookup and cancellation for work
 		// that was admitted before retirement without making the retired agent
 		// eligible for new input.
-		if _, err := c.service.WorkerAssignment(ctx, id); err != nil {
+		assignment, err := c.service.WorkerAssignment(ctx, id)
+		if err != nil {
 			if errors.Is(err, t3.ErrServiceWorkerAssignmentNotFound) || errors.Is(err, t3.ErrServiceWorkerAssignmentUnavailable) {
 				return t3.ServiceRemoteWorkspace{}, false, nil
 			}
 			return t3.ServiceRemoteWorkspace{}, false, err
 		}
+		assigned = true
+		assignmentPlacement = assignment.Placement
 	}
 	for _, remote := range c.service.LastRemoteWorkspaces() {
 		if remote.Name == id {
 			return remote, true, nil
 		}
+	}
+	if assigned {
+		// A control-plane restart has no cached heartbeat snapshot, but replication
+		// rows and the durable assignment are still shared SQL state. Return a
+		// deliberately sparse remote identity rather than fabricating checkout or
+		// thread metadata: read-only artifact review must survive worker downtime,
+		// while empty metadata keeps transcript/routing projections honest.
+		return t3.ServiceRemoteWorkspace{Name: id, Placement: assignmentPlacement}, true, nil
 	}
 	return t3.ServiceRemoteWorkspace{}, false, nil
 }

@@ -2527,3 +2527,35 @@ func TestServiceControlReviseRejectsRevokedLocalAssignment(t *testing.T) {
 		t.Fatalf("revise after local retirement %d: %s", code, body)
 	}
 }
+
+func TestServiceControlArtifactSurvivesControlPlaneRestartWithoutHeartbeat(t *testing.T) {
+	state := t.TempDir()
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const taskID = "task-offlineartifact"
+	if _, err := t3.RevokeStoreWorkerAssignment(t.Context(), store, taskID); err != nil {
+		t.Fatal(err)
+	}
+	replica := []byte("diff --git a/offline.txt b/offline.txt\n+offline\n")
+	if err := store.ReplaceServiceArtifacts(t.Context(), taskID, []t3.ServiceArtifactSnapshot{{Name: "patch.diff", Data: replica, Present: true}}); err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "control-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	control := serviceControl{state: state, service: service}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+
+	// A restarted control plane has no process-local heartbeat snapshot and the
+	// worker may be offline. The durable assignment plus the verified SQL replica
+	// are still enough for read-only artifact review.
+	code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+taskID+"/artifacts/patch.diff", "control-token", nil)
+	if code != http.StatusOK || !bytes.Equal(body, replica) {
+		t.Fatalf("offline replicated artifact %d: %s", code, body)
+	}
+}
