@@ -1319,15 +1319,30 @@ function appendQueuedOperatorMessages(box, inputKeys) {
     ? (state.provisions || []).find((provision) => provision.task === detail.task_id && provision.state === 'completed' && provision.spec && provision.spec.prompt)
     : null;
   if (openingProvision && !(inputKeys && inputKeys.has('coder-provision/' + detail.task_id))) {
-    const card = el('div', 'transcript-message user queued');
-    card.appendChild(el('div', 'transcript-role', 'you · opening input'));
-    appendTranscriptMarkdown(card, transcriptText(openingProvision.spec.prompt, 6000));
-    const status = openingProvision.run_id
-      ? 'Admitted to durable run ' + openingProvision.run_id + '; the transcript appears when execution records it.'
-      : 'Remote provisioning completed before the run ID was visible; waiting for durable execution evidence.';
-    card.appendChild(el('div', 'muted small', status));
-    box.appendChild(card);
-    rendered++;
+    const runsState = state.runs.get(detail.task_id) || { items: [] };
+    const openingRun = (runsState.items || []).find((item) => item.id === openingProvision.run_id);
+    const consumedByRun = openingRun && (openingRun.status === 'done' || openingRun.status === 'paused' || openingRun.status === 'outcome_unknown');
+    const endedBeforeInput = openingRun && (openingRun.status === 'cancelled' || openingRun.status === 'failed');
+    if (endedBeforeInput) {
+      // A terminal run can no longer record the opening input. Repeating the
+      // prompt as a queued user turn would both promise impossible future
+      // execution and insert a message that was never consumed below later
+      // real turns. Keep a compact operational note instead; the exact spec
+      // remains available in the provisioning operation evidence.
+      const note = el('div', 'muted small', 'Opening run ' + openingRun.id + ' ended as ' + openingRun.status + ' before recording the opening input; that prompt did not execute. Send it again as a revision if it is still needed.');
+      box.appendChild(note);
+      rendered++;
+    } else if (!consumedByRun) {
+      const card = el('div', 'transcript-message user queued');
+      card.appendChild(el('div', 'transcript-role', 'you · opening input'));
+      appendTranscriptMarkdown(card, transcriptText(openingProvision.spec.prompt, 6000));
+      const status = openingProvision.run_id
+        ? 'Admitted to durable run ' + openingProvision.run_id + '; the transcript appears when execution records it.'
+        : 'Remote provisioning completed before the run ID was visible; waiting for durable execution evidence.';
+      card.appendChild(el('div', 'muted small', status));
+      box.appendChild(card);
+      rendered++;
+    }
   }
   for (const message of queuedOperatorMessages()) {
     const failed = message.state === 'failed';

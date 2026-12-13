@@ -768,6 +768,28 @@ async function main() {
     assert.equal(disclosurePersisted.resultOpen, true, 'manually expanded tool output survives transcript refresh');
     assert.ok(disclosurePersisted.resultText.includes('fixture-tool-output'), 'expanded tool output remains the same durable result');
     assert.equal(liveTranscript.missingError, false, 'live transcript has no stream/polling error');
+    const cancelledRemoteProjection = await cdp.evaluate(`(() => {
+      const previousDetail = state.selectedDetail;
+      const previousProvisions = state.provisions;
+      const previousRuns = state.runs;
+      const box = document.createElement('div');
+      try {
+        state.selectedDetail = { task_id: 'remote-fixture', remote: true };
+        state.provisions = [{ task: 'remote-fixture', state: 'completed', run_id: 'run-cancelled', spec: { prompt: 'remote opening prompt' } }];
+        state.runs = new Map([['remote-fixture', { items: [{ id: 'run-cancelled', status: 'cancelled' }], error: '' }]]);
+        appendQueuedOperatorMessages(box, new Set());
+        return {
+          queuedCards: box.querySelectorAll('.transcript-message.user.queued').length,
+          promptVisible: box.textContent.includes('remote opening prompt'),
+          terminalNote: box.textContent.includes('did not execute'),
+        };
+      } finally {
+        state.selectedDetail = previousDetail;
+        state.provisions = previousProvisions;
+        state.runs = previousRuns;
+      }
+    })()`);
+    assert.deepEqual(cancelledRemoteProjection, { queuedCards: 0, promptVisible: false, terminalNote: true }, 'cancelled remote opening input must not linger as a queued user turn');
     const liveShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-live-tool-transcript.png'), Buffer.from(liveShot.data, 'base64'));
     log('real worker tool transcript validated');
