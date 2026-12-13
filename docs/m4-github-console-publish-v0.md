@@ -8,7 +8,7 @@ M4 已有 CLI 级 `task publish` 和只读 `task status`，但 chat-first Web/De
 
 - 发布仍然是显式人工动作。模型不会被要求 commit、branch、push 或开 PR，也拿不到 GitHub token；控制台按钮只是代替 CLI 的 `--yes`，服务端仍要求 JSON `confirm: true`。
 - 服务端发布复用 `publishTask` 的同一实现：重新提取并 materialize 当前 `patch.diff` 的精确字节到临时 commit，不直接提交任务 worktree；hygiene 排除、canonical github.com 仓库校验、push URL 校验、条件 push/lease 和 crash recovery 语义不变。
-- GUI 的 review checkbox 是交互确认，不是新的安全权限。真正的边界仍是 operator bearer token、服务端显式 confirm 字段、workspace lock 和 publish 实现本身。浏览器在 Artifacts 中成功加载当前 `patch.diff`/`evidence.json` 时会对完整响应字节计算 SHA-256；publish 请求必须携带 patch digest，evidence 存在时 GUI 也携带 evidence digest。服务端先比较 evidence digest，再在 workspace lock 内重新提取 patch 并比较 patch digest；若任务在审查后继续改动，发布在任何 GitHub mutation 前拒绝，要求重新打开 artifact 并审查。CLI 的 `--yes` 行为保持兼容，不要求 digest。
+- GUI 的 review checkbox 是交互确认，不是新的安全权限。真正的边界仍是 operator bearer token、服务端显式 confirm 字段、workspace lock 和 publish 实现本身。浏览器在 Artifacts 中打开当前 `patch.diff`/`evidence.json` 时会对完整响应字节计算 SHA-256；小 artifact 完整挂载后立即绑定，超过控制台单块预览阈值的 artifact 必须用分块控件显式展开到全部字节后才绑定。publish 请求必须携带 patch digest，evidence 存在时 GUI 也携带 evidence digest。服务端先比较 evidence digest，再在 workspace lock 内重新提取 patch 并比较 patch digest；若任务在审查后继续改动，发布在任何 GitHub mutation 前拒绝，要求重新打开 artifact 并审查。CLI 的 `--yes` 行为保持兼容，不要求 digest。
 - `GET /coder/v1/tasks/{id}/publication` 是便宜的本地 durable metadata 投影，console detail 刷新时使用；`GET /coder/v1/tasks/{id}/publication/status` 才访问 GitHub，并且只在操作者点击 Refresh status 时调用，避免普通三秒轮询把外部 API 和 untrusted review 文本混入控制台刷新循环。
 - PR review/comment body 只作为文本渲染给操作者。它们不会自动进入 model prompt、不会自动触发 revision，也不会写回 GitHub；操作者如需让 coder 处理，必须像其他外部反馈一样显式粘贴/改写成 operator message。
 - v0 仍只支持本地 isolated issue task。远程 workspace 的 checkout/lock 在远端执行域，console 会明确禁用 publish；这不是多租户远程发布面。
@@ -36,4 +36,4 @@ GUI 默认不勾选 `include_evidence`。只有操作者明确选择，成功测
 
 ## 验证
 
-离线集成测试覆盖：未认证/未 confirm 不触达 GitHub，审查后 patch/evidence 被改动时 digest mismatch 不发生 GitHub mutation，控制台 API 使用 service 启动时的 state root 而不是重新解析 `CODER_HOME`，初次 publish 建分支/PR、显式 update 推送同一 reviewed patch 的后续 commit，重复 publish 不重复外部写入，响应保留 evidence digest/counts且不泄露本地 artifact file 字段，publication metadata/status API 返回 head/check/review/comment 投影。真实浏览器 E2E 覆盖 Delivery tab 在无 issue 任务上的 fail-closed 呈现和浏览器 SHA-256 计算。
+离线集成测试覆盖：未认证/未 confirm 不触达 GitHub，审查后 patch/evidence 被改动时 digest mismatch 不发生 GitHub mutation，控制台 API 使用 service 启动时的 state root 而不是重新解析 `CODER_HOME`，初次 publish 建分支/PR、显式 update 推送同一 reviewed patch 的后续 commit，重复 publish 不重复外部写入，响应保留 evidence digest/counts且不泄露本地 artifact file 字段，publication metadata/status API 返回 head/check/review/comment 投影。真实浏览器 E2E 覆盖 Delivery tab 在无 issue 任务上的 fail-closed 呈现、浏览器 SHA-256 计算、大 artifact 完整展开前不绑定 review digest，以及 restore 后的自动 reload 不继承人工 review。
