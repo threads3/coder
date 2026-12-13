@@ -274,7 +274,7 @@ async function startModelFixture() {
             type: 'function',
             function: {
               name: 'bash',
-              arguments: JSON.stringify({ command: 'printf fixture-tool-output' }),
+              arguments: JSON.stringify({ command: 'printf fixture-tool-output\ni=0; while [ "$i" -lt 500 ]; do printf x; i=$((i+1)); done' }),
             },
           }],
         }, 'tool_calls');
@@ -748,6 +748,7 @@ async function main() {
       toolPreview: document.querySelector('#transcriptList .transcript-tool .transcript-tool-preview')?.textContent || '',
       resultToolName: document.querySelector('#transcriptList .transcript-tool-result .transcript-tool-name')?.textContent || '',
       resultText: document.querySelector('#transcriptList .transcript-tool-result')?.textContent || '',
+      resultOpen: !!document.querySelector('#transcriptList .transcript-tool-result')?.open,
       resultRole: document.querySelector('#transcriptList .transcript-tool-result')?.closest('.transcript-message')?.querySelector('.transcript-role')?.textContent || '',
       assistantComplete: document.querySelector('#transcriptList')?.textContent.includes('Tool path complete.') || false,
       missingError: document.querySelector('#transcriptList')?.textContent.includes('transcript refresh failed') || false,
@@ -755,8 +756,17 @@ async function main() {
     assert.equal(liveTranscript.toolPreview, 'printf fixture-tool-output');
     assert.equal(liveTranscript.resultToolName, 'bash', 'tool result correlates the tool name across durable messages');
     assert.equal(liveTranscript.resultRole, 'tool', 'tool output must not be attributed to the operator');
+    assert.equal(liveTranscript.resultOpen, false, 'long successful tool output starts collapsed');
     assert.ok(liveTranscript.resultText.includes('fixture-tool-output'), 'real tool result renders output');
     assert.equal(liveTranscript.assistantComplete, true, 'assistant completion renders after the real tool result');
+    await cdp.evaluate(`document.querySelector('#transcriptList .transcript-tool-result summary').click()`);
+    await cdp.evaluate('refreshDetail(false)');
+    const disclosurePersisted = await cdp.evaluate(`(() => ({
+      resultOpen: !!document.querySelector('#transcriptList .transcript-tool-result')?.open,
+      resultText: document.querySelector('#transcriptList .transcript-tool-result')?.textContent || '',
+    }))()`);
+    assert.equal(disclosurePersisted.resultOpen, true, 'manually expanded tool output survives transcript refresh');
+    assert.ok(disclosurePersisted.resultText.includes('fixture-tool-output'), 'expanded tool output remains the same durable result');
     assert.equal(liveTranscript.missingError, false, 'live transcript has no stream/polling error');
     const liveShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-live-tool-transcript.png'), Buffer.from(liveShot.data, 'base64'));

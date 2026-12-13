@@ -28,6 +28,10 @@ const state = {
   transcripts: new Map(),
   cancelingRuns: new Set(),
   cancelingOperatorMessages: new Set(),
+  // Transcript rows are rebuilt on every refresh. Remember disclosure toggles
+  // by immutable tool-call id so opening a long output is a stable reading
+  // state rather than a one-render DOM accident.
+  toolDisclosure: new Map(),
   selected: '',
   selectedDetail: null,
   refreshTimer: 0,
@@ -1182,6 +1186,20 @@ function toolInputPreview(input) {
   return transcriptText(firstLine, 96);
 }
 
+function toolDisclosureKey(kind, block) {
+  const detail = state.selectedDetail || {};
+  if (!detail.task_id || !block || !block.tool_call_id) return '';
+  return detail.task_id + ':' + kind + ':' + block.tool_call_id;
+}
+
+function installToolDisclosureMemory(details, key) {
+  if (!key) return;
+  if (state.toolDisclosure.has(key)) details.open = state.toolDisclosure.get(key);
+  details.addEventListener('toggle', () => {
+    state.toolDisclosure.set(key, details.open);
+  });
+}
+
 function appendToolUseBlock(card, block) {
   const details = el('details', 'transcript-tool transcript-collapsible');
   const summary = el('summary', 'transcript-tool-title');
@@ -1192,6 +1210,7 @@ function appendToolUseBlock(card, block) {
   details.appendChild(summary);
   const input = transcriptText(JSON.stringify(block.input === undefined ? null : block.input, null, 2), 3000);
   details.appendChild(el('pre', 'transcript-json', input));
+  installToolDisclosureMemory(details, toolDisclosureKey('use', block));
   card.appendChild(details);
 }
 
@@ -1209,6 +1228,7 @@ function appendToolResultBlock(card, block, toolNames) {
   // output starts collapsed so the conversation remains scannable, while the
   // bounded content stays one click away and the durable entry remains canonical.
   details.open = !!block.is_error || text.length < 360;
+  installToolDisclosureMemory(details, toolDisclosureKey('result', block));
   card.appendChild(details);
 }
 
