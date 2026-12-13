@@ -2017,6 +2017,19 @@ async function publishSelectedTask() {
   const publicationEntry = state.publications.get(detail.task_id) || {};
   const publication = publicationEntry.data || {};
   const update = !!(publication.published_url || detail.published_url);
+  const reviewedPatchSHA256 = state.reviewedPatchDigests.get(detail.task_id) || '';
+  const reviewedEvidenceSHA256 = state.reviewedEvidenceDigests.get(detail.task_id) || '';
+  const artifacts = detail.artifacts || {};
+  if (!reviewedPatchSHA256) {
+    setMessage('open patch.diff in Artifacts so the exact reviewed bytes can be bound to publication');
+    updatePublishControls();
+    return;
+  }
+  if (artifacts.evidence && artifacts.evidence.available && !reviewedEvidenceSHA256) {
+    setMessage('open evidence.json in Artifacts so the exact reviewed evidence can be bound to publication');
+    updatePublishControls();
+    return;
+  }
   state.publishing = true;
   updatePublishControls();
   try {
@@ -2024,9 +2037,8 @@ async function publishSelectedTask() {
       confirm: true,
       update,
       include_evidence: $('publishIncludeEvidence').checked,
-      reviewed_patch_sha256: state.reviewedPatchDigests.get(detail.task_id) || '',
+      reviewed_patch_sha256: reviewedPatchSHA256,
     };
-    const reviewedEvidenceSHA256 = state.reviewedEvidenceDigests.get(detail.task_id) || '';
     if (reviewedEvidenceSHA256) body.reviewed_evidence_sha256 = reviewedEvidenceSHA256;
     if (!update) {
       body.draft = $('publishDraft').checked;
@@ -2966,6 +2978,7 @@ async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = t
       // final chunk was mounted.
       if (artifactName === 'patch.diff') state.reviewedPatchDigests.delete(taskID);
       else if (artifactName === 'evidence.json') state.reviewedEvidenceDigests.delete(taskID);
+      updatePublishControls();
     }
     const markReviewed = reviewedDigest ? () => {
       if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;

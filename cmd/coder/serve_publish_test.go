@@ -226,6 +226,18 @@ func TestServicePublishAndStatusConsoleAPI(t *testing.T) {
 		t.Fatalf("stale reviewed evidence digest reached GitHub")
 	}
 
+	// Omitting evidence must not be a bypass when a valid evidence artifact
+	// exists. This is the server-side boundary behind the console control state:
+	// even a stale or programmatically invoked browser action cannot publish
+	// patch bytes while leaving their accompanying evidence unreviewed.
+	code, body = serviceControlRequest(t, api.Client(), "POST", publishURL, "control-token", map[string]any{"confirm": true, "reviewed_patch_sha256": reviewedPatchSHA})
+	if code != http.StatusConflict || !bytes.Contains(body, []byte("reviewed evidence digest is required")) {
+		t.Fatalf("evidence-digestless publish %d: %s", code, body)
+	}
+	if createPosts.Load() != 0 {
+		t.Fatalf("missing reviewed evidence digest reached GitHub")
+	}
+
 	// Change the worktree after the digest was captured. The service must
 	// materialize the current patch, detect that it is not what the reviewer
 	// loaded, and stop before any GitHub mutation.

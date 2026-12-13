@@ -191,6 +191,7 @@ func (c serviceControl) publish(w http.ResponseWriter, r *http.Request) {
 	err := publishTaskWithOptions(publishCtx, c.state, id, publishTaskOptions{
 		Yes: true, Draft: request.Draft, IncludeEvidence: request.IncludeEvidence,
 		Update: request.Update, Branch: request.Branch, ReviewedPatchSHA256: request.ReviewedPatchSHA256, ReviewedEvidenceSHA256: request.ReviewedEvidenceSHA256,
+		RequireReviewedEvidence: true,
 	}, &stdout)
 	cancel()
 	if err != nil {

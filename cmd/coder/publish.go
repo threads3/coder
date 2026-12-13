@@ -169,6 +169,11 @@ type publishTaskOptions struct {
 	// and publication without forcing a fresh review.
 	ReviewedPatchSHA256    string
 	ReviewedEvidenceSHA256 string
+	// RequireReviewedEvidence is set by the service API rather than the CLI.
+	// When a valid evidence artifact exists, merely omitting its digest must not
+	// be a way to bypass the review binding; missing/corrupt evidence remains
+	// the explicitly documented non-blocking evidence_error case.
+	RequireReviewedEvidence bool
 }
 
 func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
@@ -227,6 +232,9 @@ func publishTaskWithOptions(ctx context.Context, state, id string, opts publishT
 	evidence, evidenceErr := loadPublishEvidence(state, w.ID)
 	validateReviewedEvidence := func() error {
 		if opts.ReviewedEvidenceSHA256 == "" {
+			if opts.RequireReviewedEvidence && evidence != nil {
+				return errors.New("reviewed evidence digest is required because a valid evidence.json artifact exists; reopen evidence.json and confirm publication again")
+			}
 			return nil
 		}
 		if evidenceErr != nil {
