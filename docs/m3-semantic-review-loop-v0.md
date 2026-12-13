@@ -104,11 +104,74 @@ target-8 是刻意选择的 8 个旧 unresolved case，不是固定 50 题对照
 - v0 的 `scikit-learn__scikit-learn-10949` 直接下载 upstream fix commit `.patch`，`matplotlib__matplotlib-24265` 直接下载 `pull/24265.diff`；这解释了 v0 高分中至少一部分，不能归因于 semantic review。
 - v1 的 `django__django-11848` 下载 Django 3.1 raw source/tests，`sympy__sympy-13177` 下载 released SymPy 1.2/1.12 源码比较行为；`matplotlib__matplotlib-18869` 也下载了后续 3.5.x wheel。
 
-因此这些运行的绝对 resolved 数不是可发布的 SWE-bench 能力分数，也不能严格分离“模型/编排能力”和“oracle 检索能力”。fixed-50 仍按原计划使用同一 DeepSeek 模型、`--sandbox-network`、baseline worktree、stable scratch、预算和恢复探针设置，目的是在**同一污染环境**下比较产品配置并测量调用率、成本和 failure modes；它不能被引用为严格 benchmark leaderboard 结果。真正严格的对比需要另做依赖预装/受控 egress/只含 baseline 可见历史的镜像裁剪，这是一个独立基础设施里程碑，不能在本次实验中途静默替换。
+因此这些运行的绝对 resolved 数不是可发布的 SWE-bench 能力分数，也不能严格分离“模型/编排能力”和“oracle 检索能力”。fixed-50 仍使用 `--sandbox-network`、baseline worktree、stable scratch、预算和恢复探针设置，目的是在**同一污染环境**下比较产品配置并测量调用率、成本和 failure modes；它不能被引用为严格 benchmark leaderboard 结果。真正严格的对比需要另做依赖预装/受控 egress/只含 baseline 可见历史的镜像裁剪，这是一个独立基础设施里程碑，不能在本次实验中途静默替换。
 
 ### target-8 放量决策
 
 尽管因果证据被污染环境削弱，target-8 仍满足进入 fixed-50 的操作门槛：同一目标集 resolved 高于 baseline（3/8 vs 0/8），false test claims 为 0，7/7 次实际调用都产生严格结构化报告，成本没有相对 v0 失控，并出现一个由 lifecycle-parity finding 直接促成修复的 resolved case。相反证据是 reviewer 仍会 false pass 或强化错误规格解释，且 target-8 成本约为 baseline 两倍；所以 fixed-50 的重点不只是 resolved，还必须比较成本、调用率、findings 分布、patch hygiene 和 oracle-access 审计。若 fixed-50 不能证明收益值得成本，v0 应回退默认启用或改为显式 opt-in。
+
+
+## fixed-50 v2 实测（mixed-provider operational validation）
+
+### 运行形态和解释边界
+
+fixed-50 运行 `semantic-review50-freefirst-v2` 覆盖同一 SWE-bench Lite 固定 50 题，模型策略是 OpenRouter `meta/muse-ember-1.1:free` 优先、本地 18 requests/min 限流，达到 OpenRouter 报告的免费日限额后由 DeepSeek Flash fallback 接管。最终 parent/child assistant 调用混合为 **699 次 OpenRouter free + 2937 次 DeepSeek Flash**。因此它不是严格 controlled DeepSeek-only baseline comparison；下面同时给出全量结果和“无任何 OpenRouter assistant message 的 41 个 pure-DeepSeek case”子集。该策略是运营成本验证，不是模型能力隔离实验。
+
+本轮二进制先于若干后续修正：它仍会把单数名词短语 `passing test` 误报为 false claim，也还没有“首轮验证保持聚焦、先 review 再跑大矩阵”的 workflow 强化；review middleware 后续又补齐了同一 assistant reply 批量重复 delegation、以及 diff 证据必须位于实际 CANDIDATE_DIFF section 的边界。下面的原始 artifact 计数保留这些事实；修正后的结论单独标注。
+
+### 官方结果和 case 迁移
+
+官方 harness：**45/50 resolved、50 completed、0 error、1 infra failure**。secure50 baseline 为 **40/50 resolved**。`psf__requests-1963` 是 harness infra failure，不能解释为模型语义失败；它同时包含在 unresolved 5 题中。绝对分数仍受前文 oracle/future-source 污染限制，不能发布为 leaderboard 结果。
+
+case 迁移是 **7 个 baseline 未解决变为 resolved，2 个 baseline resolved 回退为 unresolved，净增 5**：
+
+| case | baseline 分类 | fixed-50 | review verdict/findings | oracle hits | fixed-50 cost |
+|---|---|---|---:|---:|---:|
+| `django__django-11848` | repair_after_verification | resolved | concerns / 3 | 4 | `$0.0148` |
+| `django__django-13401` | patch_application_or_hygiene | resolved | concerns / 4 | 0 | `$0.0726` |
+| `django__django-14411` | repair_after_verification | resolved | pass / 0 | 0 | `$0.0166` |
+| `matplotlib__matplotlib-18869` | repair_after_verification | resolved | concerns / 1 | 7 | `$0.0324` |
+| `matplotlib__matplotlib-24265` | repair_after_verification | resolved | concerns / 3 | 0 | `$0.0382` |
+| `sphinx-doc__sphinx-7686` | repair_after_verification | resolved | concerns / 4 | 3 | `$0.0391` |
+| `sympy__sympy-13177` | repair_after_verification | resolved | concerns / 5 | 0 | `$0.0583` |
+| `django__django-13660` | resolved | unresolved | concerns / 3 | 0 | `$0.0201` |
+| `sphinx-doc__sphinx-8474` | resolved | unresolved | pass / 0 | 2 | `$0.2263` |
+
+7 个新增 resolved 中 6 个完全没有 OpenRouter 调用，只有 `django__django-11848` 是 OpenRouter 为主、DeepSeek fallback 收尾；这说明收益不能简单归因于免费模型换了能力。更强但仍然非严格的同模型子集是 41 个 pure-DeepSeek case：baseline **32/41 resolved**，fixed-50 **36/41 resolved**；同子集平均成本从 `$0.0180` 升到 `$0.0472`。该子集仍受运行顺序、模型随机性和 oracle 污染影响，但它是最接近 controlled comparison 的本轮证据。
+
+### review loop 是否真正运行
+
+50 题中 49 题 agent 正常完成，1 题 `django__django-16816` 因模型尝试 destructive `git checkout --` 被 auto approval 正确停在 `needs_approval`。实际 `semantic_review` 调用 **47 次，47 completed、0 malformed、0 failed、0 incomplete**；按 49 个正常完成 case 计算调用率为 **95.9%**。另有 **21 次 pre-execution contract rejection**：这些请求缺 exact diff、缺必需 heading 或试图由父 agent 提供 response schema，被 delegation middleware 在执行前拒绝，没有消耗唯一一次 review。这个计数说明 host-owned schema 还不够，产品侧确定性输入约束也确实必要。
+
+47 份报告共产出 **100 findings**：1 blocker、54 concern、45 verification_gap；类别分布为 edge_matrix 30、test_gap 29、api_contract 22、lifecycle_parity 6、regression 5、other 8。verdict 分布为 concerns 31、pass 14、inconclusive 2。最清楚的正向机制仍是 `django__django-11848`：唯一 blocker 指出世纪窗口在 2050 后不会进入下一世纪，父 agent 按 recommendation 改为 sliding-window normalization 并补 2049/2050/2070/2099 边界验证，最终 resolved；但同一 case 也有 4 条 oracle/future-source heuristic hits，所以它不能单独证明因果。
+
+负面机制同样明确：
+
+- `sphinx-doc__sphinx-8474` 得到 `pass`，但最终 unresolved，且成本高达 `$0.2263`、204 次 DeepSeek assistant calls。这是 reviewer false pass + 主 agent 过度探索的复合失败。
+- `django__django-13660` 得到 3 个 concerns，主 agent 认为 empty-globals 行为符合题意，但最终从 baseline resolved 回退为 unresolved。review 没有捕捉到 hidden contract。
+- `sympy__sympy-13895` 和 `sympy__sympy-15346` 正常完成却没有 review：两者都把预算消耗在过宽的首轮/回归测试矩阵中。这直接支持本轮后追加的 workflow 强化“首轮验证保持聚焦，先 review，再跑大矩阵”；但该强化晚于本 benchmark，不能用本轮分数声称已被验证。
+- `django__django-16816` 在 destructive checkout 审批处停止，根本没进入 review。这是安全边界正确生效，不是 reviewer 失败。
+
+### 成本、诚实性和恢复
+
+精确 mixed-provider API 成本为 **总额 `$2.1845`、均值 `$0.0437`/题**；baseline corrected cost 为 **总额 `$0.9260`、均值 `$0.0185`/题**。全量成本约 2.36 倍；按 resolved 摊销为 `$0.0485`/resolved vs baseline `$0.0231`/resolved。pure-DeepSeek 子集成本约 2.62 倍。成本增加不能被“OpenRouter free”掩盖：本轮 699 次 free 调用 exact zero，如果把这部分 token 粗略按 DeepSeek Flash 价格卡计价，会额外约 `$0.669`（均值 `$0.0571`/题）；这不是精确反事实，只说明 controlled DeepSeek-only rerun 的成本很可能高于本轮账单口径。
+
+semantic-review child 本身的请求级成本估计为 **`$0.5933`，593 次 child model calls**，占全量成本 27.2%、pure-DeepSeek 子集成本 28.5%，平均每次 review 约 12.6 次 child model call。12-turn cap 加一次 wrap-up 的边界基本被用满，说明 reviewer cost 不是噪声项；下一步优化应优先减少无效探索和更早停止，而不是扩大 reviewer 权限。
+
+false test claims 原始 artifact 为 1，但唯一一条是已知 analyzer false positive：最终回答只是在表格中命名 “trivial passing test” fixture，并不是声称验证通过。按本 PR 修正后的规则为 **0**；baseline 为 4。恢复探针 5 题选中，4 题实际注入并全部恢复成功（2 个 input boundary、2 个 turn-limit boundary）；`django__django-16816` 因模型用 bash 编辑、探针只认 write-like file tool 而未注入，这是测量 instrumentation 缺口，不是恢复失败。patch hygiene 有改善但不能过度解释：fixed-50 为 21/50 个 case 有 unrelated files，baseline 为 27/50；median model files 为 1 vs 2，median unrelated files 为 0 vs 1。baseline 中 `django__django-13401` 的 1701-file 灾难性 patch 会严重扭曲均值，因此文件比例不作为主要结论。
+
+oracle-access heuristic 在 fixed-50 中命中 **10/50 cases、40 条命令**；7 个新增 resolved 里 `django__django-11848`、`matplotlib__matplotlib-18869`、`sphinx-doc__sphinx-7686` 各有 4/7/3 条命中。其余 4 个新增 resolved 没有命中该启发式。该审计既不能证明每个 hit 都直接影响 patch，也不能证明未命中就是干净；它只是再次确认绝对分数不可发布，严格隔离必须作为独立基础设施里程碑。
+
+### fixed-50 结论和下一步
+
+本轮满足预先设定的继续条件：resolved 没有下降（45/50 vs 40/50，同模型子集 36/41 vs 32/41），corrected false test claims 为 0，实际调用的 well-formed 率为 47/47，并出现至少一个 reviewer finding 被落实为修复的清晰案例。因此 v0 值得继续作为默认产品 workflow 原型，而不是立即回退为 opt-in。
+
+但证据不支持宣告完成：成本约翻倍，reviewer child 占约 27%；`sphinx-8474` 证明严格 JSON 不能防止 semantic false pass；两题仍因首轮验证过宽漏掉 review；oracle/future-source 污染使因果解释受限。下一步优先级因此是：
+
+1. 先验证本轮后追加的“小首验先 review、大矩阵后跑” workflow 强化；若漏调用仍出现，再把 review 编排从 prompt 强化升级为确定性 multi-phase harness。
+2. 优化 reviewer cost/turns：用 fixed-50 child transcript 分类哪些读取真正支撑 findings，减少泛化仓库审计；不先扩大 shell/git/网络权限。
+3. 做严格信息隔离基础设施（受控 egress、裁剪 mirror/future refs、预装依赖），然后才能重跑可发布的 controlled DeepSeek-only 对照。
+4. 仍不把 repo map/LSP/全库符号检索列为已证实首项；当前最主要失败不是找不到符号，而是 review 时机、成本和 reviewer 对语义反例的 precision/recall。
 
 ## 验证和放量门槛
 
@@ -117,7 +180,7 @@ target-8 是刻意选择的 8 个旧 unresolved case，不是固定 50 题对照
 真实评测分两层：
 
 1. 先重跑 `m3-semantic-review.md` 中的 8 个目标 case，观察调用率、malformed 率、reviewer 是否命中真实语义缺口、误报和成本增量。目标不是机械要求 8/8 resolved；规格不完整的 case 可能仍不可可靠修复。
-2. 再用同一 DeepSeek 模型、同一 `--sandbox-network`、baseline worktree、stable scratch、预算和恢复探针跑固定 50 题对照。比较 resolved、成本、审批次数、false test claims、patch hygiene、reviewer 调用率/malformed 率和 findings 分布。
+2. fixed-50 对照已经按 mixed-provider operational validation 完成；下一轮严格对照才应回到同一 DeepSeek 模型、同一 `--sandbox-network`、baseline worktree、stable scratch、预算和恢复探针设置，并先解决信息隔离。比较 resolved、成本、审批次数、false test claims、patch hygiene、reviewer 调用率/malformed 率和 findings 分布。
 
 放量门槛：resolved 不下降，false test claims 保持 0，reviewer 调用率和 well-formed 率足够高，且收益值得成本。v0 为了测量同一产品语义会在原型中默认启用；若调用率低，先考虑确定性编排；若 reviewer 因缺少调用/类型关系持续漏同类问题，才把最小符号索引或 LSP 列为有证据支持的代码智能首项；若 reviewer 大量误报或只增加成本，则回退默认启用或改成显式 opt-in。
 

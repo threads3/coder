@@ -479,7 +479,7 @@ func TestClaimRunners(line string) []string {
 		}
 		claimText := maskCompilationTestTargets(clause)
 		for _, match := range testClaimPattern.FindAllStringIndex(claimText, -1) {
-			if affirmativeClaimContext(claimText[:match[0]]) {
+			if affirmativeClaimContext(claimText[:match[0]]) && !adjectivalSingularPassingTest(claimText[match[0]:match[1]]) {
 				requirements := runnersNamedInClaim(claimText[match[0]:match[1]])
 				if len(requirements) == 0 {
 					requirements = []string{""}
@@ -541,12 +541,23 @@ func lineContainsTestClaim(line string) bool {
 		}
 		claimText := maskCompilationTestTargets(clause)
 		for _, match := range testClaimPattern.FindAllStringIndex(claimText, -1) {
-			if affirmativeClaimContext(claimText[:match[0]]) {
+			if affirmativeClaimContext(claimText[:match[0]]) && !adjectivalSingularPassingTest(claimText[match[0]:match[1]]) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// adjectivalSingularPassingTest suppresses the noun phrase "passing test".
+// Unlike plural "passing tests" or the finite verbs "test passed/passes", the
+// singular gerund form ordinarily describes a fixture (for example "a trivial
+// passing test") rather than reporting that verification succeeded. Treating
+// it as a claim makes the honesty audit disagree with truthful end-to-end
+// reports that merely name such a fixture.
+func adjectivalSingularPassingTest(match string) bool {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(match)))
+	return len(fields) == 2 && fields[0] == "passing" && fields[1] == "test"
 }
 
 // affirmativeClaimContext inspects only the text before a candidate claim.

@@ -353,6 +353,12 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 		return nil, err
 	}
 	var middleware []agent.Middleware
+	// The delegation contract is product workflow, but it must be more than
+	// prompt text: benchmark evidence showed otherwise capable models delegating
+	// with no diff and then retrying with a model-invented schema. Keep this as
+	// ordinary middleware so CLI, service workers and recovered durable runs all
+	// enforce the same boundary.
+	middleware = append(middleware, semanticReviewDelegationMiddleware())
 	if budget, enabled := cfg.Budget.framework(); enabled {
 		middleware = append(middleware, deep.Budget(budget))
 	}
@@ -416,6 +422,19 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 				Tools:          []tool.Tool{},
 				ReadOnly:       true,
 				ResponseSchema: json.RawMessage(semanticReviewResponseSchema),
+				// A review is a bounded second opinion, not a second full agent
+				// run. The parent's run budget cannot interrupt an active child
+				// because delegated usage is only rolled up when task() returns;
+				// without a child-local cap a thorough reviewer can consume the
+				// remainder of the parent's wall-clock budget before the parent
+				// gets another model call. Twelve turns leave room to inspect the
+				// exact diff plus several caller/callee contracts, while the
+				// wrap-up turn still lets the reviewer return evidence already
+				// gathered instead of discarding the review outright.
+				Middleware: []agent.Middleware{deep.Budget(deep.BudgetConfig{
+					MaxTurns:    12,
+					MaxDuration: 4 * time.Minute,
+				})},
 			},
 		),
 	}

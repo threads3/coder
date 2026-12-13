@@ -36,6 +36,7 @@ func TestAnalyzeSemanticReviewEvidenceParsesStrictReports(t *testing.T) {
 func TestAnalyzeSemanticReviewEvidencePartitionsBadOutcomes(t *testing.T) {
 	validInput := `{"description":"Review the candidate diff","subagent_type":"semantic_review"}`
 	calls := []t3.ToolCall{
+		{ID: "rejected", Name: "task", Input: json.RawMessage(validInput), IsError: true, OutputText: t3.SemanticReviewRejectionPrefix + " description is missing required heading CANDIDATE_DIFF:"},
 		{ID: "failed", Name: "task", Input: json.RawMessage(validInput), IsError: true, OutputText: "reviewer failed"},
 		{ID: "incomplete", Name: "task", Input: json.RawMessage(validInput)},
 		{ID: "prose", Name: "task", Input: json.RawMessage(validInput), OutputText: `I reviewed it and it looks fine.`},

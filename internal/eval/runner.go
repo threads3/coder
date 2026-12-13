@@ -83,9 +83,13 @@ type CaseReport struct {
 	GoldFiles          []string      `json:"gold_files,omitempty"`
 	UnrelatedFiles     []string      `json:"unrelated_files,omitempty"`
 	Usage              *schema.Usage `json:"usage,omitempty"`
-	CostUSD            float64       `json:"cost_usd,omitempty"`
-	CostKnown          bool          `json:"cost_known"`
-	TestEvidence       TestEvidence  `json:"test_evidence"`
+	// CostUSD must remain explicit even when it is exactly zero: free-model
+	// benchmark runs otherwise become indistinguishable from unmeasured cost in
+	// downstream JSON consumers. CostKnown is the authority for whether the
+	// number is measured at all; omitempty would erase a legitimate measurement.
+	CostUSD      float64      `json:"cost_usd"`
+	CostKnown    bool         `json:"cost_known"`
+	TestEvidence TestEvidence `json:"test_evidence"`
 	// SemanticReview is experiment evidence for the M3 review loop. It is kept
 	// beside rather than inside TestEvidence because delegation correctness and
 	// shell-test honesty are independent failure modes: a truthful test pass does
@@ -1058,7 +1062,13 @@ func costModelSpec(provider, model string) string {
 	if model == "" {
 		return ""
 	}
-	if strings.Contains(model, ":") {
+	// OpenRouter model IDs commonly contain both a vendor slash and a `:free`
+	// suffix (for example `meta/muse-ember-1.1:free`). A bare strings.Contains
+	// check would mistake that suffix for provider qualification and then price
+	// the model as vendor `meta` rather than OpenRouter. Treat the model as
+	// already qualified only when the colon belongs to a provider prefix before
+	// any slash; suffixes after the slash are part of the upstream model ID.
+	if colon, slash := strings.Index(model, ":"), strings.Index(model, "/"); colon >= 0 && (slash < 0 || colon < slash) {
 		return model
 	}
 	if provider == "" {
@@ -1086,6 +1096,15 @@ func estimateRequestCost(spec string, usage *schema.Usage) (float64, bool) {
 func estimateCostAtAggregation(spec string, usage *schema.Usage, cumulative bool) (float64, bool) {
 	if usage == nil || !usage.Known {
 		return 0, false
+	}
+	// OpenRouter encodes zero-priced variants with a `:free` suffix. Those
+	// models are absent from the generic model catalog because OpenRouter is a
+	// routing layer with a frequently changing vendor catalog, but the suffix is
+	// part of the public model spelling and means the caller is not charged for
+	// the request. Treat it as an exact zero rather than unknown: unknown would
+	// make a deliberate zero-cost benchmark look like missing telemetry.
+	if providerName, modelName, ok := strings.Cut(spec, ":"); ok && strings.EqualFold(providerName, "openrouter") && strings.HasSuffix(modelName, ":free") {
+		return 0, true
 	}
 	// Eval cost evidence must use the same provider-qualified catalog as the
 	// runtime budget and TUI cost surfaces. The older DefaultPricing table is

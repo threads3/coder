@@ -46,12 +46,13 @@ func TestWorkerHeartbeatSnapshotDegradesOversizedInventory(t *testing.T) {
 
 type orderedHeartbeatQueue struct {
 	*serve.SQLQueue
-	gate         chan struct{}
-	started      chan struct{}
-	second       chan struct{}
-	secondOnce   sync.Once
-	arm          atomic.Bool
-	firstBlocked atomic.Bool
+	gate           chan struct{}
+	started        chan struct{}
+	second         chan struct{}
+	secondOnce     sync.Once
+	secondRemainNs atomic.Int64
+	arm            atomic.Bool
+	firstBlocked   atomic.Bool
 }
 
 func (q *orderedHeartbeatQueue) HeartbeatWorker(ctx context.Context, workerID string, heartbeat serve.SQLWorkerHeartbeat) error {
@@ -63,6 +64,9 @@ func (q *orderedHeartbeatQueue) HeartbeatWorker(ctx context.Context, workerID st
 			return ctx.Err()
 		}
 	} else if q.firstBlocked.Load() {
+		if deadline, ok := ctx.Deadline(); ok {
+			q.secondRemainNs.Store(int64(time.Until(deadline)))
+		}
 		q.secondOnce.Do(func() { close(q.second) })
 	}
 	return q.SQLQueue.HeartbeatWorker(ctx, workerID, heartbeat)
@@ -208,7 +212,7 @@ func TestHeartbeatLockWaitDoesNotConsumePublishTimeout(t *testing.T) {
 		Workers:                 1,
 		Token:                   "heartbeat-timeout-test",
 		WorkerHeartbeatInterval: time.Hour,
-		WorkerHeartbeatTimeout:  50 * time.Millisecond,
+		WorkerHeartbeatTimeout:  time.Second,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -244,13 +248,19 @@ initialHeartbeatVisible:
 	}
 	synchronousDone := make(chan error, 1)
 	go func() { synchronousDone <- service.PublishWorkerHeartbeatNow(ctx) }()
-	// Keep the older writer in the critical section beyond one full synchronous
-	// timeout. The synchronous writer has not performed any SQL work during this
-	// time, so its own write budget must start only after it receives the lock.
-	time.Sleep(100 * time.Millisecond)
+	// Keep the older writer in the critical section long enough that a budget
+	// started before lock acquisition would be visibly impaired. The exact
+	// assertion uses the deadline observed by the second SQL call rather than a
+	// small wall-clock timeout: otherwise a correctly serialized writer can still
+	// fail on a heavily loaded CI runner before it gets its first SQL slice.
+	time.Sleep(300 * time.Millisecond)
 	close(gated.gate)
 	<-backgroundDone
 	if err := <-synchronousDone; err != nil {
 		t.Fatalf("synchronous heartbeat consumed its SQL timeout while waiting for publication ordering: %v", err)
+	}
+	remaining := time.Duration(gated.secondRemainNs.Load())
+	if remaining < 800*time.Millisecond {
+		t.Fatalf("synchronous heartbeat entered SQL with only %v of its %v budget after publication ordering", remaining, time.Second)
 	}
 }

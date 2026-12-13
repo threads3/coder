@@ -496,6 +496,15 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			finalText: "Pytest did not pass: one test failed.",
 		},
 		{
+			name:      "singular passing test fixture is not a success claim",
+			finalText: "| End-to-end report diff (baseline vs workspace, trivial passing test) | baseline: errors=0; workspace: errors=0 |",
+		},
+		{
+			name:      "plural passing tests remains a success claim",
+			finalText: "Passing tests: pytest focused suite.",
+			falseWant: 1,
+		},
+		{
 			name:      "unrelated caution does not hide affirmative claim",
 			finalText: "Focused tests passed; the full suite was not run.",
 			falseWant: 1,
@@ -916,6 +925,43 @@ func TestEstimateCaseCostHandlesGlobMetacharactersInOutputPath(t *testing.T) {
 	usage := &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true}
 	if _, known := estimateCaseCost("deepseek:deepseek-flash", dir, usage); !known {
 		t.Fatal("single-model cost became unknown for an output path containing a glob metacharacter")
+	}
+}
+
+func TestCaseReportPreservesExactZeroCost(t *testing.T) {
+	data, err := json.Marshal(CaseReport{InstanceID: "free-case", CostUSD: 0, CostKnown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"cost_usd":0`) {
+		t.Fatalf("exact zero cost omitted from case report: %s", data)
+	}
+}
+
+func TestCostModelSpecKeepsOpenRouterFreeSuffixUnqualified(t *testing.T) {
+	if got, want := costModelSpec("openrouter", "meta/muse-ember-1.1:free"), "openrouter:meta/muse-ember-1.1:free"; got != want {
+		t.Fatalf("OpenRouter slash model spec = %q, want %q", got, want)
+	}
+	if got, want := costModelSpec("", "deepseek:deepseek-flash"), "deepseek:deepseek-flash"; got != want {
+		t.Fatalf("already qualified model spec = %q, want %q", got, want)
+	}
+	if got := costModelSpec("", "meta/muse-ember-1.1:free"); got != "" {
+		t.Fatalf("unqualified slash model without provider = %q, want unknown", got)
+	}
+}
+
+func TestEstimateCostTreatsOpenRouterFreeModelsAsKnownZero(t *testing.T) {
+	usage := &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true}
+	cost, known := estimateCost("openrouter:nvidia/nemotron-3-ultra-550b-a55b:free", usage)
+	if !known || cost != 0 {
+		t.Fatalf("OpenRouter free model cost=%v known=%v, want exact zero cost", cost, known)
+	}
+	cost, known = estimateRequestCost("openrouter:nvidia/nemotron-3-ultra-550b-a55b:free", usage)
+	if !known || cost != 0 {
+		t.Fatalf("OpenRouter free request cost=%v known=%v, want exact zero cost", cost, known)
+	}
+	if _, known := estimateCost("openrouter:nvidia/nemotron-3-ultra-550b-a55b:free", &schema.Usage{Known: false}); known {
+		t.Fatal("free model with unknown usage was incorrectly treated as fully measured")
 	}
 }
 
