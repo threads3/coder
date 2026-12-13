@@ -119,7 +119,7 @@ v0 的 npm 依赖只用于桌面壳开发和运行，不进入 Go binary，也�
 ## 验证
 
 - Go 侧继续执行完整验证：gofmt、三平台 vet、staticcheck、race tests、CGO build、`node --check`。
-- operator-message SQL 生命周期必须有离线 ordering/claim 测试；共享后端 smoke 至少覆盖 SQLite 单元测试以及 PostgreSQL/MySQL 的 sequence allocation、exact-collation lookup、claim CAS 和 terminal projection，避免只在 SQLite 验证占位符/排序规则。
+- operator-message SQL 生命周期必须有离线 ordering/claim/cancel 测试；共享后端 smoke 至少覆盖 SQLite 单元测试以及 PostgreSQL/MySQL 的 sequence allocation、exact-collation lookup、claim CAS、queued cancellation 和 terminal projection，避免只在 SQLite 验证占位符/排序规则。
 - service control 集成测试必须覆盖“审批暂停时连续两条聊天输入，恢复后按提交顺序进入 transcript”；这不是 UI 细节，而是 durable chat-first 的核心正确性。
 - 静态 UI 不访问外部字体、图片或脚本，CSP 保持 `default-src 'self'`。
 - Electron shell 的 main/preload 都做 `node --check`；开发依赖不进入 Go binary。
