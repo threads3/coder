@@ -442,6 +442,44 @@ func TestSemanticReviewDelegationContractRejectsIncompleteAndRepeat(t *testing.T
 	}
 }
 
+func TestSemanticReviewDelegationContractRejectsBatchedDuplicate(t *testing.T) {
+	reportJSON := `{"verdict":"pass","summary":"contract evidence is sufficient","findings":[]}`
+	var parentRequests, childRequests atomic.Int32
+	var sawExecutedReport, sawBatchRejection atomic.Bool
+	s := interactiveFixtureAt(t, t.TempDir(), "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		if strings.Contains(requestSystemText(req), "read-only semantic patch reviewer") {
+			childRequests.Add(1)
+			sseReply(w, map[string]any{"content": reportJSON}, "stop")
+			return
+		}
+
+		n := parentRequests.Add(1)
+		switch n {
+		case 1:
+			input := validSemanticReviewTaskInput(t)
+			sseReply(w, map[string]any{"tool_calls": []any{
+				map[string]any{"index": 0, "id": "review-a", "type": "function", "function": map[string]string{"name": "task", "arguments": input}},
+				map[string]any{"index": 1, "id": "review-b", "type": "function", "function": map[string]string{"name": "task", "arguments": input}},
+			}}, "tool_calls")
+		case 2:
+			text := requestToolText(req)
+			sawExecutedReport.Store(strings.Contains(text, `"verdict":"pass"`))
+			sawBatchRejection.Store(strings.Contains(text, "same assistant reply") || strings.Contains(text, "already used its one semantic review"))
+			sseReply(w, map[string]any{"content": "done"}, "stop")
+		default:
+			t.Errorf("unexpected extra parent request %d", n)
+			http.Error(w, "unexpected extra parent request", http.StatusBadRequest)
+		}
+	})
+	result, err := s.Run(t.Context(), "semantic-review-batch-fixture", "Review the behavioral patch", func(Event) error { return nil })
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if parentRequests.Load() != 2 || childRequests.Load() != 1 || !sawExecutedReport.Load() || !sawBatchRejection.Load() {
+		t.Fatalf("parent=%d child=%d report=%v rejection=%v", parentRequests.Load(), childRequests.Load(), sawExecutedReport.Load(), sawBatchRejection.Load())
+	}
+}
+
 // prepareNonTempLinkedWorktree creates a source repository outside /tmp and
 // a linked worktree in the test's ordinary temporary tree. /var/tmp is
 // intentional: using t.TempDir for the source would accidentally satisfy the

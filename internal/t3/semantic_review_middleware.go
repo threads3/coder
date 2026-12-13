@@ -60,6 +60,15 @@ func semanticReviewDelegationMiddleware() agent.Middleware {
 							". This rejected attempt did not use the review; retry once with GOAL_AND_CONSTRAINTS, CANDIDATE_DIFF, VERIFICATION and UNCERTAINTY sections and no response_schema.",
 						true)}, nil
 				}
+				firstInBatch, err := semanticReviewFirstInCurrentBatch(c, call)
+				if err != nil {
+					return agent.ToolOutcome{}, err
+				}
+				if !firstInBatch {
+					return agent.ToolOutcome{Result: tool.TextResult(
+						SemanticReviewRejectionPrefix+" another semantic_review task appears earlier in the same assistant reply; use that one review instead of batching duplicates",
+						true)}, nil
+				}
 				used, err := semanticReviewUsedInCurrentRun(c)
 				if err != nil {
 					return agent.ToolOutcome{}, err
@@ -147,6 +156,62 @@ func semanticReviewHasChangedLines(diff string) bool {
 		}
 	}
 	return false
+}
+
+// semanticReviewFirstInCurrentBatch determines whether this call is the first
+// semantic_review delegation in the assistant message that requested it. The
+// agent executes all tool calls from one reply against the same pre-tool branch
+// snapshot and commits their outcome entries in one batch. Without this check,
+// two batched calls would both observe semanticReviewUsed=false before either
+// outcome had a chance to commit. The scan is deterministic under replay
+// because the tool branch snapshot is cut at the exact assistant message being
+// executed rather than at the current thread leaf.
+func semanticReviewFirstInCurrentBatch(c durable.Ctx, call *agent.ToolCall) (bool, error) {
+	rt := agent.RuntimeOf(c)
+	if rt == nil {
+		// Direct middleware unit use has no assistant batch snapshot. Production
+		// agent execution always does; absence here means there is no batch to
+		// police rather than evidence of a duplicate.
+		return true, nil
+	}
+	for i := len(rt.Entries) - 1; i >= 0; i-- {
+		entry := rt.Entries[i]
+		if !log.Message.Is(entry) {
+			continue
+		}
+		message, err := log.Message.Decode(entry)
+		if err != nil {
+			return false, fmt.Errorf("decode semantic review batch message: %w", err)
+		}
+		if message.Role != schema.RoleAssistant {
+			continue
+		}
+		containsCall := false
+		firstSemanticReview := ""
+		for _, block := range message.Content {
+			if block.Type != schema.BlockToolUse || block.ToolName != "task" {
+				continue
+			}
+			var in semanticReviewTaskInput
+			if err := json.Unmarshal(block.Input, &in); err != nil || in.SubagentType != SemanticReviewSubagent {
+				continue
+			}
+			if firstSemanticReview == "" {
+				firstSemanticReview = block.ToolCallID
+			}
+			if block.ToolCallID == call.ID {
+				containsCall = true
+			}
+		}
+		if containsCall {
+			return firstSemanticReview == call.ID, nil
+		}
+	}
+	// The framework's tool snapshot contract guarantees that the calling
+	// assistant message is present. If an older or foreign log layout does not
+	// provide it, there is still no evidence of a same-batch duplicate; the
+	// durable used marker remains the authoritative cross-turn guard.
+	return true, nil
 }
 
 // semanticReviewUsedInCurrentRun projects the marker only after the latest
