@@ -796,6 +796,66 @@ func usageEntry(id, kind, provider, model, copiedFromThread string, input, outpu
 	}
 }
 
+func writeAgentAssistantUsageLog(t *testing.T, configDir, thread, agent string, messages ...map[string]any) {
+	t.Helper()
+	logDir := filepath.Join(configDir, "sessions", "workspace-test", thread)
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	header, err := json.Marshal(map[string]any{"type": "session", "meta": map[string]any{"agent": agent}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := make([]map[string]any, 0, len(messages))
+	for i, message := range messages {
+		entries = append(entries, map[string]any{
+			"id":   fmt.Sprintf("entry-%s-%d", thread, i),
+			"type": "message",
+			"data": message,
+		})
+	}
+	line, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents := append(append([]byte(nil), header...), '\n')
+	contents = append(contents, line...)
+	contents = append(contents, '\n')
+	if err := os.WriteFile(filepath.Join(logDir, "session.v2.jsonl"), contents, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSemanticReviewUsageCostFiltersChildThreadsByAgent(t *testing.T) {
+	dir := t.TempDir()
+	writeAgentAssistantUsageLog(t, dir, "thread-parent-task-review", t3.SemanticReviewSubagent,
+		assistantUsageMessage("review-call", "deepseek", "deepseek-flash", 2000, 1000, 10000))
+	writeAgentAssistantUsageLog(t, dir, "thread-parent-task-explore", "explore",
+		assistantUsageMessage("explore-call", "deepseek", "deepseek-flash", 9999, 9999, 0))
+	writeAssistantUsageLog(t, dir, "thread-parent",
+		assistantUsageMessage("parent-call", "deepseek", "deepseek-flash", 1000, 500, 0))
+
+	evidence, err := sessionLogUsageCostFiltered(dir, t3.SemanticReviewSubagent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evidence.Calls != 1 || !evidence.Known || evidence.Usage.InputTokens != 2000 || evidence.Usage.OutputTokens != 1000 || evidence.Usage.CacheReadTokens != 10000 {
+		t.Fatalf("filtered semantic review evidence %+v calls=%d", evidence.Usage, evidence.Calls)
+	}
+	want, known := estimateRequestCost("deepseek:deepseek-flash", &schema.Usage{InputTokens: 2000, OutputTokens: 1000, CacheReadTokens: 10000, Known: true})
+	if !known || math.Abs(evidence.CostUSD-want) > 1e-12 {
+		t.Fatalf("filtered cost %.12f known=%v, want %.12f", evidence.CostUSD, evidence.Known, want)
+	}
+
+	empty, err := sessionLogUsageCostFiltered(t.TempDir(), t3.SemanticReviewSubagent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.Calls != 0 || empty.CostUSD != 0 || !empty.Known {
+		t.Fatalf("empty semantic review cost should be an exact zero measurement: %+v calls=%d", empty.Usage, empty.Calls)
+	}
+}
+
 func TestCaseUsageAndCostIncludesDirectAuxiliaryUsageEntries(t *testing.T) {
 	dir := t.TempDir()
 	writeSessionEntriesLog(t, dir, "thread-parent",

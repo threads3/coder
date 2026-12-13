@@ -47,22 +47,26 @@ func TestAnalyzeSemanticReviewEvidencePartitionsBadOutcomes(t *testing.T) {
 	if got.Invocations != 3 || got.Failed != 1 || got.Incomplete != 1 || got.Malformed != 1 || got.Completed != 0 {
 		t.Fatalf("counts %+v", got)
 	}
+	if got.ContractRejections != 1 {
+		t.Fatalf("contract rejection count %+v", got)
+	}
 }
 
 func TestParseSemanticReviewReportRejectsContradictions(t *testing.T) {
 	for name, text := range map[string]string{
-		"pass with findings":      `{"verdict":"pass","findings":[{"severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
-		"unknown field":           `{"verdict":"pass","findings":[],"extra":true}`,
-		"missing findings":        `{"verdict":"pass"}`,
-		"bad enum":                `{"verdict":"pass","findings":[{"severity":"critical","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
-		"empty inconclusive":      `{"verdict":"inconclusive","findings":[]}`,
-		"missing summary":         `{"verdict":"pass","findings":[]}`,
-		"capitalized key":         `{"Verdict":"pass","summary":"checked","findings":[]}`,
-		"duplicate key":           `{"verdict":"concerns","verdict":"pass","summary":"checked","findings":[]}`,
-		"capitalized finding key": `{"verdict":"concerns","summary":"checked","findings":[{"Severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
-		"duplicate finding key":   `{"verdict":"concerns","summary":"checked","findings":[{"severity":"verification_gap","severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
-		"trailing prose":          `{"verdict":"pass","findings":[]} done`,
-		"markdown fence":          "```json\n{\"verdict\":\"pass\",\"findings\":[]}\n```",
+		"pass with findings":       `{"verdict":"pass","findings":[{"severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
+		"more than three findings": `{"verdict":"concerns","summary":"checked","findings":[{"severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"},{"severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"},{"severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"},{"severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
+		"unknown field":            `{"verdict":"pass","findings":[],"extra":true}`,
+		"missing findings":         `{"verdict":"pass"}`,
+		"bad enum":                 `{"verdict":"pass","findings":[{"severity":"critical","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
+		"empty inconclusive":       `{"verdict":"inconclusive","findings":[]}`,
+		"missing summary":          `{"verdict":"pass","findings":[]}`,
+		"capitalized key":          `{"Verdict":"pass","summary":"checked","findings":[]}`,
+		"duplicate key":            `{"verdict":"concerns","verdict":"pass","summary":"checked","findings":[]}`,
+		"capitalized finding key":  `{"verdict":"concerns","summary":"checked","findings":[{"Severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
+		"duplicate finding key":    `{"verdict":"concerns","summary":"checked","findings":[{"severity":"verification_gap","severity":"concern","category":"other","evidence":"x","recommendation":"y","confidence":"low"}]}`,
+		"trailing prose":           `{"verdict":"pass","findings":[]} done`,
+		"markdown fence":           "```json\n{\"verdict\":\"pass\",\"findings\":[]}\n```",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, ok := parseSemanticReviewReport(text); ok {
@@ -74,9 +78,10 @@ func TestParseSemanticReviewReportRejectsContradictions(t *testing.T) {
 
 func TestMergeSemanticReviewEvidenceAggregatesCountersOnly(t *testing.T) {
 	var total SemanticReviewEvidence
-	mergeSemanticReviewEvidence(&total, SemanticReviewEvidence{Invocations: 2, Completed: 1, Failed: 1, Findings: 3, BlockingFindings: 2, Reports: []SemanticReviewReport{{Verdict: "concerns"}}})
-	mergeSemanticReviewEvidence(&total, SemanticReviewEvidence{Invocations: 1, Malformed: 1})
-	if total.Invocations != 3 || total.Completed != 1 || total.Failed != 1 || total.Malformed != 1 || total.Findings != 3 || total.BlockingFindings != 2 {
+	total.CostKnown = true
+	mergeSemanticReviewEvidence(&total, SemanticReviewEvidence{Invocations: 2, Completed: 1, Failed: 1, Findings: 3, BlockingFindings: 2, ContractRejections: 4, ModelCalls: 20, CostUSD: 0.02, CostKnown: true, Reports: []SemanticReviewReport{{Verdict: "concerns"}}})
+	mergeSemanticReviewEvidence(&total, SemanticReviewEvidence{Invocations: 1, Malformed: 1, ContractRejections: 2, ModelCalls: 5, CostUSD: 0.01, CostKnown: true})
+	if total.Invocations != 3 || total.Completed != 1 || total.Failed != 1 || total.Malformed != 1 || total.Findings != 3 || total.BlockingFindings != 2 || total.ContractRejections != 6 || total.ModelCalls != 25 || total.CostUSD != 0.03 || !total.CostKnown {
 		t.Fatalf("merged %+v", total)
 	}
 	if len(total.Reports) != 0 {
@@ -88,13 +93,18 @@ func TestSummarizeIncludesSemanticReviewEvidence(t *testing.T) {
 	summary := summarize([]CaseReport{{
 		InstanceID: "case-1",
 		SemanticReview: SemanticReviewEvidence{
-			Invocations: 2, Completed: 1, Malformed: 1, Findings: 3, BlockingFindings: 1,
+			Invocations: 2, Completed: 1, Malformed: 1, Findings: 3, BlockingFindings: 1, ContractRejections: 4, ModelCalls: 11, CostUSD: 0.0125, CostKnown: true,
 		},
 	}}, Options{RunID: "semantic-review-test"})
-	if summary.SemanticReview.Invocations != 2 || summary.SemanticReview.Completed != 1 || summary.SemanticReview.Malformed != 1 || summary.SemanticReview.Findings != 3 || summary.SemanticReview.BlockingFindings != 1 {
+	if summary.SemanticReview.Invocations != 2 || summary.SemanticReview.Completed != 1 || summary.SemanticReview.Malformed != 1 || summary.SemanticReview.Findings != 3 || summary.SemanticReview.BlockingFindings != 1 || summary.SemanticReview.ContractRejections != 4 || summary.SemanticReview.ModelCalls != 11 || summary.SemanticReview.CostUSD != 0.0125 || !summary.SemanticReview.CostKnown {
 		t.Fatalf("summary semantic review %+v", summary.SemanticReview)
 	}
-	if markdown := renderMarkdown(summary); !strings.Contains(markdown, "semantic review | 2 invocations, 1 completed, 1 malformed") {
+	if markdown := renderMarkdown(summary); !strings.Contains(markdown, "semantic review | 2 invocations, 1 completed, 1 malformed") || !strings.Contains(markdown, "4 contract rejections, 11 child calls, $0.0125 child cost") {
 		t.Fatalf("markdown missing semantic review summary:\n%s", markdown)
+	}
+
+	unknown := summarize([]CaseReport{{InstanceID: "case-1", SemanticReview: SemanticReviewEvidence{Invocations: 1, Completed: 1, CostKnown: true}}, {InstanceID: "case-2", SemanticReview: SemanticReviewEvidence{Invocations: 1, Completed: 1, CostKnown: false}}}, Options{RunID: "semantic-review-test"})
+	if unknown.SemanticReview.CostKnown {
+		t.Fatalf("one unpriced semantic review child must make the run-level cost unknown: %+v", unknown.SemanticReview)
 	}
 }

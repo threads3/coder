@@ -402,6 +402,17 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	report.Usage, report.CostUSD, report.CostKnown = caseUsageAndCost(opt.Model, cfg.ConfigDir, result.Usage)
 	report.TestEvidence = analyzePatchTestEvidence(result.ToolCalls, result.Text, workspace, baseline)
 	report.SemanticReview = AnalyzeSemanticReviewEvidence(result.ToolCalls)
+	if reviewUsage, reviewErr := sessionLogUsageCostFiltered(cfg.ConfigDir, t3.SemanticReviewSubagent); reviewErr == nil {
+		report.SemanticReview.ModelCalls = reviewUsage.Calls
+		report.SemanticReview.CostUSD = reviewUsage.CostUSD
+		report.SemanticReview.CostKnown = reviewUsage.Known
+	} else {
+		// The aggregate case cost scanner already treats unreadable session logs as
+		// unknown telemetry. Mirror that conservative outcome for the child-cost
+		// slice without discarding the patch and transcript evidence produced by
+		// an otherwise completed benchmark case.
+		report.SemanticReview.CostKnown = false
+	}
 
 	// Operator cancellation must stop model work, but it must not discard the
 	// audit artifact that the already-completed work produced. Extraction uses a
@@ -764,6 +775,48 @@ type sessionLogEntryEnvelope struct {
 	Data json.RawMessage `json:"data"`
 }
 
+// sessionLogHeader is the first-line owner metadata written by threads3's
+// JSONL session store. Cost scans use it only to attribute a child thread to a
+// declarative sub-agent; older adapter fixtures may contain bare entry arrays
+// without this header, and those files simply have no agent attribution.
+type sessionLogHeader struct {
+	Type string `json:"type"`
+	Meta struct {
+		Agent string `json:"agent"`
+	} `json:"meta"`
+}
+
+func sessionLogAgentName(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		if line[0] == '[' {
+			return "", nil
+		}
+		var header sessionLogHeader
+		if err := json.Unmarshal(line, &header); err != nil {
+			return "", fmt.Errorf("decode session header %s: %w", path, err)
+		}
+		if header.Type != "session" {
+			return "", nil
+		}
+		return header.Meta.Agent, nil
+	}
+	if err := scanner.Err(); err != nil {
+		return "", fmt.Errorf("scan session header %s: %w", path, err)
+	}
+	return "", nil
+}
+
 type sessionLogMessageAttribution struct {
 	ID       string        `json:"id"`
 	Role     string        `json:"role"`
@@ -915,6 +968,15 @@ type sessionUsageCostEvidence struct {
 // model makes the aggregate unknown rather than zero; zero would make incomplete
 // telemetry look like savings.
 func sessionLogUsageCost(configDir string) (sessionUsageCostEvidence, error) {
+	return sessionLogUsageCostFiltered(configDir, "")
+}
+
+// sessionLogUsageCostFiltered reconstructs usage from either every thread or,
+// when agentName is non-empty, only child session files owned by that declarative
+// sub-agent. The filter uses the store's first-line metadata rather than thread
+// naming because task IDs are opaque call IDs and forks/copies need not preserve
+// a readable specialist name.
+func sessionLogUsageCostFiltered(configDir, agentName string) (sessionUsageCostEvidence, error) {
 	evidence := sessionUsageCostEvidence{
 		Usage: &schema.Usage{Known: true},
 		Known: true,
@@ -925,12 +987,18 @@ func sessionLogUsageCost(configDir string) (sessionUsageCostEvidence, error) {
 		return sessionUsageCostEvidence{}, err
 	}
 	for _, path := range paths {
+		if agentName != "" {
+			agent, err := sessionLogAgentName(path)
+			if err != nil {
+				return sessionUsageCostEvidence{}, err
+			}
+			if agent != agentName {
+				continue
+			}
+		}
 		if err := evidence.scanFile(path); err != nil {
 			return sessionUsageCostEvidence{}, err
 		}
-	}
-	if evidence.Calls == 0 {
-		return sessionUsageCostEvidence{}, nil
 	}
 	return evidence, nil
 }
@@ -1402,6 +1470,14 @@ func mergeSemanticReviewEvidence(dst *SemanticReviewEvidence, src SemanticReview
 	dst.Incomplete += src.Incomplete
 	dst.Findings += src.Findings
 	dst.BlockingFindings += src.BlockingFindings
+	dst.ContractRejections += src.ContractRejections
+	dst.ModelCalls += src.ModelCalls
+	dst.CostUSD += src.CostUSD
+	// CostKnown is a conjunctive telemetry property: a run-level total is exact
+	// only when every semantic review child that contributed to it was priced.
+	// summarize initializes the aggregate to true; this merge can only preserve
+	// or clear it.
+	dst.CostKnown = dst.CostKnown && src.CostKnown
 }
 
 // summarize centralizes denominator choices so the JSON and Markdown reports
@@ -1409,7 +1485,7 @@ func mergeSemanticReviewEvidence(dst *SemanticReviewEvidence, src SemanticReview
 // exact known costs, and recovery uses only probes that genuinely interrupted
 // a running invocation.
 func summarize(reports []CaseReport, opt Options) Summary {
-	summary := Summary{SchemaVersion: 1, RunID: opt.RunID, CreatedAt: time.Now().UTC().Format(time.RFC3339), Model: opt.Model, ApprovalMode: opt.ApprovalMode, SandboxNetwork: opt.SandboxNetwork, SandboxReadRoots: append([]string(nil), opt.SandboxReadRoots...), CaseCount: len(reports)}
+	summary := Summary{SchemaVersion: 1, RunID: opt.RunID, CreatedAt: time.Now().UTC().Format(time.RFC3339), Model: opt.Model, ApprovalMode: opt.ApprovalMode, SandboxNetwork: opt.SandboxNetwork, SandboxReadRoots: append([]string(nil), opt.SandboxReadRoots...), CaseCount: len(reports), SemanticReview: SemanticReviewEvidence{CostKnown: true}}
 	knownCost := 0.0
 	for _, report := range reports {
 		if report.Resolved {
@@ -1460,7 +1536,11 @@ func renderMarkdown(s Summary) string {
 	fmt.Fprintf(&b, "| mean known case cost | $%.4f (%d known, %d unknown) |\n", s.MeanCaseCostUSD, s.CostKnownCount, s.CostUnknownCount)
 	fmt.Fprintf(&b, "| recovery | %d/%d attempted probes (%.1f%%) |\n", s.RecoverySucceeded, s.RecoveryAttempted, 100*s.RecoveryRate)
 	fmt.Fprintf(&b, "| false test claims | %d |\n", s.FalseTestClaims)
-	fmt.Fprintf(&b, "| semantic review | %d invocations, %d completed, %d malformed, %d failed, %d incomplete, %d findings (%d blockers) |\n", s.SemanticReview.Invocations, s.SemanticReview.Completed, s.SemanticReview.Malformed, s.SemanticReview.Failed, s.SemanticReview.Incomplete, s.SemanticReview.Findings, s.SemanticReview.BlockingFindings)
+	reviewCost := "unknown"
+	if s.SemanticReview.CostKnown {
+		reviewCost = fmt.Sprintf("$%.4f", s.SemanticReview.CostUSD)
+	}
+	fmt.Fprintf(&b, "| semantic review | %d invocations, %d completed, %d malformed, %d failed, %d incomplete, %d findings (%d blockers), %d contract rejections, %d child calls, %s child cost |\n", s.SemanticReview.Invocations, s.SemanticReview.Completed, s.SemanticReview.Malformed, s.SemanticReview.Failed, s.SemanticReview.Incomplete, s.SemanticReview.Findings, s.SemanticReview.BlockingFindings, s.SemanticReview.ContractRejections, s.SemanticReview.ModelCalls, reviewCost)
 	fmt.Fprintf(&b, "| sandbox network | %t |\n", s.SandboxNetwork)
 	if len(s.SandboxReadRoots) != 0 {
 		fmt.Fprintf(&b, "| sandbox read roots | %s |\n", strings.Join(s.SandboxReadRoots, "<br>"))

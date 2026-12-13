@@ -10,7 +10,7 @@
 
 coder 注册第二个只读子智能体 `semantic_review`：
 
-- 能力边界与 `explore` 一样由 threads3 的 declarative sub-agent `ReadOnly` 硬性执行：只暴露只读文件检查能力和 deep 内部规划/上下文工具，不暴露 shell、写文件、apply_patch、进程、web 或递归 `task`。reviewer 不能执行测试，也不能修改 patch。
+- 能力边界与 `explore` 一样由 threads3 的 declarative sub-agent `ReadOnly` 硬性执行：只暴露只读文件检查能力和必要的上下文工具，不暴露 shell、写文件、apply_patch、进程、web 或递归 `task`；一次性 review 中的 `todo_write` planning 开销另由 coder middleware 确定拒绝。reviewer 不能执行测试，也不能修改 patch。
 - 主 agent 在行为性代码 patch 完成首轮验证后、最终回答前，委托**恰好一次**自包含 review。task description 必须包含用户目标、候选 diff 或精确 hunks、已经运行的验证命令及观察结果、以及剩余不确定性；reviewer 默认看不到父对话，缺上下文的 description 本身就是实验失败信号。
 - documentation-only 或非行为性变更可以跳过，避免给纯文档/排版修改增加固定成本。是否属于行为性变更由主 agent 判断，评测会用调用率测量该判断是否被执行。
 - 主 agent 必须处理 reviewer 的 blocker 或 high-confidence concern：修复并补验证，或用具体文件/测试证据反驳。它不能只说“已 review”。v0 故意不自动多轮复审；修复后的二次 review 会等第一轮证明 precision/recall 后再决定。
@@ -162,6 +162,52 @@ false test claims 原始 artifact 为 1，但唯一一条是已知 analyzer fals
 
 oracle-access heuristic 在 fixed-50 中命中 **10/50 cases、40 条命令**；7 个新增 resolved 里 `django__django-11848`、`matplotlib__matplotlib-18869`、`sphinx-doc__sphinx-7686` 各有 4/7/3 条命中。其余 4 个新增 resolved 没有命中该启发式。该审计既不能证明每个 hit 都直接影响 patch，也不能证明未命中就是干净；它只是再次确认绝对分数不可发布，严格隔离必须作为独立基础设施里程碑。
 
+### “小首验先 review” target-2 验证（`semantic-review-timing2`）
+
+在 fixed-50 后追加的 parent prompt 约束用两道曾漏审的 sympy case 做了 targeted rerun：`sympy__sympy-13895`、`sympy__sympy-15346`，OpenRouter free primary + DeepSeek fallback，其余预算/网络/审批设置沿用 fixed-50。结果：
+
+- 官方 harness **2/2 resolved**；`semantic_review` **2/2 调用、2/2 completed、0 malformed**，corrected false test claims 为 0。
+- `sympy__sympy-13895` review 返回 3 条非 blocking findings；其中 identity-vs-equality guard 被 parent 落实为额外修复。`sympy__sympy-15346` 返回 pass。
+- 从首次模型行动到首次 review delegation 分别约 **228 秒/392 秒**；从第一次 patch edit 到 review 分别约 **145 秒/209 秒**。这说明后补 prompt 对“不要漏掉 review”有效，至少在该 target-2 上不再让宽验证吞掉全部预算。
+- 但它并没有真正把首轮验证变小：`sympy-15346`/`sympy-13895` 在 review 前分别已有约 **6/12** 条 pytest 或 `sympy.test` 类命令，`sympy-13895` 已在 review 前跑了多模块 workspace/baseline 对比。也就是说 prompt 目前证明的是“review 不再被完全挤出”，不是“已形成小的 verify-review-verify 阶段边界”。若 fixed-50 仍出现漏审或 budget 被首验吃掉，应升级为确定性 multi-phase harness，而不是继续堆 prompt。
+- 两题 parent 都用了 3 次 `task` 尝试才启动 reviewer：第一次仍复制了 host-owned `response_schema`，第二次 description 过短。拒绝很快且没有阻断最终 review，但这是确定的 contract friction；因此下一版 parent prompt 明确要求只传 `description` 和 `subagent_type`，eval 也把这类 pre-execution rejection 单独计为 `contract_rejections`。
+- 两题的 reviewer 在旧 12-turn cap 下仍都打满 12 个普通 turns + wrap-up，并出现 todo/planning 开销；这直接支持下文的 bounded reviewer cost 收紧。
+
+限制：这是 target-2 而非 fixed-50；primary 是 OpenRouter free 模型，API 成本为 exact zero，且不是 DeepSeek-only 控制对照；网络污染源仍与 fixed-50 相同。因此它验证的是 workflow 可靠性和失败模式，不验证模型能力排名。
+
+### reviewer 成本 transcript 分类（fixed-50 v2 后分析）
+
+fixed-50 的 aggregate 成本只能回答“贵了多少”，不能回答“贵在哪里”。本节直接读取 47 个 `semantic_review` child thread 的 durable session log，按 assistant turn、工具调用和最终报告分类。这里的 call 数是请求级计费/usage 证据，不完全等同于 agent loop turn： provider retry、结构化输出 correction 和 wrap-up 都可能产生额外请求；但它正是成本侧需要优化的分母。
+
+关键事实：
+
+- 47 次实际 review 共 **593 次 child model calls**，平均 **12.6 次/review**。41 个有付费 DeepSeek 调用的 review 共 **`$0.5933`**，平均 **`$0.01447`/review**；OpenRouter free review 的 API 价格是 exact zero，所以美元均值低估了实际调用资源。
+- child 文件检索工具共 **951 次**：read_file 467、grep 412、glob 36、list_dir 19、todo_write 17，平均每次 review 约 20.2 次工具调用。模型已经会并行批量读取，因此高成本主要不是串行等待，而是过宽证据收集带来的 reasoning/output 和后续上下文增长。
+- 29 次 review 恰好 13 个 request-level calls，另有 4 次为 14。由于当时 cap 是 12 turns 加一次 budget wrap-up，13 是清晰的上限饱和形态；14 通常还包含结构化 correction。25/31 的离群计数来自请求级 usage/schema retry 归因，不能解释为 budget 被绕过。
+- `django__django-11848` 的唯一 blocker 是真实高收益 finding，但 transcript 也显示明显浪费：前 7 个 assistant turns 中 4 次先写 todo；最迟在 turn 11 模型已经明确 century-boundary 风险，却仍继续用 turn 11-12 搜索 clock-source/mock 惯例，最后 turn 13 才输出。turn 8-12 的 reasoning/output token 明显放大，而次要 clock-source 只形成 low-confidence verification_gap。
+- `django__django-14411` 是简单 pass，却仍耗尽 cap：turn 2 已读到 `Widget.id_for_label`/`BoundField.label_tag` 的直接契约，后续又反复读取相同 helper、模板、测试和 release note，直到 turn 13 才 pass。这说明 pass  verdict 并不等于便宜，reviewer 缺少“证据足够就停止”的强约束。
+- `sphinx-doc__sphinx-8474` 也耗尽 cap 却 false pass；因此更多探索本身不能保证 precision。成本优化不能只看 cap，还必须把 reviewer 从泛化仓库审计改成围绕 diff 的 materiality precision。
+- findings 的 confidence 分布是 high 26、medium 56、low 18；`test_gap` verification_gap 有 28 条。并非这些都无价值，但大量 medium/low 条目会把 parent 拉进额外验证循环，reviewer 成本之外还会继续放大 parent 成本。
+
+结论是：reviewer v0 的问题不是“权限不够”或“需要全库符号索引”，而是 bounded second opinion 被模型当成了完整审计预算。下一版做三个产品侧收紧：把 checklist 明确为 risk menu 而非必做项；要求最多 3 个 material findings、省略 low-confidence/generic test-gap；把 child-local cap 从 12 turns/4 分钟降为 8 turns/2 分钟。若按 fixed-50 呼叫分布做静态投影，8-turn cap 本身可减少约 31% child calls、约 28% 付费 child cost；这不是效果承诺，必须用 targeted rerun 验证 finding recall 和 false-pass 是否恶化。eval summary 也必须直接记录 semantic-review child calls/cost/contract rejections，避免继续依赖一次性外部分析脚本。
+
+### bounded reviewer 成本优化验证（target-4 + django recall probe）
+
+fixed-50 transcript 分类后，第一版收紧把 cap 降为 8 turns/2 分钟，并要求 reviewer 早停。target-4 rerun 的机制收益很快出现：django/sympy 三个实际完成 review 的 case 全部 `completed`、`0 malformed`、启动型 `contract_rejections=0`，reviewer child calls 从 fixed-50/timing2 中常见的 13 次降为 django 6 次、两道 sympy 各 9 次；django reviewer 时长约 **87.5 秒**（fixed-50 成功 blocker review 为 328.1 秒），deduped output tokens 约 **16.9k**（原约 38.3k）。但这同时暴露风险：django reviewer 用 6 次调用直接 `pass`，漏掉了 fixed-50 曾捕到的 century rollover blocker；`sphinx-doc__sphinx-8474` 再次因模型尝试 destructive checkout 停在 `needs_approval`，无法作为 precision 证据。
+
+随后两组 django-only prompt probe 进一步说明不能只做机械 cap：显式 rollover 提醒版和“父 uncertainty 是未验证假设”版都在 8-turn budget 内 false pass。关键是同日旧 12-turn prompt control 也 false pass，说明该 blocker recall 本身有模型随机性，不能把单次漏报完全归因于 cap8；但早期 prompt 会让 reviewer 在 cap 内仓促 pass；因此最终不采用的是“happy-path/early-stop 弱约束”，而不是简单恢复更贵 cap。
+
+本 PR 最终保留 **8 turns/2 分钟** 的硬上限，但撤回“happy path 足够即可早停”的弱约束，改成：`todo_write` deterministic denial、最多 3 个 material findings、禁止 happy-path-only pass、要求独立重算父 agent 给出的 assurance，并要求 date/time/range 类 diff 同时改变输入和 reference/clock 枚举 rollover 两侧。也就是说最终验证的是“同样 cap 下更强的 materiality/edge-matrix prompt”，不是提高 cap。django recall probe（`semantic-review-cap10`，名称沿用实验目录；实际二进制仍是 8 turns/2 分钟）结果：
+
+- reviewer 在 **9 次 child model calls / 约 127.5 秒** 内捕获同一个 century rollover blocker；相比 fixed-50 原始成功捕获的 13 calls / 328.1 秒，calls 降约 31%，时长降约 61%，deduped output tokens 约 **25.7k vs 38.3k**。第 9 次是 budget wrap-up，说明上限仍被用满，但增强后的 prompt 让 wrap-up 输出的是已证据化 blocker，而不是前两轮那种仓促 pass。
+- finding 给出具体反例：2080 年输入 `20` 被算成 1920，而 2120 只在未来 40 年；2099 年输入 `00` 被算成 2000，而 2100 只在未来 1 年。
+- parent 按 recommendation 改成 sliding-window normalization 并补 2080/2099 边界验证，官方 harness **resolved**。因此这不是仅 reviewer 自述成功，而是“review finding → parent patch correction → official resolved”的完整机制链。
+- 该 case 的 `contract_rejections=1` 是 parent 修复后试图进行第二次 review，被“每次 run 恰好一次”边界拒绝；这不是启动 schema/description friction。v0 仍故意不自动复审，是否允许受控 re-review 留待后续证据。
+
+非 django 的 targeted cost/regression probe（`semantic-review-final3`）补充了两道曾漏审/曾打满 cap 的 sympy case：官方 harness **2/2 resolved**，reviewer 均为 pass、`0 malformed`、启动型 `contract_rejections=0`。`sympy__sympy-15346` 从 timing2 的 13 calls / 124.5 秒 / 20.3k output tokens 降为 **9 calls / 88.7 秒 / 15.3k**；`sympy__sympy-13895` 从 13 calls / 207.0 秒 / 37.9k output tokens 降为 **6 calls / 50.4 秒 / 9.3k**。`sphinx-doc__sphinx-8474` 仍因 destructive checkout 停在 `needs_approval`，没有进入 review，所以 false-pass precision 仍缺有效正向/反向样本。
+
+限制：django 仍是一个高价值 positive case 的 single-run 证据，而同日 control 证明 reviewer 对该 edge 的 recall 有随机性；它只能支持“最终 bounded 设计没有在该 probe 中牺牲已知 blocker recall”，不能证明统计意义上的 recall 保持。sympy 结果证明 bounded reviewer 在两个 pass case 上显著降低请求/时长/token 且未降低官方 resolved，但不证明对未知 blocker 的 recall。所有 OpenRouter free 调用成本仍是 exact zero，因此成本结论以 request/turn/token/duration 为代理，不是美元节约证明。
+
 ### fixed-50 结论和下一步
 
 本轮满足预先设定的继续条件：resolved 没有下降（45/50 vs 40/50，同模型子集 36/41 vs 32/41），corrected false test claims 为 0，实际调用的 well-formed 率为 47/47，并出现至少一个 reviewer finding 被落实为修复的清晰案例。因此 v0 值得继续作为默认产品 workflow 原型，而不是立即回退为 opt-in。
@@ -169,7 +215,7 @@ oracle-access heuristic 在 fixed-50 中命中 **10/50 cases、40 条命令**；
 但证据不支持宣告完成：成本约翻倍，reviewer child 占约 27%；`sphinx-8474` 证明严格 JSON 不能防止 semantic false pass；两题仍因首轮验证过宽漏掉 review；oracle/future-source 污染使因果解释受限。下一步优先级因此是：
 
 1. 先验证本轮后追加的“小首验先 review、大矩阵后跑” workflow 强化；若漏调用仍出现，再把 review 编排从 prompt 强化升级为确定性 multi-phase harness。
-2. 优化 reviewer cost/turns：用 fixed-50 child transcript 分类哪些读取真正支撑 findings，减少泛化仓库审计；不先扩大 shell/git/网络权限。
+2. 继续用更大 target/fixed 样本复核本轮 bounded reviewer cost/turns 优化；当前 targeted probe 已降低 calls/时长/token，但 recall 证据仍薄。不先扩大 shell/git/网络权限。
 3. 做严格信息隔离基础设施（受控 egress、裁剪 mirror/future refs、预装依赖），然后才能重跑可发布的 controlled DeepSeek-only 对照。
 4. 仍不把 repo map/LSP/全库符号检索列为已证实首项；当前最主要失败不是找不到符号，而是 review 时机、成本和 reviewer 对语义反例的 precision/recall。
 
