@@ -657,10 +657,11 @@ async function refreshRuns(detail) {
 const transcriptTailEntries = 400;
 const transcriptBatchLimit = 500;
 // An opening input receipt necessarily precedes the execution entries it
-// triggers. A small immutable head page is therefore enough to distinguish a
-// cancelled pre-input remote run from a long transcript whose visible tail no
-// longer contains that receipt.
-const transcriptHeadEntries = 100;
+// triggers. Scanning immutable head pages only until that first receipt
+// distinguishes a cancelled pre-input remote run from a long transcript whose
+// visible tail no longer contains the receipt, without fetching the execution
+// history that follows it.
+const transcriptHeadPageEntries = 100;
 const transcriptCacheEntries = 800;
 
 function transcriptRecord(taskID, threadID) {
@@ -707,14 +708,19 @@ async function refreshTranscript(detail) {
         record.headInputKeysLoaded = true;
       } else {
         try {
-          const headData = await api('/v1/threads/' + encodeURIComponent(detail.thread_id) +
-            '/entries?from=0&limit=' + transcriptHeadEntries);
           let sawInput = false;
-          for (const entry of (Array.isArray(headData.entries) ? headData.entries : [])) {
-            const data = entry && entry.data;
-            if (entry.type !== 'agent/input') continue;
-            sawInput = true;
-            if (data && typeof data.key === 'string') record.headInputKeys.add(data.key);
+          for (let headFrom = 0; !sawInput;) {
+            const headData = await api('/v1/threads/' + encodeURIComponent(detail.thread_id) +
+              '/entries?from=' + headFrom + '&limit=' + transcriptHeadPageEntries);
+            const headBatch = Array.isArray(headData.entries) ? headData.entries : [];
+            for (const entry of headBatch) {
+              const data = entry && entry.data;
+              if (entry.type !== 'agent/input') continue;
+              sawInput = true;
+              if (data && typeof data.key === 'string') record.headInputKeys.add(data.key);
+            }
+            if (sawInput || headBatch.length < transcriptHeadPageEntries) break;
+            headFrom += headBatch.length;
           }
           // Positive receipts are immutable, but absence is not: the first
           // refresh can race the worker before it records input. Do not cache
