@@ -384,8 +384,22 @@ func (s *ServiceOperatorMessageStore) AdmittableOperatorMessages(ctx context.Con
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.store.db.QueryContext(ctx, s.store.query(serviceOperatorMessageSelect+` WHERE `+s.store.eq("scope")+` AND (message_state=? OR (message_state=? AND claim_until_ms<?)) AND next_attempt_ms<=? ORDER BY message_seq LIMIT ?`),
-		append(s.store.eqArgs(s.store.scope), ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, now.UnixMilli(), now.UnixMilli(), limit)...)
+	// Admission is intentionally task-fair. Selecting the oldest admittable
+	// row per task prevents one paused conversation with many queued follow-ups
+	// from filling the global scan window and starving unrelated tasks that are
+	// ready to admit their first chat turn.
+	admittable := `(message_state=? OR (message_state=? AND claim_until_ms<?)) AND next_attempt_ms<=?`
+	predicate := s.store.eq("scope") + ` AND ` + admittable
+	query := serviceOperatorMessageSelect + ` WHERE ` + predicate + ` AND message_seq IN (SELECT MIN(message_seq) FROM coder_service_operator_messages WHERE ` + predicate + ` GROUP BY task_id) ORDER BY message_seq LIMIT ?`
+	scopeArgs := s.store.eqArgs(s.store.scope)
+	baseArgs := make([]any, 0, len(scopeArgs)+4)
+	baseArgs = append(baseArgs, scopeArgs...)
+	baseArgs = append(baseArgs, ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, now.UnixMilli(), now.UnixMilli())
+	args := make([]any, 0, len(baseArgs)*2+1)
+	args = append(args, baseArgs...)
+	args = append(args, baseArgs...)
+	args = append(args, limit)
+	rows, err := s.store.db.QueryContext(ctx, s.store.query(query), args...)
 	if err != nil {
 		return nil, fmt.Errorf("list admittable service operator messages: %w", err)
 	}

@@ -83,3 +83,39 @@ func TestServiceOperatorMessageStoreOrderingAndClaims(t *testing.T) {
 		t.Fatalf("failed message projection %+v", failed)
 	}
 }
+
+func TestServiceAdmittableOperatorMessagesIncludeOldestPerTask(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	messages := store.messages
+
+	// A task can accumulate many queued follow-ups while it is paused. The scan
+	// window is task-fair so those rows cannot crowd out the first waiting row
+	// for every unrelated task.
+	for i := 0; i < 101; i++ {
+		if _, err := messages.CreateOperatorMessage(ctx, "task-blocked", "local/operator/task-blocked", "wrapped", "blocked"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ready, err := messages.CreateOperatorMessage(ctx, "task-ready", "local/operator/task-ready", "wrapped", "ready")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admittable, err := messages.AdmittableOperatorMessages(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundReady := false
+	for _, message := range admittable {
+		if message.ID == ready.ID {
+			foundReady = true
+		}
+	}
+	if len(admittable) != 2 || !foundReady {
+		t.Fatalf("task-fair admittable scan len=%d ready=%v rows=%+v", len(admittable), foundReady, admittable)
+	}
+}
