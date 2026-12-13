@@ -1075,16 +1075,17 @@ function queuedOperatorMessages() {
   });
 }
 
-function appendQueuedOperatorMessages(box, visibleConversationText) {
+function appendQueuedOperatorMessages(box, inputKeys) {
   let rendered = 0;
   for (const message of queuedOperatorMessages()) {
     const failed = message.state === 'failed';
     const operatorText = String(message.operator_prompt || '');
     // Queue admission and thread-log visibility are separate durable steps.
-    // Keep the row visible between those steps, but remove it as soon as the
-    // authoritative transcript contains the same operator text so refreshes do
-    // not duplicate the user's own message.
-    if (!failed && operatorText && visibleConversationText.includes(operatorText)) continue;
+    // Correlate with the immutable keyed input receipt rather than message
+    // text: repeating the same instruction must render as another chat row
+    // until that exact durable input, not some older identical text, reaches
+    // the transcript.
+    if (!failed && inputKeys && inputKeys.has('operator-message/' + message.id)) continue;
     const card = el('div', 'transcript-message user queued' + (failed ? ' failed' : ''));
     const label = failed ? 'you · not admitted' : (message.state === 'admitted' ? 'you · admitted' : 'you · queued');
     card.appendChild(el('div', 'transcript-role', label));
@@ -1114,7 +1115,7 @@ function renderTranscript(record) {
     // Queue-first intake can legitimately have durable operator chat before the
     // first worker run creates the thread log. Those rows must not be hidden
     // merely because transcript projection has nothing to load yet.
-    appendQueuedOperatorMessages(box, '');
+    appendQueuedOperatorMessages(box, new Set());
     if (wasNearBottom) scroller.scrollTop = scroller.scrollHeight;
     return;
   }
@@ -1129,11 +1130,11 @@ function renderTranscript(record) {
     box.appendChild(el('div', 'muted small', 'Earlier ancestors of this branch are outside the bounded console tail.'));
   }
   let rendered = 0;
-  let visibleConversationText = '';
+  const inputKeys = new Set();
   for (const entry of active.branch) {
+    if (entry.type === 'agent/input' && entry.data && typeof entry.data.key === 'string') inputKeys.add(entry.data.key);
     const message = transcriptMessage(entry);
     if (!message) continue;
-    if (message.role === 'user') visibleConversationText += '\n' + (message.content || []).map(transcriptBlockText).join('\n');
     const card = el('div', 'transcript-message ' + (message.role || 'unknown'));
     const visibleRole = message.role === 'user' ? 'you' : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown'));
     const title = el('div', 'transcript-role', visibleRole);
@@ -1145,7 +1146,7 @@ function renderTranscript(record) {
       rendered++;
     }
   }
-  rendered += appendQueuedOperatorMessages(box, visibleConversationText);
+  rendered += appendQueuedOperatorMessages(box, inputKeys);
   if (!rendered) box.appendChild(el('div', 'empty', 'No conversation messages in the visible branch tail.'));
   // Follow new output only when the operator was already near the bottom
   // before this refresh replaced the DOM. An explicit upward scroll is a

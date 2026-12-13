@@ -943,6 +943,34 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	if firstOrder < 0 || secondOrder < 0 || secondOrder < firstOrder {
 		t.Fatalf("queued chat messages executed out of order first=%d second=%d: %s", firstOrder, secondOrder, body)
 	}
+	// The chat UI deduplicates by exact durable input receipts rather than by
+	// user text. Keep the wire contract explicit here so repeated identical
+	// instructions can remain distinct client-side rows until each keyed input
+	// is actually recorded.
+	var entries struct {
+		Entries []struct {
+			Type string          `json:"type"`
+			Data json.RawMessage `json:"data"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(body, &entries); err != nil {
+		t.Fatal(err)
+	}
+	inputKeys := map[string]bool{}
+	for _, entry := range entries.Entries {
+		if entry.Type != "agent/input" {
+			continue
+		}
+		var receipt struct {
+			Key string `json:"key"`
+		}
+		if err := json.Unmarshal(entry.Data, &receipt); err == nil {
+			inputKeys[receipt.Key] = true
+		}
+	}
+	if !inputKeys["operator-message/"+queuedRevision.MessageID] || !inputKeys["operator-message/"+secondQueuedRevision.MessageID] {
+		t.Fatalf("queued chat input receipts missing keys=%v body=%s", inputKeys, body)
+	}
 	written, err := os.ReadFile(filepath.Join(approvalIntake.Workspace, "sample.txt"))
 	if err != nil {
 		t.Fatal(err)
