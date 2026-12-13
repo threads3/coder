@@ -1144,6 +1144,14 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 		}
 		prompt = codergithub.IssuePrompt(issue)
 	}
+	// Opening input uses the same durable operator-message store as later chat.
+	// Validate that fixed boundary before workspace/provisioning side effects:
+	// otherwise an oversized prompt can leave a registered task whose very
+	// first queue insert is guaranteed to fail.
+	if err := t3.ValidateServiceOperatorPrompt(prompt); err != nil {
+		writeServiceError(w, http.StatusBadRequest, err)
+		return
+	}
 
 	if placement != "" {
 		sourceKind := t3.ServiceProvisionSourcePath

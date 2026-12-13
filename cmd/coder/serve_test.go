@@ -660,6 +660,19 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 		t.Fatalf("idempotent scan response %+v", scan)
 	}
 
+	beforeOversized, _ := workspace.ListPartial(state)
+	oversizedBody := map[string]any{
+		"repo": repo, "prompt": strings.Repeat("x", 256*1024+1), "model": "openai:coder-fixture", "approval_mode": "auto",
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", oversizedBody)
+	if code != http.StatusBadRequest {
+		t.Fatalf("oversized intake %d: %s", code, body)
+	}
+	afterOversized, _ := workspace.ListPartial(state)
+	if len(afterOversized) != len(beforeOversized) {
+		t.Fatalf("oversized intake persisted a workspace: before %d after %d", len(beforeOversized), len(afterOversized))
+	}
+
 	intakeBody := map[string]any{
 		"repo": repo, "prompt": "inspect sample.txt", "model": "openai:coder-fixture", "approval_mode": "auto",
 	}
