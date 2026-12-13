@@ -14,7 +14,7 @@ import (
 )
 
 func TestWorkerHeartbeatSnapshotDegradesOversizedInventory(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +82,7 @@ func (q *orderedHeartbeatQueue) RemoveWorker(ctx context.Context, workerID strin
 // synchronous refresh unless snapshot construction and the SQL upsert are one
 // critical section.
 func TestHeartbeatPublicationSerializesSnapshotAndWrite(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +195,7 @@ initialHeartbeatVisible:
 // because the newer snapshot can still be published quickly once ordering is
 // established.
 func TestHeartbeatLockWaitDoesNotConsumePublishTimeout(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)

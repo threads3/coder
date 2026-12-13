@@ -24,7 +24,7 @@ func testProvisionSpec() ServiceProvisionSpec {
 // pending rows can be cancelled, claimed rows finish or fail, and only failed
 // rows can be retried explicitly.
 func TestServiceProvisionStoreLifecycle(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +69,7 @@ func TestServiceProvisionStoreLifecycle(t *testing.T) {
 // durable input; an abandoned claim is requeued instead so the stable input key
 // can deduplicate the exact logical prompt.
 func TestServiceProvisionCancelRetryAndStaleRequeue(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -132,7 +132,7 @@ func TestServiceProvisionCancelRetryAndStaleRequeue(t *testing.T) {
 // drain alone cannot see this future work; the provisioning row itself is the
 // durable evidence that must keep decommission fail-closed.
 func TestServiceProvisionBlocksPlacementDecommission(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +181,7 @@ func TestServiceProvisionPromptBoundMatchesIssueIntake(t *testing.T) {
 // tombstone inside that admission edge, the operator can resurrect intake onto
 // a placement that no worker is allowed to serve.
 func TestServiceProvisionRetryRejectedAfterDecommission(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)

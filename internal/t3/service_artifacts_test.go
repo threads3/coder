@@ -11,7 +11,7 @@ import (
 )
 
 func TestServiceArtifactStoreRoundTripAndTombstones(t *testing.T) {
-	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestServiceArtifactStoreRoundTripAndTombstones(t *testing.T) {
 }
 
 func TestServiceArtifactStoreRejectsCorruptChunks(t *testing.T) {
-	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestServiceArtifactStoreRejectsCorruptChunks(t *testing.T) {
 }
 
 func TestServiceArtifactStoreValidation(t *testing.T) {
-	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestServiceArtifactStoreValidation(t *testing.T) {
 }
 
 func TestServiceArtifactReplicationAllowedUsesAssignmentPlacement(t *testing.T) {
-	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
 	if err != nil {
 		t.Fatal(err)
 	}

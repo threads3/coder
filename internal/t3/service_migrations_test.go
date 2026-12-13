@@ -24,7 +24,7 @@ func claimServiceMigrationForTest(t *testing.T, store *ServiceStore, ctx context
 // deliberately exercised out of the same SQL store because independent coder
 // processes must agree on exactly this state sequence.
 func TestServiceMigrationStoreLifecycle(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +77,7 @@ func TestServiceMigrationStoreLifecycle(t *testing.T) {
 // and abandoned claimed steps return to their deterministic input state instead
 // of disappearing.
 func TestServiceMigrationCancelAndStaleRequeue(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -132,7 +132,7 @@ func TestServiceMigrationCancelAndStaleRequeue(t *testing.T) {
 }
 
 func TestServiceMigrationFailedExportCanCancelBeforePackage(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +158,7 @@ func TestServiceMigrationFailedExportCanCancelBeforePackage(t *testing.T) {
 }
 
 func TestServicePlacementDecommissionRequiresMovedAssignments(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -198,7 +198,7 @@ func TestServicePlacementDecommissionRequiresMovedAssignments(t *testing.T) {
 }
 
 func TestServiceMigrationClaimRejectsStaleReplacementSnapshot(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -252,7 +252,7 @@ func TestServiceMigrationClaimRejectsStaleReplacementSnapshot(t *testing.T) {
 }
 
 func TestServiceMigrationRetryResumesPublishedPackageImport(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -290,7 +290,7 @@ func TestServiceMigrationRetryResumesPublishedPackageImport(t *testing.T) {
 }
 
 func TestServiceMigrationRetryFailedExportStartsFresh(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -319,7 +319,7 @@ func TestServiceMigrationRetryFailedExportStartsFresh(t *testing.T) {
 }
 
 func TestServiceMigrationFailedImportCanCancelBeforeMutation(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -351,7 +351,7 @@ func TestServiceMigrationFailedImportCanCancelBeforeMutation(t *testing.T) {
 }
 
 func TestServiceMigrationFailedImportCannotCancelAfterSafetyCheckpoint(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -392,7 +392,7 @@ func TestServiceMigrationFailedImportCannotCancelAfterSafetyCheckpoint(t *testin
 }
 
 func TestServiceMigrationCancelRemovesFailedExportPackageAttempts(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -461,7 +461,7 @@ func TestServiceMigrationCancelRemovesFailedExportPackageAttempts(t *testing.T) 
 
 func TestServicePlacementDecommissionRequiresQueueDrain(t *testing.T) {
 	ctx := t.Context()
-	store, err := OpenServiceStore(filepath.Join(t.TempDir(), "service", "coder.db"))
+	store, err := OpenServiceStore(filepath.Join(serviceTestRoot(t), "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +511,7 @@ func TestMigrationSourceInferenceIgnoresControlPlaneConstructibility(t *testing.
 	}
 	workspaceConfig := []ServiceWorkspace{{Name: "task-control-plane-source", Config: Config{Workdir: t.TempDir()}, Lock: lockFn}}
 
-	controlStore, err := OpenServiceStore(filepath.Join(t.TempDir(), "service", "coder.db"))
+	controlStore, err := OpenServiceStore(filepath.Join(serviceTestRoot(t), "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -524,7 +524,7 @@ func TestMigrationSourceInferenceIgnoresControlPlaneConstructibility(t *testing.
 		t.Fatalf("control-plane-only scan became migration source evidence: %v", err)
 	}
 
-	executionStore, err := OpenServiceStore(filepath.Join(t.TempDir(), "service", "coder.db"))
+	executionStore, err := OpenServiceStore(filepath.Join(serviceTestRoot(t), "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,7 +548,7 @@ func TestMigrationSourceInferenceIgnoresControlPlaneConstructibility(t *testing.
 // explicit, marked scan record proving that the old checkout exists; otherwise
 // an operator can never migrate the task back.
 func TestRetargetedSourceHeartbeatRemainsMigrationEvidence(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -613,7 +613,7 @@ func TestRetargetedSourceHeartbeatRemainsMigrationEvidence(t *testing.T) {
 // scan inventory can exceed the SQL heartbeat bound, but the migrated task
 // itself must still be synchronously visible before routing cutover.
 func TestPublishWorkerHeartbeatNowPrioritizesMigrationCutover(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -694,7 +694,7 @@ func TestPublishWorkerHeartbeatNowPrioritizesMigrationCutover(t *testing.T) {
 // validates against these rows before freezing new input, so stale rows can
 // authorize a target whose bytes no longer exist.
 func TestHeartbeatOmitsDeletedCheckout(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -734,7 +734,7 @@ func TestHeartbeatOmitsDeletedCheckout(t *testing.T) {
 // successful completion deliberately reuses the ordinary cancellation
 // handshake instead of creating a second routing-release protocol.
 func TestServiceMigrationUnlockLifecycle(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
