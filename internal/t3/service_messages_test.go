@@ -1,0 +1,85 @@
+package t3
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestServiceOperatorMessageStoreOrderingAndClaims(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	messages := store.messages
+	if messages == nil {
+		t.Fatal("service store has no operator message store")
+	}
+
+	first, err := messages.CreateOperatorMessage(ctx, "task-a", "local/operator/task-a", "wrapped first", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := messages.CreateOperatorMessage(ctx, "task-a", "local/operator/task-a", "wrapped second", "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := messages.CreateOperatorMessage(ctx, "task-b", "local/operator/task-b", "wrapped other", "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Sequence == 0 || second.Sequence <= first.Sequence || other.Sequence <= second.Sequence {
+		t.Fatalf("message sequences are not monotonic: first=%d second=%d other=%d", first.Sequence, second.Sequence, other.Sequence)
+	}
+	listed, err := messages.OperatorMessagesForTask(ctx, "task-a", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 2 || listed[0].ID != first.ID || listed[1].ID != second.ID || listed[0].OperatorPrompt != "first" {
+		t.Fatalf("task messages out of order: %+v", listed)
+	}
+
+	earlier, err := messages.HasEarlierPendingOperatorMessage(ctx, second)
+	if err != nil || !earlier {
+		t.Fatalf("second message missing first predecessor: %v %v", earlier, err)
+	}
+	earlier, err = messages.HasEarlierPendingOperatorMessage(ctx, first)
+	if err != nil || earlier {
+		t.Fatalf("first message reported a predecessor: %v %v", earlier, err)
+	}
+
+	if err := messages.ClaimOperatorMessage(ctx, first.ID, "worker-a", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := messages.ClaimOperatorMessage(ctx, first.ID, "worker-b", time.Second); !errors.Is(err, ErrServiceOperatorMessageConflict) {
+		t.Fatalf("conflicting claim err=%v", err)
+	}
+	if err := messages.MarkOperatorMessageAdmitted(ctx, first.ID, "worker-a", "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	earlier, err = messages.HasEarlierPendingOperatorMessage(ctx, second)
+	if err != nil || earlier {
+		t.Fatalf("admitted first message still blocks second: %v %v", earlier, err)
+	}
+
+	if err := messages.ClaimOperatorMessage(ctx, second.ID, "worker-a", time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * time.Millisecond)
+	if err := messages.ClaimOperatorMessage(ctx, second.ID, "worker-b", time.Second); err != nil {
+		t.Fatalf("expired claim was not recoverable: %v", err)
+	}
+	if err := messages.FailOperatorMessageClaim(ctx, second.ID, "worker-b", "denied"); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := messages.OperatorMessage(ctx, second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.State != ServiceOperatorMessageFailed || failed.Error != "denied" {
+		t.Fatalf("failed message projection %+v", failed)
+	}
+}

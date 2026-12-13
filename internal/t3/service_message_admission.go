@@ -1,0 +1,204 @@
+package t3
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+const (
+	// Chat admission is deliberately a short polling loop rather than a
+	// process-local wakeup channel: any service process sharing the SQL backend
+	// may insert the row, and portable SQL has no cross-process notification
+	// primitive. The queue/thread log remain authoritative; this loop only
+	// moves durable input across the product boundary when execution is safe.
+	serviceOperatorMessageAdmissionInterval = 250 * time.Millisecond
+	serviceOperatorMessageEnqueueTimeout    = 10 * time.Second
+	serviceOperatorMessageMaxAttempts       = 12
+)
+
+// QueueOperatorMessage stores operator chat input before acknowledging it and
+// then gives this process one immediate admission attempt. The synchronous
+// attempt keeps a ready thread interactive while the background controller
+// provides the actual recovery guarantee after crashes, remote insertion or a
+// temporarily busy thread.
+func (s *Service) QueueOperatorMessage(ctx context.Context, task, thread, prompt, operatorPrompt string) (ServiceOperatorMessage, error) {
+	if s == nil || s.store == nil || s.store.messages == nil {
+		return ServiceOperatorMessage{}, errors.New("service operator message store is unavailable")
+	}
+	message, err := s.store.messages.CreateOperatorMessage(ctx, task, thread, prompt, operatorPrompt)
+	if err != nil {
+		return ServiceOperatorMessage{}, err
+	}
+	// Admission after the durable insert intentionally uses a fresh bounded
+	// context. A browser disconnect must not turn an acknowledged chat row
+	// into client-retried duplicate input merely because the HTTP request was
+	// cancelled between insert and queue publication.
+	admitCtx, cancel := context.WithTimeout(context.Background(), serviceOperatorMessageEnqueueTimeout)
+	_ = s.admitOperatorMessages(admitCtx)
+	cancel()
+	if current, err := s.store.messages.OperatorMessage(ctx, message.ID); err == nil {
+		return current, nil
+	}
+	return message, nil
+}
+
+// OperatorMessagesForTask exposes product chat lifecycle rows without leaking
+// the SQL store through cmd/coder. Prompt is intentionally omitted because the
+// durable thread log becomes the authoritative rendered content after
+// admission; queued rendering uses a separate explicit product payload.
+func (s *Service) OperatorMessagesForTask(ctx context.Context, task string) ([]ServiceOperatorMessage, error) {
+	if s == nil || s.store == nil || s.store.messages == nil {
+		return nil, errors.New("service operator message store is unavailable")
+	}
+	return s.store.messages.OperatorMessagesForTask(ctx, task, 200)
+}
+
+// OperatorMessagePrompt returns the operator-visible prompt for console display
+// of still-unadmitted rows. It is product data rather than workflow evidence;
+// after admission the thread log remains authoritative.
+func (s *Service) OperatorMessagePrompt(ctx context.Context, id string) (string, error) {
+	if s == nil || s.store == nil || s.store.messages == nil {
+		return "", errors.New("service operator message store is unavailable")
+	}
+	message, err := s.store.messages.OperatorMessage(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	return message.OperatorPrompt, nil
+}
+
+func (s *Service) startOperatorMessageAdmission() {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	s.operatorMessageCancel = cancel
+	s.operatorMessageDone = done
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(serviceOperatorMessageAdmissionInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				admitCtx, cancel := context.WithTimeout(ctx, serviceOperatorMessageEnqueueTimeout)
+				_ = s.admitOperatorMessages(admitCtx)
+				cancel()
+			}
+		}
+	}()
+}
+
+func (s *Service) stopOperatorMessageAdmission() {
+	if s.operatorMessageCancel != nil {
+		s.operatorMessageCancel()
+	}
+	if s.operatorMessageDone != nil {
+		<-s.operatorMessageDone
+	}
+}
+
+// admitOperatorMessages performs one bounded best-effort scan. Errors are
+// deliberately not surfaced to a global service error string: individual rows
+// retain their last admission diagnostic, while transient SQL/backend errors
+// are retried on the next tick without making unrelated service reads look
+// broken.
+func (s *Service) admitOperatorMessages(ctx context.Context) error {
+	if s == nil || s.store == nil || s.store.messages == nil {
+		return errors.New("service operator message store is unavailable")
+	}
+	rows, err := s.store.messages.AdmittableOperatorMessages(ctx, 100)
+	if err != nil {
+		return err
+	}
+	seenTasks := map[string]bool{}
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Admittable rows are globally ordered. Only the oldest non-terminal row
+		// for a task may be considered in one pass; otherwise two messages typed
+		// back-to-back could both enter the queue before the first run row becomes
+		// visible, reversing or interleaving user intent.
+		if seenTasks[row.Task] {
+			continue
+		}
+		seenTasks[row.Task] = true
+		if err := s.admitOperatorMessage(ctx, row); err != nil && errors.Is(err, context.Canceled) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) admitOperatorMessage(ctx context.Context, row ServiceOperatorMessage) error {
+	earlier, err := s.store.messages.HasEarlierPendingOperatorMessage(ctx, row)
+	if err != nil || earlier {
+		return err
+	}
+	active, err := s.operatorMessageThreadActive(ctx, row)
+	if err != nil || active {
+		return err
+	}
+	ready, err := s.InputReady(ctx, row.Thread)
+	if err != nil || !ready {
+		return err
+	}
+	if err := s.store.messages.ClaimOperatorMessage(ctx, row.ID, s.workerID, serviceOperatorMessageClaimLease); err != nil {
+		return err
+	}
+	runID, enqueueErr := s.EnqueuePromptWithKey(ctx, row.Task, row.Thread, row.Prompt, "operator-message/"+row.ID)
+	if enqueueErr == nil {
+		if err := s.store.messages.MarkOperatorMessageAdmitted(ctx, row.ID, s.workerID, runID); err != nil {
+			return err
+		}
+		return nil
+	}
+	// Routing authority denials are stable operator-visible outcomes rather
+	// than transient transport failures. Backend/store errors remain queued;
+	// after repeated attempts the row fails closed so one undeliverable message
+	// cannot create an unbounded SQL write loop in every service process.
+	if !errors.Is(enqueueErr, ErrServiceStoreConfigChanged) && (errors.Is(enqueueErr, ErrServiceWorkerAssignmentRevoked) || errors.Is(enqueueErr, ErrServiceWorkerAssignmentConflict) || row.AttemptCount+1 >= serviceOperatorMessageMaxAttempts) {
+		return s.store.messages.FailOperatorMessageClaim(ctx, row.ID, s.workerID, enqueueErr.Error())
+	}
+	// Rotation is an operator recovery boundary rather than a permanently bad
+	// message. Keep it queued across service restart while exponential backoff
+	// prevents every control-plane process from hot-writing the row meanwhile.
+	shift := row.AttemptCount
+	if shift > 6 {
+		shift = 6
+	}
+	retryAfter := 500 * time.Millisecond << shift
+	if errors.Is(enqueueErr, ErrServiceStoreConfigChanged) && retryAfter < 5*time.Second {
+		retryAfter = 5 * time.Second
+	}
+	return s.store.messages.ReleaseOperatorMessageClaim(ctx, row.ID, s.workerID, enqueueErr.Error(), retryAfter)
+}
+
+// operatorMessageThreadActive treats every non-terminal operational run for
+// the same workspace as a barrier. This is intentionally broader than exact
+// thread equality: coder forks share one mutable checkout and workspace lock,
+// so admitting input behind parallel fork work would make chat ordering depend
+// on lock acquisition rather than submission order.
+func (s *Service) operatorMessageThreadActive(ctx context.Context, row ServiceOperatorMessage) (bool, error) {
+	runs, err := s.server.RunsForAgent(ctx, row.Task)
+	if err != nil {
+		return false, fmt.Errorf("list active runs before operator message admission: %w", err)
+	}
+	for _, run := range runs {
+		switch run.Status {
+		// Paused and outcome-unknown rows are not executing invocations. They
+		// still block admission through InputReady because the thread is not at
+		// an input boundary, but they must not become permanent run-list
+		// tombstones: x/serve represents the paused invocation and its later
+		// background resume as separate operational runs.
+		case "done", "failed", "cancelled", "paused", "outcome_unknown":
+			continue
+		default:
+			return true, nil
+		}
+	}
+	return false, nil
+}

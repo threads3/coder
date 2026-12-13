@@ -191,10 +191,11 @@ type serviceReviseRequest struct {
 }
 
 type serviceReviseResponse struct {
-	TaskID string `json:"task_id"`
-	Thread string `json:"thread"`
-	RunID  string `json:"run_id"`
-	Status string `json:"status"`
+	TaskID    string `json:"task_id"`
+	Thread    string `json:"thread"`
+	MessageID string `json:"message_id"`
+	RunID     string `json:"run_id,omitempty"`
+	Status    string `json:"status"`
 }
 
 // serviceRestoreRequest carries the exact immutable checkpoint target chosen by
@@ -742,14 +743,14 @@ func (e serviceActiveRunsError) Error() string {
 	return fmt.Sprintf("active service run %s must finish or be cancelled before restore", strings.Join(parts, ", "))
 }
 
-// revise admits one explicit operator revision into an existing service task.
+// revise stores one explicit operator message for an existing service task.
 // The endpoint is product-level rather than a thin proxy for POST /v1/runs
-// because coder owns two safety decisions here: revision text must be wrapped
-// so pasted review feedback remains untrusted data, and a thread paused for an
-// approval or interrupted mid-invocation must not silently accumulate a new
-// instruction as a failed background run. The input-boundary check is still
-// non-reserving by design; the durable queue remains authoritative if state
-// races after admission.
+// because coder owns the durable chat lifecycle and prompt-authority wrapping:
+// pasted review feedback remains untrusted data, while input typed during a
+// busy invocation or paused approval stays queued in SQL until the service
+// controller observes a real input boundary. Routing/rotation failures that
+// are knowable before storage stay synchronous; x/serve remains authoritative
+// for races after admission.
 func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("revise requires POST"))
@@ -815,29 +816,33 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	ready, err := c.service.InputReady(r.Context(), thread)
-	if errors.Is(err, t3.ErrServiceThreadNotFound) {
-		writeServiceError(w, http.StatusConflict, err)
+	// Retired/decommissioned routing authority is a synchronous product error,
+	// not a durable chat failure that the user has to notice asynchronously.
+	// This precheck is non-reserving; the framework queue transaction remains
+	// authoritative if the assignment races after validation.
+	if err := c.service.ValidatePromptAdmission(r.Context(), id); err != nil {
+		if errors.Is(err, t3.ErrServiceWorkerAssignmentRevoked) || errors.Is(err, t3.ErrServiceWorkerAssignmentConflict) || errors.Is(err, t3.ErrServiceStoreConfigChanged) {
+			writeServiceError(w, http.StatusConflict, err)
+		} else {
+			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("validate prompt admission: %w", err))
+		}
 		return
 	}
-	if err != nil {
-		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("inspect thread input boundary: %w", err))
-		return
-	}
-	if !ready {
-		writeServiceError(w, http.StatusConflict, errors.New("task thread is not at an input boundary"))
-		return
-	}
-	runID, err := c.service.EnqueuePrompt(r.Context(), id, thread, revisionPrompt(prompt))
+	// Chat-first operation stores the exact operator text before
+	// acknowledgement. A service-side controller admits the wrapped prompt only
+	// when the durable thread reaches a real input boundary; this preserves
+	// ordering across running work and paused approvals instead of relying on
+	// browser retries or terminalizing a queued run with a state conflict.
+	message, err := c.service.QueueOperatorMessage(r.Context(), id, thread, revisionPrompt(prompt), prompt)
 	if err != nil {
 		if errors.Is(err, t3.ErrServiceWorkerAssignmentRevoked) {
 			writeServiceError(w, http.StatusConflict, err)
 		} else {
-			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("queue revision run: %w", err))
+			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("queue operator message: %w", err))
 		}
 		return
 	}
-	writeServiceJSON(w, http.StatusAccepted, serviceReviseResponse{TaskID: id, Thread: thread, RunID: runID, Status: "queued"})
+	writeServiceJSON(w, http.StatusAccepted, serviceReviseResponse{TaskID: id, Thread: thread, MessageID: message.ID, RunID: message.RunID, Status: message.State})
 }
 
 // scan is the explicit dynamic-registration boundary for tasks created by a

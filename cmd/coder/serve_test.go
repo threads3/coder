@@ -854,9 +854,27 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	}
 	approvalKey := thread.Pending[0].Key
 	reviseURL := api.URL + "/coder/v1/tasks/" + url.PathEscape(approvalIntake.TaskID) + "/revise"
-	code, body = serviceControlRequest(t, api.Client(), "POST", reviseURL, "control-token", map[string]string{"prompt": "inspect sample.txt after revision"})
-	if code != http.StatusConflict {
-		t.Fatalf("revision while approval pending %d: %s", code, body)
+	code, body = serviceControlRequest(t, api.Client(), "POST", reviseURL, "control-token", map[string]string{"prompt": "inspect sample.txt after revision FIRST_CHAT_ORDER"})
+	if code != http.StatusAccepted {
+		t.Fatalf("chat revision while approval pending %d: %s", code, body)
+	}
+	var queuedRevision struct {
+		MessageID string `json:"message_id"`
+		RunID     string `json:"run_id"`
+	}
+	if err := json.Unmarshal(body, &queuedRevision); err != nil || queuedRevision.MessageID == "" || queuedRevision.RunID != "" {
+		t.Fatalf("queued chat revision admission %s (%v)", body, err)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", reviseURL, "control-token", map[string]string{"prompt": "inspect sample.txt after revision SECOND_CHAT_ORDER"})
+	if code != http.StatusAccepted {
+		t.Fatalf("second queued chat revision %d: %s", code, body)
+	}
+	var secondQueuedRevision struct {
+		MessageID string `json:"message_id"`
+		RunID     string `json:"run_id"`
+	}
+	if err := json.Unmarshal(body, &secondQueuedRevision); err != nil || secondQueuedRevision.MessageID == "" || secondQueuedRevision.RunID != "" {
+		t.Fatalf("second queued chat revision admission %s (%v)", body, err)
 	}
 	resumeBody := map[string]any{
 		"background": true,
@@ -875,6 +893,53 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 		t.Fatalf("background approval admission %s (%v)", body, err)
 	}
 	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", approvalIntake.Thread, admitted.Run, "done")
+	// Messages admitted during the approval pause are ordinary durable
+	// product state, not browser-local retries. They must enter the framework
+	// queue only after the paused invocation resumes and reaches the next input
+	// boundary.
+	detailURL := api.URL + "/coder/v1/tasks/" + url.PathEscape(approvalIntake.TaskID)
+	waitOperatorMessageAdmitted := func(messageID string) string {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			code, body = serviceControlRequest(t, api.Client(), "GET", detailURL, "control-token", nil)
+			if code != http.StatusOK {
+				t.Fatalf("queued chat detail %d: %s", code, body)
+			}
+			var detail struct {
+				OperatorMessages []struct {
+					ID    string `json:"id"`
+					State string `json:"state"`
+					RunID string `json:"run_id"`
+				} `json:"operator_messages"`
+			}
+			if err := json.Unmarshal(body, &detail); err != nil {
+				t.Fatal(err)
+			}
+			for _, message := range detail.OperatorMessages {
+				if message.ID == messageID && message.RunID != "" {
+					return message.RunID
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("queued chat message %s was not admitted after approval: %s", messageID, body)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	queuedRevision.RunID = waitOperatorMessageAdmitted(queuedRevision.MessageID)
+	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", approvalIntake.Thread, queuedRevision.RunID, "done")
+	secondQueuedRevision.RunID = waitOperatorMessageAdmitted(secondQueuedRevision.MessageID)
+	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", approvalIntake.Thread, secondQueuedRevision.RunID, "done")
+	entriesURL := api.URL + "/v1/threads/" + url.PathEscape(approvalIntake.Thread) + "/entries?from=0&limit=200"
+	code, body = serviceControlRequest(t, api.Client(), "GET", entriesURL, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("queued chat entries %d: %s", code, body)
+	}
+	firstOrder := bytes.Index(body, []byte("FIRST_CHAT_ORDER"))
+	secondOrder := bytes.Index(body, []byte("SECOND_CHAT_ORDER"))
+	if firstOrder < 0 || secondOrder < 0 || secondOrder < firstOrder {
+		t.Fatalf("queued chat messages executed out of order first=%d second=%d: %s", firstOrder, secondOrder, body)
+	}
 	written, err := os.ReadFile(filepath.Join(approvalIntake.Workspace, "sample.txt"))
 	if err != nil {
 		t.Fatal(err)

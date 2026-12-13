@@ -298,6 +298,46 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if err := lease.Done(ctx); err != nil {
 				t.Fatal(err)
 			}
+			// Chat-first input admission is product-owned SQL beside the queue.
+			// Exercise sequence allocation, exact-collation lookups, claim CAS and
+			// terminal projection here because placeholder expansion and MySQL
+			// collation behavior differ materially from SQLite.
+			messageTask := fmt.Sprintf("task-message-smoke-%d", time.Now().UnixNano())
+			firstMessage, err := store.messages.CreateOperatorMessage(ctx, messageTask, thread, "wrapped first", "first")
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondMessage, err := store.messages.CreateOperatorMessage(ctx, messageTask, thread, "wrapped second", "second")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if secondMessage.Sequence <= firstMessage.Sequence {
+				t.Fatalf("network operator message sequence first=%d second=%d", firstMessage.Sequence, secondMessage.Sequence)
+			}
+			messageRows, err := store.messages.OperatorMessagesForTask(ctx, messageTask, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(messageRows) != 2 || messageRows[0].ID != firstMessage.ID || messageRows[1].ID != secondMessage.ID {
+				t.Fatalf("network operator message order %+v", messageRows)
+			}
+			admittable, err := store.messages.AdmittableOperatorMessages(ctx, 20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seenAdmittable := false
+			for _, row := range admittable {
+				seenAdmittable = seenAdmittable || row.ID == firstMessage.ID
+			}
+			if !seenAdmittable {
+				t.Fatalf("first network operator message not admittable: %+v", admittable)
+			}
+			if err := store.messages.ClaimOperatorMessage(ctx, firstMessage.ID, "worker-network-smoke", time.Second); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.messages.MarkOperatorMessageAdmitted(ctx, firstMessage.ID, "worker-network-smoke", task.ID); err != nil {
+				t.Fatal(err)
+			}
 			// Artifact transport is product-owned SQL beside the queue. Exercise a
 			// multi-chunk binary payload here because SQLite unit tests cannot catch
 			// PostgreSQL BYTEA/MySQL LONGBLOB driver and placeholder differences.
