@@ -996,7 +996,7 @@ func (evidence *sessionUsageCostEvidence) scanFile(path string) error {
 					evidence.Known = false
 					continue
 				}
-				messageCost, known := estimateCost(spec, message.Usage)
+				messageCost, known := estimateRequestCost(spec, message.Usage)
 				if !known {
 					evidence.Known = false
 					continue
@@ -1033,7 +1033,7 @@ func (evidence *sessionUsageCostEvidence) scanFile(path string) error {
 					evidence.Known = false
 					continue
 				}
-				usageCost, known := estimateCost(spec, &usage)
+				usageCost, known := estimateRequestCost(spec, &usage)
 				if !known {
 					evidence.Known = false
 					continue
@@ -1067,10 +1067,23 @@ func costModelSpec(provider, model string) string {
 	return provider + ":" + model
 }
 
-// estimateCost turns provider token usage into an API-price estimate. Unknown
-// models and incomplete usage are explicit rather than silently treated as
-// zero cost, because zero would make incomplete benchmark runs look cheaper.
+// estimateCost turns cumulative provider token usage into an API-price
+// estimate. Unknown models and incomplete usage are explicit rather than
+// silently treated as zero cost, because zero would make incomplete benchmark
+// runs look cheaper.
 func estimateCost(spec string, usage *schema.Usage) (float64, bool) {
+	return estimateCostAtAggregation(spec, usage, true)
+}
+
+// estimateRequestCost prices usage known to belong to one provider request.
+// This distinction is essential for tiered price cards: an individual request
+// that crosses a tier can be priced exactly, while a cumulative invocation
+// total above that tier may be the sum of many smaller base-tier requests.
+func estimateRequestCost(spec string, usage *schema.Usage) (float64, bool) {
+	return estimateCostAtAggregation(spec, usage, false)
+}
+
+func estimateCostAtAggregation(spec string, usage *schema.Usage, cumulative bool) (float64, bool) {
 	if usage == nil || !usage.Known {
 		return 0, false
 	}
@@ -1098,12 +1111,12 @@ func estimateCost(spec string, usage *schema.Usage) (float64, bool) {
 			providerName, modelName = "", spec
 		}
 		pricing, ok := t3model.DefaultPricing().Lookup(t3model.Info{Provider: providerName, Model: modelName})
-		if !ok || len(pricing.Tiers) != 0 {
+		if !ok || cumulative && len(pricing.Tiers) != 0 {
 			return 0, false
 		}
 		return pricing.Cost(*usage)
 	}
-	if len(entry.Price.Tiers) != 0 && !cumulativeUsageCertainlyBaseTier(*usage, entry.Price.Tiers) {
+	if cumulative && len(entry.Price.Tiers) != 0 && !cumulativeUsageCertainlyBaseTier(*usage, entry.Price.Tiers) {
 		// Catalog tiers are defined per request, while agent.Result.Usage is a
 		// cumulative invocation total. The same total can legitimately represent
 		// one large request or several smaller requests in different tiers, so a

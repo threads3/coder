@@ -816,6 +816,26 @@ func TestCaseUsageAndCostIncludesDirectAuxiliaryUsageEntries(t *testing.T) {
 	}
 }
 
+func TestCaseUsageAndCostPricesTieredIndividualRequests(t *testing.T) {
+	dir := t.TempDir()
+	writeAssistantUsageLog(t, dir, "thread-parent",
+		assistantUsageMessage("large-call", "anthropic", "claude-haiku-5-5", 100001, 10, 0))
+
+	usage, cost, known := caseUsageAndCost("anthropic:claude-haiku-5-5", dir, nil)
+	if !known {
+		t.Fatal("one tier-crossing request made exact per-message cost unknown")
+	}
+	if usage == nil || usage.InputTokens != 100001 || usage.OutputTokens != 10 {
+		t.Fatalf("aggregated usage %+v", usage)
+	}
+	// claude-haiku-5-5 crosses its >100k input tier for this single request:
+	// $0.50/M input and $2.50/M output.
+	want := (100001.0*0.50 + 10.0*2.50) / 1_000_000
+	if math.Abs(cost-want) > 1e-12 {
+		t.Fatalf("cost %.12f, want %.12f", cost, want)
+	}
+}
+
 func TestCaseUsageAndCostMarksIncompleteDurableUsageUnknown(t *testing.T) {
 	dir := t.TempDir()
 	writeAssistantUsageLog(t, dir, "thread-parent",
