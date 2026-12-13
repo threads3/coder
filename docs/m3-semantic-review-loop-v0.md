@@ -10,7 +10,7 @@
 
 coder 注册第二个只读子智能体 `semantic_review`：
 
-- 能力边界与 `explore` 一样由 threads3 的 declarative sub-agent `ReadOnly` 硬性执行：只暴露只读文件检查能力和 deep 内部规划/上下文工具，不暴露 shell、写文件、apply_patch、进程、web 或递归 `task`。reviewer 不能执行测试，也不能修改 patch。
+- 能力边界与 `explore` 一样由 threads3 的 declarative sub-agent `ReadOnly` 硬性执行：只暴露只读文件检查能力和必要的上下文工具，不暴露 shell、写文件、apply_patch、进程、web 或递归 `task`；一次性 review 中的 `todo_write` planning 开销另由 coder middleware 确定拒绝。reviewer 不能执行测试，也不能修改 patch。
 - 主 agent 在行为性代码 patch 完成首轮验证后、最终回答前，委托**恰好一次**自包含 review。task description 必须包含用户目标、候选 diff 或精确 hunks、已经运行的验证命令及观察结果、以及剩余不确定性；reviewer 默认看不到父对话，缺上下文的 description 本身就是实验失败信号。
 - documentation-only 或非行为性变更可以跳过，避免给纯文档/排版修改增加固定成本。是否属于行为性变更由主 agent 判断，评测会用调用率测量该判断是否被执行。
 - 主 agent 必须处理 reviewer 的 blocker 或 high-confidence concern：修复并补验证，或用具体文件/测试证据反驳。它不能只说“已 review”。v0 故意不自动多轮复审；修复后的二次 review 会等第一轮证明 precision/recall 后再决定。
@@ -190,6 +190,21 @@ fixed-50 的 aggregate 成本只能回答“贵了多少”，不能回答“贵
 - findings 的 confidence 分布是 high 26、medium 56、low 18；`test_gap` verification_gap 有 28 条。并非这些都无价值，但大量 medium/low 条目会把 parent 拉进额外验证循环，reviewer 成本之外还会继续放大 parent 成本。
 
 结论是：reviewer v0 的问题不是“权限不够”或“需要全库符号索引”，而是 bounded second opinion 被模型当成了完整审计预算。下一版做三个产品侧收紧：把 checklist 明确为 risk menu 而非必做项；要求最多 3 个 material findings、省略 low-confidence/generic test-gap；把 child-local cap 从 12 turns/4 分钟降为 8 turns/2 分钟。若按 fixed-50 呼叫分布做静态投影，8-turn cap 本身可减少约 31% child calls、约 28% 付费 child cost；这不是效果承诺，必须用 targeted rerun 验证 finding recall 和 false-pass 是否恶化。eval summary 也必须直接记录 semantic-review child calls/cost/contract rejections，避免继续依赖一次性外部分析脚本。
+
+### bounded reviewer 成本优化验证（target-4 + django recall probe）
+
+fixed-50 transcript 分类后，第一版收紧把 cap 降为 8 turns/2 分钟，并要求 reviewer 早停。target-4 rerun 的机制收益很快出现：django/sympy 三个实际完成 review 的 case 全部 `completed`、`0 malformed`、启动型 `contract_rejections=0`，reviewer child calls 从 fixed-50/timing2 中常见的 13 次降为 django 6 次、两道 sympy 各 9 次；django reviewer 时长约 **87.5 秒**（fixed-50 成功 blocker review 为 328.1 秒），deduped output tokens 约 **16.9k**（原约 38.3k）。但这同时暴露风险：django reviewer 用 6 次调用直接 `pass`，漏掉了 fixed-50 曾捕到的 century rollover blocker；`sphinx-doc__sphinx-8474` 再次因模型尝试 destructive checkout 停在 `needs_approval`，无法作为 precision 证据。
+
+随后两组 django-only prompt probe 进一步说明不能只做机械 cap：显式 rollover 提醒版和“父 uncertainty 是未验证假设”版都在 8-turn budget 内 false pass。关键是同日旧 12-turn prompt control 也 false pass，说明该 blocker recall 本身有模型随机性，不能把单次漏报完全归因于 cap8；但早期 prompt 会让 reviewer 在 cap 内仓促 pass；因此最终不采用的是“happy-path/early-stop 弱约束”，而不是简单恢复更贵 cap。
+
+本 PR 最终保留 **8 turns/2 分钟** 的硬上限，但撤回“happy path 足够即可早停”的弱约束，改成：`todo_write` deterministic denial、最多 3 个 material findings、禁止 happy-path-only pass、要求独立重算父 agent 给出的 assurance，并要求 date/time/range 类 diff 同时改变输入和 reference/clock 枚举 rollover 两侧。也就是说最终验证的是“同样 cap 下更强的 materiality/edge-matrix prompt”，不是提高 cap。django recall probe（`semantic-review-cap10`，名称沿用实验目录；实际二进制仍是 8 turns/2 分钟）结果：
+
+- reviewer 在 **9 次 child model calls / 约 127.5 秒** 内捕获同一个 century rollover blocker；相比 fixed-50 原始成功捕获的 13 calls / 328.1 秒，calls 降约 31%，时长降约 61%，deduped output tokens 约 **25.7k vs 38.3k**。第 9 次是 budget wrap-up，说明上限仍被用满，但增强后的 prompt 让 wrap-up 输出的是已证据化 blocker，而不是前两轮那种仓促 pass。
+- finding 给出具体反例：2080 年输入 `20` 被算成 1920，而 2120 只在未来 40 年；2099 年输入 `00` 被算成 2000，而 2100 只在未来 1 年。
+- parent 按 recommendation 改成 sliding-window normalization 并补 2080/2099 边界验证，官方 harness **resolved**。因此这不是仅 reviewer 自述成功，而是“review finding → parent patch correction → official resolved”的完整机制链。
+- 该 case 的 `contract_rejections=1` 是 parent 修复后试图进行第二次 review，被“每次 run 恰好一次”边界拒绝；这不是启动 schema/description friction。v0 仍故意不自动复审，是否允许受控 re-review 留待后续证据。
+
+限制：这仍是一个高价值 positive case 的 single-run 证据，而同日 control 证明 reviewer 对该 edge 的 recall 有随机性；它只能支持“最终 bounded 设计没有在该 probe 中牺牲已知 blocker recall”，不能证明统计意义上的 recall 保持。所有 OpenRouter free 调用成本仍是 exact zero，因此成本结论以 request/turn/token/duration 为代理，不是美元节约证明。
 
 ### fixed-50 结论和下一步
 

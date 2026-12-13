@@ -248,11 +248,11 @@ func TestSemanticReviewSubAgentIsRegisteredReadOnly(t *testing.T) {
 		switch requests.Add(1) {
 		case 1:
 			system := requestSystemText(req)
-			sawParentGuidance.Store(strings.Contains(system, "semantic_review") && strings.Contains(system, "exactly one self-contained review") && strings.Contains(system, "semantic_review cannot run git") && strings.Contains(system, "exact unified candidate diff") && strings.Contains(system, "report schema is fixed by coder") && strings.Contains(system, "never copy or supply response_schema") && strings.Contains(system, "do not ask semantic_review for another report shape") && strings.Contains(system, "broad or long-running regression matrix before the review"))
+			sawParentGuidance.Store(strings.Contains(system, "semantic_review") && strings.Contains(system, "exactly one self-contained review") && strings.Contains(system, "semantic_review cannot run git") && strings.Contains(system, "exact unified candidate diff") && strings.Contains(system, "report schema is fixed by coder") && strings.Contains(system, "never copy or supply response_schema") && strings.Contains(system, "do not ask semantic_review for another report shape") && strings.Contains(system, "broad or long-running regression matrix before the review") && strings.Contains(system, "unverified assurances"))
 			sseTool(w, "delegate-review", "task", validSemanticReviewTaskInput(t))
 		case 2:
 			system := requestSystemText(req)
-			sawChildPrompt.Store(strings.Contains(system, "read-only semantic patch reviewer") && strings.Contains(system, "exactly one JSON object") && strings.Contains(system, "only verification_gap findings means \"inconclusive\"") && strings.Contains(system, "overrides any parent-requested report shape") && strings.Contains(system, "not a mandatory checklist") && strings.Contains(system, "Report at most three material findings"))
+			sawChildPrompt.Store(strings.Contains(system, "read-only semantic patch reviewer") && strings.Contains(system, "exactly one JSON object") && strings.Contains(system, "only verification_gap findings means \"inconclusive\"") && strings.Contains(system, "overrides any parent-requested report shape") && strings.Contains(system, "not a mandatory checklist") && strings.Contains(system, "vary both the input and the reference/clock") && strings.Contains(system, "happy path alone") && strings.Contains(system, "unverified hypothesis") && strings.Contains(system, "Report at most three material findings"))
 			for _, message := range req.Messages {
 				if message.Role == "user" && bytes.Contains(message.Content, []byte("additionalProperties")) && bytes.Contains(message.Content, []byte("confidence")) && bytes.Contains(message.Content, []byte("maxItems")) {
 					sawSchemaInjection.Store(true)
