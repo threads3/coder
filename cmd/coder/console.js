@@ -2885,6 +2885,13 @@ function installSplitter() {
 function install() {
   applyTheme(localStorage.getItem('coder-console-theme') || document.documentElement.dataset.theme || 'dark');
   installSplitter();
+  if (desktopBridge && typeof desktopBridge.onLinkError === 'function') {
+    desktopBridge.onLinkError((details) => {
+      const rawURL = String(details.url || '');
+      const shownURL = rawURL.length > 140 ? rawURL.slice(0, 140) + '…' : rawURL;
+      setMessage('Could not open link ' + shownURL + ': ' + String(details.error || 'unknown error'));
+    });
+  }
   if (state.desktop) $('tokenCard').classList.add('hidden');
   updateConnectionStatus();
   $('themeToggle').addEventListener('click', () => {

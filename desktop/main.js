@@ -186,7 +186,14 @@ function installNavigationGuard(window, url) {
     try {
       const target = new URL(details.url);
       if (target.protocol === 'https:' || target.protocol === 'http:' || target.protocol === 'mailto:') {
-        void shell.openExternal(target.href);
+        shell.openExternal(target.href).catch((error) => {
+          if (!window.isDestroyed()) {
+            window.webContents.send('coder-desktop:link-error', {
+              url: target.href,
+              error: error && error.message ? error.message : String(error || 'unknown error'),
+            });
+          }
+        });
       }
     } catch (_) {}
     return { action: 'deny' };
