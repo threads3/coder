@@ -208,6 +208,32 @@ func TestExploreSubAgentIsRegisteredReadOnly(t *testing.T) {
 	}
 }
 
+const validSemanticReviewDescription = `GOAL_AND_CONSTRAINTS:
+Implement the documented no-ID sentinel exactly; make the smallest behavioral patch and preserve unrelated work.
+
+CANDIDATE_DIFF:
+diff --git a/render.go b/render.go
+--- a/render.go
++++ b/render.go
+@@ -10,7 +10,7 @@ func id_for_label(label string) string {
+-	return ""
++	return None
+ }
+
+VERIFICATION:
+python -m pytest tests/test_render.py -q -> passed, 1 test.
+UNCERTAINTY:
+The exact no-ID sentinel semantics still need review against contract.txt.`
+
+func validSemanticReviewTaskInput(t *testing.T) string {
+	t.Helper()
+	description, err := json.Marshal(validSemanticReviewDescription)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return `{"description":` + string(description) + `,"subagent_type":"semantic_review"}`
+}
+
 func TestSemanticReviewSubAgentIsRegisteredReadOnly(t *testing.T) {
 	workdir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(workdir, "contract.txt"), []byte("id_for_label returns None when no ID is available\n"), 0o600); err != nil {
@@ -222,8 +248,8 @@ func TestSemanticReviewSubAgentIsRegisteredReadOnly(t *testing.T) {
 		switch requests.Add(1) {
 		case 1:
 			system := requestSystemText(req)
-			sawParentGuidance.Store(strings.Contains(system, "semantic_review") && strings.Contains(system, "exactly one self-contained review") && strings.Contains(system, "report schema is fixed by coder") && strings.Contains(system, "do not ask semantic_review for another report shape"))
-			sseTool(w, "delegate-review", "task", `{"description":"Goal: implement the documented no-ID sentinel. Diff: return empty string from id_for_label. Verification: focused rendering test passed. Uncertainty: exact sentinel semantics.","subagent_type":"semantic_review"}`)
+			sawParentGuidance.Store(strings.Contains(system, "semantic_review") && strings.Contains(system, "exactly one self-contained review") && strings.Contains(system, "semantic_review cannot run git") && strings.Contains(system, "exact unified candidate diff") && strings.Contains(system, "report schema is fixed by coder") && strings.Contains(system, "do not ask semantic_review for another report shape"))
+			sseTool(w, "delegate-review", "task", validSemanticReviewTaskInput(t))
 		case 2:
 			system := requestSystemText(req)
 			sawChildPrompt.Store(strings.Contains(system, "read-only semantic patch reviewer") && strings.Contains(system, "exactly one JSON object") && strings.Contains(system, "only verification_gap findings means \"inconclusive\"") && strings.Contains(system, "overrides any parent-requested report shape"))
@@ -292,6 +318,105 @@ func TestSemanticReviewSubAgentIsRegisteredReadOnly(t *testing.T) {
 	}
 	if reviewCall == nil || !strings.Contains(reviewCall.OutputText, `"verdict":"concerns"`) {
 		t.Fatalf("committed semantic review call %+v", result.ToolCalls)
+	}
+}
+
+func TestSemanticReviewBudgetCapsActiveReviewer(t *testing.T) {
+	workdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workdir, "contract.txt"), []byte("id_for_label returns None when no ID is available\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reportJSON := `{"verdict":"pass","summary":"bounded review found no material semantic concern","findings":[]}`
+
+	var parentRequests, childRequests atomic.Int32
+	var sawWrapup, wrapupRemovedTools atomic.Bool
+	s := interactiveFixtureAt(t, workdir, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		system := requestSystemText(req)
+		if strings.Contains(system, "read-only semantic patch reviewer") {
+			n := childRequests.Add(1)
+			if n <= 12 {
+				if len(req.Tools) == 0 {
+					t.Errorf("semantic review child request %d lost tools before budget exhaustion", n)
+				}
+				sseTool(w, "review-read-"+strconv.Itoa(int(n)), "read_file", `{"path":"contract.txt"}`)
+				return
+			}
+			if n != 13 {
+				t.Errorf("semantic review continued after its bounded wrap-up request: child request %d", n)
+				http.Error(w, "unexpected child continuation", http.StatusBadRequest)
+				return
+			}
+			for _, message := range req.Messages {
+				if bytes.Contains(message.Content, []byte("run budget is exhausted")) {
+					sawWrapup.Store(true)
+				}
+			}
+			wrapupRemovedTools.Store(len(req.Tools) == 0)
+			sseReply(w, map[string]any{"content": reportJSON}, "stop")
+			return
+		}
+
+		n := parentRequests.Add(1)
+		switch n {
+		case 1:
+			sseTool(w, "delegate-review", "task", validSemanticReviewTaskInput(t))
+		case 2:
+			if !strings.Contains(requestToolText(req), `"verdict":"pass"`) {
+				t.Errorf("parent did not receive bounded semantic review report: %q", requestToolText(req))
+			}
+			sseReply(w, map[string]any{"content": "Bounded review complete."}, "stop")
+		default:
+			t.Errorf("unexpected extra parent request %d", n)
+			http.Error(w, "unexpected extra parent request", http.StatusBadRequest)
+		}
+	})
+	result, err := s.Run(t.Context(), "semantic-review-budget-fixture", "Review the behavioral patch", func(Event) error { return nil })
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if parentRequests.Load() != 2 || childRequests.Load() != 13 || !sawWrapup.Load() || !wrapupRemovedTools.Load() {
+		t.Fatalf("parent=%d child=%d wrapup=%v noTools=%v", parentRequests.Load(), childRequests.Load(), sawWrapup.Load(), wrapupRemovedTools.Load())
+	}
+}
+
+func TestSemanticReviewDelegationContractRejectsIncompleteAndRepeat(t *testing.T) {
+	workdir := t.TempDir()
+	reportJSON := `{"verdict":"pass","summary":"contract evidence is sufficient","findings":[]}`
+	var parentRequests, childRequests atomic.Int32
+	var sawIncompleteRejection, sawRepeatRejection atomic.Bool
+	s := interactiveFixtureAt(t, workdir, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		if strings.Contains(requestSystemText(req), "read-only semantic patch reviewer") {
+			childRequests.Add(1)
+			sseReply(w, map[string]any{"content": reportJSON}, "stop")
+			return
+		}
+
+		n := parentRequests.Add(1)
+		switch n {
+		case 1:
+			sseTool(w, "incomplete-review", "task", `{"description":"Review the patch","subagent_type":"semantic_review"}`)
+		case 2:
+			sawIncompleteRejection.Store(strings.Contains(requestToolText(req), "rejected before execution") && strings.Contains(requestToolText(req), "GOAL_AND_CONSTRAINTS"))
+			sseTool(w, "valid-review", "task", validSemanticReviewTaskInput(t))
+		case 3:
+			if !strings.Contains(requestToolText(req), `"verdict":"pass"`) {
+				t.Errorf("valid semantic review did not execute: %q", requestToolText(req))
+			}
+			sseTool(w, "repeat-review", "task", validSemanticReviewTaskInput(t))
+		case 4:
+			sawRepeatRejection.Store(strings.Contains(requestToolText(req), "already used its one semantic review"))
+			sseReply(w, map[string]any{"content": "done"}, "stop")
+		default:
+			t.Errorf("unexpected extra parent request %d", n)
+			http.Error(w, "unexpected extra parent request", http.StatusBadRequest)
+		}
+	})
+	result, err := s.Run(t.Context(), "semantic-review-contract-fixture", "Review the behavioral patch", func(Event) error { return nil })
+	if err != nil || result.Status != Completed {
+		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if parentRequests.Load() != 4 || childRequests.Load() != 1 || !sawIncompleteRejection.Load() || !sawRepeatRejection.Load() {
+		t.Fatalf("parent=%d child=%d incomplete=%v repeat=%v", parentRequests.Load(), childRequests.Load(), sawIncompleteRejection.Load(), sawRepeatRejection.Load())
 	}
 }
 

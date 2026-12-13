@@ -1058,7 +1058,13 @@ func costModelSpec(provider, model string) string {
 	if model == "" {
 		return ""
 	}
-	if strings.Contains(model, ":") {
+	// OpenRouter model IDs commonly contain both a vendor slash and a `:free`
+	// suffix (for example `meta/muse-ember-1.1:free`). A bare strings.Contains
+	// check would mistake that suffix for provider qualification and then price
+	// the model as vendor `meta` rather than OpenRouter. Treat the model as
+	// already qualified only when the colon belongs to a provider prefix before
+	// any slash; suffixes after the slash are part of the upstream model ID.
+	if colon, slash := strings.Index(model, ":"), strings.Index(model, "/"); colon >= 0 && (slash < 0 || colon < slash) {
 		return model
 	}
 	if provider == "" {

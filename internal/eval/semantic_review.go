@@ -66,6 +66,14 @@ func AnalyzeSemanticReviewEvidence(calls []t3.ToolCall) SemanticReviewEvidence {
 		if err := json.Unmarshal(call.Input, &input); err != nil || input.SubagentType != t3.SemanticReviewSubagent {
 			continue
 		}
+		// Contract middleware answers invalid delegations before starting the
+		// child. Those parent-visible corrections are useful transcript evidence,
+		// but counting them as reviewer invocations would make "the model needed
+		// several retries to supply the diff" indistinguishable from "several
+		// reviewers actually ran".
+		if strings.HasPrefix(strings.TrimSpace(call.OutputText), t3.SemanticReviewRejectionPrefix) {
+			continue
+		}
 		out.Invocations++
 		switch {
 		case call.IsError:
