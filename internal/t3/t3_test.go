@@ -399,6 +399,12 @@ The candidate diff still needs review.`
 	if problem := semanticReviewInputProblem(semanticReviewTaskInput{Description: validSemanticReviewDescription, SubagentType: SemanticReviewSubagent}); problem != "" {
 		t.Fatalf("valid self-contained review input rejected: %s", problem)
 	}
+
+	quotedHeading := strings.Replace(validSemanticReviewDescription, "@@ -10,7 +10,7 @@ func id_for_label(label string) string {\n-\treturn \"\"", "@@ -10,7 +10,7 @@ func id_for_label(label string) string {\n VERIFICATION:\n-\treturn \"\"", 1)
+	if problem := semanticReviewInputProblem(semanticReviewTaskInput{Description: quotedHeading, SubagentType: SemanticReviewSubagent}); problem != "" {
+		t.Fatalf("diff context quoting a later heading rejected: %s", problem)
+	}
+
 }
 
 func TestSemanticReviewDelegationContractRejectsIncompleteAndRepeat(t *testing.T) {

@@ -114,10 +114,10 @@ func semanticReviewInputProblem(in semanticReviewTaskInput) string {
 	// The reviewer can inspect files but cannot execute git. Diff markers in
 	// GOAL_AND_CONSTRAINTS, VERIFICATION or UNCERTAINTY do not tell it which
 	// uncommitted lines changed, so the evidence must be inside the actual
-	// CANDIDATE_DIFF section. Require both a hunk/diff marker and at least one
-	// added or removed line: a bare "@@" mention is still just prose about a
-	// diff, not the candidate patch itself. This is a workflow guardrail, not a
-	// parser for the patch; the reviewer remains responsible for judging whether
+	// CANDIDATE_DIFF section. Require both a hunk/diff marker and payload
+	// evidence in the form of added or removed text lines. A bare "@@" mention is
+	// just prose about a diff, not the candidate patch itself. This is a guardrail,
+	// not a parser for the patch; the reviewer remains responsible for judging whether
 	// the copied evidence is complete.
 	candidate := semanticReviewSection(description, "CANDIDATE_DIFF:", "VERIFICATION:")
 	if strings.TrimSpace(candidate) == "" {
@@ -133,16 +133,33 @@ func semanticReviewInputProblem(in semanticReviewTaskInput) string {
 }
 
 func semanticReviewSection(description, start, end string) string {
-	startIndex := strings.Index(description, start)
-	if startIndex < 0 {
+	// Headings are line-oriented prompt syntax, not arbitrary substrings. This
+	// distinction matters inside unified diffs: a context or added line may quote
+	// text such as "VERIFICATION:", but in a well-formed diff it is prefixed by a
+	// context space or plus sign and therefore is not the parent's next section.
+	inSection := false
+	found := false
+	terminated := false
+	var lines []string
+	for _, line := range strings.Split(description, "\n") {
+		heading := strings.TrimRight(line, " \t")
+		if heading == start {
+			inSection = true
+			found = true
+			continue
+		}
+		if inSection && heading == end {
+			terminated = true
+			break
+		}
+		if inSection {
+			lines = append(lines, line)
+		}
+	}
+	if !found || !terminated {
 		return ""
 	}
-	rest := description[startIndex+len(start):]
-	endIndex := strings.Index(rest, end)
-	if endIndex < 0 {
-		return ""
-	}
-	return rest[:endIndex]
+	return strings.Join(lines, "\n")
 }
 
 func semanticReviewHasChangedLines(diff string) bool {
