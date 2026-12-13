@@ -113,6 +113,10 @@ async function verifyDesktopService(url, token) {
 async function waitForService(url, deadline) {
   while (Date.now() < deadline) {
     if (await serviceReachable(url)) return true;
+    // spawn(2) reports a missing or non-executable binary asynchronously. A
+    // readiness loop must not hide that exact startup error behind fifteen
+    // seconds of polling and then report only a timeout.
+    if (serviceStartError) return false;
     await new Promise((resolve) => setTimeout(resolve, STARTUP_POLL_MS));
   }
   return false;
@@ -139,6 +143,10 @@ function startService(url) {
   });
   child.stdout.on('data', appendServiceLog);
   child.stderr.on('data', appendServiceLog);
+  child.on('error', (error) => {
+    serviceStartError = error;
+    appendServiceLog('coder service failed to start: ' + error.message + '\n');
+  });
   child.on('exit', (code, signal) => {
     if (!quitting) {
       appendServiceLog(`coder service exited early (code ${code}, signal ${signal})\n`);
@@ -180,9 +188,11 @@ function installNavigationGuard(window, url) {
 async function boot() {
   const serveURL = parseLoopbackURL(process.env.CODER_SERVE_URL || DEFAULT_SERVE_URL);
   if (!(await serviceReachable(serveURL))) {
+    serviceStartError = null;
     startService(serveURL);
     if (!(await waitForService(serveURL, Date.now() + STARTUP_TIMEOUT_MS))) {
-      throw new Error('coder service did not become ready on ' + serveURL.origin);
+      const detail = serviceStartError ? ': ' + serviceStartError.message : '';
+      throw new Error('coder service did not become ready on ' + serveURL.origin + detail);
     }
   }
 
