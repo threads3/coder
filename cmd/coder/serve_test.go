@@ -470,6 +470,9 @@ func TestServiceControlRotationBlocksMutation(t *testing.T) {
 	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/task-rotated/operator-messages/om-rotated/cancel", "control-token", nil); code != http.StatusConflict {
 		t.Fatalf("rotated operator message cancel %d: %s", code, body)
 	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/task-rotated/publish", "control-token", map[string]bool{"confirm": true}); code != http.StatusConflict {
+		t.Fatalf("rotated publish %d: %s", code, body)
+	}
 	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/issue-watches", "control-token", map[string]string{"repo": "threads3/coder", "placement": "coder-exec-target"}); code != http.StatusConflict {
 		t.Fatalf("rotated issue watch create %d: %s", code, body)
 	}

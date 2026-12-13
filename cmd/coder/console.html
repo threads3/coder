@@ -91,6 +91,7 @@
                   <button type="button" class="detail-tab active" id="detailTabChat" data-detail-tab="chat" role="tab" aria-selected="true" aria-controls="detailPanelChat">Chat</button>
                   <button type="button" class="detail-tab" id="detailTabRuns" data-detail-tab="runs" role="tab" aria-selected="false" aria-controls="detailPanelRuns" tabindex="-1">Runs</button>
                   <button type="button" class="detail-tab" id="detailTabArtifacts" data-detail-tab="artifacts" role="tab" aria-selected="false" aria-controls="detailPanelArtifacts" tabindex="-1">Artifacts</button>
+                  <button type="button" class="detail-tab" id="detailTabDelivery" data-detail-tab="delivery" role="tab" aria-selected="false" aria-controls="detailPanelDelivery" tabindex="-1">Delivery</button>
                   <button type="button" class="detail-tab" id="detailTabOperations" data-detail-tab="operations" role="tab" aria-selected="false" aria-controls="detailPanelOperations" tabindex="-1">Operations</button>
                 </div>
 
@@ -112,6 +113,13 @@
                       <p class="muted small">Approve, reject, edit replacement input when offered, respond without running when appropriate, continue, or reconcile exactly one durable decision at a time.</p>
                     </div>
                     <div id="pendingList"></div>
+                  </div>
+                  <div id="chatDeliveryNudge" class="chat-delivery-nudge hidden">
+                    <div class="chat-delivery-copy">
+                      <strong id="chatDeliveryTitle">Patch ready for review</strong>
+                      <span id="chatDeliveryCopy" class="muted small">Review the exact artifacts before publishing.</span>
+                    </div>
+                    <button id="openDeliveryButton" type="button" class="secondary">Review and publish</button>
                   </div>
                   <form id="revisionForm" class="chat-composer">
                     <label class="composer-label">Message coder
@@ -144,6 +152,56 @@
                     <button id="loadEvidenceButton" type="button" class="secondary">evidence.json</button>
                   </div>
                   <div id="artifactView" class="output artifact-view"></div>
+                </section>
+
+                <section class="detail-panel hidden scroll-panel" id="detailPanelDelivery" data-detail-panel="delivery" role="tabpanel" aria-labelledby="detailTabDelivery" tabindex="0" hidden>
+                  <div class="panel-copy">
+                    <h3>Delivery</h3>
+                    <p class="muted small">Review the exact patch and evidence in Artifacts first. Publishing is an explicit operator write; the model never receives the GitHub credential or controls this action.</p>
+                  </div>
+                  <div id="publicationSummary" class="publication-summary"></div>
+
+                  <div class="operation-section publication-action" id="publicationActionSection">
+                    <h3 id="publishActionTitle">Publish reviewed patch</h3>
+                    <p class="muted small" id="publishActionCopy">The service materializes exactly the reviewed patch bytes into a temporary commit. Coder never commits or pushes the live task worktree directly.</p>
+                    <div class="row control-row review-artifact-actions">
+                      <button id="reviewPatchButton" type="button" class="secondary">Review patch.diff</button>
+                      <button id="reviewEvidenceButton" type="button" class="secondary">Review evidence.json</button>
+                    </div>
+                    <label class="check-row publish-review-check">
+                      <input id="publishReviewed" type="checkbox">
+                      <span>I reviewed the current <strong>patch.diff</strong> and <strong>evidence.json</strong> artifacts for this task.</span>
+                    </label>
+                    <div class="publish-options">
+                      <label id="publishBranchRow">Branch override
+                        <input id="publishBranch" type="text" placeholder="auto: coder/issue-…" autocomplete="off">
+                      </label>
+                      <label class="check-row" id="publishDraftRow">
+                        <input id="publishDraft" type="checkbox">
+                        <span>Open as draft pull request</span>
+                      </label>
+                      <label class="check-row">
+                        <input id="publishIncludeEvidence" type="checkbox">
+                        <span>Include exact successful test commands in the PR body</span>
+                      </label>
+                    </div>
+                    <p class="muted small">By default only evidence counts and the artifact digest are uploaded. Commands can contain local paths or internal names; include them only when they are appropriate for a public PR.</p>
+                    <div class="row control-row">
+                      <button id="publishButton" type="button" disabled>Publish to GitHub</button>
+                      <span id="publishHint" class="muted small"></span>
+                    </div>
+                  </div>
+
+                  <div class="operation-section publication-status-section">
+                    <div class="section-heading-row">
+                      <div>
+                        <h3>Pull request status</h3>
+                        <p class="muted small">Read-only GitHub head, check, review, and comment projection. Feedback text is displayed for the operator and is never fed back into the agent automatically.</p>
+                      </div>
+                      <button id="refreshPublicationStatusButton" type="button" class="secondary">Refresh status</button>
+                    </div>
+                    <div id="publicationStatusView"></div>
+                  </div>
                 </section>
 
                 <section class="detail-panel hidden scroll-panel" id="detailPanelOperations" data-detail-panel="operations" role="tabpanel" aria-labelledby="detailTabOperations" tabindex="0" hidden>

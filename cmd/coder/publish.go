@@ -121,8 +121,16 @@ func validatePublishTarget(ctx context.Context, w workspace.Workspace, client co
 // materializeReviewedPatch refreshes the patch artifact immediately before
 // publication and materializes exactly those bytes. The patch file is the
 // operator-reviewed artifact; this helper intentionally does not inspect or
-// commit the task worktree directly.
+// commit the task worktree directly. The console can additionally pin the
+// digest of the bytes it actually displayed; comparing after extraction closes
+// the race in which a still-running task changes the worktree between artifact
+// review and the explicit publish click. The CLI leaves the digest empty and
+// therefore preserves its original --yes-only confirmation contract.
 func materializeReviewedPatch(ctx context.Context, state string, w workspace.Workspace) (string, func() error, error) {
+	return materializeReviewedPatchWithDigest(ctx, state, w, "")
+}
+
+func materializeReviewedPatchWithDigest(ctx context.Context, state string, w workspace.Workspace, reviewedSHA256 string) (string, func() error, error) {
 	artifact, err := workspace.WritePatchArtifact(ctx, state, w)
 	if err != nil {
 		return "", nil, fmt.Errorf("refresh reviewed patch artifact: %w", err)
@@ -134,6 +142,13 @@ func materializeReviewedPatch(ctx context.Context, state string, w workspace.Wor
 	if err != nil {
 		return "", nil, err
 	}
+	if reviewedSHA256 != "" {
+		sum := sha256.Sum256(patch)
+		actual := fmt.Sprintf("%x", sum)
+		if !strings.EqualFold(actual, reviewedSHA256) {
+			return "", nil, fmt.Errorf("reviewed patch digest mismatch: reopen patch.diff and confirm publication again (reviewed %s, current %s)", reviewedSHA256, actual)
+		}
+	}
 	commit, cleanup, err := workspace.MaterializePatchCommit(ctx, w, string(patch), publishCommitMessage(w))
 	if err != nil {
 		return "", nil, err
@@ -141,37 +156,61 @@ func materializeReviewedPatch(ctx context.Context, state string, w workspace.Wor
 	return commit, cleanup, nil
 }
 
+type publishTaskOptions struct {
+	Yes             bool
+	Draft           bool
+	IncludeEvidence bool
+	Update          bool
+	Branch          string
+	// ReviewedPatchSHA256 is an optional caller-supplied digest binding. The
+	// CLI historically treats --yes itself as the review boundary; the console
+	// additionally binds that confirmation to the exact patch bytes it fetched
+	// for display so a still-running task cannot replace the diff between review
+	// and publication without forcing a fresh review.
+	ReviewedPatchSHA256    string
+	ReviewedEvidenceSHA256 string
+}
+
 func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("usage: coder task publish <task-id> --yes [--branch=<name>] [--draft] [--include-evidence] [--update]")
 	}
 	id := args[0]
-	var yes, draft, includeEvidence, update bool
-	var branch string
+	var opts publishTaskOptions
 	for _, arg := range args[1:] {
 		switch {
 		case arg == "--yes":
-			yes = true
+			opts.Yes = true
 		case arg == "--draft":
-			draft = true
+			opts.Draft = true
 		case arg == "--include-evidence":
-			includeEvidence = true
+			opts.IncludeEvidence = true
 		case arg == "--update":
-			update = true
+			opts.Update = true
 		case arg == "--branch":
 			return errors.New("--branch requires a value; use --branch=<name>")
 		case strings.HasPrefix(arg, "--branch="):
-			branch = strings.TrimPrefix(arg, "--branch=")
+			opts.Branch = strings.TrimPrefix(arg, "--branch=")
 		default:
 			return fmt.Errorf("unknown publish flag %q", arg)
 		}
 	}
-	if !yes {
-		return errors.New("publish writes a branch and pull request to GitHub; rerun with --yes after reviewing the patch")
-	}
 	state, err := workspace.StateDir()
 	if err != nil {
 		return err
+	}
+	return publishTaskWithOptions(ctx, state, id, opts, stdout)
+}
+
+// publishTaskWithOptions is the service/CLI-shared publication implementation.
+// The caller owns the exact service state root. Keeping this boundary explicit
+// prevents the HTTP control plane from accidentally resolving CODER_HOME again
+// after it has already opened a configured store.
+func publishTaskWithOptions(ctx context.Context, state, id string, opts publishTaskOptions, stdout io.Writer) error {
+	yes, draft, includeEvidence, update, branch := opts.Yes, opts.Draft, opts.IncludeEvidence, opts.Update, opts.Branch
+	reviewedPatchSHA256 := opts.ReviewedPatchSHA256
+	if !yes {
+		return errors.New("publish writes a branch and pull request to GitHub; explicit --yes/confirm=true is required after reviewing the patch")
 	}
 	unlock, err := workspace.Lock(ctx, state, id)
 	if err != nil {
@@ -186,6 +225,22 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 	evidence, evidenceErr := loadPublishEvidence(state, w.ID)
+	validateReviewedEvidence := func() error {
+		if opts.ReviewedEvidenceSHA256 == "" {
+			return nil
+		}
+		if evidenceErr != nil {
+			return fmt.Errorf("reviewed evidence artifact is unavailable; reopen evidence.json and confirm publication again: %w", evidenceErr)
+		}
+		if evidence == nil || !strings.EqualFold(evidence.SHA256, opts.ReviewedEvidenceSHA256) {
+			actual := ""
+			if evidence != nil {
+				actual = evidence.SHA256
+			}
+			return fmt.Errorf("reviewed evidence digest mismatch: reopen evidence.json and confirm publication again (reviewed %s, current %s)", opts.ReviewedEvidenceSHA256, actual)
+		}
+		return nil
+	}
 	client := publishGitHubClient()
 	if w.PublishedURL != "" {
 		if !update {
@@ -203,14 +258,20 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 		if draft {
 			return errors.New("publish --update preserves the existing draft state; --draft is only valid for initial publish")
 		}
+		if err := validateReviewedEvidence(); err != nil {
+			return err
+		}
 		target, err := validatePublishTarget(ctx, w, client)
 		if err != nil {
 			return err
 		}
-		return updatePublishedTask(ctx, state, w, client, target, evidence, evidenceErr, includeEvidence, stdout)
+		return updatePublishedTask(ctx, state, w, client, target, evidence, evidenceErr, includeEvidence, reviewedPatchSHA256, stdout)
 	}
 	if update {
 		return errors.New("publish --update requires a task with recorded publication metadata")
+	}
+	if err := validateReviewedEvidence(); err != nil {
+		return err
 	}
 	target, err := validatePublishTarget(ctx, w, client)
 	if err != nil {
@@ -224,7 +285,7 @@ func publishTask(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 
-	commit, cleanup, err := materializeReviewedPatch(ctx, state, w)
+	commit, cleanup, err := materializeReviewedPatchWithDigest(ctx, state, w, reviewedPatchSHA256)
 	if err != nil {
 		return err
 	}
@@ -343,7 +404,7 @@ func appendPendingCommit(pending []string, commit string) []string {
 // recorded PR number, remote branch head and conditional lease together form
 // a compare-and-swap chain which prevents coder from overwriting reviewer or
 // operator commits that it did not publish.
-func updatePublishedTask(ctx context.Context, state string, w workspace.Workspace, client codergithub.Client, target publishTarget, evidence *publishEvidenceInfo, evidenceErr error, includeEvidence bool, stdout io.Writer) error {
+func updatePublishedTask(ctx context.Context, state string, w workspace.Workspace, client codergithub.Client, target publishTarget, evidence *publishEvidenceInfo, evidenceErr error, includeEvidence bool, reviewedPatchSHA256 string, stdout io.Writer) error {
 	if w.PublishedBranch == "" || w.PublishedCommit == "" {
 		return errors.New("publication metadata is incomplete; refusing to update")
 	}
@@ -382,7 +443,7 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 		return errors.New("GitHub pull request response did not include its base branch; refusing to update")
 	}
 
-	commit, cleanup, err := materializeReviewedPatch(ctx, state, w)
+	commit, cleanup, err := materializeReviewedPatchWithDigest(ctx, state, w, reviewedPatchSHA256)
 	if err != nil {
 		return err
 	}

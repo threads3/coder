@@ -578,6 +578,26 @@ async function main() {
     })()`);
     assert.deepEqual(tabResult, { active: 'runs', aria: 'true', focused: true, chatHidden: true, runsHidden: false });
 
+    await cdp.evaluate(`document.querySelector('[data-detail-tab="delivery"]').click()`);
+    await waitFor(async () => await cdp.evaluate(`!document.querySelector('[data-detail-panel="delivery"]').hidden`), 'delivery tab panel', 3000);
+    const deliveryState = await cdp.evaluate(`(() => ({
+      summary: document.querySelector('#publicationSummary')?.textContent || '',
+      actionTitle: document.querySelector('#publishActionTitle')?.textContent || '',
+      publishDisabled: document.querySelector('#publishButton')?.disabled,
+      statusEmpty: document.querySelector('#publicationStatusView')?.textContent || '',
+      branchVisible: !document.querySelector('#publishBranchRow')?.classList.contains('hidden'),
+    }))()`);
+    assert.equal(deliveryState.actionTitle, 'Publish reviewed patch');
+    assert.equal(deliveryState.publishDisabled, true);
+    assert.equal(deliveryState.branchVisible, true);
+    assert.ok(deliveryState.summary.includes('Not published'), 'delivery summary explains unpublished state');
+    assert.ok(deliveryState.statusEmpty.includes('No pull request'), 'delivery status explains missing publication');
+    assert.equal(await cdp.evaluate(`sha256HexBytes(new ArrayBuffer(0))`), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+    assert.equal(await cdp.evaluate(`sha256HexBytes(new Uint8Array([255]).buffer)`), 'a8100ae6aa1940d0b663bb31cd466142ebbdbd5187131b92d93818987832eb89');
+    log('delivery publication controls render fail-closed without an issue task');
+    const deliveryShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    fs.writeFileSync(path.join(shotDir, 'console-delivery.png'), Buffer.from(deliveryShot.data, 'base64'));
+
     const splitterResult = await cdp.evaluate(`(() => {
       const splitter = document.querySelector('#taskSplitter');
       splitter.focus();
