@@ -33,6 +33,11 @@ type serviceControl struct {
 	service   *t3.Service
 	launch    taskLaunchSettings
 	tokenFile string
+	// githubWebhookSecret/Wake configure the unauthenticated-by-operator-token
+	// GitHub ingress edge. The secret remains process memory only; the wake is a
+	// best-effort scheduling hint and is never a durable admission authority.
+	githubWebhookSecret []byte
+	githubWebhookWake   chan<- serviceIssueWebhookWake
 	// restoreOps is shared by pointer because the HTTP handler intentionally
 	// copies this small configuration struct into method values. Production
 	// shutdown waits on it before closing service stores or exiting; tests that
@@ -279,6 +284,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("GET /coder/v1/provisions", operatorAuth(token, http.HandlerFunc(c.provisions)))
 	mux.Handle("POST /coder/v1/provisions/{id}/retry", operatorAuth(token, http.HandlerFunc(c.retryProvision)))
 	mux.Handle("POST /coder/v1/provisions/{id}/cancel", operatorAuth(token, http.HandlerFunc(c.cancelProvision)))
+	mux.Handle("POST /coder/v1/github/webhook", http.HandlerFunc(c.githubWebhook))
 	mux.Handle("GET /coder/v1/issue-watches", operatorAuth(token, http.HandlerFunc(c.issueWatches)))
 	mux.Handle("POST /coder/v1/issue-watches", operatorAuth(token, http.HandlerFunc(c.createIssueWatch)))
 	mux.Handle("POST /coder/v1/issue-watches/{id}/pause", operatorAuth(token, http.HandlerFunc(c.pauseIssueWatch)))

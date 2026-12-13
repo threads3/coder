@@ -36,10 +36,23 @@ type serviceIssueWatchScanState struct {
 
 type serviceIssueWatchPoller struct {
 	scans map[string]serviceIssueWatchScanState
+	// webhookScans is a per-repository rate limiter for externally triggered
+	// work. It is intentionally process-local optimization state rather than
+	// correctness authority: dropped or forgotten triggers are recovered by the
+	// mandatory periodic polling backstop, while the limiter prevents webhook
+	// bursts from converting repository activity into unbounded GitHub API
+	// spend. The service-wide lastWebhookScan cap matters because GitHub API
+	// quota is shared across repositories. Exact issue hints still cost one
+	// authoritative fetch per accepted trigger, so five seconds is a
+	// conservative lower bound rather than a latency SLO.
+	webhookScans    map[string]time.Time
+	lastWebhookScan time.Time
 }
 
+const serviceIssueWebhookMinScanInterval = 5 * time.Second
+
 func newServiceIssueWatchPoller() *serviceIssueWatchPoller {
-	return &serviceIssueWatchPoller{scans: make(map[string]serviceIssueWatchScanState)}
+	return &serviceIssueWatchPoller{scans: make(map[string]serviceIssueWatchScanState), webhookScans: make(map[string]time.Time)}
 }
 
 // processServiceIssueWatches performs one polling round. It is hosted intake
@@ -61,37 +74,122 @@ func (p *serviceIssueWatchPoller) process(ctx context.Context, service *t3.Servi
 		if watch.State != t3.ServiceIssueWatchEnabled {
 			continue
 		}
-		scan := p.scans[watch.ID]
-		// Incremental since queries are only a rate optimization over a mutable
-		// dataset. Even after one succeeds, periodic full scans bound the damage
-		// from a row shifted past a page boundary while that earlier scan was in
-		// flight; without this backstop a never-updated issue could be missed
-		// forever after the high-water mark moved beyond it.
-		forceFull := scan.lastFull.IsZero() || time.Since(scan.lastFull) >= time.Hour
-		since := scan.highWater
-		if forceFull {
-			since = time.Time{}
+		since, forceFull := p.scanWindow(watch)
+		if err := p.processWatch(ctx, service, client, watch, since, forceFull); err != nil {
+			failures = append(failures, err)
 		}
-		maxUpdated, pollErr := processServiceIssueWatch(ctx, service, client, watch, since)
-		if pollErr == nil {
-			if forceFull {
-				scan.lastFull = time.Now()
-			}
-			if !maxUpdated.IsZero() {
-				// GitHub timestamps have second precision and list output is a moving
-				// snapshot. Rewinding slightly makes the next inclusive `since` query
-				// overlap known rows; dedupe absorbs those repeats, while a missed row
-				// would be permanent starvation.
-				scan.highWater = maxUpdated.Add(-2 * time.Second)
-			}
-			p.scans[watch.ID] = scan
+	}
+	return errors.Join(failures...)
+}
+
+func (p *serviceIssueWatchPoller) scanWindow(watch t3.ServiceIssueWatch) (time.Time, bool) {
+	scan := p.scans[watch.ID]
+	// Incremental since queries are only a rate optimization over a mutable
+	// dataset. Even after one succeeds, periodic full scans bound the damage
+	// from a row shifted past a page boundary while that earlier scan was in
+	// flight; without this backstop a never-updated issue could be missed
+	// forever after the high-water mark moved beyond it.
+	forceFull := scan.lastFull.IsZero() || time.Since(scan.lastFull) >= time.Hour
+	since := scan.highWater
+	if forceFull {
+		since = time.Time{}
+	}
+	return since, forceFull
+}
+
+// processRepository handles one webhook scheduling hint. The event's issue
+// number is only a lookup hint: when present, the poller performs one
+// authoritative FetchIssue and still rechecks state/label before admission;
+// when absent or malformed it falls back to the normal incremental/full list
+// scan. Exact hints deliberately do not advance the list high-water mark,
+// because one freshly fetched object says nothing about other rows in the
+// mutable issue list. Returning nil for an unwatched repository is
+// intentional; a correctly signed webhook for a repository the operator did
+// not configure is valid GitHub traffic but not coder automation intent.
+func (p *serviceIssueWatchPoller) processRepository(ctx context.Context, service *t3.Service, client codergithub.Client, owner, repo string, issueNumber int) error {
+	watches, err := service.ListServiceIssueWatches(ctx)
+	if err != nil {
+		return fmt.Errorf("list service issue watches: %w", err)
+	}
+	matching := make([]t3.ServiceIssueWatch, 0, len(watches))
+	for _, watch := range watches {
+		if watch.State == t3.ServiceIssueWatchEnabled && watch.Owner == owner && watch.Repo == repo {
+			matching = append(matching, watch)
 		}
-		if err := service.RecordServiceIssueWatchPoll(ctx, watch.ID, pollErr); err != nil && ctx.Err() == nil && !errors.Is(err, t3.ErrServiceIssueWatchNotFound) {
+	}
+	if len(matching) == 0 {
+		return nil
+	}
+	rateKey := owner + "/" + repo
+	if last, ok := p.webhookScans[rateKey]; ok && time.Since(last) < serviceIssueWebhookMinScanInterval {
+		return nil
+	}
+	if !p.lastWebhookScan.IsZero() && time.Since(p.lastWebhookScan) < serviceIssueWebhookMinScanInterval {
+		return nil
+	}
+	now := time.Now()
+	p.webhookScans[rateKey] = now
+	p.lastWebhookScan = now
+	if issueNumber > 0 {
+		return p.processIssueHint(ctx, service, client, matching, codergithub.Reference{Owner: owner, Repo: repo, Number: issueNumber})
+	}
+	var failures []error
+	for _, watch := range matching {
+		since, forceFull := p.scanWindow(watch)
+		if err := p.processWatch(ctx, service, client, watch, since, forceFull); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (p *serviceIssueWatchPoller) processIssueHint(ctx context.Context, service *t3.Service, client codergithub.Client, watches []t3.ServiceIssueWatch, reference codergithub.Reference) error {
+	issue, err := client.FetchIssue(ctx, reference)
+	if err != nil {
+		err = fmt.Errorf("fetch webhook issue hint %d: %w", reference.Number, err)
+		var failures []error
+		for _, watch := range watches {
+			if recordErr := service.RecordServiceIssueWatchPoll(ctx, watch.ID, err); recordErr != nil && ctx.Err() == nil && !errors.Is(recordErr, t3.ErrServiceIssueWatchNotFound) {
+				failures = append(failures, fmt.Errorf("record issue watch %s poll: %w", watch.ID, recordErr))
+			}
+		}
+		return errors.Join(append(failures, err)...)
+	}
+	var failures []error
+	for _, watch := range watches {
+		admitErr := admitServiceIssueIfEligible(ctx, service, watch, issue)
+		if err := service.RecordServiceIssueWatchPoll(ctx, watch.ID, admitErr); err != nil && ctx.Err() == nil && !errors.Is(err, t3.ErrServiceIssueWatchNotFound) {
 			failures = append(failures, fmt.Errorf("record issue watch %s poll: %w", watch.ID, err))
 		}
-		if pollErr != nil {
-			failures = append(failures, fmt.Errorf("poll issue watch %s: %w", watch.ID, pollErr))
+		if admitErr != nil {
+			failures = append(failures, fmt.Errorf("admit webhook issue %d for watch %s: %w", issue.Reference.Number, watch.ID, admitErr))
 		}
+	}
+	return errors.Join(failures...)
+}
+
+func (p *serviceIssueWatchPoller) processWatch(ctx context.Context, service *t3.Service, client codergithub.Client, watch t3.ServiceIssueWatch, since time.Time, forceFull bool) error {
+	scan := p.scans[watch.ID]
+	maxUpdated, pollErr := processServiceIssueWatch(ctx, service, client, watch, since)
+	if pollErr == nil {
+		if forceFull {
+			scan.lastFull = time.Now()
+		}
+		if !maxUpdated.IsZero() {
+			// GitHub timestamps have second precision and list output is a moving
+			// snapshot. Rewinding slightly makes the next inclusive `since` query
+			// overlap known rows; dedupe absorbs those repeats, while a missed row
+			// would be permanent starvation.
+			scan.highWater = maxUpdated.Add(-2 * time.Second)
+		}
+		p.scans[watch.ID] = scan
+	}
+	var failures []error
+	if err := service.RecordServiceIssueWatchPoll(ctx, watch.ID, pollErr); err != nil && ctx.Err() == nil && !errors.Is(err, t3.ErrServiceIssueWatchNotFound) {
+		failures = append(failures, fmt.Errorf("record issue watch %s poll: %w", watch.ID, err))
+	}
+	if pollErr != nil {
+		failures = append(failures, fmt.Errorf("poll issue watch %s: %w", watch.ID, pollErr))
 	}
 	return errors.Join(failures...)
 }
@@ -125,28 +223,32 @@ func processServiceIssueWatch(ctx context.Context, service *t3.Service, client c
 			failures = append(failures, fmt.Errorf("fetch issue %d: %w", summary.Reference.Number, err))
 			continue
 		}
-		if issue.State != "open" {
-			continue
-		}
-		// The list page is only discovery evidence. Recheck label membership on
-		// the freshly fetched issue before admission so removing the automation
-		// label between the two reads cannot still authorize execution of the
-		// issue author's untrusted text.
-		labelPresent := false
-		for _, label := range issue.Labels {
-			if strings.EqualFold(label, watch.Label) {
-				labelPresent = true
-				break
-			}
-		}
-		if !labelPresent {
-			continue
-		}
-		if err := admitServiceIssue(ctx, service, watch, issue); err != nil {
+		if err := admitServiceIssueIfEligible(ctx, service, watch, issue); err != nil {
 			failures = append(failures, fmt.Errorf("admit issue %d: %w", issue.Reference.Number, err))
 		}
 	}
 	return maxUpdated, errors.Join(failures...)
+}
+
+// admitServiceIssueIfEligible is the shared authorization gate for list-based
+// polling and exact webhook hints. Discovery evidence never authorizes intake:
+// the freshly fetched issue itself must still be open and carry the watch's
+// automation label before its untrusted text can become durable prompt input.
+func admitServiceIssueIfEligible(ctx context.Context, service *t3.Service, watch t3.ServiceIssueWatch, issue codergithub.Issue) error {
+	if issue.State != "open" {
+		return nil
+	}
+	labelPresent := false
+	for _, label := range issue.Labels {
+		if strings.EqualFold(label, watch.Label) {
+			labelPresent = true
+			break
+		}
+	}
+	if !labelPresent {
+		return nil
+	}
+	return admitServiceIssue(ctx, service, watch, issue)
 }
 
 // admitServiceIssue fills the exact immutable issue snapshot into the watch's
