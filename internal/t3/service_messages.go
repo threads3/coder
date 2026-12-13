@@ -347,9 +347,12 @@ func (s *ServiceOperatorMessageStore) OperatorMessage(ctx context.Context, id st
 	return message, err
 }
 
-// OperatorMessagesForTask returns the visible lifecycle rows in submission
-// order. The console uses these rows to render text that is durable but not
-// yet present in the thread transcript.
+// OperatorMessagesForTask returns the newest visible lifecycle rows in
+// submission order. When history exceeds the response budget, the console must
+// keep the latest rows because they carry queued or failed input lifecycle
+// state; omitting them would make newly submitted chat disappear.
+// The SQL scan is descending for LIMIT efficiency and reversed in memory so
+// callers still receive chronological order.
 func (s *ServiceOperatorMessageStore) OperatorMessagesForTask(ctx context.Context, task string, limit int) ([]ServiceOperatorMessage, error) {
 	if err := validateServiceMigrationKey("task", task); err != nil {
 		return nil, err
@@ -357,7 +360,7 @@ func (s *ServiceOperatorMessageStore) OperatorMessagesForTask(ctx context.Contex
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	rows, err := s.store.db.QueryContext(ctx, s.store.query(serviceOperatorMessageSelect+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("task_id")+` ORDER BY message_seq LIMIT ?`), append(s.store.eqArgs(s.store.scope, task), limit)...)
+	rows, err := s.store.db.QueryContext(ctx, s.store.query(serviceOperatorMessageSelect+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("task_id")+` ORDER BY message_seq DESC LIMIT ?`), append(s.store.eqArgs(s.store.scope, task), limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("list service operator messages: %w", err)
 	}
@@ -370,7 +373,13 @@ func (s *ServiceOperatorMessageStore) OperatorMessagesForTask(ctx context.Contex
 		}
 		out = append(out, message)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for left, right := 0, len(out)-1; left < right; left, right = left+1, right-1 {
+		out[left], out[right] = out[right], out[left]
+	}
+	return out, nil
 }
 
 // AdmittableOperatorMessages returns queued rows plus expired claims in global

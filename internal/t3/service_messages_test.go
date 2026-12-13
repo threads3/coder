@@ -119,3 +119,34 @@ func TestServiceAdmittableOperatorMessagesIncludeOldestPerTask(t *testing.T) {
 		t.Fatalf("task-fair admittable scan len=%d ready=%v rows=%+v", len(admittable), foundReady, admittable)
 	}
 }
+
+func TestServiceOperatorMessagesForTaskReturnsLatestWindow(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	messages := store.messages
+
+	// The console window must behave like a chat client: once history exceeds
+	// the fetch budget, keep the newest rows because those are the queued or
+	// failed lifecycle rows the operator still needs to see.
+	for i := 0; i < 201; i++ {
+		if _, err := messages.CreateOperatorMessage(ctx, "task-many", "local/operator/task-many", "wrapped", "chat"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed, err := messages.OperatorMessagesForTask(ctx, "task-many", 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 200 || listed[0].Sequence != 2 || listed[199].Sequence != 201 {
+		t.Fatalf("latest task window first/last/len=%d/%d/%d", listed[0].Sequence, listed[len(listed)-1].Sequence, len(listed))
+	}
+	for i, message := range listed {
+		if message.Sequence != int64(i+2) {
+			t.Fatalf("latest window out of order at %d: %+v", i, message)
+		}
+	}
+}
