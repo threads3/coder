@@ -57,6 +57,43 @@ func (s *Service) OperatorMessagesForTask(ctx context.Context, task string) ([]S
 	return s.store.messages.OperatorMessagesForTask(ctx, task, 200)
 }
 
+// CancelOperatorMessage recalls one queued operator input for a task. The
+// operation is idempotent for an already-cancelled row because browser retries
+// after an uncertain HTTP result must not create a false conflict. Rows in
+// every other state are rejected before the SQL compare-and-swap; a concurrent
+// admission race still surfaces as conflict from that final atomic guard.
+func (s *Service) CancelOperatorMessage(ctx context.Context, task, id string) (ServiceOperatorMessage, error) {
+	if s == nil || s.store == nil || s.store.messages == nil {
+		return ServiceOperatorMessage{}, errors.New("service operator message store is unavailable")
+	}
+	message, err := s.store.messages.OperatorMessage(ctx, id)
+	if errors.Is(err, ErrServiceOperatorMessageNotFound) || (err == nil && message.Task != task) {
+		return ServiceOperatorMessage{}, ErrServiceOperatorMessageNotFound
+	}
+	if err != nil {
+		return ServiceOperatorMessage{}, err
+	}
+	if message.State == ServiceOperatorMessageCancelled {
+		return message, nil
+	}
+	if message.State != ServiceOperatorMessageQueued {
+		return message, fmt.Errorf("%w: %s", ErrServiceOperatorMessageNotCancelable, message.State)
+	}
+	if err := s.store.messages.CancelQueuedOperatorMessage(ctx, task, id); err != nil {
+		if errors.Is(err, ErrServiceOperatorMessageConflict) {
+			if current, readErr := s.store.messages.OperatorMessage(ctx, id); readErr == nil {
+				reason := current.State
+				if current.State == ServiceOperatorMessageQueued && current.AttemptCount > 0 {
+					reason = "queued after an outcome-unknown admission attempt"
+				}
+				return current, fmt.Errorf("%w: %s", ErrServiceOperatorMessageNotCancelable, reason)
+			}
+		}
+		return ServiceOperatorMessage{}, err
+	}
+	return s.store.messages.OperatorMessage(ctx, id)
+}
+
 // OperatorMessagePrompt returns the operator-visible prompt for console display
 // of still-unadmitted rows. It is product data rather than workflow evidence;
 // after admission the thread log remains authoritative.

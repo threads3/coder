@@ -198,6 +198,12 @@ type serviceReviseResponse struct {
 	Status    string `json:"status"`
 }
 
+type serviceOperatorMessageCancelResponse struct {
+	TaskID    string `json:"task_id"`
+	MessageID string `json:"message_id"`
+	State     string `json:"state"`
+}
+
 // serviceRestoreRequest carries the exact immutable checkpoint target chosen by
 // the operator. The initial task checkpoint is not privileged: safety
 // checkpoints created before earlier rollbacks are equally valid recovery
@@ -276,6 +282,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("POST /coder/v1/issue-watches/{id}/resume", operatorAuth(token, http.HandlerFunc(c.resumeIssueWatch)))
 	mux.Handle("DELETE /coder/v1/issue-watches/{id}", operatorAuth(token, http.HandlerFunc(c.deleteIssueWatch)))
 	mux.Handle("POST /coder/v1/tasks/{id}/revise", operatorAuth(token, http.HandlerFunc(c.revise)))
+	mux.Handle("POST /coder/v1/tasks/{id}/operator-messages/{message}/cancel", operatorAuth(token, http.HandlerFunc(c.cancelOperatorMessage)))
 	mux.Handle("POST /coder/v1/tasks/{id}/restore", operatorAuth(token, http.HandlerFunc(c.restore)))
 	mux.Handle("POST /coder/v1/tasks/{id}/assignment/revoke", operatorAuth(token, http.HandlerFunc(c.revokeAssignment)))
 	mux.Handle("POST /coder/v1/tasks/{id}/assignment/migrate", operatorAuth(token, http.HandlerFunc(c.migrateAssignment)))
@@ -325,7 +332,7 @@ func controlStoreMutation(r *http.Request) bool {
 	if !strings.HasPrefix(path, "/coder/v1/tasks/") {
 		return false
 	}
-	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore") || strings.Contains(path, "/assignment/") || strings.Contains(path, "/migration/")
+	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore") || strings.Contains(path, "/operator-messages/") || strings.Contains(path, "/assignment/") || strings.Contains(path, "/migration/")
 }
 
 func validOperatorToken(r *http.Request, token string) bool {
@@ -741,6 +748,33 @@ func (e serviceActiveRunsError) Error() string {
 		parts = append(parts, fmt.Sprintf("and %d more", len(e)-len(parts)))
 	}
 	return fmt.Sprintf("active service run %s must finish or be cancelled before restore", strings.Join(parts, ", "))
+}
+
+// cancelOperatorMessage recalls one still-queued durable chat input. The
+// service layer owns the exact state machine because only its SQL
+// compare-and-swap can race honestly with admission; the HTTP surface merely
+// preserves not-found, conflict and successful terminal-state distinctions for
+// browser retry/concurrency handling.
+func (c serviceControl) cancelOperatorMessage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("operator message cancellation requires POST"))
+		return
+	}
+	id := r.PathValue("id")
+	messageID := r.PathValue("message")
+	message, err := c.service.CancelOperatorMessage(r.Context(), id, messageID)
+	if err == nil {
+		writeServiceJSON(w, http.StatusOK, serviceOperatorMessageCancelResponse{TaskID: id, MessageID: message.ID, State: message.State})
+		return
+	}
+	switch {
+	case errors.Is(err, t3.ErrServiceOperatorMessageNotFound):
+		writeServiceError(w, http.StatusNotFound, err)
+	case errors.Is(err, t3.ErrServiceOperatorMessageNotCancelable), errors.Is(err, t3.ErrServiceOperatorMessageConflict):
+		writeServiceError(w, http.StatusConflict, err)
+	default:
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("cancel operator message: %w", err))
+	}
 }
 
 // revise stores one explicit operator message for an existing service task.

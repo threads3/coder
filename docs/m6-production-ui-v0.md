@@ -89,8 +89,7 @@ browser composer
 3. active `queued/running` run 是 admission barrier；paused/outcome-unknown 不直接当 active run（它们在 x/serve 中可能作为独立运行记录保留），但仍会通过真实 input-boundary 检查阻止提前承认。
 4. 重试使用稳定 `agent.Input.Key`，进程在 queue publication 后、标记 admitted 前崩溃时，redelivery 是 durable replay/去重，而不是第二个用户 turn。
 5. transient admission error 使用指数 backoff；稳定退休/权限冲突会 fail-closed 并留在 operator-message 生命周期里，不能静默消失。
-
-v0 仍未实现单独撤回一条尚未 admitted 的聊天消息；operator 可以在 admitted 后取消对应 run。这不是隐藏限制，后续应作为明确的 cancel-message 生命周期补齐。
+6. 仍为 `queued` 且 `attempt_count=0` 的消息可以显式撤回为 `cancelled`：撤回是 SQL compare-and-swap，成功后不再阻塞同 task 后续消息。`admitting` 不能安全撤回，因为 queue publication 可能已经发生；曾经进入 admission 后因可重试错误回到 `queued` 的行同样不能撤回，因为该错误本身是 outcome-unknown publication。调用方必须等待它 terminal/admitted，或在 `admitted` 后取消对应 run。`cancelled` 是终态可见证据，不是把 operator intent 从历史上删除。
 
 ## 生产级发布缺口
 
@@ -120,7 +119,7 @@ v0 的 npm 依赖只用于桌面壳开发和运行，不进入 Go binary，也�
 ## 验证
 
 - Go 侧继续执行完整验证：gofmt、三平台 vet、staticcheck、race tests、CGO build、`node --check`。
-- operator-message SQL 生命周期必须有离线 ordering/claim 测试；共享后端 smoke 至少覆盖 SQLite 单元测试以及 PostgreSQL/MySQL 的 sequence allocation、exact-collation lookup、claim CAS 和 terminal projection，避免只在 SQLite 验证占位符/排序规则。
+- operator-message SQL 生命周期必须有离线 ordering/claim/cancel 测试；共享后端 smoke 至少覆盖 SQLite 单元测试以及 PostgreSQL/MySQL 的 sequence allocation、exact-collation lookup、claim CAS、queued cancellation 和 terminal projection，避免只在 SQLite 验证占位符/排序规则。
 - service control 集成测试必须覆盖“审批暂停时连续两条聊天输入，恢复后按提交顺序进入 transcript”；这不是 UI 细节，而是 durable chat-first 的核心正确性。
 - 静态 UI 不访问外部字体、图片或脚本，CSP 保持 `default-src 'self'`。
 - Electron shell 的 main/preload 都做 `node --check`；开发依赖不进入 Go binary。

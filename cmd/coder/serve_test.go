@@ -467,6 +467,9 @@ func TestServiceControlRotationBlocksMutation(t *testing.T) {
 	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/task-rotated/assignment/revoke", "control-token", nil); code != http.StatusConflict {
 		t.Fatalf("rotated assignment revoke %d: %s", code, body)
 	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/task-rotated/operator-messages/om-rotated/cancel", "control-token", nil); code != http.StatusConflict {
+		t.Fatalf("rotated operator message cancel %d: %s", code, body)
+	}
 	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/issue-watches", "control-token", map[string]string{"repo": "threads3/coder", "placement": "coder-exec-target"}); code != http.StatusConflict {
 		t.Fatalf("rotated issue watch create %d: %s", code, body)
 	}
@@ -879,6 +882,33 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	if err := json.Unmarshal(body, &secondQueuedRevision); err != nil || secondQueuedRevision.MessageID == "" || secondQueuedRevision.RunID != "" {
 		t.Fatalf("second queued chat revision admission %s (%v)", body, err)
 	}
+	// A queued operator message is safe to recall while the approval barrier
+	// prevents admission. Cancellation is synchronous and idempotent at the
+	// product API; only the first two messages should later enter the thread.
+	code, body = serviceControlRequest(t, api.Client(), "POST", reviseURL, "control-token", map[string]string{"prompt": "inspect sample.txt after revision THIRD_CANCELLED_CHAT"})
+	if code != http.StatusAccepted {
+		t.Fatalf("third queued chat revision %d: %s", code, body)
+	}
+	var thirdQueuedRevision struct {
+		MessageID string `json:"message_id"`
+		RunID     string `json:"run_id"`
+	}
+	if err := json.Unmarshal(body, &thirdQueuedRevision); err != nil || thirdQueuedRevision.MessageID == "" || thirdQueuedRevision.RunID != "" {
+		t.Fatalf("third queued chat revision admission %s (%v)", body, err)
+	}
+	cancelMessageURL := api.URL + "/coder/v1/tasks/" + url.PathEscape(approvalIntake.TaskID) + "/operator-messages/" + url.PathEscape(thirdQueuedRevision.MessageID) + "/cancel"
+	for attempt := 0; attempt < 2; attempt++ {
+		code, body = serviceControlRequest(t, api.Client(), "POST", cancelMessageURL, "control-token", nil)
+		if code != http.StatusOK {
+			t.Fatalf("cancel queued chat attempt=%d %d: %s", attempt, code, body)
+		}
+		var cancelled struct {
+			State string `json:"state"`
+		}
+		if err := json.Unmarshal(body, &cancelled); err != nil || cancelled.State != "cancelled" {
+			t.Fatalf("cancel queued chat projection %s (%v)", body, err)
+		}
+	}
 	resumeBody := map[string]any{
 		"background": true,
 		"answers": map[string]any{
@@ -940,8 +970,9 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	}
 	firstOrder := bytes.Index(body, []byte("FIRST_CHAT_ORDER"))
 	secondOrder := bytes.Index(body, []byte("SECOND_CHAT_ORDER"))
-	if firstOrder < 0 || secondOrder < 0 || secondOrder < firstOrder {
-		t.Fatalf("queued chat messages executed out of order first=%d second=%d: %s", firstOrder, secondOrder, body)
+	cancelledOrder := bytes.Index(body, []byte("THIRD_CANCELLED_CHAT"))
+	if firstOrder < 0 || secondOrder < 0 || secondOrder < firstOrder || cancelledOrder >= 0 {
+		t.Fatalf("queued chat order/cancellation wrong first=%d second=%d cancelled=%d: %s", firstOrder, secondOrder, cancelledOrder, body)
 	}
 	// The chat UI deduplicates by exact durable input receipts rather than by
 	// user text. Keep the wire contract explicit here so repeated identical

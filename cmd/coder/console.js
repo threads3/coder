@@ -27,6 +27,7 @@ const state = {
   runs: new Map(),
   transcripts: new Map(),
   cancelingRuns: new Set(),
+  cancelingOperatorMessages: new Set(),
   selected: '',
   selectedDetail: null,
   refreshTimer: 0,
@@ -1071,30 +1072,56 @@ function renderTranscriptBlock(card, block) {
 function queuedOperatorMessages() {
   const detail = state.selectedDetail || {};
   return (detail.operator_messages || []).filter((message) => {
-    return message.state === 'queued' || message.state === 'admitting' || message.state === 'admitted' || message.state === 'failed';
+    return message.state === 'queued' || message.state === 'admitting' || message.state === 'admitted' || message.state === 'failed' || message.state === 'cancelled';
   });
+}
+
+async function cancelOperatorMessage(message) {
+  const detail = state.selectedDetail || {};
+  const publicationAttempted = Number(message.attempt_count || 0) > 0;
+  if (!detail.task_id || !message.id || message.state !== 'queued' || publicationAttempted || state.cancelingOperatorMessages.has(message.id)) return;
+  state.cancelingOperatorMessages.add(message.id);
+  renderTranscript(state.transcripts.get(detail.task_id));
+  try {
+    await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/operator-messages/' + encodeURIComponent(message.id) + '/cancel', { method: 'POST' });
+    setMessage('queued message cancelled before admission', false);
+    await refreshDetail(false);
+  } catch (err) {
+    setMessage(err.message);
+  } finally {
+    state.cancelingOperatorMessages.delete(message.id);
+    if (state.selected === detail.task_id) renderTranscript(state.transcripts.get(detail.task_id));
+  }
 }
 
 function appendQueuedOperatorMessages(box, inputKeys) {
   let rendered = 0;
   for (const message of queuedOperatorMessages()) {
     const failed = message.state === 'failed';
+    const cancelled = message.state === 'cancelled';
     const operatorText = String(message.operator_prompt || '');
     // Queue admission and thread-log visibility are separate durable steps.
     // Correlate with the immutable keyed input receipt rather than message
     // text: repeating the same instruction must render as another chat row
     // until that exact durable input, not some older identical text, reaches
     // the transcript.
-    if (!failed && inputKeys && inputKeys.has('operator-message/' + message.id)) continue;
-    const card = el('div', 'transcript-message user queued' + (failed ? ' failed' : ''));
-    const label = failed ? 'you · not admitted' : (message.state === 'admitted' ? 'you · admitted' : 'you · queued');
+    if (!failed && !cancelled && inputKeys && inputKeys.has('operator-message/' + message.id)) continue;
+    const publicationAttempted = Number(message.attempt_count || 0) > 0;
+    const card = el('div', 'transcript-message user queued' + (failed ? ' failed' : '') + (cancelled ? ' cancelled' : ''));
+    const label = failed ? 'you · not admitted' : (cancelled ? 'you · cancelled' : (message.state === 'admitted' ? 'you · admitted' : (message.state === 'admitting' ? 'you · admitting' : 'you · queued')));
     card.appendChild(el('div', 'transcript-role', label));
     card.appendChild(el('div', 'transcript-text', transcriptText(operatorText, 6000)));
     let status = failed
       ? 'Admission failed: ' + (message.error || 'unknown error')
-      : (message.state === 'admitted'
-        ? 'Admitted to durable run ' + (message.run_id || '(pending run id)') + '; the transcript appears when execution records it.'
-        : 'Durable input is waiting for the next safe turn boundary.');
+      : (cancelled
+        ? 'Cancelled before admission; this input will not execute.'
+        : (message.state === 'admitted'
+          ? 'Admitted to durable run ' + (message.run_id || '(pending run id)') + '; the transcript appears when execution records it.'
+          : (message.state === 'admitting'
+            ? 'Admission is in progress; cancellation cannot race queue publication safely.'
+            : (publicationAttempted
+              ? 'Admission is being retried after an uncertain queue-publication result; safe recall is unavailable. If admission completes, cancel the resulting run instead.'
+              : 'Durable input is waiting for the next safe turn boundary.'))));
     if (!failed && message.state === 'admitted' && message.run_id) {
       const detail = state.selectedDetail || {};
       const runsState = state.runs.get(detail.task_id) || { items: [] };
@@ -1116,6 +1143,18 @@ function appendQueuedOperatorMessages(box, inputKeys) {
       }
     }
     card.appendChild(el('div', 'muted small', status));
+    if (message.state === 'queued' || message.state === 'admitting') {
+      const recallable = message.state === 'queued' && !publicationAttempted;
+      const actions = el('div', 'transcript-actions');
+      const cancel = el('button', 'secondary small-button', state.cancelingOperatorMessages.has(message.id) ? 'Cancelling…' : (recallable ? 'Cancel before admission' : 'Cancellation unavailable'));
+      cancel.type = 'button';
+      cancel.disabled = !recallable || state.cancelingOperatorMessages.has(message.id);
+      if (message.state === 'admitting') cancel.title = 'Admission is already in progress; cancellation cannot race queue publication safely.';
+      if (publicationAttempted) cancel.title = 'This input already crossed an uncertain queue-publication attempt; wait for admission or terminal failure, then cancel the resulting run if needed.';
+      if (recallable) cancel.addEventListener('click', () => cancelOperatorMessage(message));
+      actions.appendChild(cancel);
+      card.appendChild(actions);
+    }
     box.appendChild(card);
     rendered++;
   }
@@ -2423,6 +2462,7 @@ function resetOperationalReadModels() {
   state.runs.clear();
   state.transcripts.clear();
   state.cancelingRuns.clear();
+  state.cancelingOperatorMessages.clear();
   state.pendingRenderKey = '';
   state.approvalDrafts.clear();
   state.reconcileDrafts.clear();

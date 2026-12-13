@@ -747,6 +747,19 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   border-color: color-mix(in srgb, var(--danger) 50%, var(--border));
   opacity: 1;
 }
+.transcript-message.cancelled {
+  opacity: .56;
+}
+.transcript-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+.small-button {
+  min-height: 24px;
+  padding: 3px 8px;
+  font-size: 10px;
+}
 .transcript-message.user { border-left: 2px solid var(--accent); }
 .transcript-message.assistant { border-left: 2px solid var(--success); }
 .transcript-role {
