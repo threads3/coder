@@ -1,0 +1,127 @@
+# M6 生产级 GUI 与 Web/Desktop 互通 v0 设计
+
+## 目标与边界
+
+北极星仍是：给 coder 一个 issue，产出带测试证据、可审查的补丁；整个过程能安全暂停、恢复和撤销。M6 不重新定义 agent 能力，而是把已经 durable 的任务、审批、transcript、artifact、worker 和迁移控制面变成可操作的高质量 GUI，并让 Web 与桌面端共享同一份事实来源。
+
+本里程碑的验收目标：
+
+1. Web console 不再像内部调试页：提供清晰的信息架构、现代视觉系统、可读的任务工作区、明确的操作反馈、响应式布局和键盘可达性。
+2. 桌面端不是复制一套 UI：Electron shell 加载同一个 `/coder/console/` 前端，并连接同一个 loopback service。Web 与桌面因此天然共享任务、审批、transcript、artifact、worker 和 provisioning 状态。
+3. 桌面端改善单 operator 体验，但不削弱认证边界：operator token 不进入 renderer JavaScript；Electron 主进程只对明确的 loopback API 请求注入 Authorization。
+4. 所有持久事实仍由 coder service、durable thread log、SQL queue 和 workspace artifact 决定。GUI 只是控制面，不能绕过审批、配额、lease、placement 或 durable replay。
+
+本里程碑明确不做：多租户登录/OIDC、公网托管、移动端、编辑器级代码浏览、完整 IDE、webhook 驱动 intake、生产安装包签名/自动更新。它们是后续生产化缺口，不能用视觉完成度掩盖。
+
+## 技术决策：一个前端，两个壳
+
+采用“一个前端、两个壳”：
+
+```text
+┌──────────────┐       ┌──────────────────────┐
+│ Web browser  │──────▶│                      │
+└──────────────┘       │  coder serve         │
+                       │  /coder/console/     │
+┌──────────────┐       │  /coder/v1, /v1      │
+│ Electron     │──────▶│                      │
+│ desktop shell│       └──────────────────────┘
+└──────────────┘                  │
+                                  ▼
+              durable threads / SQL queue / workspace artifacts
+```
+
+- Web 端继续使用嵌入在 Go binary 中的静态 `console.html/js/css`。静态资源仍不含任务数据；所有数据 API 仍要求 operator bearer token。
+- 桌面端使用 Electron，而不是 Tauri 或原生 WebView。原因：Electron 的跨平台窗口、开发调试、打包生态和 Chromium 行为最一致；coder 的首要风险是产品交互和分发复杂度，不是二进制体积。Tauri 更小，但 Linux WebKitGTK 依赖和打包矩阵会显著增加早期迭代成本；后续若发布体积成为主要投诉，可以重新评估。
+- Electron 不 fork 前端。它加载同一个 service URL；任何 UI 修复、API 演进和 durable 状态在 Web/Desktop 同时生效。
+- 前端仍保持无构建步骤的 vanilla ES modules/JavaScript。当前 console 已包含大量精细的审批、restore、migration、artifact 和 SSE 逻辑；在 v0 引入 React/TypeScript 构建链会造成大规模重写和回归风险。先建立设计系统与应用 shell，后续只有在组件复杂度证明必要时才引入构建链。
+
+## 桌面认证模型
+
+浏览器 Web 端保留显式 token 输入，因为它可能只是一个普通浏览器标签页，无法证明自己和 service 同机同用户。
+
+Electron 桌面端使用更强约束的本地注入：
+
+1. 主进程从 loopback service URL 和 operator token 文件派生连接；token 文件仍按 `0600` 权限由 coder service 管理。
+2. 主进程使用 Electron `webRequest` 只为同源 loopback API 请求添加 `Authorization` header；注入前先要求 console 静态响应带非秘密 `X-Coder-Service: coder` marker 作为低成本形态检查，再用随机 challenge 验证 `/coder/console/desktop-proof` 的 HMAC-SHA256(token, challenge) 响应。marker 本身永远不作为身份证据，因此本机无关进程即使伪造公开 marker，也无法让桌面端交出 operator token。
+3. preload 只暴露 `window.coderDesktop` 的能力标记和非敏感元数据，例如 `{ enabled: true }`；不暴露 token。
+4. renderer 检测到桌面能力时隐藏手动 token卡片，其余业务逻辑保持同一 API 路径。任何 XSS 都不能从 `window` 或 sessionStorage 读取 token；现有严格 CSP 仍保留。
+5. Electron shell 不代理远程服务、不接受命令行传入的明文 token、不把 token 写入 localStorage/cookie。
+
+这不是多租户认证。它只改善单 operator loopback 使用体验；公网部署仍必须等待 OIDC/TLS/反向代理和审计设计。
+
+## UX 信息架构
+
+v0 采用任务中心的信息架构：
+
+- 顶部：产品标识、连接状态、全局 refresh/scan、主题切换。
+- 左侧：固定导航到 Intake、Tasks、Workers、Remote intake、Issue watches。
+- 主区：任务列表作为工作队列；右侧/下方的 detail inspector 聚焦当前任务。
+- Detail inspector 是 chat-first：默认 Chat 页以持续对话为主，transcript 和底部 composer 是主界面；runs、artifacts、迁移/恢复等运维能力降级为同级辅助标签页，而不是把用户推向控制台表单。
+- Pending decisions 固定在 composer 上方，因为审批/继续/reconcile 是对话中的行动节点；operator 不需要离开聊天上下文去另一个表单回答。
+- New task 也以 prompt 为第一输入，仓库路径和 clone URL 是必要上下文，model、approval、placement 等高级项折叠到 secondary options。
+- 全局错误/成功反馈使用非阻塞 toast，而不是顶部一行容易被忽略的状态文本。
+- 表格行、按钮、输入框保留焦点态；危险操作有明确颜色但不能只依赖颜色。
+
+交互原则：
+
+1. 默认可扫读：状态、时间、任务标题和操作按钮比内部 ID 更突出；ID 仍可复制/审查。
+2. 不隐藏风险：approval、restore、retire、migration unlock 等操作必须在控件附近说明不可逆或安全边界。
+3. 长 transcript 和 artifact 在 detail 内滚动，不让整页失控。
+4. Web/Desktop 结构完全一致；桌面只增加系统级窗口/认证体验，不改变产品语义。
+
+## Chat-first durable 输入排队
+
+coder 的聊天不是浏览器定时重试，也不是简单地把 `/revise` 请求直接塞进 x/serve queue。框架的 runner 会按 thread write owner 串行化执行，但 paused approval 会释放 write owner；如果在审批暂停时直接入队新 input，新 run 可能先拿到 owner，然后因为 thread 不在 input boundary 而以 `state_conflict` 终态失败。M6 因此在 coder service 内增加 product-owned durable operator-message 生命周期：
+
+```text
+browser composer
+  → INSERT operator message (queued, SQL 序号排序)
+  → service admission controller claim (SQL compare-and-swap lease)
+  → 检查同 task 前序消息、active run、真实 input boundary
+  → EnqueuePromptWithKey("operator-message/<message-id>")
+  → admitted + run_id
+```
+
+关键语义：
+
+1. 输入先 durable 再 ack：浏览器崩溃、刷新或关闭不会丢已提交文本；GUI 会把 queued/admitting/admitted 但尚未进入 transcript 的消息继续渲染在对话里。
+2. 每个 task 只按 SQL 分配的单调序号承认最前一条非终态消息；多 control-plane/service 进程共享同一 SQL 时，claim compare-and-swap 防止并发双写。
+3. active `queued/running` run 是 admission barrier；paused/outcome-unknown 不直接当 active run（它们在 x/serve 中可能作为独立运行记录保留），但仍会通过真实 input-boundary 检查阻止提前承认。
+4. 重试使用稳定 `agent.Input.Key`，进程在 queue publication 后、标记 admitted 前崩溃时，redelivery 是 durable replay/去重，而不是第二个用户 turn。
+5. transient admission error 使用指数 backoff；稳定退休/权限冲突会 fail-closed 并留在 operator-message 生命周期里，不能静默消失。
+
+v0 仍未实现单独撤回一条尚未 admitted 的聊天消息；operator 可以在 admitted 后取消对应 run。这不是隐藏限制，后续应作为明确的 cancel-message 生命周期补齐。
+
+## 生产级发布缺口
+
+M6 之后仍不能把 coder 对外宣称生产级。GUI 只是生产化的必要部分，剩余硬性缺口包括：
+
+1. 认证与边界：OIDC/TLS、细粒度授权、多租户配额、远程凭据代理、审计身份归属。
+2. 安全隔离：受控 egress、依赖镜像、隐藏 oracle/future-source 信息、更多 sandbox/kernel isolation 验证。
+3. 分发与运维：桌面安装包签名、自动更新、崩溃上报、遥测、日志导出、升级迁移、离线安装包。
+4. 可靠基准：严格信息隔离后的 controlled benchmark、召回/误报统计、成本和延迟 SLO。
+5. GitHub 产品闭环：webhook/event-driven intake、PR 回写、review comment 处理、组织级权限模型。
+6. Web console 的浏览器兼容矩阵、可访问性审计、端到端测试和视觉回归。
+
+因此 M6 的完成标准是“高质感单 operator GUI beta”，不是“生产级 SaaS/企业产品”。
+
+## 桌面开发/运行方式
+
+```sh
+cd desktop
+npm install
+CODER_BINARY=/path/to/coder npm start
+```
+
+若 loopback service 已运行，Electron 会直接连接 `CODER_SERVE_URL`（默认 `http://127.0.0.1:7788`）；否则它尝试用 `CODER_BINARY` 或打包资源中的 coder binary 启动 `coder serve`。`CODER_HOME` 的解析与 CLI 一致，`CODER_TOKEN_FILE` 仅用于明确的测试/开发覆盖，不接受明文 token。`CODER_DESKTOP_WORKERS` 可改变自动启动 service 时的 embedded worker 数，默认 4。
+
+v0 的 npm 依赖只用于桌面壳开发和运行，不进入 Go binary，也不要求 Web console 用户安装 Node。生产安装包签名、自动更新、crash reporting 和 OS 级发布流水线仍是后续缺口。
+
+## 验证
+
+- Go 侧继续执行完整验证：gofmt、三平台 vet、staticcheck、race tests、CGO build、`node --check`。
+- operator-message SQL 生命周期必须有离线 ordering/claim 测试；共享后端 smoke 至少覆盖 SQLite 单元测试以及 PostgreSQL/MySQL 的 sequence allocation、exact-collation lookup、claim CAS 和 terminal projection，避免只在 SQLite 验证占位符/排序规则。
+- service control 集成测试必须覆盖“审批暂停时连续两条聊天输入，恢复后按提交顺序进入 transcript”；这不是 UI 细节，而是 durable chat-first 的核心正确性。
+- 静态 UI 不访问外部字体、图片或脚本，CSP 保持 `default-src 'self'`。
+- Electron shell 的 main/preload 都做 `node --check`；开发依赖不进入 Go binary。
+- 需要真实 UI 验证时，用本地 service 和测试 token 检查 Web 与桌面：连接、任务列表、transcript、审批、artifact、主题切换、导航和响应式布局。任何桌面特有能力都必须同时确认 renderer 读不到 token。

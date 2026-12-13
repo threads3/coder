@@ -1,0 +1,607 @@
+package t3
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/threads3/threads3/log"
+)
+
+const (
+	// Service operator messages are product-level chat input waiting for a
+	// safe input boundary. They are not a second workflow authority: admission
+	// still happens exactly once into the x/serve durable queue with the
+	// message ID as the agent input key. The extra SQL lifecycle exists because
+	// a paused approval does not occupy the thread write owner, so naively
+	// enqueueing chat text immediately would terminalize the run as a state
+	// conflict instead of delivering it after the operator decision.
+	ServiceOperatorMessageQueued    = "queued"
+	ServiceOperatorMessageAdmitting = "admitting"
+	ServiceOperatorMessageAdmitted  = "admitted"
+	ServiceOperatorMessageFailed    = "failed"
+)
+
+const (
+	serviceOperatorMessageMaxPromptBytes = 256 * 1024
+	serviceOperatorMessageMaxErrorBytes  = 4096
+	serviceOperatorMessageMaxTextBytes   = 4096
+	serviceOperatorMessageClaimLease     = 30 * time.Second
+)
+
+var (
+	// ErrServiceOperatorMessageNotFound means the durable chat row is absent
+	// from this service SQL scope.
+	ErrServiceOperatorMessageNotFound = errors.New("service operator message not found")
+	// ErrServiceOperatorMessageConflict means another service process owns the
+	// admission claim or the row already reached a terminal lifecycle state.
+	ErrServiceOperatorMessageConflict = errors.New("service operator message state conflict")
+)
+
+// ServiceOperatorMessage is one durable operator chat input. Prompt is already
+// product-wrapped before storage; internal/t3 deliberately treats it as opaque
+// text so prompt authority rules remain in cmd/coder rather than being
+// duplicated in the transport layer.
+type ServiceOperatorMessage struct {
+	ID string `json:"id"`
+	// Sequence is the SQL-authoritative per-scope submission order. Wall-clock
+	// timestamps remain display metadata; they are not precise or monotonic
+	// enough across machines to order chat input.
+	Sequence int64  `json:"sequence"`
+	Task     string `json:"task"`
+	Thread   string `json:"thread"`
+	Prompt   string `json:"-"`
+	// OperatorPrompt is the exact operator-visible text before coder adds its
+	// security wrapper. It is display data only; Prompt remains the only text
+	// admitted into the workflow.
+	OperatorPrompt string    `json:"operator_prompt"`
+	State          string    `json:"state"`
+	RunID          string    `json:"run_id,omitempty"`
+	Error          string    `json:"error,omitempty"`
+	AttemptCount   int64     `json:"attempt_count"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+	AdmittedAt     time.Time `json:"admitted_at,omitempty"`
+}
+
+func serviceOperatorMessageDDL(d log.SQLDialect) string {
+	key, promptType, opts := "TEXT", "TEXT", ""
+	if d == log.MySQL {
+		key, opts = "VARCHAR(191)", " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"
+		promptType = "MEDIUMTEXT"
+	}
+	return `CREATE TABLE IF NOT EXISTS coder_service_operator_messages (
+    scope ` + key + ` NOT NULL,
+    message_id ` + key + ` NOT NULL,
+    message_seq BIGINT NOT NULL,
+    task_id ` + key + ` NOT NULL,
+    thread_id ` + promptType + ` NOT NULL,
+    prompt ` + promptType + ` NOT NULL,
+    operator_prompt ` + promptType + ` NOT NULL,
+    message_state VARCHAR(32) NOT NULL,
+    run_id ` + key + ` NOT NULL,
+    message_error VARCHAR(4096) NOT NULL,
+    attempt_count BIGINT NOT NULL,
+    claim_owner ` + key + ` NOT NULL,
+    claim_until_ms BIGINT NOT NULL,
+    next_attempt_ms BIGINT NOT NULL,
+    created_ms BIGINT NOT NULL,
+    updated_ms BIGINT NOT NULL,
+    admitted_ms BIGINT NOT NULL,
+    PRIMARY KEY (scope, message_id),
+    UNIQUE (scope, message_seq)
+)` + opts
+}
+
+type serviceOperatorMessageStore struct {
+	db    *sql.DB
+	d     log.SQLDialect
+	scope string
+	pg    bool
+}
+
+// ServiceOperatorMessageStore coordinates chat input admission across service
+// processes. Rows are small lifecycle records only; the user's prompt is
+// copied here solely so a process crash cannot lose it before queue admission.
+type ServiceOperatorMessageStore struct {
+	store *serviceOperatorMessageStore
+}
+
+func newServiceOperatorMessageStore(ctx context.Context, db *sql.DB, d log.SQLDialect, scope string) (*ServiceOperatorMessageStore, error) {
+	if db == nil {
+		return nil, errors.New("service operator message store database is required")
+	}
+	if err := validateServiceMigrationKey("scope", scope); err != nil {
+		return nil, err
+	}
+	store := &serviceOperatorMessageStore{db: db, d: d, scope: scope, pg: d == log.Postgres}
+	if _, err := db.ExecContext(ctx, serviceOperatorMessageDDL(d)); err != nil {
+		return nil, fmt.Errorf("initialize service operator message schema: %w", err)
+	}
+	// The controller polls admissible rows across every service process, and
+	// task detail reads rows in per-task submission order. These two composite
+	// indexes keep both hot paths bounded as retained chat history grows; the
+	// primary key alone only helps exact message-ID lookups.
+	for _, index := range []struct {
+		name    string
+		columns string
+	}{
+		{name: "coder_service_operator_messages_task_order", columns: "scope,task_id,message_seq"},
+		{name: "coder_service_operator_messages_admission", columns: "scope,message_state,next_attempt_ms,message_seq"},
+	} {
+		if err := ensureServiceOperatorMessageIndex(ctx, db, d, index.name, index.columns); err != nil {
+			return nil, fmt.Errorf("initialize service operator message indexes: %w", err)
+		}
+	}
+	// Sequence allocation deliberately reuses the portable lifecycle mutex row.
+	// Initialize it here as well as in provisioning so the message store remains
+	// correct when tests or future hosts construct it independently.
+	if _, err := db.ExecContext(ctx, serviceLifecycleLockDDL(d)); err != nil {
+		return nil, fmt.Errorf("initialize service lifecycle lock schema: %w", err)
+	}
+	insert := "INSERT INTO coder_service_lifecycle_locks (scope,revision) VALUES (?,0)"
+	if d == log.MySQL {
+		insert = "INSERT IGNORE" + insert[len("INSERT"):]
+	} else {
+		insert += " ON CONFLICT(scope) DO NOTHING"
+	}
+	if _, err := db.ExecContext(ctx, store.query(insert), scope); err != nil {
+		return nil, fmt.Errorf("initialize service lifecycle lock row: %w", err)
+	}
+	return &ServiceOperatorMessageStore{store: store}, nil
+}
+
+// ensureServiceOperatorMessageIndex creates the two hot-path indexes without
+// relying on MySQL-only or PostgreSQL-only catalog mutation syntax. SQLite and
+// PostgreSQL accept idempotent CREATE INDEX IF NOT EXISTS. MySQL 8.4 does not,
+// so inspect information_schema first and treat a concurrent duplicate as
+// success only after the catalog proves another creator committed it.
+func ensureServiceOperatorMessageIndex(ctx context.Context, db *sql.DB, d log.SQLDialect, name, columns string) error {
+	if d != log.MySQL {
+		ddl := `CREATE INDEX IF NOT EXISTS ` + name + ` ON coder_service_operator_messages (` + columns + `)`
+		_, err := db.ExecContext(ctx, ddl)
+		return err
+	}
+	exists := func() (bool, error) {
+		var count int
+		err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='coder_service_operator_messages' AND index_name=?`, name).Scan(&count)
+		return count != 0, err
+	}
+	found, err := exists()
+	if err != nil || found {
+		return err
+	}
+	ddl := `CREATE INDEX ` + name + ` ON coder_service_operator_messages (` + columns + `)`
+	if _, err := db.ExecContext(ctx, ddl); err == nil {
+		return nil
+	} else {
+		found, lookupErr := exists()
+		if lookupErr == nil && found {
+			return nil
+		}
+		return err
+	}
+}
+
+func validateServiceOperatorMessageState(state string) error {
+	switch state {
+	case ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, ServiceOperatorMessageAdmitted, ServiceOperatorMessageFailed:
+		return nil
+	default:
+		return fmt.Errorf("service operator message state %q is invalid", state)
+	}
+}
+
+func validateServiceOperatorMessageText(label, value string, max int, required bool) error {
+	if value == "" {
+		if required {
+			return fmt.Errorf("service operator message %s is empty", label)
+		}
+		return nil
+	}
+	if len(value) > max {
+		return fmt.Errorf("service operator message %s exceeds %d bytes", label, max)
+	}
+	if !utf8.ValidString(value) {
+		return fmt.Errorf("service operator message %s must be valid UTF-8", label)
+	}
+	if strings.ContainsRune(value, '\x00') {
+		return fmt.Errorf("service operator message %s must not contain NUL", label)
+	}
+	return nil
+}
+
+func validateServiceOperatorMessage(message ServiceOperatorMessage) error {
+	if err := validateServiceMigrationKey("message id", message.ID); err != nil {
+		return err
+	}
+	if err := validateServiceMigrationKey("task", message.Task); err != nil {
+		return err
+	}
+	if err := validateServiceOperatorMessageText("thread", message.Thread, serviceOperatorMessageMaxTextBytes, true); err != nil {
+		return err
+	}
+	if err := validateServiceOperatorMessageText("prompt", message.Prompt, serviceOperatorMessageMaxPromptBytes, true); err != nil {
+		return err
+	}
+	if err := validateServiceOperatorMessageText("operator prompt", message.OperatorPrompt, serviceOperatorMessageMaxPromptBytes, true); err != nil {
+		return err
+	}
+	if err := validateServiceOperatorMessageState(message.State); err != nil {
+		return err
+	}
+	if err := validateServiceOperatorMessageText("error", message.Error, serviceOperatorMessageMaxErrorBytes, false); err != nil {
+		return err
+	}
+	return nil
+}
+
+func newServiceOperatorMessageID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("create service operator message identity: %w", err)
+	}
+	return "om-" + hex.EncodeToString(raw[:]), nil
+}
+
+// CreateOperatorMessage atomically persists the chat input before the product
+// endpoint acknowledges it. The prompt is not written directly to the thread
+// log here because doing so before an input boundary would corrupt ordering;
+// the later admission claim carries this exact durable copy forward.
+func (s *ServiceOperatorMessageStore) CreateOperatorMessage(ctx context.Context, task, thread, prompt, operatorPrompt string) (ServiceOperatorMessage, error) {
+	id, err := newServiceOperatorMessageID()
+	if err != nil {
+		return ServiceOperatorMessage{}, err
+	}
+	now, err := s.store.dbNow(ctx)
+	if err != nil {
+		return ServiceOperatorMessage{}, err
+	}
+	message := ServiceOperatorMessage{
+		ID: id, Task: task, Thread: thread, Prompt: prompt, OperatorPrompt: operatorPrompt,
+		State: ServiceOperatorMessageQueued, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := validateServiceOperatorMessage(message); err != nil {
+		return ServiceOperatorMessage{}, err
+	}
+	createdMS, updatedMS := now.UnixMilli(), now.UnixMilli()
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ServiceOperatorMessage{}, fmt.Errorf("begin service operator message sequence transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	// The lifecycle-lock row is a deliberate short critical section shared by
+	// every control-plane process. SQL row locking (or SQLite's database write
+	// lock) makes sequence allocation monotonic without relying on machine
+	// clocks or database-specific autoincrement spellings in a composite-key
+	// table.
+	if _, err := tx.ExecContext(ctx, s.store.query(`UPDATE coder_service_lifecycle_locks SET revision=revision+1 WHERE `+s.store.eq("scope")), s.store.eqArgs(s.store.scope)...); err != nil {
+		return ServiceOperatorMessage{}, fmt.Errorf("lock service operator message sequence: %w", err)
+	}
+	if err := tx.QueryRowContext(ctx, s.store.query(`SELECT COALESCE(MAX(message_seq),0)+1 FROM coder_service_operator_messages WHERE `+s.store.eq("scope")), s.store.eqArgs(s.store.scope)...).Scan(&message.Sequence); err != nil {
+		return ServiceOperatorMessage{}, fmt.Errorf("allocate service operator message sequence: %w", err)
+	}
+	_, err = tx.ExecContext(ctx, s.store.query(`INSERT INTO coder_service_operator_messages
+    (scope,message_id,message_seq,task_id,thread_id,prompt,operator_prompt,message_state,run_id,message_error,attempt_count,claim_owner,claim_until_ms,next_attempt_ms,created_ms,updated_ms,admitted_ms)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
+		s.store.scope, id, message.Sequence, task, thread, prompt, operatorPrompt, message.State, "", "", 0, "", 0, 0, createdMS, updatedMS, 0)
+	if err != nil {
+		return ServiceOperatorMessage{}, fmt.Errorf("create service operator message: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return ServiceOperatorMessage{}, fmt.Errorf("commit service operator message: %w", err)
+	}
+	return message, nil
+}
+
+func concatServiceMessageArgs(parts ...[]any) []any {
+	total := 0
+	for _, part := range parts {
+		total += len(part)
+	}
+	out := make([]any, 0, total)
+	for _, part := range parts {
+		out = append(out, part...)
+	}
+	return out
+}
+
+func scanServiceOperatorMessage(scanner interface{ Scan(...any) error }) (ServiceOperatorMessage, error) {
+	var message ServiceOperatorMessage
+	var createdMS, updatedMS, admittedMS int64
+	if err := scanner.Scan(&message.ID, &message.Sequence, &message.Task, &message.Thread, &message.Prompt, &message.OperatorPrompt, &message.State, &message.RunID, &message.Error, &message.AttemptCount, &createdMS, &updatedMS, &admittedMS); err != nil {
+		return ServiceOperatorMessage{}, err
+	}
+	message.CreatedAt = time.UnixMilli(createdMS).UTC()
+	message.UpdatedAt = time.UnixMilli(updatedMS).UTC()
+	if admittedMS != 0 {
+		message.AdmittedAt = time.UnixMilli(admittedMS).UTC()
+	}
+	if len(message.Prompt) > serviceOperatorMessageMaxPromptBytes || len(message.OperatorPrompt) > serviceOperatorMessageMaxPromptBytes {
+		return ServiceOperatorMessage{}, errors.New("stored service operator message prompt exceeds fixed bounds")
+	}
+	if err := validateServiceOperatorMessage(message); err != nil {
+		return ServiceOperatorMessage{}, fmt.Errorf("stored service operator message is corrupt: %w", err)
+	}
+	return message, nil
+}
+
+const serviceOperatorMessageSelect = `SELECT message_id,message_seq,task_id,thread_id,prompt,operator_prompt,message_state,run_id,message_error,attempt_count,created_ms,updated_ms,admitted_ms FROM coder_service_operator_messages`
+
+// OperatorMessage returns one durable chat row by exact scope/id.
+func (s *ServiceOperatorMessageStore) OperatorMessage(ctx context.Context, id string) (ServiceOperatorMessage, error) {
+	if err := validateServiceMigrationKey("message id", id); err != nil {
+		return ServiceOperatorMessage{}, err
+	}
+	row := s.store.db.QueryRowContext(ctx, s.store.query(serviceOperatorMessageSelect+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("message_id")+` LIMIT 1`), s.store.eqArgs(s.store.scope, id)...)
+	message, err := scanServiceOperatorMessage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ServiceOperatorMessage{}, ErrServiceOperatorMessageNotFound
+	}
+	return message, err
+}
+
+// OperatorMessagesForTask returns the newest visible lifecycle rows in
+// submission order. When history exceeds the response budget, the console must
+// keep the latest rows because they carry queued or failed input lifecycle
+// state; omitting them would make newly submitted chat disappear.
+// The SQL scan is descending for LIMIT efficiency and reversed in memory so
+// callers still receive chronological order.
+func (s *ServiceOperatorMessageStore) OperatorMessagesForTask(ctx context.Context, task string, limit int) ([]ServiceOperatorMessage, error) {
+	if err := validateServiceMigrationKey("task", task); err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	rows, err := s.store.db.QueryContext(ctx, s.store.query(serviceOperatorMessageSelect+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("task_id")+` ORDER BY message_seq DESC LIMIT ?`), append(s.store.eqArgs(s.store.scope, task), limit)...)
+	if err != nil {
+		return nil, fmt.Errorf("list service operator messages: %w", err)
+	}
+	defer rows.Close()
+	out := []ServiceOperatorMessage{}
+	for rows.Next() {
+		message, err := scanServiceOperatorMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, message)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for left, right := 0, len(out)-1; left < right; left, right = left+1, right-1 {
+		out[left], out[right] = out[right], out[left]
+	}
+	return out, nil
+}
+
+// AdmittableOperatorMessages returns queued rows plus expired claims in global
+// submission order. The service controller still checks per-task predecessors
+// and active run state before claiming one row.
+func (s *ServiceOperatorMessageStore) AdmittableOperatorMessages(ctx context.Context, limit int) ([]ServiceOperatorMessage, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	now, err := s.store.dbNow(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Admission is intentionally task-fair. Selecting the oldest admittable
+	// row per task prevents one paused conversation with many queued follow-ups
+	// from filling the global scan window and starving unrelated tasks that are
+	// ready to admit their first chat turn.
+	admittable := `(message_state=? OR (message_state=? AND claim_until_ms<?)) AND next_attempt_ms<=?`
+	predicate := s.store.eq("scope") + ` AND ` + admittable
+	query := serviceOperatorMessageSelect + ` WHERE ` + predicate + ` AND message_seq IN (SELECT MIN(message_seq) FROM coder_service_operator_messages WHERE ` + predicate + ` GROUP BY task_id) ORDER BY message_seq LIMIT ?`
+	scopeArgs := s.store.eqArgs(s.store.scope)
+	baseArgs := make([]any, 0, len(scopeArgs)+4)
+	baseArgs = append(baseArgs, scopeArgs...)
+	baseArgs = append(baseArgs, ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, now.UnixMilli(), now.UnixMilli())
+	args := make([]any, 0, len(baseArgs)*2+1)
+	args = append(args, baseArgs...)
+	args = append(args, baseArgs...)
+	args = append(args, limit)
+	rows, err := s.store.db.QueryContext(ctx, s.store.query(query), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list admittable service operator messages: %w", err)
+	}
+	defer rows.Close()
+	out := []ServiceOperatorMessage{}
+	for rows.Next() {
+		message, err := scanServiceOperatorMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, message)
+	}
+	return out, rows.Err()
+}
+
+// HasEarlierPendingOperatorMessage reports whether another non-terminal row
+// for the same task precedes message. Admitting only the oldest predecessor
+// preserves chat order even when multiple control-plane processes scan the
+// same shared SQL database.
+func (s *ServiceOperatorMessageStore) HasEarlierPendingOperatorMessage(ctx context.Context, message ServiceOperatorMessage) (bool, error) {
+	if err := validateServiceOperatorMessage(message); err != nil {
+		return false, err
+	}
+	query := `SELECT 1 FROM coder_service_operator_messages WHERE ` + s.store.eq("scope") + ` AND ` + s.store.eq("task_id") + ` AND message_state IN (?,?) AND message_seq<? LIMIT 1`
+	var one int
+	err := s.store.db.QueryRowContext(ctx, s.store.query(query), append(s.store.eqArgs(s.store.scope, message.Task), ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, message.Sequence)...).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect earlier service operator messages: %w", err)
+	}
+	return true, nil
+}
+
+// ClaimOperatorMessage atomically leases one row for admission. Expired
+// admitting rows are claimable because process crash after queue publication
+// is exactly the case the stable agent input key handles during redelivery.
+func (s *ServiceOperatorMessageStore) ClaimOperatorMessage(ctx context.Context, id, owner string, lease time.Duration) error {
+	if err := validateServiceMigrationKey("message id", id); err != nil {
+		return err
+	}
+	if err := validateServiceMigrationKey("claim owner", owner); err != nil {
+		return err
+	}
+	if lease <= 0 {
+		lease = serviceOperatorMessageClaimLease
+	}
+	now, err := s.store.dbNow(ctx)
+	if err != nil {
+		return err
+	}
+	until := now.Add(lease).UnixMilli()
+	res, err := s.store.db.ExecContext(ctx, s.store.query(`UPDATE coder_service_operator_messages SET message_state=?,claim_owner=?,claim_until_ms=?,attempt_count=attempt_count+1,updated_ms=`+s.store.nowSQL()+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("message_id")+` AND (message_state=? OR (message_state=? AND claim_until_ms<?))`),
+		append([]any{ServiceOperatorMessageAdmitting, owner, until}, append(s.store.eqArgs(s.store.scope, id), ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, now.UnixMilli())...)...)
+	if err != nil {
+		return fmt.Errorf("claim service operator message: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrServiceOperatorMessageConflict
+	}
+	return nil
+}
+
+// ReleaseOperatorMessageClaim returns a still-owned claim to queued after a
+// retryable admission error. The error text is diagnostic only; the row remains
+// eligible for a later controller pass.
+func (s *ServiceOperatorMessageStore) ReleaseOperatorMessageClaim(ctx context.Context, id, owner, cause string, retryAfter time.Duration) error {
+	if len(cause) > serviceOperatorMessageMaxErrorBytes {
+		cause = cause[:serviceOperatorMessageMaxErrorBytes]
+	}
+	if retryAfter < 0 {
+		retryAfter = 0
+	}
+	now, err := s.store.dbNow(ctx)
+	if err != nil {
+		return err
+	}
+	nextAttempt := now.Add(retryAfter).UnixMilli()
+	_, err = s.store.db.ExecContext(ctx, s.store.query(`UPDATE coder_service_operator_messages SET message_state=?,claim_owner='',claim_until_ms=0,next_attempt_ms=?,message_error=?,updated_ms=`+s.store.nowSQL()+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("message_id")+` AND message_state=? AND `+s.store.eq("claim_owner")),
+		concatServiceMessageArgs([]any{ServiceOperatorMessageQueued, nextAttempt, cause}, s.store.eqArgs(s.store.scope, id), []any{ServiceOperatorMessageAdmitting}, s.store.eqArg(owner))...)
+	if err != nil {
+		return fmt.Errorf("release service operator message claim: %w", err)
+	}
+	return nil
+}
+
+// FailOperatorMessageClaim terminalizes one owned claim after a stable denial
+// or bounded retry exhaustion. The original row remains visible as durable
+// operator intent, but it no longer participates in admission ordering.
+func (s *ServiceOperatorMessageStore) FailOperatorMessageClaim(ctx context.Context, id, owner, cause string) error {
+	if len(cause) > serviceOperatorMessageMaxErrorBytes {
+		cause = cause[:serviceOperatorMessageMaxErrorBytes]
+	}
+	res, err := s.store.db.ExecContext(ctx, s.store.query(`UPDATE coder_service_operator_messages SET message_state=?,message_error=?,claim_owner='',claim_until_ms=0,updated_ms=`+s.store.nowSQL()+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("message_id")+` AND message_state=? AND `+s.store.eq("claim_owner")),
+		concatServiceMessageArgs([]any{ServiceOperatorMessageFailed, cause}, s.store.eqArgs(s.store.scope, id), []any{ServiceOperatorMessageAdmitting}, s.store.eqArg(owner))...)
+	if err != nil {
+		return fmt.Errorf("fail service operator message claim: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrServiceOperatorMessageConflict
+	}
+	return nil
+}
+
+// MarkOperatorMessageAdmitted publishes the queue run identity after the
+// durable input row exists. The compare-and-swap includes the owner so an
+// expired and reclaimed row cannot be completed by the older process.
+func (s *ServiceOperatorMessageStore) MarkOperatorMessageAdmitted(ctx context.Context, id, owner, runID string) error {
+	if err := validateServiceMigrationKey("run id", runID); err != nil {
+		return err
+	}
+	res, err := s.store.db.ExecContext(ctx, s.store.query(`UPDATE coder_service_operator_messages SET message_state=?,run_id=?,message_error='',claim_owner='',claim_until_ms=0,next_attempt_ms=0,updated_ms=`+s.store.nowSQL()+`,admitted_ms=`+s.store.nowSQL()+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("message_id")+` AND message_state=? AND `+s.store.eq("claim_owner")),
+		concatServiceMessageArgs([]any{ServiceOperatorMessageAdmitted, runID}, s.store.eqArgs(s.store.scope, id), []any{ServiceOperatorMessageAdmitting}, s.store.eqArg(owner))...)
+	if err != nil {
+		return fmt.Errorf("mark service operator message admitted: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrServiceOperatorMessageConflict
+	}
+	return nil
+}
+
+func (s *serviceOperatorMessageStore) nowSQL() string {
+	switch s.d {
+	case log.Postgres:
+		return "(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT"
+	case log.MySQL:
+		return "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)"
+	default:
+		return "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+	}
+}
+
+func (s *serviceOperatorMessageStore) dbNow(ctx context.Context) (time.Time, error) {
+	var ms int64
+	if err := s.db.QueryRowContext(ctx, "SELECT "+s.nowSQL()).Scan(&ms); err != nil {
+		return time.Time{}, fmt.Errorf("read service operator message database clock: %w", err)
+	}
+	return time.UnixMilli(ms).UTC(), nil
+}
+
+func (s *serviceOperatorMessageStore) eq(column string) string {
+	if s.d == log.MySQL {
+		exactColumn := "CONVERT(" + column + " USING utf8mb4) COLLATE utf8mb4_0900_bin"
+		return column + " = ? AND " + exactColumn + " = CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_bin"
+	}
+	return column + " = ?"
+}
+
+func (s *serviceOperatorMessageStore) eqArg(value any) []any {
+	if s.d == log.MySQL {
+		return []any{value, value}
+	}
+	return []any{value}
+}
+
+func (s *serviceOperatorMessageStore) eqArgs(values ...any) []any {
+	out := make([]any, 0, len(values)*2)
+	for _, value := range values {
+		out = append(out, value)
+		if s.d == log.MySQL {
+			out = append(out, value)
+		}
+	}
+	return out
+}
+
+func (s *serviceOperatorMessageStore) query(query string) string {
+	if !s.pg {
+		return query
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range query {
+		if r == '?' {
+			n++
+			b.WriteString(fmt.Sprintf("$%d", n))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}

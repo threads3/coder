@@ -602,7 +602,11 @@ type ServiceStore struct {
 	// the same connection/scope as migrations because control-plane admission,
 	// worker claiming and cancellation must observe one backend generation.
 	provisions *ServiceProvisionStore
-	db         io.Closer
+	// messages is the product-owned chat-input admission table. It shares the
+	// exact backend generation as the queue so an operator message cannot be
+	// durable in one database while the run it targets is admitted to another.
+	messages *ServiceOperatorMessageStore
+	db       io.Closer
 }
 
 // OpenServiceStore opens the historical SQLite shared service database. It is
@@ -688,7 +692,12 @@ func openConfiguredServiceStore(ctx context.Context, cfg ServiceStoreConfig, sql
 		_ = backend.closer.Close()
 		return nil, err
 	}
-	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, fingerprint: fingerprint, artifacts: artifacts, migrations: migrations, provisions: provisions, db: backend.closer}, nil
+	messages, err := newServiceOperatorMessageStore(openCtx, backend.writer, backend.dialect, serviceSQLScope)
+	if err != nil {
+		_ = backend.closer.Close()
+		return nil, err
+	}
+	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, fingerprint: fingerprint, artifacts: artifacts, migrations: migrations, provisions: provisions, messages: messages, db: backend.closer}, nil
 }
 
 // executionPlacementKey derives the opaque equality token shared by every

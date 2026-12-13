@@ -249,6 +249,13 @@ type Service struct {
 	// completed checkout transport.
 	migrationCancel context.CancelFunc
 	migrationDone   chan struct{}
+	// Operator-message admission is the chat-first counterpart of migration
+	// reconciliation: browser input is durable before acknowledgement, then a
+	// small controller moves it into the framework queue only at a real input
+	// boundary. The loop is safe to run in every service process because row
+	// claims are SQL compare-and-swaps rather than process-local ownership.
+	operatorMessageCancel context.CancelFunc
+	operatorMessageDone   chan struct{}
 	// migrationLifecycleMu serializes operator lifecycle decisions inside one
 	// service process. SQL compare-and-swap remains the cross-process authority,
 	// but migration start/cancel/retry and placement decommission otherwise form
@@ -1939,6 +1946,7 @@ func NewService(cfg ServiceConfig, workspaces []ServiceWorkspace) (*Service, err
 	service.startWorkerHeartbeat()
 	service.startRemoteWorkspaceSync()
 	service.startMigrationReconciliation()
+	service.startOperatorMessageAdmission()
 	return service, nil
 }
 
@@ -2149,13 +2157,17 @@ func (s *Service) EnqueuePromptWithKey(ctx context.Context, agentName, thread, p
 	return s.enqueuePromptWithKey(ctx, agentName, thread, prompt, key)
 }
 
-func (s *Service) enqueuePromptWithKey(ctx context.Context, agentName, thread, prompt, key string) (string, error) {
+// ValidatePromptAdmission evaluates the durable routing/rotation fences that
+// must reject chat input synchronously before coder stores an operator-visible
+// message. It is a non-reserving precheck: x/serve's assignment-aware queue
+// transaction remains the authoritative fence against races after validation.
+func (s *Service) ValidatePromptAdmission(ctx context.Context, agentName string) error {
 	// Product endpoints normally reject rotation before request decoding, but
 	// admission is the last durable-write boundary and must not depend on every
 	// future caller remembering that check. Already queued rows are unaffected:
 	// they are consumed by workers rather than admitted through this method.
 	if err := s.CheckStoreConfigCurrent(); err != nil {
-		return "", err
+		return err
 	}
 	if assignments, err := s.workerAssignments(); err == nil {
 		assignment, assignmentErr := assignments.WorkerAssignment(ctx, agentName)
@@ -2166,9 +2178,9 @@ func (s *Service) enqueuePromptWithKey(ctx context.Context, agentName, thread, p
 			// revision/intake callers receive the stable revoked error even when
 			// validation fails before queue publication; the local factory remains
 			// registered only so already admitted work can drain.
-			return "", fmt.Errorf("%w: %s remains retired", ErrServiceWorkerAssignmentRevoked, agentName)
+			return fmt.Errorf("%w: %s remains retired", ErrServiceWorkerAssignmentRevoked, agentName)
 		case assignmentErr != nil && !errors.Is(assignmentErr, serve.ErrWorkerAssignmentNotFound):
-			return "", fmt.Errorf("read worker assignment before prompt admission: %w", assignmentErr)
+			return fmt.Errorf("read worker assignment before prompt admission: %w", assignmentErr)
 		}
 		// Decommission tombstones live outside the framework assignment table
 		// because they retire an entire execution-domain token rather than one
@@ -2178,7 +2190,7 @@ func (s *Service) enqueuePromptWithKey(ctx context.Context, agentName, thread, p
 		// to start. Existing assignments for another placement remain unaffected.
 		retired, retiredErr := s.store.ServicePlacementDecommissioned(ctx, s.store.placementKey)
 		if retiredErr != nil {
-			return "", fmt.Errorf("inspect local placement decommission before prompt admission: %w", retiredErr)
+			return fmt.Errorf("inspect local placement decommission before prompt admission: %w", retiredErr)
 		}
 		if retired {
 			s.bindingsMu.RLock()
@@ -2187,9 +2199,16 @@ func (s *Service) enqueuePromptWithKey(ctx context.Context, agentName, thread, p
 			assignedToRetiredLocal := assignmentErr == nil && assignment.Placement == s.store.placementKey
 			firstUseLocal := errors.Is(assignmentErr, serve.ErrWorkerAssignmentNotFound) && locallyConstructible
 			if assignedToRetiredLocal || firstUseLocal {
-				return "", fmt.Errorf("%w: placement %s is decommissioned", ErrServiceWorkerAssignmentConflict, s.store.placementKey)
+				return fmt.Errorf("%w: placement %s is decommissioned", ErrServiceWorkerAssignmentConflict, s.store.placementKey)
 			}
 		}
+	}
+	return nil
+}
+
+func (s *Service) enqueuePromptWithKey(ctx context.Context, agentName, thread, prompt, key string) (string, error) {
+	if err := s.ValidatePromptAdmission(ctx, agentName); err != nil {
+		return "", err
 	}
 	input := deep.UserMessages(deep.UserText(prompt))
 	input.Key = key
@@ -2198,11 +2217,11 @@ func (s *Service) enqueuePromptWithKey(ctx context.Context, agentName, thread, p
 
 // InputReady reports whether a service thread is currently waiting for its
 // next user input. It is a non-reserving admission check for product APIs:
-// queue execution can still race with an approval answer or another worker,
-// but answering that race with a failed run is safe while knowingly queueing a
-// revision into a paused approval would hide operator error in asynchronous
-// state. Interrupted invocations and outcome-unknown effects are deliberately
-// not input boundaries merely because they have no pending input await.
+// queue execution can still race with an approval answer or another worker.
+// Product chat admission therefore treats it as a boundary probe only, never
+// as proof that direct queue insertion is safe. Interrupted invocations and
+// outcome-unknown effects are deliberately not input boundaries merely because
+// they have no pending input await.
 func (s *Service) InputReady(ctx context.Context, thread string) (bool, error) {
 	if thread == "" {
 		return false, errors.New("service thread id is required")
@@ -2521,6 +2540,7 @@ func (s *Service) Close() error {
 	// not removed yet: while x/serve drains or interrupts in-flight work the
 	// worker genuinely still exists, and deleting it early would make a slow
 	// close indistinguishable from a process with no executor.
+	s.stopOperatorMessageAdmission()
 	if s.migrationCancel != nil {
 		s.migrationCancel()
 	}

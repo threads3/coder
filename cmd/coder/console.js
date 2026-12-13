@@ -1,7 +1,16 @@
 'use strict';
 
+const desktopBridge = window.coderDesktop && window.coderDesktop.enabled ? window.coderDesktop : null;
+
 const state = {
-  token: sessionStorage.getItem('coder-console-token') || '',
+  desktop: !!desktopBridge,
+  // In the Electron shell the main process attaches the real operator token to
+  // loopback requests. This placeholder only records that the renderer is
+  // allowed to use the same product APIs; it is not a credential.
+  token: desktopBridge ? 'desktop-managed' : (sessionStorage.getItem('coder-console-token') || ''),
+  taskFilter: '',
+  taskWarnings: [],
+  messageTimer: 0,
   tasks: [],
   workers: [],
   workerDiagnostics: '',
@@ -63,7 +72,42 @@ function loopbackHost() {
 function setMessage(text, isError = true) {
   const el = $('message');
   el.textContent = text || '';
-  el.style.color = isError ? '#991b1b' : '#166534';
+  el.classList.toggle('success', !!text && !isError);
+  el.classList.toggle('error', !!text && isError);
+  if (state.messageTimer) window.clearTimeout(state.messageTimer);
+  if (text && !isError) {
+    state.messageTimer = window.setTimeout(() => {
+      el.textContent = '';
+      el.classList.remove('success');
+    }, 5000);
+  }
+}
+
+function updateConnectionStatus() {
+  const footer = document.querySelector('.sidebar-footer');
+  const label = $('connectionStatus');
+  if (!footer || !label) return;
+  const connected = !!state.token;
+  footer.classList.toggle('connected', connected);
+  label.textContent = state.desktop ? 'Desktop secure session' : (connected ? 'Connected' : 'Not connected');
+  $('tokenCard').classList.toggle('hidden', connected);
+  $('clearTokenButton').classList.toggle('hidden', !connected || state.desktop);
+}
+
+function applyTheme(theme) {
+  const normalized = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = normalized;
+  localStorage.setItem('coder-console-theme', normalized);
+  const toggle = $('themeToggle');
+  if (toggle) toggle.textContent = normalized === 'light' ? 'Dark theme' : 'Light theme';
+}
+
+function authHeaders() {
+  // Desktop mode deliberately keeps the bearer token inside Electron's main
+  // process. Renderer code still uses the same authenticated API surface, but
+  // the credential itself never enters page JavaScript, session storage, or a
+  // JavaScript-visible header value.
+  return state.desktop ? {} : { Authorization: 'Bearer ' + state.token };
 }
 
 async function api(path, options = {}) {
@@ -71,7 +115,7 @@ async function api(path, options = {}) {
   if (location.protocol === 'http:' && !loopbackHost()) {
     throw new Error('refusing to send a bearer token over non-loopback plain HTTP');
   }
-  const headers = { Authorization: 'Bearer ' + state.token };
+  const headers = authHeaders();
   let body;
   if (options.bodyText !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -101,13 +145,16 @@ function el(tag, className, text) {
 }
 
 function statusBadge(status) {
-  const badge = el('span', 'badge ' + (status || 'unknown'), status || 'unknown');
-  return badge;
+  const normalized = String(status || 'unknown').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  return el('span', 'status-pill ' + normalized, status || 'unknown');
 }
 
 function taskLabel(task) {
   if (task.issue_number) return '#' + task.issue_number + ' ' + (task.issue_title || '');
-  return task.issue_title || task.task_id;
+  if (task.issue_title) return task.issue_title;
+  const repository = String(task.repository || '').replace(/[\/]+$/, '');
+  const name = repository ? repository.split(/[\/]/).pop() : '';
+  return name ? name + ' · ' + task.task_id.replace(/^task-/, '').slice(0, 8) : task.task_id;
 }
 
 async function refreshThreadStatus(task) {
@@ -148,12 +195,13 @@ async function refreshTasks() {
     state.issueWatches = issueWatchData.watches || [];
     state.issueIntakes = issueWatchData.intakes || [];
     state.issueWatchFetchError = issueWatchData.fetch_error || '';
+    state.taskWarnings = data.warnings || [];
     renderWorkers();
     renderProvisions();
     renderIssueWatches();
-    renderTasks(data.warnings || []);
+    renderTasks(state.taskWarnings);
     await Promise.all(state.tasks.filter((task) => task.thread_id).map(refreshThreadStatus));
-    renderTasks(data.warnings || []);
+    renderTasks(state.taskWarnings);
     if (state.selected) await refreshDetail(false);
     setMessage('', false);
   } catch (err) {
@@ -471,46 +519,61 @@ function renderTasks(warnings) {
   warningBox.textContent = warnings.length ? warnings.join('\n') : '';
   const rows = $('taskRows');
   rows.textContent = '';
-  if (!state.tasks.length) {
-    const tr = el('tr');
-    const td = el('td', 'empty', 'No tasks recorded.');
-    td.colSpan = 4;
-    tr.appendChild(td);
-    rows.appendChild(tr);
+  const filter = state.taskFilter.trim().toLowerCase();
+  const visibleTasks = !filter ? state.tasks : state.tasks.filter((task) => {
+    const thread = state.statuses.get(task.task_id) || {};
+    return [task.task_id, taskLabel(task), task.model, task.approval_mode, thread.status, task.remote ? 'remote' : 'local']
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+      .includes(filter);
+  });
+  if (!visibleTasks.length) {
+    const empty = el('div', 'task-list-empty');
+    empty.appendChild(el('strong', '', state.tasks.length ? 'No matching tasks' : 'No tasks yet'));
+    empty.appendChild(el('span', '', state.tasks.length ? 'Adjust or clear the filter.' : 'Scan a repository or create an intake task to begin.'));
+    rows.appendChild(empty);
     return;
   }
-  for (const task of state.tasks) {
-    const tr = el('tr');
-    if (task.task_id === state.selected) tr.classList.add('selected');
-    tr.addEventListener('click', () => selectTask(task.task_id));
-
-    const id = el('td');
-    const open = el('button', 'secondary open-task', 'Open');
-    open.type = 'button';
-    open.addEventListener('click', (event) => {
-      event.stopPropagation();
-      selectTask(task.task_id);
-    });
-    id.appendChild(open);
-    id.appendChild(el('div', 'key', task.task_id));
-    id.appendChild(el('div', 'muted', task.remote ? 'remote worker' : (task.in_place ? 'in-place' : 'worktree')));
-
-    const status = el('td');
+  for (const task of visibleTasks) {
     const thread = state.statuses.get(task.task_id);
-    status.appendChild(statusBadge(thread && thread.status ? thread.status : (task.thread_id ? 'loading' : 'no thread')));
+    const item = el('div', 'task-row' + (task.task_id === state.selected ? ' selected' : ''));
+    item.tabIndex = 0;
+    item.setAttribute('role', 'option');
+    item.setAttribute('aria-selected', task.task_id === state.selected ? 'true' : 'false');
+    item.addEventListener('click', () => selectTask(task.task_id));
+    item.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        selectTask(task.task_id);
+        return;
+      }
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      event.preventDefault();
+      const items = Array.from(rows.querySelectorAll('.task-row'));
+      const index = items.indexOf(item);
+      const next = items[index + (event.key === 'ArrowDown' ? 1 : -1)];
+      if (next) next.focus();
+    });
+
+    const top = el('div', 'task-row-top');
+    top.appendChild(statusBadge(thread && thread.status ? thread.status : (task.thread_id ? 'loading' : 'queued')));
+    top.appendChild(el('div', 'task-row-title', taskLabel(task)));
     const pendingCount = thread && Array.isArray(thread.pending) ? thread.pending.length : 0;
-    if (pendingCount) status.appendChild(el('div', 'muted', pendingCount + ' pending'));
+    if (pendingCount) top.appendChild(el('span', 'pending-count', String(pendingCount)));
 
-    const issue = el('td');
-    issue.appendChild(el('div', '', taskLabel(task)));
-    issue.appendChild(el('div', 'muted', task.remote ? 'remote assignment' : ((task.model || 'default model') + ' · ' + (task.approval_mode || 'default mode'))));
+    const idLine = el('div', 'task-row-id mono', task.task_id);
+    const meta = el('div', 'task-row-meta');
+    const parts = [task.remote ? 'remote worker' : (task.in_place ? 'in-place' : 'worktree')];
+    if (!task.remote) parts.push(task.model || 'default model', task.approval_mode || 'default mode');
+    let registration = task.registered ? 'local' : 'unregistered';
+    if (task.remote) registration = (task.remote_registered ? 'remote' : 'remote pending') + (task.remote_stale ? ' · stale' : '');
+    parts.push(registration);
+    if (task.assignment_state) parts.push('assignment ' + task.assignment_state);
+    meta.textContent = parts.filter(Boolean).join(' · ');
 
-    let registrationText = task.registered ? 'local' : 'no';
-    if (task.remote) registrationText = (task.remote_registered ? 'remote' : 'remote pending') + (task.remote_stale ? ' · stale' : '');
-    if (task.assignment_state) registrationText += ' · assignment ' + task.assignment_state;
-    const registered = el('td', '', registrationText);
-    tr.append(id, status, issue, registered);
-    rows.appendChild(tr);
+    item.append(top, idLine, meta);
+    rows.appendChild(item);
   }
   // Periodic task refreshes may be the first place a ready/running transition
   // is observed while the detail pane is already open. Keep the revision
@@ -536,6 +599,7 @@ async function selectTask(id) {
   state.openArtifactTask = '';
   $('artifactView').textContent = '';
   if (selectionChanged) {
+    setDetailTab('chat');
     $('revisionPrompt').value = '';
     // Operator-authored verdict notes can contain sensitive observations. Keep
     // them only while the operator is still looking at the same task, exactly
@@ -551,7 +615,8 @@ async function selectTask(id) {
     state.pendingRenderKey = '';
   }
   renderDetail();
-  renderTasks([]);
+  setView('tasks');
+  renderTasks(state.taskWarnings);
   await refreshDetail(true);
 }
 
@@ -818,7 +883,7 @@ async function connectTranscriptStream(stream) {
     const path = '/v1/threads/' + encodeURIComponent(stream.threadID) +
       '/entries/stream?from=' + encodeURIComponent(String(Math.max(0, record.nextFrom)));
     const response = await fetch(path, {
-      headers: { Authorization: 'Bearer ' + state.token },
+      headers: authHeaders(),
       signal: stream.controller.signal,
     });
     if (!response.ok) {
@@ -1003,15 +1068,75 @@ function renderTranscriptBlock(card, block) {
   }
 }
 
+function queuedOperatorMessages() {
+  const detail = state.selectedDetail || {};
+  return (detail.operator_messages || []).filter((message) => {
+    return message.state === 'queued' || message.state === 'admitting' || message.state === 'admitted' || message.state === 'failed';
+  });
+}
+
+function appendQueuedOperatorMessages(box, inputKeys) {
+  let rendered = 0;
+  for (const message of queuedOperatorMessages()) {
+    const failed = message.state === 'failed';
+    const operatorText = String(message.operator_prompt || '');
+    // Queue admission and thread-log visibility are separate durable steps.
+    // Correlate with the immutable keyed input receipt rather than message
+    // text: repeating the same instruction must render as another chat row
+    // until that exact durable input, not some older identical text, reaches
+    // the transcript.
+    if (!failed && inputKeys && inputKeys.has('operator-message/' + message.id)) continue;
+    const card = el('div', 'transcript-message user queued' + (failed ? ' failed' : ''));
+    const label = failed ? 'you · not admitted' : (message.state === 'admitted' ? 'you · admitted' : 'you · queued');
+    card.appendChild(el('div', 'transcript-role', label));
+    card.appendChild(el('div', 'transcript-text', transcriptText(operatorText, 6000)));
+    let status = failed
+      ? 'Admission failed: ' + (message.error || 'unknown error')
+      : (message.state === 'admitted'
+        ? 'Admitted to durable run ' + (message.run_id || '(pending run id)') + '; the transcript appears when execution records it.'
+        : 'Durable input is waiting for the next safe turn boundary.');
+    if (!failed && message.state === 'admitted' && message.run_id) {
+      const detail = state.selectedDetail || {};
+      const runsState = state.runs.get(detail.task_id) || { items: [] };
+      const run = (runsState.items || []).find((item) => item.id === message.run_id);
+      if (run && (run.status === 'done' || run.status === 'paused' || run.status === 'outcome_unknown')) {
+        // These states can only be reached after execution consumed the keyed
+        // input. Hiding on run state also prevents very old admitted rows from
+        // reappearing merely because their receipt aged out of the bounded
+        // console transcript tail.
+        continue;
+      }
+      if (run && (run.status === 'cancelled' || run.status === 'failed')) {
+        // Cancellation is especially important before worker startup: the run
+        // row can be terminal without ever recording this input. Do not keep
+        // promising a future transcript for a run that can no longer execute.
+        status = 'Run ' + message.run_id + ' ended as ' + run.status + ' before this exact input receipt was visible; it will not execute as part of that run. Send the instruction again if it is still needed.';
+      } else if (run && run.status === 'running') {
+        status = 'Admitted to durable run ' + message.run_id + '; execution has started and the transcript appears when the input is recorded.';
+      }
+    }
+    card.appendChild(el('div', 'muted small', status));
+    box.appendChild(card);
+    rendered++;
+  }
+  return rendered;
+}
+
 function renderTranscript(record) {
   const box = $('transcriptList');
+  const scroller = $('chatScroll') || box;
   // Capture the reading position before replacing children: DOM removal can
   // clamp scrollTop and make a user halfway through the transcript look
   // indistinguishable from someone already following the bottom.
-  const wasNearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  const wasNearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   box.textContent = '';
   if (!record || !record.loaded) {
     box.appendChild(el('div', 'empty', record && record.error ? 'Transcript unavailable: ' + record.error : 'Loading transcript…'));
+    // Queue-first intake can legitimately have durable operator chat before the
+    // first worker run creates the thread log. Those rows must not be hidden
+    // merely because transcript projection has nothing to load yet.
+    appendQueuedOperatorMessages(box, new Set());
+    if (wasNearBottom) scroller.scrollTop = scroller.scrollHeight;
     return;
   }
   if (record.error) {
@@ -1025,11 +1150,14 @@ function renderTranscript(record) {
     box.appendChild(el('div', 'muted small', 'Earlier ancestors of this branch are outside the bounded console tail.'));
   }
   let rendered = 0;
+  const inputKeys = new Set();
   for (const entry of active.branch) {
+    if (entry.type === 'agent/input' && entry.data && typeof entry.data.key === 'string') inputKeys.add(entry.data.key);
     const message = transcriptMessage(entry);
     if (!message) continue;
     const card = el('div', 'transcript-message ' + (message.role || 'unknown'));
-    const title = el('div', 'transcript-role', message.role || 'unknown');
+    const visibleRole = message.role === 'user' ? 'you' : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown'));
+    const title = el('div', 'transcript-role', visibleRole);
     if (entry.type === 'injected' && entry.data && entry.data.source) title.textContent += ' · injected by ' + entry.data.source;
     card.appendChild(title);
     for (const block of message.content || []) renderTranscriptBlock(card, block);
@@ -1038,11 +1166,12 @@ function renderTranscript(record) {
       rendered++;
     }
   }
+  rendered += appendQueuedOperatorMessages(box, inputKeys);
   if (!rendered) box.appendChild(el('div', 'empty', 'No conversation messages in the visible branch tail.'));
   // Follow new output only when the operator was already near the bottom
   // before this refresh replaced the DOM. An explicit upward scroll is a
   // reading position, not something a background refresh may steal.
-  if (wasNearBottom) box.scrollTop = box.scrollHeight;
+  if (wasNearBottom) scroller.scrollTop = scroller.scrollHeight;
 }
 
 function metaRow(dl, name, value) {
@@ -1773,6 +1902,8 @@ async function cancelRun(threadID, runID) {
 
 function renderPending(pending) {
   const box = $('pendingList');
+  const dock = box.closest('.docked-decisions');
+  if (dock) dock.classList.toggle('hidden', pending.length === 0);
   const detail = state.selectedDetail || {};
   // Pending decisions are immutable until answered. Periodic transcript
   // refreshes therefore normally redraw byte-for-byte the same controls, and
@@ -2030,7 +2161,7 @@ async function loadArtifactIntoView(openKey, artifactName, url) {
   try {
     if (!state.token) throw new Error('paste the operator token first');
     const response = await fetch(url, {
-      headers: { Authorization: 'Bearer ' + state.token },
+      headers: authHeaders(),
     });
     if (!response.ok) {
       let message = response.status + ' ' + response.statusText;
@@ -2131,7 +2262,15 @@ async function submitIntake(event) {
     form.reset();
     setMessage(out.status === 'pending' ? 'remote intake queued' : 'task queued', false);
     await refreshTasks();
-    if (out.task_id) selectTask(out.task_id);
+    if (out.target_placement) {
+      // Remote intake is accepted before the target worker clones and
+      // registers a workspace. Selecting the task immediately would ask the
+      // task-detail endpoint for metadata that legitimately does not exist
+      // yet; the provisioning table is the truthful pending-request view.
+      setView('remote');
+    } else if (out.task_id) {
+      selectTask(out.task_id);
+    }
   } catch (err) {
     setMessage(err.message);
   } finally {
@@ -2225,13 +2364,13 @@ async function restoreCheckpoint(targetCheckpoint) {
 function updateRevisionControls() {
   const detail = state.selectedDetail || {};
   const thread = detail.task_id ? (state.statuses.get(detail.task_id) || {}) : {};
-  const ready = thread.status === 'ready';
   const submit = $('revisionSubmit');
-  submit.disabled = !ready || state.queueingRevision;
+  submit.disabled = !detail.task_id || !detail.thread_id || state.queueingRevision;
   const hint = $('revisionHint');
   if (!detail.task_id) hint.textContent = '';
-  else if (ready) hint.textContent = 'Thread is ready for an explicit revision.';
-  else hint.textContent = 'Revision is disabled while the thread is ' + (thread.status || 'unknown') + '; finish or answer pending work first.';
+  else if (!detail.thread_id) hint.textContent = 'This task has no service thread, so chat input cannot be admitted.';
+  else if (thread.status === 'ready') hint.textContent = 'Enter sends · Shift+Enter inserts a newline';
+  else hint.textContent = 'Coder is ' + (thread.status || 'unknown') + '; your message is queued durably and executed in order.';
 }
 
 async function submitRevision(event) {
@@ -2241,11 +2380,6 @@ async function submitRevision(event) {
   const prompt = $('revisionPrompt').value;
   if (!prompt.trim()) {
     setMessage('revision instruction is required');
-    return;
-  }
-  const thread = state.statuses.get(detail.task_id) || {};
-  if (thread.status !== 'ready') {
-    setMessage('task thread is not at an input boundary');
     return;
   }
   state.queueingRevision = true;
@@ -2260,7 +2394,7 @@ async function submitRevision(event) {
     // issue feedback from gaining operator authority merely because it was
     // submitted from the console.
     $('revisionPrompt').value = '';
-    setMessage('revision queued in background run ' + (out.run_id || '(unknown)'), false);
+    setMessage(out.run_id ? 'message admitted in durable run ' + out.run_id : 'message stored durably; waiting for the next turn boundary', false);
     await refreshDetail(false);
   } catch (err) {
     setMessage(err.message);
@@ -2284,6 +2418,7 @@ function resetOperationalReadModels() {
   state.issueWatches = [];
   state.issueIntakes = [];
   state.issueWatchFetchError = '';
+  state.taskWarnings = [];
   state.statuses.clear();
   state.runs.clear();
   state.transcripts.clear();
@@ -2304,6 +2439,7 @@ function resetOperationalReadModels() {
 }
 
 function saveToken() {
+  if (state.desktop) return;
   // Rotating credentials is a trust boundary even before the next authenticated
   // read finishes. Remove the previous token's task/worker projections first so
   // a slow or failed refresh cannot present them under the new credential.
@@ -2312,21 +2448,147 @@ function saveToken() {
   if (state.token) sessionStorage.setItem('coder-console-token', state.token);
   else sessionStorage.removeItem('coder-console-token');
   $('tokenInput').value = '';
+  updateConnectionStatus();
   refreshTasks();
 }
 
 function clearToken() {
+  if (state.desktop) return;
   state.token = '';
   sessionStorage.removeItem('coder-console-token');
   resetOperationalReadModels();
+  updateConnectionStatus();
   setMessage('token cleared', false);
 }
 
+const VIEW_TITLES = {
+  tasks: 'Tasks',
+  intake: 'New task',
+  workers: 'Workers',
+  remote: 'Remote intake',
+  watches: 'Issue watches',
+};
+
+function setView(view, updateHash = true) {
+  const normalized = VIEW_TITLES[view] ? view : 'tasks';
+  document.querySelectorAll('[data-view-section]').forEach((section) => {
+    section.classList.toggle('hidden', section.dataset.viewSection !== normalized);
+  });
+  document.querySelectorAll('.nav-link').forEach((link) => {
+    link.classList.toggle('active', link.dataset.viewLink === normalized);
+  });
+  const title = $('viewTitle');
+  if (title) title.textContent = VIEW_TITLES[normalized];
+  if (updateHash && location.hash !== '#' + normalized) history.replaceState(null, '', '#' + normalized);
+}
+
+function setDetailTab(tab) {
+  const normalized = ['chat', 'runs', 'artifacts', 'operations'].includes(tab) ? tab : 'chat';
+  document.querySelectorAll('[data-detail-tab]').forEach((button) => {
+    const active = button.dataset.detailTab === normalized;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  document.querySelectorAll('[data-detail-panel]').forEach((panel) => {
+    panel.classList.toggle('hidden', panel.dataset.detailPanel !== normalized);
+  });
+}
+
+function installSplitter() {
+  const splitter = $('taskSplitter');
+  const grid = $('tasksWorkspace');
+  if (!splitter || !grid) return;
+  const saved = Number(localStorage.getItem('coder-console-tasks-pane-width') || 0);
+  if (saved >= 270 && saved <= 620) grid.style.setProperty('--tasks-pane-width', saved + 'px');
+  splitter.addEventListener('dblclick', () => {
+    grid.style.setProperty('--tasks-pane-width', '360px');
+    localStorage.removeItem('coder-console-tasks-pane-width');
+  });
+  splitter.addEventListener('pointerdown', (event) => {
+    event.preventDefault();
+    splitter.classList.add('dragging');
+    document.body.classList.add('dragging-splitter');
+    splitter.setPointerCapture(event.pointerId);
+    const move = (moveEvent) => {
+      const rect = grid.getBoundingClientRect();
+      const width = Math.max(270, Math.min(620, moveEvent.clientX - rect.left));
+      grid.style.setProperty('--tasks-pane-width', width + 'px');
+    };
+    const finish = () => {
+      splitter.classList.remove('dragging');
+      document.body.classList.remove('dragging-splitter');
+      splitter.removeEventListener('pointermove', move);
+      splitter.removeEventListener('pointerup', finish);
+      splitter.removeEventListener('pointercancel', finish);
+      const width = parseFloat(getComputedStyle(grid).getPropertyValue('--tasks-pane-width'));
+      if (width >= 270 && width <= 620) localStorage.setItem('coder-console-tasks-pane-width', String(Math.round(width)));
+    };
+    splitter.addEventListener('pointermove', move);
+    splitter.addEventListener('pointerup', finish);
+    splitter.addEventListener('pointercancel', finish);
+    move(event);
+  });
+}
+
 function install() {
+  applyTheme(localStorage.getItem('coder-console-theme') || document.documentElement.dataset.theme || 'dark');
+  installSplitter();
+  if (state.desktop) $('tokenCard').classList.add('hidden');
+  updateConnectionStatus();
+  $('themeToggle').addEventListener('click', () => {
+    applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
+  });
+  $('taskFilter').addEventListener('input', (event) => {
+    state.taskFilter = event.target.value || '';
+    renderTasks(state.taskWarnings);
+  });
+  $('taskFilter').addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      const first = document.querySelector('#taskRows .task-row');
+      if (first) first.focus();
+    }
+    if (event.key === 'Escape') {
+      event.target.value = '';
+      state.taskFilter = '';
+      renderTasks(state.taskWarnings);
+    }
+  });
+  document.addEventListener('keydown', (event) => {
+    const target = event.target;
+    const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
+    if (event.key === '/' && !typing) {
+      event.preventDefault();
+      setView('tasks');
+      $('taskFilter').focus();
+    }
+    if ((event.key === 'r' || event.key === 'R') && !typing && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault();
+      refreshTasks();
+    }
+  });
+  document.querySelectorAll('[data-view-link]').forEach((link) => {
+    link.addEventListener('click', (event) => {
+      event.preventDefault();
+      setView(link.dataset.viewLink || 'tasks');
+    });
+  });
+  document.querySelectorAll('[data-detail-tab]').forEach((button) => {
+    button.addEventListener('click', () => setDetailTab(button.dataset.detailTab));
+  });
+  $('revisionPrompt').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      $('revisionForm').requestSubmit();
+    }
+  });
+  setView(['tasks', 'intake', 'workers', 'remote', 'watches'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'tasks', false);
   $('saveTokenButton').addEventListener('click', saveToken);
   $('clearTokenButton').addEventListener('click', clearToken);
   $('refreshButton').addEventListener('click', refreshTasks);
   $('scanButton').addEventListener('click', scanTasks);
+  $('emptyScanButton').addEventListener('click', scanTasks);
+  $('emptyIntakeButton').addEventListener('click', () => setView('intake'));
   $('intakeForm').addEventListener('submit', submitIntake);
   $('issueWatchForm').addEventListener('submit', submitIssueWatch);
   $('revisionForm').addEventListener('submit', submitRevision);

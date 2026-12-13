@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -139,6 +140,7 @@ type serviceTaskDetailResponse struct {
 	RestoreHistory      []workspace.RestoreAuditEntry `json:"restore_history,omitempty"`
 	RestoreHistoryError string                        `json:"restore_history_error,omitempty"`
 	Migration           *t3.ServiceMigration          `json:"migration,omitempty"`
+	OperatorMessages    []t3.ServiceOperatorMessage   `json:"operator_messages,omitempty"`
 }
 
 // installConsole registers the human console and its product read APIs. The
@@ -149,12 +151,48 @@ func (c serviceControl) installConsole(mux *http.ServeMux, token string) {
 	mux.HandleFunc("GET /coder/console", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/coder/console/", http.StatusTemporaryRedirect)
 	})
+	mux.Handle("POST /coder/console/desktop-proof", desktopProofHandler(token))
 	mux.HandleFunc("GET /coder/console/", serveConsoleAsset)
 	mux.Handle("GET /coder/v1/tasks", operatorAuth(token, http.HandlerFunc(c.tasks)))
 	mux.Handle("GET /coder/v1/workers", operatorAuth(token, http.HandlerFunc(c.workers)))
 	mux.Handle("GET /coder/v1/tasks/{id}", operatorAuth(token, http.HandlerFunc(c.taskDetail)))
 	mux.Handle("GET /coder/v1/tasks/{id}/artifacts/{name}", operatorAuth(token, http.HandlerFunc(c.taskArtifact)))
 	mux.Handle("GET /coder/v1/tasks/{id}/restore-artifacts/{index}/{side}/{name}", operatorAuth(token, http.HandlerFunc(c.taskRestoreArtifact)))
+}
+
+type serviceDesktopProofRequest struct {
+	Challenge string `json:"challenge"`
+}
+
+type serviceDesktopProofResponse struct {
+	Proof string `json:"proof"`
+}
+
+// desktopProofHandler is a loopback pairing proof, not an authentication
+// bypass. The desktop shell already possesses the same local operator token
+// file as the service, but it must not send that token to an unrelated process
+// merely because the process copied the public X-Coder-Service marker. A
+// random HMAC challenge lets the service prove knowledge of the token without
+// exposing it or accepting the proof as API authorization.
+func desktopProofHandler(token string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request serviceDesktopProofRequest
+		if !decodeServiceJSON(w, r, &request) {
+			return
+		}
+		if len(request.Challenge) != 64 {
+			writeServiceError(w, http.StatusBadRequest, errors.New("desktop proof challenge must be 32 bytes encoded as hex"))
+			return
+		}
+		challenge, err := hex.DecodeString(request.Challenge)
+		if err != nil {
+			writeServiceError(w, http.StatusBadRequest, errors.New("desktop proof challenge must be hex"))
+			return
+		}
+		mac := hmac.New(sha256.New, []byte(token))
+		_, _ = mac.Write(challenge)
+		writeServiceJSON(w, http.StatusOK, serviceDesktopProofResponse{Proof: hex.EncodeToString(mac.Sum(nil))})
+	})
 }
 
 func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
@@ -180,6 +218,12 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", contentType)
+	// The desktop shell uses this non-secret service marker before it allows
+	// Electron's main process to attach the operator credential. It does not
+	// authenticate the service by itself, but it prevents an unrelated process
+	// that happens to occupy the loopback port from looking like a coder
+	// console endpoint by accident.
+	w.Header().Set("X-Coder-Service", "coder")
 	w.Header().Set("Content-Security-Policy", consoleCSP)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -496,6 +540,11 @@ func (c serviceControl) taskMigration(ctx context.Context, id string) (*t3.Servi
 
 func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	operatorMessages, operatorMessagesErr := c.service.OperatorMessagesForTask(r.Context(), id)
+	if operatorMessagesErr != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read operator messages: %w", operatorMessagesErr))
+		return
+	}
 	migration, migrationErr := c.taskMigration(r.Context(), id)
 	if migrationErr != nil {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read checkout migration: %w", migrationErr))
@@ -526,6 +575,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 				serviceTaskSummary: withServiceAssignment(summarizeServiceAssignmentTask(assignment), assignment, true),
 				RemoteLimitation:   "only the durable assignment lifecycle row remains visible on this control plane; local task metadata and remote checkout files are unavailable, so reinstatement requires a worker domain that still scans the same task identity",
 				Migration:          migration,
+				OperatorMessages:   operatorMessages,
 			})
 			return
 		}
@@ -535,6 +585,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 			RemoteLimitation:   "remote workspace checkout files and checkpoint restore remain unavailable on this control plane; transcript, approvals, cancellation, revision and replicated review artifacts use the shared durable SQL state",
 			Artifacts:          c.readRemoteServiceArtifactSummary(r.Context(), id),
 			Migration:          migration,
+			OperatorMessages:   operatorMessages,
 		})
 		return
 	}
@@ -550,6 +601,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 		RestoreHistory:      history,
 		RestoreHistoryError: historyError,
 		Migration:           migration,
+		OperatorMessages:    operatorMessages,
 	})
 }
 

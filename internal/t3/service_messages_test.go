@@ -1,0 +1,152 @@
+package t3
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestServiceOperatorMessageStoreOrderingAndClaims(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	messages := store.messages
+	if messages == nil {
+		t.Fatal("service store has no operator message store")
+	}
+
+	first, err := messages.CreateOperatorMessage(ctx, "task-a", "local/operator/task-a", "wrapped first", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := messages.CreateOperatorMessage(ctx, "task-a", "local/operator/task-a", "wrapped second", "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := messages.CreateOperatorMessage(ctx, "task-b", "local/operator/task-b", "wrapped other", "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Sequence == 0 || second.Sequence <= first.Sequence || other.Sequence <= second.Sequence {
+		t.Fatalf("message sequences are not monotonic: first=%d second=%d other=%d", first.Sequence, second.Sequence, other.Sequence)
+	}
+	listed, err := messages.OperatorMessagesForTask(ctx, "task-a", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 2 || listed[0].ID != first.ID || listed[1].ID != second.ID || listed[0].OperatorPrompt != "first" {
+		t.Fatalf("task messages out of order: %+v", listed)
+	}
+
+	earlier, err := messages.HasEarlierPendingOperatorMessage(ctx, second)
+	if err != nil || !earlier {
+		t.Fatalf("second message missing first predecessor: %v %v", earlier, err)
+	}
+	earlier, err = messages.HasEarlierPendingOperatorMessage(ctx, first)
+	if err != nil || earlier {
+		t.Fatalf("first message reported a predecessor: %v %v", earlier, err)
+	}
+
+	if err := messages.ClaimOperatorMessage(ctx, first.ID, "worker-a", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := messages.ClaimOperatorMessage(ctx, first.ID, "worker-b", time.Second); !errors.Is(err, ErrServiceOperatorMessageConflict) {
+		t.Fatalf("conflicting claim err=%v", err)
+	}
+	if err := messages.MarkOperatorMessageAdmitted(ctx, first.ID, "worker-a", "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	earlier, err = messages.HasEarlierPendingOperatorMessage(ctx, second)
+	if err != nil || earlier {
+		t.Fatalf("admitted first message still blocks second: %v %v", earlier, err)
+	}
+
+	if err := messages.ClaimOperatorMessage(ctx, second.ID, "worker-a", time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * time.Millisecond)
+	if err := messages.ClaimOperatorMessage(ctx, second.ID, "worker-b", time.Second); err != nil {
+		t.Fatalf("expired claim was not recoverable: %v", err)
+	}
+	if err := messages.FailOperatorMessageClaim(ctx, second.ID, "worker-b", "denied"); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := messages.OperatorMessage(ctx, second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.State != ServiceOperatorMessageFailed || failed.Error != "denied" {
+		t.Fatalf("failed message projection %+v", failed)
+	}
+}
+
+func TestServiceAdmittableOperatorMessagesIncludeOldestPerTask(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	messages := store.messages
+
+	// A task can accumulate many queued follow-ups while it is paused. The scan
+	// window is task-fair so those rows cannot crowd out the first waiting row
+	// for every unrelated task.
+	for i := 0; i < 101; i++ {
+		if _, err := messages.CreateOperatorMessage(ctx, "task-blocked", "local/operator/task-blocked", "wrapped", "blocked"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ready, err := messages.CreateOperatorMessage(ctx, "task-ready", "local/operator/task-ready", "wrapped", "ready")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admittable, err := messages.AdmittableOperatorMessages(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundReady := false
+	for _, message := range admittable {
+		if message.ID == ready.ID {
+			foundReady = true
+		}
+	}
+	if len(admittable) != 2 || !foundReady {
+		t.Fatalf("task-fair admittable scan len=%d ready=%v rows=%+v", len(admittable), foundReady, admittable)
+	}
+}
+
+func TestServiceOperatorMessagesForTaskReturnsLatestWindow(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	messages := store.messages
+
+	// The console window must behave like a chat client: once history exceeds
+	// the fetch budget, keep the newest rows because those are the queued or
+	// failed lifecycle rows the operator still needs to see.
+	for i := 0; i < 201; i++ {
+		if _, err := messages.CreateOperatorMessage(ctx, "task-many", "local/operator/task-many", "wrapped", "chat"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed, err := messages.OperatorMessagesForTask(ctx, "task-many", 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 200 || listed[0].Sequence != 2 || listed[199].Sequence != 201 {
+		t.Fatalf("latest task window first/last/len=%d/%d/%d", listed[0].Sequence, listed[len(listed)-1].Sequence, len(listed))
+	}
+	for i, message := range listed {
+		if message.Sequence != int64(i+2) {
+			t.Fatalf("latest window out of order at %d: %+v", i, message)
+		}
+	}
+}
