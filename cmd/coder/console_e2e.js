@@ -594,6 +594,29 @@ async function main() {
     assert.ok(deliveryState.statusEmpty.includes('No pull request'), 'delivery status explains missing publication');
     assert.equal(await cdp.evaluate(`sha256HexBytes(new ArrayBuffer(0))`), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
     assert.equal(await cdp.evaluate(`sha256HexBytes(new Uint8Array([255]).buffer)`), 'a8100ae6aa1940d0b663bb31cd466142ebbdbd5187131b92d93818987832eb89');
+    const chunkReview = await cdp.evaluate(`(() => {
+      const view = document.querySelector('#artifactView');
+      let calls = 0;
+      renderArtifact('patch.diff', 'x'.repeat(200001), true, () => { calls++; });
+      const initial = {
+        calls,
+        rawLength: document.querySelector('#artifactView .artifact-raw')?.textContent.length || 0,
+        nextEnabled: !document.querySelector('.artifact-show-next')?.disabled,
+      };
+      document.querySelector('.artifact-show-all').click();
+      const final = {
+        calls,
+        rawLength: document.querySelector('#artifactView .artifact-raw')?.textContent.length || 0,
+        complete: document.querySelector('.artifact-chunk-complete')?.textContent || '',
+      };
+      view.textContent = '';
+      return { initial, final };
+    })()`);
+    assert.deepEqual(chunkReview.initial, { calls: 0, rawLength: 200000, nextEnabled: true });
+    assert.equal(chunkReview.final.calls, 1);
+    assert.equal(chunkReview.final.rawLength, 200001);
+    assert.ok(chunkReview.final.complete.includes('full artifact bytes'));
+
     const automaticReloadReview = await cdp.evaluate(`(async () => {
       const originalFetch = window.fetch;
       const taskID = state.selected;

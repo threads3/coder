@@ -1102,6 +1102,23 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 .run-main { min-width: 0; display: grid; gap: 4px; }
 .run-title { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .restore-artifacts { display: flex; gap: 5px; flex-wrap: wrap; }
+.artifact-chunk-controls {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 8px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+}
+.artifact-chunk-controls .muted { flex: 1 1 180px; }
+.artifact-chunk-controls button { width: auto; min-height: 28px; padding-inline: 9px; }
+.artifact-chunk-complete { color: var(--success); font-size: 11px; }
 .artifact-notice {
   margin-bottom: 7px;
   padding: 7px;

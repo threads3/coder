@@ -2827,23 +2827,84 @@ function renderEvidenceArtifact(view, text) {
   return true;
 }
 
-function renderArtifact(name, text, truncated) {
+function renderChunkedArtifact(view, text, onFullReview) {
+  const chunkSize = 200000;
+  let shown = Math.min(chunkSize, text.length);
+  let completed = false;
+  const pre = el('pre', 'artifact-raw');
+  const controls = el('div', 'artifact-chunk-controls');
+  const progress = el('span', 'muted small');
+  const next = el('button', 'secondary artifact-show-next', 'Show next chunk');
+  next.type = 'button';
+  const all = el('button', 'secondary artifact-show-all', 'Show all bytes');
+  all.type = 'button';
+  const complete = el('span', 'artifact-chunk-complete');
+  controls.appendChild(progress);
+  controls.appendChild(next);
+  controls.appendChild(all);
+  controls.appendChild(complete);
+  view.appendChild(controls);
+  view.appendChild(pre);
+
+  const finish = () => {
+    if (completed) return;
+    completed = true;
+    complete.textContent = 'full artifact bytes are visible; publication review can now be bound';
+    if (onFullReview) onFullReview();
+  };
+  const update = () => {
+    pre.textContent = text.slice(0, shown);
+    progress.textContent = 'showing ' + shown.toLocaleString() + ' of ' + text.length.toLocaleString() + ' characters';
+    const done = shown >= text.length;
+    next.disabled = done;
+    all.disabled = done;
+    if (done) finish();
+  };
+  next.addEventListener('click', () => {
+    shown = Math.min(text.length, shown + chunkSize);
+    update();
+  });
+  all.addEventListener('click', () => {
+    shown = text.length;
+    update();
+  });
+  update();
+}
+
+function renderArtifact(name, text, truncated, onFullReview) {
   const view = $('artifactView');
   view.textContent = '';
   if (truncated) {
-    appendArtifactNotice(view, 'truncated in console; use the task artifact file for the complete content');
+    // A hidden tail cannot count as reviewed merely because the browser hashed
+    // the complete response. Large artifacts therefore use explicit progressive
+    // disclosure: the review digest is recorded only after the operator mounts
+    // every byte in the console. Raw chunks are used instead of a structured
+    // partial diff because cutting at a byte/line boundary can otherwise make a
+    // truncated final file look like complete valid patch structure.
+    appendArtifactNotice(view, 'large artifact shown in explicit chunks; reveal all bytes before publication review is accepted');
+    renderChunkedArtifact(view, text, onFullReview);
+    return;
   }
+  const markFullReview = () => {
+    if (onFullReview) onFullReview();
+  };
   try {
-    if (name === 'patch.diff' && renderPatchArtifact(view, text)) return;
-    if (name === 'evidence.json' && renderEvidenceArtifact(view, text)) return;
+    if (name === 'patch.diff' && renderPatchArtifact(view, text)) {
+      markFullReview();
+      return;
+    }
+    if (name === 'evidence.json' && renderEvidenceArtifact(view, text)) {
+      markFullReview();
+      return;
+    }
   } catch (_) {
     // Artifact content is operator-reviewed data, not trusted markup or a
     // guaranteed schema. A renderer edge case must never hide the underlying
     // bytes, so fall through to the inert raw representation.
     view.textContent = '';
-    if (truncated) appendArtifactNotice(view, 'truncated in console; use the task artifact file for the complete content');
   }
   renderRawArtifact(view, text);
+  markFullReview();
 }
 
 
@@ -2880,37 +2941,44 @@ async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = t
       throw new Error(message);
     }
     const bytes = await response.arrayBuffer();
-    const reviewedDigestPromise = reviewIntent && openKey === artifactName && (artifactName === 'patch.diff' || artifactName === 'evidence.json') ? sha256HexBytes(bytes) : null;
-    let text = new TextDecoder().decode(bytes);
+    const bindsReview = reviewIntent && openKey === artifactName && (artifactName === 'patch.diff' || artifactName === 'evidence.json');
+    const reviewedDigestPromise = bindsReview ? sha256HexBytes(bytes) : null;
+    const text = new TextDecoder().decode(bytes);
     const truncated = text.length > 200000;
-    if (truncated) text = text.slice(0, 200000);
     // A slow response must not overwrite a newer artifact or leak across a
     // task switch. Only the latest successful response becomes the remembered
     // open artifact; failures leave no hidden notion of current bytes.
     if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
+    let reviewedDigest = '';
+    if (reviewedDigestPromise) {
+      try {
+        reviewedDigest = await reviewedDigestPromise;
+      } catch (_) {
+        reviewedDigest = '';
+      }
+    }
+    if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
     if (openKey === artifactName) {
-      // A newly fetched current artifact supersedes any earlier review binding.
-      // Automatic post-restore reloads pass reviewIntent=false, so they leave
-      // publication disabled until the operator explicitly opens the artifact
-      // again rather than inheriting approval of pre-rollback bytes.
+      // A newly fetched current artifact supersedes any earlier review binding,
+      // even when it is large and its digest will only be recorded after the
+      // operator reveals every byte. Without this invalidation, reopening a
+      // changed large artifact would leave the previous digest active until the
+      // final chunk was mounted.
       if (artifactName === 'patch.diff') state.reviewedPatchDigests.delete(taskID);
       else if (artifactName === 'evidence.json') state.reviewedEvidenceDigests.delete(taskID);
     }
-    if (reviewedDigestPromise) {
-      try {
-        const reviewedDigest = await reviewedDigestPromise;
-        if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
-        if (artifactName === 'patch.diff') state.reviewedPatchDigests.set(taskID, reviewedDigest);
-        else state.reviewedEvidenceDigests.set(taskID, reviewedDigest);
-        updatePublishControls();
-      } catch (_) {
-        if (artifactName === 'patch.diff') state.reviewedPatchDigests.delete(taskID);
-        else state.reviewedEvidenceDigests.delete(taskID);
-      }
-    }
+    const markReviewed = reviewedDigest ? () => {
+      if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
+      if (artifactName === 'patch.diff') state.reviewedPatchDigests.set(taskID, reviewedDigest);
+      else state.reviewedEvidenceDigests.set(taskID, reviewedDigest);
+      updatePublishControls();
+    } : null;
     state.openArtifact = openKey;
     state.openArtifactTask = taskID;
-    renderArtifact(artifactName, text, truncated);
+    renderArtifact(artifactName, text, truncated, markReviewed);
+    if (!reviewedDigest && reviewedDigestPromise) {
+      appendArtifactNotice(view, 'secure browser digest unavailable; artifact can be inspected but cannot be bound for publication');
+    }
   } catch (err) {
     if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
     state.openArtifact = '';
