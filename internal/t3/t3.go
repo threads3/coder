@@ -427,14 +427,20 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 				// because delegated usage is only rolled up when task() returns;
 				// without a child-local cap a thorough reviewer can consume the
 				// remainder of the parent's wall-clock budget before the parent
-				// gets another model call. Twelve turns leave room to inspect the
-				// exact diff plus several caller/callee contracts, while the
-				// wrap-up turn still lets the reviewer return evidence already
-				// gathered instead of discarding the review outright.
-				Middleware: []agent.Middleware{deep.Budget(deep.BudgetConfig{
-					MaxTurns:    12,
-					MaxDuration: 4 * time.Minute,
-				})},
+				// gets another model call. Fixed-50 evidence showed that a
+				// twelve-turn cap was treated as a budget to spend: almost every
+				// review consumed all twelve turns plus the wrap-up call. Eight
+				// turns still allow the diff, direct contracts, callers and tests
+				// to be inspected in parallel batches, but make an unfocused
+				// repository audit terminate early; the wrap-up turn preserves a
+				// structured report from evidence already gathered.
+				Middleware: []agent.Middleware{
+					semanticReviewNoPlanningMiddleware{},
+					deep.Budget(deep.BudgetConfig{
+						MaxTurns:    8,
+						MaxDuration: 2 * time.Minute,
+					}),
+				},
 			},
 		),
 	}

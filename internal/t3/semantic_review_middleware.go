@@ -32,6 +32,27 @@ type semanticReviewTaskInput struct {
 	ResponseSchemaCamel json.RawMessage `json:"responseSchema"`
 }
 
+// semanticReviewNoPlanningMiddleware enforces the one-shot nature of the
+// reviewer inside the child agent. Fixed-50 transcripts showed the model
+// spending whole budgeted turns on todo_write before reading the diff; those
+// entries are useful for a long-running parent task but are pure overhead for
+// a bounded second opinion. The prompt still asks for direct evidence-first
+// review, while this guard removes the escape hatch deterministically instead
+// of relying on prompt compliance.
+type semanticReviewNoPlanningMiddleware struct{}
+
+func (semanticReviewNoPlanningMiddleware) Name() string { return "semantic_review_no_planning" }
+
+func (semanticReviewNoPlanningMiddleware) WrapTool(next agent.ToolHandler) agent.ToolHandler {
+	return func(c durable.Ctx, call *agent.ToolCall) (agent.ToolOutcome, error) {
+		if call.Name == "todo_write" {
+			text := "tool call denied by semantic review boundary: todo_write is planning overhead for this one-shot review; inspect the diff evidence directly"
+			return agent.ToolOutcome{Result: tool.TextResult(text, true)}, nil
+		}
+		return next(c, call)
+	}
+}
+
 // semanticReviewDelegationMiddleware enforces the product contract that the
 // workflow prompt only explains. This matters because modern tool-using models
 // are otherwise prone to two expensive failure modes: delegating with a vague
