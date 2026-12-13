@@ -13,6 +13,7 @@ const STARTUP_POLL_MS = 150;
 
 let serviceProcess = null;
 let serviceStartError = null;
+let bootPromise = null;
 let quitting = false;
 
 function coderStateDir() {
@@ -223,20 +224,46 @@ async function boot() {
   await window.loadURL(new URL('/coder/console/', serveURL).toString());
 }
 
+function showStartupError(error) {
+  dialog.showErrorBox('coder desktop failed to start', error && error.message ? error.message : String(error));
+}
+
+function ensureDesktopWindow() {
+  const existing = BrowserWindow.getAllWindows()[0];
+  if (existing) {
+    if (existing.isMinimized()) existing.restore();
+    existing.focus();
+    return Promise.resolve();
+  }
+  // macOS keeps the application alive after its last window closes, so Dock
+  // activation and relaunch must be able to construct another window. Serialize
+  // that path with startup: concurrent activate/second-instance events share
+  // one boot instead of installing duplicate request hooks or racing service
+  // startup.
+  if (!bootPromise) {
+    bootPromise = boot().finally(() => {
+      bootPromise = null;
+    });
+  }
+  return bootPromise;
+}
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.whenReady().then(() => boot().catch((error) => {
-    dialog.showErrorBox('coder desktop failed to start', error.message);
+  app.whenReady().then(() => ensureDesktopWindow().catch((error) => {
+    showStartupError(error);
     app.quit();
   }));
 
   app.on('second-instance', () => {
-    const existing = BrowserWindow.getAllWindows()[0];
-    if (existing) {
-      if (existing.isMinimized()) existing.restore();
-      existing.focus();
+    ensureDesktopWindow().catch(showStartupError);
+  });
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      ensureDesktopWindow().catch(showStartupError);
     }
   });
 
