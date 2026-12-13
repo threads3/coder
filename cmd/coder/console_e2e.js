@@ -772,24 +772,34 @@ async function main() {
       const previousDetail = state.selectedDetail;
       const previousProvisions = state.provisions;
       const previousRuns = state.runs;
+      const previousTranscripts = state.transcripts;
       const box = document.createElement('div');
       try {
         state.selectedDetail = { task_id: 'remote-fixture', remote: true };
         state.provisions = [{ task: 'remote-fixture', state: 'completed', run_id: 'run-cancelled', spec: { prompt: 'remote opening prompt' } }];
         state.runs = new Map([['remote-fixture', { items: [{ id: 'run-cancelled', status: 'cancelled' }], error: '' }]]);
+        state.transcripts = new Map([['remote-fixture', { headInputKeysLoaded: true }]]);
         appendQueuedOperatorMessages(box, new Set());
+        const receiptBox = document.createElement('div');
+        appendQueuedOperatorMessages(receiptBox, new Set(['coder-provision/remote-fixture']));
+        state.transcripts = new Map([['remote-fixture', { headInputKeysLoaded: false }]]);
+        const unknownBox = document.createElement('div');
+        appendQueuedOperatorMessages(unknownBox, new Set());
         return {
           queuedCards: box.querySelectorAll('.transcript-message.user.queued').length,
           promptVisible: box.textContent.includes('remote opening prompt'),
           terminalNote: box.textContent.includes('did not execute'),
+          receiptNote: receiptBox.textContent.includes('Opening run run-cancelled'),
+          unknownNote: unknownBox.textContent.includes('could not be checked') && !unknownBox.textContent.includes('did not execute'),
         };
       } finally {
         state.selectedDetail = previousDetail;
         state.provisions = previousProvisions;
         state.runs = previousRuns;
+        state.transcripts = previousTranscripts;
       }
     })()`);
-    assert.deepEqual(cancelledRemoteProjection, { queuedCards: 0, promptVisible: false, terminalNote: true }, 'cancelled remote opening input must not linger as a queued user turn');
+    assert.deepEqual(cancelledRemoteProjection, { queuedCards: 0, promptVisible: false, terminalNote: true, receiptNote: false, unknownNote: true }, 'cancelled remote opening input must use durable receipt evidence');
     const liveShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-live-tool-transcript.png'), Buffer.from(liveShot.data, 'base64'));
     log('real worker tool transcript validated');

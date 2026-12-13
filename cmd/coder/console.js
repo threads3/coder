@@ -656,6 +656,11 @@ async function refreshRuns(detail) {
 
 const transcriptTailEntries = 400;
 const transcriptBatchLimit = 500;
+// An opening input receipt necessarily precedes the execution entries it
+// triggers. A small immutable head page is therefore enough to distinguish a
+// cancelled pre-input remote run from a long transcript whose visible tail no
+// longer contains that receipt.
+const transcriptHeadEntries = 100;
 const transcriptCacheEntries = 800;
 
 function transcriptRecord(taskID, threadID) {
@@ -666,7 +671,7 @@ function transcriptRecord(taskID, threadID) {
     // old thread are a different audit history, not an earlier page of the new
     // one, so the incremental cursor and cache must be discarded at that
     // boundary even when the task id itself is unchanged.
-    record = { threadID, items: [], nextFrom: 0, error: '', truncated: false, loaded: false, fetching: false };
+    record = { threadID, items: [], nextFrom: 0, error: '', truncated: false, loaded: false, fetching: false, headInputKeys: new Set(), headInputKeysLoaded: false, headInputKeysError: '' };
     state.transcripts.set(taskID, record);
   }
   return record;
@@ -695,6 +700,35 @@ async function refreshTranscript(detail) {
       '/entries?from=' + encodeURIComponent(String(from)) + '&limit=' + transcriptBatchLimit);
     const batch = Array.isArray(data.entries) ? data.entries : [];
     mergeTranscriptEntries(record, batch, replace, from);
+    if (!record.headInputKeysLoaded) {
+      if (total <= transcriptTailEntries) {
+        // The first bounded page already reaches sequence zero, so it contains
+        // every possible opening-input receipt for this thread.
+        record.headInputKeysLoaded = true;
+      } else {
+        try {
+          const headData = await api('/v1/threads/' + encodeURIComponent(detail.thread_id) +
+            '/entries?from=0&limit=' + transcriptHeadEntries);
+          let sawInput = false;
+          for (const entry of (Array.isArray(headData.entries) ? headData.entries : [])) {
+            const data = entry && entry.data;
+            if (entry.type !== 'agent/input') continue;
+            sawInput = true;
+            if (data && typeof data.key === 'string') record.headInputKeys.add(data.key);
+          }
+          // Positive receipts are immutable, but absence is not: the first
+          // refresh can race the worker before it records input. Do not cache
+          // an empty head as evidence; a later refresh must look again.
+          record.headInputKeysLoaded = sawInput;
+          record.headInputKeysError = '';
+        } catch (headErr) {
+          // Correlation evidence is an operational nicety, not a reason to blank
+          // the visible transcript. Keep the last state and render terminal
+          // opening input as unknown rather than falsely claiming non-execution.
+          record.headInputKeysError = headErr.message;
+        }
+      }
+    }
     record.error = '';
     record.loaded = true;
   } catch (err) {
@@ -1324,12 +1358,15 @@ function appendQueuedOperatorMessages(box, inputKeys) {
     const consumedByRun = openingRun && (openingRun.status === 'done' || openingRun.status === 'paused' || openingRun.status === 'outcome_unknown');
     const endedBeforeInput = openingRun && (openingRun.status === 'cancelled' || openingRun.status === 'failed');
     if (endedBeforeInput) {
-      // A terminal run can no longer record the opening input. Repeating the
-      // prompt as a queued user turn would both promise impossible future
-      // execution and insert a message that was never consumed below later
-      // real turns. Keep a compact operational note instead; the exact spec
-      // remains available in the provisioning operation evidence.
-      const note = el('div', 'muted small', 'Opening run ' + openingRun.id + ' ended as ' + openingRun.status + ' before recording the opening input; that prompt did not execute. Send it again as a revision if it is still needed.');
+      // A terminal run can no longer record the opening input. The strong
+      // non-execution note is valid only after the immutable head page has been
+      // checked: otherwise a receipt can simply be outside the visible tail.
+      const transcript = state.transcripts.get(detail.task_id);
+      const receiptChecked = !!(transcript && transcript.headInputKeysLoaded);
+      const text = receiptChecked
+        ? 'Opening run ' + openingRun.id + ' ended as ' + openingRun.status + ' before recording the opening input; that prompt did not execute. Send it again as a revision if it is still needed.'
+        : 'Opening run ' + openingRun.id + ' ended as ' + openingRun.status + ', but the opening-input receipt could not be checked in the durable thread head. Verify the audit history before resending the prompt.';
+      const note = el('div', 'muted small', text);
       box.appendChild(note);
       rendered++;
     } else if (!consumedByRun) {
@@ -1450,6 +1487,14 @@ function renderTranscript(record) {
     }
   }
   const operatorPromptByEntry = keyedOperatorPrompts(active.branch);
+  // Input receipts are thread facts, not branch presentation state: a fork or
+  // a missing visible ancestor must not make an already accepted prompt look
+  // unexecuted. Scan the immutable cached entries separately from the branch
+  // rendering pass, then union the small immutable head evidence.
+  for (const entry of (record.items || [])) {
+    if (entry.type === 'agent/input' && entry.data && typeof entry.data.key === 'string') inputKeys.add(entry.data.key);
+  }
+  for (const key of (record.headInputKeys || [])) inputKeys.add(key);
   for (const entry of active.branch) {
     if (entry.type === 'agent/input' && entry.data && typeof entry.data.key === 'string') inputKeys.add(entry.data.key);
     const message = transcriptMessage(entry);
