@@ -405,6 +405,18 @@ The candidate diff still needs review.`
 		t.Fatalf("diff context quoting a later heading rejected: %s", problem)
 	}
 
+	modeOnly := strings.Replace(validSemanticReviewDescription, `diff --git a/render.go b/render.go
+--- a/render.go
++++ b/render.go
+@@ -10,7 +10,7 @@ func id_for_label(label string) string {
+-	return ""
++	return None
+ }`, `diff --git a/script.sh b/script.sh
+old mode 100644
+new mode 100755`, 1)
+	if problem := semanticReviewInputProblem(semanticReviewTaskInput{Description: modeOnly, SubagentType: SemanticReviewSubagent}); problem != "" {
+		t.Fatalf("mode-only executable-bit diff rejected: %s", problem)
+	}
 }
 
 func TestSemanticReviewDelegationContractRejectsIncompleteAndRepeat(t *testing.T) {

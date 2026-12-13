@@ -115,7 +115,8 @@ func semanticReviewInputProblem(in semanticReviewTaskInput) string {
 	// GOAL_AND_CONSTRAINTS, VERIFICATION or UNCERTAINTY do not tell it which
 	// uncommitted lines changed, so the evidence must be inside the actual
 	// CANDIDATE_DIFF section. Require both a hunk/diff marker and payload
-	// evidence in the form of added or removed text lines. A bare "@@" mention is
+	// evidence: either added/removed text lines or explicit metadata-only patch
+	// content such as an executable-bit transition. A bare "@@" mention is still
 	// just prose about a diff, not the candidate patch itself. This is a guardrail,
 	// not a parser for the patch; the reviewer remains responsible for judging whether
 	// the copied evidence is complete.
@@ -126,8 +127,8 @@ func semanticReviewInputProblem(in semanticReviewTaskInput) string {
 	if !strings.Contains(candidate, "diff --git") && !strings.Contains(candidate, "@@") {
 		return "CANDIDATE_DIFF does not contain recognizable unified-diff evidence"
 	}
-	if !semanticReviewHasChangedLines(candidate) {
-		return "CANDIDATE_DIFF does not contain added or removed patch lines"
+	if !semanticReviewHasPatchPayload(candidate) {
+		return "CANDIDATE_DIFF does not contain patch content or metadata changes"
 	}
 	return ""
 }
@@ -162,7 +163,7 @@ func semanticReviewSection(description, start, end string) string {
 	return strings.Join(lines, "\n")
 }
 
-func semanticReviewHasChangedLines(diff string) bool {
+func semanticReviewHasPatchPayload(diff string) bool {
 	for _, line := range strings.Split(diff, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
@@ -170,6 +171,21 @@ func semanticReviewHasChangedLines(diff string) bool {
 		}
 		if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
 			return true
+		}
+		// Executable-bit, rename/copy and binary patches are real behavioral
+		// diffs even though they may contain no added or removed text lines.
+		// Accept their explicit git metadata as patch evidence; a bare header or
+		// index line by itself still does not prove that the parent copied a
+		// candidate change.
+		for _, prefix := range []string{
+			"old mode ", "new mode ",
+			"similarity index ", "dissimilarity index ",
+			"rename from ", "rename to ", "copy from ", "copy to ",
+			"Binary files ", "GIT binary patch",
+		} {
+			if strings.HasPrefix(line, prefix) {
+				return true
+			}
 		}
 	}
 	return false
