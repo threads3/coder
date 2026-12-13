@@ -11,10 +11,10 @@ import (
 )
 
 // SemanticReviewReport is the strict machine-readable answer contract of the
-// product's semantic_review sub-agent. The reviewer is prompt-shaped rather
-// than schema-enforced in v0, so preserving malformed output as a first-class
-// count is part of the experiment: a reviewer that cannot follow its output
-// contract is not evidence that semantic review happened.
+// product's semantic_review sub-agent. The delegation boundary enforces the
+// same shape, while eval still preserves malformed output as a first-class
+// count: a reviewer that cannot follow its output contract is not evidence
+// that semantic review happened.
 type SemanticReviewReport struct {
 	Verdict  string                  `json:"verdict"`
 	Summary  string                  `json:"summary,omitempty"`
@@ -46,6 +46,20 @@ type SemanticReviewEvidence struct {
 	Findings         int                    `json:"findings"`
 	BlockingFindings int                    `json:"blocking_findings"`
 	Reports          []SemanticReviewReport `json:"reports,omitempty"`
+	// ContractRejections counts parent task calls rejected by coder's delegation
+	// middleware before a reviewer thread started. These are useful evidence of
+	// prompt/contract friction, but they are deliberately outside Invocations so
+	// they cannot be mistaken for completed independent reviews.
+	ContractRejections int `json:"contract_rejections"`
+	// ModelCalls and CostUSD measure the semantic_review child threads only.
+	// They are first-class eval evidence because fixed-50 showed that the child
+	// review is a material cost center rather than a free prompt decoration.
+	// CostUSD must remain explicit even when an OpenRouter free model makes it
+	// exactly zero; CostKnown is the authority for whether pricing telemetry is
+	// complete.
+	ModelCalls int     `json:"model_calls"`
+	CostUSD    float64 `json:"cost_usd"`
+	CostKnown  bool    `json:"cost_known"`
 }
 
 // AnalyzeSemanticReviewEvidence reconstructs the semantic-review experiment
@@ -72,6 +86,7 @@ func AnalyzeSemanticReviewEvidence(calls []t3.ToolCall) SemanticReviewEvidence {
 		// several retries to supply the diff" indistinguishable from "several
 		// reviewers actually ran".
 		if strings.HasPrefix(strings.TrimSpace(call.OutputText), t3.SemanticReviewRejectionPrefix) {
+			out.ContractRejections++
 			continue
 		}
 		out.Invocations++
