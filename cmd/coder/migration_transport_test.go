@@ -63,7 +63,7 @@ func waitForMigrationCondition(t *testing.T, text string, fn func() bool) {
 // same compare-and-swap backend semantics as PostgreSQL/MySQL.
 func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
+	root := coderTestRoot(t)
 	sourceRepo := filepath.Join(root, "source-repo")
 	if err := os.Mkdir(sourceRepo, 0o700); err != nil {
 		t.Fatal(err)
@@ -562,8 +562,8 @@ func mustMigrationRevision(t *testing.T, store *t3.ServiceStore, ctx context.Con
 
 func TestServiceMigrationExportImportCompletionRequiresClaimOwner(t *testing.T) {
 	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "service.db")
-	identity := filepath.Join(t.TempDir(), "identity")
+	dbPath := filepath.Join(coderTestRoot(t), "service.db")
+	identity := filepath.Join(coderTestRoot(t), "identity")
 	if err := os.MkdirAll(identity, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -606,7 +606,7 @@ func TestServiceMigrationExportImportCompletionRequiresClaimOwner(t *testing.T) 
 
 func TestControlPlaneScanDoesNotExecuteMigrationRows(t *testing.T) {
 	ctx := context.Background()
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -652,7 +652,7 @@ func TestMigrationRestoreHistoryExtractionStagesBeforeAtomicMerge(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	taskDir := t.TempDir()
+	taskDir := coderTestRoot(t)
 	if err := os.WriteFile(filepath.Join(taskDir, "restore-history.jsonl"), []byte("{\"id\":\"target\"}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -708,7 +708,7 @@ func TestStripTransportedRestoreHistoryPrefix(t *testing.T) {
 // not make the otherwise intact checkout impossible to migrate.
 func TestMigrationPackageToleratesPrunedPublicationObjects(t *testing.T) {
 	ctx := context.Background()
-	state, repo := t.TempDir(), t.TempDir()
+	state, repo := coderTestRoot(t), coderTestRoot(t)
 	migrationTestGit(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("sample\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -747,7 +747,7 @@ func TestMigrationPackageToleratesPrunedPublicationObjects(t *testing.T) {
 // already-unrecoverable object must not make the whole checkout unmigratable.
 func TestMigrationPackageToleratesPrunedPublicationObject(t *testing.T) {
 	ctx := context.Background()
-	state, repo := t.TempDir(), t.TempDir()
+	state, repo := coderTestRoot(t), coderTestRoot(t)
 	migrationTestGit(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("base\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -786,7 +786,7 @@ func TestMigrationPackageToleratesPrunedPublicationObject(t *testing.T) {
 // restores both halves rather than merely removing the migration row.
 func TestServiceMigrationUnlockEndToEnd(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
+	root := coderTestRoot(t)
 	sourceRepo := filepath.Join(root, "source-repo")
 	if err := os.Mkdir(sourceRepo, 0o700); err != nil {
 		t.Fatal(err)
@@ -1146,7 +1146,7 @@ func TestServiceMigrationUnlockEndToEnd(t *testing.T) {
 // the only metadata unlock may use, even if a later attempt has already begun
 // rewriting the live task record.
 func TestMigrationTargetWorkspaceBackupOncePreservesFirstBytes(t *testing.T) {
-	dir := t.TempDir()
+	dir := coderTestRoot(t)
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)

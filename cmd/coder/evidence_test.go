@@ -13,7 +13,7 @@ import (
 
 func evidenceTestTask(t *testing.T) (string, workspace.Workspace, string) {
 	t.Helper()
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	w := workspace.Workspace{ID: "task-evidence", IssueURL: "https://github.com/acme/project/issues/1"}
 	task, err := workspace.TaskDir(state, w.ID)
 	if err != nil {

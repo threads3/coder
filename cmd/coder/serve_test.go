@@ -63,7 +63,7 @@ func (b *lockedBuffer) String() string {
 }
 
 func TestServeCommandListenerFailureStopsIssuePoller(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	failServe := make(chan struct{})
 	oldServeHTTP := serveHTTP
@@ -98,7 +98,7 @@ func TestServeCommandListenerFailureStopsIssuePoller(t *testing.T) {
 }
 
 func TestServeCommandControlPlaneWorkerFlag(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	ctx, cancel := context.WithCancel(context.Background())
 	var stdout bytes.Buffer
@@ -146,7 +146,7 @@ func TestServeCommandControlPlaneWorkerFlag(t *testing.T) {
 }
 
 func TestEnsureServiceTokenRoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "service-token")
+	path := filepath.Join(coderTestRoot(t), "service-token")
 	first, err := ensureServiceToken(path)
 	if err != nil {
 		t.Fatal(err)
@@ -168,7 +168,7 @@ func TestEnsureServiceTokenRoundTrip(t *testing.T) {
 }
 
 func TestServiceWorkspacesExportsRecordedTask(t *testing.T) {
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
@@ -219,7 +219,7 @@ func TestServiceWorkspacesExportsRecordedTask(t *testing.T) {
 }
 
 func TestEnsureServiceTokenRejectsNonRegularFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "service-token")
+	path := filepath.Join(coderTestRoot(t), "service-token")
 	if err := os.Mkdir(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -229,8 +229,8 @@ func TestEnsureServiceTokenRejectsNonRegularFile(t *testing.T) {
 }
 
 func TestValidateServiceTokenLocationRejectsExportedWorkspace(t *testing.T) {
-	workdir := t.TempDir()
-	outside := t.TempDir()
+	workdir := coderTestRoot(t)
+	outside := coderTestRoot(t)
 	inside := filepath.Join(workdir, "operator-token")
 	if err := os.WriteFile(inside, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
@@ -249,7 +249,7 @@ func TestValidateServiceTokenLocationRejectsExportedWorkspace(t *testing.T) {
 }
 
 func TestEnsureServiceTokenRejectsGroupOrOtherAccess(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "service-token")
+	path := filepath.Join(coderTestRoot(t), "service-token")
 	if err := os.WriteFile(path, []byte("0123456789012345678901234567890123456789"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +403,7 @@ func serviceControlRequest(t *testing.T, client *http.Client, method, rawURL, to
 // worker's already-open old store; strict migration errors remain correct for
 // standalone CLI resume and for first-time registration.
 func TestServiceWorkspaceReloadAllowsDrainAfterEndpointRotation(t *testing.T) {
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
@@ -444,7 +444,7 @@ func TestServiceWorkspaceReloadAllowsDrainAfterEndpointRotation(t *testing.T) {
 }
 
 func TestServiceControlRotationBlocksMutation(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -460,7 +460,7 @@ func TestServiceControlRotationBlocksMutation(t *testing.T) {
 	api := httptest.NewServer(control.handler("control-token", service.Handler()))
 	defer api.Close()
 
-	intake := map[string]string{"repo": t.TempDir(), "prompt": "run"}
+	intake := map[string]string{"repo": coderTestRoot(t), "prompt": "run"}
 	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", intake); code != http.StatusConflict {
 		t.Fatalf("rotated intake %d: %s", code, body)
 	}
@@ -482,7 +482,7 @@ func TestServiceControlRotationBlocksMutation(t *testing.T) {
 }
 
 func TestServiceControlWorkersDirectory(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -536,7 +536,7 @@ func TestServiceControlWorkersDirectory(t *testing.T) {
 	lock := func(context.Context) (func() error, error) {
 		return func() error { return nil }, nil
 	}
-	if err := service.RegisterWorkspace(t3.ServiceWorkspace{Name: "task-visible", Config: t3.Config{Workdir: t.TempDir()}, Lock: lock, Metadata: map[string]string{t3.ServiceWorkspaceMetadataThread: t3.ServiceThreadID("task-visible")}}); err != nil {
+	if err := service.RegisterWorkspace(t3.ServiceWorkspace{Name: "task-visible", Config: t3.Config{Workdir: coderTestRoot(t)}, Lock: lock, Metadata: map[string]string{t3.ServiceWorkspaceMetadataThread: t3.ServiceThreadID("task-visible")}}); err != nil {
 		t.Fatal(err)
 	}
 	deadline = time.Now().Add(3 * time.Second)
@@ -575,7 +575,7 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	t.Setenv("THREADS3_OPENAI_API", "chat")
 
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1412,7 +1412,7 @@ func TestServiceRestoreTrackerShutdownGate(t *testing.T) {
 }
 
 func TestServiceControlRestoreCheckpoint(t *testing.T) {
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("before restore"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1654,7 +1654,7 @@ func TestServiceControlRestoreCheckpoint(t *testing.T) {
 // The already-created safety checkpoint and partial artifact copies are still
 // audited because they are the operator's exact recovery and diagnostic trail.
 func TestServiceControlRestoreArtifactCopyFailureAbortsBeforeUndo(t *testing.T) {
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("before restore"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1736,7 +1736,7 @@ func TestServiceConsoleRunCancellation(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	t.Setenv("THREADS3_OPENAI_API", "chat")
 
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1852,7 +1852,7 @@ func TestServiceConsoleBackgroundReconcile(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	t.Setenv("THREADS3_OPENAI_API", "chat")
 
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
@@ -2050,7 +2050,7 @@ func TestServiceConsoleBackgroundReconcile(t *testing.T) {
 }
 
 func TestWriteServiceIssueArtifactsAfterCancellation(t *testing.T) {
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
@@ -2098,7 +2098,7 @@ func TestWriteServiceIssueArtifactsAfterCancellation(t *testing.T) {
 }
 
 func TestServiceConsoleAndTaskAPIs(t *testing.T) {
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
@@ -2256,7 +2256,7 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 
 func openCrossDomainServiceStores(t *testing.T) (*t3.ServiceStore, *t3.ServiceStore) {
 	t.Helper()
-	root := t.TempDir()
+	root := coderTestRoot(t)
 	domainA := filepath.Join(root, "domain-a")
 	domainB := filepath.Join(root, "domain-b")
 	for _, dir := range []string{domainA, domainB} {
@@ -2316,7 +2316,7 @@ func TestServiceControlRemoteWorkspaceRevisionExecutesOnRemoteWorker(t *testing.
 	const taskID = "task-remotecontrol"
 	canonicalThread := t3.ServiceThreadID(taskID)
 	thread := canonicalThread + "-fork"
-	remoteWorkdir := t.TempDir()
+	remoteWorkdir := coderTestRoot(t)
 	lock := func(context.Context) (func() error, error) {
 		return func() error { return nil }, nil
 	}
@@ -2328,7 +2328,7 @@ func TestServiceControlRemoteWorkspaceRevisionExecutesOnRemoteWorker(t *testing.
 	}, []t3.ServiceWorkspace{{
 		Name: taskID,
 		Config: t3.Config{
-			Workdir: remoteWorkdir, ConfigDir: t.TempDir(), Model: "openai:fixture", ApprovalMode: "ask",
+			Workdir: remoteWorkdir, ConfigDir: coderTestRoot(t), Model: "openai:fixture", ApprovalMode: "ask",
 		},
 		Lock: lock,
 		Metadata: map[string]string{
@@ -2367,7 +2367,7 @@ func TestServiceControlRemoteWorkspaceRevisionExecutesOnRemoteWorker(t *testing.
 		t.Fatal(err)
 	}
 
-	control := serviceControl{state: t.TempDir(), service: controlService}
+	control := serviceControl{state: coderTestRoot(t), service: controlService}
 	api := httptest.NewServer(control.handler("control-token", controlService.Handler()))
 	defer api.Close()
 
@@ -2546,7 +2546,7 @@ func TestServiceControlAssignmentLifecycleEndpoints(t *testing.T) {
 	remoteStore, controlStore := openCrossDomainServiceStores(t)
 	const taskID = "task-lifecycleapi"
 	canonicalThread := t3.ServiceThreadID(taskID)
-	remoteWorkdir := t.TempDir()
+	remoteWorkdir := coderTestRoot(t)
 	lock := func(context.Context) (func() error, error) {
 		return func() error { return nil }, nil
 	}
@@ -2558,7 +2558,7 @@ func TestServiceControlAssignmentLifecycleEndpoints(t *testing.T) {
 	}, []t3.ServiceWorkspace{{
 		Name: taskID,
 		Config: t3.Config{
-			Workdir: remoteWorkdir, ConfigDir: t.TempDir(), Model: "openai:fixture", ApprovalMode: "ask",
+			Workdir: remoteWorkdir, ConfigDir: coderTestRoot(t), Model: "openai:fixture", ApprovalMode: "ask",
 		},
 		Lock: lock,
 		Metadata: map[string]string{
@@ -2582,7 +2582,7 @@ func TestServiceControlAssignmentLifecycleEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer controlService.Close()
-	control := serviceControl{state: t.TempDir(), service: controlService}
+	control := serviceControl{state: coderTestRoot(t), service: controlService}
 	api := httptest.NewServer(control.handler("control-token", controlService.Handler()))
 	defer api.Close()
 
@@ -2694,7 +2694,7 @@ func TestServiceControlAssignmentLifecycleEndpoints(t *testing.T) {
 }
 
 func TestServiceControlReviseRejectsRevokedLocalAssignment(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -2751,7 +2751,7 @@ func TestServiceControlReviseRejectsRevokedLocalAssignment(t *testing.T) {
 }
 
 func TestServiceControlArtifactSurvivesControlPlaneRestartWithoutHeartbeat(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -2783,7 +2783,7 @@ func TestServiceControlArtifactSurvivesControlPlaneRestartWithoutHeartbeat(t *te
 }
 
 func TestServiceControlMigrationUnlockAPI(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -2848,7 +2848,7 @@ func TestServiceControlMigrationUnlockAPI(t *testing.T) {
 }
 
 func TestServiceControlPlacementDecommissionAPI(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)

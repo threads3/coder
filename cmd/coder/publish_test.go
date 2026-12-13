@@ -20,11 +20,11 @@ import (
 )
 
 func TestTaskPublishCreatesBranchAndPullRequest(t *testing.T) {
-	root := t.TempDir()
+	root := coderTestRoot(t)
 	seed := filepath.Join(root, "seed")
 	remote := filepath.Join(root, "remote.git")
 	repo := filepath.Join(root, "repo")
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 
 	gitTest(t, root, "init", "-q", "-b", "main", seed)
@@ -583,7 +583,7 @@ func TestPublishBodyCountsLegacyAndExactSuccessfulEvidence(t *testing.T) {
 
 func TestTaskPublishRequiresYesAndIssueTask(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "offline-test-token")
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("x\n"), 0o600); err != nil {
@@ -623,11 +623,11 @@ func TestTaskPublishRequiresYesAndIssueTask(t *testing.T) {
 }
 
 func TestTaskPublishAdoptsInterruptedSamePatchBranch(t *testing.T) {
-	root := t.TempDir()
+	root := coderTestRoot(t)
 	seed := filepath.Join(root, "seed")
 	remote := filepath.Join(root, "remote.git")
 	repo := filepath.Join(root, "repo")
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 
 	gitTest(t, root, "init", "-q", "-b", "main", seed)

@@ -102,7 +102,7 @@ func startReviseFixtureTask(t *testing.T, ctx context.Context, repo string, args
 func TestTaskReviseContinuesInputReadyThread(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	server, requests, bodies := revisionModelFixture(t)
 	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
@@ -155,7 +155,7 @@ func TestTaskReviseContinuesInputReadyThread(t *testing.T) {
 func TestTaskReviseRejectsPendingApprovalBoundary(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	server, requests := fixture(t, "write_file", `{"path":"sample.txt","content":"edited"}`)
 	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
@@ -191,7 +191,7 @@ func TestTaskReviseRejectsPendingApprovalBoundary(t *testing.T) {
 func TestTaskReviseRejectsOptionSwallowedAsPrompt(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	t.Setenv("CODER_HOME", t.TempDir())
+	t.Setenv("CODER_HOME", coderTestRoot(t))
 	var stdout, stderr bytes.Buffer
 	code := run(ctx, []string{"task", "revise", "task-missing", "--prompt", "--output=jsonl"}, &stdout, &stderr)
 	if code == 0 || !strings.Contains(stderr.String(), "--prompt requires revision text") {

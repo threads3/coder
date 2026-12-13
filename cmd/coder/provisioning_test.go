@@ -85,37 +85,6 @@ func provisionTestSpec(kind, source string) t3.ServiceProvisionSpec {
 	}
 }
 
-// provisionTestRoot returns temporary state whose cleanup tolerates the small
-// SQLite WAL finalization window exposed by the race-enabled full suite:
-// zero-length wal/shm entries have been observed for a few milliseconds after
-// service Close returns, while the exact driver-internal ordering is not a
-// product contract. Go's one-shot t.TempDir removal reports that transient
-// state as "directory not empty". Retry only that filesystem removal and still
-// fail the test if the directory does not become removable promptly, so a real
-// leaked writer cannot be hidden indefinitely.
-func provisionTestRoot(t *testing.T) string {
-	t.Helper()
-	root, err := os.MkdirTemp("", "coder-provision-test-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			err := os.RemoveAll(root)
-			if err == nil {
-				return
-			}
-			if time.Now().After(deadline) {
-				t.Errorf("remove provisioning test root: %v", err)
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-	})
-	return root
-}
-
 // TestRemoteProvisionPathEndToEnd proves that a control-plane row is enough to
 // create a worker-local workspace: the target claims it, prepares the exact
 // preallocated task identity, registers the agent, creates first-use placement
@@ -124,7 +93,7 @@ func provisionTestRoot(t *testing.T) string {
 func TestRemoteProvisionPathEndToEnd(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	repo := provisionTestRepo(t, root, "source-repo")
 	control, target, targetPlacement, targetState := provisionTestServices(t, root)
 	taskID, err := workspace.GenerateTaskID()
@@ -214,7 +183,7 @@ func TestRemoteProvisionPathEndToEnd(t *testing.T) {
 func TestRemoteProvisionCloneEndToEnd(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	repo := provisionTestRepo(t, root, "origin-repo")
 	control, target, targetPlacement, targetState := provisionTestServices(t, root)
 	cloneURL := (&url.URL{Scheme: "file", Path: repo}).String()
@@ -262,7 +231,7 @@ func TestRemoteProvisionCloneEndToEnd(t *testing.T) {
 func TestRemoteProvisionCloneMirrorReuseAndCleanup(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	repo := provisionTestRepo(t, root, "shared-mirror-origin")
 	control, target, targetPlacement, targetState := provisionTestServices(t, root)
 	cloneURL := (&url.URL{Scheme: "file", Path: repo}).String()
@@ -367,7 +336,7 @@ func TestRemoteProvisionCloneMirrorReuseAndCleanup(t *testing.T) {
 func TestProvisionCleanupPreservesStashedChanges(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	repo := provisionTestRepo(t, root, "stash-cleanup-origin")
 	control, target, targetPlacement, targetState := provisionTestServices(t, root)
 	cloneURL := (&url.URL{Scheme: "file", Path: repo}).String()
@@ -409,7 +378,7 @@ func TestProvisionCleanupPreservesStashedChanges(t *testing.T) {
 func TestProvisionCleanupPreservesSharedCloneRepository(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	repo := provisionTestRepo(t, root, "shared-clone-cleanup-origin")
 	control, target, targetPlacement, targetState := provisionTestServices(t, root)
 	cloneURL := (&url.URL{Scheme: "file", Path: repo}).String()
@@ -455,7 +424,7 @@ func TestProvisionCleanupPreservesSharedCloneRepository(t *testing.T) {
 // rather than borrowing objects across repository boundaries.
 func TestProvisionMirrorExactSourceReset(t *testing.T) {
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	origin := provisionTestRepo(t, root, "exact-source-origin")
 	state := filepath.Join(root, "state")
 	cloneURL := (&url.URL{Scheme: "file", Path: origin}).String()
@@ -518,7 +487,7 @@ func TestProvisionMirrorExactSourceReset(t *testing.T) {
 func TestRemoteProvisionExplicitRetry(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	control, target, targetPlacement, targetState := provisionTestServices(t, root)
 	missingRepo := filepath.Join(root, "late-repo")
 
@@ -570,7 +539,7 @@ func TestRemoteProvisionExplicitRetry(t *testing.T) {
 // the target to be online at admission time.
 func TestRemoteIntakeControlAPI(t *testing.T) {
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	state := filepath.Join(root, "state")
 	store, err := t3.OpenServiceStoreForState(ctx, state)
 	if err != nil {
@@ -673,7 +642,7 @@ func TestValidateProvisionCloneSource(t *testing.T) {
 func TestRemoteProvisionRetryRemovesStaleWorktreeRegistration(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	repo := provisionTestRepo(t, root, "stale-worktree-repo")
 	control, target, targetPlacement, targetState := provisionTestServices(t, root)
 	taskID, err := workspace.GenerateTaskID()
@@ -711,7 +680,7 @@ func TestRemoteProvisionRetryRemovesStaleWorktreeRegistration(t *testing.T) {
 func TestRemoteProvisionRetryRefreshesEmptyClone(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	origin := filepath.Join(root, "empty-origin")
 	if err := os.Mkdir(origin, 0o700); err != nil {
 		t.Fatal(err)
@@ -765,7 +734,7 @@ func TestRemoteProvisionRetryRefreshesEmptyClone(t *testing.T) {
 func TestRemoteProvisionRecoveryPreservesInitialCheckpoint(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	repo := provisionTestRepo(t, root, "checkpoint-recovery-repo")
 	control, target, targetPlacement, targetState := provisionTestServices(t, root)
 	taskID, err := workspace.GenerateTaskID()
@@ -812,7 +781,7 @@ func TestRemoteProvisionRecoveryPreservesInitialCheckpoint(t *testing.T) {
 // instead of starving every later intake item indefinitely.
 func TestRemoteProvisionCloneDeadline(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	_, target, targetPlacement, targetState := provisionTestServices(t, root)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -863,7 +832,7 @@ func TestRemoteProvisionCloneDeadline(t *testing.T) {
 func TestRemoteProvisionRecoveryAcceptsUnchangedPolicy(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	repo := provisionTestRepo(t, root, "policy-recovery-repo")
 	control, target, targetPlacement, targetState := provisionTestServices(t, root)
 	taskID, err := workspace.GenerateTaskID()
@@ -890,7 +859,7 @@ func TestRemoteProvisionRecoveryAcceptsUnchangedPolicy(t *testing.T) {
 // stop before mutation, never evidence that the cache is partial or empty.
 func TestProvisionCloneCancellationDoesNotDeleteCache(t *testing.T) {
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	origin := provisionTestRepo(t, root, "cancel-cache-origin")
 	state := filepath.Join(root, "state")
 	taskID, err := workspace.GenerateTaskID()
@@ -920,7 +889,7 @@ func TestProvisionCloneCancellationDoesNotDeleteCache(t *testing.T) {
 // is released, so post-cancellation fallback must not remove that directory
 // merely to try a direct clone.
 func TestProvisionCloneCancellationSkipsFallbackReset(t *testing.T) {
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	state := filepath.Join(root, "state")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -985,7 +954,7 @@ func TestProvisionCloneCancellationSkipsFallbackReset(t *testing.T) {
 // surface must preserve that distinction for console clients.
 func TestRemoteProvisionRetryRetiredPlacementHTTPConflict(t *testing.T) {
 	ctx := context.Background()
-	root := provisionTestRoot(t)
+	root := coderTestRoot(t)
 	state := filepath.Join(root, "state")
 	store, err := t3.OpenServiceStoreForState(ctx, state)
 	if err != nil {

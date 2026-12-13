@@ -11,7 +11,7 @@ import (
 )
 
 func TestSandboxFlagsValidateAndCanonicalizeReadRoots(t *testing.T) {
-	root := t.TempDir()
+	root := coderTestRoot(t)
 	canonical, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +39,7 @@ func TestSandboxFlagsRejectAmbiguousReadRoots(t *testing.T) {
 		args []string
 	}{
 		{"relative", []string{"--sandbox-read-root", "relative/toolchain"}},
-		{"missing", []string{"--sandbox-read-root", filepath.Join(t.TempDir(), "missing")}},
+		{"missing", []string{"--sandbox-read-root", filepath.Join(coderTestRoot(t), "missing")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			flags := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -56,7 +56,7 @@ func TestSandboxFlagsRejectAmbiguousReadRoots(t *testing.T) {
 	// mistyped single-file path from being silently dropped by mount setup.
 	flags := flag.NewFlagSet("test", flag.ContinueOnError)
 	sandbox := addSandboxFlags(flags)
-	file := filepath.Join(t.TempDir(), "file")
+	file := filepath.Join(coderTestRoot(t), "file")
 	if err := flags.Parse([]string{"--sandbox-read-root", file}); err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestTaskConfigPreservesSandboxNetworkPolicy(t *testing.T) {
 		SandboxNetwork:   true,
 		SandboxReadRoots: []string{"/toolchain"},
 	}
-	cfg, err := taskConfig(t.TempDir(), w)
+	cfg, err := taskConfig(coderTestRoot(t), w)
 	if err != nil {
 		t.Fatal(err)
 	}
