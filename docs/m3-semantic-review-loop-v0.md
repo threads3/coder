@@ -61,6 +61,32 @@ invocations = completed + failed + malformed + incomplete
 
 该测量依赖 durable parent `task` tool call，而不是 streaming 展示事件。这样子智能体的最终报告和普通 shell 测试一样来自已提交证据，而不是最终自述。
 
+## target-8 v0 实测与第一轮迭代
+
+### v0 结果（prompt-only 输出契约）
+
+首次 target-8 运行 `semantic-review8-v0` 使用 `deepseek:deepseek-flash`、`auto`、`--sandbox-network`、stable scratch、同一 repo mirror cache，并关闭恢复探针以避免干扰目标集成本。官方 harness 结果为 **4/8 resolved**；同一 8 题在 secure50 baseline 中为 **0/8**（baseline 8 题都完成 grading）。本次另有 1 题 `matplotlib__matplotlib-24265` 因 harness 镜像缺失进入 error，不能计为模型 unresolved。
+
+关键计数：semantic review `invocations=8`、`completed=4`、`failed=0`、`malformed=4`、`incomplete=0`、`findings=14`、`blocking_findings=0`；false test claims 为 0；总成本约 `$0.2478`。成本不能与 secure50 直接做严格因果比较，因为 baseline 有两个长任务成本未知且模型/缓存上下文不同，但至少没有出现明显数量级上升。
+
+有效 review 已经表现出预期机制，而不只是分数变化：
+
+- `django__django-16816`：reviewer 指出 reverse M2M 仍漏以及 GenericRelation 回归；主 agent 修掉两者，case resolved。
+- `scikit-learn__scikit-learn-10949`：reviewer 找到 raw dtype object 排序崩溃；主 agent 改为字符串化 dtype 名，case resolved。
+- `sympy__sympy-13177`：reviewer 找到负指数边缘，主 agent 补了部分逻辑；但最终仍把 `p.exp.is_Integer`（结构谓词）和 `p.is_integer`（假设谓词）混用，hidden test 失败。这直接支持“读准相似谓词定义”的 prompt 强化。
+- `django__django-11848`：reviewer 警告时钟 patch/上游测试机制，但主 agent 没有落实成反例验证，case 仍失败。这说明 finding 本身不足以保证修复，workflow 还需要求把具体 verification_gap 变成工作或证据反驳。
+- `matplotlib__matplotlib-24265`：reviewer 指出测试弱和库语义风险，主 agent 加强测试；但官方镜像缺失使该题没有有效 resolved 信号。
+
+### malformed 的根因和失败的 schema 实验
+
+4 个 malformed 不是随机 JSON 错误。主 agent 常在 task description 里要求“concise report”、字段名变体，或遗漏 `confidence`；这些父指令与 reviewer 自己的严格契约竞争。最初尝试把完整嵌套 JSON Schema 放进主 workflow，并要求父模型每次复制为 `task.response_schema`。该实验很快暴露更根本的问题：DeepSeek 在生成 tool-call JSON 时多次截断这段大 schema，父任务甚至没有成功发出（`unexpected end of JSON input`）。因此这条路线被主动终止，abort 目录只作为失败机制证据，不作为效果数据。
+
+正确根修在 threads3：把 response schema 作为 declarative sub-agent 注册时的 host-owned contract，由框架注入 child prompt、覆盖较弱的父输入、校验并用现有 correction retry 修复 malformed child answer，而不是让父模型在 tool arguments 中复制大段嵌套 schema。coder 侧只保留小型机器契约注册和 prompt 语义强化。这个改动还改变了 malformed 指标的解释：若 v1 completed 上升，它说明父 agent 最终收到可用结构化报告，不代表 reviewer 首次回答天然遵守 schema；首次回答质量需要通过 child transcript 另行分析。
+
+### v0 证据边界
+
+target-8 是刻意选择的 8 个旧 unresolved case，不是固定 50 题对照；4/8 不能外推为整体解决率。工作区 clone 来自完整 mirror，虽然 issue prompt 明确禁止寻找 oracle patch、hidden test 或 benchmark 答案，仓库对象里仍可能存在未来修复 refs；v0 transcript 中也出现过“upstream implementation/released version”类推理。当前证据只能说明 review loop 有强信号，不能排除部分修复受益于不完整的信息隔离。fixed-50 之前应保持同一约束并记录该限制；若要进一步严格隔离，需要另设只含 baseline 可见历史的镜像/对象裁剪机制，不能在实验中途静默改变。
+
 ## 验证和放量门槛
 
 离线测试覆盖：父 prompt 是否传达一次性 review 契约、`semantic_review` 的只读工具面、严格 JSON 报告是否作为 durable task evidence 提交、schema 接受/拒绝和汇总计数。coder CI 不需要真实模型凭据。
