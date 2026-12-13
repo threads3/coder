@@ -67,7 +67,7 @@ invocations = completed + failed + malformed + incomplete
 
 首次 target-8 运行 `semantic-review8-v0` 使用 `deepseek:deepseek-flash`、`auto`、`--sandbox-network`、stable scratch、同一 repo mirror cache，并关闭恢复探针以避免干扰目标集成本。官方 harness 结果为 **4/8 resolved**；同一 8 题在 secure50 baseline 中为 **0/8**（baseline 8 题都完成 grading）。本次另有 1 题 `matplotlib__matplotlib-24265` 因 harness 镜像缺失进入 error，不能计为模型 unresolved。
 
-关键计数：semantic review `invocations=8`、`completed=4`、`failed=0`、`malformed=4`、`incomplete=0`、`findings=14`、`blocking_findings=0`；false test claims 为 0。原始 summary 总成本约 `$0.2478`，但复核发现该数字只统计根 invocation：delegated `semantic_review` 在独立 child thread 中运行，其真实模型调用没有计入。按 durable session log 中父/子线程 exact-once assistant messages 逐条重建后，v0 实际 API 成本约 **`$0.3753`（均值 `$0.0469`/题）**。这仍不是数量级上升，但说明“review loop 几乎免费”不成立；v1 已把 eval 成本会计修为按 durable per-message evidence 统计。成本不能与 secure50 直接做严格因果比较，因为 baseline 有两个长任务成本未知且模型/缓存上下文不同。
+关键计数：semantic review `invocations=8`、`completed=4`、`failed=0`、`malformed=4`、`incomplete=0`、`findings=14`、`blocking_findings=0`；false test claims 为 0。原始 summary 总成本约 `$0.2478`，但复核发现该数字只统计根 invocation：delegated `semantic_review` 在独立 child thread 中运行，其真实模型调用没有计入。按 durable session log 中父/子线程 exact-once assistant messages 逐条重建后，v0 实际 API 成本约 **`$0.3753`（均值 `$0.0469`/题）**。secure50 同一 8 题的 corrected reconstructed cost 总额约 `$0.1742`（均值 `$0.0218`/题）；因此 v0 在这些难题上的成本约翻倍，不是“review loop 几乎免费”。v1 已把 eval 成本会计修为按 durable per-message evidence 统计。成本仍需用 fixed-50 同分布对照确认，不能仅凭 8 个最难 case 做放量结论。
 
 有效 review 已经表现出预期机制，而不只是分数变化：
 
@@ -87,7 +87,7 @@ invocations = completed + failed + malformed + incomplete
 
 第二轮 target-8 运行 `semantic-review8-hostschema-v1` 使用已合并的 threads3 host-owned response schema：父 agent 不再复制嵌套 schema，`semantic_review` child prompt 由框架注入契约，父 agent 只收到校验后的 canonical JSON。其余模型、网络、镜像缓存、预算和恢复探针设置与 v0 保持一致。官方 harness 结果为 **3/8 resolved、0 error**：`django__django-11848`、`django__django-14411`、`matplotlib__matplotlib-24265` resolved。同一 8 题 baseline 为 0/8；v0 为 4/8 外加 1 个镜像 error。由于两轮都是单次随机模型运行，且下述 oracle 污染不均，不能把 4/8 → 3/8 解释为 schema 造成效果回退。
 
-关键计数：`invocations=7`、`completed=7`、`failed=0`、`malformed=0`、`incomplete=0`、`findings=13`、`blocking_findings=0`；false test claims 为 0。7 个 child transcript 都没有 schema correction retry，说明这些首轮回答本身已满足机器契约。唯一漏调用是 `sympy__sympy-13177`：agent 把预算耗在过大的首轮测试矩阵上，预算耗尽前没有进入 review。原始 summary 成本 `$0.2471` 仍是根线程口径；按 durable parent/child exact-once messages 重建的实际 API 成本为 **`$0.3542`**，与 v0 的 `$0.3753` 基本持平。schema 化因此解决了“报告是否可用”的接口问题，但没有显著增加 target-8 成本。
+关键计数：`invocations=7`、`completed=7`、`failed=0`、`malformed=0`、`incomplete=0`、`findings=13`、`blocking_findings=0`；false test claims 为 0。7 个 child transcript 都没有 schema correction retry，说明这些首轮回答本身已满足机器契约。唯一漏调用是 `sympy__sympy-13177`：agent 把预算耗在过大的首轮测试矩阵上，预算耗尽前没有进入 review。原始 summary 成本 `$0.2471` 仍是根线程口径；按 durable parent/child exact-once messages 重建的实际 API 成本为 **`$0.3542`**，与 v0 的 `$0.3753` 基本持平，但约为 baseline 同 8 题 corrected reconstructed cost `$0.1742` 的 2.0 倍。schema 化因此解决了“报告是否可用”的接口问题，没有相对 v0 增加成本；相对无 review baseline 的成本增量仍是 fixed-50 必须确认的放量风险。
 
 逐案复核显示机制仍有两面性：
 
@@ -108,7 +108,7 @@ target-8 是刻意选择的 8 个旧 unresolved case，不是固定 50 题对照
 
 ### target-8 放量决策
 
-尽管因果证据被污染环境削弱，target-8 仍满足进入 fixed-50 的操作门槛：同一目标集 resolved 高于 baseline（3/8 vs 0/8），false test claims 为 0，7/7 次实际调用都产生严格结构化报告，实际成本没有相对 v0 失控，并出现一个由 lifecycle-parity finding 直接促成修复的 resolved case。相反证据是 reviewer 仍会 false pass 或强化错误规格解释，所以 fixed-50 的重点不只是 resolved，还必须比较成本、调用率、findings 分布、patch hygiene 和 oracle-access 审计。若 fixed-50 不能证明收益值得成本，v0 应回退默认启用或改为显式 opt-in。
+尽管因果证据被污染环境削弱，target-8 仍满足进入 fixed-50 的操作门槛：同一目标集 resolved 高于 baseline（3/8 vs 0/8），false test claims 为 0，7/7 次实际调用都产生严格结构化报告，成本没有相对 v0 失控，并出现一个由 lifecycle-parity finding 直接促成修复的 resolved case。相反证据是 reviewer 仍会 false pass 或强化错误规格解释，且 target-8 成本约为 baseline 两倍；所以 fixed-50 的重点不只是 resolved，还必须比较成本、调用率、findings 分布、patch hygiene 和 oracle-access 审计。若 fixed-50 不能证明收益值得成本，v0 应回退默认启用或改为显式 opt-in。
 
 ## 验证和放量门槛
 
