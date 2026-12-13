@@ -11,7 +11,7 @@
 3. 桌面端改善单 operator 体验，但不削弱认证边界：operator token 不进入 renderer JavaScript；Electron 主进程只对明确的 loopback API 请求注入 Authorization。
 4. 所有持久事实仍由 coder service、durable thread log、SQL queue 和 workspace artifact 决定。GUI 只是控制面，不能绕过审批、配额、lease、placement 或 durable replay。
 
-本里程碑明确不做：多租户登录/OIDC、公网托管、移动端、编辑器级代码浏览、完整 IDE、webhook 驱动 intake、生产安装包签名/自动更新。它们是后续生产化缺口，不能用视觉完成度掩盖。
+本里程碑明确不做：多租户登录/OIDC、公网托管、移动端、编辑器级代码浏览、完整 IDE、webhook durable inbox/完整事件闭环、生产安装包签名/自动更新。它们是后续生产化缺口，不能用视觉完成度掩盖。
 
 ## 技术决策：一个前端，两个壳
 
@@ -112,7 +112,7 @@ M6 之后仍不能把 coder 对外宣称生产级。GUI 只是生产化的必要
 2. 安全隔离：受控 egress、依赖镜像、隐藏 oracle/future-source 信息、更多 sandbox/kernel isolation 验证。
 3. 分发与运维：桌面安装包签名、自动更新、崩溃上报、遥测、日志导出、升级迁移、离线安装包。
 4. 可靠基准：严格信息隔离后的 controlled benchmark、召回/误报统计、成本和延迟 SLO。
-5. GitHub 产品闭环：webhook/event-driven intake、PR 回写、review comment 处理、组织级权限模型。
+5. GitHub 产品闭环：webhook durable exactly-once/replay window 与更多事件类型、PR 回写、review comment 处理、组织级权限模型。
 6. Web console 的完整浏览器兼容矩阵、屏幕阅读器/axe 可访问性审计、触摸和高倍缩放验证，以及覆盖更多用户旅程的视觉回归。
 
 因此 M6 的完成标准是“高质感单 operator GUI beta”，不是“生产级 SaaS/企业产品”。

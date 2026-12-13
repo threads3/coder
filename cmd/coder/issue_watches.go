@@ -72,26 +72,59 @@ func (p *serviceIssueWatchPoller) process(ctx context.Context, service *t3.Servi
 		if forceFull {
 			since = time.Time{}
 		}
-		maxUpdated, pollErr := processServiceIssueWatch(ctx, service, client, watch, since)
-		if pollErr == nil {
-			if forceFull {
-				scan.lastFull = time.Now()
-			}
-			if !maxUpdated.IsZero() {
-				// GitHub timestamps have second precision and list output is a moving
-				// snapshot. Rewinding slightly makes the next inclusive `since` query
-				// overlap known rows; dedupe absorbs those repeats, while a missed row
-				// would be permanent starvation.
-				scan.highWater = maxUpdated.Add(-2 * time.Second)
-			}
-			p.scans[watch.ID] = scan
+		if err := p.processWatch(ctx, service, client, watch, since, forceFull); err != nil {
+			failures = append(failures, err)
 		}
-		if err := service.RecordServiceIssueWatchPoll(ctx, watch.ID, pollErr); err != nil && ctx.Err() == nil && !errors.Is(err, t3.ErrServiceIssueWatchNotFound) {
-			failures = append(failures, fmt.Errorf("record issue watch %s poll: %w", watch.ID, err))
+	}
+	return errors.Join(failures...)
+}
+
+// processRepository handles one webhook scheduling hint. It deliberately uses
+// a full authoritative scan instead of payload fields or incremental webhook
+// timestamps: the event says only "this repository may have changed", while
+// open/label/body state and durable dedupe remain owned by the normal polling
+// admission path. Returning nil for an unwatched repository is intentional; a
+// correctly signed webhook for a repository the operator did not configure is
+// valid GitHub traffic but not coder automation intent.
+func (p *serviceIssueWatchPoller) processRepository(ctx context.Context, service *t3.Service, client codergithub.Client, owner, repo string) error {
+	watches, err := service.ListServiceIssueWatches(ctx)
+	if err != nil {
+		return fmt.Errorf("list service issue watches: %w", err)
+	}
+	var failures []error
+	for _, watch := range watches {
+		if watch.State != t3.ServiceIssueWatchEnabled || watch.Owner != owner || watch.Repo != repo {
+			continue
 		}
-		if pollErr != nil {
-			failures = append(failures, fmt.Errorf("poll issue watch %s: %w", watch.ID, pollErr))
+		if err := p.processWatch(ctx, service, client, watch, time.Time{}, true); err != nil {
+			failures = append(failures, err)
 		}
+	}
+	return errors.Join(failures...)
+}
+
+func (p *serviceIssueWatchPoller) processWatch(ctx context.Context, service *t3.Service, client codergithub.Client, watch t3.ServiceIssueWatch, since time.Time, forceFull bool) error {
+	scan := p.scans[watch.ID]
+	maxUpdated, pollErr := processServiceIssueWatch(ctx, service, client, watch, since)
+	if pollErr == nil {
+		if forceFull {
+			scan.lastFull = time.Now()
+		}
+		if !maxUpdated.IsZero() {
+			// GitHub timestamps have second precision and list output is a moving
+			// snapshot. Rewinding slightly makes the next inclusive `since` query
+			// overlap known rows; dedupe absorbs those repeats, while a missed row
+			// would be permanent starvation.
+			scan.highWater = maxUpdated.Add(-2 * time.Second)
+		}
+		p.scans[watch.ID] = scan
+	}
+	var failures []error
+	if err := service.RecordServiceIssueWatchPoll(ctx, watch.ID, pollErr); err != nil && ctx.Err() == nil && !errors.Is(err, t3.ErrServiceIssueWatchNotFound) {
+		failures = append(failures, fmt.Errorf("record issue watch %s poll: %w", watch.ID, err))
+	}
+	if pollErr != nil {
+		failures = append(failures, fmt.Errorf("poll issue watch %s: %w", watch.ID, pollErr))
 	}
 	return errors.Join(failures...)
 }

@@ -48,6 +48,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	safetyFlags := addPolicyFlags(flags)
 	sandbox := addSandboxFlags(flags)
 	issuePollInterval := flags.Duration("issue-poll-interval", 30*time.Second, "GitHub issue watch poll interval (0 disables hosted issue polling)")
+	webhookSecretFile := flags.String("github-webhook-secret-file", "", "GitHub webhook HMAC secret file (alternative to CODER_GITHUB_WEBHOOK_SECRET)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -56,7 +57,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	fail := func(err error) int { return commandError(ctx, stderr, err) }
 	if flags.NArg() != 0 || *workers < 0 || *issuePollInterval < 0 || *issuePollInterval != 0 && *issuePollInterval < 5*time.Second {
-		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--token-file <path>] [--model provider:name] [--approve-mode mode] [--issue-poll-interval 30s] [run governance flags]; issue poll interval must be 0 or at least 5s"))
+		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--token-file <path>] [--model provider:name] [--approve-mode mode] [--issue-poll-interval 30s] [--github-webhook-secret-file <path>] [run governance flags]; issue poll interval must be 0 or at least 5s"))
 	}
 	if err := t3.ValidateApprovalMode(*mode); err != nil {
 		return fail(err)
@@ -79,6 +80,13 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	sandboxNetwork, sandboxReadRoots, err := sandbox.config()
 	if err != nil {
 		return fail(err)
+	}
+	webhookSecret, err := loadGitHubWebhookSecret(*webhookSecretFile)
+	if err != nil {
+		return fail(err)
+	}
+	if len(webhookSecret) != 0 && *issuePollInterval == 0 {
+		return fail(errors.New("GitHub webhook intake requires periodic issue polling as its crash-recovery backstop; choose an interval of at least 5s instead of 0"))
 	}
 	launch := taskLaunchSettings{
 		Model:            *model,
@@ -136,7 +144,8 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		_ = service.Close()
 		return fail(err)
 	}
-	control := serviceControl{state: state, service: service, launch: launch, tokenFile: *tokenFile, restoreOps: newServiceRestoreTracker()}
+	issueWebhookWake := make(chan serviceIssueWebhookWake, githubWebhookWakeDepth)
+	control := serviceControl{state: state, service: service, launch: launch, tokenFile: *tokenFile, restoreOps: newServiceRestoreTracker(), githubWebhookSecret: webhookSecret, githubWebhookWake: issueWebhookWake}
 	// Embedded serve intentionally has no workspace filesystem watcher, but
 	// already admitted migration and provisioning rows cannot wait for a manual
 	// scan on the only process capable of materializing them. Registration and
@@ -185,14 +194,25 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			defer close(issueWatchDone)
 			ticker := time.NewTicker(*issuePollInterval)
 			defer ticker.Stop()
-			for {
+			runAll := func() {
 				if err := issuePoller.process(issueWatchCtx, service, githubClient); err != nil && issueWatchCtx.Err() == nil {
 					issueReporter.report([]error{err})
 				}
+			}
+			runAll()
+			for {
 				select {
 				case <-issueWatchCtx.Done():
 					return
+				case wake := <-issueWebhookWake:
+					// Ticker and webhook work share this one goroutine so overlapping
+					// triggers cannot run two mutable GitHub list scans for the same
+					// watch concurrently. Admission dedupe remains in SQL either way.
+					if err := issuePoller.processRepository(issueWatchCtx, service, githubClient, wake.Owner, wake.Repo); err != nil && issueWatchCtx.Err() == nil {
+						issueReporter.report([]error{err})
+					}
 				case <-ticker.C:
+					runAll()
 				}
 			}
 		}()
