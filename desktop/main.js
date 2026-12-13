@@ -2,6 +2,7 @@
 
 const { app, BrowserWindow, dialog, session } = require('electron');
 const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -11,6 +12,7 @@ const STARTUP_TIMEOUT_MS = 15000;
 const STARTUP_POLL_MS = 150;
 
 let serviceProcess = null;
+let serviceStartError = null;
 let quitting = false;
 
 function coderStateDir() {
@@ -67,6 +69,40 @@ async function serviceReachable(url) {
   try {
     const response = await fetch(new URL('/coder/console/', url), { signal: controller.signal, redirect: 'manual' });
     return response.status >= 200 && response.status < 500 && response.headers.get('x-coder-service') === 'coder';
+  } catch (_) {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function desktopProof(token, challengeHex) {
+  return crypto.createHmac('sha256', token).update(Buffer.from(challengeHex, 'hex')).digest('hex');
+}
+
+// serviceReachable is only a cheap service-looking check: the marker is
+// intentionally non-secret and can be copied by another local process. Before
+// attaching the operator credential, require the listener to answer a random
+// HMAC challenge derived from the same operator token file. The proof never
+// transmits the token itself, so a spoofed loopback listener cannot turn
+// desktop startup into a credential handoff.
+async function verifyDesktopService(url, token) {
+  const challenge = crypto.randomBytes(32).toString('hex');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1200);
+  try {
+    const response = await fetch(new URL('/coder/console/desktop-proof', url), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challenge }),
+      signal: controller.signal,
+    });
+    if (!response.ok) return false;
+    const data = await response.json();
+    const expected = Buffer.from(desktopProof(token, challenge), 'hex');
+    if (typeof data.proof !== 'string' || !/^[0-9a-f]{64}$/.test(data.proof)) return false;
+    const actual = Buffer.from(data.proof, 'hex');
+    return crypto.timingSafeEqual(actual, expected);
   } catch (_) {
     return false;
   } finally {
@@ -151,6 +187,9 @@ async function boot() {
   }
 
   const token = readOperatorToken(tokenFilePath());
+  if (!(await verifyDesktopService(serveURL, token))) {
+    throw new Error('loopback service could not prove possession of the coder operator token; refusing desktop credential injection');
+  }
   installLoopbackAuth(serveURL, token);
 
   const window = new BrowserWindow({

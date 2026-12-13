@@ -42,7 +42,7 @@
 Electron 桌面端使用更强约束的本地注入：
 
 1. 主进程从 loopback service URL 和 operator token 文件派生连接；token 文件仍按 `0600` 权限由 coder service 管理。
-2. 主进程使用 Electron `webRequest` 只为同源 loopback API 请求添加 `Authorization` header；注入前先要求 console 静态响应带非秘密 `X-Coder-Service: coder` marker，避免无关进程碰巧占用端口时被误认为服务端点。
+2. 主进程使用 Electron `webRequest` 只为同源 loopback API 请求添加 `Authorization` header；注入前先要求 console 静态响应带非秘密 `X-Coder-Service: coder` marker 作为低成本形态检查，再用随机 challenge 验证 `/coder/console/desktop-proof` 的 HMAC-SHA256(token, challenge) 响应。marker 本身永远不作为身份证据，因此本机无关进程即使伪造公开 marker，也无法让桌面端交出 operator token。
 3. preload 只暴露 `window.coderDesktop` 的能力标记和非敏感元数据，例如 `{ enabled: true }`；不暴露 token。
 4. renderer 检测到桌面能力时隐藏手动 token卡片，其余业务逻辑保持同一 API 路径。任何 XSS 都不能从 `window` 或 sessionStorage 读取 token；现有严格 CSP 仍保留。
 5. Electron shell 不代理远程服务、不接受命令行传入的明文 token、不把 token 写入 localStorage/cookie。

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -150,12 +151,48 @@ func (c serviceControl) installConsole(mux *http.ServeMux, token string) {
 	mux.HandleFunc("GET /coder/console", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/coder/console/", http.StatusTemporaryRedirect)
 	})
+	mux.Handle("POST /coder/console/desktop-proof", desktopProofHandler(token))
 	mux.HandleFunc("GET /coder/console/", serveConsoleAsset)
 	mux.Handle("GET /coder/v1/tasks", operatorAuth(token, http.HandlerFunc(c.tasks)))
 	mux.Handle("GET /coder/v1/workers", operatorAuth(token, http.HandlerFunc(c.workers)))
 	mux.Handle("GET /coder/v1/tasks/{id}", operatorAuth(token, http.HandlerFunc(c.taskDetail)))
 	mux.Handle("GET /coder/v1/tasks/{id}/artifacts/{name}", operatorAuth(token, http.HandlerFunc(c.taskArtifact)))
 	mux.Handle("GET /coder/v1/tasks/{id}/restore-artifacts/{index}/{side}/{name}", operatorAuth(token, http.HandlerFunc(c.taskRestoreArtifact)))
+}
+
+type serviceDesktopProofRequest struct {
+	Challenge string `json:"challenge"`
+}
+
+type serviceDesktopProofResponse struct {
+	Proof string `json:"proof"`
+}
+
+// desktopProofHandler is a loopback pairing proof, not an authentication
+// bypass. The desktop shell already possesses the same local operator token
+// file as the service, but it must not send that token to an unrelated process
+// merely because the process copied the public X-Coder-Service marker. A
+// random HMAC challenge lets the service prove knowledge of the token without
+// exposing it or accepting the proof as API authorization.
+func desktopProofHandler(token string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request serviceDesktopProofRequest
+		if !decodeServiceJSON(w, r, &request) {
+			return
+		}
+		if len(request.Challenge) != 64 {
+			writeServiceError(w, http.StatusBadRequest, errors.New("desktop proof challenge must be 32 bytes encoded as hex"))
+			return
+		}
+		challenge, err := hex.DecodeString(request.Challenge)
+		if err != nil {
+			writeServiceError(w, http.StatusBadRequest, errors.New("desktop proof challenge must be hex"))
+			return
+		}
+		mac := hmac.New(sha256.New, []byte(token))
+		_, _ = mac.Write(challenge)
+		writeServiceJSON(w, http.StatusOK, serviceDesktopProofResponse{Proof: hex.EncodeToString(mac.Sum(nil))})
+	})
 }
 
 func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {

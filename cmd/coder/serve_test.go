@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2055,12 +2058,39 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	api := httptest.NewServer(control.handler("control-token", service.Handler()))
 	defer api.Close()
 
-	code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/console/", "", nil)
-	if code != http.StatusOK || !bytes.Contains(body, []byte("coder console")) {
-		t.Fatalf("console page %d: %s", code, body)
+	code, consoleBody := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/console/", "", nil)
+	if code != http.StatusOK || !bytes.Contains(consoleBody, []byte("coder console")) {
+		t.Fatalf("console page %d: %s", code, consoleBody)
+	}
+	// Desktop pairing must prove possession of the operator token without
+	// transmitting it. This catches the important impersonation case: a copied
+	// public service marker alone cannot answer a random HMAC challenge.
+	challenge := strings.Repeat("ab", 32)
+	code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/console/desktop-proof", "", map[string]string{"challenge": challenge})
+	if code != http.StatusOK {
+		t.Fatalf("desktop proof %d: %s", code, body)
+	}
+	var proof struct {
+		Proof string `json:"proof"`
+	}
+	if err := json.Unmarshal(body, &proof); err != nil {
+		t.Fatal(err)
+	}
+	challengeBytes, err := hex.DecodeString(challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := hmac.New(sha256.New, []byte("control-token"))
+	_, _ = mac.Write(challengeBytes)
+	if proof.Proof != hex.EncodeToString(mac.Sum(nil)) {
+		t.Fatalf("desktop proof mismatch: %s", body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/console/desktop-proof", "", map[string]string{"challenge": "not-hex"})
+	if code != http.StatusBadRequest {
+		t.Fatalf("invalid desktop proof challenge %d: %s", code, body)
 	}
 	for _, fragment := range []string{"edit replacement input when offered", "respond without running when appropriate", `id="artifactView" class="output artifact-view"`, `id="restoreButton"`, `id="restoreHistory"`, "Rollback this task worktree", "safety checkpoint of the current worktree"} {
-		if !bytes.Contains(body, []byte(fragment)) {
+		if !bytes.Contains(consoleBody, []byte(fragment)) {
 			t.Fatalf("console page lost fragment %q", fragment)
 		}
 	}
