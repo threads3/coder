@@ -919,6 +919,38 @@ func TestServiceInputReadyEmptyThread(t *testing.T) {
 	}
 }
 
+// TestServiceOperatorMessageAdmissionMissingThread reproduces cancellation of
+// queue-first intake before the first worker creates its thread log. The
+// operator's follow-up must become the replacement first durable input instead
+// of staying queued forever behind a log that no run remains to create.
+func TestServiceOperatorMessageAdmissionMissingThread(t *testing.T) {
+	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	service.registry.RegisterInfo(serve.AgentInfo{Name: "task-cancelled"}, func(context.Context) (serve.Agent, error) { return nil, nil })
+	thread := ServiceThreadID("task-cancelled")
+	message, err := store.messages.CreateOperatorMessage(t.Context(), "task-cancelled", thread, "wrapped follow-up", "follow-up")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.admitOperatorMessage(t.Context(), message); err != nil {
+		t.Fatal(err)
+	}
+	admitted, err := store.messages.OperatorMessage(t.Context(), message.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if admitted.State != ServiceOperatorMessageAdmitted || admitted.RunID == "" {
+		t.Fatalf("missing-thread operator message %+v", admitted)
+	}
+}
+
 // TestServiceRunUsesSharedSQLStoreAndWorkspaceLock exercises the product
 // boundary end to end without a provider: REST thread creation, metadata
 // binding, queued execution, workspace locking and SQL persistence must all

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/threads3/threads3/log"
 )
 
 const (
@@ -143,7 +145,14 @@ func (s *Service) admitOperatorMessage(ctx context.Context, row ServiceOperatorM
 		return err
 	}
 	ready, err := s.InputReady(ctx, row.Thread)
-	if err != nil || !ready {
+	if errors.Is(err, log.ErrNotFound) || errors.Is(err, ErrServiceThreadNotFound) {
+		// Queue-first intake is allowed before any worker creates the thread log.
+		// If the operator cancels that first run before startup, the missing log
+		// still represents the beginning of the conversation rather than a busy
+		// invocation; admitting the next operator message is how the replacement
+		// first turn can ever be created.
+		ready = true
+	} else if err != nil || !ready {
 		return err
 	}
 	if err := s.store.messages.ClaimOperatorMessage(ctx, row.ID, s.workerID, serviceOperatorMessageClaimLease); err != nil {
