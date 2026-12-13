@@ -216,23 +216,39 @@ func TestSemanticReviewSubAgentIsRegisteredReadOnly(t *testing.T) {
 	reportJSON := `{"verdict":"concerns","summary":"candidate may violate the documented sentinel","findings":[{"severity":"blocker","category":"api_contract","evidence":"contract.txt documents None as the no-ID sentinel","recommendation":"return None and verify the exact sentinel","confidence":"high"}]}`
 
 	var requests atomic.Int32
-	var sawParentGuidance, sawChildPrompt, sawFileEvidence atomic.Bool
+	var sawParentGuidance, sawChildPrompt, sawFileEvidence, sawSchemaInjection, sawSchemaCorrection atomic.Bool
 	var childTools atomic.Value
 	s := interactiveFixtureAt(t, workdir, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
 		switch requests.Add(1) {
 		case 1:
 			system := requestSystemText(req)
-			sawParentGuidance.Store(strings.Contains(system, "semantic_review") && strings.Contains(system, "exactly one self-contained review"))
+			sawParentGuidance.Store(strings.Contains(system, "semantic_review") && strings.Contains(system, "exactly one self-contained review") && strings.Contains(system, "report schema is fixed by coder") && strings.Contains(system, "do not ask semantic_review for another report shape"))
 			sseTool(w, "delegate-review", "task", `{"description":"Goal: implement the documented no-ID sentinel. Diff: return empty string from id_for_label. Verification: focused rendering test passed. Uncertainty: exact sentinel semantics.","subagent_type":"semantic_review"}`)
 		case 2:
 			system := requestSystemText(req)
-			sawChildPrompt.Store(strings.Contains(system, "read-only semantic patch reviewer") && strings.Contains(system, "exactly one JSON object") && strings.Contains(system, "only verification_gap findings means \"inconclusive\""))
+			sawChildPrompt.Store(strings.Contains(system, "read-only semantic patch reviewer") && strings.Contains(system, "exactly one JSON object") && strings.Contains(system, "only verification_gap findings means \"inconclusive\"") && strings.Contains(system, "overrides any parent-requested report shape"))
+			for _, message := range req.Messages {
+				if message.Role == "user" && bytes.Contains(message.Content, []byte("additionalProperties")) && bytes.Contains(message.Content, []byte("confidence")) {
+					sawSchemaInjection.Store(true)
+				}
+			}
 			childTools.Store(requestToolNames(req))
 			sseTool(w, "review-read", "read_file", `{"path":"contract.txt"}`)
 		case 3:
 			sawFileEvidence.Store(strings.Contains(requestToolText(req), "returns None"))
-			sseReply(w, map[string]any{"content": reportJSON}, "stop")
+			// Deliberately omit confidence from the first report. The parent task
+			// input omitted response_schema entirely, so only the host-owned
+			// registration can make the delegation boundary reject and repair this
+			// answer before the parent sees it.
+			sseReply(w, map[string]any{"content": `{"verdict":"concerns","summary":"candidate may violate the documented sentinel","findings":[{"severity":"blocker","category":"api_contract","evidence":"contract.txt documents None as the no-ID sentinel","recommendation":"return None and verify the exact sentinel"}]}`}, "stop")
 		case 4:
+			for _, message := range req.Messages {
+				if message.Role == "user" && bytes.Contains(message.Content, []byte("does not match the response schema")) {
+					sawSchemaCorrection.Store(true)
+				}
+			}
+			sseReply(w, map[string]any{"content": reportJSON}, "stop")
+		case 5:
 			if !strings.Contains(requestToolText(req), `"verdict":"concerns"`) {
 				t.Errorf("parent did not receive the semantic review report: %q", requestToolText(req))
 			}
@@ -246,8 +262,8 @@ func TestSemanticReviewSubAgentIsRegisteredReadOnly(t *testing.T) {
 	if err != nil || result.Status != Completed {
 		t.Fatalf("run: %+v, %v", result, err)
 	}
-	if requests.Load() != 4 || !sawParentGuidance.Load() || !sawChildPrompt.Load() || !sawFileEvidence.Load() {
-		t.Fatalf("requests=%d parentGuidance=%v childPrompt=%v evidence=%v", requests.Load(), sawParentGuidance.Load(), sawChildPrompt.Load(), sawFileEvidence.Load())
+	if requests.Load() != 5 || !sawParentGuidance.Load() || !sawChildPrompt.Load() || !sawFileEvidence.Load() || !sawSchemaInjection.Load() || !sawSchemaCorrection.Load() {
+		t.Fatalf("requests=%d parentGuidance=%v childPrompt=%v evidence=%v schemaInjection=%v schemaCorrection=%v", requests.Load(), sawParentGuidance.Load(), sawChildPrompt.Load(), sawFileEvidence.Load(), sawSchemaInjection.Load(), sawSchemaCorrection.Load())
 	}
 	names, ok := childTools.Load().(map[string]bool)
 	if !ok {

@@ -413,8 +413,9 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 				// exploration. It must inspect repository evidence, not execute the
 				// patch or become a second editing agent; execution remains serialized
 				// in the parent where shell evidence can be attributed and audited.
-				Tools:    []tool.Tool{},
-				ReadOnly: true,
+				Tools:          []tool.Tool{},
+				ReadOnly:       true,
+				ResponseSchema: json.RawMessage(semanticReviewResponseSchema),
 			},
 		),
 	}
