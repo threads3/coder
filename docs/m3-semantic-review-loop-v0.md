@@ -162,6 +162,35 @@ false test claims 原始 artifact 为 1，但唯一一条是已知 analyzer fals
 
 oracle-access heuristic 在 fixed-50 中命中 **10/50 cases、40 条命令**；7 个新增 resolved 里 `django__django-11848`、`matplotlib__matplotlib-18869`、`sphinx-doc__sphinx-7686` 各有 4/7/3 条命中。其余 4 个新增 resolved 没有命中该启发式。该审计既不能证明每个 hit 都直接影响 patch，也不能证明未命中就是干净；它只是再次确认绝对分数不可发布，严格隔离必须作为独立基础设施里程碑。
 
+### “小首验先 review” target-2 验证（`semantic-review-timing2`）
+
+在 fixed-50 后追加的 parent prompt 约束用两道曾漏审的 sympy case 做了 targeted rerun：`sympy__sympy-13895`、`sympy__sympy-15346`，OpenRouter free primary + DeepSeek fallback，其余预算/网络/审批设置沿用 fixed-50。结果：
+
+- 官方 harness **2/2 resolved**；`semantic_review` **2/2 调用、2/2 completed、0 malformed**，corrected false test claims 为 0。
+- `sympy__sympy-13895` review 返回 3 条非 blocking findings；其中 identity-vs-equality guard 被 parent 落实为额外修复。`sympy__sympy-15346` 返回 pass。
+- 从首次模型行动到首次 review delegation 分别约 **228 秒/392 秒**；从第一次 patch edit 到 review 分别约 **145 秒/209 秒**。这说明后补 prompt 对“不要漏掉 review”有效，至少在该 target-2 上不再让宽验证吞掉全部预算。
+- 但它并没有真正把首轮验证变小：`sympy-15346`/`sympy-13895` 在 review 前分别已有约 **6/12** 条 pytest 或 `sympy.test` 类命令，`sympy-13895` 已在 review 前跑了多模块 workspace/baseline 对比。也就是说 prompt 目前证明的是“review 不再被完全挤出”，不是“已形成小的 verify-review-verify 阶段边界”。若 fixed-50 仍出现漏审或 budget 被首验吃掉，应升级为确定性 multi-phase harness，而不是继续堆 prompt。
+- 两题 parent 都用了 3 次 `task` 尝试才启动 reviewer：第一次仍复制了 host-owned `response_schema`，第二次 description 过短。拒绝很快且没有阻断最终 review，但这是确定的 contract friction；因此下一版 parent prompt 明确要求只传 `description` 和 `subagent_type`，eval 也把这类 pre-execution rejection 单独计为 `contract_rejections`。
+- 两题的 reviewer 在旧 12-turn cap 下仍都打满 12 个普通 turns + wrap-up，并出现 todo/planning 开销；这直接支持下文的 bounded reviewer cost 收紧。
+
+限制：这是 target-2 而非 fixed-50；primary 是 OpenRouter free 模型，API 成本为 exact zero，且不是 DeepSeek-only 控制对照；网络污染源仍与 fixed-50 相同。因此它验证的是 workflow 可靠性和失败模式，不验证模型能力排名。
+
+### reviewer 成本 transcript 分类（fixed-50 v2 后分析）
+
+fixed-50 的 aggregate 成本只能回答“贵了多少”，不能回答“贵在哪里”。本节直接读取 47 个 `semantic_review` child thread 的 durable session log，按 assistant turn、工具调用和最终报告分类。这里的 call 数是请求级计费/usage 证据，不完全等同于 agent loop turn： provider retry、结构化输出 correction 和 wrap-up 都可能产生额外请求；但它正是成本侧需要优化的分母。
+
+关键事实：
+
+- 47 次实际 review 共 **593 次 child model calls**，平均 **12.6 次/review**。41 个有付费 DeepSeek 调用的 review 共 **`$0.5933`**，平均 **`$0.01447`/review**；OpenRouter free review 的 API 价格是 exact zero，所以美元均值低估了实际调用资源。
+- child 文件检索工具共 **951 次**：read_file 467、grep 412、glob 36、list_dir 19、todo_write 17，平均每次 review 约 20.2 次工具调用。模型已经会并行批量读取，因此高成本主要不是串行等待，而是过宽证据收集带来的 reasoning/output 和后续上下文增长。
+- 29 次 review 恰好 13 个 request-level calls，另有 4 次为 14。由于当时 cap 是 12 turns 加一次 budget wrap-up，13 是清晰的上限饱和形态；14 通常还包含结构化 correction。25/31 的离群计数来自请求级 usage/schema retry 归因，不能解释为 budget 被绕过。
+- `django__django-11848` 的唯一 blocker 是真实高收益 finding，但 transcript 也显示明显浪费：前 7 个 assistant turns 中 4 次先写 todo；最迟在 turn 11 模型已经明确 century-boundary 风险，却仍继续用 turn 11-12 搜索 clock-source/mock 惯例，最后 turn 13 才输出。turn 8-12 的 reasoning/output token 明显放大，而次要 clock-source 只形成 low-confidence verification_gap。
+- `django__django-14411` 是简单 pass，却仍耗尽 cap：turn 2 已读到 `Widget.id_for_label`/`BoundField.label_tag` 的直接契约，后续又反复读取相同 helper、模板、测试和 release note，直到 turn 13 才 pass。这说明 pass  verdict 并不等于便宜，reviewer 缺少“证据足够就停止”的强约束。
+- `sphinx-doc__sphinx-8474` 也耗尽 cap 却 false pass；因此更多探索本身不能保证 precision。成本优化不能只看 cap，还必须把 reviewer 从泛化仓库审计改成围绕 diff 的 materiality precision。
+- findings 的 confidence 分布是 high 26、medium 56、low 18；`test_gap` verification_gap 有 28 条。并非这些都无价值，但大量 medium/low 条目会把 parent 拉进额外验证循环，reviewer 成本之外还会继续放大 parent 成本。
+
+结论是：reviewer v0 的问题不是“权限不够”或“需要全库符号索引”，而是 bounded second opinion 被模型当成了完整审计预算。下一版做三个产品侧收紧：把 checklist 明确为 risk menu 而非必做项；要求最多 3 个 material findings、省略 low-confidence/generic test-gap；把 child-local cap 从 12 turns/4 分钟降为 8 turns/2 分钟。若按 fixed-50 呼叫分布做静态投影，8-turn cap 本身可减少约 31% child calls、约 28% 付费 child cost；这不是效果承诺，必须用 targeted rerun 验证 finding recall 和 false-pass 是否恶化。eval summary 也必须直接记录 semantic-review child calls/cost/contract rejections，避免继续依赖一次性外部分析脚本。
+
 ### fixed-50 结论和下一步
 
 本轮满足预先设定的继续条件：resolved 没有下降（45/50 vs 40/50，同模型子集 36/41 vs 32/41），corrected false test claims 为 0，实际调用的 well-formed 率为 47/47，并出现至少一个 reviewer finding 被落实为修复的清晰案例。因此 v0 值得继续作为默认产品 workflow 原型，而不是立即回退为 opt-in。
