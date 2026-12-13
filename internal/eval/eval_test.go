@@ -754,6 +754,68 @@ func TestCaseUsageAndCostIncludesDelegatedChildThreadUsage(t *testing.T) {
 	}
 }
 
+func writeSessionEntriesLog(t *testing.T, configDir, thread string, entries ...map[string]any) {
+	t.Helper()
+	logDir := filepath.Join(configDir, "sessions", "workspace-test", thread)
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "session.v2.jsonl"), append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func usageEntry(id, kind, provider, model, copiedFromThread string, input, output int64) map[string]any {
+	return map[string]any{
+		"id":   id,
+		"type": "usage",
+		"data": map[string]any{
+			"kind":               kind,
+			"provider":           provider,
+			"model":              model,
+			"copied_from_thread": copiedFromThread,
+			"usage": map[string]any{
+				"input_tokens":  input,
+				"output_tokens": output,
+				"known":         true,
+			},
+		},
+	}
+}
+
+func TestCaseUsageAndCostIncludesDirectAuxiliaryUsageEntries(t *testing.T) {
+	dir := t.TempDir()
+	writeSessionEntriesLog(t, dir, "thread-parent",
+		map[string]any{
+			"id":   "entry-message",
+			"type": "message",
+			"data": assistantUsageMessage("parent-call", "deepseek", "deepseek-flash", 1000, 500, 0),
+		},
+		usageEntry("entry-summary", "auxiliary", "deepseek", "deepseek-flash", "", 200, 100),
+		// Parent-thread subagent rollups duplicate child-thread assistant usage
+		// that this scanner already reads at the exact-once source. They must stay
+		// excluded even while direct auxiliary summarization calls are included.
+		usageEntry("entry-rollup", "subagent", "deepseek", "deepseek-flash", "thread-child", 9999, 9999),
+	)
+
+	usage, cost, known := caseUsageAndCost("deepseek:deepseek-flash", dir, nil)
+	if !known {
+		t.Fatal("assistant plus direct auxiliary usage cost is unknown")
+	}
+	if usage == nil || usage.InputTokens != 1200 || usage.OutputTokens != 600 {
+		t.Fatalf("aggregated usage %+v", usage)
+	}
+	// deepseek-flash catalog rates are $0.15/M input and $0.60/M output.
+	want := (1200.0*0.15 + 600.0*0.60) / 1_000_000
+	if math.Abs(cost-want) > 1e-12 {
+		t.Fatalf("cost %.12f, want %.12f", cost, want)
+	}
+}
+
 func TestCaseUsageAndCostMarksIncompleteDurableUsageUnknown(t *testing.T) {
 	dir := t.TempDir()
 	writeAssistantUsageLog(t, dir, "thread-parent",

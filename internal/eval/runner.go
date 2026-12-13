@@ -716,7 +716,7 @@ func caseUsageAndCost(primarySpec, configDir string, resultUsage *schema.Usage) 
 		// unknown, matching the conservative mixed-model fallback below.
 		return resultUsage, 0, false
 	}
-	if evidence.Messages > 0 {
+	if evidence.Calls > 0 {
 		if !evidence.Known {
 			// Preserve the aggregate token evidence but do not publish a partial
 			// dollar figure as if it were a case total. Consumers that ignore
@@ -766,6 +766,22 @@ type sessionLogMessageAttribution struct {
 	Provider string        `json:"provider"`
 	Model    string        `json:"model"`
 	Usage    *schema.Usage `json:"usage"`
+}
+
+// sessionLogUsageAttribution is the billing-relevant subset of threads3's
+// durable usage-entry data. Usage entries record model calls outside ordinary
+// assistant messages, especially context summarization. The copied-from fields
+// identify parent-thread rollups of delegated child usage; those copies are
+// useful for budget enforcement but must not become a second cost record when
+// the original child threads are already part of the eval case store.
+type sessionLogUsageAttribution struct {
+	Kind             string       `json:"kind"`
+	Provider         string       `json:"provider"`
+	Model            string       `json:"model"`
+	Usage            schema.Usage `json:"usage"`
+	Thread           string       `json:"thread"`
+	CopiedFromThread string       `json:"copied_from_thread"`
+	CopiedFromEntry  string       `json:"copied_from_entry"`
 }
 
 // sessionLogPaths lists durable session files without expanding a glob built
@@ -868,26 +884,32 @@ func sessionLogFileHasNonprimaryModel(path, primaryProvider, primaryModel string
 	return false, nil
 }
 
-// sessionUsageCostEvidence is the exact billable-message projection used for
-// benchmark cost accounting. Messages is the number of unique assistant model
-// responses found in the case-scoped session store.
+// sessionUsageCostEvidence is the exact billable-call projection used for
+// benchmark cost accounting. Calls is the number of unique model calls found in
+// the case-scoped session store, including both assistant responses and direct
+// auxiliary calls such as context summarization.
 type sessionUsageCostEvidence struct {
-	Usage    *schema.Usage
-	CostUSD  float64
-	Known    bool
-	Messages int
+	Usage   *schema.Usage
+	CostUSD float64
+	Known   bool
+	Calls   int
 
 	seen map[string]bool
 }
 
 // sessionLogUsageCost reconstructs benchmark usage and price from canonical
-// assistant messages across every thread in one case-scoped session store. It
-// deliberately prices each message independently: catalog tiers are defined per
-// provider request, and child specialists may use a different model from the
-// parent. Message IDs are durable logical IDs, so global deduplication prevents
-// copied/forked history from double-counting work that was billed once. Missing
-// usage, missing attribution, or an unknown model makes the aggregate unknown
-// rather than zero; zero would make incomplete telemetry look like savings.
+// assistant messages and direct usage entries across every thread in one
+// case-scoped session store. It deliberately prices each call independently:
+// catalog tiers are defined per provider request, and child specialists may use
+// a different model from the parent. Message IDs are durable logical IDs, while
+// usage entries are deduplicated by their containing entry ID, so global
+// deduplication prevents copied/forked history from double-counting work that
+// was billed once. Parent-thread subagent usage rollups are still excluded
+// because this scanner reads the original child thread; direct auxiliary usage
+// entries (notably context summarization) are included because no assistant
+// message carries their cost. Missing usage, missing attribution, or an unknown
+// model makes the aggregate unknown rather than zero; zero would make incomplete
+// telemetry look like savings.
 func sessionLogUsageCost(configDir string) (sessionUsageCostEvidence, error) {
 	evidence := sessionUsageCostEvidence{
 		Usage: &schema.Usage{Known: true},
@@ -903,7 +925,7 @@ func sessionLogUsageCost(configDir string) (sessionUsageCostEvidence, error) {
 			return sessionUsageCostEvidence{}, err
 		}
 	}
-	if evidence.Messages == 0 {
+	if evidence.Calls == 0 {
 		return sessionUsageCostEvidence{}, nil
 	}
 	return evidence, nil
@@ -938,52 +960,111 @@ func (evidence *sessionUsageCostEvidence) scanFile(path string) error {
 			entries = []sessionLogEntryEnvelope{entry}
 		}
 		for _, entry := range entries {
-			if entry.Type != "message" {
-				continue
+			switch entry.Type {
+			case "message":
+				var message sessionLogMessageAttribution
+				if err := json.Unmarshal(entry.Data, &message); err != nil {
+					return fmt.Errorf("decode session message %s: %w", path, err)
+				}
+				if message.Role != "assistant" {
+					continue
+				}
+				key := ""
+				if message.ID != "" {
+					key = "message:" + message.ID
+				} else if entry.ID != "" {
+					key = "message-entry:" + entry.ID
+				}
+				if key != "" && evidence.seen[key] {
+					continue
+				}
+				if key != "" {
+					evidence.seen[key] = true
+				}
+				evidence.Calls++
+				if message.Usage == nil {
+					// schema.Usage.Add(nil) is the explicit representation of a model
+					// call whose usage is unknowable. Keep the token total marked
+					// unknown instead of treating the missing counters as zero.
+					evidence.Usage.Add(nil)
+					evidence.Known = false
+					continue
+				}
+				evidence.Usage.Add(message.Usage)
+				spec := costModelSpec(message.Provider, message.Model)
+				if spec == "" {
+					evidence.Known = false
+					continue
+				}
+				messageCost, known := estimateCost(spec, message.Usage)
+				if !known {
+					evidence.Known = false
+					continue
+				}
+				evidence.CostUSD += messageCost
+			case "usage":
+				var usageEvent sessionLogUsageAttribution
+				if err := json.Unmarshal(entry.Data, &usageEvent); err != nil {
+					return fmt.Errorf("decode session usage %s: %w", path, err)
+				}
+				// Subagent entries in a parent thread are copies of child-thread
+				// evidence. This scanner already walks every child file in the case
+				// store, so counting those copies as well would double bill the same
+				// provider calls. Direct entries have no copied-from provenance and
+				// are the only durable record of auxiliary calls such as summaries.
+				if usageEvent.Kind == "subagent" || usageEvent.CopiedFromThread != "" || usageEvent.CopiedFromEntry != "" {
+					continue
+				}
+				key := ""
+				if entry.ID != "" {
+					key = "usage-entry:" + entry.ID
+				}
+				if key != "" && evidence.seen[key] {
+					continue
+				}
+				if key != "" {
+					evidence.seen[key] = true
+				}
+				evidence.Calls++
+				usage := usageEvent.Usage
+				evidence.Usage.Add(&usage)
+				spec := costModelSpec(usageEvent.Provider, usageEvent.Model)
+				if spec == "" {
+					evidence.Known = false
+					continue
+				}
+				usageCost, known := estimateCost(spec, &usage)
+				if !known {
+					evidence.Known = false
+					continue
+				}
+				evidence.CostUSD += usageCost
 			}
-			var message sessionLogMessageAttribution
-			if err := json.Unmarshal(entry.Data, &message); err != nil {
-				return fmt.Errorf("decode session message %s: %w", path, err)
-			}
-			if message.Role != "assistant" {
-				continue
-			}
-			key := message.ID
-			if key == "" {
-				key = entry.ID
-			}
-			if key != "" && evidence.seen[key] {
-				continue
-			}
-			if key != "" {
-				evidence.seen[key] = true
-			}
-			evidence.Messages++
-			if message.Usage == nil {
-				// schema.Usage.Add(nil) is the explicit representation of a model
-				// call whose usage is unknowable. Keep the token total marked
-				// unknown instead of treating the missing counters as zero.
-				evidence.Usage.Add(nil)
-				evidence.Known = false
-				continue
-			}
-			evidence.Usage.Add(message.Usage)
-			if message.Provider == "" || message.Model == "" {
-				evidence.Known = false
-				continue
-			}
-			messageCost, known := estimateCost(message.Provider+":"+message.Model, message.Usage)
-			if !known {
-				evidence.Known = false
-				continue
-			}
-			evidence.CostUSD += messageCost
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("scan session log %s: %w", path, err)
 	}
 	return nil
+}
+
+// costModelSpec preserves provider-qualified model attribution without adding
+// a second provider prefix. Some auxiliary usage entries store the qualified
+// model in the model field itself (for example "deepseek:deepseek-flash"),
+// while ordinary assistant messages normally split provider and model into two
+// fields. An unqualified model with no provider is ambiguous for pricing and is
+// therefore treated as unknown rather than guessed through a broad fallback.
+func costModelSpec(provider, model string) string {
+	if model == "" {
+		return ""
+	}
+	if strings.Contains(model, ":") {
+		return model
+	}
+	if provider == "" {
+		return ""
+	}
+	return provider + ":" + model
 }
 
 // estimateCost turns provider token usage into an API-price estimate. Unknown
