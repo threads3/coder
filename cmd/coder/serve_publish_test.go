@@ -64,6 +64,11 @@ func TestServicePublishAndStatusConsoleAPI(t *testing.T) {
 	gitTest(t, repo, "remote", "set-url", "origin", "https://github.com/acme/project")
 	fileRemote := (&url.URL{Scheme: "file", Path: remote}).String()
 	gitTest(t, repo, "config", "url."+fileRemote+".insteadOf", "https://github.com/acme/project")
+	// Publication materializes a real commit in the temporary worktree. Hosted
+	// CI images intentionally have no operator identity, so the disposable clone
+	// carries the same local test identity used by the CLI publish fixtures.
+	gitTest(t, repo, "config", "user.name", "Coder Test")
+	gitTest(t, repo, "config", "user.email", "coder@test.invalid")
 
 	item, err := workspace.Prepare(t.Context(), repo, state, false)
 	if err != nil {
