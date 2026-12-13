@@ -248,7 +248,7 @@ func TestSemanticReviewSubAgentIsRegisteredReadOnly(t *testing.T) {
 		switch requests.Add(1) {
 		case 1:
 			system := requestSystemText(req)
-			sawParentGuidance.Store(strings.Contains(system, "semantic_review") && strings.Contains(system, "exactly one self-contained review") && strings.Contains(system, "semantic_review cannot run git") && strings.Contains(system, "exact unified candidate diff") && strings.Contains(system, "report schema is fixed by coder") && strings.Contains(system, "do not ask semantic_review for another report shape"))
+			sawParentGuidance.Store(strings.Contains(system, "semantic_review") && strings.Contains(system, "exactly one self-contained review") && strings.Contains(system, "semantic_review cannot run git") && strings.Contains(system, "exact unified candidate diff") && strings.Contains(system, "report schema is fixed by coder") && strings.Contains(system, "do not ask semantic_review for another report shape") && strings.Contains(system, "broad or long-running regression matrix before the review"))
 			sseTool(w, "delegate-review", "task", validSemanticReviewTaskInput(t))
 		case 2:
 			system := requestSystemText(req)
