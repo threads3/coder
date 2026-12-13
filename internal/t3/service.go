@@ -256,6 +256,12 @@ type Service struct {
 	// claims are SQL compare-and-swaps rather than process-local ownership.
 	operatorMessageCancel context.CancelFunc
 	operatorMessageDone   chan struct{}
+	// operatorMessageAdmissionMu serializes scans inside one process. SQL
+	// claims remain the cross-process authority; the mutex exists so the
+	// synchronous admission attempt made immediately after a browser insert
+	// cannot lose a race to the background ticker merely because both scans
+	// started in the same process.
+	operatorMessageAdmissionMu sync.Mutex
 	// migrationLifecycleMu serializes operator lifecycle decisions inside one
 	// service process. SQL compare-and-swap remains the cross-process authority,
 	// but migration start/cancel/retry and placement decommission otherwise form

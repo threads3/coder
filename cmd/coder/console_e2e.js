@@ -1,0 +1,736 @@
+'use strict';
+
+// Real-browser console E2E harness. It intentionally uses only Node's built-in
+// WebSocket client and the Chrome DevTools Protocol: the product console has no
+// test-only endpoints, so this validates the same static assets and HTTP APIs a
+// user receives. The service starts control-plane-only so queue-first rendering
+// is deterministic; a real independent worker then executes against a loopback
+// OpenAI-compatible fixture, never an external model provider.
+
+const { spawn, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+
+const repoRoot = path.resolve(__dirname, '..', '..');
+const defaultBaseline = path.join(repoRoot, 'cmd', 'coder', 'testdata', 'console-empty-dark.png');
+const writeBaseline = process.argv.includes('--write-baseline');
+const skipBaseline = process.argv.includes('--no-baseline');
+
+function log(step) {
+  process.stdout.write('[console-e2e] ' + step + '\n');
+}
+
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, { encoding: 'utf8', ...options });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(command + ' ' + args.join(' ') + ' failed: ' + result.stderr);
+  }
+  return result.stdout.trim();
+}
+
+function commandPath(names) {
+  for (const name of names) {
+    try {
+      return run('sh', ['-c', 'command -v "$1"', 'sh', name]);
+    } catch (_) {}
+  }
+  return '';
+}
+
+async function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = address && typeof address === 'object' ? address.port : 0;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitFor(check, description, timeoutMs = 12000, intervalMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const value = await check();
+      if (value) return value;
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error('timed out waiting for ' + description + (lastError ? ': ' + lastError.message : ''));
+}
+
+class CDPConnection {
+  constructor(url) {
+    this.url = url;
+    this.nextID = 1;
+    this.pending = new Map();
+    this.exceptions = [];
+    this.consoleErrors = [];
+  }
+
+  static connect(url) {
+    const connection = new CDPConnection(url);
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(url);
+      connection.ws = ws;
+      const timer = setTimeout(() => reject(new Error('CDP websocket open timeout')), 8000);
+      ws.addEventListener('open', () => {
+        clearTimeout(timer);
+        resolve(connection);
+      }, { once: true });
+      ws.addEventListener('error', () => {
+        clearTimeout(timer);
+        reject(new Error('CDP websocket error'));
+      }, { once: true });
+      ws.addEventListener('message', (event) => connection.receive(event.data));
+    });
+  }
+
+  receive(data) {
+    let message;
+    try {
+      message = JSON.parse(typeof data === 'string' ? data : String(data));
+    } catch (_) {
+      return;
+    }
+    if (message.id) {
+      const pending = this.pending.get(message.id);
+      if (!pending) return;
+      this.pending.delete(message.id);
+      clearTimeout(pending.timer);
+      if (message.error) pending.reject(new Error(message.error.message || 'CDP error'));
+      else pending.resolve(message.result || {});
+      return;
+    }
+    if (message.method === 'Runtime.exceptionThrown') {
+      const details = message.params && message.params.exceptionDetails;
+      this.exceptions.push(details && (details.text + ' ' + ((details.exception && details.exception.description) || '')) || 'runtime exception');
+    }
+    if (message.method === 'Runtime.consoleAPICalled' && message.params && message.params.type === 'error') {
+      this.consoleErrors.push((message.params.args || []).map((arg) => arg.value || arg.description || '').join(' '));
+    }
+  }
+
+  send(method, params = {}) {
+    const id = this.nextID++;
+    const payload = JSON.stringify({ id, method, params });
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error('CDP command timeout: ' + method));
+      }, 12000);
+      this.pending.set(id, { resolve, reject, timer });
+      this.ws.send(payload);
+    });
+  }
+
+  async evaluate(expression) {
+    const result = await this.send('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+      userGesture: true,
+    });
+    if (result.exceptionDetails) {
+      const exception = result.exceptionDetails.exception;
+      throw new Error('browser evaluation failed: ' + ((exception && exception.description) || result.exceptionDetails.text));
+    }
+    return result.result ? result.result.value : undefined;
+  }
+
+  close() {
+    try { this.ws.close(); } catch (_) {}
+  }
+}
+
+async function launchBrowser(browserPath, width, height) {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coder-console-chrome-'));
+  const args = [
+    '--headless=new',
+    '--disable-gpu',
+    '--disable-dev-shm-usage',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--no-sandbox',
+    '--remote-debugging-port=0',
+    '--user-data-dir=' + userDataDir,
+    '--window-size=' + width + ',' + height,
+    'about:blank',
+  ];
+  const child = spawn(browserPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  const browserWS = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Chrome did not expose CDP: ' + stderr)), 10000);
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+      const match = stderr.match(/DevTools listening on (ws:\/\/\S+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve(match[1]);
+      }
+    });
+    child.once('exit', (code) => reject(new Error('Chrome exited before CDP was ready: ' + code + '\n' + stderr)));
+  });
+  return { child, browserWS, userDataDir };
+}
+
+async function launchElectron(electronPath, desktopPath, env) {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coder-desktop-e2e-profile-'));
+  const child = spawn(electronPath, [
+    '--remote-debugging-port=0',
+    '--no-sandbox',
+    '--user-data-dir=' + userDataDir,
+    desktopPath,
+  ], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  const browserWS = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Electron did not expose CDP: ' + stderr)), 10000);
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+      const match = stderr.match(/DevTools listening on (ws:\/\/\S+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve(match[1]);
+      }
+    });
+    child.once('exit', (code) => reject(new Error('Electron exited before CDP was ready: ' + code + '\n' + stderr)));
+  });
+  return { child, browserWS, userDataDir };
+}
+
+async function targetWebSocket(browserWS) {
+  const wsURL = new URL(browserWS);
+  const listURL = 'http://' + wsURL.host + '/json/list';
+  return waitFor(async () => {
+    const response = await fetch(listURL);
+    if (!response.ok) return null;
+    const targets = await response.json();
+    const page = targets.find((target) => target.type === 'page');
+    return page && page.webSocketDebuggerUrl;
+  }, 'Chrome page target');
+}
+
+async function apiRequest(baseURL, token, pathName, body) {
+  const response = await fetch(baseURL + pathName, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: body === undefined ? { Authorization: 'Bearer ' + token } : { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error(pathName + ' failed: ' + response.status + ' ' + text);
+  return text ? JSON.parse(text) : null;
+}
+
+function writeChatCompletion(response, delta, finish) {
+  response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+  const chunk = (part, finishReason) => {
+    response.write('data: ' + JSON.stringify({
+      id: 'console-e2e-model',
+      model: 'coder-fixture',
+      choices: [{ index: 0, delta: part, finish_reason: finishReason }],
+    }) + '\n\n');
+  };
+  chunk(delta, null);
+  chunk({}, finish);
+  response.write('data: [DONE]\n\n');
+  response.end();
+}
+
+async function startModelFixture() {
+  // The fixture is intentionally small but real: coder's worker uses the
+  // production OpenAI streaming adapter against it, so tool-use transcript
+  // assertions exercise durable execution rather than DOM-only fixtures.
+  let requestCount = 0;
+  const server = http.createServer((request, response) => {
+    if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
+      response.writeHead(404);
+      response.end();
+      return;
+    }
+    let raw = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk) => { raw += chunk; });
+    request.on('end', () => {
+      requestCount++;
+      let payload = {};
+      try { payload = JSON.parse(raw || '{}'); } catch (_) {}
+      const sawToolResult = (payload.messages || []).some((message) => message && message.role === 'tool');
+      if (!sawToolResult) {
+        writeChatCompletion(response, {
+          role: 'assistant',
+          tool_calls: [{
+            index: 0,
+            id: 'console-e2e-tool-' + requestCount,
+            type: 'function',
+            function: {
+              name: 'bash',
+              arguments: JSON.stringify({ command: 'printf fixture-tool-output' }),
+            },
+          }],
+        }, 'tool_calls');
+      } else {
+        writeChatCompletion(response, { role: 'assistant', content: 'Tool path complete.' }, 'stop');
+      }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  return { server, baseURL: 'http://127.0.0.1:' + address.port + '/v1' };
+}
+
+function stopChild(child) {
+  return new Promise((resolve) => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      resolve();
+      return;
+    }
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      // CI must never leak a browser/worker merely because a child ignored
+      // SIGTERM while tearing down a sandbox or websocket connection.
+      try { child.kill('SIGKILL'); } catch (_) {}
+      done();
+    }, 1500);
+    child.once('exit', done);
+    try { child.kill('SIGTERM'); } catch (_) { done(); }
+  });
+}
+
+function removeDirQuietly(dir) {
+  if (!dir) return;
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+}
+
+async function main() {
+  if (typeof WebSocket !== 'function') throw new Error('Node built-in WebSocket is required (Node 22+)');
+  const chromeEnv = process.env.CHROME_PATH || '';
+  const chrome = chromeEnv || commandPath(['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']);
+  if (!chrome) throw new Error('Chrome/Chromium not found; set CHROME_PATH');
+  log('using browser ' + chrome);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'coder-console-e2e-'));
+  const serviceLog = path.join(tmp, 'service.log');
+  const shotDir = path.join(tmp, 'shots');
+  fs.mkdirSync(shotDir);
+  let service = null;
+  let worker = null;
+  let modelFixture = null;
+  let browser = null;
+  let desktop = null;
+  let cdp = null;
+  try {
+    log('building coder');
+    run('go', ['build', '-o', path.join(tmp, 'coder'), './cmd/coder'], { cwd: repoRoot, env: { ...process.env, CGO_ENABLED: '1' } });
+
+    const fixtureRepo = path.join(tmp, 'repo');
+    fs.mkdirSync(fixtureRepo);
+    run('git', ['init', '-q'], { cwd: fixtureRepo });
+    fs.writeFileSync(path.join(fixtureRepo, 'README.md'), '# fixture\n');
+    run('git', ['add', 'README.md'], { cwd: fixtureRepo });
+    run('git', ['-c', 'user.email=coder-e2e@example.invalid', '-c', 'user.name=coder e2e', 'commit', '-qm', 'initial'], { cwd: fixtureRepo });
+
+    const port = await freePort();
+    const baseURL = 'http://127.0.0.1:' + port;
+    const home = path.join(tmp, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    modelFixture = await startModelFixture();
+    const serviceOut = fs.openSync(serviceLog, 'w');
+    service = spawn(path.join(tmp, 'coder'), [
+      'serve', '--addr', '127.0.0.1:' + port, '--workers', '0', '--issue-poll-interval', '0', '--model', 'openai:gpt-5-mini',
+    ], {
+      env: {
+        ...process.env,
+        THREADS3_CONFIG_DIR: path.join(home, 'config'),
+        CODER_HOME: path.join(home, 'coder'),
+        OPENAI_API_KEY: 'offline-e2e',
+        OPENAI_BASE_URL: modelFixture.baseURL,
+        THREADS3_OPENAI_API: 'chat',
+      },
+      stdio: ['ignore', serviceOut, serviceOut],
+    });
+    fs.closeSync(serviceOut);
+    const tokenFile = path.join(home, 'coder', 'threads3', 'sessions', 'service', 'operator-token');
+    await waitFor(async () => {
+      try {
+        const response = await fetch(baseURL + '/coder/console/');
+        return response.ok && fs.existsSync(tokenFile);
+      } catch (_) {
+        return false;
+      }
+    }, 'coder service');
+    const token = fs.readFileSync(tokenFile, 'utf8').trim();
+    log('service ready');
+
+    browser = await launchBrowser(chrome, 1440, 960);
+    const targetWS = await targetWebSocket(browser.browserWS);
+    cdp = await CDPConnection.connect(targetWS);
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+    await cdp.send('Page.navigate', { url: baseURL + '/coder/console/' });
+    await waitFor(async () => await cdp.evaluate('document.readyState') === 'complete', 'console document load');
+    log('console loaded');
+
+    await cdp.evaluate(`(() => {
+      document.querySelector('#tokenInput').value = ${JSON.stringify(token)};
+      document.querySelector('#saveTokenButton').click();
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('#tokenCard').classList.contains('hidden') && document.querySelector('#connectionStatus').textContent === 'Connected'`), 'operator connection');
+    await waitFor(async () => await cdp.evaluate(`!!document.querySelector('.empty-state') || !!document.querySelector('.task-list-empty')`), 'empty task shell');
+
+    const emptyShot = path.join(shotDir, 'console-empty-dark.png');
+    const screenshot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    fs.writeFileSync(emptyShot, Buffer.from(screenshot.data, 'base64'));
+    if (!skipBaseline) {
+      if (writeBaseline) {
+        fs.copyFileSync(emptyShot, defaultBaseline);
+        log('wrote visual baseline ' + defaultBaseline);
+      } else if (fs.existsSync(defaultBaseline)) {
+        const diffPath = path.join(shotDir, 'console-empty-dark-diff.png');
+        const result = spawnSync('compare', ['-metric', 'AE', defaultBaseline, emptyShot, diffPath], { encoding: 'utf8' });
+        const metric = Number((result.stderr || result.stdout || '').trim());
+        const maxDifferentPixels = Math.floor(1440 * 960 * 0.02);
+        if (!Number.isFinite(metric) || metric > maxDifferentPixels) {
+          throw new Error('visual baseline mismatch: ' + metric + ' differing pixels (allowed ' + maxDifferentPixels + '); diff ' + diffPath);
+        }
+        log('visual baseline within threshold (' + metric + ' pixels)');
+      } else {
+        log('visual baseline absent; structural E2E only (use --write-baseline to create it)');
+      }
+    }
+
+    const intake = await apiRequest(baseURL, token, '/coder/v1/tasks/intake', {
+      repo: fixtureRepo,
+      prompt: '## Initial goal\nStart **durably** before the first worker run.',
+      approval_mode: 'auto',
+    });
+    assert.ok(intake.task_id, 'intake returns task id');
+    assert.ok(intake.operator_message_id, 'intake exposes the durable opening chat row');
+    await cdp.evaluate('refreshTasks()');
+    await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.task-row')].length`), 'task row', 5000);
+    await cdp.evaluate(`document.querySelector('.task-row').click()`);
+    await waitFor(async () => await cdp.evaluate(`!document.querySelector('#detailContent').classList.contains('hidden') && !!document.querySelector('#revisionPrompt')`), 'task detail');
+    await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.markdown-text .markdown-heading')].some((node) => node.textContent === 'Initial goal')`), 'opening prompt projection');
+    const openingState = await cdp.evaluate(`(() => ({
+      missingError: document.querySelector('#transcriptList')?.textContent.includes('Transcript unavailable') || false,
+      status: document.querySelector('.task-row .status-pill')?.textContent.trim() || '',
+    }))()`);
+    assert.deepEqual(openingState, { missingError: false, status: 'queued' });
+    log('task detail and opening prompt visible');
+
+    const markdownMessage = [
+      '## Goal',
+      'Use **markdown** with `inline code`.',
+      '',
+      '- first item',
+      '- second item',
+      '',
+      '```txt',
+      'literal **not bold**',
+      '```',
+      '',
+      '[safe link](https://example.com/docs) [unsafe](javascript:alert(1)) <img src=x onerror=alert(1)>',
+    ].join('\n');
+    await cdp.evaluate(`(() => {
+      const textarea = document.querySelector('#revisionPrompt');
+      textarea.value = ${JSON.stringify(markdownMessage)};
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#revisionForm').requestSubmit();
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.markdown-text .markdown-heading')].some((node) => node.textContent === 'Goal')`), 'queued markdown rendering');
+    const markdownAssertions = await cdp.evaluate(`(() => {
+      const card = [...document.querySelectorAll('.transcript-message')].find((node) => node.textContent.includes('Use markdown'));
+      return {
+        heading: card?.querySelector('.markdown-heading')?.textContent || '',
+        strong: card?.querySelector('strong')?.textContent || '',
+        inlineCode: card?.querySelector('.markdown-inline-code')?.textContent || '',
+        listItems: card?.querySelectorAll('li').length || 0,
+        codeText: card?.querySelector('.markdown-code')?.textContent || '',
+        safeHref: card?.querySelector('a.markdown-link')?.href || '',
+        unsafeAnchors: card ? [...card.querySelectorAll('a')].filter((a) => a.href.startsWith('javascript:')).length : -1,
+        injectedImages: card ? card.querySelectorAll('img').length : -1,
+        literalHTMLVisible: card?.textContent.includes('<img src=x onerror=alert(1)>') || false,
+        composerHeight: document.querySelector('#revisionPrompt').getBoundingClientRect().height,
+      };
+    })()`);
+    assert.equal(markdownAssertions.heading, 'Goal');
+    assert.equal(markdownAssertions.strong, 'markdown');
+    assert.equal(markdownAssertions.inlineCode, 'inline code');
+    assert.equal(markdownAssertions.listItems, 2);
+    assert.equal(markdownAssertions.codeText, 'literal **not bold**');
+    assert.equal(markdownAssertions.safeHref, 'https://example.com/docs');
+    assert.equal(markdownAssertions.unsafeAnchors, 0);
+    assert.equal(markdownAssertions.injectedImages, 0);
+    assert.equal(markdownAssertions.literalHTMLVisible, true);
+    assert.ok(markdownAssertions.composerHeight <= 70, 'composer resets after send');
+
+    const toolRender = await cdp.evaluate(`(() => {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const names = new Map([['call-1', 'bash']]);
+      renderTranscriptBlock(host, { type: 'tool_use', tool_call_id: 'call-1', tool_name: 'bash', input: { command: 'go test ./...' } }, names);
+      renderTranscriptBlock(host, { type: 'tool_result', tool_call_id: 'call-1', is_error: true, content: [{ type: 'text', text: 'failure output' }] }, names);
+      const result = {
+        useDetails: !!host.querySelector('details.transcript-tool'),
+        resultDetails: !!host.querySelector('details.transcript-tool-result'),
+        resultOpen: !!host.querySelector('details.transcript-tool-result').open,
+        correlatedName: host.querySelector('.transcript-tool-result .transcript-tool-name')?.textContent || '',
+        preview: host.querySelector('.transcript-tool .transcript-tool-preview')?.textContent || '',
+      };
+      host.remove();
+      return result;
+    })()`);
+    assert.deepEqual(toolRender, {
+      useDetails: true,
+      resultDetails: true,
+      resultOpen: true,
+      correlatedName: 'bash',
+      preview: 'go test ./...',
+    });
+    log('markdown, tool rendering, and XSS boundaries validated');
+
+    const accessibilityContracts = await cdp.evaluate(`(() => ({
+      tabsLinked: [...document.querySelectorAll('[data-detail-tab]')].every((tab) => document.getElementById(tab.getAttribute('aria-controls'))),
+      panelsLinked: [...document.querySelectorAll('[data-detail-panel]')].every((panel) => document.getElementById(panel.getAttribute('aria-labelledby'))),
+      inactiveTabRoving: document.querySelector('[data-detail-tab="runs"]').tabIndex === -1,
+      tokenLabel: !!document.querySelector('#tokenInput').getAttribute('aria-label'),
+      splitterLabel: !!document.querySelector('#taskSplitter').getAttribute('aria-label'),
+      composerLabel: !!document.querySelector('#revisionPrompt').closest('label'),
+    }))()`);
+    assert.deepEqual(accessibilityContracts, {
+      tabsLinked: true,
+      panelsLinked: true,
+      inactiveTabRoving: true,
+      tokenLabel: true,
+      splitterLabel: true,
+      composerLabel: true,
+    });
+
+    const tabResult = await cdp.evaluate(`(() => {
+      const chat = document.querySelector('[data-detail-tab="chat"]');
+      chat.focus();
+      chat.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      const runs = document.querySelector('[data-detail-tab="runs"]');
+      return {
+        active: document.querySelector('[data-detail-tab].active')?.dataset.detailTab || '',
+        aria: runs.getAttribute('aria-selected'),
+        focused: document.activeElement === runs,
+        chatHidden: document.querySelector('[data-detail-panel="chat"]').hidden,
+        runsHidden: document.querySelector('[data-detail-panel="runs"]').hidden,
+      };
+    })()`);
+    assert.deepEqual(tabResult, { active: 'runs', aria: 'true', focused: true, chatHidden: true, runsHidden: false });
+
+    const splitterResult = await cdp.evaluate(`(() => {
+      const splitter = document.querySelector('#taskSplitter');
+      splitter.focus();
+      const before = Number(splitter.getAttribute('aria-valuenow'));
+      splitter.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      const after = Number(splitter.getAttribute('aria-valuenow'));
+      splitter.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+      return { before, after, home: Number(splitter.getAttribute('aria-valuenow')) };
+    })()`);
+    assert.equal(splitterResult.after, splitterResult.before + 16);
+    assert.equal(splitterResult.home, 270);
+
+    const themeResult = await cdp.evaluate(`(() => {
+      document.querySelector('#themeToggle').click();
+      return { theme: document.documentElement.dataset.theme, pressed: document.querySelector('#themeToggle').getAttribute('aria-pressed') };
+    })()`);
+    assert.deepEqual(themeResult, { theme: 'light', pressed: 'true' });
+    log('keyboard and theme interactions validated');
+
+    // Mobile is part of the chat-first product surface, not merely a narrow
+    // desktop shell. Verify it from the Chat tab so the fixed composer and
+    // compact list/detail stacking are the contracts being screenshotted.
+    await cdp.evaluate(`document.querySelector('[data-detail-tab="chat"]').click()`);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 700, height: 900, deviceScaleFactor: 1, mobile: true });
+    await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+    const mobileLayout = await cdp.evaluate(`(() => {
+      const composer = document.querySelector('.chat-composer').getBoundingClientRect();
+      const detailTop = document.querySelector('.detail-card').getBoundingClientRect().top;
+      const listStyle = getComputedStyle(document.querySelector('.task-list'));
+      return {
+        columns: getComputedStyle(document.querySelector('#tasksWorkspace')).gridTemplateColumns,
+        splitter: getComputedStyle(document.querySelector('#taskSplitter')).display,
+        bodyOverflow: getComputedStyle(document.body).overflow,
+        composerPosition: getComputedStyle(document.querySelector('.chat-composer')).position,
+        composerVisible: composer.bottom <= innerHeight && composer.bottom > innerHeight - 170,
+        detailTop,
+        taskListMaxHeight: parseFloat(listStyle.maxHeight),
+        hiddenRunsDisplay: getComputedStyle(document.querySelector('[data-detail-panel="runs"]')).display,
+      };
+    })()`);
+    assert.equal(mobileLayout.splitter, 'none');
+    assert.equal(mobileLayout.bodyOverflow, 'auto');
+    assert.equal(mobileLayout.composerPosition, 'fixed');
+    assert.equal(mobileLayout.composerVisible, true);
+    assert.equal(mobileLayout.hiddenRunsDisplay, 'none');
+    assert.ok(mobileLayout.detailTop < 360, 'mobile task detail must start near the top after a compact task list');
+    assert.ok(mobileLayout.taskListMaxHeight <= 320, 'mobile task list is bounded');
+    assert.ok(!mobileLayout.columns.includes(' '), 'mobile workspace collapses to one column');
+    const mobileShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    fs.writeFileSync(path.join(shotDir, 'console-mobile.png'), Buffer.from(mobileShot.data, 'base64'));
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+    await cdp.evaluate(`(() => {
+      if (document.documentElement.dataset.theme !== 'dark') document.querySelector('#themeToggle').click();
+      document.querySelector('[data-detail-tab="chat"]').click();
+    })()`);
+    await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+    log('responsive layout validated');
+
+    const chatShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    fs.writeFileSync(path.join(shotDir, 'console-chat-markdown.png'), Buffer.from(chatShot.data, 'base64'));
+
+    assert.deepEqual(cdp.exceptions, [], 'browser runtime exceptions');
+    assert.deepEqual(cdp.consoleErrors.filter((line) => !line.includes('favicon')), [], 'browser console errors');
+
+    if (process.argv.includes('--desktop')) {
+      const electron = process.env.CODER_ELECTRON_BINARY || path.join(repoRoot, 'desktop', 'node_modules', 'electron', 'dist', 'electron');
+      if (!fs.existsSync(electron)) throw new Error('Electron binary not found; run npm install in desktop or set CODER_ELECTRON_BINARY');
+      log('launching Electron desktop shell');
+      desktop = await launchElectron(electron, path.join(repoRoot, 'desktop'), {
+        ...process.env,
+        DISPLAY: process.env.DISPLAY || ':0',
+        CODER_SERVE_URL: baseURL,
+        CODER_BINARY: path.join(tmp, 'coder'),
+        CODER_HOME: path.join(home, 'coder'),
+        CODER_DESKTOP_WORKERS: '0',
+      });
+      let desktopCDP = null;
+      try {
+        const desktopTargetWS = await targetWebSocket(desktop.browserWS);
+        desktopCDP = await CDPConnection.connect(desktopTargetWS);
+        await desktopCDP.send('Runtime.enable');
+        await waitFor(async () => await desktopCDP.evaluate(`document.readyState === 'complete' && window.coderDesktop && window.coderDesktop.enabled === true`), 'desktop console boot', 15000);
+        await waitFor(async () => await desktopCDP.evaluate(`document.querySelector('#connectionStatus')?.textContent === 'Desktop secure session' && [...document.querySelectorAll('.task-row')].length === 1`), 'desktop shared task projection', 15000);
+        await desktopCDP.evaluate(`document.querySelector('.task-row').click()`);
+        await waitFor(async () => await desktopCDP.evaluate(`!!document.querySelector('.markdown-text .markdown-heading')`), 'desktop shared markdown transcript', 15000);
+        const desktopState = await desktopCDP.evaluate(`(() => ({
+          bridge: !!window.coderDesktop?.enabled,
+          storedToken: sessionStorage.getItem('coder-console-token'),
+          taskText: document.querySelector('.task-row')?.textContent || '',
+          hasMarkdown: !!document.querySelector('.markdown-text .markdown-heading'),
+          transcriptError: document.querySelector('#transcriptList')?.textContent.includes('transcript refresh failed') || false,
+        }))()`);
+        assert.equal(desktopState.bridge, true);
+        assert.equal(desktopState.storedToken, null, 'desktop renderer must not persist the operator token');
+        assert.ok(desktopState.taskText.includes('repo · '), 'desktop sees the shared task');
+        assert.equal(desktopState.hasMarkdown, true, 'desktop sees the same durable queued markdown message');
+        assert.equal(desktopState.transcriptError, false, 'queue-first missing thread log must not render as a transcript failure');
+        const desktopShot = await desktopCDP.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+        fs.writeFileSync(path.join(shotDir, 'desktop-shared-state.png'), Buffer.from(desktopShot.data, 'base64'));
+        assert.deepEqual(desktopCDP.exceptions, [], 'desktop runtime exceptions');
+        assert.deepEqual(desktopCDP.consoleErrors.filter((line) => !line.includes('favicon')), [], 'desktop console errors');
+        log('desktop shared-state and token-isolation validated');
+      } finally {
+        if (desktopCDP) desktopCDP.close();
+      }
+    }
+
+    const workerLog = path.join(tmp, 'worker.log');
+    const workerOut = fs.openSync(workerLog, 'w');
+    worker = spawn(path.join(tmp, 'coder'), [
+      'worker', '--workers', '1', '--scan-interval', '50ms',
+    ], {
+      env: {
+        ...process.env,
+        THREADS3_CONFIG_DIR: path.join(home, 'config'),
+        CODER_HOME: path.join(home, 'coder'),
+        OPENAI_API_KEY: 'offline-e2e',
+        OPENAI_BASE_URL: modelFixture.baseURL,
+        THREADS3_OPENAI_API: 'chat',
+      },
+      stdio: ['ignore', workerOut, workerOut],
+    });
+    fs.closeSync(workerOut);
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`!!document.querySelector('#transcriptList details.transcript-tool')`);
+    }, 'real durable tool-use transcript', 20000, 250);
+    // A queued product row is only a bridge until the immutable keyed input is
+    // visible in the thread. Once that receipt exists the projection must be
+    // replaced by the durable user message; otherwise operators see the same
+    // instruction twice and cannot trust chat ordering.
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`(() => {
+        const cards = [...document.querySelectorAll('#transcriptList .transcript-message')];
+        const queuedMarkdown = cards.some((card) => card.classList.contains('queued') && card.textContent.includes('Use markdown'));
+        const durableCard = cards.find((card) => card.classList.contains('user') && !card.classList.contains('queued') && card.textContent.includes('Use markdown'));
+        return !queuedMarkdown && !!durableCard && !durableCard.textContent.includes('explicitly requested a revision');
+      })()`);
+    }, 'queued operator projection reconciliation', 10000, 250);
+    const liveTranscript = await cdp.evaluate(`(() => ({
+      toolPreview: document.querySelector('#transcriptList .transcript-tool .transcript-tool-preview')?.textContent || '',
+      resultToolName: document.querySelector('#transcriptList .transcript-tool-result .transcript-tool-name')?.textContent || '',
+      resultText: document.querySelector('#transcriptList .transcript-tool-result')?.textContent || '',
+      resultRole: document.querySelector('#transcriptList .transcript-tool-result')?.closest('.transcript-message')?.querySelector('.transcript-role')?.textContent || '',
+      assistantComplete: document.querySelector('#transcriptList')?.textContent.includes('Tool path complete.') || false,
+      missingError: document.querySelector('#transcriptList')?.textContent.includes('transcript refresh failed') || false,
+    }))()`);
+    assert.equal(liveTranscript.toolPreview, 'printf fixture-tool-output');
+    assert.equal(liveTranscript.resultToolName, 'bash', 'tool result correlates the tool name across durable messages');
+    assert.equal(liveTranscript.resultRole, 'tool', 'tool output must not be attributed to the operator');
+    assert.ok(liveTranscript.resultText.includes('fixture-tool-output'), 'real tool result renders output');
+    assert.equal(liveTranscript.assistantComplete, true, 'assistant completion renders after the real tool result');
+    assert.equal(liveTranscript.missingError, false, 'live transcript has no stream/polling error');
+    const liveShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    fs.writeFileSync(path.join(shotDir, 'console-live-tool-transcript.png'), Buffer.from(liveShot.data, 'base64'));
+    log('real worker tool transcript validated');
+
+    log('PASS; evidence shots in ' + shotDir);
+  } catch (error) {
+    if (fs.existsSync(serviceLog)) {
+      const logText = fs.readFileSync(serviceLog, 'utf8');
+      if (logText.trim()) process.stderr.write('[console-e2e] service log tail:\n' + logText.split('\n').slice(-30).join('\n') + '\n');
+    }
+    throw error;
+  } finally {
+    if (cdp) cdp.close();
+    await Promise.all([
+      stopChild(worker),
+      stopChild(desktop && desktop.child),
+      stopChild(browser && browser.child),
+      stopChild(service),
+    ]);
+    removeDirQuietly(browser && browser.userDataDir);
+    removeDirQuietly(desktop && desktop.userDataDir);
+    if (modelFixture) {
+      try { modelFixture.server.close(); } catch (_) {}
+    }
+    // Browser/Electron profiles and service state are temporary by
+    // construction. Keep the service root only when explicitly requested so
+    // failure screenshots can be copied; profiles are never evidence because
+    // they may cache credentials-bearing browser state.
+    if (!process.argv.includes('--keep')) {
+      removeDirQuietly(tmp);
+    } else {
+      log('kept temporary state ' + tmp);
+    }
+  }
+}
+
+main().catch((error) => {
+  process.stderr.write('[console-e2e] FAIL: ' + (error && error.stack ? error.stack : String(error)) + '\n');
+  process.exitCode = 1;
+});

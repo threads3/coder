@@ -671,8 +671,21 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	if err := json.Unmarshal(body, &intake); err != nil {
 		t.Fatal(err)
 	}
-	if intake.TaskID == "" || intake.Agent != intake.TaskID || intake.Thread != t3.ServiceThreadID(intake.TaskID) || intake.RunID == "" || intake.Status != "queued" {
+	if intake.TaskID == "" || intake.Agent != intake.TaskID || intake.Thread != t3.ServiceThreadID(intake.TaskID) || intake.RunID == "" || intake.Status != "queued" ||
+		intake.OperatorMessageID == "" || intake.OperatorMessageState != t3.ServiceOperatorMessageAdmitted {
 		t.Fatalf("intake response %+v", intake)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+url.PathEscape(intake.TaskID), "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("opening intake task detail %d: %s", code, body)
+	}
+	var openingDetail serviceTaskDetailResponse
+	if err := json.Unmarshal(body, &openingDetail); err != nil {
+		t.Fatal(err)
+	}
+	if len(openingDetail.OperatorMessages) != 1 || openingDetail.OperatorMessages[0].ID != intake.OperatorMessageID ||
+		openingDetail.OperatorMessages[0].OperatorPrompt != "inspect sample.txt" || openingDetail.OperatorMessages[0].RunID != intake.RunID {
+		t.Fatalf("opening operator message projection %+v", openingDetail.OperatorMessages)
 	}
 	created, err := workspace.Open(t.Context(), state, intake.TaskID)
 	if err != nil {
@@ -766,6 +779,9 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	}
 	if !seenUserPrompt || !seenBashUse {
 		t.Fatalf("transcript entries missing user prompt or bash tool use: %s", body)
+	}
+	if !bytes.Contains(body, []byte("operator-message/"+issueIntake.OperatorMessageID)) {
+		t.Fatalf("opening input did not use the operator-message idempotency key: %s", body)
 	}
 
 	taskDir, err := workspace.TaskDir(state, issueIntake.TaskID)

@@ -148,6 +148,12 @@ func (s *Service) admitOperatorMessages(ctx context.Context) error {
 	if s == nil || s.store == nil || s.store.messages == nil {
 		return errors.New("service operator message store is unavailable")
 	}
+	// Keep same-process scans ordered. Without this mutex the ticker can claim
+	// a row milliseconds before the synchronous post-insert scan, causing an
+	// otherwise ready chat input to be acknowledged as merely admitting even
+	// though this process could have completed queue publication inline.
+	s.operatorMessageAdmissionMu.Lock()
+	defer s.operatorMessageAdmissionMu.Unlock()
 	rows, err := s.store.messages.AdmittableOperatorMessages(ctx, 100)
 	if err != nil {
 		return err

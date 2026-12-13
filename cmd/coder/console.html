@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>coder console</title>
   <link rel="stylesheet" href="./console.css">
+  <script src="./console_markdown.js" defer></script>
   <script src="./console.js" defer></script>
 </head>
 <body>
@@ -51,7 +52,7 @@
             <p class="muted small">Paste the token from the service token file. It stays in this tab's session storage and is sent only to this loopback service.</p>
           </div>
           <div class="row connect-row">
-            <input id="tokenInput" type="password" autocomplete="off" placeholder="operator bearer token">
+            <input id="tokenInput" type="password" autocomplete="off" placeholder="operator bearer token" aria-label="Operator bearer token">
             <button id="saveTokenButton" type="button">Connect</button>
           </div>
         </section>
@@ -69,7 +70,7 @@
               <div id="taskWarnings"></div>
               <div id="taskRows" class="task-list" role="listbox" aria-label="Tasks"></div>
             </section>
-            <div class="splitter" id="taskSplitter" role="separator" aria-orientation="vertical" aria-label="Resize task list" title="Drag to resize; double-click to reset"></div>
+            <div class="splitter" id="taskSplitter" role="separator" aria-orientation="vertical" aria-label="Resize task list" aria-valuemin="270" aria-valuemax="620" aria-valuenow="360" tabindex="0" title="Drag to resize; use arrow keys; double-click to reset"></div>
             <section class="pane detail-card" id="detailCard" aria-labelledby="detailTitle">
               <div class="pane-header detail-header">
                 <div>
@@ -87,13 +88,13 @@
               </div>
               <div id="detailContent" class="hidden detail-content">
                 <div class="detail-tabs" role="tablist" aria-label="Task detail sections">
-                  <button type="button" class="detail-tab active" data-detail-tab="chat" role="tab" aria-selected="true">Chat</button>
-                  <button type="button" class="detail-tab" data-detail-tab="runs" role="tab" aria-selected="false">Runs</button>
-                  <button type="button" class="detail-tab" data-detail-tab="artifacts" role="tab" aria-selected="false">Artifacts</button>
-                  <button type="button" class="detail-tab" data-detail-tab="operations" role="tab" aria-selected="false">Operations</button>
+                  <button type="button" class="detail-tab active" id="detailTabChat" data-detail-tab="chat" role="tab" aria-selected="true" aria-controls="detailPanelChat">Chat</button>
+                  <button type="button" class="detail-tab" id="detailTabRuns" data-detail-tab="runs" role="tab" aria-selected="false" aria-controls="detailPanelRuns" tabindex="-1">Runs</button>
+                  <button type="button" class="detail-tab" id="detailTabArtifacts" data-detail-tab="artifacts" role="tab" aria-selected="false" aria-controls="detailPanelArtifacts" tabindex="-1">Artifacts</button>
+                  <button type="button" class="detail-tab" id="detailTabOperations" data-detail-tab="operations" role="tab" aria-selected="false" aria-controls="detailPanelOperations" tabindex="-1">Operations</button>
                 </div>
 
-                <section class="detail-panel chat-panel" data-detail-panel="chat" aria-label="Task conversation">
+                <section class="detail-panel chat-panel" id="detailPanelChat" data-detail-panel="chat" role="tabpanel" aria-labelledby="detailTabChat" tabindex="0">
                   <details class="detail-section meta-section">
                     <summary>Task context</summary>
                     <dl id="detailMeta"></dl>
@@ -123,7 +124,7 @@
                   </form>
                 </section>
 
-                <section class="detail-panel hidden scroll-panel" data-detail-panel="runs" aria-label="Task runs">
+                <section class="detail-panel hidden scroll-panel" id="detailPanelRuns" data-detail-panel="runs" role="tabpanel" aria-labelledby="detailTabRuns" tabindex="0" hidden>
                   <div class="panel-copy">
                     <h3>Runs</h3>
                     <p class="muted small">Queued and running work discovered through the service API. Cancellation is durable but cooperative.</p>
@@ -131,7 +132,7 @@
                   <div id="runList"></div>
                 </section>
 
-                <section class="detail-panel hidden scroll-panel" data-detail-panel="artifacts" aria-label="Task artifacts">
+                <section class="detail-panel hidden scroll-panel" id="detailPanelArtifacts" data-detail-panel="artifacts" role="tabpanel" aria-labelledby="detailTabArtifacts" tabindex="0" hidden>
                   <div class="panel-copy">
                     <h3>Artifacts</h3>
                     <p class="muted small">Patch and evidence bytes generated after execution boundaries.</p>
@@ -145,14 +146,14 @@
                   <div id="artifactView" class="output artifact-view"></div>
                 </section>
 
-                <section class="detail-panel hidden scroll-panel" data-detail-panel="operations" aria-label="Task operations">
+                <section class="detail-panel hidden scroll-panel" id="detailPanelOperations" data-detail-panel="operations" role="tabpanel" aria-labelledby="detailTabOperations" tabindex="0" hidden>
                   <div class="operation-section">
                     <h3>Assignment and migration</h3>
                     <p class="muted small">Durable routing lifecycle for placement-bound work. Migration freezes new input and drains admitted work.</p>
                     <div id="assignmentMeta" class="muted small"></div>
                     <div class="row control-row">
-                      <input id="assignmentSource" type="text" placeholder="source placement">
-                      <input id="assignmentPlacement" type="text" placeholder="target execution-domain placement">
+                      <input id="assignmentSource" type="text" placeholder="source placement" aria-label="Source placement">
+                      <input id="assignmentPlacement" type="text" placeholder="target execution-domain placement" aria-label="Target execution-domain placement">
                       <button id="assignmentMigrateButton" type="button">Migrate</button>
                       <button id="assignmentReinstateButton" type="button">Reinstate</button>
                       <button id="assignmentRevokeButton" type="button" class="danger">Retire</button>

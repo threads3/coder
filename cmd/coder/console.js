@@ -100,7 +100,10 @@ function applyTheme(theme) {
   document.documentElement.dataset.theme = normalized;
   localStorage.setItem('coder-console-theme', normalized);
   const toggle = $('themeToggle');
-  if (toggle) toggle.textContent = normalized === 'light' ? 'Dark theme' : 'Light theme';
+  if (toggle) {
+    toggle.textContent = normalized === 'light' ? 'Dark theme' : 'Light theme';
+    toggle.setAttribute('aria-pressed', normalized === 'light' ? 'true' : 'false');
+  }
 }
 
 function authHeaders() {
@@ -158,12 +161,24 @@ function taskLabel(task) {
   return name ? name + ' · ' + task.task_id.replace(/^task-/, '').slice(0, 8) : task.task_id;
 }
 
+function threadLogNotFound(err) {
+  const message = err && err.message ? err.message.toLowerCase() : '';
+  return message.includes('not found') || message.includes('404');
+}
+
 async function refreshThreadStatus(task) {
   if (!task.thread_id) return;
   try {
     const thread = await api('/v1/threads/' + encodeURIComponent(task.thread_id));
     state.statuses.set(task.task_id, thread);
   } catch (err) {
+    if (threadLogNotFound(err)) {
+      // Queue-first service tasks register their canonical thread ID before a
+      // worker has had a safe execution boundary at which to create the log.
+      // That absence is a pending conversation state, not a broken transcript.
+      state.statuses.set(task.task_id, { status: 'queued', entries: 0, pending: [], thread_missing: true });
+      return;
+    }
     state.statuses.set(task.task_id, { status: 'unavailable', error: err.message, pending: [] });
   }
 }
@@ -679,9 +694,19 @@ async function refreshTranscript(detail) {
     record.error = '';
     record.loaded = true;
   } catch (err) {
-    // A transient entries read failure must not blank the last transcript the
-    // operator was using to understand a running or outcome-unknown task.
-    record.error = err.message;
+    if (threadLogNotFound(err) && !record.items.length) {
+      // A missing first log is expected between intake/admission and worker
+      // startup. Mark the empty projection loaded so queued operator messages
+      // render as the beginning of the conversation instead of behind a scary
+      // transient-looking error. A later successful append replaces this state.
+      record.error = '';
+      record.loaded = true;
+      record.threadMissing = true;
+    } else {
+      // A transient entries read failure must not blank the last transcript the
+      // operator was using to understand a running or outcome-unknown task.
+      record.error = err.message;
+    }
   } finally {
     record.fetching = false;
   }
@@ -925,7 +950,19 @@ async function connectTranscriptStream(stream) {
   } catch (err) {
     if (stream.aborted || err.name === 'AbortError' || state.transcriptStream !== stream) return;
     stream.connected = false;
-    record.error = 'entries stream: ' + err.message;
+    const missingFirstLog = err.status === 404 && err.structured && !record.items.length;
+    if (missingFirstLog) {
+      // x/serve correctly retries a structured 404 because a queue-first
+      // thread can appear at any moment. Retrying is not a user-visible
+      // failure while there is no prior transcript to preserve; presenting it
+      // as one would make every pre-start chat look broken in exactly the
+      // state the durable operator-message queue is designed to cover.
+      record.error = '';
+      record.loaded = true;
+      record.threadMissing = true;
+    } else {
+      record.error = 'entries stream: ' + err.message;
+    }
     scheduleTranscriptStreamRender(stream);
     const missingEndpoint = (err.status === 404 && !err.structured) || err.status === 405 || err.status === 501;
     if (err.status === 400 || err.status === 401 || err.status === 403 || missingEndpoint) {
@@ -1045,27 +1082,149 @@ function transcriptBlockText(block) {
   return '';
 }
 
-function renderTranscriptBlock(card, block) {
+function appendMarkdownInline(parent, nodes) {
+  for (const node of nodes || []) {
+    if (!node || typeof node !== 'object') continue;
+    if (node.type === 'text') {
+      parent.appendChild(document.createTextNode(node.text || ''));
+      continue;
+    }
+    if (node.type === 'linebreak') {
+      parent.appendChild(document.createElement('br'));
+      continue;
+    }
+    if (node.type === 'code') {
+      parent.appendChild(el('code', 'markdown-inline-code', node.text || ''));
+      continue;
+    }
+    if (node.type === 'strong' || node.type === 'emphasis') {
+      const child = el(node.type === 'strong' ? 'strong' : 'em', 'markdown-' + node.type);
+      appendMarkdownInline(child, node.children || []);
+      parent.appendChild(child);
+      continue;
+    }
+    if (node.type === 'link') {
+      const link = el('a', 'markdown-link');
+      link.href = node.href || '#';
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      appendMarkdownInline(link, node.children || []);
+      parent.appendChild(link);
+    }
+  }
+}
+
+function appendMarkdownBlocks(parent, blocks) {
+  for (const block of blocks || []) {
+    if (!block || typeof block !== 'object') continue;
+    if (block.type === 'paragraph') {
+      const paragraph = el('div', 'markdown-paragraph');
+      appendMarkdownInline(paragraph, block.children || []);
+      parent.appendChild(paragraph);
+      continue;
+    }
+    if (block.type === 'heading') {
+      const depth = Math.max(1, Math.min(6, Number(block.depth || 1)));
+      const heading = el('div', 'markdown-heading markdown-heading-' + depth);
+      appendMarkdownInline(heading, block.children || []);
+      parent.appendChild(heading);
+      continue;
+    }
+    if (block.type === 'code') {
+      const wrap = el('div', 'markdown-code-block');
+      if (block.language) wrap.appendChild(el('div', 'markdown-code-language', block.language));
+      wrap.appendChild(el('pre', 'markdown-code', block.text || ''));
+      parent.appendChild(wrap);
+      continue;
+    }
+    if (block.type === 'list') {
+      const list = el(block.ordered ? 'ol' : 'ul', 'markdown-list');
+      for (const item of block.items || []) {
+        const row = el('li', 'markdown-list-item');
+        appendMarkdownInline(row, item.children || []);
+        list.appendChild(row);
+      }
+      parent.appendChild(list);
+      continue;
+    }
+    if (block.type === 'quote') {
+      const quote = el('div', 'markdown-quote');
+      appendMarkdownBlocks(quote, block.children || []);
+      parent.appendChild(quote);
+    }
+  }
+}
+
+// Markdown is a presentation projection only. The parser emits an AST and this
+// renderer mounts it exclusively through DOM text nodes, so model output cannot
+// become markup or script even when it contains HTML-looking text. Unsupported
+// Markdown remains visible literally instead of being interpreted unsafely.
+function appendTranscriptMarkdown(card, text) {
+  const container = el('div', 'transcript-text markdown-text');
+  if (!window.coderMarkdown || typeof window.coderMarkdown.parseMarkdown !== 'function') {
+    container.textContent = text;
+    card.appendChild(container);
+    return;
+  }
+  try {
+    appendMarkdownBlocks(container, window.coderMarkdown.parseMarkdown(text));
+  } catch (_) {
+    container.textContent = text;
+  }
+  card.appendChild(container);
+}
+
+function toolInputPreview(input) {
+  if (!input || typeof input !== 'object') return '';
+  const value = input.command || input.path || input.file_path || input.prompt || input.query || '';
+  if (typeof value !== 'string' || !value.trim()) return '';
+  const firstLine = value.trim().split('\n')[0];
+  return transcriptText(firstLine, 96);
+}
+
+function appendToolUseBlock(card, block) {
+  const details = el('details', 'transcript-tool transcript-collapsible');
+  const summary = el('summary', 'transcript-tool-title');
+  summary.appendChild(el('span', 'transcript-tool-kind', 'tool use'));
+  summary.appendChild(el('span', 'transcript-tool-name', block.tool_name || '(unnamed)'));
+  const preview = toolInputPreview(block.input);
+  if (preview) summary.appendChild(el('span', 'transcript-tool-preview', preview));
+  details.appendChild(summary);
+  const input = transcriptText(JSON.stringify(block.input === undefined ? null : block.input, null, 2), 3000);
+  details.appendChild(el('pre', 'transcript-json', input));
+  card.appendChild(details);
+}
+
+function appendToolResultBlock(card, block, toolNames) {
+  const details = el('details', 'transcript-tool-result transcript-collapsible' + (block.is_error ? ' error' : ''));
+  const summary = el('summary', 'transcript-tool-title');
+  summary.appendChild(el('span', 'transcript-tool-kind', block.is_error ? 'tool error' : 'tool result'));
+  const toolName = toolNames && block.tool_call_id ? toolNames.get(block.tool_call_id) : '';
+  if (toolName) summary.appendChild(el('span', 'transcript-tool-name', toolName));
+  if (block.tool_call_id) summary.appendChild(el('span', 'transcript-tool-preview', block.tool_call_id));
+  details.appendChild(summary);
+  const text = transcriptText(transcriptBlockText(block) || JSON.stringify(block.content || [], null, 2), 4000);
+  if (text.trim()) details.appendChild(el('pre', 'transcript-output', text));
+  // Errors and short results are decision-relevant at a glance. Long successful
+  // output starts collapsed so the conversation remains scannable, while the
+  // bounded content stays one click away and the durable entry remains canonical.
+  details.open = !!block.is_error || text.length < 360;
+  card.appendChild(details);
+}
+
+function renderTranscriptBlock(card, block, toolNames) {
   if (!block || typeof block !== 'object') return;
   if (block.type === 'text') {
     const text = transcriptText(block.text || '', 6000);
-    if (text.trim()) card.appendChild(el('div', 'transcript-text', text));
+    if (text.trim()) appendTranscriptMarkdown(card, text);
     return;
   }
   if (block.type === 'tool_use') {
-    const tool = el('div', 'transcript-tool');
-    tool.appendChild(el('div', 'transcript-tool-title', 'tool use: ' + (block.tool_name || '(unnamed)')));
-    const input = transcriptText(JSON.stringify(block.input === undefined ? null : block.input, null, 2), 3000);
-    tool.appendChild(el('pre', 'transcript-json', input));
-    card.appendChild(tool);
+    appendToolUseBlock(card, block);
     return;
   }
   if (block.type === 'tool_result') {
-    const result = el('div', 'transcript-tool-result' + (block.is_error ? ' error' : ''));
-    result.appendChild(el('div', 'transcript-tool-title', (block.is_error ? 'tool error' : 'tool result') + (block.tool_call_id ? ' · ' + block.tool_call_id : '')));
-    const text = transcriptText(transcriptBlockText(block) || JSON.stringify(block.content || [], null, 2), 4000);
-    if (text.trim()) result.appendChild(el('pre', 'transcript-output', text));
-    card.appendChild(result);
+    appendToolResultBlock(card, block, toolNames);
   }
 }
 
@@ -1074,6 +1233,39 @@ function queuedOperatorMessages() {
   return (detail.operator_messages || []).filter((message) => {
     return message.state === 'queued' || message.state === 'admitting' || message.state === 'admitted' || message.state === 'failed' || message.state === 'cancelled';
   });
+}
+
+// keyedOperatorPrompts maps durable user message entries back to the exact
+// operator text that produced them. coder admits revisions with a security
+// wrapper in the workflow transcript; that wrapper is important audit evidence
+// but is not what the operator wrote. Chat therefore uses the immutable
+// operator-message/<id> input receipt as the correlation boundary and renders
+// the operator-visible text while the wrapped durable entry remains available
+// through the entries API.
+function keyedOperatorPrompts(branch) {
+  const detail = state.selectedDetail || {};
+  const prompts = new Map();
+  for (const row of detail.operator_messages || []) {
+    if (row && row.id && typeof row.operator_prompt === 'string') prompts.set('operator-message/' + row.id, row.operator_prompt);
+  }
+  const byEntry = new Map();
+  for (let index = 0; index < branch.length; index++) {
+    const entry = branch[index];
+    const message = transcriptMessage(entry);
+    if (!message || message.role !== 'user') continue;
+    for (let scan = index + 1; scan < branch.length; scan++) {
+      // Execution entries may sit between the conversation message and its
+      // keyed input receipt, but another conversation message means this one
+      // was not produced by the operator-message admission path.
+      if (transcriptMessage(branch[scan])) break;
+      const data = branch[scan] && branch[scan].data;
+      if (branch[scan].type !== 'agent/input' || !data || typeof data.key !== 'string') continue;
+      const prompt = prompts.get(data.key);
+      if (prompt !== undefined) byEntry.set(entry.id, prompt);
+      break;
+    }
+  }
+  return byEntry;
 }
 
 async function cancelOperatorMessage(message) {
@@ -1096,6 +1288,27 @@ async function cancelOperatorMessage(message) {
 
 function appendQueuedOperatorMessages(box, inputKeys) {
   let rendered = 0;
+  const detail = state.selectedDetail || {};
+  // Remote provisioning stores its exact opening prompt in the durable
+  // provisioning spec because the target worker may not exist when intake is
+  // accepted. Once that worker publishes the first run, this is strictly a
+  // display projection: the stable coder-provision/<task> input key determines
+  // when the thread receipt takes over, and no cancellation control is shown
+  // here because admission has already happened by definition.
+  const openingProvision = detail.remote
+    ? (state.provisions || []).find((provision) => provision.task === detail.task_id && provision.state === 'completed' && provision.spec && provision.spec.prompt)
+    : null;
+  if (openingProvision && !(inputKeys && inputKeys.has('coder-provision/' + detail.task_id))) {
+    const card = el('div', 'transcript-message user queued');
+    card.appendChild(el('div', 'transcript-role', 'you · opening input'));
+    appendTranscriptMarkdown(card, transcriptText(openingProvision.spec.prompt, 6000));
+    const status = openingProvision.run_id
+      ? 'Admitted to durable run ' + openingProvision.run_id + '; the transcript appears when execution records it.'
+      : 'Remote provisioning completed before the run ID was visible; waiting for durable execution evidence.';
+    card.appendChild(el('div', 'muted small', status));
+    box.appendChild(card);
+    rendered++;
+  }
   for (const message of queuedOperatorMessages()) {
     const failed = message.state === 'failed';
     const cancelled = message.state === 'cancelled';
@@ -1110,7 +1323,7 @@ function appendQueuedOperatorMessages(box, inputKeys) {
     const card = el('div', 'transcript-message user queued' + (failed ? ' failed' : '') + (cancelled ? ' cancelled' : ''));
     const label = failed ? 'you · not admitted' : (cancelled ? 'you · cancelled' : (message.state === 'admitted' ? 'you · admitted' : (message.state === 'admitting' ? 'you · admitting' : 'you · queued')));
     card.appendChild(el('div', 'transcript-role', label));
-    card.appendChild(el('div', 'transcript-text', transcriptText(operatorText, 6000)));
+    appendTranscriptMarkdown(card, transcriptText(operatorText, 6000));
     let status = failed
       ? 'Admission failed: ' + (message.error || 'unknown error')
       : (cancelled
@@ -1190,16 +1403,41 @@ function renderTranscript(record) {
   }
   let rendered = 0;
   const inputKeys = new Set();
+  // Tool use and tool result are separate model-wire messages in the durable
+  // log. Build the correlation index across the visible branch before rendering
+  // so a result can show the operator-meaningful tool name instead of only an
+  // opaque provider call id.
+  const transcriptToolNames = new Map();
+  for (const entry of active.branch) {
+    const message = transcriptMessage(entry);
+    for (const block of (message && Array.isArray(message.content) ? message.content : [])) {
+      if (block && block.type === 'tool_use' && block.tool_call_id && block.tool_name) transcriptToolNames.set(block.tool_call_id, block.tool_name);
+    }
+  }
+  const operatorPromptByEntry = keyedOperatorPrompts(active.branch);
   for (const entry of active.branch) {
     if (entry.type === 'agent/input' && entry.data && typeof entry.data.key === 'string') inputKeys.add(entry.data.key);
     const message = transcriptMessage(entry);
     if (!message) continue;
-    const card = el('div', 'transcript-message ' + (message.role || 'unknown'));
-    const visibleRole = message.role === 'user' ? 'you' : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown'));
+    const contentBlocks = Array.isArray(message.content) ? message.content : [];
+    const toolResultOnly = contentBlocks.length > 0 && contentBlocks.every((block) => block && block.type === 'tool_result');
+    // threads3 uses the model-wire user role for tool-result messages. That is
+    // the correct serialization boundary, but presenting it as "you" in chat
+    // falsely attributes command output to the operator. The console projection
+    // therefore labels a pure tool-result message as tool output while keeping
+    // mixed content attached to its original author.
+    const displayRole = toolResultOnly ? 'tool' : (message.role || 'unknown');
+    const card = el('div', 'transcript-message ' + displayRole);
+    const visibleRole = toolResultOnly ? 'tool' : (message.role === 'user' ? 'you' : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown')));
     const title = el('div', 'transcript-role', visibleRole);
     if (entry.type === 'injected' && entry.data && entry.data.source) title.textContent += ' · injected by ' + entry.data.source;
     card.appendChild(title);
-    for (const block of message.content || []) renderTranscriptBlock(card, block);
+    const operatorText = operatorPromptByEntry.get(entry.id);
+    if (operatorText !== undefined && message.role === 'user') {
+      appendTranscriptMarkdown(card, transcriptText(operatorText, 6000));
+    } else {
+      for (const block of message.content || []) renderTranscriptBlock(card, block, transcriptToolNames);
+    }
     if (card.childNodes.length > 1) {
       box.appendChild(card);
       rendered++;
@@ -2433,6 +2671,7 @@ async function submitRevision(event) {
     // issue feedback from gaining operator authority merely because it was
     // submitted from the console.
     $('revisionPrompt').value = '';
+    $('revisionPrompt').dispatchEvent(new Event('input'));
     setMessage(out.run_id ? 'message admitted in durable run ' + out.run_id : 'message stored durably; waiting for the next turn boundary', false);
     await refreshDetail(false);
   } catch (err) {
@@ -2528,9 +2767,12 @@ function setDetailTab(tab) {
     const active = button.dataset.detailTab === normalized;
     button.classList.toggle('active', active);
     button.setAttribute('aria-selected', active ? 'true' : 'false');
+    button.tabIndex = active ? 0 : -1;
   });
   document.querySelectorAll('[data-detail-panel]').forEach((panel) => {
-    panel.classList.toggle('hidden', panel.dataset.detailPanel !== normalized);
+    const active = panel.dataset.detailPanel === normalized;
+    panel.classList.toggle('hidden', !active);
+    panel.hidden = !active;
   });
 }
 
@@ -2538,11 +2780,35 @@ function installSplitter() {
   const splitter = $('taskSplitter');
   const grid = $('tasksWorkspace');
   if (!splitter || !grid) return;
+  const minWidth = 270;
+  const maxWidth = 620;
+  const defaultWidth = 360;
+  const applyWidth = (width, persist) => {
+    const bounded = Math.max(minWidth, Math.min(maxWidth, Math.round(width)));
+    grid.style.setProperty('--tasks-pane-width', bounded + 'px');
+    splitter.setAttribute('aria-valuenow', String(bounded));
+    if (persist) localStorage.setItem('coder-console-tasks-pane-width', String(bounded));
+  };
+  const currentWidth = () => {
+    const width = parseFloat(getComputedStyle(grid).getPropertyValue('--tasks-pane-width'));
+    return Number.isFinite(width) ? width : defaultWidth;
+  };
   const saved = Number(localStorage.getItem('coder-console-tasks-pane-width') || 0);
-  if (saved >= 270 && saved <= 620) grid.style.setProperty('--tasks-pane-width', saved + 'px');
+  applyWidth(saved >= minWidth && saved <= maxWidth ? saved : defaultWidth, false);
   splitter.addEventListener('dblclick', () => {
-    grid.style.setProperty('--tasks-pane-width', '360px');
+    applyWidth(defaultWidth, false);
     localStorage.removeItem('coder-console-tasks-pane-width');
+  });
+  splitter.addEventListener('keydown', (event) => {
+    const step = event.shiftKey ? 48 : 16;
+    let next = 0;
+    if (event.key === 'ArrowLeft') next = currentWidth() - step;
+    else if (event.key === 'ArrowRight') next = currentWidth() + step;
+    else if (event.key === 'Home') next = minWidth;
+    else if (event.key === 'End') next = maxWidth;
+    else return;
+    event.preventDefault();
+    applyWidth(next, true);
   });
   splitter.addEventListener('pointerdown', (event) => {
     event.preventDefault();
@@ -2551,8 +2817,7 @@ function installSplitter() {
     splitter.setPointerCapture(event.pointerId);
     const move = (moveEvent) => {
       const rect = grid.getBoundingClientRect();
-      const width = Math.max(270, Math.min(620, moveEvent.clientX - rect.left));
-      grid.style.setProperty('--tasks-pane-width', width + 'px');
+      applyWidth(moveEvent.clientX - rect.left, false);
     };
     const finish = () => {
       splitter.classList.remove('dragging');
@@ -2560,8 +2825,7 @@ function installSplitter() {
       splitter.removeEventListener('pointermove', move);
       splitter.removeEventListener('pointerup', finish);
       splitter.removeEventListener('pointercancel', finish);
-      const width = parseFloat(getComputedStyle(grid).getPropertyValue('--tasks-pane-width'));
-      if (width >= 270 && width <= 620) localStorage.setItem('coder-console-tasks-pane-width', String(Math.round(width)));
+      applyWidth(currentWidth(), true);
     };
     splitter.addEventListener('pointermove', move);
     splitter.addEventListener('pointerup', finish);
@@ -2615,7 +2879,26 @@ function install() {
   });
   document.querySelectorAll('[data-detail-tab]').forEach((button) => {
     button.addEventListener('click', () => setDetailTab(button.dataset.detailTab));
+    button.addEventListener('keydown', (event) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const tabs = Array.from(document.querySelectorAll('[data-detail-tab]'));
+      const current = tabs.indexOf(button);
+      let next = current;
+      if (event.key === 'ArrowRight') next = (current + 1) % tabs.length;
+      if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length;
+      if (event.key === 'Home') next = 0;
+      if (event.key === 'End') next = tabs.length - 1;
+      setDetailTab(tabs[next].dataset.detailTab);
+      tabs[next].focus();
+    });
   });
+  const autosizeComposer = () => {
+    const textarea = $('revisionPrompt');
+    textarea.style.height = 'auto';
+    textarea.style.height = Math.min(Math.max(textarea.scrollHeight, 64), 180) + 'px';
+  };
+  $('revisionPrompt').addEventListener('input', autosizeComposer);
   $('revisionPrompt').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();

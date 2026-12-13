@@ -10,7 +10,7 @@
   --text: #c9d1d9;
   --text-strong: #f0f3f6;
   --muted: #8b949e;
-  --faint: #5f6873;
+  --faint: #75818d;
   --accent: #5b8def;
   --accent-soft: rgba(91, 141, 239, .13);
   --success: #4cc38a;
@@ -32,12 +32,12 @@
   --border-strong: #c2cad4;
   --text: #374151;
   --text-strong: #111827;
-  --muted: #687386;
-  --faint: #8c96a5;
+  --muted: #5f6b7d;
+  --faint: #667284;
   --accent: #3563d9;
   --accent-soft: rgba(53, 99, 217, .09);
-  --success: #16835b;
-  --warning: #a56d12;
+  --success: #11744f;
+  --warning: #8d5d0e;
   --danger: #c83f38;
 }
 
@@ -97,6 +97,10 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 input:focus, textarea:focus, select:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
+}
+button:focus-visible, a:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 label { display: grid; gap: 5px; color: var(--muted); font-size: 11px; font-weight: 570; }
 a { color: inherit; text-decoration: none; }
@@ -253,7 +257,7 @@ h3 { color: var(--text-strong); font-size: 12px; font-weight: 620; margin: 16px 
   background: transparent;
   border-right: 1px solid var(--border);
 }
-.splitter:hover, .splitter.dragging { background: var(--accent-soft); border-right-color: var(--accent); }
+.splitter:hover, .splitter.dragging, .splitter:focus-visible { background: var(--accent-soft); border-right-color: var(--accent); }
 body.dragging-splitter { user-select: none; cursor: col-resize; }
 
 .pane {
@@ -458,6 +462,10 @@ td button { margin: 0 3px 3px 0; }
   min-height: 0;
   min-width: 0;
 }
+/* The hidden attribute is part of the tab contract, not merely a reflection
+   of the .hidden class. Keep it authoritative even if a panel class otherwise
+   supplies display:flex during future layout edits. */
+.detail-panel[hidden] { display: none !important; }
 .chat-panel {
   display: flex;
   flex-direction: column;
@@ -733,6 +741,7 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 }
 .transcript-message {
   display: grid;
+  max-width: 840px;
   gap: 5px;
   padding: 8px;
   border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
@@ -762,6 +771,7 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 }
 .transcript-message.user { border-left: 2px solid var(--accent); }
 .transcript-message.assistant { border-left: 2px solid var(--success); }
+.transcript-message.tool { border-left: 2px solid var(--border-strong); }
 .transcript-role {
   color: var(--faint);
   font-size: 10px;
@@ -771,18 +781,130 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 }
 .transcript-text {
   color: var(--text);
-  font-size: 11.5px;
-  line-height: 1.55;
+  font-size: 12.2px;
+  line-height: 1.58;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.markdown-text {
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+.markdown-paragraph { margin: 0 0 7px; }
+.markdown-paragraph:last-child, .markdown-list:last-child, .markdown-code-block:last-child { margin-bottom: 0; }
+.markdown-heading {
+  margin: 9px 0 5px;
+  color: var(--text-strong);
+  font-weight: 700;
+  line-height: 1.3;
+}
+.markdown-heading:first-child { margin-top: 0; }
+.markdown-heading-1 { font-size: 15px; }
+.markdown-heading-2 { font-size: 13.5px; }
+.markdown-heading-3, .markdown-heading-4, .markdown-heading-5, .markdown-heading-6 { font-size: 12px; }
+.markdown-list {
+  margin: 0 0 7px 19px;
+  padding: 0;
+  display: grid;
+  gap: 3px;
+}
+.markdown-list-item { padding-left: 2px; }
+.markdown-quote {
+  margin: 0 0 7px;
+  padding: 3px 0 3px 9px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--muted);
+}
+.markdown-inline-code {
+  padding: 1px 4px;
+  border: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+  border-radius: 4px;
+  background: var(--bg);
+  font-family: var(--mono);
+  font-size: .92em;
+}
+.markdown-code-block {
+  margin: 0 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg);
+}
+.markdown-code-language {
+  padding: 4px 7px;
+  border-bottom: 1px solid var(--border);
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: .05em;
+  text-transform: uppercase;
+}
+.markdown-code {
+  max-height: 280px;
+  margin: 0;
+  padding: 8px;
+  overflow: auto;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  white-space: pre;
+}
+.markdown-link { color: var(--accent); text-decoration: none; }
+.markdown-link:hover { text-decoration: underline; }
+.transcript-collapsible {
+  padding: 0;
+  overflow: hidden;
+}
+.transcript-collapsible summary {
+  min-height: 27px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 7px;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+.transcript-collapsible summary::-webkit-details-marker { display: none; }
+.transcript-collapsible summary::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid var(--faint);
+  border-bottom: 1.5px solid var(--faint);
+  transform: rotate(-45deg);
+  transition: transform .12s ease;
+}
+.transcript-collapsible[open] summary::before { transform: rotate(45deg); }
+.transcript-collapsible summary:hover { background: color-mix(in srgb, var(--panel) 64%, transparent); }
+.transcript-collapsible .transcript-json, .transcript-collapsible .transcript-output {
+  margin: 0 7px 7px 22px;
+}
+.transcript-tool-kind {
+  color: var(--faint);
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+.transcript-tool-name { color: var(--text-strong); font-weight: 700; }
+.transcript-tool-preview {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  color: var(--muted);
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .transcript-tool, .transcript-tool-result {
   margin-top: 4px;
-  padding: 6px;
   border: 1px solid var(--border);
   border-radius: 5px;
   background: color-mix(in srgb, var(--panel-muted) 62%, transparent);
 }
+.transcript-collapsible[open] summary { border-bottom: 1px solid color-mix(in srgb, var(--border) 72%, transparent); }
 .transcript-tool-result.error { border-color: color-mix(in srgb, var(--danger) 42%, var(--border)); }
 .transcript-tool-title {
   color: var(--muted);
@@ -969,6 +1091,15 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 ::-webkit-scrollbar-thumb { background: var(--border-strong); border: 3px solid transparent; border-radius: 999px; background-clip: padding-box; }
 ::-webkit-scrollbar-track { background: transparent; }
 
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    transition-duration: .01ms !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
 @media (max-width: 1060px) {
   .sidebar { width: 62px; flex-basis: 62px; padding-inline: 7px; }
   .brand-copy, .nav-link span, .sidebar-footer span:last-child { display: none; }
@@ -983,8 +1114,42 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   .main-shell { min-height: 100vh; }
   .workspace-grid { grid-template-columns: 1fr; height: auto; }
   .splitter { display: none; }
-  .tasks-card { min-height: 430px; border-right: 0; border-bottom: 1px solid var(--border); }
-  .detail-card { min-height: 600px; }
+
+  /* Mobile chat is page-scrolled rather than split into two fixed-height
+     panes. Natural heights keep a short task list compact, while long lists
+     still get their own bounded scroll region instead of pushing the
+     conversation far below the fold. */
+  .tasks-card { min-height: 0; border-right: 0; border-bottom: 1px solid var(--border); }
+  .tasks-card .task-list { flex: 0 0 auto; max-height: 310px; }
+  .detail-card, .detail-content, .detail-panel, .chat-panel, .scroll-panel { overflow: visible; }
+  .detail-card, .detail-content, .detail-panel { min-height: 0; }
+  .detail-panel { flex: 0 0 auto; }
+  .meta-section { max-height: none; }
+  .chat-scroll {
+    flex: 0 0 auto;
+    overflow: visible;
+    min-height: 180px;
+  }
+
+  /* Keep the primary chat action available while the transcript uses normal
+     document scrolling. The fixed composer is inside the hidden chat panel,
+     so it cannot leak into Runs/Artifacts/Operations or the other top-level
+     views; the bottom padding preserves room for the final message. */
+  .chat-panel { padding-bottom: 132px; }
+  .chat-composer {
+    position: fixed;
+    left: 62px;
+    right: 0;
+    bottom: 0;
+    z-index: 30;
+    border-top-color: var(--border-strong);
+    background: var(--panel);
+    box-shadow: 0 -12px 32px color-mix(in srgb, var(--bg) 72%, transparent);
+  }
+  /* Transient feedback must not cover the primary send action while the
+     composer is pinned on narrow screens. */
+  .toast { bottom: 148px; }
+
   .view:not(#view-tasks) { padding: 10px; }
   .form-grid, #detailMeta { grid-template-columns: 1fr; }
   .span-two { grid-column: auto; }
