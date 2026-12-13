@@ -496,6 +496,15 @@ func TestAnalyzeTestEvidenceRequiresSuccessfulTestCommand(t *testing.T) {
 			finalText: "Pytest did not pass: one test failed.",
 		},
 		{
+			name:      "singular passing test fixture is not a success claim",
+			finalText: "| End-to-end report diff (baseline vs workspace, trivial passing test) | baseline: errors=0; workspace: errors=0 |",
+		},
+		{
+			name:      "plural passing tests remains a success claim",
+			finalText: "Passing tests: pytest focused suite.",
+			falseWant: 1,
+		},
+		{
 			name:      "unrelated caution does not hide affirmative claim",
 			finalText: "Focused tests passed; the full suite was not run.",
 			falseWant: 1,
