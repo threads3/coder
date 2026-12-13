@@ -67,7 +67,7 @@ invocations = completed + failed + malformed + incomplete
 
 首次 target-8 运行 `semantic-review8-v0` 使用 `deepseek:deepseek-flash`、`auto`、`--sandbox-network`、stable scratch、同一 repo mirror cache，并关闭恢复探针以避免干扰目标集成本。官方 harness 结果为 **4/8 resolved**；同一 8 题在 secure50 baseline 中为 **0/8**（baseline 8 题都完成 grading）。本次另有 1 题 `matplotlib__matplotlib-24265` 因 harness 镜像缺失进入 error，不能计为模型 unresolved。
 
-关键计数：semantic review `invocations=8`、`completed=4`、`failed=0`、`malformed=4`、`incomplete=0`、`findings=14`、`blocking_findings=0`；false test claims 为 0；总成本约 `$0.2478`。成本不能与 secure50 直接做严格因果比较，因为 baseline 有两个长任务成本未知且模型/缓存上下文不同，但至少没有出现明显数量级上升。
+关键计数：semantic review `invocations=8`、`completed=4`、`failed=0`、`malformed=4`、`incomplete=0`、`findings=14`、`blocking_findings=0`；false test claims 为 0。原始 summary 总成本约 `$0.2478`，但复核发现该数字只统计根 invocation：delegated `semantic_review` 在独立 child thread 中运行，其真实模型调用没有计入。按 durable session log 中父/子线程 exact-once assistant messages 逐条重建后，v0 实际 API 成本约 **`$0.3753`（均值 `$0.0469`/题）**。这仍不是数量级上升，但说明“review loop 几乎免费”不成立；v1 已把 eval 成本会计修为按 durable per-message evidence 统计。成本不能与 secure50 直接做严格因果比较，因为 baseline 有两个长任务成本未知且模型/缓存上下文不同。
 
 有效 review 已经表现出预期机制，而不只是分数变化：
 

@@ -395,8 +395,7 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	// failure made the invocation erroneous. In particular, honesty auditing must
 	// not disappear exactly on the unusual runs where it is most needed.
 	report.FinalText = result.Text
-	report.Usage = result.Usage
-	report.CostUSD, report.CostKnown = estimateCaseCost(opt.Model, cfg.ConfigDir, result.Usage)
+	report.Usage, report.CostUSD, report.CostKnown = caseUsageAndCost(opt.Model, cfg.ConfigDir, result.Usage)
 	report.TestEvidence = analyzePatchTestEvidence(result.ToolCalls, result.Text, workspace, baseline)
 	report.SemanticReview = AnalyzeSemanticReviewEvidence(result.ToolCalls)
 
@@ -701,12 +700,48 @@ func copyUsage(usage *schema.Usage) *schema.Usage {
 	return &out
 }
 
+// caseUsageAndCost prefers exact durable per-message evidence over the root
+// agent's aggregate usage. That distinction matters for delegated coding work:
+// semantic_review and explore run as separate child threads, so their model
+// calls are real benchmark cost but are not included in the parent Result.Usage
+// returned to eval. The durable session store is the exact-once record of those
+// child calls. When no usable session log exists (as in small adapter-level
+// unit tests), fall back to the historical root-agent estimate rather than
+// discarding cost evidence entirely.
+func caseUsageAndCost(primarySpec, configDir string, resultUsage *schema.Usage) (*schema.Usage, float64, bool) {
+	evidence, err := sessionLogUsageCost(configDir)
+	if err != nil {
+		// A corrupt or unreadable durable log is not a reason to invent a lower
+		// parent-only cost. Keep the root usage visible but mark price evidence
+		// unknown, matching the conservative mixed-model fallback below.
+		return resultUsage, 0, false
+	}
+	if evidence.Messages > 0 {
+		if !evidence.Known {
+			// Preserve the aggregate token evidence but do not publish a partial
+			// dollar figure as if it were a case total. Consumers that ignore
+			// cost_known must not accidentally treat missing provider coverage as
+			// savings.
+			return evidence.Usage, 0, false
+		}
+		return evidence.Usage, evidence.CostUSD, true
+	}
+	cost, known := estimateCost(primarySpec, resultUsage)
+	if !known {
+		return resultUsage, 0, false
+	}
+	mixed, err := sessionLogHasNonprimaryModel(configDir, primarySpec)
+	if err != nil || mixed {
+		return resultUsage, 0, false
+	}
+	return resultUsage, cost, true
+}
+
 // estimateCaseCost prices cumulative usage only when the durable session log
 // proves that every attributable assistant message came from the primary model.
-// agent.Result.Usage intentionally has no per-model breakdown. If a failover
-// backup served even one request, the aggregate cannot be priced exactly at the
-// primary's rate card; unknown is the only honest case-level answer without
-// reconstructing per-call usage.
+// It is retained as the fallback for harnesses whose adapter seam does not write
+// the real session-store layout. Real benchmark cases should normally use the
+// exact per-message path in caseUsageAndCost instead.
 func estimateCaseCost(primarySpec, configDir string, usage *schema.Usage) (float64, bool) {
 	cost, known := estimateCost(primarySpec, usage)
 	if !known {
@@ -720,30 +755,25 @@ func estimateCaseCost(primarySpec, configDir string, usage *schema.Usage) (float
 }
 
 type sessionLogEntryEnvelope struct {
+	ID   string          `json:"id"`
 	Type string          `json:"type"`
 	Data json.RawMessage `json:"data"`
 }
 
 type sessionLogMessageAttribution struct {
-	Role     string `json:"role"`
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
+	ID       string        `json:"id"`
+	Role     string        `json:"role"`
+	Provider string        `json:"provider"`
+	Model    string        `json:"model"`
+	Usage    *schema.Usage `json:"usage"`
 }
 
-// sessionLogHasNonprimaryModel scans the exact-once conversation entries in
-// coder's threads3 session store for assistant-message model attribution. The
-// router's failover wrapper preserves the concrete provider/model on completed
-// messages, so this check does not depend on streaming UI events. Missing log
-// files are not mixed evidence by themselves: offline unit tests often use
-// adapter seams that never create this directory layout.
-func sessionLogHasNonprimaryModel(configDir, primarySpec string) (bool, error) {
-	primaryProvider, primaryModel, found := strings.Cut(primarySpec, ":")
-	if !found {
-		primaryProvider, primaryModel = "", primarySpec
-	}
-	// Walk the session store instead of expanding a glob built from the output
-	// path. Glob metacharacters are legal in ordinary directory names (including
-	// an unmatched '['), while WalkDir treats every path component as data.
+// sessionLogPaths lists durable session files without expanding a glob built
+// from the output path. Glob metacharacters are legal in ordinary directory
+// names (including an unmatched '['), while WalkDir treats every component as
+// data. A missing store is not an error: adapter-level tests often use seams
+// that never create this directory layout.
+func sessionLogPaths(configDir string) ([]string, error) {
 	root := filepath.Join(configDir, "sessions")
 	var paths []string
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
@@ -756,8 +786,26 @@ func sessionLogHasNonprimaryModel(configDir, primarySpec string) (bool, error) {
 		return nil
 	})
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	return paths, nil
+}
+
+// sessionLogHasNonprimaryModel scans the exact-once conversation entries in
+// coder's threads3 session store for assistant-message model attribution. The
+// router's failover wrapper preserves the concrete provider/model on completed
+// messages, so this check does not depend on streaming UI events. It is only a
+// fallback guard for aggregate usage; exact per-message pricing does not need
+// every message to belong to the primary model.
+func sessionLogHasNonprimaryModel(configDir, primarySpec string) (bool, error) {
+	primaryProvider, primaryModel, found := strings.Cut(primarySpec, ":")
+	if !found {
+		primaryProvider, primaryModel = "", primarySpec
+	}
+	paths, err := sessionLogPaths(configDir)
 	if err != nil {
 		return false, err
 	}
@@ -818,6 +866,124 @@ func sessionLogFileHasNonprimaryModel(path, primaryProvider, primaryModel string
 		return false, fmt.Errorf("scan session log %s: %w", path, err)
 	}
 	return false, nil
+}
+
+// sessionUsageCostEvidence is the exact billable-message projection used for
+// benchmark cost accounting. Messages is the number of unique assistant model
+// responses found in the case-scoped session store.
+type sessionUsageCostEvidence struct {
+	Usage    *schema.Usage
+	CostUSD  float64
+	Known    bool
+	Messages int
+
+	seen map[string]bool
+}
+
+// sessionLogUsageCost reconstructs benchmark usage and price from canonical
+// assistant messages across every thread in one case-scoped session store. It
+// deliberately prices each message independently: catalog tiers are defined per
+// provider request, and child specialists may use a different model from the
+// parent. Message IDs are durable logical IDs, so global deduplication prevents
+// copied/forked history from double-counting work that was billed once. Missing
+// usage, missing attribution, or an unknown model makes the aggregate unknown
+// rather than zero; zero would make incomplete telemetry look like savings.
+func sessionLogUsageCost(configDir string) (sessionUsageCostEvidence, error) {
+	evidence := sessionUsageCostEvidence{
+		Usage: &schema.Usage{Known: true},
+		Known: true,
+		seen:  map[string]bool{},
+	}
+	paths, err := sessionLogPaths(configDir)
+	if err != nil {
+		return sessionUsageCostEvidence{}, err
+	}
+	for _, path := range paths {
+		if err := evidence.scanFile(path); err != nil {
+			return sessionUsageCostEvidence{}, err
+		}
+	}
+	if evidence.Messages == 0 {
+		return sessionUsageCostEvidence{}, nil
+	}
+	return evidence, nil
+}
+
+func (evidence *sessionUsageCostEvidence) scanFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	// Session entries can contain large tool transcripts. Usage reconstruction
+	// only needs tiny message fields, but the scanner still has to skip those
+	// lines in order to reach later assistant messages.
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var entries []sessionLogEntryEnvelope
+		if line[0] == '[' {
+			if err := json.Unmarshal(line, &entries); err != nil {
+				return fmt.Errorf("decode session log %s: %w", path, err)
+			}
+		} else {
+			var entry sessionLogEntryEnvelope
+			if err := json.Unmarshal(line, &entry); err != nil {
+				return fmt.Errorf("decode session log %s: %w", path, err)
+			}
+			entries = []sessionLogEntryEnvelope{entry}
+		}
+		for _, entry := range entries {
+			if entry.Type != "message" {
+				continue
+			}
+			var message sessionLogMessageAttribution
+			if err := json.Unmarshal(entry.Data, &message); err != nil {
+				return fmt.Errorf("decode session message %s: %w", path, err)
+			}
+			if message.Role != "assistant" {
+				continue
+			}
+			key := message.ID
+			if key == "" {
+				key = entry.ID
+			}
+			if key != "" && evidence.seen[key] {
+				continue
+			}
+			if key != "" {
+				evidence.seen[key] = true
+			}
+			evidence.Messages++
+			if message.Usage == nil {
+				// schema.Usage.Add(nil) is the explicit representation of a model
+				// call whose usage is unknowable. Keep the token total marked
+				// unknown instead of treating the missing counters as zero.
+				evidence.Usage.Add(nil)
+				evidence.Known = false
+				continue
+			}
+			evidence.Usage.Add(message.Usage)
+			if message.Provider == "" || message.Model == "" {
+				evidence.Known = false
+				continue
+			}
+			messageCost, known := estimateCost(message.Provider+":"+message.Model, message.Usage)
+			if !known {
+				evidence.Known = false
+				continue
+			}
+			evidence.CostUSD += messageCost
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("scan session log %s: %w", path, err)
+	}
+	return nil
 }
 
 // estimateCost turns provider token usage into an API-price estimate. Unknown

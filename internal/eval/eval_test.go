@@ -680,6 +680,96 @@ func TestShellEvidenceRunsInBaselineAttributesFinalTestDirectory(t *testing.T) {
 	}
 }
 
+func writeAssistantUsageLog(t *testing.T, configDir, thread string, messages ...map[string]any) {
+	t.Helper()
+	logDir := filepath.Join(configDir, "sessions", "workspace-test", thread)
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entries := make([]map[string]any, 0, len(messages))
+	for i, message := range messages {
+		entries = append(entries, map[string]any{
+			"id":   fmt.Sprintf("entry-%s-%d", thread, i),
+			"type": "message",
+			"data": message,
+		})
+	}
+	line, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "session.v2.jsonl"), append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assistantUsageMessage(id, provider, model string, input, output, cacheRead int64) map[string]any {
+	return map[string]any{
+		"id":       id,
+		"role":     "assistant",
+		"provider": provider,
+		"model":    model,
+		"usage": map[string]any{
+			"input_tokens":      input,
+			"output_tokens":     output,
+			"cache_read_tokens": cacheRead,
+			"known":             true,
+		},
+	}
+}
+
+func TestCaseUsageAndCostIncludesDelegatedChildThreadUsage(t *testing.T) {
+	dir := t.TempDir()
+	writeAssistantUsageLog(t, dir, "thread-parent",
+		assistantUsageMessage("parent-call", "deepseek", "deepseek-flash", 1000, 500, 0))
+	writeAssistantUsageLog(t, dir, "thread-parent-task-review",
+		assistantUsageMessage("review-call", "deepseek", "deepseek-flash", 2000, 1000, 10000))
+	// Fork-like inspection copies can carry the same durable logical message
+	// into another thread file. The API call happened once, so exact accounting
+	// deduplicates by message ID rather than by file path.
+	writeAssistantUsageLog(t, dir, "thread-parent-task-review-copy",
+		assistantUsageMessage("review-call", "deepseek", "deepseek-flash", 2000, 1000, 10000))
+
+	// The fallback root aggregate deliberately contains only the parent call.
+	// Exact durable evidence must add the semantic-review child rather than
+	// making delegated review look free.
+	fallback := &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true}
+	usage, cost, known := caseUsageAndCost("deepseek:deepseek-flash", dir, fallback)
+	if !known {
+		t.Fatal("complete parent+child session cost is unknown")
+	}
+	if usage == nil || usage.InputTokens != 3000 || usage.OutputTokens != 1500 || usage.CacheReadTokens != 10000 || !usage.Known {
+		t.Fatalf("aggregated usage %+v", usage)
+	}
+	parentCost, parentKnown := estimateCost("deepseek:deepseek-flash", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
+	childCost, childKnown := estimateCost("deepseek:deepseek-flash", &schema.Usage{InputTokens: 2000, OutputTokens: 1000, CacheReadTokens: 10000, Known: true})
+	if !parentKnown || !childKnown {
+		t.Fatal("test fixture model unexpectedly has unknown catalog cost")
+	}
+	if math.Abs(cost-(parentCost+childCost)) > 1e-12 {
+		t.Fatalf("cost %.12f, want parent+child %.12f", cost, parentCost+childCost)
+	}
+	if math.Abs(cost-parentCost) < 1e-12 {
+		t.Fatal("delegated child usage was not included in case cost")
+	}
+}
+
+func TestCaseUsageAndCostMarksIncompleteDurableUsageUnknown(t *testing.T) {
+	dir := t.TempDir()
+	writeAssistantUsageLog(t, dir, "thread-parent",
+		assistantUsageMessage("priced-call", "deepseek", "deepseek-flash", 1000, 500, 0),
+		map[string]any{"id": "unreported-call", "role": "assistant", "provider": "deepseek", "model": "deepseek-flash"})
+
+	fallback := &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true}
+	usage, cost, known := caseUsageAndCost("deepseek:deepseek-flash", dir, fallback)
+	if known || cost != 0 {
+		t.Fatalf("incomplete usage cost=%v known=%v", cost, known)
+	}
+	if usage == nil || usage.Known || usage.InputTokens != 1000 || usage.OutputTokens != 500 {
+		t.Fatalf("partial usage evidence %+v", usage)
+	}
+}
+
 func TestEstimateCaseCostRejectsMixedModelAttribution(t *testing.T) {
 	writeSessionLog := func(provider, model string) string {
 		dir := t.TempDir()
