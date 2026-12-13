@@ -771,6 +771,14 @@ function mergeTranscriptEntries(record, batch, replace, from) {
     if (entry && Number.isInteger(entry.seq) && entry.seq >= 0) valid.push(entry);
   }
   if (valid.length) {
+    if (!record.headInputKeys) record.headInputKeys = new Set();
+    // Receipt keys are immutable thread facts and must survive bounded-cache
+    // eviction. The visible branch can drop old ancestors while a queued or
+    // terminal projection still needs to know that its exact input was once
+    // accepted.
+    for (const entry of valid) {
+      if (entry.type === 'agent/input' && entry.data && typeof entry.data.key === 'string') record.headInputKeys.add(entry.data.key);
+    }
     const bySeq = new Map();
     for (const entry of entries) bySeq.set(entry.seq, entry);
     for (const entry of valid) bySeq.set(entry.seq, entry);

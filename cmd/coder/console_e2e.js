@@ -800,6 +800,13 @@ async function main() {
       }
     })()`);
     assert.deepEqual(cancelledRemoteProjection, { queuedCards: 0, promptVisible: false, terminalNote: true, receiptNote: false, unknownNote: true }, 'cancelled remote opening input must use durable receipt evidence');
+    const receiptSurvivesEviction = await cdp.evaluate(`(() => {
+      const record = { items: [], nextFrom: 0, truncated: false, headInputKeys: new Set() };
+      mergeTranscriptEntries(record, [{ id: 'input-entry', seq: 0, type: 'agent/input', data: { key: 'coder-provision/remote-fixture' } }], true, 0);
+      record.items = [];
+      return record.headInputKeys.has('coder-provision/remote-fixture');
+    })()`);
+    assert.equal(receiptSurvivesEviction, true, 'keyed input receipts must survive bounded transcript cache eviction');
     const liveShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-live-tool-transcript.png'), Buffer.from(liveShot.data, 'base64'));
     log('real worker tool transcript validated');
