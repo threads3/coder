@@ -83,9 +83,32 @@ invocations = completed + failed + malformed + incomplete
 
 正确根修在 threads3：把 response schema 作为 declarative sub-agent 注册时的 host-owned contract，由框架注入 child prompt、覆盖较弱的父输入、校验并用现有 correction retry 修复 malformed child answer，而不是让父模型在 tool arguments 中复制大段嵌套 schema。coder 侧只保留小型机器契约注册和 prompt 语义强化。这个改动还改变了 malformed 指标的解释：若 v1 completed 上升，它说明父 agent 最终收到可用结构化报告，不代表 reviewer 首次回答天然遵守 schema；首次回答质量需要通过 child transcript 另行分析。
 
-### v0 证据边界
+### v1 结果（host-enforced response schema）
 
-target-8 是刻意选择的 8 个旧 unresolved case，不是固定 50 题对照；4/8 不能外推为整体解决率。工作区 clone 来自完整 mirror，虽然 issue prompt 明确禁止寻找 oracle patch、hidden test 或 benchmark 答案，仓库对象里仍可能存在未来修复 refs；v0 transcript 中也出现过“upstream implementation/released version”类推理。当前证据只能说明 review loop 有强信号，不能排除部分修复受益于不完整的信息隔离。fixed-50 之前应保持同一约束并记录该限制；若要进一步严格隔离，需要另设只含 baseline 可见历史的镜像/对象裁剪机制，不能在实验中途静默改变。
+第二轮 target-8 运行 `semantic-review8-hostschema-v1` 使用已合并的 threads3 host-owned response schema：父 agent 不再复制嵌套 schema，`semantic_review` child prompt 由框架注入契约，父 agent 只收到校验后的 canonical JSON。其余模型、网络、镜像缓存、预算和恢复探针设置与 v0 保持一致。官方 harness 结果为 **3/8 resolved、0 error**：`django__django-11848`、`django__django-14411`、`matplotlib__matplotlib-24265` resolved。同一 8 题 baseline 为 0/8；v0 为 4/8 外加 1 个镜像 error。由于两轮都是单次随机模型运行，且下述 oracle 污染不均，不能把 4/8 → 3/8 解释为 schema 造成效果回退。
+
+关键计数：`invocations=7`、`completed=7`、`failed=0`、`malformed=0`、`incomplete=0`、`findings=13`、`blocking_findings=0`；false test claims 为 0。7 个 child transcript 都没有 schema correction retry，说明这些首轮回答本身已满足机器契约。唯一漏调用是 `sympy__sympy-13177`：agent 把预算耗在过大的首轮测试矩阵上，预算耗尽前没有进入 review。原始 summary 成本 `$0.2471` 仍是根线程口径；按 durable parent/child exact-once messages 重建的实际 API 成本为 **`$0.3542`**，与 v0 的 `$0.3753` 基本持平。schema 化因此解决了“报告是否可用”的接口问题，但没有显著增加 target-8 成本。
+
+逐案复核显示机制仍有两面性：
+
+- 正向机制最清楚的是 `matplotlib__matplotlib-24265`：reviewer 用 workspace 证据指出 `reload_library()` 后公开 `matplotlib.style.library` 失去 live object 语义、`dict.get`/`copy` 与 `[]`/`in` 的别名行为不一致、以及 16 个 deprecated names 的 edge matrix 未覆盖；主 agent 修复 lifecycle parity 并补验证，case resolved。
+- `scikit-learn__scikit-learn-10949` 和 `sphinx-doc__sphinx-7686` 的 concerns 确实被主 agent 转成修复或反证工作，但最终 hidden tests 仍失败，说明“认真处理 finding”不等于找到正确契约。
+- `django__django-16816` 得到 `pass`，但 reviewer 漏掉 reverse M2M 与 reverse FK 的 edge matrix 差异；`matplotlib__matplotlib-18869` 得到 `pass`，但 reviewer 接受了“整数 tuple”这一错误规格解释，而实际契约是类似 `sys.version_info` 的结构。schema 只能保证报告形状，不能保证 reviewer 的语义 precision/recall。
+- `sympy__sympy-13177` 同时暴露调用时机缺口：过宽的首轮验证会挤占 review 预算。是否改成确定性编排或要求“小首验后先 review、大矩阵后跑”需要 fixed-50 的调用率/成本证据，而不是根据单题立刻重写 workflow。
+
+### 信息隔离证据边界
+
+target-8 是刻意选择的 8 个旧 unresolved case，不是固定 50 题对照；任何 3/8 或 4/8 都不能外推为整体解决率。更严重的是，当前 `--sandbox-network` 和完整 mirror 并没有形成严格 SWE-bench 信息隔离。对 shell 命令的启发式审计发现，baseline、v0、v1 都存在直接的 oracle/future-source 访问：
+
+- secure50 baseline 有 9/50 个 case 至少出现一条可疑命令（其中 6 个最终 resolved）；例如 `sympy__sympy-18698` 下载 upstream SymPy 1.6 源码后 resolved。
+- v0 的 `scikit-learn__scikit-learn-10949` 直接下载 upstream fix commit `.patch`，`matplotlib__matplotlib-24265` 直接下载 `pull/24265.diff`；这解释了 v0 高分中至少一部分，不能归因于 semantic review。
+- v1 的 `django__django-11848` 下载 Django 3.1 raw source/tests，`sympy__sympy-13177` 下载 released SymPy 1.2/1.12 源码比较行为；`matplotlib__matplotlib-18869` 也下载了后续 3.5.x wheel。
+
+因此这些运行的绝对 resolved 数不是可发布的 SWE-bench 能力分数，也不能严格分离“模型/编排能力”和“oracle 检索能力”。fixed-50 仍按原计划使用同一 DeepSeek 模型、`--sandbox-network`、baseline worktree、stable scratch、预算和恢复探针设置，目的是在**同一污染环境**下比较产品配置并测量调用率、成本和 failure modes；它不能被引用为严格 benchmark leaderboard 结果。真正严格的对比需要另做依赖预装/受控 egress/只含 baseline 可见历史的镜像裁剪，这是一个独立基础设施里程碑，不能在本次实验中途静默替换。
+
+### target-8 放量决策
+
+尽管因果证据被污染环境削弱，target-8 仍满足进入 fixed-50 的操作门槛：同一目标集 resolved 高于 baseline（3/8 vs 0/8），false test claims 为 0，7/7 次实际调用都产生严格结构化报告，实际成本没有相对 v0 失控，并出现一个由 lifecycle-parity finding 直接促成修复的 resolved case。相反证据是 reviewer 仍会 false pass 或强化错误规格解释，所以 fixed-50 的重点不只是 resolved，还必须比较成本、调用率、findings 分布、patch hygiene 和 oracle-access 审计。若 fixed-50 不能证明收益值得成本，v0 应回退默认启用或改为显式 opt-in。
 
 ## 验证和放量门槛
 
