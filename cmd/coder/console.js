@@ -2262,7 +2262,15 @@ async function submitIntake(event) {
     form.reset();
     setMessage(out.status === 'pending' ? 'remote intake queued' : 'task queued', false);
     await refreshTasks();
-    if (out.task_id) selectTask(out.task_id);
+    if (out.target_placement) {
+      // Remote intake is accepted before the target worker clones and
+      // registers a workspace. Selecting the task immediately would ask the
+      // task-detail endpoint for metadata that legitimately does not exist
+      // yet; the provisioning table is the truthful pending-request view.
+      setView('remote');
+    } else if (out.task_id) {
+      selectTask(out.task_id);
+    }
   } catch (err) {
     setMessage(err.message);
   } finally {
