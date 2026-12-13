@@ -134,33 +134,49 @@ func semanticReviewInputProblem(in semanticReviewTaskInput) string {
 }
 
 func semanticReviewSection(description, start, end string) string {
-	// Headings are line-oriented prompt syntax, not arbitrary substrings. This
-	// distinction matters inside unified diffs: a context or added line may quote
-	// text such as "VERIFICATION:", but in a well-formed diff it is prefixed by a
-	// context space or plus sign and therefore is not the parent's next section.
+	// Headings are prompt syntax only when they begin at column zero. They may
+	// still carry content after the colon on the same line: model output often
+	// uses "VERIFICATION: passed ..." instead of putting the first result on the
+	// next line. Column-zero anchoring is the important safety property for
+	// unified diffs because context, addition and removal lines are prefixed by
+	// a space, plus or minus; a quoted heading inside the patch therefore cannot
+	// terminate the parent's real CANDIDATE_DIFF section.
+	description = strings.ReplaceAll(description, "\r\n", "\n")
 	inSection := false
 	found := false
 	terminated := false
 	var lines []string
 	for _, line := range strings.Split(description, "\n") {
-		heading := strings.TrimRight(line, " \t")
-		if heading == start {
-			inSection = true
-			found = true
+		if !inSection {
+			if rest, ok := semanticReviewHeadingLine(line, start); ok {
+				inSection = true
+				found = true
+				if rest != "" {
+					lines = append(lines, rest)
+				}
+			}
 			continue
 		}
-		if inSection && heading == end {
+		if _, ok := semanticReviewHeadingLine(line, end); ok {
 			terminated = true
 			break
 		}
-		if inSection {
-			lines = append(lines, line)
-		}
+		lines = append(lines, line)
 	}
 	if !found || !terminated {
 		return ""
 	}
 	return strings.Join(lines, "\n")
+}
+
+func semanticReviewHeadingLine(line, heading string) (string, bool) {
+	if !strings.HasPrefix(line, heading) {
+		return "", false
+	}
+	// Trim the separator whitespace after an inline heading. This validation
+	// only needs the payload text; the original untruncated description is still
+	// what the delegated reviewer receives.
+	return strings.TrimSpace(strings.TrimPrefix(line, heading)), true
 }
 
 func semanticReviewHasPatchPayload(diff string) bool {

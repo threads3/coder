@@ -417,6 +417,16 @@ new mode 100755`, 1)
 	if problem := semanticReviewInputProblem(semanticReviewTaskInput{Description: modeOnly, SubagentType: SemanticReviewSubagent}); problem != "" {
 		t.Fatalf("mode-only executable-bit diff rejected: %s", problem)
 	}
+
+	inlineEnd := strings.Replace(validSemanticReviewDescription, "\nVERIFICATION:\npython", "\nVERIFICATION: python", 1)
+	if problem := semanticReviewInputProblem(semanticReviewTaskInput{Description: inlineEnd, SubagentType: SemanticReviewSubagent}); problem != "" {
+		t.Fatalf("inline VERIFICATION heading rejected: %s", problem)
+	}
+
+	crlf := strings.ReplaceAll(validSemanticReviewDescription, "\n", "\r\n")
+	if problem := semanticReviewInputProblem(semanticReviewTaskInput{Description: crlf, SubagentType: SemanticReviewSubagent}); problem != "" {
+		t.Fatalf("CRLF review input rejected: %s", problem)
+	}
 }
 
 func TestSemanticReviewDelegationContractRejectsIncompleteAndRepeat(t *testing.T) {
