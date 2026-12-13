@@ -750,14 +750,11 @@ func (e serviceActiveRunsError) Error() string {
 	return fmt.Sprintf("active service run %s must finish or be cancelled before restore", strings.Join(parts, ", "))
 }
 
-// revise stores one explicit operator message for an existing service task.
-// The endpoint is product-level rather than a thin proxy for POST /v1/runs
-// because coder owns the durable chat lifecycle and prompt-authority wrapping:
-// pasted review feedback remains untrusted data, while input typed during a
-// busy invocation or paused approval stays queued in SQL until the service
-// controller observes a real input boundary. Routing/rotation failures that
-// are knowable before storage stay synchronous; x/serve remains authoritative
-// for races after admission.
+// cancelOperatorMessage recalls one still-queued durable chat input. The
+// service layer owns the exact state machine because only its SQL
+// compare-and-swap can race honestly with admission; the HTTP surface merely
+// preserves not-found, conflict and successful terminal-state distinctions for
+// browser retry/concurrency handling.
 func (c serviceControl) cancelOperatorMessage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("operator message cancellation requires POST"))
@@ -780,6 +777,14 @@ func (c serviceControl) cancelOperatorMessage(w http.ResponseWriter, r *http.Req
 	}
 }
 
+// revise stores one explicit operator message for an existing service task.
+// The endpoint is product-level rather than a thin proxy for POST /v1/runs
+// because coder owns the durable chat lifecycle and prompt-authority wrapping:
+// pasted review feedback remains untrusted data, while input typed during a
+// busy invocation or paused approval stays queued in SQL until the service
+// controller observes a real input boundary. Routing/rotation failures that
+// are knowable before storage stay synchronous; x/serve remains authoritative
+// for races after admission.
 func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("revise requires POST"))
