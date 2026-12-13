@@ -2853,7 +2853,7 @@ async function sha256HexBytes(bytes) {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-async function loadArtifactIntoView(openKey, artifactName, url) {
+async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = true) {
   const detail = state.selectedDetail;
   if (!detail) return;
   const taskID = detail.task_id;
@@ -2880,7 +2880,7 @@ async function loadArtifactIntoView(openKey, artifactName, url) {
       throw new Error(message);
     }
     const bytes = await response.arrayBuffer();
-    const reviewedDigestPromise = openKey === artifactName && (artifactName === 'patch.diff' || artifactName === 'evidence.json') ? sha256HexBytes(bytes) : null;
+    const reviewedDigestPromise = reviewIntent && openKey === artifactName && (artifactName === 'patch.diff' || artifactName === 'evidence.json') ? sha256HexBytes(bytes) : null;
     let text = new TextDecoder().decode(bytes);
     const truncated = text.length > 200000;
     if (truncated) text = text.slice(0, 200000);
@@ -2888,6 +2888,14 @@ async function loadArtifactIntoView(openKey, artifactName, url) {
     // task switch. Only the latest successful response becomes the remembered
     // open artifact; failures leave no hidden notion of current bytes.
     if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
+    if (openKey === artifactName) {
+      // A newly fetched current artifact supersedes any earlier review binding.
+      // Automatic post-restore reloads pass reviewIntent=false, so they leave
+      // publication disabled until the operator explicitly opens the artifact
+      // again rather than inheriting approval of pre-rollback bytes.
+      if (artifactName === 'patch.diff') state.reviewedPatchDigests.delete(taskID);
+      else if (artifactName === 'evidence.json') state.reviewedEvidenceDigests.delete(taskID);
+    }
     if (reviewedDigestPromise) {
       try {
         const reviewedDigest = await reviewedDigestPromise;
@@ -2911,11 +2919,11 @@ async function loadArtifactIntoView(openKey, artifactName, url) {
   }
 }
 
-async function loadArtifact(name) {
+async function loadArtifact(name, reviewIntent = true) {
   const detail = state.selectedDetail;
   if (!detail) return;
   const taskID = detail.task_id;
-  await loadArtifactIntoView(name, name, '/coder/v1/tasks/' + encodeURIComponent(taskID) + '/artifacts/' + encodeURIComponent(name));
+  await loadArtifactIntoView(name, name, '/coder/v1/tasks/' + encodeURIComponent(taskID) + '/artifacts/' + encodeURIComponent(name), reviewIntent);
 }
 
 async function loadRestoreArtifact(index, side, name) {
@@ -3033,6 +3041,14 @@ async function restoreCheckpoint(targetCheckpoint) {
   const warning = 'Restore task ' + detail.task_id + ' to checkpoint ' + target + '? ' +
     'Uncommitted agent changes in that task worktree will be overwritten. Active queued or running service work must finish or be cancelled first, and managed background processes must exit or be stopped.';
   if (!window.confirm(warning)) return;
+  // Restore rewrites the patch out from under any earlier review. Clear the
+  // confirmation immediately rather than letting a successful automatic reload
+  // silently inherit approval of the pre-rollback bytes; evidence is cleared as
+  // well because its commands may no longer describe the restored checkout.
+  state.reviewedPatchDigests.delete(detail.task_id);
+  state.reviewedEvidenceDigests.delete(detail.task_id);
+  $('publishReviewed').checked = false;
+  updatePublishControls();
   const reloadArtifact = state.openArtifactTask === detail.task_id &&
     (state.openArtifact === 'patch.diff' || state.openArtifact === 'patch.json') ? state.openArtifact : '';
   state.restoringCheckpoint = true;
@@ -3068,7 +3084,7 @@ async function restoreCheckpoint(targetCheckpoint) {
       state.openArtifactTask = '';
       $('artifactView').textContent = 'patch artifact refresh failed after restore; inspect the task artifact file before trusting it';
     } else if (reloadArtifact && state.selected === detail.task_id && state.openArtifact === reloadArtifact) {
-      await loadArtifact(reloadArtifact);
+      await loadArtifact(reloadArtifact, false);
     }
     // Restore changes both the workspace and the current patch artifact. A full
     // detail refresh also drops now-stale run/transcript projections through the

@@ -594,6 +594,25 @@ async function main() {
     assert.ok(deliveryState.statusEmpty.includes('No pull request'), 'delivery status explains missing publication');
     assert.equal(await cdp.evaluate(`sha256HexBytes(new ArrayBuffer(0))`), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
     assert.equal(await cdp.evaluate(`sha256HexBytes(new Uint8Array([255]).buffer)`), 'a8100ae6aa1940d0b663bb31cd466142ebbdbd5187131b92d93818987832eb89');
+    const automaticReloadReview = await cdp.evaluate(`(async () => {
+      const originalFetch = window.fetch;
+      const taskID = state.selected;
+      state.reviewedPatchDigests.set(taskID, 'preexisting');
+      try {
+        window.fetch = async () => new Response('not a structured patch', { status: 200, headers: { 'Content-Type': 'text/plain' } });
+        await loadArtifact('patch.diff', false);
+        return {
+          digest: state.reviewedPatchDigests.get(taskID) || '',
+          rendered: document.querySelector('#artifactView').textContent.includes('not a structured patch'),
+        };
+      } finally {
+        window.fetch = originalFetch;
+        document.querySelector('#artifactView').textContent = '';
+        state.openArtifact = '';
+        state.openArtifactTask = '';
+      }
+    })()`);
+    assert.deepEqual(automaticReloadReview, { digest: '', rendered: true });
     log('delivery publication controls render fail-closed without an issue task');
     const deliveryShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-delivery.png'), Buffer.from(deliveryShot.data, 'base64'));
