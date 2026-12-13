@@ -27,6 +27,20 @@ var serveHTTP = func(server *http.Server, listener net.Listener) error {
 	return server.Serve(listener)
 }
 
+// newServiceHTTPServer centralizes the listener hardening shape. Header and
+// full-request-body deadlines are especially important for the webhook route:
+// it is intentionally not operator-token authenticated, so a slow unauthenticated
+// upload must not be able to occupy one service goroutine indefinitely. The
+// read deadline applies only while the request is being read, not to SSE or
+// other long-lived response streams.
+func newServiceHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+	}
+}
+
 // serveCommand runs coder's single-operator worker service. It exposes
 // existing workspaces, explicit dynamic intake/scan, the framework REST/SSE
 // kernel, and a small operator console over one shared SQL thread log and
@@ -251,10 +265,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	} else {
 		close(retireWatchDone)
 	}
-	server := &http.Server{
-		Handler:           control.handler(token, service.Handler()),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	server := newServiceHTTPServer(control.handler(token, service.Handler()))
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- serveHTTP(server, listener) }()
 	workerDescription := fmt.Sprintf("%d embedded workers", *workers)

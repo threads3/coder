@@ -232,6 +232,13 @@ func TestLoadGitHubWebhookSecret(t *testing.T) {
 	}
 }
 
+func TestServiceHTTPServerBoundsRequestReads(t *testing.T) {
+	server := newServiceHTTPServer(http.NotFoundHandler())
+	if server.ReadHeaderTimeout != 10*time.Second || server.ReadTimeout != 15*time.Second {
+		t.Fatalf("read timeouts header=%s body=%s", server.ReadHeaderTimeout, server.ReadTimeout)
+	}
+}
+
 func TestServeRejectsWebhookWithoutPollingBackstop(t *testing.T) {
 	state := coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
