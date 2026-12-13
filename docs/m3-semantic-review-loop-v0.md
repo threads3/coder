@@ -204,7 +204,9 @@ fixed-50 transcript 分类后，第一版收紧把 cap 降为 8 turns/2 分钟�
 - parent 按 recommendation 改成 sliding-window normalization 并补 2080/2099 边界验证，官方 harness **resolved**。因此这不是仅 reviewer 自述成功，而是“review finding → parent patch correction → official resolved”的完整机制链。
 - 该 case 的 `contract_rejections=1` 是 parent 修复后试图进行第二次 review，被“每次 run 恰好一次”边界拒绝；这不是启动 schema/description friction。v0 仍故意不自动复审，是否允许受控 re-review 留待后续证据。
 
-限制：这仍是一个高价值 positive case 的 single-run 证据，而同日 control 证明 reviewer 对该 edge 的 recall 有随机性；它只能支持“最终 bounded 设计没有在该 probe 中牺牲已知 blocker recall”，不能证明统计意义上的 recall 保持。所有 OpenRouter free 调用成本仍是 exact zero，因此成本结论以 request/turn/token/duration 为代理，不是美元节约证明。
+非 django 的 targeted cost/regression probe（`semantic-review-final3`）补充了两道曾漏审/曾打满 cap 的 sympy case：官方 harness **2/2 resolved**，reviewer 均为 pass、`0 malformed`、启动型 `contract_rejections=0`。`sympy__sympy-15346` 从 timing2 的 13 calls / 124.5 秒 / 20.3k output tokens 降为 **9 calls / 88.7 秒 / 15.3k**；`sympy__sympy-13895` 从 13 calls / 207.0 秒 / 37.9k output tokens 降为 **6 calls / 50.4 秒 / 9.3k**。`sphinx-doc__sphinx-8474` 仍因 destructive checkout 停在 `needs_approval`，没有进入 review，所以 false-pass precision 仍缺有效正向/反向样本。
+
+限制：django 仍是一个高价值 positive case 的 single-run 证据，而同日 control 证明 reviewer 对该 edge 的 recall 有随机性；它只能支持“最终 bounded 设计没有在该 probe 中牺牲已知 blocker recall”，不能证明统计意义上的 recall 保持。sympy 结果证明 bounded reviewer 在两个 pass case 上显著降低请求/时长/token 且未降低官方 resolved，但不证明对未知 blocker 的 recall。所有 OpenRouter free 调用成本仍是 exact zero，因此成本结论以 request/turn/token/duration 为代理，不是美元节约证明。
 
 ### fixed-50 结论和下一步
 
@@ -213,7 +215,7 @@ fixed-50 transcript 分类后，第一版收紧把 cap 降为 8 turns/2 分钟�
 但证据不支持宣告完成：成本约翻倍，reviewer child 占约 27%；`sphinx-8474` 证明严格 JSON 不能防止 semantic false pass；两题仍因首轮验证过宽漏掉 review；oracle/future-source 污染使因果解释受限。下一步优先级因此是：
 
 1. 先验证本轮后追加的“小首验先 review、大矩阵后跑” workflow 强化；若漏调用仍出现，再把 review 编排从 prompt 强化升级为确定性 multi-phase harness。
-2. 优化 reviewer cost/turns：用 fixed-50 child transcript 分类哪些读取真正支撑 findings，减少泛化仓库审计；不先扩大 shell/git/网络权限。
+2. 继续用更大 target/fixed 样本复核本轮 bounded reviewer cost/turns 优化；当前 targeted probe 已降低 calls/时长/token，但 recall 证据仍薄。不先扩大 shell/git/网络权限。
 3. 做严格信息隔离基础设施（受控 egress、裁剪 mirror/future refs、预装依赖），然后才能重跑可发布的 controlled DeepSeek-only 对照。
 4. 仍不把 repo map/LSP/全库符号检索列为已证实首项；当前最主要失败不是找不到符号，而是 review 时机、成本和 reviewer 对语义反例的 precision/recall。
 
