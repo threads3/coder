@@ -58,23 +58,37 @@ func taskStatus(ctx context.Context, id string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	w, err := workspace.Open(ctx, state, id)
+	out, err := taskStatusForWorkspace(ctx, state, id)
 	if err != nil {
 		return err
 	}
+	return json.NewEncoder(stdout).Encode(out)
+}
+
+// taskStatusForWorkspace is the service/CLI-shared read-only status projection.
+// It performs no writes locally or remotely and never feeds untrusted review
+// text back into an agent; callers decide how much of it to display.
+func taskStatusForWorkspace(ctx context.Context, state, id string) (taskStatusOutput, error) {
+	if id == "" {
+		return taskStatusOutput{}, errors.New("task status requires a task id")
+	}
+	w, err := workspace.Open(ctx, state, id)
+	if err != nil {
+		return taskStatusOutput{}, err
+	}
 	if w.PublishedURL == "" {
-		return errors.New("task status requires a task with recorded publication metadata")
+		return taskStatusOutput{}, errors.New("task status requires a task with recorded publication metadata")
 	}
 	prRef, err := codergithub.ParsePullRequestURL(w.PublishedURL)
 	if err != nil {
-		return fmt.Errorf("recorded publication URL is not a canonical GitHub pull request URL: %w", err)
+		return taskStatusOutput{}, fmt.Errorf("recorded publication URL is not a canonical GitHub pull request URL: %w", err)
 	}
 	if w.IssueRepository != "" && !strings.EqualFold(prRef.Repository(), w.IssueRepository) {
-		return errors.New("recorded pull request repository does not match task issue repository; refusing to mix feedback across repositories")
+		return taskStatusOutput{}, errors.New("recorded pull request repository does not match task issue repository; refusing to mix feedback across repositories")
 	}
 	status, err := statusGitHubClient().GetPullRequestStatus(ctx, prRef)
 	if err != nil {
-		return fmt.Errorf("read pull request status: %w", err)
+		return taskStatusOutput{}, fmt.Errorf("read pull request status: %w", err)
 	}
 	out := taskStatusOutput{
 		TaskID: w.ID, PullRequest: w.PublishedURL, PublishedCommit: w.PublishedCommit,
@@ -82,7 +96,7 @@ func taskStatus(ctx context.Context, id string, stdout io.Writer) error {
 		FetchedAt:                  time.Now().UTC(), PullRequestStatus: status,
 		CheckSummary: summarizeChecks(status.Checks), ReviewSummary: summarizeReviews(status.Reviews),
 	}
-	return json.NewEncoder(stdout).Encode(out)
+	return out, nil
 }
 
 // summarizeChecks is only a display convenience. GitHub branch protection may

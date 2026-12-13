@@ -23,11 +23,11 @@ import (
 
 // serviceControl exposes coder's product-level task operations beside the
 // framework-native x/serve REST API. These endpoints are deliberately small
-// and explicit: they do not implement multi-tenant identity or GitHub writeback.
-// Issue polling is explicit operator-managed watch configuration rather than an
-// ambient integration. These endpoints let a local operator register work created
-// after startup and submit one reviewed intake request without restarting the
-// worker process.
+// and explicit: they do not implement multi-tenant identity or ambient GitHub
+// writeback. Issue polling is explicit operator-managed watch configuration,
+// and pull-request publication remains a separate reviewed operator action.
+// These endpoints let a local operator register work created after startup and
+// submit one reviewed intake request without restarting the worker process.
 type serviceControl struct {
 	state     string
 	service   *t3.Service
@@ -285,6 +285,9 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("POST /coder/v1/issue-watches/{id}/resume", operatorAuth(token, http.HandlerFunc(c.resumeIssueWatch)))
 	mux.Handle("DELETE /coder/v1/issue-watches/{id}", operatorAuth(token, http.HandlerFunc(c.deleteIssueWatch)))
 	mux.Handle("POST /coder/v1/tasks/{id}/revise", operatorAuth(token, http.HandlerFunc(c.revise)))
+	mux.Handle("GET /coder/v1/tasks/{id}/publication", operatorAuth(token, http.HandlerFunc(c.publication)))
+	mux.Handle("POST /coder/v1/tasks/{id}/publish", operatorAuth(token, http.HandlerFunc(c.publish)))
+	mux.Handle("GET /coder/v1/tasks/{id}/publication/status", operatorAuth(token, http.HandlerFunc(c.publicationStatus)))
 	mux.Handle("POST /coder/v1/tasks/{id}/operator-messages/{message}/cancel", operatorAuth(token, http.HandlerFunc(c.cancelOperatorMessage)))
 	mux.Handle("POST /coder/v1/tasks/{id}/restore", operatorAuth(token, http.HandlerFunc(c.restore)))
 	mux.Handle("POST /coder/v1/tasks/{id}/assignment/revoke", operatorAuth(token, http.HandlerFunc(c.revokeAssignment)))
@@ -335,7 +338,7 @@ func controlStoreMutation(r *http.Request) bool {
 	if !strings.HasPrefix(path, "/coder/v1/tasks/") {
 		return false
 	}
-	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore") || strings.Contains(path, "/operator-messages/") || strings.Contains(path, "/assignment/") || strings.Contains(path, "/migration/")
+	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore") || strings.HasSuffix(path, "/publish") || strings.Contains(path, "/operator-messages/") || strings.Contains(path, "/assignment/") || strings.Contains(path, "/migration/")
 }
 
 func validOperatorToken(r *http.Request, token string) bool {

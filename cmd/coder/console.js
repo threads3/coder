@@ -60,6 +60,21 @@ const state = {
   artifactSeq: 0,
   openArtifact: '',
   openArtifactTask: '',
+  // Publication data is deliberately split into a cheap durable metadata
+  // projection, refreshed with task detail, and an explicit live GitHub status
+  // read. Keeping them separate prevents every three-second console poll from
+  // calling the external API or making untrusted review text appear without a
+  // deliberate operator refresh.
+  publications: new Map(),
+  publicationStatuses: new Map(),
+  // Keyed by task id and computed from the exact patch.diff response bytes
+  // before console truncation/rendering. Publishing sends this digest back to
+  // the service, which re-extracts the patch under the workspace lock and
+  // refuses to ship if the worktree changed after review.
+  reviewedPatchDigests: new Map(),
+  reviewedEvidenceDigests: new Map(),
+  publishing: false,
+  refreshingPublicationStatus: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -620,6 +635,9 @@ async function selectTask(id) {
   $('artifactView').textContent = '';
   if (selectionChanged) {
     setDetailTab('chat');
+    const reviewed = $('publishReviewed');
+    if (reviewed) reviewed.checked = false;
+    state.publicationStatuses.clear();
     $('revisionPrompt').value = '';
     // Operator-authored verdict notes can contain sensitive observations. Keep
     // them only while the operator is still looking at the same task, exactly
@@ -638,6 +656,21 @@ async function selectTask(id) {
   setView('tasks');
   renderTasks(state.taskWarnings);
   await refreshDetail(true);
+}
+
+async function refreshPublication(detail) {
+  if (!detail || !detail.task_id) return;
+  if (detail.remote) {
+    state.publications.delete(detail.task_id);
+    return;
+  }
+  try {
+    const publication = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/publication');
+    state.publications.set(detail.task_id, { data: publication, error: '' });
+  } catch (err) {
+    const previous = state.publications.get(detail.task_id) || {};
+    state.publications.set(detail.task_id, { data: previous.data || null, error: err.message });
+  }
 }
 
 async function refreshRuns(detail) {
@@ -1068,7 +1101,7 @@ async function refreshDetail(showErrors) {
       // Thread projection and operational run discovery answer different
       // questions: the thread may not exist yet for queue-first intake, while
       // the run list is exactly the cancellation surface for that early work.
-      await Promise.all([refreshThreadStatus(detail), refreshRuns(detail)]);
+      await Promise.all([refreshThreadStatus(detail), refreshRuns(detail), refreshPublication(detail)]);
       // Transcript pagination uses the fresh projection's entry count, so it
       // intentionally runs after the status read rather than racing it with a
       // stale tail offset. The entries API is still only a read projection;
@@ -1077,6 +1110,7 @@ async function refreshDetail(showErrors) {
       ensureTranscriptStream(detail);
     } else {
       abortTranscriptStream();
+      await refreshPublication(detail);
     }
     // The entries read is another suspension point, so selection freshness
     // must be checked again immediately before replacing the visible detail.
@@ -1734,11 +1768,319 @@ async function mutateAssignment(action) {
   }
 }
 
+
+function publicationTimeText(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString();
+}
+
+function publicationShortSHA(value) {
+  const sha = String(value || '');
+  return sha ? sha.slice(0, 12) : '—';
+}
+
+function publicationExternalLink(href, label) {
+  const text = String(label || href || 'open');
+  if (!/^https:\/\//.test(String(href || ''))) return el('span', 'muted', text);
+  const link = el('a', 'publication-link', text);
+  link.href = href;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  return link;
+}
+
+function publicationSummaryRow(box, label, value) {
+  const row = el('div', 'publication-row');
+  row.appendChild(el('span', 'publication-label', label));
+  const content = el('span', 'publication-value');
+  if (value instanceof Node) content.appendChild(value);
+  else content.textContent = value || '—';
+  row.appendChild(content);
+  box.appendChild(row);
+}
+
+function publicationFeedbackText(value, limit = 1200) {
+  const text = String(value || '').trim();
+  if (text.length <= limit) return text;
+  return text.slice(0, limit) + '\n… truncated in console; open the GitHub link for the complete feedback …';
+}
+
+function renderPublicationSummary(detail) {
+  const box = $('publicationSummary');
+  box.textContent = '';
+  if (!detail) return;
+  const entry = state.publications.get(detail.task_id) || {};
+  const publication = entry.data || {};
+  const published = !!(publication.published_url || detail.published_url);
+
+  const card = el('section', 'publication-card');
+  const head = el('div', 'publication-card-head');
+  head.appendChild(el('strong', '', published ? 'Published pull request' : 'Not published'));
+  head.appendChild(statusBadge(published ? 'published' : 'review required'));
+  card.appendChild(head);
+  if (entry.error) card.appendChild(el('div', 'inline-error', 'publication metadata refresh failed: ' + entry.error));
+  if (publication.publish_reason) card.appendChild(el('p', 'muted small', publication.publish_reason));
+  if (published) {
+    publicationSummaryRow(card, 'pull request', publicationExternalLink(publication.published_url || detail.published_url, publication.published_url || detail.published_url));
+    publicationSummaryRow(card, 'branch', publication.published_branch || '—');
+    publicationSummaryRow(card, 'commit', publicationShortSHA(publication.published_commit));
+    publicationSummaryRow(card, 'published at', publicationTimeText(publication.published_at));
+    if (publication.publish_updated_at) publicationSummaryRow(card, 'last update', publicationTimeText(publication.publish_updated_at));
+    if (publication.pending_update_commits) publicationSummaryRow(card, 'recovery candidates', String(publication.pending_update_commits) + ' outcome-unknown push candidate(s) retained for reconciliation');
+  } else {
+    publicationSummaryRow(card, 'issue', detail.issue_url ? publicationExternalLink(detail.issue_url, detail.issue_url) : '—');
+    publicationSummaryRow(card, 'repository', detail.issue_repository || '—');
+  }
+  box.appendChild(card);
+}
+
+function updatePublishControls() {
+  const detail = state.selectedDetail || {};
+  const publicationEntry = detail.task_id ? (state.publications.get(detail.task_id) || {}) : {};
+  const publication = publicationEntry.data || {};
+  const published = !!(publication.published_url || detail.published_url);
+  const reviewed = $('publishReviewed');
+  const branch = $('publishBranch');
+  const draftRow = $('publishDraftRow');
+  const branchRow = $('publishBranchRow');
+  const title = $('publishActionTitle');
+  const button = $('publishButton');
+  const hint = $('publishHint');
+  if (!detail.task_id) {
+    title.textContent = 'Publish reviewed patch';
+    button.disabled = true;
+    hint.textContent = '';
+    return;
+  }
+  title.textContent = published ? 'Update published pull request' : 'Publish reviewed patch';
+  button.textContent = state.publishing ? (published ? 'Updating…' : 'Publishing…') : (published ? 'Update pull request' : 'Publish to GitHub');
+  branchRow.classList.toggle('hidden', published);
+  draftRow.classList.toggle('hidden', published);
+  branch.disabled = published || state.publishing;
+
+  const artifacts = detail.artifacts || {};
+  const patchAvailable = !!(artifacts.patch && artifacts.patch.available);
+  const evidenceAvailable = !!(artifacts.evidence && artifacts.evidence.available);
+  $('reviewPatchButton').disabled = !patchAvailable || state.publishing;
+  $('reviewEvidenceButton').disabled = !evidenceAvailable || state.publishing;
+  let unavailable = '';
+  if (detail.remote) unavailable = 'Publishing is local-only because the checkout and workspace lock live on the remote execution domain.';
+  else if (detail.in_place) unavailable = 'Publishing requires an isolated task worktree.';
+  else if (!detail.issue_url) unavailable = 'Publishing requires a task created from a GitHub issue.';
+  else if (!patchAvailable) unavailable = 'No patch artifact is available yet; finish and review the task output first.';
+  else if (!state.reviewedPatchDigests.get(detail.task_id)) unavailable = 'Open patch.diff in Artifacts so the exact reviewed bytes can be bound to publication.';
+  else if (artifacts.evidence && artifacts.evidence.available && !state.reviewedEvidenceDigests.get(detail.task_id)) unavailable = 'Open evidence.json in Artifacts so the exact reviewed evidence can be bound to publication.';
+  else if (publicationEntry.error) unavailable = 'Publication metadata could not be refreshed; retry before publishing.';
+  const ready = reviewed.checked && !unavailable && !state.publishing;
+  button.disabled = !ready;
+  if (state.publishing) hint.textContent = published ? 'Updating the recorded branch and pull request…' : 'Materializing the reviewed patch and opening the pull request…';
+  else if (unavailable) hint.textContent = unavailable;
+  else if (!reviewed.checked) hint.textContent = 'Review the artifacts, then explicitly confirm publication.';
+  else hint.textContent = published ? 'The update reuses the recorded branch/PR and refuses to overwrite external head changes.' : 'A new branch and pull request will be created only after this click.';
+}
+
+function renderChatDeliveryNudge(detail) {
+  const nudge = $('chatDeliveryNudge');
+  if (!detail || detail.remote || detail.in_place || !detail.issue_url) {
+    nudge.classList.add('hidden');
+    return;
+  }
+  const publicationEntry = state.publications.get(detail.task_id) || {};
+  const publication = publicationEntry.data || {};
+  const published = !!(publication.published_url || detail.published_url);
+  const patchAvailable = !!(detail.artifacts && detail.artifacts.patch && detail.artifacts.patch.available);
+  if (!published && !patchAvailable) {
+    nudge.classList.add('hidden');
+    return;
+  }
+  nudge.classList.remove('hidden');
+  $('chatDeliveryTitle').textContent = published ? 'Pull request published' : 'Patch ready for review';
+  $('chatDeliveryCopy').textContent = published ? 'Inspect head, checks, reviews, or publish a reviewed update.' : 'Review the exact patch and evidence before publishing to GitHub.';
+  $('openDeliveryButton').textContent = published ? 'Open Delivery' : 'Review and publish';
+}
+
+function renderPublication(detail) {
+  renderChatDeliveryNudge(detail);
+  renderPublicationSummary(detail);
+  updatePublishControls();
+  renderPublicationStatus(detail);
+}
+
+function publicationCheckText(check) {
+  const parts = [check.name || 'check'];
+  if (check.status) parts.push(check.status);
+  if (check.conclusion) parts.push(check.conclusion);
+  return parts.join(' · ');
+}
+
+function appendPublicationListSection(view, title, items, renderItem, truncated) {
+  const section = el('section', 'publication-list-section');
+  section.appendChild(el('h4', '', title + (truncated ? ' (bounded snapshot)' : '')));
+  if (!items || !items.length) {
+    section.appendChild(el('div', 'muted small', 'none in the bounded snapshot'));
+    view.appendChild(section);
+    return;
+  }
+  for (const item of items) {
+    const row = el('div', 'publication-feedback');
+    renderItem(row, item);
+    section.appendChild(row);
+  }
+  view.appendChild(section);
+}
+
+function renderPublicationStatus(detail) {
+  const view = $('publicationStatusView');
+  view.textContent = '';
+  const button = $('refreshPublicationStatusButton');
+  const published = !!(detail && detail.published_url);
+  button.disabled = !published || state.refreshingPublicationStatus || !detail;
+  if (!detail) return;
+  if (!published) {
+    view.appendChild(el('div', 'empty-inline', 'No pull request has been published for this task.'));
+    return;
+  }
+  const entry = state.publicationStatuses.get(detail.task_id) || {};
+  if (state.refreshingPublicationStatus) {
+    view.appendChild(el('div', 'muted small', 'Refreshing read-only GitHub status…'));
+    return;
+  }
+  if (entry.error) {
+    view.appendChild(el('div', 'inline-error', entry.error));
+    return;
+  }
+  const status = entry.data;
+  if (!status) {
+    view.appendChild(el('div', 'empty-inline', 'Status is loaded only when you refresh it explicitly.'));
+    return;
+  }
+
+  const head = el('section', 'publication-status-card');
+  const titleRow = el('div', 'publication-card-head');
+  titleRow.appendChild(el('strong', '', (status.pull_request_status.title || 'pull request') + ' #' + status.pull_request_status.number));
+  const stateText = status.pull_request_status.merged ? 'merged' : (status.pull_request_status.state || 'unknown') + (status.pull_request_status.draft ? ' · draft' : '');
+  titleRow.appendChild(statusBadge(stateText));
+  head.appendChild(titleRow);
+  publicationSummaryRow(head, 'pull request', publicationExternalLink(status.pull_request_status.html_url || detail.published_url, status.pull_request_status.html_url || detail.published_url));
+  publicationSummaryRow(head, 'head', publicationShortSHA(status.pull_request_status.head_sha));
+  publicationSummaryRow(head, 'matches published commit', status.head_matches_published_commit ? 'yes' : 'no — external or newer commits differ from the recorded publication');
+  publicationSummaryRow(head, 'fetched', publicationTimeText(status.fetched_at));
+  const checkSummary = status.check_summary || {};
+  const reviewSummary = status.review_summary || {};
+  publicationSummaryRow(head, 'checks', (checkSummary.passed || 0) + ' passed · ' + (checkSummary.failed || 0) + ' failed · ' + (checkSummary.pending || 0) + ' pending · ' + (checkSummary.neutral || 0) + ' neutral/skipped');
+  publicationSummaryRow(head, 'reviews', (reviewSummary.approved || 0) + ' approved · ' + (reviewSummary.changes_requested || 0) + ' changes requested · ' + (reviewSummary.commented || 0) + ' commented · ' + (reviewSummary.other || 0) + ' other');
+  view.appendChild(head);
+
+  const pr = status.pull_request_status || {};
+  appendPublicationListSection(view, 'Checks', pr.checks || [], (row, check) => {
+    row.appendChild(el('div', 'publication-feedback-title', publicationCheckText(check)));
+    if (check.html_url) row.appendChild(publicationExternalLink(check.html_url, 'open check'));
+  }, pr.checks_truncated);
+  appendPublicationListSection(view, 'Reviews', pr.reviews || [], (row, review) => {
+    const title = el('div', 'publication-feedback-title');
+    title.appendChild(el('strong', '', (review.author || 'unknown') + ' · ' + (review.state || 'review')));
+    title.appendChild(el('span', 'muted small', ' ' + publicationTimeText(review.submitted_at)));
+    row.appendChild(title);
+    if (review.body) row.appendChild(el('pre', 'publication-feedback-body', publicationFeedbackText(review.body)));
+    if (review.html_url) row.appendChild(publicationExternalLink(review.html_url, 'open review'));
+  }, pr.reviews_truncated);
+  appendPublicationListSection(view, 'Inline review comments', pr.review_comments || [], (row, comment) => {
+    const location = (comment.path || 'diff') + (comment.line ? ':' + comment.line : '');
+    const title = el('div', 'publication-feedback-title');
+    title.appendChild(el('strong', '', (comment.author || 'unknown') + ' · ' + location));
+    title.appendChild(el('span', 'muted small', ' ' + publicationTimeText(comment.created_at)));
+    row.appendChild(title);
+    row.appendChild(el('pre', 'publication-feedback-body', publicationFeedbackText(comment.body)));
+    if (comment.html_url) row.appendChild(publicationExternalLink(comment.html_url, 'open comment'));
+  }, pr.review_comments_truncated);
+  appendPublicationListSection(view, 'Conversation comments', pr.issue_comments || [], (row, comment) => {
+    const title = el('div', 'publication-feedback-title');
+    title.appendChild(el('strong', '', comment.author || 'unknown'));
+    title.appendChild(el('span', 'muted small', ' ' + publicationTimeText(comment.created_at)));
+    row.appendChild(title);
+    row.appendChild(el('pre', 'publication-feedback-body', publicationFeedbackText(comment.body)));
+    if (comment.html_url) row.appendChild(publicationExternalLink(comment.html_url, 'open comment'));
+  }, pr.issue_comments_truncated);
+}
+
+async function reviewArtifactForPublish(name) {
+  setDetailTab('artifacts');
+  await loadArtifact(name);
+  updatePublishControls();
+}
+
+async function publishSelectedTask() {
+  const detail = state.selectedDetail;
+  if (!detail || state.publishing) return;
+  const publicationEntry = state.publications.get(detail.task_id) || {};
+  const publication = publicationEntry.data || {};
+  const update = !!(publication.published_url || detail.published_url);
+  const reviewedPatchSHA256 = state.reviewedPatchDigests.get(detail.task_id) || '';
+  const reviewedEvidenceSHA256 = state.reviewedEvidenceDigests.get(detail.task_id) || '';
+  const artifacts = detail.artifacts || {};
+  if (!reviewedPatchSHA256) {
+    setMessage('open patch.diff in Artifacts so the exact reviewed bytes can be bound to publication');
+    updatePublishControls();
+    return;
+  }
+  if (artifacts.evidence && artifacts.evidence.available && !reviewedEvidenceSHA256) {
+    setMessage('open evidence.json in Artifacts so the exact reviewed evidence can be bound to publication');
+    updatePublishControls();
+    return;
+  }
+  state.publishing = true;
+  updatePublishControls();
+  try {
+    const body = {
+      confirm: true,
+      update,
+      include_evidence: $('publishIncludeEvidence').checked,
+      reviewed_patch_sha256: reviewedPatchSHA256,
+    };
+    if (reviewedEvidenceSHA256) body.reviewed_evidence_sha256 = reviewedEvidenceSHA256;
+    if (!update) {
+      body.draft = $('publishDraft').checked;
+      const branch = $('publishBranch').value.trim();
+      if (branch) body.branch = branch;
+    }
+    const out = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/publish', { method: 'POST', body });
+    $('publishReviewed').checked = false;
+    state.publicationStatuses.delete(detail.task_id);
+    setMessage(out.notice || (update ? 'pull request updated' : 'pull request published'), false);
+    await refreshDetail(true);
+  } catch (err) {
+    setMessage(err.message);
+  } finally {
+    state.publishing = false;
+    updatePublishControls();
+  }
+}
+
+async function refreshSelectedPublicationStatus() {
+  const detail = state.selectedDetail;
+  if (!detail || !detail.published_url || state.refreshingPublicationStatus) return;
+  state.refreshingPublicationStatus = true;
+  renderPublicationStatus(detail);
+  try {
+    const status = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/publication/status');
+    state.publicationStatuses.set(detail.task_id, { data: status, error: '' });
+    setMessage('pull request status refreshed', false);
+  } catch (err) {
+    state.publicationStatuses.set(detail.task_id, { data: null, error: err.message });
+  } finally {
+    state.refreshingPublicationStatus = false;
+    if (state.selectedDetail && state.selectedDetail.task_id === detail.task_id) renderPublicationStatus(state.selectedDetail);
+  }
+}
+
 function renderDetail() {
   const detail = state.selectedDetail;
   $('detailEmpty').classList.toggle('hidden', !!detail);
   $('detailContent').classList.toggle('hidden', !detail);
   renderAssignmentControls(detail);
+  renderPublication(detail);
   if (!detail) return;
   const thread = state.statuses.get(detail.task_id) || {};
   const dl = $('detailMeta');
@@ -2497,26 +2839,94 @@ function renderEvidenceArtifact(view, text) {
   return true;
 }
 
-function renderArtifact(name, text, truncated) {
+function renderChunkedArtifact(view, text, onFullReview) {
+  const chunkSize = 200000;
+  let shown = Math.min(chunkSize, text.length);
+  let completed = false;
+  const pre = el('pre', 'artifact-raw');
+  const controls = el('div', 'artifact-chunk-controls');
+  const progress = el('span', 'muted small');
+  const next = el('button', 'secondary artifact-show-next', 'Show next chunk');
+  next.type = 'button';
+  const all = el('button', 'secondary artifact-show-all', 'Show all bytes');
+  all.type = 'button';
+  const complete = el('span', 'artifact-chunk-complete');
+  controls.appendChild(progress);
+  controls.appendChild(next);
+  controls.appendChild(all);
+  controls.appendChild(complete);
+  view.appendChild(controls);
+  view.appendChild(pre);
+
+  const finish = () => {
+    if (completed) return;
+    completed = true;
+    complete.textContent = 'full artifact bytes are visible; publication review can now be bound';
+    if (onFullReview) onFullReview();
+  };
+  const update = () => {
+    pre.textContent = text.slice(0, shown);
+    progress.textContent = 'showing ' + shown.toLocaleString() + ' of ' + text.length.toLocaleString() + ' characters';
+    const done = shown >= text.length;
+    next.disabled = done;
+    all.disabled = done;
+    if (done) finish();
+  };
+  next.addEventListener('click', () => {
+    shown = Math.min(text.length, shown + chunkSize);
+    update();
+  });
+  all.addEventListener('click', () => {
+    shown = text.length;
+    update();
+  });
+  update();
+}
+
+function renderArtifact(name, text, truncated, onFullReview) {
   const view = $('artifactView');
   view.textContent = '';
   if (truncated) {
-    appendArtifactNotice(view, 'truncated in console; use the task artifact file for the complete content');
+    // A hidden tail cannot count as reviewed merely because the browser hashed
+    // the complete response. Large artifacts therefore use explicit progressive
+    // disclosure: the review digest is recorded only after the operator mounts
+    // every byte in the console. Raw chunks are used instead of a structured
+    // partial diff because cutting at a byte/line boundary can otherwise make a
+    // truncated final file look like complete valid patch structure.
+    appendArtifactNotice(view, 'large artifact shown in explicit chunks; reveal all bytes before publication review is accepted');
+    renderChunkedArtifact(view, text, onFullReview);
+    return;
   }
+  const markFullReview = () => {
+    if (onFullReview) onFullReview();
+  };
   try {
-    if (name === 'patch.diff' && renderPatchArtifact(view, text)) return;
-    if (name === 'evidence.json' && renderEvidenceArtifact(view, text)) return;
+    if (name === 'patch.diff' && renderPatchArtifact(view, text)) {
+      markFullReview();
+      return;
+    }
+    if (name === 'evidence.json' && renderEvidenceArtifact(view, text)) {
+      markFullReview();
+      return;
+    }
   } catch (_) {
     // Artifact content is operator-reviewed data, not trusted markup or a
     // guaranteed schema. A renderer edge case must never hide the underlying
     // bytes, so fall through to the inert raw representation.
     view.textContent = '';
-    if (truncated) appendArtifactNotice(view, 'truncated in console; use the task artifact file for the complete content');
   }
   renderRawArtifact(view, text);
+  markFullReview();
 }
 
-async function loadArtifactIntoView(openKey, artifactName, url) {
+
+async function sha256HexBytes(bytes) {
+  if (!window.crypto || !window.crypto.subtle) throw new Error('secure WebCrypto digest unavailable');
+  const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = true) {
   const detail = state.selectedDetail;
   if (!detail) return;
   const taskID = detail.task_id;
@@ -2542,16 +2952,46 @@ async function loadArtifactIntoView(openKey, artifactName, url) {
       } catch (_) {}
       throw new Error(message);
     }
-    let text = await response.text();
+    const bytes = await response.arrayBuffer();
+    const bindsReview = reviewIntent && openKey === artifactName && (artifactName === 'patch.diff' || artifactName === 'evidence.json');
+    const reviewedDigestPromise = bindsReview ? sha256HexBytes(bytes) : null;
+    const text = new TextDecoder().decode(bytes);
     const truncated = text.length > 200000;
-    if (truncated) text = text.slice(0, 200000);
     // A slow response must not overwrite a newer artifact or leak across a
     // task switch. Only the latest successful response becomes the remembered
     // open artifact; failures leave no hidden notion of current bytes.
     if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
+    let reviewedDigest = '';
+    if (reviewedDigestPromise) {
+      try {
+        reviewedDigest = await reviewedDigestPromise;
+      } catch (_) {
+        reviewedDigest = '';
+      }
+    }
+    if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
+    if (openKey === artifactName) {
+      // A newly fetched current artifact supersedes any earlier review binding,
+      // even when it is large and its digest will only be recorded after the
+      // operator reveals every byte. Without this invalidation, reopening a
+      // changed large artifact would leave the previous digest active until the
+      // final chunk was mounted.
+      if (artifactName === 'patch.diff') state.reviewedPatchDigests.delete(taskID);
+      else if (artifactName === 'evidence.json') state.reviewedEvidenceDigests.delete(taskID);
+      updatePublishControls();
+    }
+    const markReviewed = reviewedDigest ? () => {
+      if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
+      if (artifactName === 'patch.diff') state.reviewedPatchDigests.set(taskID, reviewedDigest);
+      else state.reviewedEvidenceDigests.set(taskID, reviewedDigest);
+      updatePublishControls();
+    } : null;
     state.openArtifact = openKey;
     state.openArtifactTask = taskID;
-    renderArtifact(artifactName, text, truncated);
+    renderArtifact(artifactName, text, truncated, markReviewed);
+    if (!reviewedDigest && reviewedDigestPromise) {
+      appendArtifactNotice(view, 'secure browser digest unavailable; artifact can be inspected but cannot be bound for publication');
+    }
   } catch (err) {
     if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
     state.openArtifact = '';
@@ -2560,11 +3000,11 @@ async function loadArtifactIntoView(openKey, artifactName, url) {
   }
 }
 
-async function loadArtifact(name) {
+async function loadArtifact(name, reviewIntent = true) {
   const detail = state.selectedDetail;
   if (!detail) return;
   const taskID = detail.task_id;
-  await loadArtifactIntoView(name, name, '/coder/v1/tasks/' + encodeURIComponent(taskID) + '/artifacts/' + encodeURIComponent(name));
+  await loadArtifactIntoView(name, name, '/coder/v1/tasks/' + encodeURIComponent(taskID) + '/artifacts/' + encodeURIComponent(name), reviewIntent);
 }
 
 async function loadRestoreArtifact(index, side, name) {
@@ -2682,6 +3122,14 @@ async function restoreCheckpoint(targetCheckpoint) {
   const warning = 'Restore task ' + detail.task_id + ' to checkpoint ' + target + '? ' +
     'Uncommitted agent changes in that task worktree will be overwritten. Active queued or running service work must finish or be cancelled first, and managed background processes must exit or be stopped.';
   if (!window.confirm(warning)) return;
+  // Restore rewrites the patch out from under any earlier review. Clear the
+  // confirmation immediately rather than letting a successful automatic reload
+  // silently inherit approval of the pre-rollback bytes; evidence is cleared as
+  // well because its commands may no longer describe the restored checkout.
+  state.reviewedPatchDigests.delete(detail.task_id);
+  state.reviewedEvidenceDigests.delete(detail.task_id);
+  $('publishReviewed').checked = false;
+  updatePublishControls();
   const reloadArtifact = state.openArtifactTask === detail.task_id &&
     (state.openArtifact === 'patch.diff' || state.openArtifact === 'patch.json') ? state.openArtifact : '';
   state.restoringCheckpoint = true;
@@ -2717,7 +3165,7 @@ async function restoreCheckpoint(targetCheckpoint) {
       state.openArtifactTask = '';
       $('artifactView').textContent = 'patch artifact refresh failed after restore; inspect the task artifact file before trusting it';
     } else if (reloadArtifact && state.selected === detail.task_id && state.openArtifact === reloadArtifact) {
-      await loadArtifact(reloadArtifact);
+      await loadArtifact(reloadArtifact, false);
     }
     // Restore changes both the workspace and the current patch artifact. A full
     // detail refresh also drops now-stale run/transcript projections through the
@@ -2801,6 +3249,10 @@ function resetOperationalReadModels() {
   state.reconcileDrafts.clear();
   state.openArtifact = '';
   state.openArtifactTask = '';
+  state.publications.clear();
+  state.publicationStatuses.clear();
+  state.reviewedPatchDigests.clear();
+  state.reviewedEvidenceDigests.clear();
   state.selected = '';
   state.selectedDetail = null;
   $('workerNotice').textContent = defaultWorkerNotice;
@@ -2868,7 +3320,7 @@ function updateMobileComposerInset() {
 }
 
 function setDetailTab(tab) {
-  const normalized = ['chat', 'runs', 'artifacts', 'operations'].includes(tab) ? tab : 'chat';
+  const normalized = ['chat', 'runs', 'artifacts', 'delivery', 'operations'].includes(tab) ? tab : 'chat';
   document.querySelectorAll('[data-detail-tab]').forEach((button) => {
     const active = button.dataset.detailTab === normalized;
     button.classList.toggle('active', active);
@@ -3036,6 +3488,15 @@ function install() {
   $('issueWatchForm').addEventListener('submit', submitIssueWatch);
   $('revisionForm').addEventListener('submit', submitRevision);
   $('restoreButton').addEventListener('click', () => restoreCheckpoint());
+  $('publishReviewed').addEventListener('change', updatePublishControls);
+  $('publishIncludeEvidence').addEventListener('change', updatePublishControls);
+  $('publishDraft').addEventListener('change', updatePublishControls);
+  $('publishBranch').addEventListener('input', updatePublishControls);
+  $('reviewPatchButton').addEventListener('click', () => reviewArtifactForPublish('patch.diff'));
+  $('reviewEvidenceButton').addEventListener('click', () => reviewArtifactForPublish('evidence.json'));
+  $('publishButton').addEventListener('click', publishSelectedTask);
+  $('refreshPublicationStatusButton').addEventListener('click', refreshSelectedPublicationStatus);
+  $('openDeliveryButton').addEventListener('click', () => setDetailTab('delivery'));
   $('assignmentMigrateButton').addEventListener('click', () => mutateAssignment('migrate'));
   $('assignmentReinstateButton').addEventListener('click', () => mutateAssignment('reinstate'));
   $('assignmentRevokeButton').addEventListener('click', () => mutateAssignment('revoke'));
