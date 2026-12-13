@@ -26,6 +26,7 @@ const (
 	ServiceOperatorMessageAdmitting = "admitting"
 	ServiceOperatorMessageAdmitted  = "admitted"
 	ServiceOperatorMessageFailed    = "failed"
+	ServiceOperatorMessageCancelled = "cancelled"
 )
 
 const (
@@ -42,6 +43,12 @@ var (
 	// ErrServiceOperatorMessageConflict means another service process owns the
 	// admission claim or the row already reached a terminal lifecycle state.
 	ErrServiceOperatorMessageConflict = errors.New("service operator message state conflict")
+	// ErrServiceOperatorMessageNotCancelable means the input has already moved
+	// beyond the only safe recall point. Once admission starts, queue publication
+	// and cancellation can race; the operator must wait for the row either to
+	// return queued after a retryable failure or to become admitted and then
+	// cancel the resulting run.
+	ErrServiceOperatorMessageNotCancelable = errors.New("service operator message cannot be cancelled in its current state")
 )
 
 // ServiceOperatorMessage is one durable operator chat input. Prompt is already
@@ -191,7 +198,7 @@ func ensureServiceOperatorMessageIndex(ctx context.Context, db *sql.DB, d log.SQ
 
 func validateServiceOperatorMessageState(state string) error {
 	switch state {
-	case ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, ServiceOperatorMessageAdmitted, ServiceOperatorMessageFailed:
+	case ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, ServiceOperatorMessageAdmitted, ServiceOperatorMessageFailed, ServiceOperatorMessageCancelled:
 		return nil
 	default:
 		return fmt.Errorf("service operator message state %q is invalid", state)
@@ -496,6 +503,34 @@ func (s *ServiceOperatorMessageStore) ReleaseOperatorMessageClaim(ctx context.Co
 		concatServiceMessageArgs([]any{ServiceOperatorMessageQueued, nextAttempt, cause}, s.store.eqArgs(s.store.scope, id), []any{ServiceOperatorMessageAdmitting}, s.store.eqArg(owner))...)
 	if err != nil {
 		return fmt.Errorf("release service operator message claim: %w", err)
+	}
+	return nil
+}
+
+// CancelQueuedOperatorMessage atomically recalls input that is still queued.
+// The compare-and-swap deliberately excludes admitting rows: admission may
+// already be inside queue publication, and terminalizing the product row at
+// that point could falsely tell the operator that an actually admitted input
+// was recalled. Losing the race is therefore reported as a conflict rather
+// than papered over client-side.
+func (s *ServiceOperatorMessageStore) CancelQueuedOperatorMessage(ctx context.Context, task, id string) error {
+	if err := validateServiceMigrationKey("task", task); err != nil {
+		return err
+	}
+	if err := validateServiceMigrationKey("message id", id); err != nil {
+		return err
+	}
+	res, err := s.store.db.ExecContext(ctx, s.store.query(`UPDATE coder_service_operator_messages SET message_state=?,message_error='',claim_owner='',claim_until_ms=0,next_attempt_ms=0,updated_ms=`+s.store.nowSQL()+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("task_id")+` AND `+s.store.eq("message_id")+` AND message_state=?`),
+		concatServiceMessageArgs([]any{ServiceOperatorMessageCancelled}, s.store.eqArgs(s.store.scope, task, id), []any{ServiceOperatorMessageQueued})...)
+	if err != nil {
+		return fmt.Errorf("cancel queued service operator message: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrServiceOperatorMessageConflict
 	}
 	return nil
 }

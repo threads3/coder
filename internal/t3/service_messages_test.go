@@ -150,3 +150,90 @@ func TestServiceOperatorMessagesForTaskReturnsLatestWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestServiceOperatorMessageCancelOrderingAndClaimRace(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	messages := store.messages
+
+	first, err := messages.CreateOperatorMessage(ctx, "task-cancel", "local/operator/task-cancel", "wrapped first", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := messages.CreateOperatorMessage(ctx, "task-cancel", "local/operator/task-cancel", "wrapped second", "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := messages.CancelQueuedOperatorMessage(ctx, "task-cancel", first.ID); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := messages.OperatorMessage(ctx, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.State != ServiceOperatorMessageCancelled {
+		t.Fatalf("cancelled message projection %+v", cancelled)
+	}
+	earlier, err := messages.HasEarlierPendingOperatorMessage(ctx, second)
+	if err != nil || earlier {
+		t.Fatalf("cancelled predecessor still blocks successor: %v %v", earlier, err)
+	}
+
+	// Once an admission claim wins, cancellation must lose atomically. The
+	// input may already be inside queue publication, so pretending it was
+	// recalled would be a correctness bug rather than a UX improvement.
+	if err := messages.ClaimOperatorMessage(ctx, second.ID, "worker-a", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := messages.CancelQueuedOperatorMessage(ctx, "task-cancel", second.ID); !errors.Is(err, ErrServiceOperatorMessageConflict) {
+		t.Fatalf("claimed message cancellation err=%v", err)
+	}
+}
+
+func TestServiceCancelOperatorMessageIdempotentAndStateAware(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	message, err := store.messages.CreateOperatorMessage(ctx, "task-cancel-service", "local/operator/task-cancel-service", "wrapped", "cancel me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := service.CancelOperatorMessage(ctx, "task-cancel-service", message.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.State != ServiceOperatorMessageCancelled {
+		t.Fatalf("service cancellation projection %+v", cancelled)
+	}
+	again, err := service.CancelOperatorMessage(ctx, "task-cancel-service", message.ID)
+	if err != nil || again.State != ServiceOperatorMessageCancelled {
+		t.Fatalf("idempotent cancellation %+v err=%v", again, err)
+	}
+	if _, err := service.CancelOperatorMessage(ctx, "other-task", message.ID); !errors.Is(err, ErrServiceOperatorMessageNotFound) {
+		t.Fatalf("cross-task cancellation err=%v", err)
+	}
+
+	claimed, err := store.messages.CreateOperatorMessage(ctx, "task-cancel-service", "local/operator/task-cancel-service", "wrapped", "claimed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.messages.ClaimOperatorMessage(ctx, claimed.ID, "worker-a", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.CancelOperatorMessage(ctx, "task-cancel-service", claimed.ID); !errors.Is(err, ErrServiceOperatorMessageNotCancelable) {
+		t.Fatalf("claiming cancellation err=%v", err)
+	}
+}

@@ -338,6 +338,19 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if err := store.messages.MarkOperatorMessageAdmitted(ctx, firstMessage.ID, "worker-network-smoke", task.ID); err != nil {
 				t.Fatal(err)
 			}
+			// Cancellation is terminal only while the row is still queued. Smoke
+			// the exact-collation compare-and-swap on every network backend; an
+			// admitted row such as firstMessage must remain untouched by it.
+			if err := store.messages.CancelQueuedOperatorMessage(ctx, messageTask, secondMessage.ID); err != nil {
+				t.Fatal(err)
+			}
+			cancelledMessage, err := store.messages.OperatorMessage(ctx, secondMessage.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cancelledMessage.State != ServiceOperatorMessageCancelled {
+				t.Fatalf("network cancelled operator message %+v", cancelledMessage)
+			}
 			// Artifact transport is product-owned SQL beside the queue. Exercise a
 			// multi-chunk binary payload here because SQLite unit tests cannot catch
 			// PostgreSQL BYTEA/MySQL LONGBLOB driver and placeholder differences.

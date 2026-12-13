@@ -89,8 +89,7 @@ browser composer
 3. active `queued/running` run 是 admission barrier；paused/outcome-unknown 不直接当 active run（它们在 x/serve 中可能作为独立运行记录保留），但仍会通过真实 input-boundary 检查阻止提前承认。
 4. 重试使用稳定 `agent.Input.Key`，进程在 queue publication 后、标记 admitted 前崩溃时，redelivery 是 durable replay/去重，而不是第二个用户 turn。
 5. transient admission error 使用指数 backoff；稳定退休/权限冲突会 fail-closed 并留在 operator-message 生命周期里，不能静默消失。
-
-v0 仍未实现单独撤回一条尚未 admitted 的聊天消息；operator 可以在 admitted 后取消对应 run。这不是隐藏限制，后续应作为明确的 cancel-message 生命周期补齐。
+6. 仍为 `queued` 的消息可以显式撤回为 `cancelled`：撤回是 SQL compare-and-swap，成功后不再阻塞同 task 后续消息。`admitting` 不能安全撤回，因为 queue publication 可能已经发生；此时操作返回冲突，调用方必须等它因可重试错误回到 `queued`，或在 `admitted` 后取消对应 run。`cancelled` 是终态可见证据，不是把 operator intent 从历史上删除。
 
 ## 生产级发布缺口
 
