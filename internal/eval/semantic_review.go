@@ -161,6 +161,13 @@ func parseSemanticReviewReport(text string) (SemanticReviewReport, bool) {
 	if err := json.Unmarshal(findingsJSON, &findingValues); err != nil {
 		return SemanticReviewReport{}, false
 	}
+	// Keep the evaluator aligned with the host-enforced bounded-review schema.
+	// A reviewer that floods the parent with low-value observations has not
+	// performed the requested materiality triage, even if every individual
+	// finding object is syntactically valid.
+	if len(findingValues) > 3 {
+		return SemanticReviewReport{}, false
+	}
 
 	findings := make([]SemanticReviewFinding, 0, len(findingValues))
 	for _, value := range findingValues {

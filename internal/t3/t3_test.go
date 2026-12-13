@@ -254,7 +254,7 @@ func TestSemanticReviewSubAgentIsRegisteredReadOnly(t *testing.T) {
 			system := requestSystemText(req)
 			sawChildPrompt.Store(strings.Contains(system, "read-only semantic patch reviewer") && strings.Contains(system, "exactly one JSON object") && strings.Contains(system, "only verification_gap findings means \"inconclusive\"") && strings.Contains(system, "overrides any parent-requested report shape") && strings.Contains(system, "not a mandatory checklist") && strings.Contains(system, "Report at most three material findings"))
 			for _, message := range req.Messages {
-				if message.Role == "user" && bytes.Contains(message.Content, []byte("additionalProperties")) && bytes.Contains(message.Content, []byte("confidence")) {
+				if message.Role == "user" && bytes.Contains(message.Content, []byte("additionalProperties")) && bytes.Contains(message.Content, []byte("confidence")) && bytes.Contains(message.Content, []byte("maxItems")) {
 					sawSchemaInjection.Store(true)
 				}
 			}
