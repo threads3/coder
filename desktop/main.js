@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, session } = require('electron');
+const { app, BrowserWindow, dialog, session, shell } = require('electron');
 const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -176,7 +176,21 @@ function installLoopbackAuth(url, token) {
 
 function installNavigationGuard(window, url) {
   const allowedOrigin = url.origin;
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.setWindowOpenHandler((details) => {
+    // Chat links intentionally use target=_blank so model output can never
+    // replace the trusted console surface. Denying the Electron window is the
+    // correct containment decision, but by itself it makes safe transcript
+    // links dead. Open only the same protocol family the Markdown renderer
+    // allows in the user's system browser/mail client; every other scheme is
+    // dropped rather than handed to the OS.
+    try {
+      const target = new URL(details.url);
+      if (target.protocol === 'https:' || target.protocol === 'http:' || target.protocol === 'mailto:') {
+        void shell.openExternal(target.href);
+      }
+    } catch (_) {}
+    return { action: 'deny' };
+  });
   window.webContents.on('will-navigate', (event, target) => {
     try {
       if (new URL(target).origin !== allowedOrigin) event.preventDefault();

@@ -658,8 +658,20 @@ async function main() {
       const electron = process.env.CODER_ELECTRON_BINARY || path.join(repoRoot, 'desktop', 'node_modules', 'electron', 'dist', 'electron');
       if (!fs.existsSync(electron)) throw new Error('Electron binary not found; run npm install in desktop or set CODER_ELECTRON_BINARY');
       log('launching Electron desktop shell');
+      // Linux Electron ultimately delegates shell.openExternal to the desktop
+      // opener. Replace those opener binaries with recorders so the regression
+      // proves the navigation guard forwards a safe chat link without actually
+      // launching a browser on the CI host.
+      const openerBin = path.join(tmp, 'external-open-bin');
+      const openerLog = path.join(tmp, 'external-open.log');
+      fs.mkdirSync(openerBin, { recursive: true });
+      for (const name of ['xdg-open', 'gio']) {
+        const script = path.join(openerBin, name);
+        fs.writeFileSync(script, '#!/bin/sh\nprintf \'%s\\n\' "$@" >> ' + openerLog + '\n', { mode: 0o755 });
+      }
       desktop = await launchElectron(electron, path.join(repoRoot, 'desktop'), {
         ...process.env,
+        PATH: openerBin + path.delimiter + (process.env.PATH || ''),
         DISPLAY: process.env.DISPLAY || ':0',
         CODER_SERVE_URL: baseURL,
         CODER_BINARY: path.join(tmp, 'coder'),
@@ -687,6 +699,8 @@ async function main() {
         assert.ok(desktopState.taskText.includes('repo · '), 'desktop sees the shared task');
         assert.equal(desktopState.hasMarkdown, true, 'desktop sees the same durable queued markdown message');
         assert.equal(desktopState.transcriptError, false, 'queue-first missing thread log must not render as a transcript failure');
+        await desktopCDP.evaluate(`document.querySelector('a.markdown-link[href="https://example.com/docs"]')?.click()`);
+        await waitFor(async () => fs.existsSync(openerLog) && fs.readFileSync(openerLog, 'utf8').includes('https://example.com/docs'), 'desktop safe external link dispatch', 5000, 100);
         const desktopShot = await desktopCDP.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
         fs.writeFileSync(path.join(shotDir, 'desktop-shared-state.png'), Buffer.from(desktopShot.data, 'base64'));
         assert.deepEqual(desktopCDP.exceptions, [], 'desktop runtime exceptions');
