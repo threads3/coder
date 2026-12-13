@@ -1134,8 +1134,11 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   /* Keep the primary chat action available while the transcript uses normal
      document scrolling. The fixed composer is inside the hidden chat panel,
      so it cannot leak into Runs/Artifacts/Operations or the other top-level
-     views; the bottom padding preserves room for the final message. */
-  .chat-panel { padding-bottom: 132px; }
+     views. Its height is content-dependent because the textarea autosizes;
+     console.js publishes the measured height as --mobile-composer-inset so a
+     multiline draft cannot cover docked approval buttons at the end of the
+     page. */
+  .chat-panel { padding-bottom: var(--mobile-composer-inset, 132px); }
   .chat-composer {
     position: fixed;
     left: 62px;
@@ -1148,7 +1151,7 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   }
   /* Transient feedback must not cover the primary send action while the
      composer is pinned on narrow screens. */
-  .toast { bottom: 148px; }
+  .toast { bottom: calc(var(--mobile-composer-inset, 132px) + 16px); }
 
   .view:not(#view-tasks) { padding: 10px; }
   .form-grid, #detailMeta { grid-template-columns: 1fr; }

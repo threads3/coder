@@ -2761,6 +2761,18 @@ function setView(view, updateHash = true) {
   if (updateHash && location.hash !== '#' + normalized) history.replaceState(null, '', '#' + normalized);
 }
 
+function updateMobileComposerInset() {
+  const composer = document.querySelector('.chat-composer');
+  if (!composer) return;
+  // The fixed mobile composer is removed from document flow. Publish its real
+  // height (plus breathing room) so the chat panel reserves exactly enough
+  // scrollable space for approval buttons and the final transcript row even
+  // when a multiline draft expands the textarea.
+  const height = composer.getBoundingClientRect().height;
+  const inset = Math.max(132, Math.ceil(height + 18));
+  document.documentElement.style.setProperty('--mobile-composer-inset', inset + 'px');
+}
+
 function setDetailTab(tab) {
   const normalized = ['chat', 'runs', 'artifacts', 'operations'].includes(tab) ? tab : 'chat';
   document.querySelectorAll('[data-detail-tab]').forEach((button) => {
@@ -2774,6 +2786,7 @@ function setDetailTab(tab) {
     panel.classList.toggle('hidden', !active);
     panel.hidden = !active;
   });
+  updateMobileComposerInset();
 }
 
 function installSplitter() {
@@ -2897,8 +2910,14 @@ function install() {
     const textarea = $('revisionPrompt');
     textarea.style.height = 'auto';
     textarea.style.height = Math.min(Math.max(textarea.scrollHeight, 64), 180) + 'px';
+    updateMobileComposerInset();
   };
   $('revisionPrompt').addEventListener('input', autosizeComposer);
+  window.addEventListener('resize', updateMobileComposerInset);
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(updateMobileComposerInset).observe(document.querySelector('.chat-composer'));
+  }
+  autosizeComposer();
   $('revisionPrompt').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();

@@ -626,6 +626,18 @@ async function main() {
     assert.ok(mobileLayout.detailTop < 360, 'mobile task detail must start near the top after a compact task list');
     assert.ok(mobileLayout.taskListMaxHeight <= 320, 'mobile task list is bounded');
     assert.ok(!mobileLayout.columns.includes(' '), 'mobile workspace collapses to one column');
+    const mobileComposerGrowth = await cdp.evaluate(`(() => {
+      const input = document.querySelector('#revisionPrompt');
+      input.value = Array.from({ length: 9 }, (_, index) => 'line ' + index).join('\\n');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const composerHeight = document.querySelector('.chat-composer').getBoundingClientRect().height;
+      const reserved = parseFloat(getComputedStyle(document.querySelector('[data-detail-panel="chat"]')).paddingBottom);
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return { composerHeight, reserved };
+    })()`);
+    assert.ok(mobileComposerGrowth.composerHeight > 150, 'multiline mobile composer grows');
+    assert.ok(mobileComposerGrowth.reserved >= mobileComposerGrowth.composerHeight, 'mobile chat reserves scroll space for the expanded fixed composer');
     const mobileShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-mobile.png'), Buffer.from(mobileShot.data, 'base64'));
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
