@@ -919,6 +919,21 @@ func TestEstimateCaseCostHandlesGlobMetacharactersInOutputPath(t *testing.T) {
 	}
 }
 
+func TestEstimateCostTreatsOpenRouterFreeModelsAsKnownZero(t *testing.T) {
+	usage := &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true}
+	cost, known := estimateCost("openrouter:nvidia/nemotron-3-ultra-550b-a55b:free", usage)
+	if !known || cost != 0 {
+		t.Fatalf("OpenRouter free model cost=%v known=%v, want exact zero cost", cost, known)
+	}
+	cost, known = estimateRequestCost("openrouter:nvidia/nemotron-3-ultra-550b-a55b:free", usage)
+	if !known || cost != 0 {
+		t.Fatalf("OpenRouter free request cost=%v known=%v, want exact zero cost", cost, known)
+	}
+	if _, known := estimateCost("openrouter:nvidia/nemotron-3-ultra-550b-a55b:free", &schema.Usage{Known: false}); known {
+		t.Fatal("free model with unknown usage was incorrectly treated as fully measured")
+	}
+}
+
 func TestEstimateCostUsesCatalogPricing(t *testing.T) {
 	cost, known := estimateCost("openai:gpt-5", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
 	if !known {

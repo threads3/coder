@@ -1087,6 +1087,15 @@ func estimateCostAtAggregation(spec string, usage *schema.Usage, cumulative bool
 	if usage == nil || !usage.Known {
 		return 0, false
 	}
+	// OpenRouter encodes zero-priced variants with a `:free` suffix. Those
+	// models are absent from the generic model catalog because OpenRouter is a
+	// routing layer with a frequently changing vendor catalog, but the suffix is
+	// part of the public model spelling and means the caller is not charged for
+	// the request. Treat it as an exact zero rather than unknown: unknown would
+	// make a deliberate zero-cost benchmark look like missing telemetry.
+	if providerName, modelName, ok := strings.Cut(spec, ":"); ok && strings.EqualFold(providerName, "openrouter") && strings.HasSuffix(modelName, ":free") {
+		return 0, true
+	}
 	// Eval cost evidence must use the same provider-qualified catalog as the
 	// runtime budget and TUI cost surfaces. The older DefaultPricing table is
 	// only a broad fallback and can be materially wrong for prompt-cache prices;
