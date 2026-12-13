@@ -117,7 +117,7 @@ target-8 是刻意选择的 8 个旧 unresolved case，不是固定 50 题对照
 
 fixed-50 运行 `semantic-review50-freefirst-v2` 覆盖同一 SWE-bench Lite 固定 50 题，模型策略是 OpenRouter `meta/muse-ember-1.1:free` 优先、本地 18 requests/min 限流，达到 OpenRouter 报告的免费日限额后由 DeepSeek Flash fallback 接管。最终 parent/child assistant 调用混合为 **699 次 OpenRouter free + 2937 次 DeepSeek Flash**。因此它不是严格 controlled DeepSeek-only baseline comparison；下面同时给出全量结果和“无任何 OpenRouter assistant message 的 41 个 pure-DeepSeek case”子集。该策略是运营成本验证，不是模型能力隔离实验。
 
-本轮二进制先于两个后续修正：它仍会把单数名词短语 `passing test` 误报为 false claim，也还没有“首轮验证保持聚焦、先 review 再跑大矩阵”的 workflow 强化。下面的原始 artifact 计数保留这两个事实；修正后的结论单独标注。
+本轮二进制先于若干后续修正：它仍会把单数名词短语 `passing test` 误报为 false claim，也还没有“首轮验证保持聚焦、先 review 再跑大矩阵”的 workflow 强化；review middleware 后续又补齐了同一 assistant reply 批量重复 delegation、以及 diff 证据必须位于实际 CANDIDATE_DIFF section 的边界。下面的原始 artifact 计数保留这些事实；修正后的结论单独标注。
 
 ### 官方结果和 case 迁移
 
