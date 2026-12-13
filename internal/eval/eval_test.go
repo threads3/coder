@@ -680,6 +680,178 @@ func TestShellEvidenceRunsInBaselineAttributesFinalTestDirectory(t *testing.T) {
 	}
 }
 
+func writeAssistantUsageLog(t *testing.T, configDir, thread string, messages ...map[string]any) {
+	t.Helper()
+	logDir := filepath.Join(configDir, "sessions", "workspace-test", thread)
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entries := make([]map[string]any, 0, len(messages))
+	for i, message := range messages {
+		entries = append(entries, map[string]any{
+			"id":   fmt.Sprintf("entry-%s-%d", thread, i),
+			"type": "message",
+			"data": message,
+		})
+	}
+	line, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "session.v2.jsonl"), append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assistantUsageMessage(id, provider, model string, input, output, cacheRead int64) map[string]any {
+	return map[string]any{
+		"id":       id,
+		"role":     "assistant",
+		"provider": provider,
+		"model":    model,
+		"usage": map[string]any{
+			"input_tokens":      input,
+			"output_tokens":     output,
+			"cache_read_tokens": cacheRead,
+			"known":             true,
+		},
+	}
+}
+
+func TestCaseUsageAndCostIncludesDelegatedChildThreadUsage(t *testing.T) {
+	dir := t.TempDir()
+	writeAssistantUsageLog(t, dir, "thread-parent",
+		assistantUsageMessage("parent-call", "deepseek", "deepseek-flash", 1000, 500, 0))
+	writeAssistantUsageLog(t, dir, "thread-parent-task-review",
+		assistantUsageMessage("review-call", "deepseek", "deepseek-flash", 2000, 1000, 10000))
+	// Fork-like inspection copies can carry the same durable logical message
+	// into another thread file. The API call happened once, so exact accounting
+	// deduplicates by message ID rather than by file path.
+	writeAssistantUsageLog(t, dir, "thread-parent-task-review-copy",
+		assistantUsageMessage("review-call", "deepseek", "deepseek-flash", 2000, 1000, 10000))
+
+	// The fallback root aggregate deliberately contains only the parent call.
+	// Exact durable evidence must add the semantic-review child rather than
+	// making delegated review look free.
+	fallback := &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true}
+	usage, cost, known := caseUsageAndCost("deepseek:deepseek-flash", dir, fallback)
+	if !known {
+		t.Fatal("complete parent+child session cost is unknown")
+	}
+	if usage == nil || usage.InputTokens != 3000 || usage.OutputTokens != 1500 || usage.CacheReadTokens != 10000 || !usage.Known {
+		t.Fatalf("aggregated usage %+v", usage)
+	}
+	parentCost, parentKnown := estimateCost("deepseek:deepseek-flash", &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true})
+	childCost, childKnown := estimateCost("deepseek:deepseek-flash", &schema.Usage{InputTokens: 2000, OutputTokens: 1000, CacheReadTokens: 10000, Known: true})
+	if !parentKnown || !childKnown {
+		t.Fatal("test fixture model unexpectedly has unknown catalog cost")
+	}
+	if math.Abs(cost-(parentCost+childCost)) > 1e-12 {
+		t.Fatalf("cost %.12f, want parent+child %.12f", cost, parentCost+childCost)
+	}
+	if math.Abs(cost-parentCost) < 1e-12 {
+		t.Fatal("delegated child usage was not included in case cost")
+	}
+}
+
+func writeSessionEntriesLog(t *testing.T, configDir, thread string, entries ...map[string]any) {
+	t.Helper()
+	logDir := filepath.Join(configDir, "sessions", "workspace-test", thread)
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "session.v2.jsonl"), append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func usageEntry(id, kind, provider, model, copiedFromThread string, input, output int64) map[string]any {
+	return map[string]any{
+		"id":   id,
+		"type": "usage",
+		"data": map[string]any{
+			"kind":               kind,
+			"provider":           provider,
+			"model":              model,
+			"copied_from_thread": copiedFromThread,
+			"usage": map[string]any{
+				"input_tokens":  input,
+				"output_tokens": output,
+				"known":         true,
+			},
+		},
+	}
+}
+
+func TestCaseUsageAndCostIncludesDirectAuxiliaryUsageEntries(t *testing.T) {
+	dir := t.TempDir()
+	writeSessionEntriesLog(t, dir, "thread-parent",
+		map[string]any{
+			"id":   "entry-message",
+			"type": "message",
+			"data": assistantUsageMessage("parent-call", "deepseek", "deepseek-flash", 1000, 500, 0),
+		},
+		usageEntry("entry-summary", "auxiliary", "deepseek", "deepseek-flash", "", 200, 100),
+		// Parent-thread subagent rollups duplicate child-thread assistant usage
+		// that this scanner already reads at the exact-once source. They must stay
+		// excluded even while direct auxiliary summarization calls are included.
+		usageEntry("entry-rollup", "subagent", "deepseek", "deepseek-flash", "thread-child", 9999, 9999),
+	)
+
+	usage, cost, known := caseUsageAndCost("deepseek:deepseek-flash", dir, nil)
+	if !known {
+		t.Fatal("assistant plus direct auxiliary usage cost is unknown")
+	}
+	if usage == nil || usage.InputTokens != 1200 || usage.OutputTokens != 600 {
+		t.Fatalf("aggregated usage %+v", usage)
+	}
+	// deepseek-flash catalog rates are $0.15/M input and $0.60/M output.
+	want := (1200.0*0.15 + 600.0*0.60) / 1_000_000
+	if math.Abs(cost-want) > 1e-12 {
+		t.Fatalf("cost %.12f, want %.12f", cost, want)
+	}
+}
+
+func TestCaseUsageAndCostPricesTieredIndividualRequests(t *testing.T) {
+	dir := t.TempDir()
+	writeAssistantUsageLog(t, dir, "thread-parent",
+		assistantUsageMessage("large-call", "anthropic", "claude-haiku-5-5", 100001, 10, 0))
+
+	usage, cost, known := caseUsageAndCost("anthropic:claude-haiku-5-5", dir, nil)
+	if !known {
+		t.Fatal("one tier-crossing request made exact per-message cost unknown")
+	}
+	if usage == nil || usage.InputTokens != 100001 || usage.OutputTokens != 10 {
+		t.Fatalf("aggregated usage %+v", usage)
+	}
+	// claude-haiku-5-5 crosses its >100k input tier for this single request:
+	// $0.50/M input and $2.50/M output.
+	want := (100001.0*0.50 + 10.0*2.50) / 1_000_000
+	if math.Abs(cost-want) > 1e-12 {
+		t.Fatalf("cost %.12f, want %.12f", cost, want)
+	}
+}
+
+func TestCaseUsageAndCostMarksIncompleteDurableUsageUnknown(t *testing.T) {
+	dir := t.TempDir()
+	writeAssistantUsageLog(t, dir, "thread-parent",
+		assistantUsageMessage("priced-call", "deepseek", "deepseek-flash", 1000, 500, 0),
+		map[string]any{"id": "unreported-call", "role": "assistant", "provider": "deepseek", "model": "deepseek-flash"})
+
+	fallback := &schema.Usage{InputTokens: 1000, OutputTokens: 500, Known: true}
+	usage, cost, known := caseUsageAndCost("deepseek:deepseek-flash", dir, fallback)
+	if known || cost != 0 {
+		t.Fatalf("incomplete usage cost=%v known=%v", cost, known)
+	}
+	if usage == nil || usage.Known || usage.InputTokens != 1000 || usage.OutputTokens != 500 {
+		t.Fatalf("partial usage evidence %+v", usage)
+	}
+}
+
 func TestEstimateCaseCostRejectsMixedModelAttribution(t *testing.T) {
 	writeSessionLog := func(provider, model string) string {
 		dir := t.TempDir()
