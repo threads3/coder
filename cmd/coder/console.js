@@ -1090,11 +1090,31 @@ function appendQueuedOperatorMessages(box, inputKeys) {
     const label = failed ? 'you · not admitted' : (message.state === 'admitted' ? 'you · admitted' : 'you · queued');
     card.appendChild(el('div', 'transcript-role', label));
     card.appendChild(el('div', 'transcript-text', transcriptText(operatorText, 6000)));
-    const status = failed
+    let status = failed
       ? 'Admission failed: ' + (message.error || 'unknown error')
       : (message.state === 'admitted'
         ? 'Admitted to durable run ' + (message.run_id || '(pending run id)') + '; the transcript appears when execution records it.'
         : 'Durable input is waiting for the next safe turn boundary.');
+    if (!failed && message.state === 'admitted' && message.run_id) {
+      const detail = state.selectedDetail || {};
+      const runsState = state.runs.get(detail.task_id) || { items: [] };
+      const run = (runsState.items || []).find((item) => item.id === message.run_id);
+      if (run && (run.status === 'done' || run.status === 'paused' || run.status === 'outcome_unknown')) {
+        // These states can only be reached after execution consumed the keyed
+        // input. Hiding on run state also prevents very old admitted rows from
+        // reappearing merely because their receipt aged out of the bounded
+        // console transcript tail.
+        continue;
+      }
+      if (run && (run.status === 'cancelled' || run.status === 'failed')) {
+        // Cancellation is especially important before worker startup: the run
+        // row can be terminal without ever recording this input. Do not keep
+        // promising a future transcript for a run that can no longer execute.
+        status = 'Run ' + message.run_id + ' ended as ' + run.status + ' before this exact input receipt was visible; it will not execute as part of that run. Send the instruction again if it is still needed.';
+      } else if (run && run.status === 'running') {
+        status = 'Admitted to durable run ' + message.run_id + '; execution has started and the transcript appears when the input is recorded.';
+      }
+    }
     card.appendChild(el('div', 'muted small', status));
     box.appendChild(card);
     rendered++;
