@@ -48,7 +48,7 @@ func testIssueIntake(task string, number int) ServiceIssueIntake {
 // exact state the operator chose; deletion requires pause so removing a row is
 // never a stealthy way to mutate currently active polling intent.
 func TestServiceIssueWatchLifecycle(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -91,7 +91,7 @@ func TestServiceIssueWatchLifecycle(t *testing.T) {
 // watch must converge on the first task/provision generation instead of
 // allocating a second remote checkout for the same issue identity.
 func TestServiceIssueProvisionDedupe(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -142,7 +142,7 @@ func TestServiceIssueTemplateRejectsPrefilledInput(t *testing.T) {
 // older enabled snapshot cannot still admit new issue input. Existing rows are
 // deliberately unaffected; this boundary controls only new admissions.
 func TestServiceIssueAdmissionHonorsPausedWatch(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +172,7 @@ func TestServiceIssueAdmissionHonorsPausedWatch(t *testing.T) {
 // change in between. Admission from that old snapshot must fail even though
 // the current row is enabled again.
 func TestServiceIssueAdmissionRejectsStaleWatchRevision(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -204,7 +204,7 @@ func TestServiceIssueAdmissionRejectsStaleWatchRevision(t *testing.T) {
 // The second spelling must converge on the original task rather than cloning
 // and executing the same issue again.
 func TestServiceIssueRenameKeepsDedupe(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -244,7 +244,7 @@ func TestServiceIssueIntakeKeyUsesImmutableIssueID(t *testing.T) {
 // transaction. Every loser must observe duplicate intent without creating its
 // preallocated provision row; the winner's prompt remains the sole authority.
 func TestServiceIssueProvisionConcurrentDedupe(t *testing.T) {
-	dir := t.TempDir()
+	dir := serviceTestRoot(t)
 	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)

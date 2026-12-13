@@ -91,6 +91,19 @@ browser composer
 5. transient admission error 使用指数 backoff；稳定退休/权限冲突会 fail-closed 并留在 operator-message 生命周期里，不能静默消失。
 6. 仍为 `queued` 且 `attempt_count=0` 的消息可以显式撤回为 `cancelled`：撤回是 SQL compare-and-swap，成功后不再阻塞同 task 后续消息。`admitting` 不能安全撤回，因为 queue publication 可能已经发生；曾经进入 admission 后因可重试错误回到 `queued` 的行同样不能撤回，因为该错误本身是 outcome-unknown publication。调用方必须等待它 terminal/admitted，或在 `admitted` 后取消对应 run。`cancelled` 是终态可见证据，不是把 operator intent 从历史上删除。
 
+## GUI hardening：首条输入、Markdown、可访问性和真实浏览器回归
+
+后续 hardening 里程碑把“高质感”从手工观感变成可回归验证的产品边界：
+
+1. 本地 intake 的首个 prompt 也走同一条 durable operator-message 生命周期，而不是绕过它直接 `EnqueuePrompt`。因此任务在第一 worker 创建 thread log 之前就能在 Chat 中显示 opening input，并继承同样的稳定 input key、ordering、outcome-unknown admission 和撤回语义。远程 intake 仍使用 `coder-provision/<task-id>` 作为 provisioning 恢复的稳定 input key；控制台只把已完成 provisioning spec 中的 prompt 做显示投影，不把它伪装成第二条 durable 输入。长 transcript 中 receipt 可能超出可见 tail，因此 terminal opening run 的非执行提示必须先读取线程 head 的不可变 input-key 证据；证据不可用时明确显示 unknown，而不是建议 operator 盲目重发。
+2. Chat transcript 支持受限 Markdown：段落、heading、list、quote、行内/围栏代码、asterisk emphasis/strong 和安全 http/https/mailto link。渲染器先把输入解析为 AST，再用 DOM text node 挂载；它不拼接 HTML、不使用 `innerHTML`，所以模型输出中的 HTML、图片和 `javascript:` link 只能作为文本或无效 link 呈现，不能成为 markup/script。underscore emphasis 明确不在子集内，避免 `snake_case`/`__dunder__` 在复制时丢失下划线。
+3. tool use/result 默认成为紧凑可折叠节点，错误结果自动展开；长 JSON/命令输出仍在边界内滚动，不让一条工具结果淹没整段对话。tool result 通过可见 branch 的 `tool_call_id` 跨 model-wire message 关联真实工具名。operator revision 的 durable transcript 仍保留安全包装作为审计事实，但 chat 会用不可变 `operator-message/<id>` receipt 精确投影回 operator 原文，不把内部包装伪装成用户输入。
+4. detail tabs 使用 roving `tabindex`、方向键/Home/End、`aria-controls`/`aria-labelledby` 和真实 `hidden` panel；splitter 可键盘调整并持久化；composer 高度随输入 autosize。颜色 token 至少按 WCAG AA 正文对比度约束调整，且提供 `prefers-reduced-motion` 降级。
+5. `cmd/coder/console_e2e.js` 是真实浏览器 CDP harness：它构建真实 coder binary、创建临时 Git repo、启动 control-plane-only service、粘贴 token 连接 console，并验证 opening input、Markdown/XSS 边界、keyboard contract、splitter、主题、移动布局和浏览器 runtime exception。移动布局契约要求任务列表紧凑、detail 不从半个空屏之后开始、chat composer 固定在 viewport 底部，toast 不覆盖 Send。随后它启动真实独立 `coder worker`，让生产 OpenAI streaming adapter 对 loopback fixture 执行一次真实 durable tool call，并在浏览器中断言 tool use/result 的渲染、跨消息工具名关联和归因；tool output 不会假借 model-wire `user` 角色显示成 operator 发言。它还等待 queued operator projection 被不可变 keyed input receipt 替换，防止同一条输入在 chat 中重复。加 `--desktop` 时还通过 xvfb/Electron 验证 Web/Desktop 共享状态以及 renderer 读不到 operator token；安全外链仍交给系统浏览器/mail client，若 OS launcher 拒绝，主进程把受限错误事件传回共享 console 显示，而不是留下 unhandled rejection。harness 关闭时会等待并清理浏览器/Electron profile，避免 CI 或本机泄漏临时凭证状态。
+6. `cmd/coder/testdata/console-empty-dark.png` 是空 dark shell 的 1440×960 视觉基线；harness 在同一个 Chrome 页面内用 canvas 做 absolute-pixel diff，CI 阈值为 2%，因此不依赖宿主机 ImageMagick/独立图像工具版本。它只防止 shell/layout 无意漂移，不能替代完整产品旅程截图审查。确有有意视觉变更时才用 `--write-baseline` 更新，并在 PR 中说明。
+
+这些验证仍不是完整可访问性审计：尚未覆盖屏幕阅读器矩阵、axe 自动扫描、Windows/macOS 桌面 shell、触摸设备或高倍缩放；也不能把 Linux xvfb 的 Electron 结果等同于签名生产安装包。
+
 ## 生产级发布缺口
 
 M6 之后仍不能把 coder 对外宣称生产级。GUI 只是生产化的必要部分，剩余硬性缺口包括：
@@ -100,7 +113,7 @@ M6 之后仍不能把 coder 对外宣称生产级。GUI 只是生产化的必要
 3. 分发与运维：桌面安装包签名、自动更新、崩溃上报、遥测、日志导出、升级迁移、离线安装包。
 4. 可靠基准：严格信息隔离后的 controlled benchmark、召回/误报统计、成本和延迟 SLO。
 5. GitHub 产品闭环：webhook/event-driven intake、PR 回写、review comment 处理、组织级权限模型。
-6. Web console 的浏览器兼容矩阵、可访问性审计、端到端测试和视觉回归。
+6. Web console 的完整浏览器兼容矩阵、屏幕阅读器/axe 可访问性审计、触摸和高倍缩放验证，以及覆盖更多用户旅程的视觉回归。
 
 因此 M6 的完成标准是“高质感单 operator GUI beta”，不是“生产级 SaaS/企业产品”。
 
@@ -123,4 +136,6 @@ v0 的 npm 依赖只用于桌面壳开发和运行，不进入 Go binary，也�
 - service control 集成测试必须覆盖“审批暂停时连续两条聊天输入，恢复后按提交顺序进入 transcript”；这不是 UI 细节，而是 durable chat-first 的核心正确性。
 - 静态 UI 不访问外部字体、图片或脚本，CSP 保持 `default-src 'self'`。
 - Electron shell 的 main/preload 都做 `node --check`；开发依赖不进入 Go binary。
+- Markdown parser 有 `node --test` 单元测试；真实浏览器 harness 还必须在页面内证明受信 link 可点、危险 link/HTML 没有变成元素，以及 opening input 在首个 worker run 前可见。
+- CI 运行 `xvfb-run -a node cmd/coder/console_e2e.js --desktop`：同一 harness 覆盖 Web、Electron 共享状态、keyboard/splitter/theme/mobile contracts 和空 shell 视觉基线。本地手动补充审查仍应检查长 transcript、审批、artifact、restore/migration 等 harness 尚未覆盖的高风险界面。
 - 需要真实 UI 验证时，用本地 service 和测试 token 检查 Web 与桌面：连接、任务列表、transcript、审批、artifact、主题切换、导航和响应式布局。任何桌面特有能力都必须同时确认 renderer 读不到 token。

@@ -10,7 +10,7 @@ import (
 )
 
 func TestPolicySnapshotLayersUserDefaultThenExplicitFiles(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	write := func(path, text string) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
@@ -18,7 +18,7 @@ func TestPolicySnapshotLayersUserDefaultThenExplicitFiles(t *testing.T) {
 		}
 	}
 	write(filepath.Join(state, "policy.json"), `{"version":1,"tool_rules":[{"tool":"bash","decision":"allow","commands":["go test"]}],"file_rules":[{"decision":"deny","operations":["read"],"paths":["generated/**"]}]}`)
-	explicit := filepath.Join(t.TempDir(), "project-policy.json")
+	explicit := filepath.Join(coderTestRoot(t), "project-policy.json")
 	write(explicit, `{"version":1,"file_rules":[{"decision":"allow","operations":["read"],"paths":["generated/**"]}]}`)
 
 	flags := &policyFlags{files: policyFilesFlag{explicit}}
@@ -47,8 +47,8 @@ func TestPolicySnapshotLayersUserDefaultThenExplicitFiles(t *testing.T) {
 }
 
 func TestPolicySnapshotIgnoresProjectFileUnlessExplicit(t *testing.T) {
-	state := t.TempDir()
-	repoPolicy := filepath.Join(t.TempDir(), "policy.json")
+	state := coderTestRoot(t)
+	repoPolicy := filepath.Join(coderTestRoot(t), "policy.json")
 	if err := os.WriteFile(repoPolicy, []byte(`{"version":1,"tool_rules":[{"tool":"bash","decision":"deny"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestPolicySnapshotIgnoresProjectFileUnlessExplicit(t *testing.T) {
 func TestTaskConfigRoundTripsPolicySnapshot(t *testing.T) {
 	raw := json.RawMessage(`{"version":1,"tool_rules":[{"tool":"bash","decision":"deny"}]}`)
 	w := workspace.Workspace{Policy: append(json.RawMessage(nil), raw...)}
-	cfg, err := taskConfig(t.TempDir(), w)
+	cfg, err := taskConfig(coderTestRoot(t), w)
 	if err != nil {
 		t.Fatal(err)
 	}

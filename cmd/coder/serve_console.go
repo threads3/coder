@@ -27,7 +27,7 @@ import (
 // navigation. Every data endpoint behind the UI still requires the operator
 // token explicitly.
 //
-//go:embed console.html console.js console.css
+//go:embed console.html console.js console_markdown.js console.css
 var consoleAssets embed.FS
 
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -204,7 +204,7 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "console.html":
 		contentType = "text/html; charset=utf-8"
-	case "console.js":
+	case "console.js", "console_markdown.js":
 		contentType = "text/javascript; charset=utf-8"
 	case "console.css":
 		contentType = "text/css; charset=utf-8"

@@ -66,7 +66,7 @@ func newGitHubIssueFixture(t *testing.T, fetched *atomic.Int32) *httptest.Server
 // row, and a repeated poll converges through the SQL dedupe key rather than
 // allocating another task or refetching prompt content.
 func TestServiceIssueWatchPollingDedupesAdmission(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	service := newIssueWatchTestService(t, state)
 	var fetched atomic.Int32
 	githubServer := newGitHubIssueFixture(t, &fetched)
@@ -126,7 +126,7 @@ func TestServiceIssueWatchPollingDedupesAdmission(t *testing.T) {
 // automation configuration is destructive operational intent, while dedupe
 // rows remain durable evidence even after configuration removal.
 func TestServiceIssueWatchAPI(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	service := newIssueWatchTestService(t, state)
 	control := serviceControl{state: state, service: service, launch: issueWatchTestLaunch()}
 	api := httptest.NewServer(control.handler("control-token", service.Handler()))
@@ -166,7 +166,7 @@ func TestServiceIssueWatchAPI(t *testing.T) {
 }
 
 func TestServiceIssueWatchAPIRejectsMissingModel(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	service := newIssueWatchTestService(t, state)
 	launch := issueWatchTestLaunch()
 	launch.Model = ""
@@ -213,7 +213,7 @@ func TestValidateServiceIssueWatchRequiresModel(t *testing.T) {
 func TestServiceIssueWatchCloneEndToEnd(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	ctx := t.Context()
-	root := t.TempDir()
+	root := coderTestRoot(t)
 	repo := provisionTestRepo(t, root, "watch-origin")
 	control, target, targetPlacement, targetState := provisionTestServices(t, root)
 	var fetched atomic.Int32
@@ -263,7 +263,7 @@ func TestServiceIssueWatchCloneEndToEnd(t *testing.T) {
 // issue must still reach the atomic intake boundary instead of being hidden
 // behind them on every later poll.
 func TestServiceIssueWatchReachesOlderIssueBehindDedupedNewer(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	service := newIssueWatchTestService(t, state)
 	watch, err := validateServiceIssueWatchRequest(serviceIssueWatchRequest{
 		Repo: "threads3/coder", Placement: "coder-exec-target",
@@ -344,7 +344,7 @@ func TestServiceIssueWatchReachesOlderIssueBehindDedupedNewer(t *testing.T) {
 // Restarting the process intentionally discards this optimization and scans
 // fully again rather than risking permanent omission.
 func TestServiceIssueWatchPollerUsesOverlapHighWater(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	service := newIssueWatchTestService(t, state)
 	watch, err := validateServiceIssueWatchRequest(serviceIssueWatchRequest{
 		Repo: "threads3/coder", Placement: "coder-exec-target",

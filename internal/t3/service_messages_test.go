@@ -9,7 +9,7 @@ import (
 
 func TestServiceOperatorMessageStoreOrderingAndClaims(t *testing.T) {
 	ctx := context.Background()
-	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestServiceOperatorMessageStoreOrderingAndClaims(t *testing.T) {
 
 func TestServiceAdmittableOperatorMessagesIncludeOldestPerTask(t *testing.T) {
 	ctx := context.Background()
-	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestServiceAdmittableOperatorMessagesIncludeOldestPerTask(t *testing.T) {
 
 func TestServiceOperatorMessagesForTaskReturnsLatestWindow(t *testing.T) {
 	ctx := context.Background()
-	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestServiceOperatorMessagesForTaskReturnsLatestWindow(t *testing.T) {
 
 func TestServiceOperatorMessageCancelOrderingAndClaimRace(t *testing.T) {
 	ctx := context.Background()
-	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestServiceOperatorMessageCancelOrderingAndClaimRace(t *testing.T) {
 
 func TestServiceCancelOperatorMessageIdempotentAndStateAware(t *testing.T) {
 	ctx := context.Background()
-	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -17,7 +17,7 @@ import (
 
 func statusWorkspaceFixture(t *testing.T, state, issueRepository, publishedURL, publishedSHA string) workspace.Workspace {
 	t.Helper()
-	repo := t.TempDir()
+	repo := coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(repo+"/sample.txt", []byte("fixture\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -43,7 +43,7 @@ func statusWorkspaceFixture(t *testing.T, state, issueRepository, publishedURL, 
 }
 
 func TestTaskStatusReadsPublishedPullRequest(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	const sha = "0123456789012345678901234567890123456789"
 	statusWorkspaceFixture(t, state, "threads3/coder", "https://github.com/threads3/coder/pull/12", sha)
@@ -102,7 +102,7 @@ func TestTaskStatusReadsPublishedPullRequest(t *testing.T) {
 }
 
 func TestTaskStatusRejectsCrossRepositoryMetadata(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	statusWorkspaceFixture(t, state, "threads3/coder", "https://github.com/other/project/pull/12", "0123456789012345678901234567890123456789")
 	var stdout bytes.Buffer

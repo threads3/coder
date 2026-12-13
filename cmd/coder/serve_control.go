@@ -131,16 +131,19 @@ type serviceIntakeRequest struct {
 }
 
 type serviceIntakeResponse struct {
-	TaskID            string `json:"task_id"`
-	Agent             string `json:"agent"`
-	Thread            string `json:"thread"`
-	RunID             string `json:"run_id,omitempty"`
-	Workspace         string `json:"workspace,omitempty"`
-	Model             string `json:"model"`
-	ApprovalMode      string `json:"approval_mode"`
-	Status            string `json:"status"`
-	TargetPlacement   string `json:"target_placement,omitempty"`
-	CheckpointWarning string `json:"checkpoint_warning,omitempty"`
+	TaskID               string `json:"task_id"`
+	Agent                string `json:"agent"`
+	Thread               string `json:"thread"`
+	RunID                string `json:"run_id,omitempty"`
+	Workspace            string `json:"workspace,omitempty"`
+	Model                string `json:"model"`
+	ApprovalMode         string `json:"approval_mode"`
+	Status               string `json:"status"`
+	OperatorMessageID    string `json:"operator_message_id,omitempty"`
+	OperatorMessageState string `json:"operator_message_state,omitempty"`
+	OperatorMessageError string `json:"operator_message_error,omitempty"`
+	TargetPlacement      string `json:"target_placement,omitempty"`
+	CheckpointWarning    string `json:"checkpoint_warning,omitempty"`
 }
 
 type serviceProvisionResponse struct {
@@ -1052,9 +1055,12 @@ func (c serviceControl) cancelProvision(w http.ResponseWriter, r *http.Request) 
 }
 
 // intake creates one task workspace, persists the same launch snapshot used
-// by the CLI, registers its workspace agent dynamically, and queues the first
-// durable run. The request is synchronous only through queue admission: model
-// execution remains asynchronous and recoverable through the service run API.
+// by the CLI, registers its workspace agent dynamically, and stores the first
+// prompt in the same durable operator-message lifecycle used by later chat.
+// The immediate admission attempt normally returns a run ID synchronously;
+// after a crash or retryable storage error the admitted/queued product row is
+// still the exact recovery record, so the browser never has to guess whether
+// the first visible chat message exists.
 func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("intake requires POST"))
@@ -1137,6 +1143,14 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		prompt = codergithub.IssuePrompt(issue)
+	}
+	// Opening input uses the same durable operator-message store as later chat.
+	// Validate that fixed boundary before workspace/provisioning side effects:
+	// otherwise an oversized prompt can leave a registered task whose very
+	// first queue insert is guaranteed to fail.
+	if err := t3.ValidateServiceOperatorPrompt(prompt); err != nil {
+		writeServiceError(w, http.StatusBadRequest, err)
+		return
 	}
 
 	if placement != "" {
@@ -1249,20 +1263,36 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	// task IDs are unique, the worktree binding is immutable, and the factory's
 	// reload hook rereads the same launch snapshot. Treating it as a conflict
 	// would leave a registered workspace whose first prompt was never queued.
-	runID, err := c.service.EnqueuePrompt(r.Context(), taskWorkspace.ID, taskWorkspace.Thread, prompt)
+	// The first prompt deliberately uses the operator-message queue rather than
+	// a one-off EnqueuePrompt call. Besides making the opening message visible
+	// before a worker creates the thread log, this gives the first input the
+	// same stable operator-message/<id> key and outcome-unknown admission
+	// lifecycle as every later chat input. There is no duplication because the
+	// admission controller is the only path that publishes this row.
+	message, err := c.service.QueueOperatorMessage(r.Context(), taskWorkspace.ID, taskWorkspace.Thread, prompt, prompt)
 	if err != nil {
-		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("queue intake run for task %s: %w", taskWorkspace.ID, err))
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("store intake chat for task %s: %w", taskWorkspace.ID, err))
 		return
 	}
+	status := message.State
+	if message.RunID != "" {
+		// "queued" remains the historical intake response for a successfully
+		// admitted first run even though the product message row is more precise
+		// and already says admitted.
+		status = "queued"
+	}
 	response := serviceIntakeResponse{
-		TaskID:       taskWorkspace.ID,
-		Agent:        taskWorkspace.ID,
-		Thread:       taskWorkspace.Thread,
-		RunID:        runID,
-		Workspace:    taskWorkspace.Path,
-		Model:        launch.Model,
-		ApprovalMode: launch.ApprovalMode,
-		Status:       "queued",
+		TaskID:               taskWorkspace.ID,
+		Agent:                taskWorkspace.ID,
+		Thread:               taskWorkspace.Thread,
+		RunID:                message.RunID,
+		Workspace:            taskWorkspace.Path,
+		Model:                launch.Model,
+		ApprovalMode:         launch.ApprovalMode,
+		Status:               status,
+		OperatorMessageID:    message.ID,
+		OperatorMessageState: message.State,
+		OperatorMessageError: message.Error,
 	}
 	if checkpointErr != nil {
 		response.CheckpointWarning = checkpointErr.Error()

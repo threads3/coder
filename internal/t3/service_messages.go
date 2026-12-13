@@ -205,6 +205,14 @@ func validateServiceOperatorMessageState(state string) error {
 	}
 }
 
+// ValidateServiceOperatorPrompt applies the durable operator-message prompt
+// boundary before a product endpoint performs workspace or provisioning side
+// effects. Queue insertion still validates the final wrapped row; this helper
+// exists so intake can reject impossible input before creating a task.
+func ValidateServiceOperatorPrompt(prompt string) error {
+	return validateServiceOperatorMessageText("operator prompt", prompt, serviceOperatorMessageMaxPromptBytes, true)
+}
+
 func validateServiceOperatorMessageText(label, value string, max int, required bool) error {
 	if value == "" {
 		if required {

@@ -13,7 +13,7 @@ import (
 )
 
 func TestManageTaskCleanupRetiresSharedSQLAssignment(t *testing.T) {
-	state, repo := t.TempDir(), t.TempDir()
+	state, repo := coderTestRoot(t), coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("sample"), 0o600); err != nil {
@@ -59,7 +59,7 @@ func TestManageTaskCleanupRetiresSharedSQLAssignment(t *testing.T) {
 }
 
 func TestManageTaskCleanupRefusesRotatedServiceStore(t *testing.T) {
-	state, repo := t.TempDir(), t.TempDir()
+	state, repo := coderTestRoot(t), coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("sample"), 0o600); err != nil {
@@ -144,7 +144,7 @@ func completeServiceMigrationRowForTest(t *testing.T, store *t3.ServiceStore, ta
 // domain, cleanup must revoke that live assignment even though the historical
 // row names another target.
 func TestManageTaskCleanupUsesCurrentAssignmentPlacement(t *testing.T) {
-	state, repo := t.TempDir(), t.TempDir()
+	state, repo := coderTestRoot(t), coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("sample"), 0o600); err != nil {

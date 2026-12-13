@@ -40,7 +40,7 @@ func prepareWorkerPoolTask(t *testing.T, repo, state string) workspace.Workspace
 
 func initWorkerPoolRepo(t *testing.T) string {
 	t.Helper()
-	repo := t.TempDir()
+	repo := coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
@@ -51,7 +51,7 @@ func initWorkerPoolRepo(t *testing.T) string {
 }
 
 func TestScanWorkerWorkspacesRegistersNewTasksIdempotently(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	tokenFile := filepath.Join(state, "threads3", "sessions", "service", "operator-token")
 	if _, err := ensureServiceToken(tokenFile); err != nil {
 		t.Fatal(err)
@@ -276,7 +276,7 @@ func TestIndependentWorkerServicesShareSQLQueue(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	t.Setenv("THREADS3_OPENAI_API", "chat")
 
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	first := prepareWorkerPoolTask(t, initWorkerPoolRepo(t), state)
 	second := prepareWorkerPoolTask(t, initWorkerPoolRepo(t), state)
 	workspaces, warnings := serviceWorkspaces(t.Context(), state)
@@ -356,7 +356,7 @@ func TestControlPlaneServiceLeavesExecutionToWorker(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	t.Setenv("THREADS3_OPENAI_API", "chat")
 
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	task := prepareWorkerPoolTask(t, initWorkerPoolRepo(t), state)
 	workspaces, warnings := serviceWorkspaces(t.Context(), state)
 	if len(warnings) != 0 || len(workspaces) != 1 {
@@ -465,7 +465,7 @@ func TestWorkerCommandRejectsInvalidArguments(t *testing.T) {
 }
 
 func TestWorkerCommandRejectsTokenInsideExportedWorkspace(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	repo := initWorkerPoolRepo(t)
 	prepareWorkerPoolTask(t, repo, state)
@@ -484,7 +484,7 @@ func TestWorkerCommandRejectsTokenInsideExportedWorkspace(t *testing.T) {
 }
 
 func TestWorkerCommandRefusesDecommissionedPlacement(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	store, err := t3.OpenServiceStoreForState(t.Context(), state)
 	if err != nil {
@@ -510,7 +510,7 @@ func TestWorkerCommandRefusesDecommissionedPlacement(t *testing.T) {
 }
 
 func TestServeCommandRefusesDecommissionedEmbeddedPlacement(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	store, err := t3.OpenServiceStoreForState(t.Context(), state)
 	if err != nil {
@@ -536,7 +536,7 @@ func TestServeCommandRefusesDecommissionedEmbeddedPlacement(t *testing.T) {
 }
 
 func TestExecutionCapableServiceRejectsRequestContextExecution(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)

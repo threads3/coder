@@ -5,6 +5,9 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+env:
+  THREADS3_CONFIG_DIR: /tmp/coder-ci-home
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -13,6 +16,27 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/electron
+          key: ${{ runner.os }}-electron-${{ hashFiles('desktop/package-lock.json') }}
+      - name: console asset checks
+        run: |
+          node --check cmd/coder/console.js
+          node --check cmd/coder/console_markdown.js
+          node --check cmd/coder/console_e2e.js
+          node --check desktop/main.js
+          node --check desktop/preload.js
+          node --test cmd/coder/console_markdown_test.js
+      - name: install desktop shell
+        run: npm ci --prefix desktop
+      - name: install browser regression dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
@@ -21,3 +45,5 @@ jobs:
           go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
           staticcheck ./...
       - run: go test -race -count=1 ./...
+      - name: Web and desktop console E2E
+        run: xvfb-run -a node cmd/coder/console_e2e.js --desktop

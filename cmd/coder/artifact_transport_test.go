@@ -35,7 +35,7 @@ func workspaceTaskDirForTest(state, id string) (string, error) {
 }
 
 func TestReplicateServiceTaskArtifactsThroughService(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +127,7 @@ func TestScanServiceWorkspacesReplicatesArtifactsNetwork(t *testing.T) {
 			if dsn == "" {
 				t.Skip(tc.env + " is not set")
 			}
-			state := t.TempDir()
+			state := coderTestRoot(t)
 			cfg := map[string]string{"backend": tc.backend, "dsn": dsn}
 			rawCfg, err := json.Marshal(cfg)
 			if err != nil {
@@ -144,7 +144,7 @@ func TestScanServiceWorkspacesReplicatesArtifactsNetwork(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			repo := t.TempDir()
+			repo := coderTestRoot(t)
 			gitTest(t, repo, "init", "-q")
 			if err := os.WriteFile(filepath.Join(repo, "scan.txt"), []byte("fixture"), 0o600); err != nil {
 				t.Fatal(err)
@@ -181,7 +181,7 @@ func TestScanServiceWorkspacesReplicatesArtifactsNetwork(t *testing.T) {
 			// and creates the durable assignment. The worker deliberately does not
 			// assign its own same-domain scan to itself; that separation is what
 			// makes the assignment useful evidence during later migration.
-			controlState := t.TempDir()
+			controlState := coderTestRoot(t)
 			if err := os.MkdirAll(t3.ServiceDir(controlState), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -261,7 +261,7 @@ func TestScanServiceWorkspacesReplicatesArtifactsNetwork(t *testing.T) {
 			// inventory containing only workspace.json must therefore neither
 			// overwrite the source replica before reassignment nor tombstone it
 			// afterward merely because the old artifact files are absent locally.
-			targetState := t.TempDir()
+			targetState := coderTestRoot(t)
 			if err := os.MkdirAll(t3.ServiceDir(targetState), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -322,7 +322,7 @@ func TestScanServiceWorkspacesReplicatesArtifactsNetwork(t *testing.T) {
 const serviceArtifactChunkTestRepeat = 70000
 
 func TestServiceArtifactReplicationNeededPreservesForeignPublisherHistory(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	const taskID = "task-foreignartifact"
 	taskDir, err := workspaceTaskDirForTest(state, taskID)
 	if err != nil {

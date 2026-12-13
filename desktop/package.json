@@ -6,7 +6,8 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "check": "node --check main.js && node --check preload.js"
+    "check": "node --check main.js && node --check preload.js",
+    "postinstall": "node node_modules/electron/install.js"
   },
   "devDependencies": {
     "electron": "45.7.0"

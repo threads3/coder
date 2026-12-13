@@ -52,7 +52,7 @@ func TestBudgetFlagsRejectNegativeLimit(t *testing.T) {
 // while the credential-bearing backend selection is read from the protected
 // fixed service config into process memory.
 func TestTaskConfigNetworkStoreStaysOutOfTaskRecord(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	if err := os.MkdirAll(t3.ServiceDir(state), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestTaskConfigNetworkStoreStaysOutOfTaskRecord(t *testing.T) {
 // TestTaskConfigRejectsBackendMismatch proves an operator backend change is a
 // fail-closed migration error rather than an apparently empty thread history.
 func TestTaskConfigRejectsBackendMismatch(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	if err := os.MkdirAll(t3.ServiceDir(state), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestTaskConfigRejectsBackendMismatch(t *testing.T) {
 // database. Password rotation must still be possible, while host/database or
 // PostgreSQL search_path changes fail before resume/restore opens empty history.
 func TestTaskConfigRejectsSameFamilyEndpointMigration(t *testing.T) {
-	state := t.TempDir()
+	state := coderTestRoot(t)
 	if err := os.MkdirAll(t3.ServiceDir(state), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,7 @@ func TestTaskConfigPreservesGovernance(t *testing.T) {
 		BudgetMaxCostUSD:      0.5,
 		FallbackModels:        []string{"openai:backup"},
 	}
-	cfg, err := taskConfig(t.TempDir(), w)
+	cfg, err := taskConfig(coderTestRoot(t), w)
 	if err != nil {
 		t.Fatal(err)
 	}

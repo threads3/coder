@@ -77,7 +77,7 @@ func TestLoadServiceStoreConfigValidation(t *testing.T) {
 // service-store.json path is honored even when it selects the historical
 // backend; this is the same loading path network backends use.
 func TestOpenServiceStoreForStateUsesExplicitSQLiteConfig(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	if err := os.MkdirAll(ServiceDir(state), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -598,7 +598,7 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 // than attach new records to the process-old database. Already admitted rows
 // drain through that old database; new admissions are rejected at HTTP edges.
 func TestServiceRejectsChangedStoreFingerprint(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	path := filepath.Join(serviceTestRoot(t), "sessions", "service", "coder.db")
 	store, err := OpenServiceStore(path)
 	if err != nil {
 		t.Fatal(err)
@@ -630,7 +630,7 @@ func TestServiceRejectsChangedStoreFingerprint(t *testing.T) {
 // that deletes durable work. New admissions and registrations remain guarded.
 func TestWorkspaceFactoryDrainsAdmittedRowsAfterRotation(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "fixture")
-	path := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	path := filepath.Join(serviceTestRoot(t), "sessions", "service", "coder.db")
 	store, err := OpenServiceStore(path)
 	if err != nil {
 		t.Fatal(err)
@@ -669,7 +669,7 @@ func TestWorkspaceFactoryDrainsAdmittedRowsAfterRotation(t *testing.T) {
 // matches this process's open pool, new durable HTTP writes fail closed while
 // reads and DELETE cancellation remain available for draining existing work.
 func TestStoreRotationBlocksFrameworkAdmission(t *testing.T) {
-	store, err := OpenServiceStore(filepath.Join(t.TempDir(), "sessions", "service", "coder.db"))
+	store, err := OpenServiceStore(filepath.Join(serviceTestRoot(t), "sessions", "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -733,7 +733,7 @@ func TestStoreRotationBlocksFrameworkAdmission(t *testing.T) {
 // hook: an unchanged default configuration must compare equal after the store
 // open has materialized and canonicalized its protected directory.
 func TestProductionStoreFingerprintReloadMatchesOpenStore(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStoreForState(t.Context(), state)
 	if err != nil {
 		t.Fatal(err)
@@ -763,7 +763,7 @@ func TestProductionStoreFingerprintReloadMatchesOpenStore(t *testing.T) {
 // cardinality without adding a capability distinction inside that scan domain.
 func TestServicePlacementScopesWorkspaceAdmission(t *testing.T) {
 	ctx := context.Background()
-	store, err := OpenServiceStore(filepath.Join(t.TempDir(), "sessions", "service", "coder.db"))
+	store, err := OpenServiceStore(filepath.Join(serviceTestRoot(t), "sessions", "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -839,7 +839,7 @@ func TestServicePlacementScopesWorkspaceAdmission(t *testing.T) {
 // database, while corruption must stop startup rather than silently moving to
 // a new identity and stranding already placed queue rows.
 func TestServicePlacementHostIsStableAndFailClosed(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	path := filepath.Join(serviceTestRoot(t), "sessions", "service", "coder.db")
 	store, err := OpenServiceStore(path)
 	if err != nil {
 		t.Fatal(err)
@@ -875,7 +875,7 @@ func TestServicePlacementHostIsStableAndFailClosed(t *testing.T) {
 // either win publication or read the complete winner, and all must agree on
 // one stable identity.
 func TestServicePlacementHostConcurrentFirstOpen(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	path := filepath.Join(serviceTestRoot(t), "sessions", "service", "coder.db")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -922,7 +922,7 @@ func TestServicePlacementHostConcurrentFirstOpen(t *testing.T) {
 // interrupted; the absence of an input await means only that the first input
 // has not started yet, not that the thread is busy.
 func TestServiceInputReadyEmptyThread(t *testing.T) {
-	store, err := OpenServiceStore(filepath.Join(t.TempDir(), "sessions", "service", "coder.db"))
+	store, err := OpenServiceStore(filepath.Join(serviceTestRoot(t), "sessions", "service", "coder.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -952,7 +952,7 @@ func TestServiceInputReadyEmptyThread(t *testing.T) {
 // operator's follow-up must become the replacement first durable input instead
 // of staying queued forever behind a log that no run remains to create.
 func TestServiceOperatorMessageAdmissionMissingThread(t *testing.T) {
-	store, err := OpenServiceStore(ServiceStorePath(t.TempDir()))
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1003,7 +1003,7 @@ func TestServiceRunUsesSharedSQLStoreAndWorkspaceLock(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "fixture")
 
 	workdir := t.TempDir()
-	storePath := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	storePath := filepath.Join(serviceTestRoot(t), "sessions", "service", "coder.db")
 	store, err := OpenServiceStore(storePath)
 	if err != nil {
 		t.Fatal(err)
@@ -1134,7 +1134,7 @@ func TestStandaloneSessionStorePathRoundTrip(t *testing.T) {
 	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
 	t.Setenv("OPENAI_API_KEY", "fixture")
 
-	storePath := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	storePath := filepath.Join(serviceTestRoot(t), "sessions", "service", "coder.db")
 	workdir := t.TempDir()
 	cfg := Config{
 		Workdir: workdir, ConfigDir: t.TempDir(), Model: "openai:fixture", ApprovalMode: "auto",
@@ -1183,7 +1183,7 @@ func TestServiceCanContinueCLIStartedSharedThread(t *testing.T) {
 	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
 	t.Setenv("OPENAI_API_KEY", "fixture")
 
-	storePath := filepath.Join(t.TempDir(), "sessions", "service", "coder.db")
+	storePath := filepath.Join(serviceTestRoot(t), "sessions", "service", "coder.db")
 	workdir := t.TempDir()
 	configDir := t.TempDir()
 	thread := ServiceThreadID("task-shared")
@@ -1299,7 +1299,7 @@ func TestRestoreCheckpointScansPausedServiceThreads(t *testing.T) {
 
 	cfg := Config{
 		Workdir: workdir, ConfigDir: t.TempDir(), Model: "openai:fixture", ApprovalMode: "ask",
-		AgentName: "task-service", SessionStorePath: filepath.Join(t.TempDir(), "sessions", "service", "coder.db"),
+		AgentName: "task-service", SessionStorePath: filepath.Join(serviceTestRoot(t), "sessions", "service", "coder.db"),
 	}
 	session, err := Open(cfg)
 	if err != nil {

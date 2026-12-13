@@ -27,7 +27,7 @@ import (
 func TestHeadlessCLI(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	bin := filepath.Join(t.TempDir(), "coder")
+	bin := filepath.Join(coderTestRoot(t), "coder")
 	cmd := exec.CommandContext(ctx, "go", "build", "-o", bin, ".")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build coder: %v\n%s", err, out)
@@ -55,7 +55,7 @@ func TestHeadlessCLI(t *testing.T) {
 					t.Skipf("bubblewrap unavailable: %v: %s", err, out)
 				}
 			}
-			repo, state := t.TempDir(), t.TempDir()
+			repo, state := coderTestRoot(t), coderTestRoot(t)
 			t.Setenv("CODER_HOME", state)
 			gitTest(t, repo, "init", "-q")
 			write := func(text string) {
@@ -219,7 +219,7 @@ func TestHeadlessCLI(t *testing.T) {
 func TestHeadlessGitHubIssueRunWritesPatchArtifact(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("broken\n"), 0o600); err != nil {
@@ -399,7 +399,7 @@ func gitTest(t *testing.T, dir string, args ...string) string {
 }
 
 func TestTaskLifecycle(t *testing.T) {
-	repo, state := t.TempDir(), t.TempDir()
+	repo, state := coderTestRoot(t), coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	gitTest(t, repo, "init", "-q")
 	write := func(dir, name, content string) {
