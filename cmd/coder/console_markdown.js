@@ -59,6 +59,30 @@
     return { raw, trailing, end: start + raw.length };
   }
 
+  function linkDestinationEnd(text, start) {
+    // Coding-agent links often point at documentation or wiki URLs whose paths
+    // contain balanced parentheses. A naive indexOf(')') truncates those URLs;
+    // scan the delimiter instead while honoring backslash escapes. This is a
+    // deliberately small subset of CommonMark, not a general inline parser.
+    let depth = 0;
+    for (let index = start; index < text.length; index++) {
+      const char = text[index];
+      if (char === '\\') {
+        index++;
+        continue;
+      }
+      if (char === '(') {
+        depth++;
+        continue;
+      }
+      if (char === ')') {
+        if (depth === 0) return index;
+        depth--;
+      }
+    }
+    return -1;
+  }
+
   // parseInline recognizes a deliberately small chat-oriented subset: escaped
   // punctuation, inline code, asterisk strong/emphasis spans, explicit Markdown
   // links, and bare http(s) URLs. Underscore emphasis is intentionally outside
@@ -131,7 +155,7 @@
       if (char === '[' && depth < MAX_INLINE_DEPTH) {
         const labelEnd = text.indexOf('](', index + 1);
         if (labelEnd > index + 1) {
-          const hrefEnd = text.indexOf(')', labelEnd + 2);
+          const hrefEnd = linkDestinationEnd(text, labelEnd + 2);
           if (hrefEnd > labelEnd + 2) {
             const href = safeLinkHref(text.slice(labelEnd + 2, hrefEnd));
             if (href) {

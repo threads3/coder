@@ -51,6 +51,15 @@ test('unsafe links are literal text and html is never interpreted', () => {
   assert.equal(textOf(blocks[0].children), '[click](javascript:alert(1)) <img src=x onerror=alert(1)>');
 });
 
+test('markdown link destinations preserve balanced parentheses', () => {
+  const blocks = markdown.parseMarkdown('[weighted mean](https://example.com/wiki/Mean_(weighted)) and [plain](https://example.com/docs).');
+  const links = blocks[0].children.filter((node) => node.type === 'link');
+  assert.equal(links.length, 2);
+  assert.equal(links[0].href, 'https://example.com/wiki/Mean_(weighted)');
+  assert.equal(textOf(links[0].children), 'weighted mean');
+  assert.equal(links[1].href, 'https://example.com/docs');
+});
+
 test('bare urls become safe links without consuming sentence punctuation', () => {
   const blocks = markdown.parseMarkdown('See https://example.com/a,b.');
   const link = blocks[0].children.find((node) => node.type === 'link');
