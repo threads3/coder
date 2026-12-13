@@ -405,14 +405,52 @@ async function main() {
         fs.copyFileSync(emptyShot, defaultBaseline);
         log('wrote visual baseline ' + defaultBaseline);
       } else if (fs.existsSync(defaultBaseline)) {
-        const diffPath = path.join(shotDir, 'console-empty-dark-diff.png');
-        const result = spawnSync('compare', ['-metric', 'AE', defaultBaseline, emptyShot, diffPath], { encoding: 'utf8' });
-        const metric = Number((result.stderr || result.stdout || '').trim());
+        // Compare pixels inside the same browser version that produced the
+        // screenshot. This intentionally avoids an ImageMagick/binary matrix:
+        // PNG decode and canvas readback are part of the browser platform being
+        // regression-tested, and CI does not need another image-tool dependency.
+        const baseline64 = fs.readFileSync(defaultBaseline).toString('base64');
+        const actual64 = fs.readFileSync(emptyShot).toString('base64');
+        const comparison = await cdp.evaluate(`(async () => {
+          const load = async (encoded) => {
+            const image = new Image();
+            image.src = 'data:image/png;base64,' + encoded;
+            await image.decode();
+            return image;
+          };
+          const [expected, actual] = await Promise.all([load(${JSON.stringify(baseline64)}), load(${JSON.stringify(actual64)})]);
+          if (expected.width !== actual.width || expected.height !== actual.height) {
+            return { error: 'dimension mismatch ' + expected.width + 'x' + expected.height + ' vs ' + actual.width + 'x' + actual.height };
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = expected.width;
+          canvas.height = expected.height;
+          const context = canvas.getContext('2d', { willReadFrequently: true });
+          context.drawImage(expected, 0, 0);
+          const expectedPixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+          context.clearRect(0, 0, canvas.width, canvas.height);
+          context.drawImage(actual, 0, 0);
+          const actualPixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+          let different = 0;
+          let maxDelta = 0;
+          for (let index = 0; index < expectedPixels.length; index += 4) {
+            const delta = Math.max(
+              Math.abs(expectedPixels[index] - actualPixels[index]),
+              Math.abs(expectedPixels[index + 1] - actualPixels[index + 1]),
+              Math.abs(expectedPixels[index + 2] - actualPixels[index + 2]),
+              Math.abs(expectedPixels[index + 3] - actualPixels[index + 3]),
+            );
+            maxDelta = Math.max(maxDelta, delta);
+            if (delta > 2) different++;
+          }
+          return { different, maxDelta, width: canvas.width, height: canvas.height };
+        })()`);
+        if (comparison.error) throw new Error('visual baseline comparison failed: ' + comparison.error);
         const maxDifferentPixels = Math.floor(1440 * 960 * 0.02);
-        if (!Number.isFinite(metric) || metric > maxDifferentPixels) {
-          throw new Error('visual baseline mismatch: ' + metric + ' differing pixels (allowed ' + maxDifferentPixels + '); diff ' + diffPath);
+        if (comparison.different > maxDifferentPixels) {
+          throw new Error('visual baseline mismatch: ' + comparison.different + ' differing pixels (allowed ' + maxDifferentPixels + ', max channel delta ' + comparison.maxDelta + '); current shot ' + emptyShot);
         }
-        log('visual baseline within threshold (' + metric + ' pixels)');
+        log('visual baseline within threshold (' + comparison.different + ' pixels)');
       } else {
         log('visual baseline absent; structural E2E only (use --write-baseline to create it)');
       }
