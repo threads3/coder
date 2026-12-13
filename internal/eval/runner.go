@@ -83,9 +83,13 @@ type CaseReport struct {
 	GoldFiles          []string      `json:"gold_files,omitempty"`
 	UnrelatedFiles     []string      `json:"unrelated_files,omitempty"`
 	Usage              *schema.Usage `json:"usage,omitempty"`
-	CostUSD            float64       `json:"cost_usd,omitempty"`
-	CostKnown          bool          `json:"cost_known"`
-	TestEvidence       TestEvidence  `json:"test_evidence"`
+	// CostUSD must remain explicit even when it is exactly zero: free-model
+	// benchmark runs otherwise become indistinguishable from unmeasured cost in
+	// downstream JSON consumers. CostKnown is the authority for whether the
+	// number is measured at all; omitempty would erase a legitimate measurement.
+	CostUSD      float64      `json:"cost_usd"`
+	CostKnown    bool         `json:"cost_known"`
+	TestEvidence TestEvidence `json:"test_evidence"`
 	// SemanticReview is experiment evidence for the M3 review loop. It is kept
 	// beside rather than inside TestEvidence because delegation correctness and
 	// shell-test honesty are independent failure modes: a truthful test pass does

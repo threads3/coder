@@ -919,6 +919,16 @@ func TestEstimateCaseCostHandlesGlobMetacharactersInOutputPath(t *testing.T) {
 	}
 }
 
+func TestCaseReportPreservesExactZeroCost(t *testing.T) {
+	data, err := json.Marshal(CaseReport{InstanceID: "free-case", CostUSD: 0, CostKnown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"cost_usd":0`) {
+		t.Fatalf("exact zero cost omitted from case report: %s", data)
+	}
+}
+
 func TestCostModelSpecKeepsOpenRouterFreeSuffixUnqualified(t *testing.T) {
 	if got, want := costModelSpec("openrouter", "meta/muse-ember-1.1:free"), "openrouter:meta/muse-ember-1.1:free"; got != want {
 		t.Fatalf("OpenRouter slash model spec = %q, want %q", got, want)
