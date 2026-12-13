@@ -102,15 +102,51 @@ func semanticReviewInputProblem(in semanticReviewTaskInput) string {
 			return "description is missing required heading " + heading
 		}
 	}
-	// The reviewer can inspect files but cannot execute git. A heading alone is
-	// not enough: require evidence that a unified diff or hunk body was actually
-	// copied into the prompt. This is a workflow guardrail, not a parser for the
-	// patch itself; the human-readable reviewer remains responsible for judging
-	// whether the copied evidence is complete.
-	if !strings.Contains(description, "diff --git") && !strings.Contains(description, "@@") && !strings.Contains(description, "+++") {
+	// The reviewer can inspect files but cannot execute git. Diff markers in
+	// GOAL_AND_CONSTRAINTS, VERIFICATION or UNCERTAINTY do not tell it which
+	// uncommitted lines changed, so the evidence must be inside the actual
+	// CANDIDATE_DIFF section. Require both a hunk/diff marker and at least one
+	// added or removed line: a bare "@@" mention is still just prose about a
+	// diff, not the candidate patch itself. This is a workflow guardrail, not a
+	// parser for the patch; the reviewer remains responsible for judging whether
+	// the copied evidence is complete.
+	candidate := semanticReviewSection(description, "CANDIDATE_DIFF:", "VERIFICATION:")
+	if strings.TrimSpace(candidate) == "" {
+		return "CANDIDATE_DIFF is empty"
+	}
+	if !strings.Contains(candidate, "diff --git") && !strings.Contains(candidate, "@@") {
 		return "CANDIDATE_DIFF does not contain recognizable unified-diff evidence"
 	}
+	if !semanticReviewHasChangedLines(candidate) {
+		return "CANDIDATE_DIFF does not contain added or removed patch lines"
+	}
 	return ""
+}
+
+func semanticReviewSection(description, start, end string) string {
+	startIndex := strings.Index(description, start)
+	if startIndex < 0 {
+		return ""
+	}
+	rest := description[startIndex+len(start):]
+	endIndex := strings.Index(rest, end)
+	if endIndex < 0 {
+		return ""
+	}
+	return rest[:endIndex]
+}
+
+func semanticReviewHasChangedLines(diff string) bool {
+	for _, line := range strings.Split(diff, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
+			return true
+		}
+		if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
+			return true
+		}
+	}
+	return false
 }
 
 // semanticReviewUsedInCurrentRun projects the marker only after the latest

@@ -379,6 +379,28 @@ func TestSemanticReviewBudgetCapsActiveReviewer(t *testing.T) {
 	}
 }
 
+func TestSemanticReviewInputProblemRequiresDiffEvidenceInCandidateSection(t *testing.T) {
+	// The reviewer cannot run git, so a mention of unified-diff syntax outside
+	// CANDIDATE_DIFF is not evidence it can inspect. This shape reproduced the
+	// contract hole: the empty diff section passed only because VERIFICATION
+	// happened to quote a hunk header.
+	description := `GOAL_AND_CONSTRAINTS:
+Implement the documented behavior with the smallest patch. Preserve every existing caller contract, inspect the relevant edge matrix, keep unrelated files unchanged, and report exactly which verification commands ran before finalizing the behavioral change.
+
+CANDIDATE_DIFF:
+
+VERIFICATION:
+The compiler output mentions @@ while explaining an unrelated hunk.
+UNCERTAINTY:
+The candidate diff still needs review.`
+	if problem := semanticReviewInputProblem(semanticReviewTaskInput{Description: description, SubagentType: SemanticReviewSubagent}); problem == "" {
+		t.Fatal("empty CANDIDATE_DIFF accepted because another section mentioned unified-diff syntax")
+	}
+	if problem := semanticReviewInputProblem(semanticReviewTaskInput{Description: validSemanticReviewDescription, SubagentType: SemanticReviewSubagent}); problem != "" {
+		t.Fatalf("valid self-contained review input rejected: %s", problem)
+	}
+}
+
 func TestSemanticReviewDelegationContractRejectsIncompleteAndRepeat(t *testing.T) {
 	workdir := t.TempDir()
 	reportJSON := `{"verdict":"pass","summary":"contract evidence is sufficient","findings":[]}`
