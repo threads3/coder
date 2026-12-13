@@ -338,9 +338,11 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if err := store.messages.MarkOperatorMessageAdmitted(ctx, firstMessage.ID, "worker-network-smoke", task.ID); err != nil {
 				t.Fatal(err)
 			}
-			// Cancellation is terminal only while the row is still queued. Smoke
-			// the exact-collation compare-and-swap on every network backend; an
-			// admitted row such as firstMessage must remain untouched by it.
+			// Cancellation is terminal only while the row is still queued and has
+			// never crossed the uncertain queue-publication boundary. Smoke the
+			// exact-collation compare-and-swap and attempt-count guard on every
+			// network backend; an admitted row such as firstMessage must remain
+			// untouched by it.
 			if err := store.messages.CancelQueuedOperatorMessage(ctx, messageTask, secondMessage.ID); err != nil {
 				t.Fatal(err)
 			}
@@ -350,6 +352,19 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			}
 			if cancelledMessage.State != ServiceOperatorMessageCancelled {
 				t.Fatalf("network cancelled operator message %+v", cancelledMessage)
+			}
+			thirdMessage, err := store.messages.CreateOperatorMessage(ctx, messageTask, thread, "wrapped third", "third")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.messages.ClaimOperatorMessage(ctx, thirdMessage.ID, "worker-network-smoke", time.Second); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.messages.ReleaseOperatorMessageClaim(ctx, thirdMessage.ID, "worker-network-smoke", "publication outcome unknown", 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.messages.CancelQueuedOperatorMessage(ctx, messageTask, thirdMessage.ID); !errors.Is(err, ErrServiceOperatorMessageConflict) {
+				t.Fatalf("network requeued cancellation err=%v", err)
 			}
 			// Artifact transport is product-owned SQL beside the queue. Exercise a
 			// multi-chunk binary payload here because SQLite unit tests cannot catch

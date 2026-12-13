@@ -192,6 +192,17 @@ func TestServiceOperatorMessageCancelOrderingAndClaimRace(t *testing.T) {
 	if err := messages.CancelQueuedOperatorMessage(ctx, "task-cancel", second.ID); !errors.Is(err, ErrServiceOperatorMessageConflict) {
 		t.Fatalf("claimed message cancellation err=%v", err)
 	}
+
+	// A retryable queue-publication error is outcome-unknown: the enqueue
+	// transaction may have committed even though the controller observed an
+	// error. Returning that row to queued must not make it recallable as if it
+	// had never reached the publication boundary.
+	if err := messages.ReleaseOperatorMessageClaim(ctx, second.ID, "worker-a", "publication outcome unknown", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := messages.CancelQueuedOperatorMessage(ctx, "task-cancel", second.ID); !errors.Is(err, ErrServiceOperatorMessageConflict) {
+		t.Fatalf("requeued after publication attempt cancellation err=%v", err)
+	}
 }
 
 func TestServiceCancelOperatorMessageIdempotentAndStateAware(t *testing.T) {
@@ -235,5 +246,19 @@ func TestServiceCancelOperatorMessageIdempotentAndStateAware(t *testing.T) {
 	}
 	if _, err := service.CancelOperatorMessage(ctx, "task-cancel-service", claimed.ID); !errors.Is(err, ErrServiceOperatorMessageNotCancelable) {
 		t.Fatalf("claiming cancellation err=%v", err)
+	}
+
+	retried, err := store.messages.CreateOperatorMessage(ctx, "task-cancel-service", "local/operator/task-cancel-service", "wrapped", "retried")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.messages.ClaimOperatorMessage(ctx, retried.ID, "worker-a", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.messages.ReleaseOperatorMessageClaim(ctx, retried.ID, "worker-a", "publication outcome unknown", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.CancelOperatorMessage(ctx, "task-cancel-service", retried.ID); !errors.Is(err, ErrServiceOperatorMessageNotCancelable) {
+		t.Fatalf("requeued cancellation err=%v", err)
 	}
 }

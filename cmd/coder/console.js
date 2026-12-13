@@ -1078,7 +1078,8 @@ function queuedOperatorMessages() {
 
 async function cancelOperatorMessage(message) {
   const detail = state.selectedDetail || {};
-  if (!detail.task_id || !message.id || state.cancelingOperatorMessages.has(message.id)) return;
+  const publicationAttempted = Number(message.attempt_count || 0) > 0;
+  if (!detail.task_id || !message.id || message.state !== 'queued' || publicationAttempted || state.cancelingOperatorMessages.has(message.id)) return;
   state.cancelingOperatorMessages.add(message.id);
   renderTranscript(state.transcripts.get(detail.task_id));
   try {
@@ -1105,8 +1106,9 @@ function appendQueuedOperatorMessages(box, inputKeys) {
     // until that exact durable input, not some older identical text, reaches
     // the transcript.
     if (!failed && !cancelled && inputKeys && inputKeys.has('operator-message/' + message.id)) continue;
+    const publicationAttempted = Number(message.attempt_count || 0) > 0;
     const card = el('div', 'transcript-message user queued' + (failed ? ' failed' : '') + (cancelled ? ' cancelled' : ''));
-    const label = failed ? 'you · not admitted' : (cancelled ? 'you · cancelled' : (message.state === 'admitted' ? 'you · admitted' : 'you · queued'));
+    const label = failed ? 'you · not admitted' : (cancelled ? 'you · cancelled' : (message.state === 'admitted' ? 'you · admitted' : (message.state === 'admitting' ? 'you · admitting' : 'you · queued')));
     card.appendChild(el('div', 'transcript-role', label));
     card.appendChild(el('div', 'transcript-text', transcriptText(operatorText, 6000)));
     let status = failed
@@ -1115,7 +1117,11 @@ function appendQueuedOperatorMessages(box, inputKeys) {
         ? 'Cancelled before admission; this input will not execute.'
         : (message.state === 'admitted'
           ? 'Admitted to durable run ' + (message.run_id || '(pending run id)') + '; the transcript appears when execution records it.'
-          : 'Durable input is waiting for the next safe turn boundary.'));
+          : (message.state === 'admitting'
+            ? 'Admission is in progress; cancellation cannot race queue publication safely.'
+            : (publicationAttempted
+              ? 'Admission is being retried after an uncertain queue-publication result; safe recall is unavailable. If admission completes, cancel the resulting run instead.'
+              : 'Durable input is waiting for the next safe turn boundary.'))));
     if (!failed && message.state === 'admitted' && message.run_id) {
       const detail = state.selectedDetail || {};
       const runsState = state.runs.get(detail.task_id) || { items: [] };
@@ -1138,12 +1144,14 @@ function appendQueuedOperatorMessages(box, inputKeys) {
     }
     card.appendChild(el('div', 'muted small', status));
     if (message.state === 'queued' || message.state === 'admitting') {
+      const recallable = message.state === 'queued' && !publicationAttempted;
       const actions = el('div', 'transcript-actions');
-      const cancel = el('button', 'secondary small-button', state.cancelingOperatorMessages.has(message.id) ? 'Cancelling…' : 'Cancel before admission');
+      const cancel = el('button', 'secondary small-button', state.cancelingOperatorMessages.has(message.id) ? 'Cancelling…' : (recallable ? 'Cancel before admission' : 'Cancellation unavailable'));
       cancel.type = 'button';
-      cancel.disabled = message.state !== 'queued' || state.cancelingOperatorMessages.has(message.id);
-      if (message.state === 'admitting') cancel.title = 'Admission is already in progress; cancellation becomes available only if the row returns to queued.';
-      cancel.addEventListener('click', () => cancelOperatorMessage(message));
+      cancel.disabled = !recallable || state.cancelingOperatorMessages.has(message.id);
+      if (message.state === 'admitting') cancel.title = 'Admission is already in progress; cancellation cannot race queue publication safely.';
+      if (publicationAttempted) cancel.title = 'This input already crossed an uncertain queue-publication attempt; wait for admission or terminal failure, then cancel the resulting run if needed.';
+      if (recallable) cancel.addEventListener('click', () => cancelOperatorMessage(message));
       actions.appendChild(cancel);
       card.appendChild(actions);
     }

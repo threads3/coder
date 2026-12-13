@@ -507,12 +507,14 @@ func (s *ServiceOperatorMessageStore) ReleaseOperatorMessageClaim(ctx context.Co
 	return nil
 }
 
-// CancelQueuedOperatorMessage atomically recalls input that is still queued.
-// The compare-and-swap deliberately excludes admitting rows: admission may
-// already be inside queue publication, and terminalizing the product row at
-// that point could falsely tell the operator that an actually admitted input
-// was recalled. Losing the race is therefore reported as a conflict rather
-// than papered over client-side.
+// CancelQueuedOperatorMessage atomically recalls input that is still queued
+// and has never entered admission. The compare-and-swap deliberately excludes
+// admitting rows and previously attempted rows: once queue publication has
+// been attempted, a retryable transport/storage error is outcome-unknown and
+// the row may already have an executable run even if the controller later
+// requeued it. Terminalizing the product row at that point could falsely tell
+// the operator that an actually admitted input was recalled. Losing the race
+// is therefore reported as a conflict rather than papered over client-side.
 func (s *ServiceOperatorMessageStore) CancelQueuedOperatorMessage(ctx context.Context, task, id string) error {
 	if err := validateServiceMigrationKey("task", task); err != nil {
 		return err
@@ -520,7 +522,7 @@ func (s *ServiceOperatorMessageStore) CancelQueuedOperatorMessage(ctx context.Co
 	if err := validateServiceMigrationKey("message id", id); err != nil {
 		return err
 	}
-	res, err := s.store.db.ExecContext(ctx, s.store.query(`UPDATE coder_service_operator_messages SET message_state=?,message_error='',claim_owner='',claim_until_ms=0,next_attempt_ms=0,updated_ms=`+s.store.nowSQL()+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("task_id")+` AND `+s.store.eq("message_id")+` AND message_state=?`),
+	res, err := s.store.db.ExecContext(ctx, s.store.query(`UPDATE coder_service_operator_messages SET message_state=?,message_error='',claim_owner='',claim_until_ms=0,next_attempt_ms=0,updated_ms=`+s.store.nowSQL()+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("task_id")+` AND `+s.store.eq("message_id")+` AND message_state=? AND attempt_count=0`),
 		concatServiceMessageArgs([]any{ServiceOperatorMessageCancelled}, s.store.eqArgs(s.store.scope, task, id), []any{ServiceOperatorMessageQueued})...)
 	if err != nil {
 		return fmt.Errorf("cancel queued service operator message: %w", err)

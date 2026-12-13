@@ -82,7 +82,11 @@ func (s *Service) CancelOperatorMessage(ctx context.Context, task, id string) (S
 	if err := s.store.messages.CancelQueuedOperatorMessage(ctx, task, id); err != nil {
 		if errors.Is(err, ErrServiceOperatorMessageConflict) {
 			if current, readErr := s.store.messages.OperatorMessage(ctx, id); readErr == nil {
-				return current, fmt.Errorf("%w: %s", ErrServiceOperatorMessageNotCancelable, current.State)
+				reason := current.State
+				if current.State == ServiceOperatorMessageQueued && current.AttemptCount > 0 {
+					reason = "queued after an outcome-unknown admission attempt"
+				}
+				return current, fmt.Errorf("%w: %s", ErrServiceOperatorMessageNotCancelable, reason)
 			}
 		}
 		return ServiceOperatorMessage{}, err
