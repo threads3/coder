@@ -32,6 +32,39 @@ const (
 type serviceIssueWebhookWake struct {
 	Owner string
 	Repo  string
+	// Number is only a lookup hint copied from the authenticated webhook
+	// envelope. It never authorizes intake by itself; the poller still fetches
+	// authoritative issue state before applying the ordinary open/label/dedupe
+	// admission gate. Zero means the payload had no usable number and requires
+	// the normal repository scan fallback.
+	Number int
+}
+
+// drainServiceIssueWebhookWakes coalesces identical deliveries already present
+// in the bounded queue. It is deliberately non-blocking: the wake channel is a
+// latency optimization, not a durable inbox, and the consumer must never wait
+// for more webhook traffic while a mandatory periodic poll is pending.
+func drainServiceIssueWebhookWakes(first serviceIssueWebhookWake, wake <-chan serviceIssueWebhookWake) []serviceIssueWebhookWake {
+	type key struct {
+		owner  string
+		repo   string
+		number int
+	}
+	seen := map[key]bool{{owner: first.Owner, repo: first.Repo, number: first.Number}: true}
+	out := []serviceIssueWebhookWake{first}
+	for {
+		select {
+		case next := <-wake:
+			k := key{owner: next.Owner, repo: next.Repo, number: next.Number}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, next)
+		default:
+			return out
+		}
+	}
 }
 
 // loadGitHubWebhookSecret resolves the optional webhook HMAC key without ever
@@ -127,6 +160,9 @@ func (c serviceControl) githubWebhook(w http.ResponseWriter, r *http.Request) {
 		Repository struct {
 			FullName string `json:"full_name"`
 		} `json:"repository"`
+		Issue struct {
+			Number int `json:"number"`
+		} `json:"issue"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		writeServiceError(w, http.StatusBadRequest, errors.New("decode GitHub webhook repository identity"))
@@ -140,7 +176,7 @@ func (c serviceControl) githubWebhook(w http.ResponseWriter, r *http.Request) {
 	queued := false
 	if c.githubWebhookWake != nil {
 		select {
-		case c.githubWebhookWake <- serviceIssueWebhookWake{Owner: owner, Repo: repo}:
+		case c.githubWebhookWake <- serviceIssueWebhookWake{Owner: owner, Repo: repo, Number: payload.Issue.Number}:
 			queued = true
 		default:
 		}

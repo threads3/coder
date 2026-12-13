@@ -102,6 +102,9 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if len(webhookSecret) != 0 && *issuePollInterval == 0 {
 		return fail(errors.New("GitHub webhook intake requires periodic issue polling as its crash-recovery backstop; choose an interval of at least 5s instead of 0"))
 	}
+	if len(webhookSecret) != 0 && os.Getenv("GITHUB_TOKEN") == "" && os.Getenv("GH_TOKEN") == "" {
+		return fail(errors.New("GitHub webhook intake requires GITHUB_TOKEN or GH_TOKEN because externally triggered scans must not consume the small unauthenticated GitHub API quota"))
+	}
 	launch := taskLaunchSettings{
 		Model:            *model,
 		ApprovalMode:     *mode,
@@ -221,9 +224,14 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 				case wake := <-issueWebhookWake:
 					// Ticker and webhook work share this one goroutine so overlapping
 					// triggers cannot run two mutable GitHub list scans for the same
-					// watch concurrently. Admission dedupe remains in SQL either way.
-					if err := issuePoller.processRepository(issueWatchCtx, service, githubClient, wake.Owner, wake.Repo); err != nil && issueWatchCtx.Err() == nil {
-						issueReporter.report([]error{err})
+					// watch concurrently. Queued duplicates are coalesced before the
+					// authoritative fetch/scan so webhook bursts do not translate one
+					// delivery into one GitHub API request. Admission dedupe remains in
+					// SQL either way.
+					for _, wake := range drainServiceIssueWebhookWakes(wake, issueWebhookWake) {
+						if err := issuePoller.processRepository(issueWatchCtx, service, githubClient, wake.Owner, wake.Repo, wake.Number); err != nil && issueWatchCtx.Err() == nil {
+							issueReporter.report([]error{err})
+						}
 					}
 				case <-ticker.C:
 					runAll()

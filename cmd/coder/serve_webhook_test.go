@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -61,7 +62,7 @@ func TestServiceGitHubWebhookEndpoint(t *testing.T) {
 	api := httptest.NewServer(control.handler("control-token", service.Handler()))
 	defer api.Close()
 	webhookURL := api.URL + "/coder/v1/github/webhook"
-	payload := []byte(`{"action":"opened","repository":{"full_name":"Threads3/Coder"},"issue":{"title":"payload must not be trusted","body":"malicious prompt text"}}`)
+	payload := []byte(`{"action":"opened","repository":{"full_name":"Threads3/Coder"},"issue":{"number":7,"title":"payload must not be trusted","body":"malicious prompt text"}}`)
 
 	if code, body := postGitHubWebhook(t, api.Client(), webhookURL, nil, payload, "issues"); code != http.StatusUnauthorized {
 		t.Fatalf("unsigned webhook %d: %s", code, body)
@@ -100,7 +101,7 @@ func TestServiceGitHubWebhookEndpoint(t *testing.T) {
 	}
 	select {
 	case got := <-wake:
-		if got.Owner != "threads3" || got.Repo != "coder" {
+		if got.Owner != "threads3" || got.Repo != "coder" || got.Number != 7 {
 			t.Fatalf("canonical wake = %+v", got)
 		}
 	case <-time.After(time.Second):
@@ -150,7 +151,7 @@ func TestServiceGitHubWebhookTriggerUsesAuthoritativePoll(t *testing.T) {
 	poller := newServiceIssueWatchPoller()
 	client := codergithub.Client{BaseURL: githubServer.URL}
 	for round := 0; round < 2; round++ {
-		if err := poller.processRepository(t.Context(), service, client, "threads3", "coder"); err != nil {
+		if err := poller.processRepository(t.Context(), service, client, "threads3", "coder", 7); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -163,6 +164,72 @@ func TestServiceGitHubWebhookTriggerUsesAuthoritativePoll(t *testing.T) {
 	}
 	if got := fetched.Load(); got != 1 {
 		t.Fatalf("replayed webhook refetched deduped issue; fetches = %d", got)
+	}
+}
+
+// TestServiceGitHubWebhookRateLimitAndCoalescing reproduces the active-repo
+// failure mode: without a local budget, every event in a webhook burst becomes
+// GitHub API spend. Exact hints cost at most one authoritative fetch, duplicate
+// queued wakes collapse, and an immediate repository fallback is coalesced into
+// the mandatory polling backstop instead of starting another list scan.
+func TestServiceGitHubWebhookRateLimitAndCoalescing(t *testing.T) {
+	state := coderTestRoot(t)
+	service := newIssueWatchTestService(t, state)
+	var listed, fetched atomic.Int32
+	githubServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/threads3/coder/issues":
+			listed.Add(1)
+			fmt.Fprint(w, `[]`)
+		case "/repos/threads3/coder/issues/7":
+			fetched.Add(1)
+			fmt.Fprint(w, `{"id":7007,"number":7,"title":"Fix cache","body":"Race in cache","html_url":"https://github.com/threads3/coder/issues/7","state":"open","user":{"login":"reporter"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","comments":0,"labels":[{"name":"coder"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer githubServer.Close()
+	watch, err := validateServiceIssueWatchRequest(serviceIssueWatchRequest{
+		Repo: "threads3/coder", Placement: "coder-exec-target",
+	}, issueWatchTestLaunch())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.CreateServiceIssueWatch(t.Context(), watch); err != nil {
+		t.Fatal(err)
+	}
+	poller := newServiceIssueWatchPoller()
+	client := codergithub.Client{BaseURL: githubServer.URL}
+	if err := poller.processRepository(t.Context(), service, client, "threads3", "coder", 7); err != nil {
+		t.Fatal(err)
+	}
+	if got := fetched.Load(); got != 1 {
+		t.Fatalf("exact hint fetches = %d", got)
+	}
+	if err := poller.processRepository(t.Context(), service, client, "threads3", "coder", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := listed.Load(); got != 0 {
+		t.Fatalf("rate-limited fallback list scans = %d", got)
+	}
+	poller.webhookScans["threads3/coder"] = time.Now().Add(-serviceIssueWebhookMinScanInterval)
+	poller.lastWebhookScan = time.Now().Add(-serviceIssueWebhookMinScanInterval)
+	if err := poller.processRepository(t.Context(), service, client, "threads3", "coder", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := listed.Load(); got != 1 {
+		t.Fatalf("fallback list scans after rate window = %d", got)
+	}
+
+	wake := make(chan serviceIssueWebhookWake, 4)
+	first := serviceIssueWebhookWake{Owner: "threads3", Repo: "coder", Number: 7}
+	wake <- first
+	wake <- first
+	wake <- serviceIssueWebhookWake{Owner: "threads3", Repo: "coder", Number: 8}
+	got := drainServiceIssueWebhookWakes(<-wake, wake)
+	if len(got) != 2 || got[0].Number != 7 || got[1].Number != 8 {
+		t.Fatalf("coalesced wakes = %+v", got)
 	}
 }
 
@@ -186,7 +253,7 @@ func TestServiceGitHubWebhookPausedWatchStaysPaused(t *testing.T) {
 	if _, err := service.PauseServiceIssueWatch(t.Context(), watch.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := newServiceIssueWatchPoller().processRepository(t.Context(), service, codergithub.Client{BaseURL: githubServer.URL}, "threads3", "coder"); err != nil {
+	if err := newServiceIssueWatchPoller().processRepository(t.Context(), service, codergithub.Client{BaseURL: githubServer.URL}, "threads3", "coder", 7); err != nil {
 		t.Fatal(err)
 	}
 	provisions, err := service.ListServiceProvisions(t.Context())
@@ -243,9 +310,23 @@ func TestServeRejectsWebhookWithoutPollingBackstop(t *testing.T) {
 	state := coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)
 	t.Setenv(githubWebhookSecretEnv, "0123456789abcdef")
+	t.Setenv("GITHUB_TOKEN", "webhook-startup-test-token")
 	var stdout, stderr bytes.Buffer
 	code := serveCommand(t.Context(), []string{"--workers", "0", "--issue-poll-interval", "0"}, &stdout, &stderr)
 	if code == 0 || !strings.Contains(stderr.String(), "crash-recovery backstop") {
 		t.Fatalf("webhook without polling code=%d stderr=%q", code, stderr.String())
+	}
+}
+
+func TestServeRejectsWebhookWithoutGitHubToken(t *testing.T) {
+	state := coderTestRoot(t)
+	t.Setenv("CODER_HOME", state)
+	t.Setenv(githubWebhookSecretEnv, "0123456789abcdef")
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+	var stdout, stderr bytes.Buffer
+	code := serveCommand(t.Context(), []string{"--workers", "0", "--issue-poll-interval", "5s"}, &stdout, &stderr)
+	if code == 0 || !strings.Contains(stderr.String(), "unauthenticated GitHub API quota") {
+		t.Fatalf("webhook without token code=%d stderr=%q", code, stderr.String())
 	}
 }
