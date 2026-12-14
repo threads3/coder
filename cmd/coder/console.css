@@ -839,6 +839,26 @@ td button { margin: 0 3px 3px 0; }
   margin-bottom: 8px;
 }
 .section-heading-row h3, .section-heading-row p { margin-top: 0; }
+.publication-status-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 7px;
+}
+.feedback-select-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  color: var(--faint);
+  font-size: 10px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  cursor: pointer;
+}
+.feedback-select-row input { margin: 0; }
+.feedback-select-row:has(input:checked) { color: var(--accent); }
 .publication-list-section {
   margin-top: 12px;
   padding-top: 9px;
@@ -874,6 +894,13 @@ td button { margin: 0 3px 3px 0; }
   padding: 7px;
   white-space: pre-wrap;
 }
+.publication-feedback-long summary {
+  color: var(--faint);
+  font-size: 10.5px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.publication-feedback-long[open] summary { margin-bottom: 5px; color: var(--accent); }
 .inline-error {
   margin: 6px 0;
   padding: 7px 8px;
