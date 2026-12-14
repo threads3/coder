@@ -33,7 +33,7 @@ import (
 // backend contract without opening a network connection. Network DSNs may be
 // credentials, so validation errors must never quote their value.
 func TestLoadServiceStoreConfigValidation(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	if cfg, err := LoadServiceStoreConfig(state); err != nil || cfg.Backend != ServiceStoreBackendSQLite || cfg.DSN != "" {
 		t.Fatalf("default config %+v err %v", cfg, err)
 	}
@@ -1670,7 +1670,7 @@ func TestControlPlaneDirectExecutionClassification(t *testing.T) {
 }
 
 func TestServiceWorkerDirectoryLifecycle(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -1789,7 +1789,7 @@ func TestServiceWorkerDirectoryLifecycle(t *testing.T) {
 }
 
 func TestServiceRemoteWorkspaceDiscoveryAndAdmission(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -1866,7 +1866,7 @@ func TestServiceRemoteWorkspaceDiscoveryAndAdmission(t *testing.T) {
 }
 
 func TestServiceRemoteWorkspaceRejectsPlacementConflict(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -1917,7 +1917,7 @@ func TestServiceRemoteWorkspaceRejectsPlacementConflict(t *testing.T) {
 }
 
 func TestServiceRemoteWorkspaceRejectsBorrowedThreadMetadata(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -1953,7 +1953,7 @@ func TestServiceRemoteWorkspaceRejectsBorrowedThreadMetadata(t *testing.T) {
 }
 
 func TestServiceRemoteWorkspacePlacementChangeRequiresMigration(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -1993,7 +1993,7 @@ func TestServiceRemoteWorkspacePlacementChangeRequiresMigration(t *testing.T) {
 }
 
 func TestServiceRemoteWorkspaceAssignmentLifecycle(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -2087,7 +2087,7 @@ func TestServiceRemoteWorkspaceAssignmentLifecycle(t *testing.T) {
 }
 
 func TestServiceRemoteWorkspaceRevokeBeforeDiscoveryTombstone(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -2214,7 +2214,7 @@ func TestServiceForkThreadIDMapping(t *testing.T) {
 }
 
 func TestServiceRemoteWorkspaceMigrationAllowsOverlappingTargetEvidence(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -2278,7 +2278,7 @@ func TestServiceRemoteWorkspaceMigrationAllowsOverlappingTargetEvidence(t *testi
 }
 
 func TestServiceRemoteWorkspaceMigrationRequiresThreadWorkspacePath(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -2338,7 +2338,7 @@ func TestServiceRemoteWorkspaceMigrationRequiresThreadWorkspacePath(t *testing.T
 }
 
 func TestServiceEnqueuePromptRejectsRevokedLocalAssignment(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -2369,7 +2369,7 @@ func TestServiceEnqueuePromptRejectsRevokedLocalAssignment(t *testing.T) {
 }
 
 func TestServiceRegistrationAfterScanRemainsHeartbeatVisible(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
@@ -2404,7 +2404,7 @@ func TestServiceRegistrationAfterScanRemainsHeartbeatVisible(t *testing.T) {
 // cached pre-import workspace metadata. Heartbeat recency is not metadata
 // freshness, so choosing the newest row can route input into the obsolete fork.
 func TestAuthoritativeRoutingThreadRejectsForkEvidenceConflict(t *testing.T) {
-	state := t.TempDir()
+	state := serviceTestRoot(t)
 	store, err := OpenServiceStore(ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)

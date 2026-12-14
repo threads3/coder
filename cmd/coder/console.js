@@ -625,12 +625,18 @@ function renderTasks(warnings) {
       .includes(filter);
   });
   if (!visibleTasks.length) {
+    // A listbox with no selectable options is not a useful ARIA widget, and
+    // placing explanatory empty-copy inside it would violate the required
+    // option-child contract. Expose the empty state as ordinary text until
+    // the first real row restores the interactive listbox role below.
+    rows.removeAttribute('role');
     const empty = el('div', 'task-list-empty');
     empty.appendChild(el('strong', '', state.tasks.length ? 'No matching sessions' : 'No sessions yet'));
     empty.appendChild(el('span', '', state.tasks.length ? 'Adjust or clear the filter.' : 'Start a conversation on the right or scan an existing workspace.'));
     rows.appendChild(empty);
     return;
   }
+  rows.setAttribute('role', 'listbox');
   for (const task of visibleTasks) {
     const thread = state.statuses.get(task.task_id);
     const item = el('div', 'task-row' + (task.task_id === state.selected ? ' selected' : ''));
@@ -3834,7 +3840,48 @@ function installSplitter() {
   });
 }
 
+function browserSupportIssues() {
+  const issues = [];
+  // These are product requirements rather than progressive enhancement: the
+  // authenticated SSE reader, exact artifact loading, mobile composer geometry,
+  // and duplicate-submit protection must not fail halfway through an operator
+  // action on an older browser. Keep the gate capability-based; the documented
+  // version matrix is a consequence of these requirements rather than a user
+  // agent blocklist.
+  if (typeof window.fetch !== 'function' || typeof window.AbortController !== 'function' || typeof window.TextDecoder !== 'function' || typeof window.ReadableStream !== 'function') {
+    issues.push('streaming fetch APIs');
+  }
+  if (typeof window.ResizeObserver !== 'function') issues.push('ResizeObserver');
+  if (!window.HTMLFormElement || typeof HTMLFormElement.prototype.requestSubmit !== 'function') issues.push('form.requestSubmit');
+  if (!window.CSS || typeof CSS.supports !== 'function' || !CSS.supports('color: color-mix(in srgb, red 50%, blue)')) {
+    issues.push('CSS color-mix');
+  }
+  if (!window.CSS || typeof CSS.supports !== 'function' || !CSS.supports('selector(:has(*))')) {
+    issues.push('CSS :has selectors');
+  }
+  return issues;
+}
+
 function install() {
+  const supportIssues = browserSupportIssues();
+  if (supportIssues.length) {
+    const notice = $('browserSupportNotice');
+    notice.textContent = 'This browser cannot safely run the coder console because it lacks ' + supportIssues.join(', ') + '. Use Chrome/Edge 111+, Safari 16.2+, or Firefox 121+.';
+    notice.classList.remove('hidden');
+    // Unsupported browsers fail closed before any credential or control-plane
+    // mutation handler is installed. Leaving the static form enabled would be
+    // worse than showing no product surface: partially missing platform APIs
+    // can otherwise turn a visible click into an uncertain network outcome.
+    $('tokenCard').classList.add('hidden');
+    document.querySelectorAll('[data-view-section]').forEach((section) => section.classList.add('hidden'));
+    document.querySelectorAll('button, input, textarea, select').forEach((control) => { control.disabled = true; });
+    return;
+  }
+  // The static markup starts unverified so a browser too old to parse this
+  // file still shows the compatibility warning with mutation surfaces hidden.
+  // Only a successful capability gate may remove that fail-closed state.
+  $('browserSupportNotice').classList.add('hidden');
+  document.body.classList.remove('browser-unverified');
   applyTheme(localStorage.getItem('coder-console-theme') || document.documentElement.dataset.theme || 'dark');
   installSplitter();
   if (desktopBridge && typeof desktopBridge.onLinkError === 'function') {

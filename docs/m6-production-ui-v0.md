@@ -101,11 +101,20 @@ browser composer
 1. 本地 intake 的首个 prompt 也走同一条 durable operator-message 生命周期，而不是绕过它直接 `EnqueuePrompt`。因此任务在第一 worker 创建 thread log 之前就能在 Chat 中显示 opening input，并继承同样的稳定 input key、ordering、outcome-unknown admission 和撤回语义。远程 intake 仍使用 `coder-provision/<task-id>` 作为 provisioning 恢复的稳定 input key；控制台只把已完成 provisioning spec 中的 prompt 做显示投影，不把它伪装成第二条 durable 输入。长 transcript 中 receipt 可能超出可见 tail，因此 terminal opening run 的非执行提示必须先读取线程 head 的不可变 input-key 证据；证据不可用时明确显示 unknown，而不是建议 operator 盲目重发。
 2. Chat transcript 支持受限 Markdown：段落、heading、list、quote、行内/围栏代码、asterisk emphasis/strong 和安全 http/https/mailto link。渲染器先把输入解析为 AST，再用 DOM text node 挂载；它不拼接 HTML、不使用 `innerHTML`，所以模型输出中的 HTML、图片和 `javascript:` link 只能作为文本或无效 link 呈现，不能成为 markup/script。underscore emphasis 明确不在子集内，避免 `snake_case`/`__dunder__` 在复制时丢失下划线。
 3. tool use/result 默认成为紧凑可折叠节点，错误结果自动展开；长 JSON/命令输出仍在边界内滚动，不让一条工具结果淹没整段对话。tool result 通过可见 branch 的 `tool_call_id` 跨 model-wire message 关联真实工具名。operator revision 的 durable transcript 仍保留安全包装作为审计事实，但 chat 会用不可变 `operator-message/<id>` receipt 精确投影回 operator 原文，不把内部包装伪装成用户输入。
-4. detail tabs 使用 roving `tabindex`、方向键/Home/End、`aria-controls`/`aria-labelledby` 和真实 `hidden` panel；splitter 可键盘调整并持久化；composer 高度随输入 autosize。表单控件也按类型分层：text input 可以占满网格列，checkbox/radio 必须保持紧凑原生尺寸、贴近 label 并使用 accent color；否则 Delivery 这类高密度表单会把复选框渲染成大空白方块。颜色 token 至少按 WCAG AA 正文对比度约束调整，且提供 `prefers-reduced-motion` 降级。
-5. `cmd/coder/console_e2e.js` 是真实浏览器 CDP harness：它构建真实 coder binary、创建临时 Git repo、启动 control-plane-only service、粘贴 token 连接 console，并验证 opening input、Markdown/XSS 边界、keyboard contract、splitter、主题、移动布局和浏览器 runtime exception。移动布局契约要求任务列表紧凑、detail 不从半个空屏之后开始、chat composer 固定在 viewport 底部；desktop feedback 是 topbar 下方的普通文档流 banner，mobile feedback 是 composer 上方的固定 banner。harness 必须用真实可见 feedback 做几何断言，确认它不覆盖 desktop composer/run controls 或 mobile Send，并且在页面滚动后仍可见、chat 底部预留包含其高度，而不是用空元素得到 vacuous pass。随后它启动真实独立 `coder worker`，让生产 OpenAI streaming adapter 对 loopback fixture 执行一次真实 durable tool call，并在浏览器中断言 tool use/result 的渲染、跨消息工具名关联和归因；tool output 不会假借 model-wire `user` 角色显示成 operator 发言。它还等待 queued operator projection 被不可变 keyed input receipt 替换，防止同一条输入在 chat 中重复；并断言 operator 原文、气泡外生命周期状态、时间 metadata、exact run tooltip 和 cancellation affordance 的结构边界，避免对话重新退化成 operations log。加 `--desktop` 时还通过 xvfb/Electron 验证 Web/Desktop 共享状态以及 renderer 读不到 operator token；安全外链仍交给系统浏览器/mail client，若 OS launcher 拒绝，主进程把受限错误事件传回共享 console 显示，而不是留下 unhandled rejection。harness 关闭时会等待并清理浏览器/Electron profile，避免 CI 或本机泄漏临时凭证状态。
+4. detail tabs 使用 roving `tabindex`、方向键/Home/End、`aria-controls`/`aria-labelledby` 和真实 `hidden` panel；splitter 可键盘调整并持久化；composer 高度随输入 autosize。表单控件也按类型分层：text input 可以占满网格列，checkbox/radio 必须保持紧凑原生尺寸、贴近 label 并使用 accent color；否则 Delivery 这类高密度表单会把复选框渲染成大空白方块。颜色 token 至少按 WCAG AA 正文对比度约束调整，且提供 `prefers-reduced-motion` 降级。后续 axe 审计又修正了更细的结构问题：空 Sessions 列表在没有真实 option 时不再伪装成 listbox；顶部当前视图名是真实 h1；主题按钮的可访问名与可见文字一致；queued/cancelled 不再用低透明度压低正文/metadata 对比度；Markdown link 始终有下划线而不是只靠颜色区分。
+5. `cmd/coder/console_e2e.js` 是真实浏览器 CDP harness：它构建真实 coder binary、创建临时 Git repo、启动 control-plane-only service、粘贴 token 连接 console，并验证 opening input、Markdown/XSS 边界、keyboard contract、splitter、主题、移动布局、高倍桌面缩放和浏览器 runtime exception。移动布局契约要求任务列表紧凑、detail 不从半个空屏之后开始、chat composer 固定在 viewport 底部；desktop feedback 是 topbar 下方的普通文档流 banner，mobile feedback 是 composer 上方的固定 banner。harness 必须用真实可见 feedback 做几何断言，确认它不覆盖 desktop composer/run controls 或 mobile Send，并且在页面滚动后仍可见、chat 底部预留包含其高度，而不是用空元素得到 vacuous pass。随后它启动真实独立 `coder worker`，让生产 OpenAI streaming adapter 对 loopback fixture 执行一次真实 durable tool call，并在浏览器中断言 tool use/result 的渲染、跨消息工具名关联和归因；tool output 不会假借 model-wire `user` 角色显示成 operator 发言。它还等待 queued operator projection 被不可变 keyed input receipt 替换，防止同一条输入在 chat 中重复；并断言 operator 原文、气泡外生命周期状态、时间 metadata、exact run tooltip 和 cancellation affordance 的结构边界，避免对话重新退化成 operations log。加 `--desktop` 时还通过 xvfb/Electron 验证 Web/Desktop 共享状态以及 renderer 读不到 operator token；安全外链仍交给系统浏览器/mail client，若 OS launcher 拒绝，主进程把受限错误事件传回共享 console 显示，而不是留下 unhandled rejection。harness 关闭时会等待并清理浏览器/Electron profile，避免 CI 或本机泄漏临时凭证状态。
 6. `cmd/coder/testdata/console-empty-dark.png` 是空 dark shell 的 1440×960 视觉基线；harness 在同一个 Chrome 页面内用 canvas 做 absolute-pixel diff，CI 阈值为 2%，因此不依赖宿主机 ImageMagick/独立图像工具版本。它只防止 shell/layout 无意漂移，不能替代完整产品旅程截图审查。确有有意视觉变更时才用 `--write-baseline` 更新，并在 PR 中说明。
 
-这些验证仍不是完整可访问性审计：尚未覆盖屏幕阅读器矩阵、axe 自动扫描、Windows/macOS 桌面 shell、触摸设备或高倍缩放；也不能把 Linux xvfb 的 Electron 结果等同于签名生产安装包。
+这些验证仍不是完整可访问性审计：axe 自动扫描、明暗主题、移动布局和 200% 桌面缩放已进入 CI，但尚未覆盖真实屏幕阅读器矩阵、Windows/macOS 桌面 shell、触摸设备实测或完整浏览器厂商矩阵；也不能把 Linux xvfb 的 Electron 结果等同于签名生产安装包。
+
+## 可访问性与浏览器兼容矩阵 v0
+
+本里程碑把可访问性从人工观感变成 CI gate：
+
+1. `axe-core` 4.14.1 只作为测试/开发依赖存在，不进入 Go binary、Web runtime 静态资产或桌面安装包运行界面。真实浏览器 harness 在页面加载后注入 axe，并按 WCAG 2.0/2.1 A/AA 规则扫描；serious/critical violation 直接失败。当前覆盖空 chat 首页、advanced intake、Workers/Remote intake/Issue watches、任务 Chat、真实渲染的 pending approval fixture、全部 detail tabs、dark/light 主题、200% 桌面缩放和 mobile chat，而这些 fixture 路径 lower-impact violation 也保持为 0。
+2. 结构修复遵循语义优先而不是 hack 扫描器：空 session list 在无 option 时退化为普通说明文字，有真实行时才恢复 listbox；topbar 当前视图使用 h1；主题按钮不再让 aria-label 与可见文字冲突；正文/metadata 的 dark/light faint token 满足 AA 对比度，queued/cancelled 不再通过 opacity 降低可读性；链接始终带下划线。
+3. 浏览器兼容采用能力边界而不是 user-agent 黑名单：coder console 需要 streaming fetch/AbortController/TextDecoder/ReadableStream、ResizeObserver、`form.requestSubmit`、CSS `color-mix()` 和 `:has()`。因此 v0 支持矩阵是 Chrome/Edge 111+、Safari 16.2+、Firefox 121+；Electron 45 shell 的 embedded Chromium 天然满足该矩阵。缺少任一能力的浏览器会显示明确 `role=alert` 提示、隐藏 token/业务界面并禁用全部控件，避免半兼容浏览器把点击变成 outcome-unknown 操作。静态 HTML 还以 `browser-unverified` fail-closed 状态首发并默认显示兼容性提示；只有能力 gate 通过的脚本才能移除该状态，因此 Chrome 79 这类连 modern syntax 都无法解析的浏览器也不会留下看似可用但没有 handler 的 token/composer 表单。
+4. CI 的真实浏览器证据仍是 Chrome + Linux xvfb Electron。Firefox/Safari 是根据上述能力和公开平台支持矩阵声明的 supported target，不是持续实测证据；真实 Firefox/Safari 回归、VoiceOver/NVDA/Orca、触摸设备矩阵仍属于生产缺口，不能把本里程碑说成完整可访问性认证。
 
 ## 生产级发布缺口
 
@@ -116,7 +125,7 @@ M6 之后仍不能把 coder 对外宣称生产级。GUI 只是生产化的必要
 3. 分发与运维：桌面安装包签名、自动更新、崩溃上报、遥测、日志导出、升级迁移、离线安装包。
 4. 可靠基准：严格信息隔离后的 controlled benchmark、召回/误报统计、成本和延迟 SLO。
 5. GitHub 产品闭环：webhook durable exactly-once/replay window 与更多事件类型、PR 回写、review comment 处理、组织级权限模型。
-6. Web console 的完整浏览器兼容矩阵、屏幕阅读器/axe 可访问性审计、触摸和高倍缩放验证，以及覆盖更多用户旅程的视觉回归。
+6. Web console 的 Firefox/Safari 真实浏览器持续矩阵、屏幕阅读器审计、触摸设备实测，以及覆盖更多用户旅程的视觉回归。
 
 因此 M6 的完成标准是“高质感单 operator GUI beta”，不是“生产级 SaaS/企业产品”。
 
@@ -155,5 +164,5 @@ v0 的 npm 依赖只用于桌面壳开发和运行，不进入 Go binary，也�
 - 静态 UI 不访问外部字体、图片或脚本，CSP 保持 `default-src 'self'`。
 - Electron shell 的 main/preload/build/smoke 脚本都做 `node --check`；开发依赖不进入 Go binary。CI 还执行完整 Linux AppImage/deb 构建、unpacked packaging smoke，以及 unpacked/AppImage/dpkg 解包三种形态的 xvfb packaged launch smoke，验证 embedded service binary 存在、可执行、能运行 `serve --help`，并能被真实 packaged shell 启动/清理。
 - Markdown parser 有 `node --test` 单元测试；真实浏览器 harness 还必须在页面内证明受信 link 可点、危险 link/HTML 没有变成元素，以及 opening input 在首个 worker run 前可见。
-- CI 运行 `xvfb-run -a node cmd/coder/console_e2e.js --desktop`：同一 harness 覆盖 Web、Electron 共享状态、keyboard/splitter/theme/mobile contracts 和空 shell 视觉基线。本地手动补充审查仍应检查长 transcript、审批、artifact、restore/migration 等 harness 尚未覆盖的高风险界面。
+- CI 运行 `xvfb-run -a node cmd/coder/console_e2e.js --desktop`：同一 harness 覆盖 Web、Electron 共享状态、keyboard/splitter/theme/mobile contracts、axe WCAG 扫描、200% 桌面缩放、unsupported-browser fail-closed 边界和空 shell 视觉基线。本地手动补充审查仍应检查长 transcript、真实审批流、artifact、restore/migration、屏幕阅读器和 Firefox/Safari 实机等 harness 尚未覆盖的高风险界面。
 - 需要真实 UI 验证时，用本地 service 和测试 token 检查 Web 与桌面：连接、任务列表、transcript、审批、artifact、主题切换、导航和响应式布局。任何桌面特有能力都必须同时确认 renderer 读不到 token。

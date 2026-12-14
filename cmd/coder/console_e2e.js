@@ -220,6 +220,34 @@ async function targetWebSocket(browserWS) {
   }, 'Chrome page target');
 }
 
+async function runAccessibilityScan(cdp, label) {
+  const axePath = path.join(repoRoot, 'desktop', 'node_modules', 'axe-core', 'axe.min.js');
+  if (!fs.existsSync(axePath)) throw new Error('axe-core not found; run npm ci --prefix desktop before console E2E');
+  const axeSource = fs.readFileSync(axePath, 'utf8');
+  await cdp.evaluate(axeSource + '\n;undefined');
+  const violations = await cdp.evaluate(`(async () => {
+    const result = await axe.run(document, {
+      runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] },
+      resultTypes: ['violations'],
+    });
+    return result.violations.map((violation) => ({
+      id: violation.id,
+      impact: violation.impact,
+      help: violation.help,
+      nodes: violation.nodes.slice(0, 4).map((node) => ({
+        target: node.target,
+        html: node.html.slice(0, 240),
+        failureSummary: node.failureSummary,
+      })),
+    }));
+  })()`);
+  const blocking = violations.filter((violation) => violation.impact === 'critical' || violation.impact === 'serious');
+  if (blocking.length) {
+    throw new Error('accessibility scan failed for ' + label + ': ' + JSON.stringify(blocking, null, 2));
+  }
+  log('accessibility scan passed for ' + label + ' (' + violations.length + ' lower-impact findings)');
+}
+
 async function apiRequest(baseURL, token, pathName, body) {
   const response = await fetch(baseURL + pathName, {
     method: body === undefined ? 'GET' : 'POST',
@@ -380,6 +408,18 @@ async function main() {
     const token = fs.readFileSync(tokenFile, 'utf8').trim();
     log('service ready');
 
+    // Chrome 79-class browsers reject modern JavaScript syntax before any
+    // runtime feature gate can execute. The static document itself must
+    // therefore begin in the fail-closed unverified state; the browser test
+    // below proves a supported browser removes it, while the capability probe
+    // at the end proves a runtime-missing API keeps it active.
+    const consoleHTML = fs.readFileSync(path.join(repoRoot, 'cmd', 'coder', 'console.html'), 'utf8');
+    const consoleCSS = fs.readFileSync(path.join(repoRoot, 'cmd', 'coder', 'console.css'), 'utf8');
+    assert.ok(consoleHTML.includes('<body class="browser-unverified">'), 'static HTML starts fail-closed for browsers that cannot parse console.js');
+    assert.ok(consoleHTML.includes('Browser compatibility could not be verified.'), 'static compatibility warning is visible without JavaScript');
+    assert.ok(consoleCSS.includes('body.browser-unverified #tokenCard'), 'unverified static state hides credential input');
+    assert.ok(consoleCSS.includes('body.browser-unverified [data-view-section]'), 'unverified static state hides task mutation surfaces');
+
     browser = await launchBrowser(chrome, 1440, 960);
     const targetWS = await targetWebSocket(browser.browserWS);
     cdp = await CDPConnection.connect(targetWS);
@@ -410,6 +450,26 @@ async function main() {
       detailHeaderDisplay: 'none',
       suggestions: 3,
     });
+    await runAccessibilityScan(cdp, 'empty chat-first home');
+
+    // The primary chat journey is necessary but not sufficient: the same shell
+    // also exposes dense operational forms/tables. Scan every top-level view
+    // while it is actually visible, because axe cannot meaningfully audit
+    // display:none panels and because these controls have different label and
+    // contrast risks from the chat surface.
+    await cdp.evaluate(`(() => {
+      setView('intake');
+      document.querySelector('#intakeForm .advanced-options').open = true;
+    })()`);
+    await runAccessibilityScan(cdp, 'advanced intake form');
+    await cdp.evaluate(`setView('workers')`);
+    await runAccessibilityScan(cdp, 'workers operations view');
+    await cdp.evaluate(`setView('remote')`);
+    await runAccessibilityScan(cdp, 'remote intake operations view');
+    await cdp.evaluate(`setView('watches')`);
+    await runAccessibilityScan(cdp, 'issue watches form');
+    await cdp.evaluate(`setView('tasks')`);
+    await waitFor(async () => await cdp.evaluate(`!document.querySelector('#detailEmpty').classList.contains('hidden')`), 'tasks home restored');
 
     const emptyShot = path.join(shotDir, 'console-empty-dark.png');
     const screenshot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
@@ -595,6 +655,7 @@ async function main() {
     assert.ok(sessionRowPresentation.tooltip.includes(intake.task_id), 'exact task id remains available without dominating the row');
     assert.ok(sessionRowPresentation.tooltip.includes(fixtureRepo), 'full repository path remains available in the tooltip');
     log('task detail, readable session title, and opening prompt visible');
+    await runAccessibilityScan(cdp, 'task chat detail');
 
     const repositoryFilter = await cdp.evaluate(`(() => {
       const input = document.querySelector('#taskFilter');
@@ -1107,6 +1168,33 @@ async function main() {
     });
     log('artifact evidence appears as a chat-level product without weakening delivery controls');
     log('delivery publication controls render fail-closed without an issue task');
+
+    // Pending decisions contain dense executable JSON, freeform operator audit
+    // input, and several destructive/side-effecting buttons. Render a realistic
+    // approval fixture through the production renderer and scan it while it is
+    // visible; then scan every detail tab in its active state because hidden
+    // tab panels are outside axe's meaningful visibility tree.
+    await cdp.evaluate(`(() => {
+      renderPending([{
+        key: 'approval-accessibility-fixture',
+        prompt: {
+          tool: 'bash',
+          args: { command: 'printf accessibility-fixture' },
+          description: 'Run a fixture shell command',
+          allowed: ['approve', 'reject', 'edit', 'respond'],
+        },
+      }]);
+    })()`);
+    await runAccessibilityScan(cdp, 'pending approval decision');
+    await cdp.evaluate(`(() => {
+      renderPending([]);
+      state.pendingRenderKey = '';
+    })()`);
+    for (const tab of ['runs', 'artifacts', 'delivery', 'operations', 'chat']) {
+      await cdp.evaluate(`setDetailTab(${JSON.stringify(tab)})`);
+      await runAccessibilityScan(cdp, 'detail tab ' + tab);
+    }
+
     const deliveryShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-delivery.png'), Buffer.from(deliveryShot.data, 'base64'));
 
@@ -1128,6 +1216,7 @@ async function main() {
     })()`);
     assert.deepEqual(themeResult, { theme: 'light', pressed: 'true' });
     log('keyboard and theme interactions validated');
+    await runAccessibilityScan(cdp, 'light task detail');
 
     const toastGeometry = await cdp.evaluate(`(() => {
       const overlap = (a, b) => Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left)) * Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
@@ -1146,6 +1235,37 @@ async function main() {
     assert.ok(toastGeometry.top >= 48, 'desktop toast must not cover the global topbar');
     assert.equal(toastGeometry.composerOverlap, 0, 'desktop toast must not cover the chat composer');
     assert.equal(toastGeometry.runStripOverlap, 0, 'desktop toast must not cover near-composer run controls');
+
+    // A 200% browser zoom on a 1600px desktop leaves only about 800 CSS px.
+    // That is still a desktop input surface (not the mobile emulation below),
+    // so the session list/detail split must preserve usable chat controls
+    // rather than requiring horizontal scrolling or hiding Send off-canvas.
+    await cdp.evaluate(`document.querySelector('[data-detail-tab="chat"]').click()`);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 800, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+    const highZoomLayout = await cdp.evaluate(`(() => {
+      const composer = document.querySelector('.chat-composer').getBoundingClientRect();
+      const send = document.querySelector('#revisionSubmit').getBoundingClientRect();
+      const sessions = document.querySelector('.tasks-card').getBoundingClientRect();
+      const detail = document.querySelector('.detail-card').getBoundingClientRect();
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth,
+        sessionsVisible: sessions.width >= 240 && sessions.left >= 0,
+        detailVisible: detail.width > 350 && detail.right <= innerWidth + 1,
+        composerVisible: composer.bottom <= innerHeight && composer.right <= innerWidth + 1,
+        sendVisible: send.width >= 44 && send.height >= 24 && send.right <= innerWidth + 1,
+      };
+    })()`);
+    assert.deepEqual(highZoomLayout, {
+      scrollWidth: 800,
+      innerWidth: 800,
+      sessionsVisible: true,
+      detailVisible: true,
+      composerVisible: true,
+      sendVisible: true,
+    }, '200% desktop zoom must preserve the chat-first controls without horizontal page overflow');
+    await runAccessibilityScan(cdp, '200 percent zoom task chat');
 
     // Mobile is part of the chat-first product surface, not merely a narrow
     // desktop shell. Verify it from the Chat tab so the fixed composer and
@@ -1228,6 +1348,7 @@ async function main() {
     assert.equal(scrolledMobileToast.inViewport, true, 'feedback after a mobile send attempt must remain visible after scrolling');
     assert.equal(scrolledMobileToast.intersectsSend, false, 'scrolled mobile feedback must not cover Send');
     assert.ok(scrolledMobileToast.reservedPadding >= scrolledMobileToast.composerHeight + scrolledMobileToast.toastHeight + 8, 'mobile chat must reserve enough bottom space to scroll end-of-thread approvals out from behind visible feedback');
+    await runAccessibilityScan(cdp, 'mobile task chat');
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
     await cdp.evaluate(`(() => {
       if (document.documentElement.dataset.theme !== 'dark') document.querySelector('#themeToggle').click();
@@ -1398,6 +1519,35 @@ async function main() {
     const liveShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-live-tool-transcript.png'), Buffer.from(liveShot.data, 'base64'));
     log('real worker tool transcript validated');
+
+    // Browser compatibility is enforced as a fail-closed product boundary, not
+    // as a best-effort user-agent sniff. Remove one required capability before
+    // the page scripts run and verify that no credential/control-plane form is
+    // left active; restoring the capability must return the same shell.
+    const unsupportedScript = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: 'window.ResizeObserver = undefined;',
+    });
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await waitFor(async () => await cdp.evaluate(`document.readyState === 'complete' && !document.querySelector('#browserSupportNotice').classList.contains('hidden')`), 'unsupported browser notice', 8000);
+    const unsupportedState = await cdp.evaluate(`(() => ({
+      notice: document.querySelector('#browserSupportNotice')?.textContent || '',
+      tokenHidden: document.querySelector('#tokenCard').classList.contains('hidden'),
+      tasksHidden: document.querySelector('#view-tasks').classList.contains('hidden'),
+      controlsDisabled: [...document.querySelectorAll('button, input, textarea, select')].every((control) => control.disabled),
+      unverified: document.body.classList.contains('browser-unverified'),
+    }))()`);
+    assert.equal(unsupportedState.notice.includes('ResizeObserver'), true);
+    assert.equal(unsupportedState.notice.includes('Firefox 121+'), true);
+    assert.deepEqual({
+      tokenHidden: unsupportedState.tokenHidden,
+      tasksHidden: unsupportedState.tasksHidden,
+      controlsDisabled: unsupportedState.controlsDisabled,
+    }, { tokenHidden: true, tasksHidden: true, controlsDisabled: true }, 'unsupported browsers must fail closed before product controls activate');
+    assert.equal(unsupportedState.unverified, true, 'unsupported browsers must keep the fail-closed unverified state');
+    await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: unsupportedScript.identifier });
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await waitFor(async () => await cdp.evaluate(`document.readyState === 'complete' && document.querySelector('#browserSupportNotice').classList.contains('hidden') && !document.body.classList.contains('browser-unverified') && document.querySelector('#connectionStatus')?.textContent === 'Connected'`), 'supported browser recovery', 8000);
+    log('unsupported browser boundary validated');
 
     log('PASS; evidence shots in ' + shotDir);
   } catch (error) {
