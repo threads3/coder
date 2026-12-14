@@ -98,11 +98,14 @@ function setMessage(text, isError = true) {
   el.textContent = text || '';
   el.classList.toggle('success', !!text && !isError);
   el.classList.toggle('error', !!text && isError);
+  // Mobile feedback is fixed above the fixed composer. Its appearance changes
+  // the amount of bottom scroll space the chat must reserve, otherwise the
+  // banner itself becomes an unavoidable overlay over end-of-thread approvals.
+  updateMobileComposerInset();
   if (state.messageTimer) window.clearTimeout(state.messageTimer);
   if (text && !isError) {
     state.messageTimer = window.setTimeout(() => {
-      el.textContent = '';
-      el.classList.remove('success');
+      setMessage('');
     }, 5000);
   }
 }
@@ -208,6 +211,30 @@ function taskLabel(task) {
   const repository = String(task.repository || '').replace(/[\/]+$/, '');
   const name = repository ? repository.split(/[\/]/).pop() : '';
   return name ? name + ' · ' + task.task_id.replace(/^task-/, '').slice(0, 8) : task.task_id;
+}
+
+function compactPathLabel(value) {
+  const normalized = String(value || '').trim().replace(/[\\/]+$/, '');
+  if (!normalized) return '';
+  const parts = normalized.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 2) return normalized;
+  // Session rows need enough path context to distinguish similarly named
+  // repositories, but a full absolute path consumes the entire row and exposes
+  // noisy machine-specific prefixes. Keep the distinguishing tail in the row;
+  // the complete value remains available in the row tooltip and detail views.
+  return '…/' + parts.slice(-2).join('/');
+}
+
+function taskContextValue(task) {
+  if (task.issue_repository && task.issue_number) return task.issue_repository + '#' + task.issue_number;
+  if (task.repository) return task.repository;
+  if (task.workspace) return task.workspace;
+  return task.remote ? 'remote worker task' : 'local task';
+}
+
+function taskContextLabel(task) {
+  if (task.issue_repository && task.issue_number) return task.issue_repository + '#' + task.issue_number;
+  return compactPathLabel(task.repository || task.workspace || taskContextValue(task));
 }
 
 function threadLogNotFound(err) {
@@ -589,8 +616,9 @@ function renderTasks(warnings) {
     const thread = state.statuses.get(task.task_id) || {};
     // A readable opening title can replace the repository-derived fallback in
     // the visible label, but it must not narrow the search index: operators
-    // still expect a session to appear when they type its repository name.
-    return [task.task_id, taskLabel(task), task.repository, task.model, task.approval_mode, thread.status, task.remote ? 'remote' : 'local']
+    // still expect a session to appear when they type its repository name or
+    // the exact owner/repo#number reference displayed in the row context.
+    return [task.task_id, taskLabel(task), taskContextValue(task), task.repository, task.model, task.approval_mode, thread.status, task.remote ? 'remote' : 'local']
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
@@ -630,17 +658,26 @@ function renderTasks(warnings) {
     const pendingCount = thread && Array.isArray(thread.pending) ? thread.pending.length : 0;
     if (pendingCount) top.appendChild(el('span', 'pending-count', String(pendingCount)));
 
-    const idLine = el('div', 'task-row-id mono', task.task_id);
+    const contextLine = el('div', 'task-row-context', taskContextLabel(task));
     const meta = el('div', 'task-row-meta');
+    // Healthy routing/registration lifecycle is operational noise in a session
+    // list: every healthy row would repeat local/remote/assignment-active and
+    // leave no room for information that helps a person choose a conversation.
+    // Keep only execution shape, model/mode, and exceptional lifecycle states;
+    // the exact task ID remains searchable and in the tooltip/Operations view.
     const parts = [task.remote ? 'remote worker' : (task.in_place ? 'in-place' : 'worktree')];
-    if (!task.remote) parts.push(task.model || 'default model', task.approval_mode || 'default mode');
-    let registration = task.registered ? 'local' : 'unregistered';
-    if (task.remote) registration = (task.remote_registered ? 'remote' : 'remote pending') + (task.remote_stale ? ' · stale' : '');
-    parts.push(registration);
-    if (task.assignment_state) parts.push('assignment ' + task.assignment_state);
+    parts.push(task.model || 'default model', task.approval_mode || 'default mode');
+    if (task.remote) {
+      if (!task.remote_registered) parts.push('registration pending');
+      if (task.remote_stale) parts.push('stale heartbeat');
+    } else if (!task.registered) {
+      parts.push('unregistered');
+    }
+    if (task.assignment_state && task.assignment_state !== 'active') parts.push('assignment ' + task.assignment_state);
     meta.textContent = parts.filter(Boolean).join(' · ');
+    item.title = task.task_id + '\n' + taskContextValue(task);
 
-    item.append(top, idLine, meta);
+    item.append(top, contextLine, meta);
     rows.appendChild(item);
   }
   // Periodic task refreshes may be the first place a ready/running transition
@@ -3655,11 +3692,17 @@ function updateMobileComposerInset() {
   const composer = document.querySelector('.chat-composer');
   if (!composer) return;
   // The fixed mobile composer is removed from document flow. Publish its real
-  // height (plus breathing room) so the chat panel reserves exactly enough
-  // scrollable space for approval buttons and the final transcript row even
-  // when a multiline draft expands the textarea.
+  // height separately from the larger scroll inset so transient feedback can sit
+  // just above the composer. The inset also includes any visible feedback:
+  // otherwise that fixed banner is impossible to scroll away from at the end of
+  // the thread and can cover approval buttons even though it does not cover
+  // Send itself. Multiline drafts expand both measurements through the real
+  // rendered heights rather than CSS guesses.
   const height = composer.getBoundingClientRect().height;
-  const inset = Math.max(132, Math.ceil(height + 18));
+  const feedback = $('message');
+  const feedbackHeight = feedback && feedback.textContent ? Math.ceil(feedback.getBoundingClientRect().height + 8) : 0;
+  const inset = Math.max(132, Math.ceil(height + feedbackHeight + 18));
+  document.documentElement.style.setProperty('--mobile-composer-height', Math.ceil(height) + 'px');
   document.documentElement.style.setProperty('--mobile-composer-inset', inset + 'px');
 }
 
