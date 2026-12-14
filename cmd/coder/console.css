@@ -907,6 +907,59 @@ td button { margin: 0 3px 3px 0; }
   min-height: 30px;
 }
 .composer-footer .muted { flex: 1; min-width: 0; font-size: 10.5px; }
+.permission-control {
+  position: relative;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 20px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-muted);
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1;
+}
+.permission-control::after {
+  content: "";
+  position: absolute;
+  right: 9px;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: translateY(-70%) rotate(45deg);
+  pointer-events: none;
+}
+.permission-value {
+  min-width: 26px;
+  color: var(--text);
+  font-weight: 500;
+}
+.permission-control:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.permission-control.disabled { opacity: .48; }
+.permission-control select {
+  /* Linux Chrome can keep a dark native widget inside a light-themed select even
+     with appearance:none. Keep the keyboard/screen-reader select semantics but
+     make it an invisible hit target over author-drawn text; contrast then uses
+     the visible span/panel pair instead of a platform widget implementation. */
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.permission-control select:disabled { cursor: not-allowed; }
 .chat-composer button {
   min-width: 64px;
   border-radius: 999px;

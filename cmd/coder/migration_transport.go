@@ -390,16 +390,33 @@ func validateMigrationWorkspacePathBinding(ctx context.Context, service *t3.Serv
 }
 
 // exportServiceMigration executes the source worker's claimed package step.
-// The workspace lock is local to this execution domain, which is sufficient:
-// migration holds prevent replacement work from starting anywhere else, while
-// already admitted drain must have reached a terminal operational state before
-// this worker claims export.
+// The workspace lock is local to this execution domain, which is sufficient for
+// checkout contents: migration holds prevent replacement work from starting
+// anywhere else, while already admitted drain must have reached a terminal
+// operational state before this worker claims export. Operator-mutable record
+// metadata needs the additional ordering explained below because control-plane
+// migration creation is shared-SQL rather than local-filesystem serialized.
 func exportServiceMigration(ctx context.Context, state string, service *t3.Service, migration t3.ServiceMigration) error {
 	unlock, err := workspace.Lock(ctx, state, migration.Task)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	// The execution lock does not exclude operator metadata mutations by
+	// design: permission changes must remain possible while ordinary work is
+	// active. Export is the one place where that independence would be unsafe.
+	// A permission write may have validated "no migration" just before another
+	// control plane created the shared migration row; because export always
+	// happens after that row exists, waiting for the same record mutex here
+	// either lets that earlier write commit first or proves that any later write
+	// will observe the migration and fail. Without this serialization the
+	// package can capture the pre-write workspace.json even though the operator
+	// received a successful permission response.
+	recordUnlock, err := workspace.LockRecord(ctx, state, migration.Task)
+	if err != nil {
+		return fmt.Errorf("lock migration source task record: %w", err)
+	}
+	defer recordUnlock()
 	item, err := workspace.Open(ctx, state, migration.Task)
 	if err != nil {
 		return fmt.Errorf("reopen locked migration source workspace: %w", err)
@@ -1115,26 +1132,30 @@ func importServiceMigration(ctx context.Context, state string, service *t3.Servi
 	// target-local record must name that exact ref; leaving the pre-migration
 	// checkpoint would make ordinary restore target objects this machine may
 	// never have possessed.
-	item.Checkpoint = migration.CheckpointID
 	// Thread and approval mode are operator-mutable session state rather than
 	// immutable task identity. The package carries their source values for the
 	// same reason it carries the current checkpoint: a target scan performed
 	// before `/fork` or an approval-mode change must not make the migration
 	// impossible, and post-migration resume must continue the exact session
-	// policy the operator most recently chose.
-	item.Thread = packageWorkspace.Thread
-	item.ApprovalMode = packageWorkspace.ApprovalMode
-	// Publication metadata is likewise operator-produced state rather than
-	// identity. Without transporting it, a migrated task would forget whether
-	// the exact reviewed patch had already been published and could turn a
-	// subsequent publish retry into a duplicate remote operation.
-	item.PublishedURL = packageWorkspace.PublishedURL
-	item.PublishedBranch = packageWorkspace.PublishedBranch
-	item.PublishedCommit = packageWorkspace.PublishedCommit
-	item.PublishedAt = packageWorkspace.PublishedAt
-	item.PublishPendingCommits = append([]string(nil), packageWorkspace.PublishPendingCommits...)
-	item.PublishUpdatedAt = packageWorkspace.PublishUpdatedAt
-	if err := item.Save(state); err != nil {
+	// policy the operator most recently chose. Publication metadata is likewise
+	// operator-produced state; without transporting it, a migrated task would
+	// forget whether the exact reviewed patch had already been published and
+	// could turn a subsequent publish retry into a duplicate remote operation.
+	// Merge those package fields into the freshest target record instead of
+	// serializing the pre-import snapshot over a concurrent permission change.
+	item, err = workspace.Update(ctx, state, item.ID, func(next *workspace.Workspace) error {
+		next.Checkpoint = migration.CheckpointID
+		next.Thread = packageWorkspace.Thread
+		next.ApprovalMode = packageWorkspace.ApprovalMode
+		next.PublishedURL = packageWorkspace.PublishedURL
+		next.PublishedBranch = packageWorkspace.PublishedBranch
+		next.PublishedCommit = packageWorkspace.PublishedCommit
+		next.PublishedAt = packageWorkspace.PublishedAt
+		next.PublishPendingCommits = append([]string(nil), packageWorkspace.PublishPendingCommits...)
+		next.PublishUpdatedAt = packageWorkspace.PublishUpdatedAt
+		return nil
+	})
+	if err != nil {
 		return fmt.Errorf("record migrated checkpoint in target workspace: %w", err)
 	}
 	exported, err := serviceWorkspaceFor(ctx, state, item.ID)

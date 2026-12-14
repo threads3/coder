@@ -218,6 +218,173 @@ func TestServiceWorkspacesExportsRecordedTask(t *testing.T) {
 	}
 }
 
+func TestServiceControlApprovalModeUpdate(t *testing.T) {
+	repo, state := coderTestRoot(t), coderTestRoot(t)
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	item, err := workspace.Prepare(t.Context(), repo, state, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.Model = "openai:fixture"
+	item.ApprovalMode = "ASK"
+	item.SessionBackend = workspace.SessionBackendSharedSQL
+	item.Thread = t3.ServiceThreadID(item.ID)
+	item.PublishedURL = "https://github.com/owner/repo/pull/7"
+	if err := item.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "control-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	control := serviceControl{state: state, service: service}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+	url := api.URL + "/coder/v1/tasks/" + item.ID + "/approval-mode"
+	detailURL := api.URL + "/coder/v1/tasks/" + item.ID
+
+	code, body := serviceControlRequest(t, api.Client(), "GET", detailURL, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("initial approval mode detail %d: %s", code, body)
+	}
+	var detail serviceTaskDetailResponse
+	if err := json.Unmarshal(body, &detail); err != nil {
+		t.Fatal(err)
+	}
+	// ASK is valid input to x/code's case-insensitive parser, but it is not a
+	// distinct durable policy. The console projection and mutation CAS must both
+	// use the canonical spelling or every lowercase browser base remains stale.
+	if detail.ApprovalMode != "ask" || !detail.ApprovalModeControl {
+		t.Fatalf("legacy uppercase mode was not projected canonically: %+v", detail)
+	}
+
+	if code, body := serviceControlRequest(t, api.Client(), "POST", url, "", map[string]string{"approval_mode": "auto", "base_approval_mode": "ask"}); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated approval mode %d: %s", code, body)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", url, "control-token", map[string]string{"approval_mode": "sometimes", "base_approval_mode": "ask"}); code != http.StatusBadRequest {
+		t.Fatalf("invalid approval mode %d: %s", code, body)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", url, "control-token", map[string]string{"approval_mode": "auto"}); code != http.StatusBadRequest {
+		t.Fatalf("missing base approval mode %d: %s", code, body)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", url, "control-token", map[string]string{"approval_mode": "auto", "base_approval_mode": "sometimes"}); code != http.StatusBadRequest {
+		t.Fatalf("invalid base approval mode %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", url, "control-token", map[string]string{"approval_mode": "AUTO", "base_approval_mode": "ask"})
+	if code != http.StatusOK {
+		t.Fatalf("approval mode update %d: %s", code, body)
+	}
+	var response serviceApprovalModeResponse
+	if err := json.Unmarshal(body, &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.ApprovalMode != "auto" || response.Application != "next_agent_construction" {
+		t.Fatalf("approval mode response %+v", response)
+	}
+	reloaded, err := workspace.Open(t.Context(), state, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ApprovalMode != "auto" || reloaded.PublishedURL != item.PublishedURL {
+		t.Fatalf("approval mode update lost durable metadata: %+v", reloaded)
+	}
+	// Repeating the exact outcome-unknown POST is idempotently successful even
+	// though its base is now stale. A different stale-tab target must instead
+	// conflict; otherwise concurrent browser control becomes last-writer-wins
+	// permission policy.
+	if code, body := serviceControlRequest(t, api.Client(), "POST", url, "control-token", map[string]string{"approval_mode": "auto", "base_approval_mode": "ask"}); code != http.StatusOK {
+		t.Fatalf("same-byte approval mode retry %d: %s", code, body)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", url, "control-token", map[string]string{"approval_mode": "plan", "base_approval_mode": "ask"}); code != http.StatusConflict {
+		t.Fatalf("stale approval mode base %d: %s", code, body)
+	}
+	reloaded, err = workspace.Open(t.Context(), state, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ApprovalMode != "auto" {
+		t.Fatalf("stale approval mode overwrite reached durable state: %+v", reloaded)
+	}
+
+	// A migration export captures workspace metadata into an immutable package.
+	// While that workflow is unresolved, a local mode write could otherwise
+	// look durable yet never reach the target checkout. The control plane must
+	// fail closed until the migration is completed or cancelled.
+	code, body = serviceControlRequest(t, api.Client(), "GET", detailURL, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("approval mode detail %d: %s", code, body)
+	}
+	detail = serviceTaskDetailResponse{}
+	if err := json.Unmarshal(body, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if !detail.ApprovalModeControl {
+		t.Fatalf("local service task did not expose permission control: %+v", detail)
+	}
+	if _, err := store.StartServiceMigration(t.Context(), item.ID, "coder-exec-source", "coder-exec-target"); err != nil {
+		t.Fatal(err)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", url, "control-token", map[string]string{"approval_mode": "auto", "base_approval_mode": "auto"})
+	if code != http.StatusConflict || !strings.Contains(string(body), "checkout migration") {
+		t.Fatalf("same-target migrating approval mode update %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", url, "control-token", map[string]string{"approval_mode": "plan", "base_approval_mode": "auto"})
+	if code != http.StatusConflict || !strings.Contains(string(body), "checkout migration") {
+		t.Fatalf("migrating approval mode update %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", detailURL, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("migrating approval mode detail %d: %s", code, body)
+	}
+	detail = serviceTaskDetailResponse{}
+	if err := json.Unmarshal(body, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.ApprovalModeControl || !strings.Contains(detail.ApprovalModeControlReason, "checkout migration") {
+		t.Fatalf("migration did not disable permission control honestly: %+v", detail)
+	}
+	if _, err := store.CancelServiceMigration(t.Context(), item.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CompleteCancelledServiceMigration(t.Context(), item.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Threads written before the durable agent journaled policy decisions do
+	// not prove which old tool calls were approved under which mode. Changing
+	// policy there would reinterpret history, so the control-plane write must
+	// fail closed just like the interactive shell does.
+	legacy, err := service.ThreadStore().Create(t.Context(), log.Header{ID: item.Thread})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, appendErr := legacy.Append(t.Context(), log.Step.MustNew(log.StepData{Key: "input#1", Result: json.RawMessage(`1`)}))
+	if err := errors.Join(appendErr, legacy.Close()); err != nil {
+		t.Fatal(err)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", url, "control-token", map[string]string{"approval_mode": "plan", "base_approval_mode": "auto"})
+	if code != http.StatusConflict || !strings.Contains(string(body), "before policy decisions were journaled") {
+		t.Fatalf("legacy approval mode update %d: %s", code, body)
+	}
+	reloaded, err = workspace.Open(t.Context(), state, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ApprovalMode != "auto" {
+		t.Fatalf("legacy approval mode update reached durable state: %+v", reloaded)
+	}
+}
+
 func TestEnsureServiceTokenRejectsNonRegularFile(t *testing.T) {
 	path := filepath.Join(coderTestRoot(t), "service-token")
 	if err := os.Mkdir(path, 0o700); err != nil {
@@ -476,6 +643,9 @@ func TestServiceControlRotationBlocksMutation(t *testing.T) {
 	}
 	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/task-rotated/operator-messages/om-rotated/cancel", "control-token", nil); code != http.StatusConflict {
 		t.Fatalf("rotated operator message cancel %d: %s", code, body)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/task-rotated/approval-mode", "control-token", map[string]string{"approval_mode": "auto", "base_approval_mode": "ask"}); code != http.StatusConflict {
+		t.Fatalf("rotated approval mode %d: %s", code, body)
 	}
 	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/task-rotated/publish", "control-token", map[string]bool{"confirm": true}); code != http.StatusConflict {
 		t.Fatalf("rotated publish %d: %s", code, body)

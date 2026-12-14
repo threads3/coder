@@ -275,6 +275,47 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 		t.Fatalf("local placement admission bypassed migration hold: %v", err)
 	}
 
+	waitForMigrationCondition(t, "migration export state", func() bool {
+		if err := controlService.ReconcileServiceMigrations(ctx); err != nil {
+			return false
+		}
+		row, err := controlService.ServiceMigration(ctx, sourceWorkspace.ID)
+		return err == nil && row.State == t3.ServiceMigrationExport
+	})
+
+	// Reproduce the cross-control-plane race in which a permission mutation
+	// validated before the migration row existed but has not committed yet. The
+	// test owns the same record mutex that the mutation would hold, starts the
+	// source export, and requires that export not read workspace.json while the
+	// mutation is still inside its critical section. Saving the new mode before
+	// releasing the mutex is the committing end of that mutation; the exported
+	// package must carry plan rather than the pre-write auto bytes.
+	recordUnlock, err := workspace.LockRecord(ctx, sourceState, sourceWorkspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exportDone := make(chan error, 1)
+	go func() {
+		exportDone <- processServiceMigrations(ctx, sourceState, sourceService)
+	}()
+	select {
+	case err := <-exportDone:
+		_ = recordUnlock()
+		t.Fatalf("migration export did not wait for the in-flight record mutation: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	sourceWorkspace.ApprovalMode = "plan"
+	if err := sourceWorkspace.Save(sourceState); err != nil {
+		_ = recordUnlock()
+		t.Fatalf("commit simulated in-flight permission mutation: %v", err)
+	}
+	if err := recordUnlock(); err != nil {
+		t.Fatalf("release simulated permission mutation: %v", err)
+	}
+	if err := <-exportDone; err != nil {
+		t.Fatalf("process migration export after record mutation: %v", err)
+	}
+
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		if err := controlService.ReconcileServiceMigrations(ctx); err != nil {

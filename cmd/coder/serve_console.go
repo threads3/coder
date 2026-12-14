@@ -142,6 +142,11 @@ type serviceTaskDetailResponse struct {
 	RestoreHistoryError string                        `json:"restore_history_error,omitempty"`
 	Migration           *t3.ServiceMigration          `json:"migration,omitempty"`
 	OperatorMessages    []t3.ServiceOperatorMessage   `json:"operator_messages,omitempty"`
+	// ApprovalModeControl is a UI affordability hint only. The POST endpoint
+	// remains the authority and still re-checks migration/routing state inside
+	// the record mutation, because this detail snapshot can already be stale.
+	ApprovalModeControl       bool   `json:"approval_mode_control,omitempty"`
+	ApprovalModeControlReason string `json:"approval_mode_control_reason,omitempty"`
 }
 
 // installConsole registers the human console and its product read APIs. The
@@ -277,7 +282,7 @@ func summarizeServiceTask(w workspace.Workspace, registered bool) serviceTaskSum
 		Workspace:       w.Path,
 		InPlace:         w.InPlace,
 		Model:           w.Model,
-		ApprovalMode:    w.ApprovalMode,
+		ApprovalMode:    t3.CanonicalApprovalMode(w.ApprovalMode),
 		SessionBackend:  w.SessionBackend,
 		IssueURL:        w.IssueURL,
 		IssueRepository: w.IssueRepository,
@@ -652,13 +657,23 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 		historyError = historyErr.Error()
 	}
 	summary := withServiceAssignment(c.summarizeLocalServiceTask(r.Context(), item, c.service.WorkspaceRegistered(id)), assignment, hasAssignment)
+	approvalModeBlock := approvalModeControlBlock(item, assignment, hasAssignment, migration, c.service.ExecutionPlacement())
+	approvalModeControl := approvalModeBlock == nil && item.ApprovalMode != ""
+	approvalModeReason := ""
+	if approvalModeBlock != nil {
+		approvalModeReason = approvalModeBlock.Error()
+	} else if item.ApprovalMode == "" {
+		approvalModeReason = "task has no recorded approval mode"
+	}
 	writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
-		serviceTaskSummary:  summary,
-		Artifacts:           readServiceArtifactSummary(c.state, id),
-		RestoreHistory:      history,
-		RestoreHistoryError: historyError,
-		Migration:           migration,
-		OperatorMessages:    operatorMessages,
+		serviceTaskSummary:        summary,
+		Artifacts:                 readServiceArtifactSummary(c.state, id),
+		RestoreHistory:            history,
+		RestoreHistoryError:       historyError,
+		Migration:                 migration,
+		OperatorMessages:          operatorMessages,
+		ApprovalModeControl:       approvalModeControl,
+		ApprovalModeControlReason: approvalModeReason,
 	})
 }
 
