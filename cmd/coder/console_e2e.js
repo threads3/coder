@@ -1373,6 +1373,17 @@ async function main() {
         reviewed.checked = true;
         reviewed.dispatchEvent(new Event('change', { bubbles: true }));
         const checkedDisabled = button.disabled;
+        bodyInput.value = exactBody + ' edited';
+        bodyInput.dispatchEvent(new Event('input', { bubbles: true }));
+        const edited = {
+          checked: reviewed.checked,
+          disabled: button.disabled,
+        };
+        bodyInput.value = exactBody;
+        bodyInput.dispatchEvent(new Event('input', { bubbles: true }));
+        reviewed.checked = true;
+        reviewed.dispatchEvent(new Event('change', { bubbles: true }));
+        const reconfirmedDisabled = button.disabled;
         window.fetch = async (url, options = {}) => {
           const target = String(url);
           if (target.endsWith('/publication/comment')) {
@@ -1398,6 +1409,8 @@ async function main() {
           unpublished,
           unchecked,
           checkedDisabled,
+          edited,
+          reconfirmedDisabled,
           postingDone: !state.postingPublicationComment,
           calls,
           cleared: bodyInput.value === '' && reviewed.checked === false,
@@ -1420,6 +1433,8 @@ async function main() {
     assert.equal(publicationCommentResult.unchecked.disabled, true);
     assert.equal(publicationCommentResult.unchecked.count, publicationCommentResult.unchecked.byteLength + ' / 60000 bytes');
     assert.equal(publicationCommentResult.checkedDisabled, false);
+    assert.deepEqual(publicationCommentResult.edited, { checked: false, disabled: true }, 'editing a confirmed comment must require fresh confirmation');
+    assert.equal(publicationCommentResult.reconfirmedDisabled, false);
     assert.equal(publicationCommentResult.postingDone, true);
     assert.equal(publicationCommentResult.calls.length, 2);
     assert.equal(publicationCommentResult.calls[0].kind, 'comment');

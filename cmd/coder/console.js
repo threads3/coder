@@ -4393,7 +4393,13 @@ function install() {
   $('reviewEvidenceButton').addEventListener('click', () => reviewArtifactForPublish('evidence.json'));
   $('publishButton').addEventListener('click', publishSelectedTask);
   $('refreshPublicationStatusButton').addEventListener('click', () => refreshSelectedPublicationStatus());
-  $('publicationCommentBody').addEventListener('input', updatePublicationCommentControls);
+  $('publicationCommentBody').addEventListener('input', () => {
+    // Confirmation is bound to the exact text the operator last saw. Any edit
+    // creates a different outward payload, so it must require a fresh explicit
+    // review instead of inheriting approval of the previous bytes.
+    $('publicationCommentReviewed').checked = false;
+    updatePublicationCommentControls();
+  });
   $('publicationCommentReviewed').addEventListener('change', updatePublicationCommentControls);
   $('postPublicationCommentButton').addEventListener('click', postPublicationComment);
   $('draftFeedbackButton').addEventListener('click', draftSelectedFeedback);
