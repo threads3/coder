@@ -18,6 +18,7 @@
     "postinstall": "node node_modules/electron/install.js"
   },
   "devDependencies": {
+    "axe-core": "4.14.1",
     "electron": "45.7.0",
     "electron-builder": "26.18.1"
   },

@@ -33,17 +33,18 @@
         <div class="topbar-title">
           <span class="crumb">coder</span>
           <span class="crumb-separator">/</span>
-          <strong id="viewTitle">Sessions</strong>
+          <h1 id="viewTitle">Sessions</h1>
         </div>
         <div class="header-actions">
           <button id="clearTokenButton" type="button" class="ghost hidden">Disconnect</button>
-          <button id="themeToggle" type="button" class="ghost" aria-label="Toggle color theme">Theme</button>
+          <button id="themeToggle" type="button" class="ghost">Theme</button>
           <button id="refreshButton" type="button" class="secondary">Refresh</button>
           <button id="scanButton" type="button" class="secondary">Scan tasks</button>
         </div>
       </header>
 
       <div id="message" class="toast" role="status" aria-live="polite"></div>
+      <div id="browserSupportNotice" class="browser-support-notice hidden" role="alert"></div>
 
       <main class="content">
         <section class="card connection-card" id="tokenCard" aria-labelledby="connectTitle">
@@ -57,7 +58,7 @@
           </div>
         </section>
 
-        <section class="view" id="view-tasks" data-view-section="tasks">
+        <section class="view" id="view-tasks" data-view-section="tasks" aria-label="Sessions workspace">
           <div class="workspace-grid" id="tasksWorkspace">
             <section class="pane tasks-card" aria-labelledby="tasksTitle">
               <div class="pane-header">
