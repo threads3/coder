@@ -785,6 +785,7 @@ async function main() {
       return {
         visible: !!control && !control.classList.contains('hidden'),
         value: select?.value || '',
+        text: document.querySelector('#approvalModeValue')?.textContent || '',
         disabled: !!select?.disabled,
         title: select?.getAttribute('title') || '',
       };
@@ -792,6 +793,7 @@ async function main() {
     assert.deepEqual(permissionInitial, {
       visible: true,
       value: 'auto',
+      text: 'auto',
       disabled: false,
       title: 'Permission applies when the next agent operation is constructed; tools already executing are not retroactively changed.',
     }, 'permission control starts from the durable task mode near the composer');
@@ -803,6 +805,7 @@ async function main() {
     await waitFor(async () => await cdp.evaluate(`state.selectedDetail && state.selectedDetail.approval_mode === 'ask'`), 'permission mode changed to ask', 5000);
     let detailAfterPermission = await apiRequest(baseURL, token, '/coder/v1/tasks/' + intake.task_id);
     assert.equal(detailAfterPermission.approval_mode, 'ask', 'browser permission control persists ask');
+    assert.equal(await cdp.evaluate(`document.querySelector('#approvalModeValue').textContent`), 'ask', 'visible permission value tracks durable ask');
     await cdp.evaluate(`(() => {
       const select = document.querySelector('#approvalModeSelect');
       select.value = 'auto';
@@ -811,6 +814,7 @@ async function main() {
     await waitFor(async () => await cdp.evaluate(`state.selectedDetail && state.selectedDetail.approval_mode === 'auto'`), 'permission mode restored to auto', 5000);
     detailAfterPermission = await apiRequest(baseURL, token, '/coder/v1/tasks/' + intake.task_id);
     assert.equal(detailAfterPermission.approval_mode, 'auto', 'browser permission control restores auto for the remaining fixture');
+    assert.equal(await cdp.evaluate(`document.querySelector('#approvalModeValue').textContent`), 'auto', 'visible permission value tracks restored auto');
     assert.equal(detailAfterPermission.approval_mode_control, true, 'local service task exposes a real permission control affordance');
     log('composer permission control persists durable future-input policy');
 
