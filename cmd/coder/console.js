@@ -3074,11 +3074,14 @@ function intakePayloadFromForm(data, useCombinedSource) {
 }
 
 async function postIntake(form, body, result) {
+  if (form.dataset.intakeSubmitting === 'true') return;
+  form.dataset.intakeSubmitting = 'true';
   const submit = form.querySelector('button[type="submit"]');
   // Intake creates durable workspace state before it returns, so there is no
   // client-side idempotency key that can make a second concurrent POST cheap
-  // or invisible. Disable the one submit control for the duration of the
-  // admission request instead of letting a double-click create two tasks.
+  // or invisible. Key-repeat can re-enter requestSubmit even while the submit
+  // control is disabled, so the form-level in-flight guard is the authority;
+  // the disabled button is only the visible affordance.
   submit.disabled = true;
   try {
     const out = await api('/coder/v1/tasks/intake', { method: 'POST', body });
@@ -3102,6 +3105,7 @@ async function postIntake(form, body, result) {
     setMessage(err.message);
   } finally {
     submit.disabled = false;
+    delete form.dataset.intakeSubmitting;
   }
 }
 

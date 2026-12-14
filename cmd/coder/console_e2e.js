@@ -498,6 +498,37 @@ async function main() {
     assert.equal(quickIntakeContracts.issueOnly.body.prompt, undefined);
     assert.equal(quickIntakeContracts.conflictingMessage.error, 'pass either a task prompt or an issue URL, not both');
 
+    const duplicateSubmitGuard = await cdp.evaluate(`(async () => {
+      const form = document.querySelector('#quickIntakeForm');
+      const originalFetch = window.fetch;
+      let intakeCalls = 0;
+      let release;
+      const blockedResponse = new Promise((resolve) => { release = resolve; });
+      window.fetch = (input, init) => {
+        if (String(input).includes('/coder/v1/tasks/intake')) {
+          intakeCalls++;
+          return blockedResponse;
+        }
+        return originalFetch(input, init);
+      };
+      try {
+        document.querySelector('#quickPrompt').value = 'duplicate guard probe';
+        document.querySelector('#quickSource').value = ${JSON.stringify(fixtureRepo)};
+        form.requestSubmit();
+        form.requestSubmit();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return { intakeCalls, submitting: form.dataset.intakeSubmitting === 'true', disabled: document.querySelector('#quickSubmit').disabled };
+      } finally {
+        window.fetch = originalFetch;
+        release(new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+    })()`);
+    assert.deepEqual(duplicateSubmitGuard, { intakeCalls: 1, submitting: true, disabled: true }, 'repeated Enter/requestSubmit must not create duplicate intake requests');
+    await cdp.evaluate(`(() => {
+      document.querySelector('#quickIntakeForm').reset();
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('#quickIntakeForm').dataset.intakeSubmitting !== 'true'`), 'duplicate guard release', 5000);
+
     // The empty home is the primary product entry point, so the first task in
     // this harness is created through the visible composer rather than by
     // bypassing it with a direct control-plane POST.
