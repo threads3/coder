@@ -1,0 +1,79 @@
+# Electron packaging for the coder desktop shell. This v0 distribution is an
+# unsigned beta artifact: it proves that the shell and service binary travel
+# together, but it is not yet a notarized/signed production updater channel.
+appId: io.github.threads3.coder
+productName: Coder
+copyright: Copyright © 2026 threads3 contributors
+
+directories:
+  output: dist
+
+# The shell has no runtime npm dependencies; Electron and Node built-ins are
+# enough. Keeping the file list explicit prevents development artifacts,
+# packaging output, and downloaded Electron binaries from being recursively
+# bundled into the application image.
+files:
+  - main.js
+  - preload.js
+  - package.json
+  - icon.png
+
+asar: true
+
+# The shell intentionally has no runtime npm modules, native or otherwise.
+# Skipping electron-builder's npm/native rebuild step is therefore not an
+# optimization that can skip required modules; it removes unnecessary build
+# surface (including node-gyp archive extraction) from every package build.
+npmRebuild: false
+
+# desktop/main.js deliberately probes process.resourcesPath/coder before any
+# development-machine fallback. The build-service script creates this exact
+# file immediately before electron-builder runs, so a packaged shell can start
+# a loopback coder service without asking the user to install a separate CLI.
+extraResources:
+  - from: build/coder
+    to: coder
+
+# Keep the project license beside the executable instead of only in the source
+# repository. This is distribution metadata, not a runtime dependency.
+extraFiles:
+  - from: ../LICENSE
+    to: LICENSE
+
+linux:
+  executableName: coder-desktop
+  category: Development
+  icon: icon.png
+  maintainer: threads3 contributors
+  syncDesktopName: true
+  target:
+    - AppImage
+    - deb
+  artifactName: coder-desktop-${version}-${arch}.${ext}
+
+# electron-builder's legacy AppImage desktop entry otherwise hard-codes
+# --no-sandbox for every launch. coder renders model output in the renderer,
+# so that tradeoff must remain environment-specific rather than unconditional:
+# leave executableArgs empty and let AppRun add its compatibility fallback only
+# on hosts where user namespaces are unavailable.
+appImage:
+  executableArgs: []
+
+# Debian packages are convenient for internal beta installation on the Linux
+# workstations used by this project. Maintainer scripts, signing repositories,
+# and enterprise package channels remain release-engineering work outside v0.
+deb:
+  compression: xz
+  packageCategory: devel
+  priority: optional
+  # coder's documented Linux runtime requirements are real product
+  # dependencies, not optional conveniences: Git materializes task worktrees
+  # and bubblewrap is the shell sandbox backend. electron-builder replaces its
+  # default Electron dependency list when the high-level `depends` key is set,
+  # so keep those defaults intact and append repeated fpm dependency flags
+  # instead of copying a fragile full dependency list into this config.
+  fpm:
+    - --depends
+    - git
+    - --depends
+    - bubblewrap

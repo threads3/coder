@@ -3,14 +3,26 @@
   "version": "0.1.0",
   "private": true,
   "description": "Electron desktop shell for the coder operations console",
+  "author": "threads3 contributors",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/threads3/coder",
+  "desktopName": "coder-desktop.desktop",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "check": "node --check main.js && node --check preload.js",
+    "check": "node --check main.js && node --check preload.js && node --check build-service.js && node --check dist.js && node --check smoke-dist.js && node --check smoke-packaged-launch.js",
+    "build:service": "node build-service.js",
+    "dist:dir": "node dist.js dir",
+    "dist:smoke": "npm run dist:dir && node smoke-dist.js",
+    "dist": "node dist.js full",
     "postinstall": "node node_modules/electron/install.js"
   },
   "devDependencies": {
-    "electron": "45.7.0"
+    "electron": "45.7.0",
+    "electron-builder": "26.18.1"
+  },
+  "overrides": {
+    "tar": "8.1.8"
   },
   "engines": {
     "node": ">=22.12.0"
