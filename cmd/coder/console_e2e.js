@@ -1641,6 +1641,8 @@ async function main() {
         detailTop,
         taskListMaxHeight: parseFloat(listStyle.maxHeight),
         hiddenRunsDisplay: getComputedStyle(document.querySelector('[data-detail-panel="runs"]')).display,
+        metaSummaryVisible: document.querySelector('.meta-section summary').getBoundingClientRect().height > 0,
+        metaText: document.querySelector('#detailMeta').textContent,
         toastVisible: toast.width > 0 && toast.height > 0,
         toastIntersectsSend,
       };
@@ -1652,6 +1654,8 @@ async function main() {
     assert.equal(mobileLayout.composerPosition, 'fixed');
     assert.equal(mobileLayout.composerVisible, true);
     assert.equal(mobileLayout.hiddenRunsDisplay, 'none');
+    assert.equal(mobileLayout.metaSummaryVisible, true, 'mobile keeps a collapsed task-context disclosure for repository identity');
+    assert.ok(mobileLayout.metaText.includes(fixtureRepo), 'mobile task context retains the exact workspace path');
     assert.equal(mobileLayout.toastVisible, true, 'mobile toast geometry test must use a visible toast rather than a vacuous empty element');
     assert.equal(mobileLayout.toastIntersectsSend, false, 'transient feedback must not cover the mobile send control');
     assert.ok(mobileLayout.detailTop < 360, 'mobile task detail must start near the top after a compact task list');

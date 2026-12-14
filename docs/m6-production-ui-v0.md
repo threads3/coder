@@ -81,7 +81,7 @@ v0 采用会话中心的信息架构，而不是控制台优先：
 1. 色彩以近中性深色/浅色画布为主，结构分割线保持低对比；蓝紫色 accent 只用于连接、焦点、活跃状态和关键链接，不把选中会话、横幅或按钮大面积染成品牌色。
 2. 首页只保留品牌、一个中央 composer、少量建议和低频入口。composer 是大圆角、低边框、弱阴影的输入表面；仓库路径、模型/approval/placement 等上下文收进同一表面，不用表单网格抢占首屏。
 3. Chat 是主视觉：会话标题和 detail tabs 共享一行 slim header，不再堆叠标题卡和控制台导航；用户消息使用右对齐柔和气泡，durable lifecycle 放在气泡外；tool use/result 默认折叠；run status 和 composer 以同一内容列宽悬浮在底部，形成明确的行动区域。
-4. 移动端优先保障对话可达性：压缩或隐藏重复标题/context chrome，session row 只保留当前选择所需信息；composer 是悬浮圆角卡片而不是贴边操作条，feedback 仍保持在其上方且不遮挡 Send。
+4. 移动端优先保障对话可达性：压缩 session list、隐藏重复 detail 标题，但保留一行可展开的 Task context，避免相同标题的会话失去 repository/workspace 区分；composer 是悬浮圆角卡片而不是贴边操作条，feedback 仍保持在其上方且不遮挡 Send。
 5. Artifacts/Delivery 等辅助页继续使用高密度表格和 diff/evidence workspace，但卡片边框、渐变和颜色只服务于审查状态；这些页面允许更“工具型”，不能反向污染 chat-first 首页和会话页。
 6. 视觉质量必须由真实浏览器证据回归：空首页视觉基线、axe WCAG 扫描、明暗主题、200% 桌面缩放、mobile chat、Electron shared-state 都仍是 CI gate。视觉基线只防止无意漂移；每次有意改视觉都必须在 PR 中说明并用截图审查。
 

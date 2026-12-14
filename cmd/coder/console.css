@@ -1928,7 +1928,7 @@ body.browser-unverified .header-actions {
   .tasks-card .task-list { flex: 0 0 auto; max-height: 260px; padding-block: 4px 8px; }
   .task-row { padding-block: 8px; }
   .task-row-context { display: none; }
-  .detail-header, .detail-section.meta-section { display: none; }
+  .detail-header { display: none; }
   #scanButton { display: none; }
   .detail-card, .detail-content, .detail-panel, .chat-panel, .scroll-panel { overflow: visible; }
   .detail-card, .detail-content, .detail-panel { min-height: 0; }
