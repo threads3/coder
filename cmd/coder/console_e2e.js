@@ -580,6 +580,20 @@ async function main() {
     assert.deepEqual(openingState, { missingError: false, status: 'queued' });
     assert.equal(await cdp.evaluate(`document.querySelector('.task-row .task-row-title')?.textContent || ''`), 'Initial goal');
     assert.equal(await cdp.evaluate(`document.querySelector('#detailTitle')?.textContent || ''`), 'Initial goal');
+    const sessionRowPresentation = await cdp.evaluate(`(() => ({
+      context: document.querySelector('.task-row .task-row-context')?.textContent || '',
+      meta: document.querySelector('.task-row .task-row-meta')?.textContent || '',
+      tooltip: document.querySelector('.task-row')?.getAttribute('title') || '',
+    }))()`);
+    assert.ok(sessionRowPresentation.context.length > 0, 'session row shows repository/workspace context');
+    assert.ok(sessionRowPresentation.context.startsWith('…/'), 'long local paths are compacted for scanability');
+    assert.equal(sessionRowPresentation.context.startsWith('/tmp/'), false, 'session row does not spend its width on machine-specific path prefixes');
+    assert.equal(sessionRowPresentation.context.includes(intake.task_id), false);
+    assert.ok(sessionRowPresentation.meta.includes('worktree'), 'session row metadata still communicates execution shape');
+    assert.equal(sessionRowPresentation.meta.includes('assignment active'), false, 'healthy assignment lifecycle must not consume session-list metadata space');
+    assert.equal(sessionRowPresentation.meta.includes('local'), false, 'healthy local registration must not consume session-list metadata space');
+    assert.ok(sessionRowPresentation.tooltip.includes(intake.task_id), 'exact task id remains available without dominating the row');
+    assert.ok(sessionRowPresentation.tooltip.includes(fixtureRepo), 'full repository path remains available in the tooltip');
     log('task detail, readable session title, and opening prompt visible');
 
     const repositoryFilter = await cdp.evaluate(`(() => {
@@ -748,6 +762,23 @@ async function main() {
     assert.equal(deliveryState.branchVisible, true);
     assert.ok(deliveryState.summary.includes('Not published'), 'delivery summary explains unpublished state');
     assert.ok(deliveryState.statusEmpty.includes('No pull request'), 'delivery status explains missing publication');
+    const publishControlGeometry = await cdp.evaluate(`(() => {
+      const rect = (selector) => {
+        const box = document.querySelector(selector).getBoundingClientRect();
+        return { width: Math.round(box.width * 10) / 10, height: Math.round(box.height * 10) / 10 };
+      };
+      return {
+        reviewed: rect('#publishReviewed'),
+        draft: rect('#publishDraft'),
+        includeEvidence: rect('#publishIncludeEvidence'),
+        publishReviewText: document.querySelector('.publish-review-check span')?.textContent || '',
+      };
+    })()`);
+    assert.deepEqual(publishControlGeometry.reviewed, publishControlGeometry.draft);
+    assert.deepEqual(publishControlGeometry.draft, publishControlGeometry.includeEvidence);
+    assert.ok(publishControlGeometry.reviewed.width <= 18 && publishControlGeometry.reviewed.height <= 18, 'binary form controls must stay compact instead of inheriting text-input dimensions');
+    assert.ok(publishControlGeometry.reviewed.width >= 10 && publishControlGeometry.reviewed.height >= 10, 'binary form controls must remain visible and clickable');
+    assert.ok(publishControlGeometry.publishReviewText.includes('patch.diff'), 'review confirmation label stays beside its checkbox');
     assert.equal(await cdp.evaluate(`sha256HexBytes(new ArrayBuffer(0))`), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
     assert.equal(await cdp.evaluate(`sha256HexBytes(new Uint8Array([255]).buffer)`), 'a8100ae6aa1940d0b663bb31cd466142ebbdbd5187131b92d93818987832eb89');
     const chunkReview = await cdp.evaluate(`(() => {
@@ -973,6 +1004,24 @@ async function main() {
     assert.deepEqual(themeResult, { theme: 'light', pressed: 'true' });
     log('keyboard and theme interactions validated');
 
+    const toastGeometry = await cdp.evaluate(`(() => {
+      const overlap = (a, b) => Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left)) * Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+      setMessage('toast geometry probe', false);
+      const toast = document.querySelector('#message').getBoundingClientRect();
+      const composer = document.querySelector('.chat-composer').getBoundingClientRect();
+      const runStrip = document.querySelector('#chatRunStatus').getBoundingClientRect();
+      const result = {
+        top: Math.round(toast.top),
+        composerOverlap: overlap(toast, composer),
+        runStripOverlap: overlap(toast, runStrip),
+      };
+      setMessage('');
+      return result;
+    })()`);
+    assert.ok(toastGeometry.top >= 48, 'desktop toast must not cover the global topbar');
+    assert.equal(toastGeometry.composerOverlap, 0, 'desktop toast must not cover the chat composer');
+    assert.equal(toastGeometry.runStripOverlap, 0, 'desktop toast must not cover near-composer run controls');
+
     // Mobile is part of the chat-first product surface, not merely a narrow
     // desktop shell. Verify it from the Chat tab so the fixed composer and
     // compact list/detail stacking are the contracts being screenshotted.
@@ -980,10 +1029,14 @@ async function main() {
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 700, height: 900, deviceScaleFactor: 1, mobile: true });
     await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
     const mobileLayout = await cdp.evaluate(`(() => {
+      setMessage('mobile toast geometry probe', false);
       const composer = document.querySelector('.chat-composer').getBoundingClientRect();
       const detailTop = document.querySelector('.detail-card').getBoundingClientRect().top;
       const listStyle = getComputedStyle(document.querySelector('.task-list'));
-      return {
+      const toast = document.querySelector('#message').getBoundingClientRect();
+      const send = document.querySelector('#revisionSubmit').getBoundingClientRect();
+      const toastIntersectsSend = toast.left < send.right && toast.right > send.left && toast.top < send.bottom && toast.bottom > send.top;
+      const result = {
         columns: getComputedStyle(document.querySelector('#tasksWorkspace')).gridTemplateColumns,
         splitter: getComputedStyle(document.querySelector('#taskSplitter')).display,
         bodyOverflow: getComputedStyle(document.body).overflow,
@@ -992,18 +1045,18 @@ async function main() {
         detailTop,
         taskListMaxHeight: parseFloat(listStyle.maxHeight),
         hiddenRunsDisplay: getComputedStyle(document.querySelector('[data-detail-panel="runs"]')).display,
-        toastIntersectsSend: (() => {
-          const toast = document.querySelector('#message').getBoundingClientRect();
-          const send = document.querySelector('#revisionSubmit').getBoundingClientRect();
-          return toast.width > 0 && toast.left < send.right && toast.right > send.left && toast.top < send.bottom && toast.bottom > send.top;
-        })(),
+        toastVisible: toast.width > 0 && toast.height > 0,
+        toastIntersectsSend,
       };
+      setMessage('');
+      return result;
     })()`);
     assert.equal(mobileLayout.splitter, 'none');
     assert.equal(mobileLayout.bodyOverflow, 'auto');
     assert.equal(mobileLayout.composerPosition, 'fixed');
     assert.equal(mobileLayout.composerVisible, true);
     assert.equal(mobileLayout.hiddenRunsDisplay, 'none');
+    assert.equal(mobileLayout.toastVisible, true, 'mobile toast geometry test must use a visible toast rather than a vacuous empty element');
     assert.equal(mobileLayout.toastIntersectsSend, false, 'transient feedback must not cover the mobile send control');
     assert.ok(mobileLayout.detailTop < 360, 'mobile task detail must start near the top after a compact task list');
     assert.ok(mobileLayout.taskListMaxHeight <= 320, 'mobile task list is bounded');

@@ -92,6 +92,20 @@ input, textarea, select {
   transition: border-color .12s ease, box-shadow .12s ease, background .12s ease;
 }
 input, select { height: 30px; padding: 0 9px; }
+/* The text-input reset above intentionally owns width/height/padding for
+   text-like controls. Binary controls are a different form primitive: letting
+   them inherit those dimensions turns every checkbox into a full-width blank
+   rectangle and pushes its label far away, especially in grid layouts. Keep
+   them compact, native, keyboard-visible, and anchored to the label's first
+   line instead of restyling them into an untested custom control. */
+input[type="checkbox"], input[type="radio"] {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
 textarea { padding: 8px 9px; resize: vertical; }
 input::placeholder, textarea::placeholder { color: var(--faint); }
 input:focus, textarea:focus, select:focus {
@@ -358,8 +372,9 @@ body.dragging-splitter { user-select: none; cursor: col-resize; }
   font-size: 10px;
   font-weight: 680;
 }
-.task-row-id {
+.task-row-context {
   color: var(--faint);
+  font-size: 10.5px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -805,7 +820,11 @@ td button { margin: 0 3px 3px 0; }
   font-size: 11px;
   line-height: 1.45;
 }
-.check-row input { margin-top: 2px; }
+.check-row input { margin-top: 1px; }
+.publish-options .check-row {
+  align-items: center;
+}
+.publish-options .check-row input { margin-top: 0; }
 .review-artifact-actions { margin: 6px 0 8px; }
 .publish-review-check {
   margin: 8px 0 10px;
@@ -1473,20 +1492,24 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 #assignmentHint, #migrationHint, #restoreHint { overflow-wrap: anywhere; }
 
 .toast {
-  position: fixed;
-  right: 14px;
-  top: auto;
-  bottom: calc(var(--mobile-composer-inset, 150px) + 14px);
-  z-index: 100;
-  max-width: min(500px, calc(100vw - 28px));
+  /* Feedback belongs in normal document flow rather than as a floating overlay:
+     fixed bottom placement inevitably covers the composer or near-composer run
+     controls on desktop, while fixed top placement covers detail navigation.
+     The banner is empty (and therefore display:none) almost all of the time;
+     when feedback appears it takes bounded space below the topbar and shifts
+     content honestly instead of hiding the controls the message refers to. */
+  align-self: stretch;
+  width: auto;
+  max-width: none;
+  max-height: 96px;
+  overflow: auto;
+  margin: 8px 14px 0;
   padding: 9px 11px;
   border: 1px solid var(--border-strong);
   border-radius: 7px;
   background: var(--panel-strong);
   color: var(--text-strong);
-  box-shadow: 0 12px 42px rgba(0, 0, 0, .28);
   font-size: 12px;
-  pointer-events: none;
 }
 .toast:empty { display: none; }
 .toast.success { border-color: color-mix(in srgb, var(--success) 42%, var(--border)); }

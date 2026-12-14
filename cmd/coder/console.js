@@ -210,6 +210,30 @@ function taskLabel(task) {
   return name ? name + ' · ' + task.task_id.replace(/^task-/, '').slice(0, 8) : task.task_id;
 }
 
+function compactPathLabel(value) {
+  const normalized = String(value || '').trim().replace(/[\\/]+$/, '');
+  if (!normalized) return '';
+  const parts = normalized.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 2) return normalized;
+  // Session rows need enough path context to distinguish similarly named
+  // repositories, but a full absolute path consumes the entire row and exposes
+  // noisy machine-specific prefixes. Keep the distinguishing tail in the row;
+  // the complete value remains available in the row tooltip and detail views.
+  return '…/' + parts.slice(-2).join('/');
+}
+
+function taskContextValue(task) {
+  if (task.issue_repository && task.issue_number) return task.issue_repository + '#' + task.issue_number;
+  if (task.repository) return task.repository;
+  if (task.workspace) return task.workspace;
+  return task.remote ? 'remote worker task' : 'local task';
+}
+
+function taskContextLabel(task) {
+  if (task.issue_repository && task.issue_number) return task.issue_repository + '#' + task.issue_number;
+  return compactPathLabel(task.repository || task.workspace || taskContextValue(task));
+}
+
 function threadLogNotFound(err) {
   const message = err && err.message ? err.message.toLowerCase() : '';
   return message.includes('not found') || message.includes('404');
@@ -630,17 +654,26 @@ function renderTasks(warnings) {
     const pendingCount = thread && Array.isArray(thread.pending) ? thread.pending.length : 0;
     if (pendingCount) top.appendChild(el('span', 'pending-count', String(pendingCount)));
 
-    const idLine = el('div', 'task-row-id mono', task.task_id);
+    const contextLine = el('div', 'task-row-context', taskContextLabel(task));
     const meta = el('div', 'task-row-meta');
+    // Healthy routing/registration lifecycle is operational noise in a session
+    // list: every healthy row would repeat local/remote/assignment-active and
+    // leave no room for information that helps a person choose a conversation.
+    // Keep only execution shape, model/mode, and exceptional lifecycle states;
+    // the exact task ID remains searchable and in the tooltip/Operations view.
     const parts = [task.remote ? 'remote worker' : (task.in_place ? 'in-place' : 'worktree')];
-    if (!task.remote) parts.push(task.model || 'default model', task.approval_mode || 'default mode');
-    let registration = task.registered ? 'local' : 'unregistered';
-    if (task.remote) registration = (task.remote_registered ? 'remote' : 'remote pending') + (task.remote_stale ? ' · stale' : '');
-    parts.push(registration);
-    if (task.assignment_state) parts.push('assignment ' + task.assignment_state);
+    parts.push(task.model || 'default model', task.approval_mode || 'default mode');
+    if (task.remote) {
+      if (!task.remote_registered) parts.push('registration pending');
+      if (task.remote_stale) parts.push('stale heartbeat');
+    } else if (!task.registered) {
+      parts.push('unregistered');
+    }
+    if (task.assignment_state && task.assignment_state !== 'active') parts.push('assignment ' + task.assignment_state);
     meta.textContent = parts.filter(Boolean).join(' · ');
+    item.title = task.task_id + '\n' + taskContextValue(task);
 
-    item.append(top, idLine, meta);
+    item.append(top, contextLine, meta);
     rows.appendChild(item);
   }
   // Periodic task refreshes may be the first place a ready/running transition
