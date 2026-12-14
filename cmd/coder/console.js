@@ -1415,10 +1415,23 @@ function toolDisclosureKey(kind, block) {
   return detail.task_id + ':' + kind + ':' + block.tool_call_id;
 }
 
-function installTranscriptDisclosureMemory(details, key) {
+function installTranscriptDisclosureMemory(details, key, defaultOpen) {
+  const wantedOpen = key && state.toolDisclosure.has(key) ? state.toolDisclosure.get(key) : !!defaultOpen;
+  // Browser `toggle` events are queued tasks, not synchronous listener calls.
+  // Without this guard, merely rendering a disclosure whose default state is
+  // open would be indistinguishable from the operator opening it by hand; a
+  // live activity group would then remain expanded after completion even when
+  // the operator never made that choice. Ignore only the one state transition
+  // this function applies itself, then record subsequent transitions as user
+  // intent. If no state transition is needed there is no queued event to eat.
+  let ignoreProgrammaticToggle = details.open !== wantedOpen;
+  details.open = wantedOpen;
   if (!key) return;
-  if (state.toolDisclosure.has(key)) details.open = state.toolDisclosure.get(key);
   details.addEventListener('toggle', () => {
+    if (ignoreProgrammaticToggle) {
+      ignoreProgrammaticToggle = false;
+      return;
+    }
     state.toolDisclosure.set(key, details.open);
   });
 }
@@ -1433,7 +1446,7 @@ function appendToolUseBlock(card, block) {
   details.appendChild(summary);
   const input = transcriptText(JSON.stringify(block.input === undefined ? null : block.input, null, 2), 3000);
   details.appendChild(el('pre', 'transcript-json', input));
-  installTranscriptDisclosureMemory(details, toolDisclosureKey('use', block));
+  installTranscriptDisclosureMemory(details, toolDisclosureKey('use', block), false);
   card.appendChild(details);
 }
 
@@ -1450,8 +1463,7 @@ function appendToolResultBlock(card, block, toolNames) {
   // Errors are decision-relevant at a glance. Successful output starts as a
   // compact summary so the conversation remains scannable, while the bounded
   // content stays one click away and the durable entry remains canonical.
-  details.open = !!block.is_error;
-  installTranscriptDisclosureMemory(details, toolDisclosureKey('result', block));
+  installTranscriptDisclosureMemory(details, toolDisclosureKey('result', block), !!block.is_error);
   card.appendChild(details);
 }
 
@@ -1944,8 +1956,7 @@ function appendTranscriptActivityGroup(parent, items, transcriptToolNames, opera
   // click away. The operator's manual collapse is still authoritative: once
   // they have deliberately compressed noisy live work, a background refresh
   // must not keep reopening it and fighting that choice.
-  details.open = !!(summaryInfo.errors || summaryInfo.incomplete);
-  installTranscriptDisclosureMemory(details, activityDisclosureKey(items, summaryInfo.errors));
+  installTranscriptDisclosureMemory(details, activityDisclosureKey(items, summaryInfo.errors), !!(summaryInfo.errors || summaryInfo.incomplete));
   parent.appendChild(details);
   return true;
 }
