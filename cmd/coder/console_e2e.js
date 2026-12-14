@@ -656,6 +656,7 @@ async function main() {
         visible: !document.querySelector('#chatRunStatus').classList.contains('hidden'),
         title: document.querySelector('#chatRunStatusTitle')?.textContent || '',
         copy: document.querySelector('#chatRunStatusCopy')?.textContent || '',
+        stripTitle: document.querySelector('#chatRunStatus')?.getAttribute('title') || '',
         stopEnabled: !document.querySelector('#chatCancelRunButton')?.disabled,
       };
       renderChatRunStatus(state.runs.get(state.selected) || { items: [] });
@@ -663,7 +664,9 @@ async function main() {
     })()`);
     assert.equal(chatRunStrip.visible, true);
     assert.equal(chatRunStrip.title, 'coder is working');
-    assert.ok(chatRunStrip.copy.includes('run-chat-fixture'));
+    assert.equal(chatRunStrip.copy.includes('run-chat-fixture'), false, 'near-composer run copy must not lead with routing/debug identifiers');
+    assert.equal(chatRunStrip.copy, 'Executing now; Stop requests cancellation at the next durable boundary.');
+    assert.equal(chatRunStrip.stripTitle, 'run run-chat-fixture', 'exact run id remains inspectable without dominating chat copy');
     assert.equal(chatRunStrip.stopEnabled, true);
     log('chat run status and durable stop shortcut render near composer');
 
@@ -713,6 +716,10 @@ async function main() {
         unsafeAnchors: card ? [...card.querySelectorAll('a')].filter((a) => a.href.startsWith('javascript:')).length : -1,
         injectedImages: card ? card.querySelectorAll('img').length : -1,
         literalHTMLVisible: card?.textContent.includes('<img src=x onerror=alert(1)>') || false,
+        userBubble: !!card?.querySelector('.transcript-user-bubble'),
+        lifecycle: card?.querySelector('.transcript-lifecycle')?.textContent || '',
+        lifecycleInsideBubble: !!card?.querySelector('.transcript-user-bubble .transcript-lifecycle'),
+        timestamp: card?.querySelector('.transcript-time')?.textContent || '',
         composerHeight: document.querySelector('#revisionPrompt').getBoundingClientRect().height,
       };
     })()`);
@@ -725,7 +732,89 @@ async function main() {
     assert.equal(markdownAssertions.unsafeAnchors, 0);
     assert.equal(markdownAssertions.injectedImages, 0);
     assert.equal(markdownAssertions.literalHTMLVisible, true);
+    assert.equal(markdownAssertions.userBubble, true, 'operator text must render inside a dedicated chat bubble');
+    assert.ok(markdownAssertions.lifecycle.length > 0, 'queued operator input still exposes concise lifecycle state');
+    assert.equal(markdownAssertions.lifecycleInsideBubble, false, 'lifecycle state must not be rendered as part of the operator\'s words');
+    assert.ok(markdownAssertions.timestamp.length > 0, 'operator chat rows expose concise timestamp metadata');
     assert.ok(markdownAssertions.composerHeight <= 70, 'composer resets after send');
+
+    const operatorLifecyclePresentation = await cdp.evaluate(`(() => {
+      const previousDetail = state.selectedDetail;
+      const previousRuns = state.runs;
+      try {
+        state.selectedDetail = {
+          task_id: 'lifecycle-fixture',
+          operator_messages: [{
+            id: 'operator-message-fixture',
+            operator_prompt: 'inspect lifecycle presentation',
+            state: 'admitted',
+            run_id: 'run-secret-fixture',
+            created_at: '2026-12-14T12:00:00Z',
+          }],
+        };
+        state.runs = new Map([['lifecycle-fixture', { items: [{ id: 'run-secret-fixture', status: 'running' }] }]]);
+        const box = document.createElement('div');
+        appendQueuedOperatorMessages(box, new Set());
+        const card = box.querySelector('.transcript-message.user');
+        const bubble = card?.querySelector('.transcript-user-bubble');
+        const lifecycle = card?.querySelector('.transcript-lifecycle');
+        return {
+          bubbleText: bubble?.textContent || '',
+          lifecycle: lifecycle?.textContent || '',
+          lifecycleTitle: lifecycle?.getAttribute('title') || '',
+          lifecycleInBubble: !!bubble?.querySelector('.transcript-lifecycle'),
+          cancelButtons: card ? card.querySelectorAll('.transcript-actions button').length : -1,
+          timestamp: card?.querySelector('.transcript-time')?.textContent || '',
+        };
+      } finally {
+        state.selectedDetail = previousDetail;
+        state.runs = previousRuns;
+      }
+    })()`);
+    assert.deepEqual(operatorLifecyclePresentation, {
+      bubbleText: 'inspect lifecycle presentation',
+      lifecycle: 'Execution started; waiting for the input transcript.',
+      lifecycleTitle: 'run run-secret-fixture',
+      lifecycleInBubble: false,
+      cancelButtons: 0,
+      timestamp: operatorLifecyclePresentation.timestamp,
+    }, 'admitted input keeps exact run identity available without turning chat copy into an operations log');
+    assert.ok(operatorLifecyclePresentation.timestamp.length > 0, 'operator lifecycle row renders timestamp metadata');
+
+    const terminalLifecyclePresentation = await cdp.evaluate(`(() => {
+      const previousDetail = state.selectedDetail;
+      const previousRuns = state.runs;
+      try {
+        state.selectedDetail = {
+          task_id: 'terminal-lifecycle-fixture',
+          operator_messages: [{
+            id: 'operator-message-terminal-fixture',
+            operator_prompt: 'do not falsely tell me to resend this',
+            state: 'admitted',
+            run_id: 'run-terminal-fixture',
+            created_at: '2026-12-14T12:00:00Z',
+          }],
+        };
+        state.runs = new Map([['terminal-lifecycle-fixture', { items: [{ id: 'run-terminal-fixture', status: 'failed' }] }]]);
+        const box = document.createElement('div');
+        // The exact input key is intentionally absent here. In a long thread the
+        // receipt can be outside the bounded tail even though execution already
+        // recorded it, so absence from this projection is unknown rather than
+        // proof that resending is safe.
+        appendQueuedOperatorMessages(box, new Set());
+        return {
+          lifecycle: box.querySelector('.transcript-lifecycle')?.textContent || '',
+          advisesResend: box.textContent.includes('Send the instruction again'),
+          claimsWillNotExecute: box.textContent.includes('will not execute'),
+        };
+      } finally {
+        state.selectedDetail = previousDetail;
+        state.runs = previousRuns;
+      }
+    })()`);
+    assert.equal(terminalLifecyclePresentation.lifecycle, 'Run ended as failed; this input may or may not have started. Inspect run history before resending.');
+    assert.equal(terminalLifecyclePresentation.advisesResend, false, 'terminal admitted input must not use absence from the bounded transcript projection as resend advice');
+    assert.equal(terminalLifecyclePresentation.claimsWillNotExecute, false, 'terminal admitted input must not claim non-execution without positive receipt evidence');
 
     const toolRender = await cdp.evaluate(`(() => {
       const host = document.createElement('div');
@@ -1248,7 +1337,7 @@ async function main() {
       resultToolName: document.querySelector('#transcriptList .transcript-tool-result .transcript-tool-name')?.textContent || '',
       resultText: document.querySelector('#transcriptList .transcript-tool-result')?.textContent || '',
       resultOpen: !!document.querySelector('#transcriptList .transcript-tool-result')?.open,
-      resultRole: document.querySelector('#transcriptList .transcript-tool-result')?.closest('.transcript-message')?.querySelector('.transcript-role')?.textContent || '',
+      resultRole: document.querySelector('#transcriptList .transcript-tool-result')?.closest('.transcript-message')?.querySelector('.transcript-role-name')?.textContent || '',
       assistantComplete: document.querySelector('#transcriptList')?.textContent.includes('Tool path complete.') || false,
       missingError: document.querySelector('#transcriptList')?.textContent.includes('transcript refresh failed') || false,
     }))()`);
