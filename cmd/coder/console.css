@@ -1,41 +1,45 @@
 :root {
   color-scheme: dark;
-  --bg: #0e0e0d;
-  --bg-soft: #141412;
-  --panel: #171716;
-  --panel-strong: #1d1c1a;
-  --panel-muted: #22211e;
-  --border: #2b2a26;
-  --border-strong: #403e38;
-  --text: #c9c7c1;
-  --text-strong: #f1efe9;
-  --muted: #97948b;
-  --faint: #918e86;
-  --accent: #8aa8ff;
-  --accent-soft: rgba(138, 168, 255, .13);
+  /* The dark theme is intentionally close to contemporary agent workbenches:
+     a nearly neutral canvas, low-contrast structural hairlines, and blue/violet
+     accents reserved for state rather than decoration. Borders do less work
+     than spacing, elevation, and type hierarchy. */
+  --bg: #0b0b0c;
+  --bg-soft: #101012;
+  --panel: #141416;
+  --panel-strong: #1a1a1d;
+  --panel-muted: #222227;
+  --border: #26262b;
+  --border-strong: #35353c;
+  --text: #cfcfd4;
+  --text-strong: #f4f4f5;
+  --muted: #9a9aa2;
+  --faint: #8b8b94;
+  --accent: #8da7ff;
+  --accent-soft: rgba(141, 167, 255, .10);
   --success: #58c78e;
   --warning: #d9a342;
   --danger: #e55f57;
-  --radius: 10px;
+  --radius: 14px;
   --font: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #f6f7f9;
-  --bg-soft: #ffffff;
+  --bg: #f7f7f5;
+  --bg-soft: #fbfbfa;
   --panel: #ffffff;
   --panel-strong: #ffffff;
-  --panel-muted: #f0f2f5;
-  --border: #d9dee5;
-  --border-strong: #c2cad4;
-  --text: #374151;
-  --text-strong: #111827;
-  --muted: #5f6b7d;
-  --faint: #626d80;
-  --accent: #3563d9;
-  --accent-soft: rgba(53, 99, 217, .09);
+  --panel-muted: #f0f0ee;
+  --border: #e1e1dd;
+  --border-strong: #c9c9c4;
+  --text: #3d3d42;
+  --text-strong: #151518;
+  --muted: #67676f;
+  --faint: #696970;
+  --accent: #4f63d8;
+  --accent-soft: rgba(79, 99, 216, .08);
   --success: #11744f;
   --warning: #8d5d0e;
   --danger: #c83f38;
@@ -55,9 +59,9 @@ body {
 button, input, textarea, select { font: inherit; }
 button {
   height: 30px;
-  padding: 0 11px;
-  border: 1px solid color-mix(in srgb, var(--text-strong) 18%, transparent);
-  border-radius: 8px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in srgb, var(--text-strong) 14%, transparent);
+  border-radius: 999px;
   background: var(--text-strong);
   color: var(--bg);
   cursor: pointer;
@@ -65,14 +69,14 @@ button {
   letter-spacing: 0;
 }
 button:hover { background: color-mix(in srgb, var(--text-strong) 88%, var(--accent)); border-color: transparent; }
-button:active { transform: translateY(1px); }
-button:disabled { opacity: .48; cursor: not-allowed; transform: none; }
+button:active { transform: translateY(.5px); }
+button:disabled { opacity: .46; cursor: not-allowed; transform: none; }
 button.secondary, button.ghost {
   background: transparent;
   color: var(--text);
-  border-color: var(--border-strong);
+  border-color: var(--border);
 }
-button.secondary:hover, button.ghost:hover { background: var(--panel-muted); color: var(--text-strong); }
+button.secondary:hover, button.ghost:hover { background: var(--panel-muted); color: var(--text-strong); border-color: transparent; }
 button.ghost { border-color: transparent; color: var(--muted); }
 button.danger {
   background: transparent;
@@ -129,34 +133,40 @@ h3 { color: var(--text-strong); font-size: 12px; font-weight: 620; margin: 16px 
 
 .app-shell { display: flex; height: 100vh; min-width: 0; }
 .sidebar {
-  width: 64px;
-  flex: 0 0 64px;
+  width: 56px;
+  flex: 0 0 56px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  border-right: 1px solid var(--border);
-  background: var(--bg-soft);
-  padding: 12px 7px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
+  border-right: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+  background: var(--bg);
+  padding: 10px 6px;
 }
+.sidebar::-webkit-scrollbar { display: none; }
 .brand {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 9px;
   width: 100%;
-  padding: 3px 0 14px;
-  border-bottom: 1px solid var(--border);
+  padding: 2px 0 12px;
+  border-bottom: 0;
 }
 .brand-mark {
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   display: grid;
   place-items: center;
-  border-radius: 6px;
-  background: var(--text-strong);
-  color: var(--bg);
-  font-size: 12px;
-  font-weight: 680; font-family: var(--mono); font-size: 10px;
+  border-radius: 9px;
+  background: var(--panel-strong);
+  color: var(--text-strong);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 680;
+  box-shadow: inset 0 0 0 1px var(--border);
 }
 .brand-copy { display: none; line-height: 1.1; }
 .brand-copy strong { color: var(--text-strong); font-size: 13px; font-weight: 680; }
@@ -167,11 +177,11 @@ h3 { color: var(--text-strong); font-size: 12px; font-weight: 620; margin: 16px 
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 34px;
+  height: 36px;
   gap: 8px;
   padding: 0;
-  border-radius: 9px;
-  color: var(--muted);
+  border-radius: 12px;
+  color: var(--faint);
   font-size: 12px;
   font-weight: 540;
 }
@@ -179,7 +189,7 @@ h3 { color: var(--text-strong); font-size: 12px; font-weight: 620; margin: 16px 
 .nav-link.active {
   color: var(--text-strong);
   background: var(--panel-muted);
-  box-shadow: inset 2px 0 0 var(--accent);
+  box-shadow: none;
 }
 
 .nav-link svg {
@@ -194,15 +204,46 @@ h3 { color: var(--text-strong); font-size: 12px; font-weight: 620; margin: 16px 
   opacity: .78;
 }
 
-.sidebar-footer {
+.sidebar-actions {
   margin-top: auto;
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  padding-bottom: 8px;
+}
+.sidebar-action {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  margin-inline: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--faint);
+  font-size: 11px;
+}
+.sidebar-action:hover { color: var(--text-strong); background: var(--panel-muted); }
+.sidebar-action svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.45;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: .82;
+}
+.sidebar-action-label { display: none; }
+.sidebar-footer {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
   width: 100%;
   padding: 10px 0 2px;
-  border-top: 1px solid var(--border);
+  border-top: 0;
   color: var(--muted);
   font-size: 11px;
 }
@@ -221,22 +262,28 @@ h3 { color: var(--text-strong); font-size: 12px; font-weight: 620; margin: 16px 
 
 .main-shell { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
 .topbar {
-  height: 48px;
-  flex: 0 0 48px;
+  height: 42px;
+  flex: 0 0 42px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 0 14px;
-  border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--bg-soft) 88%, transparent);
-  backdrop-filter: blur(12px);
+  padding: 0 16px;
+  border-bottom: 0;
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  backdrop-filter: blur(16px);
 }
 .topbar-title { display: flex; align-items: baseline; gap: 7px; min-width: 0; font-size: 12px; }
-.crumb { color: var(--faint); }
-.crumb-separator { color: var(--border-strong); }
-.topbar-title h1 { color: var(--text-strong); font-size: inherit; font-weight: 620; }
-.header-actions { display: flex; align-items: center; gap: 7px; }
+.crumb, .crumb-separator { display: none; }
+.topbar-title h1 { color: var(--muted); font-size: 12px; font-weight: 560; }
+/* The sessions pane already owns its product title. Repeating it in the
+   global chrome made the home feel like an operations console rather than an
+   agent front door; keep the title for auxiliary views only. */
+body[data-view="tasks"] .topbar-title { visibility: hidden; }
+/* The product front door should start directly with sessions and conversation,
+   like contemporary agent workbenches. Low-frequency global actions live in the
+   left rail, so the tasks view does not need a separate operations top bar. */
+body[data-view="tasks"] .topbar { display: none; }
 
 .content { flex: 1; min-height: 0; position: relative; }
 .view { height: 100%; min-height: 0; }
@@ -290,14 +337,14 @@ body.dragging-splitter { user-select: none; cursor: col-resize; }
 .tasks-card {
   display: flex;
   flex-direction: column;
-  border-right: 1px solid var(--border);
+  border-right: 1px solid color-mix(in srgb, var(--border) 76%, transparent);
   background: var(--bg-soft);
 }
 .detail-card {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--panel);
+  background: var(--bg);
 }
 .pane-header {
   flex: 0 0 auto;
@@ -306,16 +353,41 @@ body.dragging-splitter { user-select: none; cursor: col-resize; }
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 13px;
-  border-bottom: 1px solid var(--border);
-  background: var(--panel);
+  padding: 10px 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 64%, transparent);
+  background: transparent;
 }
 .pane-header p { margin-top: 2px; }
-.tasks-card .pane-header { align-items: end; display: grid; grid-template-columns: 1fr; gap: 8px; min-height: 82px; }
+.tasks-card .pane-header { align-items: end; display: grid; grid-template-columns: 1fr; gap: 10px; min-height: 82px; padding-top: 12px; }
+.tasks-card .pane-header h2 { font-size: 14px; font-weight: 650; }
+.tasks-card .pane-header p { font-size: 10.5px; }
 .sessions-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px; align-items: center; }
-.sessions-toolbar input { height: 28px; border-radius: 6px; }
-.sessions-toolbar button { height: 28px; padding-inline: 10px; border-radius: 6px; }
-.detail-header { min-height: 52px; }
+.sessions-toolbar input { height: 29px; border-radius: 999px; background: var(--panel); }
+.sessions-toolbar button { height: 29px; padding-inline: 11px; border-radius: 999px; }
+.detail-header {
+  grid-column: 1;
+  grid-row: 1;
+  min-height: 43px;
+  padding: 0 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 62%, transparent);
+}
+.detail-header > div {
+  min-width: 0;
+  max-width: 100%;
+}
+.detail-header h2 {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 13.5px;
+  font-weight: 620;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The top row behaves like the slim session header in consumer agent products:
+   title on the left, workspace tabs on the right. The operational subtitle is
+   useful metadata, but repeating it here makes the chat feel like an inspector;
+   exact repository/status details remain in Task context and Operations. */
+.detail-header p { display: none; }
 /* The new-conversation home is the product front door, not an inspector
    empty state. Suppress the redundant detail chrome while it is visible; the
    sessions list and global topbar still provide navigation context. */
@@ -326,24 +398,36 @@ body.dragging-splitter { user-select: none; cursor: col-resize; }
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 5px 7px 12px;
+  padding: 5px 8px 14px;
 }
 .task-row {
+  position: relative;
   display: grid;
   gap: 5px;
-  padding: 9px 10px;
+  padding: 10px 11px 10px 13px;
   margin-bottom: 3px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: 12px;
   cursor: pointer;
   outline: none;
 }
-.task-row:hover { background: var(--panel-muted); }
+.task-row:hover { background: color-mix(in srgb, var(--panel-muted) 72%, transparent); }
 .task-row:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .task-row.selected {
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
-  box-shadow: inset 2px 0 0 var(--accent);
+  background: color-mix(in srgb, var(--panel-muted) 58%, transparent);
+  border-color: transparent;
+  box-shadow: none;
+}
+.task-row.selected::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 12px;
+  bottom: 12px;
+  width: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  opacity: .85;
 }
 .task-row-top {
   display: flex;
@@ -460,47 +544,59 @@ td button { margin: 0 3px 3px 0; }
   gap: 13px;
 }
 .home-brand {
-  width: 34px;
-  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-strong);
+}
+.home-brand-mark {
+  width: 28px;
+  height: 28px;
   display: grid;
   place-items: center;
-  border-radius: 11px;
-  background: var(--text-strong);
-  color: var(--bg);
+  border-radius: 9px;
+  background: var(--panel-strong);
   font-family: var(--mono);
-  font-size: 13px;
+  font-size: 11px;
   font-weight: 700;
+  box-shadow: inset 0 0 0 1px var(--border);
 }
-.home-hero h2 {
-  color: var(--text-strong);
-  font-size: 22px;
+.home-brand-name {
+  font-size: 15px;
   font-weight: 650;
   letter-spacing: -.02em;
 }
+.home-hero h2 {
+  color: var(--text-strong);
+  font-size: 25px;
+  font-weight: 560;
+  letter-spacing: -.035em;
+}
 .home-hero > p {
   max-width: 620px;
-  font-size: 12px;
+  color: var(--muted);
+  font-size: 12.5px;
   line-height: 1.55;
 }
 .home-composer {
   container-type: inline-size;
   width: 100%;
   display: grid;
-  gap: 8px;
-  margin-top: 8px;
-  padding: 13px;
-  border: 1px solid var(--border-strong);
-  border-radius: 22px;
-  background: color-mix(in srgb, var(--panel-strong) 92%, transparent);
-  box-shadow: 0 18px 70px color-mix(in srgb, var(--bg) 66%, transparent), inset 0 1px 0 color-mix(in srgb, var(--text-strong) 4%, transparent);
+  gap: 4px;
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--panel-strong) 88%, transparent);
+  box-shadow: 0 18px 60px rgba(0, 0, 0, .20), inset 0 1px 0 color-mix(in srgb, var(--text-strong) 3%, transparent);
   text-align: left;
 }
 .home-composer textarea {
-  min-height: 104px;
-  padding: 8px 9px 4px;
+  min-height: 96px;
+  padding: 6px 7px 2px;
   border: 0;
   background: transparent;
-  font-size: 14px;
+  font-size: 14.5px;
   line-height: 1.55;
   resize: none;
 }
@@ -509,24 +605,27 @@ td button { margin: 0 3px 3px 0; }
   box-shadow: none;
 }
 .home-composer:focus-within {
-  border-color: color-mix(in srgb, var(--accent) 54%, var(--border-strong));
-  box-shadow: 0 18px 70px color-mix(in srgb, var(--bg) 66%, transparent), 0 0 0 3px var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  box-shadow: 0 18px 60px rgba(0, 0, 0, .22), 0 0 0 3px var(--accent-soft);
 }
 .home-composer-controls {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding-top: 9px;
-  border-top: 1px solid var(--border);
+  padding-top: 4px;
+  border-top: 0;
 }
 #quickSource {
   flex: 1;
   min-width: 0;
   height: 31px;
+  padding-inline: 7px;
   border: 0;
+  border-radius: 999px;
   background: transparent;
   color: var(--muted);
 }
+#quickSource:hover { background: color-mix(in srgb, var(--panel-muted) 55%, transparent); }
 #quickSource:focus {
   color: var(--text-strong);
   box-shadow: none;
@@ -573,9 +672,11 @@ td button { margin: 0 3px 3px 0; }
   height: 34px;
   flex: 0 0 34px;
   padding: 0;
+  border: 0;
   border-radius: 50%;
   font-size: 16px;
   line-height: 1;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .18);
 }
 .home-suggestions {
   display: flex;
@@ -586,54 +687,66 @@ td button { margin: 0 3px 3px 0; }
 }
 .home-suggestions button {
   height: 28px;
-  padding: 0 10px;
-  border: 1px solid var(--border);
+  padding: 0 11px;
+  border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
   border-radius: 999px;
+  color: var(--muted);
   font-size: 11px;
+  font-weight: 560;
 }
+.home-suggestions button:hover { color: var(--text-strong); }
 
 
 .empty-actions {
   display: flex;
-  gap: 7px;
+  gap: 8px;
   justify-content: center;
-  margin-top: 5px;
+  margin-top: 3px;
 }
+.empty-actions button { height: 27px; font-size: 11px; }
 
 .detail-content {
   flex: 1;
   min-height: 0;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: 43px minmax(0, 1fr);
   overflow: hidden;
 }
 .detail-tabs {
-  flex: 0 0 37px;
+  grid-column: 2;
+  grid-row: 1;
   display: flex;
   align-items: end;
-  gap: 2px;
-  padding: 0 10px;
-  border-bottom: 1px solid var(--border);
-  background: var(--panel);
+  align-self: end;
+  gap: 3px;
+  max-width: 100%;
+  padding: 0 10px 0 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 62%, transparent);
+  background: transparent;
 }
+.detail-tabs::-webkit-scrollbar { display: none; }
 .detail-tab {
   height: 30px;
   padding: 0 10px;
   border: 0;
-  border-radius: 6px 6px 0 0;
+  border-radius: 999px 999px 0 0;
   background: transparent;
-  color: var(--muted);
+  color: var(--faint);
   font-size: 11px;
   font-weight: 600;
 }
-.detail-tab:hover { background: var(--panel-muted); color: var(--text-strong); }
+.detail-tab:hover { background: color-mix(in srgb, var(--panel-muted) 70%, transparent); color: var(--text-strong); }
 .detail-tab.active {
   color: var(--text-strong);
-  background: var(--bg-soft);
+  background: transparent;
   box-shadow: inset 0 -2px 0 var(--accent);
 }
 .detail-panel {
-  flex: 1;
+  grid-column: 1 / -1;
+  grid-row: 2;
   min-height: 0;
   min-width: 0;
 }
@@ -646,20 +759,30 @@ td button { margin: 0 3px 3px 0; }
   flex-direction: column;
   overflow: hidden;
 }
-.meta-section {
+.detail-section.meta-section {
   flex: 0 0 auto;
   max-height: 42%;
   overflow: auto;
+  border-bottom: 0;
 }
-.meta-section summary { min-height: 32px; }
+.detail-section.meta-section summary {
+  width: min(780px, calc(100% - 44px));
+  min-height: 29px;
+  margin-inline: auto;
+  padding-inline: 0;
+  color: var(--faint);
+  font-size: 11px;
+  font-weight: 560;
+}
+.detail-section.meta-section summary:hover { background: transparent; color: var(--text-strong); }
 .chat-scroll {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 18px 20px 28px;
+  padding: 22px 22px 34px;
 }
 .conversation-heading, .transcript-list {
-  width: min(840px, 100%);
+  width: min(780px, 100%);
   margin-inline: auto;
 }
 .conversation-heading {
@@ -699,13 +822,23 @@ td button { margin: 0 3px 3px 0; }
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 9px 12px;
-  border-top: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
-  background: color-mix(in srgb, var(--accent-soft) 58%, var(--panel));
+  width: min(780px, calc(100% - 28px));
+  margin: 7px auto 0;
+  padding: 8px 10px 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border));
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--panel-strong) 92%, transparent);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .16);
 }
 .chat-run-status {
-  border-top-color: color-mix(in srgb, var(--warning, #d79b32) 34%, var(--border));
-  background: color-mix(in srgb, var(--panel) 76%, var(--accent-soft));
+  /* Runtime state is part of the conversation, not another dashboard card. Keep
+     it slim and quiet while still placing the durable Stop control next to the
+     composer where the operator expects it. */
+  padding: 4px 4px 4px 10px;
+  border-color: transparent;
+  border-radius: 12px;
+  background: transparent;
+  box-shadow: none;
 }
 .chat-delivery-copy, .chat-run-copy {
   display: grid;
@@ -716,24 +849,37 @@ td button { margin: 0 3px 3px 0; }
 .chat-delivery-copy strong, .chat-run-copy strong { color: var(--text-strong); font-size: 12px; }
 .chat-delivery-copy span, .chat-run-copy span { overflow-wrap: anywhere; }
 .chat-delivery-nudge button, .chat-run-status button { flex: 0 0 auto; }
+.chat-run-status button { height: 28px; padding-block: 0; font-size: 11px; }
 .chat-composer {
   flex: 0 0 auto;
   display: grid;
-  gap: 7px;
-  width: min(840px, calc(100% - 28px));
-  margin: 9px auto 13px;
-  padding: 11px 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: 18px;
-  background: var(--panel-strong);
-  box-shadow: 0 12px 44px color-mix(in srgb, var(--bg) 58%, transparent);
+  gap: 5px;
+  width: min(780px, calc(100% - 28px));
+  margin: 9px auto 14px;
+  padding: 11px 12px 10px;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--panel-strong) 94%, transparent);
+  box-shadow: 0 14px 42px rgba(0, 0, 0, .20), inset 0 1px 0 color-mix(in srgb, var(--text-strong) 3%, transparent);
 }
-.composer-label { gap: 6px; }
+.chat-composer:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  box-shadow: 0 14px 42px rgba(0, 0, 0, .22), 0 0 0 3px var(--accent-soft);
+}
+/* The visible composer should read as a message surface rather than a form.
+   The label remains in the accessibility tree while its text is visually
+   folded away; placeholder copy and footer status carry the visible affordance. */
+.composer-label { gap: 2px; font-size: 0; }
 .chat-composer textarea {
-  min-height: 58px;
+  min-height: 28px;
   max-height: 160px;
+  padding: 2px 3px;
   border: 0;
   background: transparent;
+  color: var(--text-strong);
+  font-size: 14px;
+  font-weight: 430;
+  line-height: 1.5;
   resize: none;
 }
 .chat-composer textarea:focus { box-shadow: none; }
@@ -742,8 +888,9 @@ td button { margin: 0 3px 3px 0; }
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-height: 30px;
 }
-.composer-footer .muted { flex: 1; min-width: 0; }
+.composer-footer .muted { flex: 1; min-width: 0; font-size: 10.5px; }
 .chat-composer button {
   min-width: 64px;
   border-radius: 999px;
@@ -1176,21 +1323,26 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   justify-self: end;
   justify-items: end;
   width: fit-content;
-  max-width: min(690px, 88%);
+  max-width: min(670px, 88%);
 }
 .transcript-user-bubble {
   width: fit-content;
   max-width: 100%;
-  padding: 10px 13px;
-  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
-  border-radius: 17px 17px 5px 17px;
-  background: color-mix(in srgb, var(--panel-muted) 82%, transparent);
+  padding: 11px 14px;
+  border: 1px solid transparent;
+  border-radius: 18px 18px 6px 18px;
+  background: color-mix(in srgb, var(--panel-muted) 88%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text-strong) 2%, transparent);
 }
 .transcript-message.user.queued .transcript-user-bubble {
-  border-style: dashed;
+  /* Queue state is already explicit in the metadata below the bubble. Keep the
+     bubble itself calm and solid; dashed containers make the conversation feel
+     like a diagnostic wireframe rather than a polished agent product. */
+  border-color: color-mix(in srgb, var(--accent) 14%, var(--border));
+  background: color-mix(in srgb, var(--panel-muted) 68%, transparent);
 }
 .transcript-message.user.failed .transcript-user-bubble {
-  border-color: color-mix(in srgb, var(--danger) 50%, var(--border));
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
 }
 .transcript-message.assistant {
   justify-self: start;
@@ -1208,9 +1360,9 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   width: 100%;
   color: var(--faint);
   font-size: 10px;
-  font-weight: 680;
-  letter-spacing: .04em;
-  text-transform: uppercase;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
 }
 .transcript-role-name {
   min-width: 0;
@@ -1234,8 +1386,8 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 }
 .transcript-text {
   color: var(--text);
-  font-size: 12.2px;
-  line-height: 1.58;
+  font-size: 12.8px;
+  line-height: 1.62;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -1358,9 +1510,9 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 }
 .transcript-tool, .transcript-tool-result {
   margin-top: 4px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: color-mix(in srgb, var(--panel-muted) 62%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 76%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--panel) 70%, transparent);
 }
 .transcript-collapsible[open] summary { border-bottom: 1px solid color-mix(in srgb, var(--border) 72%, transparent); }
 .transcript-tool-result.error { border-color: color-mix(in srgb, var(--danger) 42%, var(--border)); }
@@ -1694,7 +1846,7 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
      fixed bottom placement inevitably covers the composer or near-composer run
      controls on desktop, while fixed top placement covers detail navigation.
      The banner is empty (and therefore display:none) almost all of the time;
-     when feedback appears it takes bounded space below the topbar and shifts
+     when feedback appears it takes bounded space below the global/task chrome and shifts
      content honestly instead of hiding the controls the message refers to. */
   align-self: stretch;
   width: auto;
@@ -1748,7 +1900,7 @@ body.browser-unverified .header-actions {
 }
 
 @media (max-width: 1060px) {
-  .sidebar { width: 62px; flex-basis: 62px; padding-inline: 7px; }
+  .sidebar { width: 56px; flex-basis: 56px; padding-inline: 6px; }
   .brand-copy, .nav-link span, .sidebar-footer span:last-child { display: none; }
   .nav-link { justify-content: center; padding-inline: 0; }
   .workspace-grid { grid-template-columns: minmax(250px, var(--tasks-pane-width, 320px)) 9px minmax(0, 1fr); }
@@ -1767,7 +1919,21 @@ body.browser-unverified .header-actions {
      still get their own bounded scroll region instead of pushing the
      conversation far below the fold. */
   .tasks-card { min-height: 0; border-right: 0; border-bottom: 1px solid var(--border); }
-  .tasks-card .task-list { flex: 0 0 auto; max-height: 310px; }
+  /* Mobile navigation must yield to the conversation. The session identity is
+     already carried by the selected row, so compact the list chrome and hide
+     duplicate detail/context headers instead of making the first screen feel
+     like a stack of operations panels. */
+  .tasks-card .pane-header {
+    min-height: 0;
+    display: block;
+    padding-block: 8px;
+  }
+  .tasks-card .pane-header > div:first-child { display: none; }
+  .tasks-card .task-list { flex: 0 0 auto; max-height: 260px; padding-block: 4px 8px; }
+  .task-row { padding-block: 8px; }
+  .task-row-context { display: none; }
+  .detail-header { display: none; }
+  #scanButton { display: none; }
   .detail-card, .detail-content, .detail-panel, .chat-panel, .scroll-panel { overflow: visible; }
   .detail-card, .detail-content, .detail-panel { min-height: 0; }
   .detail-panel { flex: 0 0 auto; }
@@ -1792,10 +1958,10 @@ body.browser-unverified .header-actions {
      height is measured in console.js because multiline drafts can expand it. */
   .toast {
     position: fixed;
-    left: 76px;
+    left: 68px;
     right: 12px;
     top: auto;
-    bottom: calc(var(--mobile-composer-height, 132px) + 8px);
+    bottom: calc(var(--mobile-composer-height, 132px) + 22px);
     z-index: 100;
     width: auto;
     max-width: none;
@@ -1804,19 +1970,16 @@ body.browser-unverified .header-actions {
   }
   .chat-composer {
     position: fixed;
-    left: 64px;
-    right: 0;
-    bottom: 0;
+    left: 66px;
+    right: 10px;
+    bottom: 10px;
     z-index: 30;
     width: auto;
     margin: 0;
-    border-radius: 0;
-    border-right: 0;
-    border-bottom: 0;
-    border-left: 0;
-    border-top-color: var(--border-strong);
-    background: var(--panel);
-    box-shadow: 0 -12px 32px color-mix(in srgb, var(--bg) 72%, transparent);
+    border: 1px solid var(--border-strong);
+    border-radius: 18px;
+    background: color-mix(in srgb, var(--panel-strong) 96%, transparent);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, .20);
   }
 
   .view:not(#view-tasks) { padding: 10px; }

@@ -54,16 +54,17 @@ Electron 桌面端使用更强约束的本地注入：
 v0 采用会话中心的信息架构，而不是控制台优先：
 
 - 最左侧是窄图标导航（Sessions、New task、Workers、Remote intake、Issue watches）；它不与会话列表争夺主视觉宽度。
-- 顶部只保留连接状态、全局 refresh/scan、主题切换等低频率操作。
+- 低频全局操作（disconnect、theme、refresh、scan）作为图标放在左侧 rail 底部；Tasks 首页/会话页不再有单独 operations top bar。rail 自身在短窗口中可滚动，保证这些操作仍可到达。辅助运维视图仍保留轻量顶部标题。
 - Sessions 列表作为工作队列；右侧主区聚焦当前会话或新会话入口。普通 prompt 会话的显示标题由服务端从 durable opening operator message 的首个有效行确定性裁剪而来，而不是运行时模型摘要；issue 会话仍优先使用 issue 标题，旧任务和未接入 prompt 的任务保留 repository/task-ID fallback。列表行第二行显示 repository/issue/workspace 上下文，长本地路径压缩为有区分度的尾部两段；metadata 只保留执行形态、模型/模式和异常生命周期，健康行不重复 raw task ID、local/remote registered 或 assignment-active 噪声。exact ID 和完整路径仍可通过 tooltip、搜索和 Operations 审查。
 - 空状态不是“请选择任务”的 dead end，而是首页式中央 composer：operator 直接描述 coding task，仓库路径/clone URL 作为底部上下文输入，model/approval/placement 折叠到 Options；提交后仍走同一条 durable intake/API，不使用客户端旁路。
 - 选中任务后是 chat-first workspace：transcript 和底部 composer 是主界面，内容列宽收敛到可读的对话宽度；runs、artifacts、delivery、迁移/恢复等证据与运维能力降级为同级辅助标签页。
-- 有 `queued/running` run 时，composer 上方直接显示运行状态和 Stop。运行条使用行动导向文案（执行中/等待容量、Stop 的 durable 边界），raw run ID 不作为主文案；exact run ID 保留在 tooltip 和 Runs 标签页。该 Stop 只是同一个 x/serve durable cancellation API 的近场入口，不引入第二种客户端取消语义。
+- 会话顶部是一行 slim header：左侧是当前会话标题，右侧是 Chat/Runs/Artifacts/Delivery/Operations tabs。它替代了早期“标题卡 + 下方控制台 tabs”的两层 chrome，减少重复标题和纵向占用；移动端继续隐藏重复标题，只保留可横向滑动的 tabs。
+- 有 `queued/running` run 时，composer 上方直接显示运行状态和 Stop。它是轻量 inline status row 而不是另一张运维卡片；文案保持行动导向（执行中/等待容量、Stop 的 durable 边界），raw run ID 不作为主文案；exact run ID 保留在 tooltip 和 Runs 标签页。该 Stop 只是同一个 x/serve durable cancellation API 的近场入口，不引入第二种客户端取消语义。
 - 用户消息右对齐成紧凑气泡，气泡内只放 operator 原文；queued/admitting/admitted/cancelled/failed 等 durable 生命周期压缩成气泡外的一行简短状态和时间 metadata。exact run/message 审计标识仍可通过 tooltip、Entries/API 或 Operations 审查。只有仍能安全撤回的 `queued + attempt_count=0` 消息显示 Cancel；admitting 或 outcome-unknown publication 之后的不可撤回状态用文字说明，不用禁用按钮制造可操作假象。coder/tool 输出保持左对齐；成功 tool result 默认折叠成摘要，错误自动展开，避免 raw output 淹没对话。
 - Pending decisions 固定在 composer 上方，因为审批/继续/reconcile 是对话中的行动节点；operator 不需要离开聊天上下文去另一个表单回答。
 - patch/evidence 生成后在 Chat 中显示紧凑 artifact nudge。非 issue 任务跳到 Artifacts；可发布 issue 任务仍跳到 Delivery。nudge 不复制 artifact 字节进 transcript，也不绕过 exact-byte/digest review。
 - Artifacts 标签页本身是文件级 review workspace：patch.diff 解析出 changed-file 导航、add/delete/rename 状态、逐文件增删统计和完整 diff 内容；文件默认展开，折叠只是阅读辅助而不是 lazy loading。evidence.json 显示明确 verdict（false claim、失败、pending、verified/incomplete）、计数指标和按状态分组的 exact command 卡片；structured rendering 只是审查辅助，raw JSON 仍可展开，超过大小边界的 artifact 仍必须显式展开所有 byte 后才允许绑定 publication digest。
-- 全局错误/成功反馈在 desktop 使用 topbar 下方的非阻塞 inline banner；它在文档流中占用有界空间，不用 floating overlay 遮住 composer/run controls。mobile 使用固定在 composer 上方的小 banner，因为页面滚动后顶部 inline banner 会离开 viewport；同时 chat 底部滚动预留必须包含可见 banner 高度，保证末尾 approval 仍能滚出遮挡，且 banner 不覆盖 Send。
+- 全局错误/成功反馈在 desktop 使用内容顶部文档流中的非阻塞 inline banner；它占用有界空间，不用 floating overlay 遮住 composer/run controls。mobile 使用固定在 composer 上方的小 banner，因为页面滚动后顶部 inline banner 会离开 viewport；同时 chat 底部滚动预留必须包含可见 banner 高度，保证末尾 approval 仍能滚出遮挡，且 banner 不覆盖 Send。
 - 表格行、按钮、输入框保留焦点态；危险操作有明确颜色但不能只依赖颜色。
 
 交互原则：
@@ -72,6 +73,17 @@ v0 采用会话中心的信息架构，而不是控制台优先：
 2. 不隐藏风险：approval、restore、retire、migration unlock 等操作必须在控件附近说明不可逆或安全边界。
 3. 长 transcript 和 artifact 在 detail 内滚动，不让整页失控。
 4. Web/Desktop 结构完全一致；桌面只增加系统级窗口/认证体验，不改变产品语义。
+
+## 精修视觉系统
+
+后续 UI refinement 以 Devin/Manus 类 agent 产品为参照，而不是继续强化“内部运维台”观感：
+
+1. 色彩以近中性深色/浅色画布为主，结构分割线保持低对比；蓝紫色 accent 只用于连接、焦点、活跃状态和关键链接，不把选中会话、横幅或按钮大面积染成品牌色。
+2. 首页只保留品牌、一个中央 composer、少量建议和低频入口。composer 是大圆角、低边框、弱阴影的输入表面；仓库路径、模型/approval/placement 等上下文收进同一表面，不用表单网格抢占首屏。
+3. Chat 是主视觉：会话标题和 detail tabs 共享一行 slim header，不再堆叠标题卡和控制台导航；用户消息使用右对齐柔和气泡，durable lifecycle 放在气泡外；tool use/result 默认折叠；run status 和 composer 以同一内容列宽悬浮在底部，形成明确的行动区域。
+4. 移动端优先保障对话可达性：压缩 session list、隐藏重复 detail 标题，但保留一行可展开的 Task context，避免相同标题的会话失去 repository/workspace 区分；composer 是悬浮圆角卡片而不是贴边操作条，feedback 仍保持在其上方且不遮挡 Send。
+5. Artifacts/Delivery 等辅助页继续使用高密度表格和 diff/evidence workspace，但卡片边框、渐变和颜色只服务于审查状态；这些页面允许更“工具型”，不能反向污染 chat-first 首页和会话页。
+6. 视觉质量必须由真实浏览器证据回归：空首页视觉基线、axe WCAG 扫描、明暗主题、200% 桌面缩放、mobile chat、Electron shared-state 都仍是 CI gate。视觉基线只防止无意漂移；每次有意改视觉都必须在 PR 中说明并用截图审查。
 
 ## Chat-first durable 输入排队
 

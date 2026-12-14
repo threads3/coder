@@ -415,7 +415,7 @@ async function main() {
     // at the end proves a runtime-missing API keeps it active.
     const consoleHTML = fs.readFileSync(path.join(repoRoot, 'cmd', 'coder', 'console.html'), 'utf8');
     const consoleCSS = fs.readFileSync(path.join(repoRoot, 'cmd', 'coder', 'console.css'), 'utf8');
-    assert.ok(consoleHTML.includes('<body class="browser-unverified">'), 'static HTML starts fail-closed for browsers that cannot parse console.js');
+    assert.ok(consoleHTML.includes('<body class="browser-unverified" data-view="tasks">'), 'static HTML starts fail-closed for browsers that cannot parse console.js');
     assert.ok(consoleHTML.includes('Browser compatibility could not be verified.'), 'static compatibility warning is visible without JavaScript');
     assert.ok(consoleCSS.includes('body.browser-unverified #tokenCard'), 'unverified static state hides credential input');
     assert.ok(consoleCSS.includes('body.browser-unverified [data-view-section]'), 'unverified static state hides task mutation surfaces');
@@ -640,6 +640,26 @@ async function main() {
     assert.deepEqual(openingState, { missingError: false, status: 'queued' });
     assert.equal(await cdp.evaluate(`document.querySelector('.task-row .task-row-title')?.textContent || ''`), 'Initial goal');
     assert.equal(await cdp.evaluate(`document.querySelector('#detailTitle')?.textContent || ''`), 'Initial goal');
+    const longTitleLayout = await cdp.evaluate(`(async () => {
+      const title = document.querySelector('#detailTitle');
+      const original = title.textContent;
+      title.textContent = 'A very long session title that must ellipsis instead of overlapping the workspace tabs '.repeat(4);
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const titleRect = title.getBoundingClientRect();
+      const tabsRect = document.querySelector('.detail-tabs').getBoundingClientRect();
+      const overlap = Math.max(0, Math.min(titleRect.right, tabsRect.right) - Math.max(titleRect.left, tabsRect.left));
+      const result = {
+        overlap,
+        titleRight: Math.round(titleRect.right),
+        tabsLeft: Math.round(tabsRect.left),
+        width: Math.round(titleRect.width),
+      };
+      title.textContent = original;
+      return result;
+    })()`);
+    assert.equal(longTitleLayout.overlap, 0, 'long session titles must not overlap detail tabs');
+    assert.ok(longTitleLayout.titleRight <= longTitleLayout.tabsLeft + 1, 'long session titles must stay in the slim header title column');
+    assert.ok(longTitleLayout.width < 700, 'long session title regression must exercise constrained overflow rather than intrinsic-width layout');
     const sessionRowPresentation = await cdp.evaluate(`(() => ({
       context: document.querySelector('.task-row .task-row-context')?.textContent || '',
       meta: document.querySelector('.task-row .task-row-meta')?.textContent || '',
@@ -1563,7 +1583,7 @@ async function main() {
       setMessage('');
       return result;
     })()`);
-    assert.ok(toastGeometry.top >= 48, 'desktop toast must not cover the global topbar');
+    assert.ok(toastGeometry.top >= 8, 'desktop toast must remain inside the document flow viewport');
     assert.equal(toastGeometry.composerOverlap, 0, 'desktop toast must not cover the chat composer');
     assert.equal(toastGeometry.runStripOverlap, 0, 'desktop toast must not cover near-composer run controls');
 
@@ -1621,6 +1641,8 @@ async function main() {
         detailTop,
         taskListMaxHeight: parseFloat(listStyle.maxHeight),
         hiddenRunsDisplay: getComputedStyle(document.querySelector('[data-detail-panel="runs"]')).display,
+        metaSummaryVisible: document.querySelector('.meta-section summary').getBoundingClientRect().height > 0,
+        metaText: document.querySelector('#detailMeta').textContent,
         toastVisible: toast.width > 0 && toast.height > 0,
         toastIntersectsSend,
       };
@@ -1632,6 +1654,8 @@ async function main() {
     assert.equal(mobileLayout.composerPosition, 'fixed');
     assert.equal(mobileLayout.composerVisible, true);
     assert.equal(mobileLayout.hiddenRunsDisplay, 'none');
+    assert.equal(mobileLayout.metaSummaryVisible, true, 'mobile keeps a collapsed task-context disclosure for repository identity');
+    assert.ok(mobileLayout.metaText.includes(fixtureRepo), 'mobile task context retains the exact workspace path');
     assert.equal(mobileLayout.toastVisible, true, 'mobile toast geometry test must use a visible toast rather than a vacuous empty element');
     assert.equal(mobileLayout.toastIntersectsSend, false, 'transient feedback must not cover the mobile send control');
     assert.ok(mobileLayout.detailTop < 360, 'mobile task detail must start near the top after a compact task list');
@@ -1680,6 +1704,32 @@ async function main() {
     assert.equal(scrolledMobileToast.intersectsSend, false, 'scrolled mobile feedback must not cover Send');
     assert.ok(scrolledMobileToast.reservedPadding >= scrolledMobileToast.composerHeight + scrolledMobileToast.toastHeight + 8, 'mobile chat must reserve enough bottom space to scroll end-of-thread approvals out from behind visible feedback');
     await runAccessibilityScan(cdp, 'mobile task chat');
+
+    // Short desktop windows cannot fit every rail navigation item and utility
+    // action at once. The rail must become a real scroll area so operators can
+    // still reach Refresh/Scan instead of losing them below the viewport.
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 360, deviceScaleFactor: 1, mobile: false });
+    await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+    const shortWindowRail = await cdp.evaluate(`(async () => {
+      const sidebar = document.querySelector('.sidebar');
+      sidebar.scrollTop = sidebar.scrollHeight;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const visible = (selector) => {
+        const rect = document.querySelector(selector).getBoundingClientRect();
+        return rect.height > 0 && rect.top >= 0 && rect.bottom <= innerHeight;
+      };
+      const result = {
+        scrollable: sidebar.scrollHeight > sidebar.clientHeight + 1,
+        scanVisible: visible('#scanButton'),
+        refreshVisible: visible('#refreshButton'),
+      };
+      sidebar.scrollTop = 0;
+      return result;
+    })()`);
+    assert.equal(shortWindowRail.scrollable, true, 'short desktop windows must make the console rail scrollable');
+    assert.equal(shortWindowRail.scanVisible, true, 'Scan remains reachable in a short desktop window');
+    assert.equal(shortWindowRail.refreshVisible, true, 'Refresh remains reachable in a short desktop window');
+
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
     await cdp.evaluate(`(() => {
       if (document.documentElement.dataset.theme !== 'dark') document.querySelector('#themeToggle').click();
