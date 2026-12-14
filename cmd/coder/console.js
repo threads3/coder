@@ -1590,6 +1590,15 @@ function hideQuoteSelectionButton() {
 // real browser selection and stores only the operator-selected visible text;
 // clicking it quotes that text into the composer, where the normal explicit
 // Send/admission path remains authoritative.
+function normalizeQuoteSelectionText(text) {
+  // Browser selections of block output often include one otherwise invisible
+  // trailing newline. Remove blank boundary lines without trimming spaces or
+  // tabs on the first/last content line: those bytes are meaningful indentation
+  // in code, logs, and tool output, and collapsing them would misquote the
+  // evidence the operator explicitly selected.
+  return String(text || '').replace(/^(?:[ \t]*\r?\n)+/, '').replace(/(?:\r?\n[ \t]*)+$/, '');
+}
+
 function updateQuoteSelectionButton() {
   const button = $('quoteSelectionButton');
   const transcript = $('transcriptList');
@@ -1609,8 +1618,8 @@ function updateQuoteSelectionButton() {
     hideQuoteSelectionButton();
     return;
   }
-  const text = selection.toString().trim();
-  if (!text) {
+  const text = normalizeQuoteSelectionText(selection.toString());
+  if (!text.trim()) {
     hideQuoteSelectionButton();
     return;
   }

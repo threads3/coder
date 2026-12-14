@@ -990,6 +990,32 @@ async function main() {
       textarea.value = '';
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
+    const indentedQuote = await cdp.evaluate(`(() => {
+      const transcript = document.querySelector('#transcriptList');
+      const output = document.createElement('div');
+      output.className = 'transcript-output';
+      output.textContent = '  indented code\\nnext output line\\n';
+      transcript.appendChild(output);
+      const range = document.createRange();
+      range.selectNodeContents(output);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      updateQuoteSelectionButton();
+      const button = document.querySelector('#quoteSelectionButton');
+      const captured = button.dataset.quoteText || '';
+      button.click();
+      const textarea = document.querySelector('#revisionPrompt');
+      const inserted = textarea.value;
+      output.remove();
+      textarea.value = '';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      selection.removeAllRanges();
+      hideQuoteSelectionButton();
+      return { captured, inserted };
+    })()`);
+    assert.equal(indentedQuote.captured, '  indented code\nnext output line', 'selection capture preserves first-line indentation and drops only the boundary newline');
+    assert.ok(indentedQuote.inserted.startsWith('>   indented code\n> next output line'), 'Add to chat preserves selected code indentation inside Markdown quote lines');
     log('transcript selection Add-to-chat interaction validated');
 
     const operatorLifecyclePresentation = await cdp.evaluate(`(() => {
