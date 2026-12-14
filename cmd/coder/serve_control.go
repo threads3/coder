@@ -208,6 +208,17 @@ type serviceReviseResponse struct {
 	Status    string `json:"status"`
 }
 
+type serviceApprovalModeRequest struct {
+	ApprovalMode     string `json:"approval_mode"`
+	BaseApprovalMode string `json:"base_approval_mode"`
+}
+
+type serviceApprovalModeResponse struct {
+	TaskID       string `json:"task_id"`
+	ApprovalMode string `json:"approval_mode"`
+	Application  string `json:"application"`
+}
+
 type serviceOperatorMessageCancelResponse struct {
 	TaskID    string `json:"task_id"`
 	MessageID string `json:"message_id"`
@@ -305,6 +316,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("POST /coder/v1/issue-watches/{id}/resume", operatorAuth(token, http.HandlerFunc(c.resumeIssueWatch)))
 	mux.Handle("DELETE /coder/v1/issue-watches/{id}", operatorAuth(token, http.HandlerFunc(c.deleteIssueWatch)))
 	mux.Handle("POST /coder/v1/tasks/{id}/revise", operatorAuth(token, http.HandlerFunc(c.revise)))
+	mux.Handle("POST /coder/v1/tasks/{id}/approval-mode", operatorAuth(token, http.HandlerFunc(c.approvalMode)))
 	mux.Handle("GET /coder/v1/tasks/{id}/publication", operatorAuth(token, http.HandlerFunc(c.publication)))
 	mux.Handle("POST /coder/v1/tasks/{id}/publish", operatorAuth(token, http.HandlerFunc(c.publish)))
 	mux.Handle("GET /coder/v1/tasks/{id}/publication/status", operatorAuth(token, http.HandlerFunc(c.publicationStatus)))
@@ -360,7 +372,7 @@ func controlStoreMutation(r *http.Request) bool {
 	if !strings.HasPrefix(path, "/coder/v1/tasks/") {
 		return false
 	}
-	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore") || strings.HasSuffix(path, "/publish") || strings.HasSuffix(path, "/publication/comment") || strings.Contains(path, "/operator-messages/") || strings.Contains(path, "/assignment/") || strings.Contains(path, "/migration/")
+	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/approval-mode") || strings.HasSuffix(path, "/restore") || strings.HasSuffix(path, "/publish") || strings.HasSuffix(path, "/publication/comment") || strings.Contains(path, "/operator-messages/") || strings.Contains(path, "/assignment/") || strings.Contains(path, "/migration/")
 }
 
 func validOperatorToken(r *http.Request, token string) bool {
@@ -486,7 +498,21 @@ func (c serviceControl) migrateAssignment(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := r.PathValue("id")
+	// Migration start and permission-mode mutation both serialize on the task
+	// record mutex. This does not make SQL and files one transaction, but it
+	// does remove the control-plane interleaving that matters here: once the
+	// migration row exists, approvalModeMutationAllowed rejects further local
+	// mode writes until the operator resolves or completes that migration, so
+	// an immutable exported package cannot silently carry a stale policy.
+	unlock, err := workspace.LockRecord(r.Context(), c.state, id)
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("lock task record for migration: %w", err))
+		return
+	}
 	migration, err := c.service.StartServiceCheckoutMigration(r.Context(), id, request.Placement, request.Source)
+	if unlockErr := unlock(); err == nil && unlockErr != nil {
+		err = fmt.Errorf("unlock task record after migration start: %w", unlockErr)
+	}
 	if err != nil {
 		writeServiceAssignmentError(w, err)
 		return
@@ -859,6 +885,149 @@ func (c serviceControl) editOperatorMessage(w http.ResponseWriter, r *http.Reque
 	default:
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("edit operator message: %w", err))
 	}
+}
+
+var errApprovalModeBaseConflict = errors.New("task approval mode changed since the operator reviewed it")
+var errApprovalModeRemoteWorkspace = errors.New("approval mode control for remote workspaces is not durable yet; change it on the owning worker")
+var errApprovalModeMigrationActive = errors.New("approval mode cannot change while checkout migration is unresolved")
+var errApprovalModeNotServiceThread = errors.New("approval mode control requires a shared-SQL service thread")
+
+// approvalModeControlBlock is the pure routing/lifecycle predicate shared by
+// the detail projection and the write path. Active routing to another
+// placement is remote work even when the source checkout file remains for
+// artifacts and audit history. Completed/cancelled migrations are historical;
+// every unresolved state is fail-closed because an immutable export package
+// may already have captured the policy bytes.
+func approvalModeControlBlock(item workspace.Workspace, assignment t3.ServiceWorkerAssignment, hasAssignment bool, migration *t3.ServiceMigration, localPlacement string) error {
+	if item.SessionBackend != workspace.SessionBackendSharedSQL || item.Thread == "" {
+		return errApprovalModeNotServiceThread
+	}
+	if hasAssignment && assignment.State == t3.ServiceWorkerAssignmentActive && assignment.Placement != "" && assignment.Placement != localPlacement {
+		return errApprovalModeRemoteWorkspace
+	}
+	if migration != nil && migration.State != t3.ServiceMigrationCompleted && migration.State != t3.ServiceMigrationCancelled {
+		return errApprovalModeMigrationActive
+	}
+	return nil
+}
+
+// approvalModeMutationAllowed loads the freshest routing/migration rows for
+// the write path. approvalMode invokes it inside the workspace-record mutex;
+// migration start holds that same mutex while creating its coordination row,
+// so a permission write cannot slip between "no migration existed" and the
+// first export package generation.
+func (c serviceControl) approvalModeMutationAllowed(ctx context.Context, item workspace.Workspace) error {
+	assignment, hasAssignment, err := c.taskAssignment(ctx, item.ID)
+	if err != nil {
+		return fmt.Errorf("read approval-mode worker assignment: %w", err)
+	}
+	migration, err := c.taskMigration(ctx, item.ID)
+	if err != nil {
+		return fmt.Errorf("read approval-mode migration state: %w", err)
+	}
+	return approvalModeControlBlock(item, assignment, hasAssignment, migration, c.service.ExecutionPlacement())
+}
+
+// approvalMode persists one explicit operator permission decision for future
+// agent construction. The update is intentionally a control-plane write, not a
+// chat message: it must never become model-visible prompt text, and it must
+// not retroactively mutate a run whose tools are already executing. Once the
+// workspace record is committed, the service workspace factory rereads it when
+// the next queued operator input is admitted; any invocation already built
+// from the previous mode remains an honest artifact of that older decision.
+//
+// BaseApprovalMode is required for the same reason queued-message edits carry
+// base text: two browser tabs may both render ask and then choose different
+// modes. Reapplying the same target is idempotently successful because an
+// outcome-unknown POST retry cannot otherwise be distinguished from the first
+// successful write. That idempotence is deliberately scoped to unchanged local
+// routing: once a checkout migration or remote reassignment intervenes, the
+// retained file is no longer proof that the retry's desired policy is effective.
+// A conflicting stale base is a synchronization error rather than silent
+// last-writer-wins policy mutation.
+func (c serviceControl) approvalMode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("approval mode requires POST"))
+		return
+	}
+	var request serviceApprovalModeRequest
+	if !decodeServiceJSON(w, r, &request) {
+		return
+	}
+	// x/code accepts case-insensitive spellings as a user convenience. The
+	// durable control plane must still canonicalize before compare-and-swap:
+	// otherwise AUTO and auto would validate to the same policy while stale-base
+	// comparisons treated them as different bytes.
+	mode := strings.ToLower(strings.TrimSpace(request.ApprovalMode))
+	base := strings.ToLower(strings.TrimSpace(request.BaseApprovalMode))
+	if mode == "" || base == "" {
+		writeServiceError(w, http.StatusBadRequest, errors.New("approval_mode and base_approval_mode are required"))
+		return
+	}
+	if err := t3.ValidateApprovalMode(mode); err != nil {
+		writeServiceError(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := t3.ValidateApprovalMode(base); err != nil {
+		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("invalid base approval mode: %w", err))
+		return
+	}
+	id := r.PathValue("id")
+	item, err := workspace.Open(r.Context(), c.state, id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// Remote workspaces deliberately do not use the control-plane local
+			// filesystem as a side channel back into the worker. A production
+			// remote mode control needs a durable desired-state row and worker
+			// reconciliation; until that exists, fail closed and say so instead
+			// of rendering a selector whose write would not affect execution.
+			_ = c.service.SyncRemoteWorkspaces(r.Context())
+			remote, remoteOK, remoteErr := c.remoteWorkspace(r.Context(), id)
+			if remoteErr == nil && remoteOK && remote.Name != "" {
+				writeServiceError(w, http.StatusConflict, errApprovalModeRemoteWorkspace)
+				return
+			}
+		}
+		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+		return
+	}
+	if item.SessionBackend != workspace.SessionBackendSharedSQL || item.Thread == "" {
+		writeServiceError(w, http.StatusConflict, errApprovalModeNotServiceThread)
+		return
+	}
+	updated, err := workspace.Update(r.Context(), c.state, id, func(next *workspace.Workspace) error {
+		// Even a same-target retry must revalidate routing inside the record
+		// mutex. After migration the retained local file can coincidentally carry
+		// the requested bytes while no longer authoritative for execution; calling
+		// that success would recreate the fake remote control this endpoint rejects.
+		if err := c.approvalModeMutationAllowed(r.Context(), *next); err != nil {
+			return err
+		}
+		if next.ApprovalMode == mode {
+			return nil
+		}
+		// Thread is itself operator-mutable through /fork and merge-based record
+		// updates. Compatibility must therefore be checked against the freshest
+		// record inside the mutation, not against the snapshot read before the
+		// record mutex was acquired.
+		if err := t3.ApprovalModeChangeSupported(r.Context(), c.service.ThreadStore(), next.Thread); err != nil {
+			return err
+		}
+		if next.ApprovalMode != base {
+			return errApprovalModeBaseConflict
+		}
+		next.ApprovalMode = mode
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errApprovalModeBaseConflict) || errors.Is(err, errApprovalModeRemoteWorkspace) || errors.Is(err, errApprovalModeMigrationActive) || t3.ApprovalModeLegacy(err) {
+			writeServiceError(w, http.StatusConflict, err)
+		} else {
+			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("persist approval mode: %w", err))
+		}
+		return
+	}
+	writeServiceJSON(w, http.StatusOK, serviceApprovalModeResponse{TaskID: id, ApprovalMode: updated.ApprovalMode, Application: "next_agent_construction"})
 }
 
 // revise stores one explicit operator message for an existing service task.

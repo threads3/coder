@@ -176,22 +176,22 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		})
 	}
 	fmt.Fprintln(stderr, "coder workspace:", w.Path)
-	save := func(next workspace.Workspace) error {
-		if err := next.Save(state); err != nil {
+	save := func(mutate func(*workspace.Workspace)) error {
+		next, err := workspace.Update(ctx, state, w.ID, func(record *workspace.Workspace) error {
+			mutate(record)
+			return nil
+		})
+		if err != nil {
 			return err
 		}
 		w = next
 		return nil
 	}
 	cfg.OnThreadChange = func(thread string) error {
-		next := w
-		next.Thread = thread
-		return save(next)
+		return save(func(next *workspace.Workspace) { next.Thread = thread })
 	}
 	cfg.OnApprovalModeChange = func(mode string) error {
-		next := w
-		next.ApprovalMode = mode
-		return save(next)
+		return save(func(next *workspace.Workspace) { next.ApprovalMode = mode })
 	}
 	s, err := t3.OpenContext(ctx, cfg)
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/threads3/threads3/log"
 )
@@ -230,6 +231,13 @@ func record(state, id string) (Workspace, error) {
 	if err := json.Unmarshal(raw, &w); err != nil {
 		return Workspace{}, err
 	}
+	if err := validateRecord(w, id, task); err != nil {
+		return Workspace{}, err
+	}
+	return w, nil
+}
+
+func validateRecord(w Workspace, id, task string) error {
 	expected := filepath.Join(task, "worktree")
 	if w.InPlace {
 		expected = w.Repository
@@ -243,9 +251,9 @@ func record(state, id string) (Workspace, error) {
 		(w.SessionStoreBackend != "" && (w.SessionBackend != SessionBackendSharedSQL ||
 			(w.SessionStoreBackend != "sqlite" && w.SessionStoreBackend != "postgres" && w.SessionStoreBackend != "mysql"))) ||
 		(w.SessionStoreEndpoint != "" && !validSessionStoreEndpoint(w.SessionStoreBackend, w.SessionStoreEndpoint)) {
-		return Workspace{}, errors.New("invalid task workspace record")
+		return errors.New("invalid task workspace record")
 	}
-	return w, nil
+	return nil
 }
 
 // validSessionStoreEndpoint rejects corrupted endpoint metadata without
@@ -342,6 +350,80 @@ func (w Workspace) Save(state string) error {
 		return err
 	}
 	return w.save(path)
+}
+
+// LockRecord serializes mutable task-record operations without blocking task
+// execution. It is exported inside coder for control-plane transitions whose
+// correctness depends on observing record mutations in a strict order (notably
+// checkout migration versus permission-policy changes). The lock is a short
+// crash-released log mutex, not a general transaction across SQL and files.
+func LockRecord(ctx context.Context, state, id string) (func() error, error) {
+	if _, err := taskPath(state, id); err != nil {
+		return nil, err
+	}
+	for {
+		unlock, err := lockWithID(ctx, state, id, "record-"+id)
+		if !LockInUse(err) {
+			return unlock, err
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// Update atomically applies one bounded mutation to the durable task record.
+// It exists for operator-mutable fields such as approval mode: atomic rename
+// alone only makes one write non-torn, it does not stop a read-modify-write
+// writer from discarding another field committed between its read and write.
+// The mutation is therefore re-applied to the freshest record while a short
+// crash-released record mutex is held. The mutex is deliberately separate from
+// the checkout execution lock: permission changes must remain possible while a
+// run is active, and they take effect at the next agent construction rather
+// than by mutating that in-flight invocation underneath the model.
+//
+// Save remains the lower-level primitive for initial record creation and
+// legacy callers. Production mutation paths that may overlap with other task
+// metadata writes should use Update so they merge into current durable state
+// instead of serializing a stale snapshot.
+func Update(ctx context.Context, state, id string, mutate func(*Workspace) error) (Workspace, error) {
+	if mutate == nil {
+		return Workspace{}, errors.New("workspace update mutation is required")
+	}
+	task, err := taskPath(state, id)
+	if err != nil {
+		return Workspace{}, err
+	}
+	unlock, err := LockRecord(ctx, state, id)
+	if err != nil {
+		return Workspace{}, err
+	}
+	locked := true
+	defer func() {
+		if locked {
+			_ = unlock()
+		}
+	}()
+	current, err := record(state, id)
+	if err != nil {
+		return Workspace{}, err
+	}
+	next := current
+	if err := mutate(&next); err != nil {
+		return Workspace{}, err
+	}
+	if err := validateRecord(next, id, task); err != nil {
+		return Workspace{}, err
+	}
+	if err := next.save(task); err != nil {
+		return Workspace{}, err
+	}
+	locked = false
+	return next, unlock()
 }
 
 // LockInUse reports the expected contention outcome of Lock. Control-plane

@@ -1115,26 +1115,30 @@ func importServiceMigration(ctx context.Context, state string, service *t3.Servi
 	// target-local record must name that exact ref; leaving the pre-migration
 	// checkpoint would make ordinary restore target objects this machine may
 	// never have possessed.
-	item.Checkpoint = migration.CheckpointID
 	// Thread and approval mode are operator-mutable session state rather than
 	// immutable task identity. The package carries their source values for the
 	// same reason it carries the current checkpoint: a target scan performed
 	// before `/fork` or an approval-mode change must not make the migration
 	// impossible, and post-migration resume must continue the exact session
-	// policy the operator most recently chose.
-	item.Thread = packageWorkspace.Thread
-	item.ApprovalMode = packageWorkspace.ApprovalMode
-	// Publication metadata is likewise operator-produced state rather than
-	// identity. Without transporting it, a migrated task would forget whether
-	// the exact reviewed patch had already been published and could turn a
-	// subsequent publish retry into a duplicate remote operation.
-	item.PublishedURL = packageWorkspace.PublishedURL
-	item.PublishedBranch = packageWorkspace.PublishedBranch
-	item.PublishedCommit = packageWorkspace.PublishedCommit
-	item.PublishedAt = packageWorkspace.PublishedAt
-	item.PublishPendingCommits = append([]string(nil), packageWorkspace.PublishPendingCommits...)
-	item.PublishUpdatedAt = packageWorkspace.PublishUpdatedAt
-	if err := item.Save(state); err != nil {
+	// policy the operator most recently chose. Publication metadata is likewise
+	// operator-produced state; without transporting it, a migrated task would
+	// forget whether the exact reviewed patch had already been published and
+	// could turn a subsequent publish retry into a duplicate remote operation.
+	// Merge those package fields into the freshest target record instead of
+	// serializing the pre-import snapshot over a concurrent permission change.
+	item, err = workspace.Update(ctx, state, item.ID, func(next *workspace.Workspace) error {
+		next.Checkpoint = migration.CheckpointID
+		next.Thread = packageWorkspace.Thread
+		next.ApprovalMode = packageWorkspace.ApprovalMode
+		next.PublishedURL = packageWorkspace.PublishedURL
+		next.PublishedBranch = packageWorkspace.PublishedBranch
+		next.PublishedCommit = packageWorkspace.PublishedCommit
+		next.PublishedAt = packageWorkspace.PublishedAt
+		next.PublishPendingCommits = append([]string(nil), packageWorkspace.PublishPendingCommits...)
+		next.PublishUpdatedAt = packageWorkspace.PublishUpdatedAt
+		return nil
+	})
+	if err != nil {
 		return fmt.Errorf("record migrated checkpoint in target workspace: %w", err)
 	}
 	exported, err := serviceWorkspaceFor(ctx, state, item.ID)

@@ -290,6 +290,86 @@ func TestRecordAcceptsLongValidSessionStoreEndpoint(t *testing.T) {
 	}
 }
 
+func TestUpdateMergesConcurrentIndependentRecordFields(t *testing.T) {
+	state := t.TempDir()
+	id := "task-updatemerge"
+	task, err := taskPath(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(task, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w := Workspace{ID: id, Path: filepath.Join(task, "worktree"), Repository: t.TempDir(), Base: "base", ApprovalMode: "ask"}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	// Permission and publication metadata are independent operator-produced
+	// fields. If either writer serializes its stale whole-record snapshot, one
+	// of these fields disappears; the correct contract is a fresh merge under
+	// the record mutex regardless of goroutine ordering.
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	go func() {
+		<-start
+		_, err := Update(t.Context(), state, id, func(next *Workspace) error {
+			next.ApprovalMode = "auto"
+			return nil
+		})
+		errs <- err
+	}()
+	go func() {
+		<-start
+		_, err := Update(t.Context(), state, id, func(next *Workspace) error {
+			next.PublishedURL = "https://github.com/owner/repo/pull/1"
+			return nil
+		})
+		errs <- err
+	}()
+	close(start)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := record(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ApprovalMode != "auto" || got.PublishedURL == "" {
+		t.Fatalf("concurrent update lost metadata: %+v", got)
+	}
+}
+
+func TestUpdateRejectsInvalidMutationWithoutWriting(t *testing.T) {
+	state := t.TempDir()
+	id := "task-updateinvalid"
+	task, err := taskPath(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(task, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w := Workspace{ID: id, Path: filepath.Join(task, "worktree"), Repository: t.TempDir(), Base: "base", ApprovalMode: "ask"}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Update(t.Context(), state, id, func(next *Workspace) error {
+		next.Thread = "../invalid"
+		return nil
+	}); err == nil || !strings.Contains(err.Error(), "invalid task workspace record") {
+		t.Fatalf("invalid update error = %v", err)
+	}
+	got, err := record(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Thread != "" {
+		t.Fatalf("invalid mutation was written: %+v", got)
+	}
+}
+
 func TestCleanupWithHookRunsAfterValidationAndBlocksDeletion(t *testing.T) {
 	state := t.TempDir()
 	repo := filepath.Join(t.TempDir(), "repo")

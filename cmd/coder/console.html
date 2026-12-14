@@ -173,6 +173,15 @@
                       <textarea id="revisionPrompt" rows="1" placeholder="Message coder…"></textarea>
                     </label>
                     <div class="composer-footer">
+                      <label class="permission-control" for="approvalModeSelect">
+                        <span>Permission</span>
+                        <select id="approvalModeSelect" aria-label="Permission mode for future input">
+                          <option value="plan">plan</option>
+                          <option value="ask">ask</option>
+                          <option value="auto">auto</option>
+                          <option value="yolo">yolo</option>
+                        </select>
+                      </label>
                       <div id="revisionHint" class="muted small"></div>
                       <button id="revisionSubmit" type="submit">Send</button>
                     </div>

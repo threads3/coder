@@ -50,6 +50,8 @@ const state = {
   approvalDrafts: new Map(),
   pendingRenderKey: '',
   queueingRevision: false,
+  changingApprovalMode: false,
+  pendingApprovalMode: null,
   // Editing a queued operator message is composer-local UI state, while the
   // durable SQL row remains the only authority. priorDraft preserves unrelated
   // unsubmitted operator text so choosing Edit cannot silently destroy it.
@@ -4355,6 +4357,18 @@ function updateRevisionControls() {
   const submit = $('revisionSubmit');
   const form = $('revisionForm');
   const hint = $('revisionHint');
+  const permissionControl = document.querySelector('.permission-control');
+  const permission = $('approvalModeSelect');
+  const permissionSupported = !!(detail.task_id && detail.approval_mode && detail.session_backend === 'shared-sql' && !detail.remote);
+  const permissionAvailable = permissionSupported && detail.approval_mode_control === true;
+  permissionControl.classList.toggle('hidden', !permissionSupported);
+  permission.disabled = !permissionAvailable || state.changingApprovalMode;
+  permission.title = permissionAvailable
+    ? 'Permission applies when the next agent operation is constructed; tools already executing are not retroactively changed.'
+    : (detail.approval_mode_control_reason || 'Permission control is unavailable for this task.');
+  const pendingPermission = state.pendingApprovalMode && state.pendingApprovalMode.taskID === detail.task_id ? state.pendingApprovalMode.mode : '';
+  const displayedPermission = pendingPermission || detail.approval_mode;
+  if (displayedPermission && displayedPermission !== permission.value) permission.value = displayedPermission;
   const editing = state.editingOperatorMessage;
   const editingRow = editing ? editingOperatorMessageRow() : null;
   const editingBaseCurrent = !!(editing && editingRow && String(editingRow.operator_prompt || '') === editing.baseOperatorPrompt);
@@ -4374,6 +4388,41 @@ function updateRevisionControls() {
   } else if (!hasText) hint.textContent = 'Type a message to enable Send' + (latestRecallableOperatorMessage() ? ' · ↑ edits the latest queued input' : '');
   else if (thread.status === 'ready') hint.textContent = 'Enter sends · Shift+Enter inserts a newline';
   else hint.textContent = 'Coder is ' + (thread.status || 'unknown') + '; your message is queued durably and executed in order.';
+}
+
+async function changeApprovalMode() {
+  const detail = state.selectedDetail;
+  const select = $('approvalModeSelect');
+  if (!detail || state.changingApprovalMode || !detail.approval_mode) return;
+  const mode = select.value;
+  if (!mode || mode === detail.approval_mode) return;
+  const base = detail.approval_mode;
+  state.pendingApprovalMode = { taskID: detail.task_id, mode };
+  state.changingApprovalMode = true;
+  updateRevisionControls();
+  try {
+    const out = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/approval-mode', {
+      method: 'POST',
+      body: { approval_mode: mode, base_approval_mode: base },
+    });
+    detail.approval_mode = out.approval_mode || mode;
+    const task = state.tasks.find((item) => item.task_id === detail.task_id);
+    if (task) task.approval_mode = detail.approval_mode;
+    setMessage('permission mode set to ' + detail.approval_mode + '; it applies when the next agent operation is constructed; tools already executing are unchanged', false);
+    await refreshDetail(false);
+  } catch (err) {
+    // A stale-base conflict means another tab/operator won the policy race.
+    // Refreshing is part of the error path because the control must snap back
+    // to durable state rather than remain at the operator's optimistic choice.
+    try {
+      await refreshDetail(false);
+    } catch (_) {}
+    setMessage(err.message);
+  } finally {
+    state.pendingApprovalMode = null;
+    state.changingApprovalMode = false;
+    updateRevisionControls();
+  }
 }
 
 async function submitRevision(event) {
@@ -4456,6 +4505,8 @@ function resetOperationalReadModels() {
   state.cancelingOperatorMessages.clear();
   state.pendingRenderKey = '';
   state.editingOperatorMessage = null;
+  state.changingApprovalMode = false;
+  state.pendingApprovalMode = null;
   state.approvalDrafts.clear();
   state.reconcileDrafts.clear();
   state.openArtifact = '';
@@ -4822,6 +4873,7 @@ function install() {
   });
   $('issueWatchForm').addEventListener('submit', submitIssueWatch);
   $('revisionForm').addEventListener('submit', submitRevision);
+  $('approvalModeSelect').addEventListener('change', changeApprovalMode);
   $('restoreButton').addEventListener('click', () => restoreCheckpoint());
   $('publishReviewed').addEventListener('change', updatePublishControls);
   $('publishIncludeEvidence').addEventListener('change', updatePublishControls);

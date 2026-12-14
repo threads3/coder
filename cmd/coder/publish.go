@@ -375,11 +375,14 @@ func publishTaskWithOptions(ctx context.Context, state, id string, opts publishT
 		}
 	}
 	publishedAt := time.Now().UTC()
-	w.PublishedURL = pr.HTMLURL
-	w.PublishedBranch = branch
-	w.PublishedCommit = commit
-	w.PublishedAt = publishedAt
-	if err := w.Save(state); err != nil {
+	w, err = workspace.Update(ctx, state, w.ID, func(next *workspace.Workspace) error {
+		next.PublishedURL = pr.HTMLURL
+		next.PublishedBranch = branch
+		next.PublishedCommit = commit
+		next.PublishedAt = publishedAt
+		return nil
+	})
+	if err != nil {
 		return fmt.Errorf("record publication metadata after creating pull request: %w", err)
 	}
 	out := publishOutput{
@@ -471,9 +474,12 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 		// regardless of who later pushed the same object. Promote it before any
 		// newer revision is attempted so a failed follow-up push cannot strand
 		// provenance by overwriting the only pending record.
-		w.PublishedCommit = branchSHA
-		w.PublishPendingCommits = nil
-		if err := w.Save(state); err != nil {
+		w, err = workspace.Update(ctx, state, w.ID, func(next *workspace.Workspace) error {
+			next.PublishedCommit = branchSHA
+			next.PublishPendingCommits = nil
+			return nil
+		})
+		if err != nil {
 			return fmt.Errorf("reconcile pending publication update: %w", err)
 		}
 	}
@@ -518,8 +524,11 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 			// this durable pending value is the only unambiguous recovery proof:
 			// tree and message are content, not provenance, and can be copied by
 			// a signed or recreated external commit.
-			w.PublishPendingCommits = appendPendingCommit(w.PublishPendingCommits, commit)
-			if err := w.Save(state); err != nil {
+			w, err = workspace.Update(ctx, state, w.ID, func(next *workspace.Workspace) error {
+				next.PublishPendingCommits = appendPendingCommit(next.PublishPendingCommits, commit)
+				return nil
+			})
+			if err != nil {
 				return fmt.Errorf("record pending publication update before push: %w", err)
 			}
 			if err := workspace.UpdateCommit(ctx, w, branch, commit, branchSHA, client.Token); err != nil {
@@ -532,17 +541,20 @@ func updatePublishedTask(ctx context.Context, state string, w workspace.Workspac
 		return fmt.Errorf("update GitHub pull request body: %w", err)
 	}
 	updatedAt := time.Now().UTC()
-	w.PublishedURL = pr.HTMLURL
-	w.PublishedCommit = commit
-	if pushSucceeded {
-		// Once this conditional push wins, earlier candidates using the same
-		// expected head cannot still land: their leases are stale. Clearing is
-		// safe only for this ordering; when no push was necessary, an older
-		// outcome-unknown push may still be in flight and must remain trusted.
-		w.PublishPendingCommits = nil
-	}
-	w.PublishUpdatedAt = updatedAt
-	if err := w.Save(state); err != nil {
+	w, err = workspace.Update(ctx, state, w.ID, func(next *workspace.Workspace) error {
+		next.PublishedURL = pr.HTMLURL
+		next.PublishedCommit = commit
+		if pushSucceeded {
+			// Once this conditional push wins, earlier candidates using the same
+			// expected head cannot still land: their leases are stale. Clearing is
+			// safe only for this ordering; when no push was necessary, an older
+			// outcome-unknown push may still be in flight and must remain trusted.
+			next.PublishPendingCommits = nil
+		}
+		next.PublishUpdatedAt = updatedAt
+		return nil
+	})
+	if err != nil {
 		return fmt.Errorf("record publication update metadata after updating pull request: %w", err)
 	}
 	out := publishOutput{

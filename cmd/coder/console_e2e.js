@@ -775,6 +775,45 @@ async function main() {
     await cdp.evaluate(`document.querySelector('.task-row').click()`);
     await waitFor(async () => await cdp.evaluate(`!document.querySelector('#detailContent').classList.contains('hidden') && !!document.querySelector('#revisionPrompt')`), 'task detail reopened');
 
+    // Claude Code and Manus keep permission control near the composer rather
+    // than in a remote settings page. This exercises the real durable API in
+    // both directions and leaves the fixture in auto so the rest of the
+    // browser regression continues under its original launch policy.
+    const permissionInitial = await cdp.evaluate(`(() => {
+      const control = document.querySelector('.permission-control');
+      const select = document.querySelector('#approvalModeSelect');
+      return {
+        visible: !!control && !control.classList.contains('hidden'),
+        value: select?.value || '',
+        disabled: !!select?.disabled,
+        title: select?.getAttribute('title') || '',
+      };
+    })()`);
+    assert.deepEqual(permissionInitial, {
+      visible: true,
+      value: 'auto',
+      disabled: false,
+      title: 'Permission applies when the next agent operation is constructed; tools already executing are not retroactively changed.',
+    }, 'permission control starts from the durable task mode near the composer');
+    await cdp.evaluate(`(() => {
+      const select = document.querySelector('#approvalModeSelect');
+      select.value = 'ask';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`state.selectedDetail && state.selectedDetail.approval_mode === 'ask'`), 'permission mode changed to ask', 5000);
+    let detailAfterPermission = await apiRequest(baseURL, token, '/coder/v1/tasks/' + intake.task_id);
+    assert.equal(detailAfterPermission.approval_mode, 'ask', 'browser permission control persists ask');
+    await cdp.evaluate(`(() => {
+      const select = document.querySelector('#approvalModeSelect');
+      select.value = 'auto';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`state.selectedDetail && state.selectedDetail.approval_mode === 'auto'`), 'permission mode restored to auto', 5000);
+    detailAfterPermission = await apiRequest(baseURL, token, '/coder/v1/tasks/' + intake.task_id);
+    assert.equal(detailAfterPermission.approval_mode, 'auto', 'browser permission control restores auto for the remaining fixture');
+    assert.equal(detailAfterPermission.approval_mode_control, true, 'local service task exposes a real permission control affordance');
+    log('composer permission control persists durable future-input policy');
+
     const markdownMessage = [
       '## Goal',
       'Use **markdown** with `inline code`.',
