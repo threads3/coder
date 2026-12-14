@@ -55,10 +55,26 @@ const disabledArchFlags = new Set([
 
 function resolveTargetArch(args) {
   const requested = [];
-  for (const arg of args) {
-    if (supportedFlag[arg]) requested.push(supportedFlag[arg]);
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    // yargs boolean options also accept a separate true/false token. Mirror
+    // that exact shape here rather than treating `--arm64 false` as positive;
+    // electron-builder will see the same tokens and interpret the separated
+    // value as false.
+    let separatedValue = null;
+    if (!arg.includes('=') && (args[index + 1] === 'true' || args[index + 1] === 'false')) {
+      separatedValue = args[index + 1] === 'true';
+      index++;
+    }
+    if (supportedFlag[arg]) {
+      if (separatedValue !== false) requested.push(supportedFlag[arg]);
+      continue;
+    }
     if (unsupportedFlags.has(arg)) {
-      fail(arg + ' is not supported by desktop distribution v0; supported Linux architectures are x64 and arm64');
+      if (separatedValue !== false) {
+        fail(arg + ' is not supported by desktop distribution v0; supported Linux architectures are x64 and arm64');
+      }
+      continue;
     }
     if (disabledArchFlags.has(arg)) continue;
     if (/^(?:--linux(?:=|$)|-l(?:=|$))/.test(arg)) {
