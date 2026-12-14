@@ -51,15 +51,16 @@ Electron 桌面端使用更强约束的本地注入：
 
 ## UX 信息架构
 
-v0 采用任务中心的信息架构：
+v0 采用会话中心的信息架构，而不是控制台优先：
 
-- 顶部：产品标识、连接状态、全局 refresh/scan、主题切换。
-- 左侧：固定导航到 Intake、Tasks、Workers、Remote intake、Issue watches。
-- 主区：任务列表作为工作队列；右侧/下方的 detail inspector 聚焦当前任务。
-- Detail inspector 是 chat-first：默认 Chat 页以持续对话为主，transcript 和底部 composer 是主界面；runs、artifacts、迁移/恢复等运维能力降级为同级辅助标签页，而不是把用户推向控制台表单。
+- 最左侧是窄图标导航（Sessions、New task、Workers、Remote intake、Issue watches）；它不与会话列表争夺主视觉宽度。
+- 顶部只保留连接状态、全局 refresh/scan、主题切换等低频率操作。
+- Sessions 列表作为工作队列；右侧主区聚焦当前会话或新会话入口。
+- 空状态不是“请选择任务”的 dead end，而是首页式中央 composer：operator 直接描述 coding task，仓库路径/clone URL 作为底部上下文输入，model、approval、placement 折叠到 Options；提交后仍走同一条 durable intake/API，不使用客户端旁路。
+- 选中任务后是 chat-first workspace：transcript 和底部 composer 是主界面，内容列宽收敛到可读的对话宽度；runs、artifacts、delivery、迁移/恢复等证据与运维能力降级为同级辅助标签页。
+- 用户消息右对齐成紧凑气泡，coder/tool 输出保持左对齐；成功 tool result 默认折叠成摘要，错误自动展开，避免 raw output 淹没对话。
 - Pending decisions 固定在 composer 上方，因为审批/继续/reconcile 是对话中的行动节点；operator 不需要离开聊天上下文去另一个表单回答。
-- New task 也以 prompt 为第一输入，仓库路径和 clone URL 是必要上下文，model、approval、placement 等高级项折叠到 secondary options。
-- 全局错误/成功反馈使用非阻塞 toast，而不是顶部一行容易被忽略的状态文本。
+- 全局错误/成功反馈使用非阻塞 toast，并避开桌面和移动 composer 的主操作区域。
 - 表格行、按钮、输入框保留焦点态；危险操作有明确颜色但不能只依赖颜色。
 
 交互原则：

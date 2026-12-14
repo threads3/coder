@@ -16,11 +16,11 @@
         <span class="brand-copy"><strong>coder</strong><small>console</small></span>
       </a>
       <nav class="nav-list">
-        <a href="#tasks" class="nav-link active" data-view-link="tasks"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10M3 8h10M3 12.5h6"/></svg><span>Tasks</span></a>
-        <a href="#intake" class="nav-link" data-view-link="intake"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg><span>New task</span></a>
-        <a href="#workers" class="nav-link" data-view-link="workers"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10v4H3zM3 8.5h10v4H3zM5.5 5.5h.01M5.5 10.5h.01"/></svg><span>Workers</span></a>
-        <a href="#remote" class="nav-link" data-view-link="remote"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 11.5h6a2.5 2.5 0 0 0 .5-4.95A3.7 3.7 0 0 0 3.9 8.1a2.1 2.1 0 0 0 .6 3.4z"/></svg><span>Remote intake</span></a>
-        <a href="#watches" class="nav-link" data-view-link="watches"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 8s2.3-4 6.2-4 6.2 4 6.2 4-2.3 4-6.2 4-6.2-4-6.2-4z"/><path d="M8 9.8a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6z"/></svg><span>Issue watches</span></a>
+        <a href="#tasks" class="nav-link active" data-view-link="tasks" aria-label="Sessions" title="Sessions"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10M3 8h10M3 12.5h6"/></svg><span>Tasks</span></a>
+        <a href="#intake" class="nav-link" data-view-link="intake" aria-label="New task" title="New task"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg><span>New task</span></a>
+        <a href="#workers" class="nav-link" data-view-link="workers" aria-label="Workers" title="Workers"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10v4H3zM3 8.5h10v4H3zM5.5 5.5h.01M5.5 10.5h.01"/></svg><span>Workers</span></a>
+        <a href="#remote" class="nav-link" data-view-link="remote" aria-label="Remote intake" title="Remote intake"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 11.5h6a2.5 2.5 0 0 0 .5-4.95A3.7 3.7 0 0 0 3.9 8.1a2.1 2.1 0 0 0 .6 3.4z"/></svg><span>Remote intake</span></a>
+        <a href="#watches" class="nav-link" data-view-link="watches" aria-label="Issue watches" title="Issue watches"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 8s2.3-4 6.2-4 6.2 4 6.2 4-2.3 4-6.2 4-6.2-4-6.2-4z"/><path d="M8 9.8a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6z"/></svg><span>Issue watches</span></a>
       </nav>
       <div class="sidebar-footer">
         <span class="status-dot" aria-hidden="true"></span>
@@ -33,13 +33,13 @@
         <div class="topbar-title">
           <span class="crumb">coder</span>
           <span class="crumb-separator">/</span>
-          <strong id="viewTitle">Tasks</strong>
+          <strong id="viewTitle">Sessions</strong>
         </div>
         <div class="header-actions">
           <button id="clearTokenButton" type="button" class="ghost hidden">Disconnect</button>
           <button id="themeToggle" type="button" class="ghost" aria-label="Toggle color theme">Theme</button>
           <button id="refreshButton" type="button" class="secondary">Refresh</button>
-          <button id="scanButton" type="button">Scan tasks</button>
+          <button id="scanButton" type="button" class="secondary">Scan tasks</button>
         </div>
       </header>
 
@@ -62,28 +62,64 @@
             <section class="pane tasks-card" aria-labelledby="tasksTitle">
               <div class="pane-header">
                 <div>
-                  <h2 id="tasksTitle">Tasks</h2>
-                  <p class="muted small">Queue, inspect, and steer work.</p>
+                  <h2 id="tasksTitle">Sessions</h2>
+                  <p class="muted small">Recent conversations and running work.</p>
                 </div>
-                <input id="taskFilter" type="search" placeholder="Filter  /" aria-label="Filter tasks">
+                <div class="sessions-toolbar">
+                  <input id="taskFilter" type="search" placeholder="Filter  /" aria-label="Filter sessions">
+                  <button id="newConversationButton" type="button" class="secondary" aria-label="Start a new conversation">New</button>
+                </div>
               </div>
               <div id="taskWarnings"></div>
-              <div id="taskRows" class="task-list" role="listbox" aria-label="Tasks"></div>
+              <div id="taskRows" class="task-list" role="listbox" aria-label="Sessions"></div>
             </section>
             <div class="splitter" id="taskSplitter" role="separator" aria-orientation="vertical" aria-label="Resize task list" aria-valuemin="270" aria-valuemax="620" aria-valuenow="360" tabindex="0" title="Drag to resize; use arrow keys; double-click to reset"></div>
             <section class="pane detail-card" id="detailCard" aria-labelledby="detailTitle">
               <div class="pane-header detail-header">
                 <div>
-                  <h2 id="detailTitle">Task detail</h2>
-                  <p class="muted small">Evidence, decisions, and controls.</p>
+                  <h2 id="detailTitle">New conversation</h2>
+                  <p class="muted small" id="detailSubtitle">Describe the work; coder keeps the evidence beside the conversation.</p>
                 </div>
               </div>
-              <div id="detailEmpty" class="empty empty-state">
-                <strong>No task selected</strong>
-                <span>Select a task to inspect transcript, approvals, runs, artifacts, migration, and recovery controls.</span>
-                <div class="empty-actions">
-                  <button id="emptyIntakeButton" type="button" class="secondary">Create task</button>
-                  <button id="emptyScanButton" type="button" class="ghost">Scan workspace</button>
+              <div id="detailEmpty" class="empty-state home-empty">
+                <div class="home-hero">
+                  <div class="home-brand" aria-hidden="true">&gt;_</div>
+                  <h2>What should coder work on?</h2>
+                  <p>Describe a coding task. Coder will work in an isolated workspace, validate the result, and continue the conversation here.</p>
+                  <form id="quickIntakeForm" class="home-composer">
+                    <label class="sr-only" for="quickPrompt">Describe the coding task</label>
+                    <textarea id="quickPrompt" name="prompt" rows="4" placeholder="Ask coder to fix a bug, build a feature, or review your code"></textarea>
+                    <div class="home-composer-controls">
+                      <label class="sr-only" for="quickSource">Repository path or clone URL</label>
+                      <input id="quickSource" name="source" autocomplete="off" placeholder="/absolute/path/to/repo">
+                      <details class="home-advanced">
+                        <summary>Options</summary>
+                        <div class="home-advanced-grid">
+                          <label>Placement <input name="placement" list="placementOptions" placeholder="local or remote domain"></label>
+                          <label>Model <input name="model" placeholder="service default"></label>
+                          <label>Approval
+                            <select name="approval_mode">
+                              <option value="">service default</option>
+                              <option value="plan">plan</option>
+                              <option value="ask">ask</option>
+                              <option value="auto">auto</option>
+                              <option value="yolo">yolo</option>
+                            </select>
+                          </label>
+                        </div>
+                      </details>
+                      <button id="quickSubmit" type="submit" aria-label="Start task">↑</button>
+                    </div>
+                  </form>
+                  <div class="home-suggestions" aria-label="Task suggestions">
+                    <button type="button" class="ghost" data-suggested-prompt="Fix the failing tests in this repository, identify the root cause, and validate the fix.">Fix failing tests</button>
+                    <button type="button" class="ghost" data-suggested-prompt="Implement a focused feature in this repository and include regression tests with evidence.">Build a feature</button>
+                    <button type="button" class="ghost" data-suggested-prompt="Review the recent changes in this repository for correctness and security risks, then fix the highest-value issue.">Review and fix</button>
+                  </div>
+                  <div class="empty-actions">
+                    <button id="emptyIntakeButton" type="button" class="secondary">Advanced intake</button>
+                    <button id="emptyScanButton" type="button" class="ghost">Scan workspace</button>
+                  </div>
                 </div>
               </div>
               <div id="detailContent" class="hidden detail-content">
@@ -103,7 +139,7 @@
                   <div class="chat-scroll" id="chatScroll">
                     <div class="conversation-heading">
                       <h3>Conversation</h3>
-                      <p class="muted small">Live durable messages and tool calls. Entries may be sensitive and are visually truncated.</p>
+                      <p class="muted small">Live durable messages; tool details are folded until needed.</p>
                     </div>
                     <div id="transcriptList" class="transcript-list"></div>
                   </div>
