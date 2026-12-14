@@ -51,6 +51,14 @@ linux:
     - deb
   artifactName: coder-desktop-${version}-${arch}.${ext}
 
+# electron-builder's legacy AppImage desktop entry otherwise hard-codes
+# --no-sandbox for every launch. coder renders model output in the renderer,
+# so that tradeoff must remain environment-specific rather than unconditional:
+# leave executableArgs empty and let AppRun add its compatibility fallback only
+# on hosts where user namespaces are unavailable.
+appImage:
+  executableArgs: []
+
 # Debian packages are convenient for internal beta installation on the Linux
 # workstations used by this project. Maintainer scripts, signing repositories,
 # and enterprise package channels remain release-engineering work outside v0.
