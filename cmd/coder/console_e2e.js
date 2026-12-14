@@ -640,6 +640,26 @@ async function main() {
     assert.deepEqual(openingState, { missingError: false, status: 'queued' });
     assert.equal(await cdp.evaluate(`document.querySelector('.task-row .task-row-title')?.textContent || ''`), 'Initial goal');
     assert.equal(await cdp.evaluate(`document.querySelector('#detailTitle')?.textContent || ''`), 'Initial goal');
+    const longTitleLayout = await cdp.evaluate(`(async () => {
+      const title = document.querySelector('#detailTitle');
+      const original = title.textContent;
+      title.textContent = 'A very long session title that must ellipsis instead of overlapping the workspace tabs '.repeat(4);
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const titleRect = title.getBoundingClientRect();
+      const tabsRect = document.querySelector('.detail-tabs').getBoundingClientRect();
+      const overlap = Math.max(0, Math.min(titleRect.right, tabsRect.right) - Math.max(titleRect.left, tabsRect.left));
+      const result = {
+        overlap,
+        titleRight: Math.round(titleRect.right),
+        tabsLeft: Math.round(tabsRect.left),
+        width: Math.round(titleRect.width),
+      };
+      title.textContent = original;
+      return result;
+    })()`);
+    assert.equal(longTitleLayout.overlap, 0, 'long session titles must not overlap detail tabs');
+    assert.ok(longTitleLayout.titleRight <= longTitleLayout.tabsLeft + 1, 'long session titles must stay in the slim header title column');
+    assert.ok(longTitleLayout.width < 700, 'long session title regression must exercise constrained overflow rather than intrinsic-width layout');
     const sessionRowPresentation = await cdp.evaluate(`(() => ({
       context: document.querySelector('.task-row .task-row-context')?.textContent || '',
       meta: document.querySelector('.task-row .task-row-meta')?.textContent || '',

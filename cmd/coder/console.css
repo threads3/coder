@@ -367,6 +367,10 @@ body.dragging-splitter { user-select: none; cursor: col-resize; }
   padding: 0 14px;
   border-bottom: 1px solid color-mix(in srgb, var(--border) 62%, transparent);
 }
+.detail-header > div {
+  min-width: 0;
+  max-width: 100%;
+}
 .detail-header h2 {
   max-width: 100%;
   overflow: hidden;
