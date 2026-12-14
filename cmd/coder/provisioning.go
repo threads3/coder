@@ -647,16 +647,18 @@ func provisionPolicyDocumentsEqual(saved, launch json.RawMessage) bool {
 }
 
 // validateProvisionedLaunchRecord proves that an already published workspace
-// validateProvisionedLaunchRecord proves that an already published workspace
 // record belongs to this exact provisioning specification before recovery
-// reuses it. Thread is deliberately absent because operator forking may advance
+// reuses it. Approval mode is compared in x/code's case-insensitive policy
+// space: records written before the service canonicalized durable spellings
+// must remain retryable after upgrade, while plan/ask/auto/yolo remain distinct
+// launch evidence. Thread is deliberately absent because operator forking may advance
 // that mutable active-thread pointer after admission; all compared fields are
 // immutable launch evidence. Most importantly the checkpoint is not recomputed
 // here: once queue admission may have happened, user or model edits can already
 // exist, and replacing the original pre-run checkpoint would make ordinary undo
 // preserve work it is supposed to remove.
 func validateProvisionedLaunchRecord(w workspace.Workspace, launch taskLaunchSettings, spec t3.ServiceProvisionSpec) error {
-	if w.Model != launch.Model || w.ApprovalMode != launch.ApprovalMode ||
+	if w.Model != launch.Model || t3.CanonicalApprovalMode(w.ApprovalMode) != t3.CanonicalApprovalMode(launch.ApprovalMode) ||
 		w.BudgetMaxTurns != launch.Budget.MaxTurns || w.BudgetMaxInputTokens != launch.Budget.MaxInputTokens ||
 		w.BudgetMaxOutputTokens != launch.Budget.MaxOutputTokens || w.BudgetMaxDuration != launch.Budget.MaxDuration ||
 		w.BudgetMaxCostUSD != launch.Budget.MaxCostUSD ||

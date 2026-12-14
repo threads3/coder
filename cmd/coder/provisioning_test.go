@@ -998,3 +998,19 @@ func TestRemoteProvisionRetryRetiredPlacementHTTPConflict(t *testing.T) {
 		t.Fatalf("retired provision retry HTTP status = %d: %s", code, raw)
 	}
 }
+
+func TestValidateProvisionedLaunchRecordCanonicalApprovalMode(t *testing.T) {
+	saved := workspace.Workspace{
+		Model:          "openai:coder-fixture",
+		ApprovalMode:   "ASK",
+		SessionBackend: workspace.SessionBackendSharedSQL,
+	}
+	launch := taskLaunchSettings{Model: "openai:coder-fixture", ApprovalMode: "ask"}
+	if err := validateProvisionedLaunchRecord(saved, launch, t3.ServiceProvisionSpec{}); err != nil {
+		t.Fatalf("legacy uppercase launch evidence should remain retryable: %v", err)
+	}
+	saved.ApprovalMode = "auto"
+	if err := validateProvisionedLaunchRecord(saved, launch, t3.ServiceProvisionSpec{}); err == nil {
+		t.Fatal("different approval mode policy accepted as matching launch evidence")
+	}
+}
