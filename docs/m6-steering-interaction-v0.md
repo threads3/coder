@@ -28,7 +28,11 @@ operator message 表新增 `message_kind`：`input`（默认）或 `steer`。迁
 2. **turn 正在执行（lease 被持有）**：`Steer` 立即返回 `ErrAlreadyOwned`。admission controller 按 1 秒 backoff 重试——这不是坏消息，而是预期竞态。turn 要么暂停（进入情形 1），要么结束（进入情形 3）。重试使用同一个幂等键，已经成功的写不会重复。
 3. **turn 已结束在输入等待**：`Steer` 直接回答 input wait。此时需要 continuation——框架文档明确 Steer 自身不继续执行。admission 扫描 durable Resume payload 中保留的 message ID 来精确判定这一竞态结果（而不是从运行状态猜测），并入队一个空的 continuation-only run。重复 continuation 最多浪费一次有界运行，不会重复操作者文本。
 
-另外，`InputReady` 预检为真时直接走普通 keyed input 入队，因为此时 steering 已经不可能影响任何当前 turn。
+另外，`InputReady` 预检为真时直接走普通 keyed input 入队，因为此时 steering 已经不可能影响任何当前 turn。这个回退也必须服从 input 车道的 active-run barrier：keyed input 要等 run 执行才写入线程，排队期间线程仍显示 input-ready，不能因此发布第二个冲突 run。
+
+投递前先做跨路径去重：outcome-unknown 后线程状态可能已经改变，若只依赖框架在各自路径内的幂等键，重试可能从 inbox 切到 keyed input 并执行第二次。因此 admission 扫描三类 durable 证据——`agent.inbox` entry 的稳定键、input-wait Resume payload 中保留的 message ID、keyed input receipt。任一证据存在时不再投递，只补全 operator-message 生命周期。
+
+如果写入已完成但工作流已经中断（无 active run、无 pending await/effect），无论文本落在 inbox 还是 input wait，都要入队 continuation-only run，否则 input wait 会被回答但无人处理，后续 `InputReady` 会永久阻塞。input 车道对同样的中断 mid-turn 状态也发布 continuation-only 恢复，且不携带操作者文本，避免把 input 当成新指令重复执行。
 
 ## 路由与权限边界
 
@@ -37,9 +41,10 @@ queue admission 在 x/serve 的 SQL 事务里原子创建/校验 assignment；di
 - assignment 不存在（legacy 线程）：fail-closed，操作者可退回 queue 模式；
 - placement 是其他执行域（远程 workspace）：同步 409，v0 不做代理转发；
 - migrating/revoked：同步 409；
-- 配置轮换/退役后：沿用 `ValidatePromptAdmission` 的既有 fail-closed。
+- 配置轮换/退役后：沿用 `ValidatePromptAdmission` 的既有 fail-closed；
+- migration freeze 不只依赖 assignment state 的窄窗口：只要存在非 terminal 的 migration row，direct steering 就拒绝写入，因为 migration drain 只等待 operational run，而 direct steering 本身不创建 run。
 
-HTTP 端点在存储行之前做同步预检，admission controller 在落笔前再次校验，因为预检与落笔之间 assignment 可能迁移。
+HTTP 端点在存储行之前做同步预检。共享 SQL 部署里每个 worker 都会扫描到同一行，因此 admission controller 的语义不同：非 owner 不能替 owner 做最终裁决，也不能把有效 steering 永久标失败；它在 direct 与 fallback 两条路径都先判断 placement/migration 归属，不属于本执行域时静默跳过，把行留给 owner 的下一次扫描。claim 之后才暴露的路由竞态则 release 重试，只有真实的 notfound/revoked/state-conflict 才永久失败。
 
 ## prompt 权威边界
 
@@ -56,6 +61,6 @@ console 扫描不可变 entry 缓存做配对，正向消费证据进入持久�
 
 ## 验证
 
-- `internal/t3` 集成测试：审批暂停时 steering 写入 inbox、幂等重试不重复、冲突键报错、input wait 应答检测、未分配/远程路由 fail-closed、完整 admission 生命周期（admitted 且无 run ID）、input 边界回退为 keyed input。
+- `internal/t3` 集成测试：审批暂停时 steering 写入 inbox、幂等重试不重复、冲突键报错、input wait 应答检测、未分配/远程路由 fail-closed、migration freeze 拒绝、完整 admission 生命周期（admitted 且无 run ID）、input 边界回退为 keyed input、非 owner 在 direct/fallback 路径都静默跳过、跨路径重试不重复、fallback 等待已排队 run、interrupted mid-turn 的 steering/input 两条车道 continuation 恢复。
 - store 测试：车道排序（steer 绕过 input、steer 之间保序、input 等待更早的 steer）、旧 schema additive 迁移。
 - 真实浏览器回归：delivery 控件默认值、切换 steer、提交后 durable 行带 `kind=steer`。
