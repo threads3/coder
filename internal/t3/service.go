@@ -2320,6 +2320,80 @@ func (s *Service) steeringAnsweredInput(ctx context.Context, thread, key string)
 	return answered, closeH()
 }
 
+// steeringWrittenInThread reports whether the steering payload for key is
+// already durable through any delivery path: an inbox entry awaiting its
+// model-step copy, an input-wait answer that preserved the message ID, or a
+// keyed input receipt from the fallback queue path. Admission retries after
+// outcome-unknown errors must check this union before choosing a path again:
+// the framework deduplicates within each path but not across them, so a retry
+// that switches from direct steering to fallback input (or back) would execute
+// the operator's instruction twice.
+func (s *Service) steeringWrittenInThread(ctx context.Context, thread, key string) (bool, error) {
+	h, err := s.store.Threads.Open(ctx, thread, log.ReadOnly)
+	if err != nil {
+		return false, err
+	}
+	closed := false
+	closeH := func() error {
+		if closed {
+			return nil
+		}
+		closed = true
+		return h.Close()
+	}
+	defer closeH()
+	all, err := log.All(ctx, h)
+	if err != nil {
+		return false, errors.Join(err, closeH())
+	}
+	path, err := log.Path(all, h.Leaf())
+	if err != nil {
+		return false, errors.Join(err, closeH())
+	}
+	written := false
+	for _, e := range path {
+		if written {
+			break
+		}
+		switch e.Type {
+		case "agent.inbox":
+			var message schema.Message
+			data, merr := json.Marshal(e.Data)
+			if merr == nil && json.Unmarshal(data, &message) == nil && message.ID == key {
+				written = true
+			}
+		case "agent/input":
+			// Keyed input receipts are their own registered entry type with a
+			// flat key field, distinct from durable Resume answers below.
+			var receipt struct {
+				Key string `json:"key"`
+			}
+			raw, merr := json.Marshal(e.Data)
+			if merr == nil && json.Unmarshal(raw, &receipt) == nil && receipt.Key == key {
+				written = true
+			}
+		case log.Resume.Name():
+			data, derr := log.Resume.Decode(e)
+			if derr != nil || !strings.HasPrefix(data.Key, "agent/input/") {
+				continue
+			}
+			var payload struct {
+				Messages []schema.Message `json:"messages"`
+			}
+			if json.Unmarshal(data.Value, &payload) != nil {
+				continue
+			}
+			for _, message := range payload.Messages {
+				if message.ID == key {
+					written = true
+					break
+				}
+			}
+		}
+	}
+	return written, closeH()
+}
+
 // EnqueueContinuation publishes continuation-only recovery after a steering
 // write answered an input wait outside any active invocation. It carries no
 // user message; duplicate operational continuations may cost one bounded run,

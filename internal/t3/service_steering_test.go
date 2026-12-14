@@ -282,3 +282,272 @@ func TestServiceSteeringAdmissionMidTurnLifecycle(t *testing.T) {
 		t.Fatalf("admission inbox entries for key = %d, want 1", count)
 	}
 }
+
+// TestServiceSteeringNonOwnerSkipsWithoutFailing reproduces the shared-SQL
+// multi-placement scan: a worker outside the owning placement must leave the
+// steering row queued for the owner instead of permanently failing it.
+func TestServiceSteeringNonOwnerSkipsWithoutFailing(t *testing.T) {
+	ctx := context.Background()
+	const task = "task-steer-nonowner"
+	service, store := steeringTestService(t, task)
+	thread := ServiceThreadID(task)
+	if _, err := EnsureStoreWorkerAssignment(ctx, store, task, "foreign-placement"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct path variant: approval-paused thread on a foreign-owned task.
+	a := steeringFakeAgent(t, store, steeringToolStep("c1", "lookup", `{}`), steeringTextStep("done"))
+	if _, err := a.Invoke(ctx, thread, agent.Prompt("start")); err != nil {
+		t.Fatal(err)
+	}
+	direct, err := store.messages.CreateOperatorMessageKind(ctx, task, thread, "wrapped", "steer", ServiceOperatorMessageKindSteer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.admitOperatorMessage(ctx, direct); err != nil {
+		t.Fatal(err)
+	}
+	row, err := store.messages.OperatorMessage(ctx, direct.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.State != ServiceOperatorMessageQueued {
+		t.Fatalf("non-owner direct steering must stay queued for the owner: %+v", row)
+	}
+
+	// Fallback path variant: missing thread (input boundary) is likewise the
+	// owner's work once a foreign assignment exists.
+	missing, err := store.messages.CreateOperatorMessageKind(ctx, task, ServiceThreadID("task-steer-nonowner")+"-missing", "wrapped", "steer", ServiceOperatorMessageKindSteer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The row's thread does not exist, so admission probes an input boundary
+	// and reaches the fallback path; the foreign task assignment must still
+	// keep this worker from consuming the attempt.
+	if err := service.admitOperatorMessage(ctx, missing); err != nil {
+		t.Fatal(err)
+	}
+	row, err = store.messages.OperatorMessage(ctx, missing.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.State == ServiceOperatorMessageFailed {
+		t.Fatalf("non-owner fallback steering must not fail permanently: %+v", row)
+	}
+}
+
+// TestServiceSteeringRetryDoesNotDuplicateAcrossPaths reproduces the crash
+// after a successful but unrecorded inbox write: the retry must find the
+// durable evidence instead of falling back to keyed input and executing the
+// instruction twice.
+func TestServiceSteeringRetryDoesNotDuplicateAcrossPaths(t *testing.T) {
+	ctx := context.Background()
+	const task = "task-steer-crosspath"
+	service, store := steeringTestService(t, task)
+	thread := ServiceThreadID(task)
+	if _, err := EnsureStoreWorkerAssignment(ctx, store, task, store.placementKey); err != nil {
+		t.Fatal(err)
+	}
+	a := steeringFakeAgent(t, store, steeringToolStep("c1", "lookup", `{}`), steeringTextStep("done"))
+	res, err := a.Invoke(ctx, thread, agent.Prompt("start"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != agent.StatusPaused {
+		t.Fatalf("expected approval pause: %+v", res)
+	}
+
+	row, err := store.messages.CreateOperatorMessageKind(ctx, task, thread, "wrapped steering", "steering", ServiceOperatorMessageKindSteer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "operator-message/" + row.ID
+	// Simulate the lost-response first attempt: the write is durable, but the
+	// row was never marked, so the controller retries admission.
+	if err := service.SteerPrompt(ctx, task, thread, "wrapped steering", key); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.admitOperatorMessage(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	if count := countInboxEntries(scanThreadEntries(t, store, thread), key); count != 1 {
+		t.Fatalf("retry duplicated inbox entries: count=%d", count)
+	}
+	admitted, err := store.messages.OperatorMessage(ctx, row.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if admitted.State != ServiceOperatorMessageAdmitted || admitted.RunID != "" {
+		t.Fatalf("retry must complete as steered without a duplicate input run: %+v", admitted)
+	}
+}
+
+// TestServiceSteeringFallbackWaitsBehindQueuedRun reproduces the race where
+// the thread still sits at its input wait because an earlier keyed-input run
+// has not started yet: fallback admission must wait rather than publishing a
+// second run that would hit a state conflict.
+func TestServiceSteeringFallbackWaitsBehindQueuedRun(t *testing.T) {
+	ctx := context.Background()
+	const task = "task-steer-waitrun"
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	service.registry.RegisterInfo(serve.AgentInfo{Name: task}, func(context.Context) (serve.Agent, error) { return nil, nil })
+	thread := ServiceThreadID(task)
+	// The first keyed input creates a queued run; the empty thread still reads
+	// as input-ready because that input is not written until the run executes.
+	first, err := store.messages.CreateOperatorMessage(ctx, task, thread, "wrapped first", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.admitOperatorMessage(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	firstRow, err := store.messages.OperatorMessage(ctx, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstRow.State != ServiceOperatorMessageAdmitted {
+		t.Fatalf("first input admission: %+v", firstRow)
+	}
+
+	steer, err := store.messages.CreateOperatorMessageKind(ctx, task, thread, "wrapped steering", "steering", ServiceOperatorMessageKindSteer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.admitOperatorMessage(ctx, steer); err != nil {
+		t.Fatal(err)
+	}
+	row, err := store.messages.OperatorMessage(ctx, steer.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.State != ServiceOperatorMessageQueued {
+		t.Fatalf("steering fallback must wait behind the queued run: %+v", row)
+	}
+	runs, err := service.server.RunsForAgent(ctx, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("fallback must not publish a second run while the first is queued: runs=%d", len(runs))
+	}
+}
+
+// TestServiceSteeringInterruptedThreadContinuation reproduces the stranded
+// mid-turn state: a turn interrupted without awaits has nothing left to drive
+// it, so a successful steering write must be followed by continuation-only
+// recovery rather than waiting forever.
+func TestServiceSteeringInterruptedThreadContinuation(t *testing.T) {
+	ctx := context.Background()
+	const task = "task-steer-interrupted"
+	service, store := steeringTestService(t, task)
+	thread := ServiceThreadID(task)
+	if _, err := EnsureStoreWorkerAssignment(ctx, store, task, store.placementKey); err != nil {
+		t.Fatal(err)
+	}
+	// A provider error mid-turn leaves durable input plus execution entries but
+	// no input await: exactly the interruption shape a crashed worker leaves.
+	boom := fake.Step{Err: schema.Errorf(schema.CodeProviderUnavailable, "boom")}
+	a := steeringFakeAgent(t, store, boom)
+	if _, err := a.Invoke(ctx, thread, agent.Prompt("start")); err == nil {
+		t.Fatal("expected provider failure")
+	}
+	state, err := readThread(ctx, store.Threads, thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.empty || len(state.awaits) != 0 {
+		t.Fatalf("fixture must be interrupted mid-turn: %+v", state)
+	}
+
+	row, err := store.messages.CreateOperatorMessageKind(ctx, task, thread, "wrapped steering", "steering", ServiceOperatorMessageKindSteer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.admitOperatorMessage(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	admitted, err := store.messages.OperatorMessage(ctx, row.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if admitted.State != ServiceOperatorMessageAdmitted || admitted.RunID == "" {
+		t.Fatalf("interrupted steering must admit with a continuation run: %+v", admitted)
+	}
+	key := "operator-message/" + row.ID
+	if count := countInboxEntries(scanThreadEntries(t, store, thread), key); count != 1 {
+		t.Fatalf("interrupted steering must write inbox guidance: count=%d", count)
+	}
+}
+
+// TestServiceSteerPromptRejectsDuringMigration reproduces the freeze-window
+// gap: a migration hold exists before the framework assignment freeze
+// commits, and the drain scan only waits for operational runs. Direct
+// steering creates no run, so the product migration row must close the window
+// for the whole migration lifecycle.
+func TestServiceSteerPromptRejectsDuringMigration(t *testing.T) {
+	ctx := context.Background()
+	const task = "task-steer-migration"
+	service, store := steeringTestService(t, task)
+	thread := ServiceThreadID(task)
+	if _, err := EnsureStoreWorkerAssignment(ctx, store, task, store.placementKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.migrations.Start(ctx, task, store.placementKey, "target-placement"); err != nil {
+		t.Fatal(err)
+	}
+	err := service.SteerPrompt(ctx, task, thread, "guidance", "operator-message/migration-1")
+	if !errors.Is(err, ErrServiceWorkerAssignmentMigrating) {
+		t.Fatalf("steering during migration hold error = %v", err)
+	}
+}
+
+// TestServiceInputLaneRecoversInterruptedThread reproduces the stranded-chat
+// half of the continuation-cancellation problem: once nothing remains to drive
+// an interrupted turn, input admission itself must publish continuation-only
+// recovery instead of waiting forever behind a dead boundary.
+func TestServiceInputLaneRecoversInterruptedThread(t *testing.T) {
+	ctx := context.Background()
+	const task = "task-input-recovery"
+	service, store := steeringTestService(t, task)
+	thread := ServiceThreadID(task)
+	if _, err := EnsureStoreWorkerAssignment(ctx, store, task, store.placementKey); err != nil {
+		t.Fatal(err)
+	}
+	boom := fake.Step{Err: schema.Errorf(schema.CodeProviderUnavailable, "boom")}
+	a := steeringFakeAgent(t, store, boom)
+	if _, err := a.Invoke(ctx, thread, agent.Prompt("start")); err == nil {
+		t.Fatal("expected provider failure")
+	}
+
+	row, err := store.messages.CreateOperatorMessage(ctx, task, thread, "wrapped input", "input")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.admitOperatorMessage(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	// The input row keeps waiting for the real boundary, but recovery must
+	// already be published as a run so the turn can reach it.
+	current, err := store.messages.OperatorMessage(ctx, row.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.State != ServiceOperatorMessageQueued {
+		t.Fatalf("input row must keep waiting for the recovered boundary: %+v", current)
+	}
+	runs, err := service.server.RunsForAgent(ctx, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("interrupted input admission must publish exactly one recovery run: runs=%d", len(runs))
+	}
+}
