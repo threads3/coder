@@ -324,7 +324,20 @@ async function startModelFixture() {
 
 function stopChild(child) {
   return new Promise((resolve) => {
-    if (!child || child.exitCode !== null || child.signalCode !== null) {
+    if (!child) {
+      resolve();
+      return;
+    }
+    // Chromium and Electron spawn helper processes that inherit the parent's
+    // stderr pipe. Killing the browser main process does not always reap those
+    // helpers on a headless CI host; if one survives, the pipe stays open and
+    // Node itself never exits even though every assertion already passed. The
+    // test is finished with the child at this point, so close the parent end
+    // instead of letting process-tree cleanup depend on browser behavior.
+    for (const stream of [child.stdout, child.stderr]) {
+      try { if (stream) stream.destroy(); } catch (_) {}
+    }
+    if (child.exitCode !== null || child.signalCode !== null) {
       resolve();
       return;
     }
