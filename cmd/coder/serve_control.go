@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
@@ -380,8 +382,21 @@ func writeServiceJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func decodeServiceJSON(w http.ResponseWriter, r *http.Request, value any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	decoder := json.NewDecoder(r.Body)
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("read JSON request: %w", err))
+		return false
+	}
+	// encoding/json intentionally replaces malformed UTF-8 inside strings with
+	// U+FFFD. That is unacceptable for exact outward text such as reviewer
+	// comments: silently posting replacement characters would make the wire
+	// payload differ from what the operator supplied. JSON is defined as Unicode
+	// text, so reject malformed input before decoding any control-plane request.
+	if !utf8.Valid(raw) {
+		writeServiceError(w, http.StatusBadRequest, errors.New("JSON request must be valid UTF-8"))
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(value); err != nil {
 		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("decode JSON request: %w", err))

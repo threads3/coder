@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -369,6 +370,27 @@ func TestServicePublishAndStatusConsoleAPI(t *testing.T) {
 	}
 	if code, body := serviceControlRequest(t, api.Client(), "POST", commentURL, "control-token", map[string]any{"confirm": true, "body": " \n\t"}); code != http.StatusBadRequest {
 		t.Fatalf("empty publication comment %d: %s", code, body)
+	}
+	malformedJSON := []byte(`{"confirm":true,"body":"bad`)
+	malformedJSON = append(malformedJSON, 0xff)
+	malformedJSON = append(malformedJSON, '"', '}')
+	malformedReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, commentURL, bytes.NewReader(malformedJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformedReq.Header.Set("Content-Type", "application/json")
+	malformedReq.Header.Set("Authorization", "Bearer control-token")
+	malformedResp, err := api.Client().Do(malformedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformedBody, err := io.ReadAll(malformedResp.Body)
+	_ = malformedResp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if malformedResp.StatusCode != http.StatusBadRequest || !bytes.Contains(malformedBody, []byte("valid UTF-8")) {
+		t.Fatalf("malformed UTF-8 publication comment %d: %s", malformedResp.StatusCode, malformedBody)
 	}
 	if commentPosts.Load() != 0 {
 		t.Fatalf("invalid publication comments reached GitHub")
