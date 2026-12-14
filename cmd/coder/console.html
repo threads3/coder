@@ -240,9 +240,12 @@
                     <div class="section-heading-row">
                       <div>
                         <h3>Pull request status</h3>
-                        <p class="muted small">Read-only GitHub head, check, review, and comment projection. Feedback text is displayed for the operator and is never fed back into the agent automatically.</p>
+                        <p class="muted small">Read-only GitHub head, check, review, and comment projection. Feedback text is never fed back into the agent automatically; selected items become input only after the operator edits and sends the generated draft.</p>
                       </div>
-                      <button id="refreshPublicationStatusButton" type="button" class="secondary">Refresh status</button>
+                      <div class="publication-status-actions">
+                        <button id="draftFeedbackButton" type="button" disabled>Draft revision</button>
+                        <button id="refreshPublicationStatusButton" type="button" class="secondary">Refresh status</button>
+                      </div>
                     </div>
                     <div id="publicationStatusView"></div>
                   </div>
