@@ -62,6 +62,7 @@ v0 采用会话中心的信息架构，而不是控制台优先：
 - 用户消息右对齐成紧凑气泡，气泡内只放 operator 原文；queued/admitting/admitted/cancelled/failed 等 durable 生命周期压缩成气泡外的一行简短状态和时间 metadata。exact run/message 审计标识仍可通过 tooltip、Entries/API 或 Operations 审查。只有仍能安全撤回的 `queued + attempt_count=0` 消息显示 Cancel；admitting 或 outcome-unknown publication 之后的不可撤回状态用文字说明，不用禁用按钮制造可操作假象。coder/tool 输出保持左对齐；成功 tool result 默认折叠成摘要，错误自动展开，避免 raw output 淹没对话。
 - Pending decisions 固定在 composer 上方，因为审批/继续/reconcile 是对话中的行动节点；operator 不需要离开聊天上下文去另一个表单回答。
 - patch/evidence 生成后在 Chat 中显示紧凑 artifact nudge。非 issue 任务跳到 Artifacts；可发布 issue 任务仍跳到 Delivery。nudge 不复制 artifact 字节进 transcript，也不绕过 exact-byte/digest review。
+- Artifacts 标签页本身是文件级 review workspace：patch.diff 解析出 changed-file 导航、add/delete/rename 状态、逐文件增删统计和完整 diff 内容；文件默认展开，折叠只是阅读辅助而不是 lazy loading。evidence.json 显示明确 verdict（false claim、失败、pending、verified/incomplete）、计数指标和按状态分组的 exact command 卡片；structured rendering 只是审查辅助，raw JSON 仍可展开，超过大小边界的 artifact 仍必须显式展开所有 byte 后才允许绑定 publication digest。
 - 全局错误/成功反馈在 desktop 使用 topbar 下方的非阻塞 inline banner；它在文档流中占用有界空间，不用 floating overlay 遮住 composer/run controls。mobile 使用固定在 composer 上方的小 banner，因为页面滚动后顶部 inline banner 会离开 viewport；同时 chat 底部滚动预留必须包含可见 banner 高度，保证末尾 approval 仍能滚出遮挡，且 banner 不覆盖 Send。
 - 表格行、按钮、输入框保留焦点态；危险操作有明确颜色但不能只依赖颜色。
 
