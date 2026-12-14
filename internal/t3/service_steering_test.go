@@ -509,6 +509,57 @@ func TestServiceSteerPromptRejectsDuringMigration(t *testing.T) {
 	}
 }
 
+// TestServiceSteeringConfigReloadErrorStaysQueued reproduces the local
+// readiness failure where this process cannot even reload its store
+// fingerprint: that error says nothing about which placement owns the row,
+// so it must remain queued for a healthy owner instead of being failed
+// permanently by the first worker that scans it.
+func TestServiceSteeringConfigReloadErrorStaysQueued(t *testing.T) {
+	ctx := context.Background()
+	const task = "task-steer-config-reload"
+	service, store := steeringTestService(t, task)
+	thread := ServiceThreadID(task)
+	if _, err := EnsureStoreWorkerAssignment(ctx, store, task, store.placementKey); err != nil {
+		t.Fatal(err)
+	}
+	a := steeringFakeAgent(t, store, steeringToolStep("c1", "lookup", `{}`), steeringTextStep("done"))
+	res, err := a.Invoke(ctx, thread, agent.Prompt("start"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != agent.StatusPaused {
+		t.Fatalf("expected approval pause: %+v", res)
+	}
+
+	row, err := store.messages.CreateOperatorMessageKind(ctx, task, thread, "wrapped steering", "steering", ServiceOperatorMessageKindSteer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.currentStoreFingerprint = func() (string, error) { return "", errors.New("temporary config read failure") }
+	// A transient local read error may be returned to the scan, but it must
+	// never claim the row or consume its operator-visible cancel/edit window.
+	_ = service.admitOperatorMessage(ctx, row)
+	current, err := store.messages.OperatorMessage(ctx, row.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.State != ServiceOperatorMessageQueued || current.AttemptCount != 0 {
+		t.Fatalf("config reload failure must leave steering queued unclaimed: %+v", current)
+	}
+
+	service.currentStoreFingerprint = nil
+	if err := service.admitOperatorMessage(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	admitted, err := store.messages.OperatorMessage(ctx, row.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if admitted.State != ServiceOperatorMessageAdmitted {
+		t.Fatalf("healthy owner must deliver steering after the transient error: %+v", admitted)
+	}
+}
+
 // TestServiceInputLaneRecoversInterruptedThread reproduces the stranded-chat
 // half of the continuation-cancellation problem: once nothing remains to drive
 // an interrupted turn, input admission itself must publish continuation-only

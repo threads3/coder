@@ -470,13 +470,22 @@ func (s *Service) admitSteeringOperatorMessage(ctx context.Context, row ServiceO
 		case errors.Is(routeErr, ErrServiceStoreConfigChanged):
 			// This process is stale; the reloaded service scans the same table.
 			return nil
+		case errors.Is(routeErr, ErrServiceWorkerAssignmentNotFound), errors.Is(routeErr, ErrServiceWorkerAssignmentRevoked), errors.Is(routeErr, ErrServiceWorkerAssignmentConflict):
+			// Missing assignments (legacy threads without any prior queue
+			// admission) and revoked/conflicted routing have no owner that could
+			// ever succeed. Those rows fail honestly instead of retrying forever.
+			if claimErr := s.store.messages.ClaimOperatorMessage(ctx, row, s.workerID, serviceOperatorMessageClaimLease); claimErr != nil {
+				return claimErr
+			}
+			return s.store.messages.FailOperatorMessageClaim(ctx, row.ID, s.workerID, routeErr.Error())
+		default:
+			// Everything else is local readiness or backend evidence rather
+			// than a routing verdict: for example this process may transiently
+			// fail to reload its store fingerprint before it can even determine
+			// ownership. Leave the row unclaimed so this worker (or a healthy
+			// owner in a shared-SQL deployment) retries on a later scan.
+			return routeErr
 		}
-		// Missing assignments (legacy threads without any prior queue admission)
-		// and revoked/conflicted routing have no owner that could ever succeed.
-		if claimErr := s.store.messages.ClaimOperatorMessage(ctx, row, s.workerID, serviceOperatorMessageClaimLease); claimErr != nil {
-			return claimErr
-		}
-		return s.store.messages.FailOperatorMessageClaim(ctx, row.ID, s.workerID, routeErr.Error())
 	}
 
 	if err := s.store.messages.ClaimOperatorMessage(ctx, row, s.workerID, serviceOperatorMessageClaimLease); err != nil {
