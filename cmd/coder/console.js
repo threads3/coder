@@ -1990,9 +1990,10 @@ function publicationCheckText(check) {
 
 // feedbackIdentityHash is only a stable UI correlation key, not a security
 // boundary. GitHub does not expose durable comment IDs in coder's bounded
-// status projection, so the key hashes the visible kind/author/time/location
-// and exact body. A collision could at worst select two visible rows together;
-// it cannot alter what the operator reads or what text is later submitted.
+// status projection, so the key hashes the visible kind/author/time/location,
+// check status/conclusion, and exact body. A collision could at worst select
+// two visibly identical rows together; it cannot alter what the operator
+// reads or what text is later submitted.
 function feedbackIdentityHash(text) {
   let h1 = 0xdeadbeef;
   let h2 = 0x41c6ce57;
@@ -2013,6 +2014,8 @@ function publicationFeedbackKey(kind, item) {
     item.author || '',
     item.submitted_at || item.created_at || '',
     item.name || '',
+    item.status || '',
+    item.conclusion || '',
     item.path || '',
     item.line || 0,
     item.body || '',
