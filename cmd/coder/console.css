@@ -1554,6 +1554,15 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   font-size: 12px;
   line-height: 1.5;
 }
+/* Compatibility must fail closed even when the browser is old enough that
+   console.js itself does not parse. The static HTML therefore starts in an
+   unverified state with mutation surfaces hidden; supported browsers remove
+   the class only after the capability gate passes. */
+body.browser-unverified #tokenCard,
+body.browser-unverified [data-view-section],
+body.browser-unverified .header-actions {
+  display: none !important;
+}
 
 ::selection { background: var(--accent-soft); color: var(--text-strong); }
 * { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }

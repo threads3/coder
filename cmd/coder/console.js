@@ -3877,6 +3877,11 @@ function install() {
     document.querySelectorAll('button, input, textarea, select').forEach((control) => { control.disabled = true; });
     return;
   }
+  // The static markup starts unverified so a browser too old to parse this
+  // file still shows the compatibility warning with mutation surfaces hidden.
+  // Only a successful capability gate may remove that fail-closed state.
+  $('browserSupportNotice').classList.add('hidden');
+  document.body.classList.remove('browser-unverified');
   applyTheme(localStorage.getItem('coder-console-theme') || document.documentElement.dataset.theme || 'dark');
   installSplitter();
   if (desktopBridge && typeof desktopBridge.onLinkError === 'function') {

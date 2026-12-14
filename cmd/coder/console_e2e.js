@@ -408,6 +408,18 @@ async function main() {
     const token = fs.readFileSync(tokenFile, 'utf8').trim();
     log('service ready');
 
+    // Chrome 79-class browsers reject modern JavaScript syntax before any
+    // runtime feature gate can execute. The static document itself must
+    // therefore begin in the fail-closed unverified state; the browser test
+    // below proves a supported browser removes it, while the capability probe
+    // at the end proves a runtime-missing API keeps it active.
+    const consoleHTML = fs.readFileSync(path.join(repoRoot, 'cmd', 'coder', 'console.html'), 'utf8');
+    const consoleCSS = fs.readFileSync(path.join(repoRoot, 'cmd', 'coder', 'console.css'), 'utf8');
+    assert.ok(consoleHTML.includes('<body class="browser-unverified">'), 'static HTML starts fail-closed for browsers that cannot parse console.js');
+    assert.ok(consoleHTML.includes('Browser compatibility could not be verified.'), 'static compatibility warning is visible without JavaScript');
+    assert.ok(consoleCSS.includes('body.browser-unverified #tokenCard'), 'unverified static state hides credential input');
+    assert.ok(consoleCSS.includes('body.browser-unverified [data-view-section]'), 'unverified static state hides task mutation surfaces');
+
     browser = await launchBrowser(chrome, 1440, 960);
     const targetWS = await targetWebSocket(browser.browserWS);
     cdp = await CDPConnection.connect(targetWS);
@@ -1522,6 +1534,7 @@ async function main() {
       tokenHidden: document.querySelector('#tokenCard').classList.contains('hidden'),
       tasksHidden: document.querySelector('#view-tasks').classList.contains('hidden'),
       controlsDisabled: [...document.querySelectorAll('button, input, textarea, select')].every((control) => control.disabled),
+      unverified: document.body.classList.contains('browser-unverified'),
     }))()`);
     assert.equal(unsupportedState.notice.includes('ResizeObserver'), true);
     assert.equal(unsupportedState.notice.includes('Firefox 121+'), true);
@@ -1530,9 +1543,10 @@ async function main() {
       tasksHidden: unsupportedState.tasksHidden,
       controlsDisabled: unsupportedState.controlsDisabled,
     }, { tokenHidden: true, tasksHidden: true, controlsDisabled: true }, 'unsupported browsers must fail closed before product controls activate');
+    assert.equal(unsupportedState.unverified, true, 'unsupported browsers must keep the fail-closed unverified state');
     await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: unsupportedScript.identifier });
     await cdp.send('Page.reload', { ignoreCache: true });
-    await waitFor(async () => await cdp.evaluate(`document.readyState === 'complete' && document.querySelector('#browserSupportNotice').classList.contains('hidden') && document.querySelector('#connectionStatus')?.textContent === 'Connected'`), 'supported browser recovery', 8000);
+    await waitFor(async () => await cdp.evaluate(`document.readyState === 'complete' && document.querySelector('#browserSupportNotice').classList.contains('hidden') && !document.body.classList.contains('browser-unverified') && document.querySelector('#connectionStatus')?.textContent === 'Connected'`), 'supported browser recovery', 8000);
     log('unsupported browser boundary validated');
 
     log('PASS; evidence shots in ' + shotDir);

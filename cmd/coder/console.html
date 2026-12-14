@@ -8,7 +8,7 @@
   <script src="./console_markdown.js" defer></script>
   <script src="./console.js" defer></script>
 </head>
-<body>
+<body class="browser-unverified">
   <div class="app-shell">
     <aside class="sidebar" aria-label="Console navigation">
       <a class="brand" href="#tasks" data-view-link="tasks" aria-label="coder console home">
@@ -44,7 +44,7 @@
       </header>
 
       <div id="message" class="toast" role="status" aria-live="polite"></div>
-      <div id="browserSupportNotice" class="browser-support-notice hidden" role="alert"></div>
+      <div id="browserSupportNotice" class="browser-support-notice" role="alert">Browser compatibility could not be verified. If this message remains visible, use Chrome/Edge 111+, Safari 16.2+, or Firefox 121+; this browser cannot safely run the coder console.</div>
 
       <main class="content">
         <section class="card connection-card" id="tokenCard" aria-labelledby="connectTitle">

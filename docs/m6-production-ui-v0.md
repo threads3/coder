@@ -113,7 +113,7 @@ browser composer
 
 1. `axe-core` 4.14.1 只作为测试/开发依赖存在，不进入 Go binary、Web runtime 静态资产或桌面安装包运行界面。真实浏览器 harness 在页面加载后注入 axe，并按 WCAG 2.0/2.1 A/AA 规则扫描；serious/critical violation 直接失败。当前覆盖空 chat 首页、advanced intake、Workers/Remote intake/Issue watches、任务 Chat、真实渲染的 pending approval fixture、全部 detail tabs、dark/light 主题、200% 桌面缩放和 mobile chat，而这些 fixture 路径 lower-impact violation 也保持为 0。
 2. 结构修复遵循语义优先而不是 hack 扫描器：空 session list 在无 option 时退化为普通说明文字，有真实行时才恢复 listbox；topbar 当前视图使用 h1；主题按钮不再让 aria-label 与可见文字冲突；正文/metadata 的 dark/light faint token 满足 AA 对比度，queued/cancelled 不再通过 opacity 降低可读性；链接始终带下划线。
-3. 浏览器兼容采用能力边界而不是 user-agent 黑名单：coder console 需要 streaming fetch/AbortController/TextDecoder/ReadableStream、ResizeObserver、`form.requestSubmit`、CSS `color-mix()` 和 `:has()`。因此 v0 支持矩阵是 Chrome/Edge 111+、Safari 16.2+、Firefox 121+；Electron 45 shell 的 embedded Chromium 天然满足该矩阵。缺少任一能力的浏览器会显示明确 `role=alert` 提示、隐藏 token/业务界面并禁用全部控件，避免半兼容浏览器把点击变成 outcome-unknown 操作。
+3. 浏览器兼容采用能力边界而不是 user-agent 黑名单：coder console 需要 streaming fetch/AbortController/TextDecoder/ReadableStream、ResizeObserver、`form.requestSubmit`、CSS `color-mix()` 和 `:has()`。因此 v0 支持矩阵是 Chrome/Edge 111+、Safari 16.2+、Firefox 121+；Electron 45 shell 的 embedded Chromium 天然满足该矩阵。缺少任一能力的浏览器会显示明确 `role=alert` 提示、隐藏 token/业务界面并禁用全部控件，避免半兼容浏览器把点击变成 outcome-unknown 操作。静态 HTML 还以 `browser-unverified` fail-closed 状态首发并默认显示兼容性提示；只有能力 gate 通过的脚本才能移除该状态，因此 Chrome 79 这类连 modern syntax 都无法解析的浏览器也不会留下看似可用但没有 handler 的 token/composer 表单。
 4. CI 的真实浏览器证据仍是 Chrome + Linux xvfb Electron。Firefox/Safari 是根据上述能力和公开平台支持矩阵声明的 supported target，不是持续实测证据；真实 Firefox/Safari 回归、VoiceOver/NVDA/Orca、触摸设备矩阵仍属于生产缺口，不能把本里程碑说成完整可访问性认证。
 
 ## 生产级发布缺口
