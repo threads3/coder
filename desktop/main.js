@@ -156,6 +156,14 @@ function startService(url) {
   serviceProcess = child;
 }
 
+// The desktop shell owns only the service process it spawned itself. Closing
+// or terminating the shell must not leave a hidden embedded control plane
+// behind, while an independently started service (serviceProcess == null)
+// remains untouched because the desktop app never owned its lifecycle.
+function stopEmbeddedService() {
+  if (serviceProcess && !serviceProcess.killed) serviceProcess.kill();
+}
+
 function installLoopbackAuth(url, token) {
   const serviceOrigin = url.origin;
   session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
@@ -230,6 +238,7 @@ async function boot() {
     minWidth: 1080,
     minHeight: 700,
     title: 'coder',
+    icon: path.join(__dirname, 'icon.png'),
     backgroundColor: '#070b14',
     autoHideMenuBar: true,
     webPreferences: {
@@ -290,8 +299,22 @@ if (!gotLock) {
 
   app.on('before-quit', () => {
     quitting = true;
-    if (serviceProcess && !serviceProcess.killed) serviceProcess.kill();
+    stopEmbeddedService();
   });
+
+  // Desktop integration tests and OS session managers commonly stop Electron
+  // with a signal rather than a graceful window close. Handle those signals as
+  // an application quit so the embedded service follows the same lifecycle as
+  // it does when the user chooses Quit; the exit hook is a final synchronous
+  // fallback when the runtime is already tearing down.
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.on(signal, () => {
+      quitting = true;
+      stopEmbeddedService();
+      app.quit();
+    });
+  }
+  process.on('exit', stopEmbeddedService);
 
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();

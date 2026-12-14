@@ -132,13 +132,25 @@ CODER_BINARY=/path/to/coder npm start
 
 v0 的 npm 依赖只用于桌面壳开发和运行，不进入 Go binary，也不要求 Web console 用户安装 Node。生产安装包签名、自动更新、crash reporting 和 OS 级发布流水线仍是后续缺口。
 
+## Linux 桌面分发 v0
+
+桌面分发采用 electron-builder，但只在明确边界内交付 unsigned beta artifact：
+
+1. `npm run build:service` 在仓库根目录交叉/本机编译 `cmd/coder`，输出到 `desktop/build/coder`（Windows 目标未来为 `coder.exe`）。默认目标跟随宿主平台，也可由 `CODER_PACKAGE_GOOS`/`CODER_PACKAGE_GOARCH` 显式覆盖。打包 binary 使用 `CGO_ENABLED=0`、`-trimpath`、`-buildvcs=false` 和 `-ldflags '-s -w'`：这是为了得到可复制的静态服务可执行文件并减少本地路径/调试元数据，不改变 service 的 durable 语义；常规开发和 CI 仍单独验证 CGO-enabled Go build。
+2. `desktop/electron-builder.yml` 显式列出 shell 文件（`main.js`、`preload.js`、`package.json`、`icon.png`），并把 `build/coder` 作为 `extraResources` 放到安装产物 `resources/coder`。`desktop/main.js` 本来就在开发 fallback 之前优先探测 `process.resourcesPath/coder`，因此 packaged shell 不需要用户另行安装 CLI，也不会把 repo 内的开发 binary 意外当作发布内容。
+3. `npm run dist` 构建 Linux `AppImage` 和 `deb`；`npm run dist:dir` 只构建 unpacked目录用于快速调试。两个入口都显式 `--publish never`，因此 CI/标签构建也不会隐式创建 GitHub Release 或上传 artifact。产物名采用 `coder-desktop-<version>-<arch>.<ext>`。Linux 图标来自可审查的 `icon.svg` 源文件生成的 `icon.png`；窗口运行时和系统桌面 metadata 使用同一图标。项目 Apache-2.0 `LICENSE` 也随可执行文件分发，packaging smoke 会拒绝缺失或空 license 的产物。
+4. `npm run dist:smoke` 不启动图形界面，而是检查 unpacked shell executable、`resources/app.asar`、可执行的 embedded `resources/coder`，并运行 embedded binary 的 `serve --help` 证明它确实能在当前 Linux 平台执行。`desktop/smoke-packaged-launch.js` 进一步在 xvfb 中启动真实 packaged shell，使用隔离 `CODER_HOME` 验证 embedded service ready、operator token/HMAC desktop proof 和 SIGTERM 后 service 不残留；unpacked/dpkg payload 直接给 Electron executable 发信号以验证 shell-owned service 生命周期，AppImage 则按容器 runtime 事实给 launcher process group 发信号。CI 的 desktop package smoke 构建完整 AppImage/deb 后对 unpacked、AppImage（用 `APPIMAGE_EXTRACT_AND_RUN=1` 避免依赖宿主 FUSE）和 dpkg 解包后的 shell 都运行同一 launch smoke；产品交互仍由真实 Chrome/Electron `console_e2e.js` 覆盖，不用打包 smoke 冒充端到端产品验证。
+5. electron-builder 和 Electron 只位于 `devDependencies`：它们不会进入 app.asar 的运行时依赖，也不要求 Web console 用户安装 Node。`tar` 通过 npm override 固定到 8.x，以避免构建机使用已停止修复的 tar 7 提取链；其余 npm audit 中的 glob/minimatch 问题属于构建期传递依赖，当前输入是仓库内受控路径，不能视为生产运行时暴露，但后续升级 electron-builder 时仍应重新审计。
+
+这一层只证明“桌面 shell 和 service binary 能一起安装、启动和接受本地 smoke”。它明确仍不是生产发布闭环：没有代码签名、notarization、自动更新、崩溃上报、遥测 consent、离线安装镜像、Linux 发行版矩阵、macOS/Windows 证书/打包矩阵，也没有发布渠道或升级迁移测试。AppImage/deb 只能作为内部 beta 手工分发 artifact。
+
 ## 验证
 
 - Go 侧继续执行完整验证：gofmt、三平台 vet、staticcheck、race tests、CGO build、`node --check`。
 - operator-message SQL 生命周期必须有离线 ordering/claim/cancel 测试；共享后端 smoke 至少覆盖 SQLite 单元测试以及 PostgreSQL/MySQL 的 sequence allocation、exact-collation lookup、claim CAS、queued cancellation、terminal projection 和 opening-title batch query，避免只在 SQLite 验证占位符/排序规则。
 - service control 集成测试必须覆盖“审批暂停时连续两条聊天输入，恢复后按提交顺序进入 transcript”；这不是 UI 细节，而是 durable chat-first 的核心正确性。
 - 静态 UI 不访问外部字体、图片或脚本，CSP 保持 `default-src 'self'`。
-- Electron shell 的 main/preload 都做 `node --check`；开发依赖不进入 Go binary。
+- Electron shell 的 main/preload/build/smoke 脚本都做 `node --check`；开发依赖不进入 Go binary。CI 还执行完整 Linux AppImage/deb 构建、unpacked packaging smoke，以及 unpacked/AppImage/dpkg 解包三种形态的 xvfb packaged launch smoke，验证 embedded service binary 存在、可执行、能运行 `serve --help`，并能被真实 packaged shell 启动/清理。
 - Markdown parser 有 `node --test` 单元测试；真实浏览器 harness 还必须在页面内证明受信 link 可点、危险 link/HTML 没有变成元素，以及 opening input 在首个 worker run 前可见。
 - CI 运行 `xvfb-run -a node cmd/coder/console_e2e.js --desktop`：同一 harness 覆盖 Web、Electron 共享状态、keyboard/splitter/theme/mobile contracts 和空 shell 视觉基线。本地手动补充审查仍应检查长 transcript、审批、artifact、restore/migration 等 harness 尚未覆盖的高风险界面。
 - 需要真实 UI 验证时，用本地 service 和测试 token 检查 Web 与桌面：连接、任务列表、transcript、审批、artifact、主题切换、导航和响应式布局。任何桌面特有能力都必须同时确认 renderer 读不到 token。

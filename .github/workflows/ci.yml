@@ -21,7 +21,9 @@ jobs:
           node-version: 24
       - uses: actions/cache@v4
         with:
-          path: ~/.cache/electron
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
           key: ${{ runner.os }}-electron-${{ hashFiles('desktop/package-lock.json') }}
       - name: console asset checks
         run: |
@@ -30,6 +32,9 @@ jobs:
           node --check cmd/coder/console_e2e.js
           node --check desktop/main.js
           node --check desktop/preload.js
+          node --check desktop/build-service.js
+          node --check desktop/smoke-dist.js
+          node --check desktop/smoke-packaged-launch.js
           node --test cmd/coder/console_markdown_test.js
       - name: install desktop shell
         run: npm ci --prefix desktop
@@ -45,5 +50,19 @@ jobs:
           go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
           staticcheck ./...
       - run: go test -race -count=1 ./...
+      - name: desktop package smoke
+        run: |
+          npm run --prefix desktop dist
+          node desktop/smoke-dist.js
+          node desktop/smoke-packaged-launch.js
+          appimage=(desktop/dist/*.AppImage)
+          APPIMAGE_EXTRACT_AND_RUN=1 CODER_DESKTOP_SIGNAL_GROUP=1 CODER_DESKTOP_EXECUTABLE="$PWD/${appimage[0]}" node desktop/smoke-packaged-launch.js
+          deb=(desktop/dist/*.deb)
+          rm -rf /tmp/coder-deb-smoke
+          mkdir -p /tmp/coder-deb-smoke
+          dpkg-deb -x "${deb[0]}" /tmp/coder-deb-smoke
+          deb_shell="$(find /tmp/coder-deb-smoke/opt -mindepth 2 -maxdepth 2 -type f -name coder-desktop | head -n 1)"
+          test -n "$deb_shell"
+          CODER_DESKTOP_EXECUTABLE="$deb_shell" node desktop/smoke-packaged-launch.js
       - name: Web and desktop console E2E
         run: xvfb-run -a node cmd/coder/console_e2e.js --desktop
