@@ -114,7 +114,11 @@ function run(command, args, env) {
 const mode = process.argv[2];
 const extraArgs = process.argv.slice(3);
 const baseArgs = {
-  dir: ['--dir', '--publish', 'never'],
+  // Even an unpacked build is a Linux distribution artifact in v0. Without an
+  // explicit platform electron-builder defaults to the host OS, so running
+  // dist:dir on macOS would otherwise pair a macOS shell with the Linux
+  // service compiled above.
+  dir: ['--linux', '--dir', '--publish', 'never'],
   full: ['--linux', 'AppImage', 'deb', '--publish', 'never'],
 }[mode];
 if (!baseArgs) fail('usage: node dist.js <dir|full> [--x64|--arm64] [electron-builder options]');
