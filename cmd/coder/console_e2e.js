@@ -1704,6 +1704,32 @@ async function main() {
     assert.equal(scrolledMobileToast.intersectsSend, false, 'scrolled mobile feedback must not cover Send');
     assert.ok(scrolledMobileToast.reservedPadding >= scrolledMobileToast.composerHeight + scrolledMobileToast.toastHeight + 8, 'mobile chat must reserve enough bottom space to scroll end-of-thread approvals out from behind visible feedback');
     await runAccessibilityScan(cdp, 'mobile task chat');
+
+    // Short desktop windows cannot fit every rail navigation item and utility
+    // action at once. The rail must become a real scroll area so operators can
+    // still reach Refresh/Scan instead of losing them below the viewport.
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 360, deviceScaleFactor: 1, mobile: false });
+    await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+    const shortWindowRail = await cdp.evaluate(`(async () => {
+      const sidebar = document.querySelector('.sidebar');
+      sidebar.scrollTop = sidebar.scrollHeight;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const visible = (selector) => {
+        const rect = document.querySelector(selector).getBoundingClientRect();
+        return rect.height > 0 && rect.top >= 0 && rect.bottom <= innerHeight;
+      };
+      const result = {
+        scrollable: sidebar.scrollHeight > sidebar.clientHeight + 1,
+        scanVisible: visible('#scanButton'),
+        refreshVisible: visible('#refreshButton'),
+      };
+      sidebar.scrollTop = 0;
+      return result;
+    })()`);
+    assert.equal(shortWindowRail.scrollable, true, 'short desktop windows must make the console rail scrollable');
+    assert.equal(shortWindowRail.scanVisible, true, 'Scan remains reachable in a short desktop window');
+    assert.equal(shortWindowRail.refreshVisible, true, 'Refresh remains reachable in a short desktop window');
+
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
     await cdp.evaluate(`(() => {
       if (document.documentElement.dataset.theme !== 'dark') document.querySelector('#themeToggle').click();

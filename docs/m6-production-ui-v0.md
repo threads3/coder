@@ -54,7 +54,7 @@ Electron 桌面端使用更强约束的本地注入：
 v0 采用会话中心的信息架构，而不是控制台优先：
 
 - 最左侧是窄图标导航（Sessions、New task、Workers、Remote intake、Issue watches）；它不与会话列表争夺主视觉宽度。
-- 低频全局操作（disconnect、theme、refresh、scan）作为图标放在左侧 rail 底部；Tasks 首页/会话页不再有单独 operations top bar。辅助运维视图仍保留轻量顶部标题。
+- 低频全局操作（disconnect、theme、refresh、scan）作为图标放在左侧 rail 底部；Tasks 首页/会话页不再有单独 operations top bar。rail 自身在短窗口中可滚动，保证这些操作仍可到达。辅助运维视图仍保留轻量顶部标题。
 - Sessions 列表作为工作队列；右侧主区聚焦当前会话或新会话入口。普通 prompt 会话的显示标题由服务端从 durable opening operator message 的首个有效行确定性裁剪而来，而不是运行时模型摘要；issue 会话仍优先使用 issue 标题，旧任务和未接入 prompt 的任务保留 repository/task-ID fallback。列表行第二行显示 repository/issue/workspace 上下文，长本地路径压缩为有区分度的尾部两段；metadata 只保留执行形态、模型/模式和异常生命周期，健康行不重复 raw task ID、local/remote registered 或 assignment-active 噪声。exact ID 和完整路径仍可通过 tooltip、搜索和 Operations 审查。
 - 空状态不是“请选择任务”的 dead end，而是首页式中央 composer：operator 直接描述 coding task，仓库路径/clone URL 作为底部上下文输入，model/approval/placement 折叠到 Options；提交后仍走同一条 durable intake/API，不使用客户端旁路。
 - 选中任务后是 chat-first workspace：transcript 和底部 composer 是主界面，内容列宽收敛到可读的对话宽度；runs、artifacts、delivery、迁移/恢复等证据与运维能力降级为同级辅助标签页。

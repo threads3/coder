@@ -138,10 +138,14 @@ h3 { color: var(--text-strong); font-size: 12px; font-weight: 620; margin: 16px 
   display: flex;
   flex-direction: column;
   align-items: center;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
   border-right: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
   background: var(--bg);
   padding: 10px 6px;
 }
+.sidebar::-webkit-scrollbar { display: none; }
 .brand {
   display: flex;
   align-items: center;
