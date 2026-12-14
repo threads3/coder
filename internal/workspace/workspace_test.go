@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/threads3/threads3/log"
 )
@@ -367,6 +368,59 @@ func TestUpdateRejectsInvalidMutationWithoutWriting(t *testing.T) {
 	}
 	if got.Thread != "" {
 		t.Fatalf("invalid mutation was written: %+v", got)
+	}
+}
+
+func TestCleanupWaitsForRecordMutation(t *testing.T) {
+	state := t.TempDir()
+	repo := filepath.Join(t.TempDir(), "repo")
+	mustGit(t, t.TempDir(), "init", "-q", repo)
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("sample"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repo, "add", "sample.txt")
+	commit(t, repo)
+	w := Workspace{ID: "task-cleanupupdate", Repository: repo, Path: repo, Base: mustGit(t, repo, "rev-parse", "HEAD"), InPlace: true, ApprovalMode: "ask"}
+	if err := os.MkdirAll(filepath.Join(state, "tasks", w.ID), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+
+	mutationStarted := make(chan struct{})
+	allowMutation := make(chan struct{})
+	updateDone := make(chan error, 1)
+	go func() {
+		_, err := Update(t.Context(), state, w.ID, func(next *Workspace) error {
+			close(mutationStarted)
+			<-allowMutation
+			next.ApprovalMode = "auto"
+			return nil
+		})
+		updateDone <- err
+	}()
+	<-mutationStarted
+
+	cleanupDone := make(chan error, 1)
+	go func() {
+		cleanupDone <- CleanupWithHook(t.Context(), state, w.ID, nil)
+	}()
+	select {
+	case err := <-cleanupDone:
+		close(allowMutation)
+		t.Fatalf("cleanup deleted the record while Update held its mutation critical section: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(allowMutation)
+	if err := <-updateDone; err != nil {
+		t.Fatalf("update blocked by cleanup: %v", err)
+	}
+	if err := <-cleanupDone; err != nil {
+		t.Fatalf("cleanup after update: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(state, "tasks", w.ID, "workspace.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("workspace record after cleanup/update serialization: %v", err)
 	}
 }
 

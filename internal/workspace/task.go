@@ -613,5 +613,25 @@ func CleanupWithHook(ctx context.Context, state, id string, retire func(context.
 	if err != nil {
 		return err
 	}
-	return os.Remove(filepath.Join(task, "workspace.json"))
+	// Record deletion must participate in the same mutex as Update even though
+	// the checkout execution lock has already serialized destructive work. The
+	// two locks protect different invariants: a permission/metadata mutation may
+	// legitimately read the record while cleanup is validating the checkout, but
+	// it must not serialize that pre-cleanup snapshot back into the surviving
+	// task directory after workspace.json has been removed.
+	unlock, err := LockRecord(ctx, state, id)
+	if err != nil {
+		return fmt.Errorf("lock task record before cleanup deletion: %w", err)
+	}
+	locked := true
+	defer func() {
+		if locked {
+			_ = unlock()
+		}
+	}()
+	if err := os.Remove(filepath.Join(task, "workspace.json")); err != nil {
+		return err
+	}
+	locked = false
+	return unlock()
 }
