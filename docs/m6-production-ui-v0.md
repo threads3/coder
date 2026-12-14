@@ -55,11 +55,13 @@ v0 采用会话中心的信息架构，而不是控制台优先：
 
 - 最左侧是窄图标导航（Sessions、New task、Workers、Remote intake、Issue watches）；它不与会话列表争夺主视觉宽度。
 - 顶部只保留连接状态、全局 refresh/scan、主题切换等低频率操作。
-- Sessions 列表作为工作队列；右侧主区聚焦当前会话或新会话入口。
-- 空状态不是“请选择任务”的 dead end，而是首页式中央 composer：operator 直接描述 coding task，仓库路径/clone URL 作为底部上下文输入，model、approval、placement 折叠到 Options；提交后仍走同一条 durable intake/API，不使用客户端旁路。
+- Sessions 列表作为工作队列；右侧主区聚焦当前会话或新会话入口。普通 prompt 会话的显示标题由服务端从 durable opening operator message 的首个有效行确定性裁剪而来，而不是运行时模型摘要；issue 会话仍优先使用 issue 标题，旧任务和未接入 prompt 的任务保留 repository/task-ID fallback。
+- 空状态不是“请选择任务”的 dead end，而是首页式中央 composer：operator 直接描述 coding task，仓库路径/clone URL 作为底部上下文输入，model/approval/placement 折叠到 Options；提交后仍走同一条 durable intake/API，不使用客户端旁路。
 - 选中任务后是 chat-first workspace：transcript 和底部 composer 是主界面，内容列宽收敛到可读的对话宽度；runs、artifacts、delivery、迁移/恢复等证据与运维能力降级为同级辅助标签页。
+- 有 `queued/running` run 时，composer 上方直接显示运行状态和 Stop。该 Stop 只是同一个 x/serve durable cancellation API 的近场入口，不引入第二种客户端取消语义；详细 run 列表仍保留在 Runs 标签页。
 - 用户消息右对齐成紧凑气泡，coder/tool 输出保持左对齐；成功 tool result 默认折叠成摘要，错误自动展开，避免 raw output 淹没对话。
 - Pending decisions 固定在 composer 上方，因为审批/继续/reconcile 是对话中的行动节点；operator 不需要离开聊天上下文去另一个表单回答。
+- patch/evidence 生成后在 Chat 中显示紧凑 artifact nudge。非 issue 任务跳到 Artifacts；可发布 issue 任务仍跳到 Delivery。nudge 不复制 artifact 字节进 transcript，也不绕过 exact-byte/digest review。
 - 全局错误/成功反馈使用非阻塞 toast，并避开桌面和移动 composer 的主操作区域。
 - 表格行、按钮、输入框保留焦点态；危险操作有明确颜色但不能只依赖颜色。
 
@@ -133,7 +135,7 @@ v0 的 npm 依赖只用于桌面壳开发和运行，不进入 Go binary，也�
 ## 验证
 
 - Go 侧继续执行完整验证：gofmt、三平台 vet、staticcheck、race tests、CGO build、`node --check`。
-- operator-message SQL 生命周期必须有离线 ordering/claim/cancel 测试；共享后端 smoke 至少覆盖 SQLite 单元测试以及 PostgreSQL/MySQL 的 sequence allocation、exact-collation lookup、claim CAS、queued cancellation 和 terminal projection，避免只在 SQLite 验证占位符/排序规则。
+- operator-message SQL 生命周期必须有离线 ordering/claim/cancel 测试；共享后端 smoke 至少覆盖 SQLite 单元测试以及 PostgreSQL/MySQL 的 sequence allocation、exact-collation lookup、claim CAS、queued cancellation、terminal projection 和 opening-title batch query，避免只在 SQLite 验证占位符/排序规则。
 - service control 集成测试必须覆盖“审批暂停时连续两条聊天输入，恢复后按提交顺序进入 transcript”；这不是 UI 细节，而是 durable chat-first 的核心正确性。
 - 静态 UI 不访问外部字体、图片或脚本，CSP 保持 `default-src 'self'`。
 - Electron shell 的 main/preload 都做 `node --check`；开发依赖不进入 Go binary。

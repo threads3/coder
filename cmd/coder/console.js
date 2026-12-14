@@ -172,9 +172,35 @@ function statusBadge(status) {
   return el('span', 'status-pill ' + normalized, status || 'unknown');
 }
 
+// Session titles are intentionally a deterministic display prefix, not a
+// second model-generated summary that could drift from the durable first user
+// input. The server normally supplies a bounded opening_title for list rows;
+// this local fallback covers the detail response, where the exact operator
+// message lifecycle is already loaded for chat rendering.
+function compactOpeningTitle(prompt) {
+  const lines = String(prompt || '').replace(/\r\n/g, '\n').split('\n');
+  for (let line of lines) {
+    line = line.trim().replace(/^[#>\s]+/, '').replace(/^[-*+]\s+/, '').trim();
+    if (!line || /^[-*+]$/.test(line)) continue;
+    const chars = Array.from(line);
+    return chars.length <= 72 ? line : chars.slice(0, 71).join('') + '…';
+  }
+  return '';
+}
+
+function openingTitleFromMessages(messages) {
+  for (const message of messages || []) {
+    const title = compactOpeningTitle(message && message.operator_prompt);
+    if (title) return title;
+  }
+  return '';
+}
+
 function taskLabel(task) {
   if (task.issue_number) return '#' + task.issue_number + ' ' + (task.issue_title || '');
   if (task.issue_title) return task.issue_title;
+  const openingTitle = task.opening_title || openingTitleFromMessages(task.operator_messages);
+  if (openingTitle) return openingTitle;
   const repository = String(task.repository || '').replace(/[\/]+$/, '');
   const name = repository ? repository.split(/[\/]/).pop() : '';
   return name ? name + ' · ' + task.task_id.replace(/^task-/, '').slice(0, 8) : task.task_id;
@@ -557,7 +583,10 @@ function renderTasks(warnings) {
   const filter = state.taskFilter.trim().toLowerCase();
   const visibleTasks = !filter ? state.tasks : state.tasks.filter((task) => {
     const thread = state.statuses.get(task.task_id) || {};
-    return [task.task_id, taskLabel(task), task.model, task.approval_mode, thread.status, task.remote ? 'remote' : 'local']
+    // A readable opening title can replace the repository-derived fallback in
+    // the visible label, but it must not narrow the search index: operators
+    // still expect a session to appear when they type its repository name.
+    return [task.task_id, taskLabel(task), task.repository, task.model, task.approval_mode, thread.status, task.remote ? 'remote' : 'local']
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
@@ -1091,6 +1120,13 @@ async function refreshDetail(showErrors) {
     // reappear under the new selection and point transcript polling at the
     // wrong durable thread.
     if (state.selected !== taskID || refreshSeq !== state.detailRefreshSeq) return;
+    // The list endpoint carries the authoritative bounded opening-title
+    // projection. Detail responses intentionally carry only the newest bounded
+    // operator-message window, so after a long conversation that window may no
+    // longer include the first input; preserve the list projection instead of
+    // letting the title regress to a raw task ID.
+    const listedTask = state.tasks.find((task) => task.task_id === detail.task_id);
+    if (listedTask && listedTask.opening_title && !detail.opening_title) detail.opening_title = listedTask.opening_title;
     state.selectedDetail = detail;
     // Workspace metadata can move the task to a fork before the entries
     // request below finishes. Close the old thread's stream at this metadata
@@ -1883,22 +1919,44 @@ function updatePublishControls() {
 
 function renderChatDeliveryNudge(detail) {
   const nudge = $('chatDeliveryNudge');
-  if (!detail || detail.remote || detail.in_place || !detail.issue_url) {
+  const button = $('openDeliveryButton');
+  if (!detail) {
     nudge.classList.add('hidden');
     return;
   }
+  const artifacts = detail.artifacts || {};
+  const patchAvailable = !!(artifacts.patch && artifacts.patch.available);
+  const evidenceAvailable = !!(artifacts.evidence && artifacts.evidence.available);
   const publicationEntry = state.publications.get(detail.task_id) || {};
   const publication = publicationEntry.data || {};
   const published = !!(publication.published_url || detail.published_url);
-  const patchAvailable = !!(detail.artifacts && detail.artifacts.patch && detail.artifacts.patch.available);
-  if (!published && !patchAvailable) {
-    nudge.classList.add('hidden');
+  const canDeliver = !detail.remote && !detail.in_place && !!detail.issue_url;
+  if (canDeliver && (published || patchAvailable)) {
+    nudge.classList.remove('hidden');
+    button.dataset.targetTab = 'delivery';
+    $('chatDeliveryTitle').textContent = published ? 'Pull request published' : 'Patch ready for review';
+    $('chatDeliveryCopy').textContent = published ? 'Inspect head, checks, reviews, or publish a reviewed update.' : 'Review the exact patch and evidence before publishing to GitHub.';
+    button.textContent = published ? 'Open Delivery' : 'Review and publish';
     return;
   }
-  nudge.classList.remove('hidden');
-  $('chatDeliveryTitle').textContent = published ? 'Pull request published' : 'Patch ready for review';
-  $('chatDeliveryCopy').textContent = published ? 'Inspect head, checks, reviews, or publish a reviewed update.' : 'Review the exact patch and evidence before publishing to GitHub.';
-  $('openDeliveryButton').textContent = published ? 'Open Delivery' : 'Review and publish';
+  if (patchAvailable || evidenceAvailable) {
+    // Artifacts are products of the conversation and therefore deserve a
+    // compact chat-level presence for every task, not only GitHub delivery.
+    // This nudge intentionally links to the artifact viewer instead of copying
+    // patch/evidence bytes into the transcript: digest binding and exact-byte
+    // review remain centralized in the Artifacts/Delivery controls.
+    nudge.classList.remove('hidden');
+    button.dataset.targetTab = 'artifacts';
+    $('chatDeliveryTitle').textContent = 'Artifacts ready';
+    const parts = [];
+    if (patchAvailable) parts.push(artifacts.patch.empty ? 'empty patch' : 'patch');
+    if (evidenceAvailable) parts.push('evidence');
+    $('chatDeliveryCopy').textContent = 'Review ' + parts.join(' and ') + ' generated at the latest execution boundary.';
+    button.textContent = 'Open artifacts';
+    return;
+  }
+  nudge.classList.add('hidden');
+  delete button.dataset.targetTab;
 }
 
 function renderPublication(detail) {
@@ -2555,7 +2613,40 @@ function runCancelKey(threadID, runID) {
   return threadID + '\n' + runID;
 }
 
+function renderChatRunStatus(runsState) {
+  const strip = $('chatRunStatus');
+  const detail = state.selectedDetail || {};
+  const activeItems = (runsState.items || []).filter(cancelableRun);
+  // The runs API does not promise workflow chronology. When several durable
+  // rows are cancellable, prefer the one actually executing over queued retry
+  // context so the near-composer shortcut labels the work the operator is most
+  // likely watching; the complete set remains visible in the Runs tab.
+  const active = activeItems.find((run) => run.status === 'running') || activeItems[0];
+  if (!detail.task_id || !active) {
+    strip.classList.add('hidden');
+    return;
+  }
+  strip.classList.remove('hidden');
+  const status = String(active.status || 'unknown');
+  const normalized = status.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  const badge = $('chatRunStatusBadge');
+  badge.className = 'status-pill ' + normalized;
+  badge.textContent = status;
+  const activeCount = activeItems.length;
+  $('chatRunStatusTitle').textContent = active.status === 'running' ? 'coder is working' : 'coder run queued';
+  $('chatRunStatusCopy').textContent = (active.id || 'missing run id') + (activeCount > 1 ? ' · ' + activeCount + ' active runs' : '') + ' · cancellation stops at durable execution boundaries';
+  const button = $('chatCancelRunButton');
+  const canceling = state.cancelingRuns.has(runCancelKey(detail.thread_id || '', active.id || ''));
+  button.disabled = !detail.thread_id || canceling;
+  button.textContent = canceling ? 'Stopping…' : 'Stop';
+  // This is intentionally the same x/serve cancellation path as the detailed
+  // Runs tab. The chat surface is a shortcut to that authority, not a second
+  // client-side queue mutation mechanism with weaker recovery semantics.
+  button.onclick = () => cancelRun(detail.thread_id || '', active.id || '');
+}
+
 function renderRuns(runsState) {
+  renderChatRunStatus(runsState);
   const box = $('runList');
   box.textContent = '';
   const detail = state.selectedDetail || {};
@@ -3554,7 +3645,7 @@ function install() {
   $('reviewEvidenceButton').addEventListener('click', () => reviewArtifactForPublish('evidence.json'));
   $('publishButton').addEventListener('click', publishSelectedTask);
   $('refreshPublicationStatusButton').addEventListener('click', refreshSelectedPublicationStatus);
-  $('openDeliveryButton').addEventListener('click', () => setDetailTab('delivery'));
+  $('openDeliveryButton').addEventListener('click', () => setDetailTab($('openDeliveryButton').dataset.targetTab || 'delivery'));
   $('assignmentMigrateButton').addEventListener('click', () => mutateAssignment('migrate'));
   $('assignmentReinstateButton').addEventListener('click', () => mutateAssignment('reinstate'));
   $('assignmentRevokeButton').addEventListener('click', () => mutateAssignment('revoke'));

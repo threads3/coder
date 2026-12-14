@@ -568,6 +568,7 @@ async function main() {
     await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.task-row')].length`), 'task row', 5000);
     const tasksAfterIntake = await apiRequest(baseURL, token, '/coder/v1/tasks');
     assert.equal((tasksAfterIntake.tasks || []).length, 1, 'quick intake creates exactly one task');
+    assert.equal(tasksAfterIntake.tasks[0].opening_title, 'Initial goal', 'task list derives a compact title from the durable opening prompt');
     const intake = { task_id: tasksAfterIntake.tasks[0].task_id };
     assert.ok(intake.task_id, 'quick intake returns a selectable task');
     await waitFor(async () => await cdp.evaluate(`!document.querySelector('#detailContent').classList.contains('hidden') && !!document.querySelector('#revisionPrompt')`), 'task detail');
@@ -577,7 +578,44 @@ async function main() {
       status: document.querySelector('.task-row .status-pill')?.textContent.trim() || '',
     }))()`);
     assert.deepEqual(openingState, { missingError: false, status: 'queued' });
-    log('task detail and opening prompt visible');
+    assert.equal(await cdp.evaluate(`document.querySelector('.task-row .task-row-title')?.textContent || ''`), 'Initial goal');
+    assert.equal(await cdp.evaluate(`document.querySelector('#detailTitle')?.textContent || ''`), 'Initial goal');
+    log('task detail, readable session title, and opening prompt visible');
+
+    const repositoryFilter = await cdp.evaluate(`(() => {
+      const input = document.querySelector('#taskFilter');
+      input.value = ${JSON.stringify(path.basename(fixtureRepo))};
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const repositoryMatch = [...document.querySelectorAll('.task-row .task-row-title')].map((node) => node.textContent);
+      input.value = 'definitely-not-a-session-match';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const unmatchedCount = document.querySelectorAll('.task-row').length;
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return { repositoryMatch, unmatchedCount, restoredCount: document.querySelectorAll('.task-row').length };
+    })()`);
+    assert.deepEqual(repositoryFilter, {
+      repositoryMatch: ['Initial goal'],
+      unmatchedCount: 0,
+      restoredCount: 1,
+    }, 'session filter must still search repository when the visible title comes from the opening prompt');
+
+    const chatRunStrip = await cdp.evaluate(`(() => {
+      renderChatRunStatus({ items: [{ id: 'run-chat-fixture', status: 'running' }] });
+      const result = {
+        visible: !document.querySelector('#chatRunStatus').classList.contains('hidden'),
+        title: document.querySelector('#chatRunStatusTitle')?.textContent || '',
+        copy: document.querySelector('#chatRunStatusCopy')?.textContent || '',
+        stopEnabled: !document.querySelector('#chatCancelRunButton')?.disabled,
+      };
+      renderChatRunStatus(state.runs.get(state.selected) || { items: [] });
+      return result;
+    })()`);
+    assert.equal(chatRunStrip.visible, true);
+    assert.equal(chatRunStrip.title, 'coder is working');
+    assert.ok(chatRunStrip.copy.includes('run-chat-fixture'));
+    assert.equal(chatRunStrip.stopEnabled, true);
+    log('chat run status and durable stop shortcut render near composer');
 
     // A selected session must still offer a first-class route back to the
     // central new-conversation composer; otherwise the product degenerates
@@ -754,6 +792,58 @@ async function main() {
       }
     })()`);
     assert.deepEqual(automaticReloadReview, { digest: '', rendered: true });
+
+    const artifactNudge = await cdp.evaluate(`(() => {
+      const detail = state.selectedDetail;
+      const saved = {
+        artifacts: detail.artifacts,
+        issue_url: detail.issue_url,
+        remote: detail.remote,
+        in_place: detail.in_place,
+      };
+      try {
+        detail.artifacts = {
+          patch: { available: true, empty: false, files: 1, size_bytes: 20, excluded_files: 0 },
+          evidence: { available: true, attempted_commands: 1, successful_commands: 1, pending_commands: 0, false_claims: 0 },
+        };
+        detail.issue_url = '';
+        detail.remote = false;
+        detail.in_place = false;
+        renderPublication(detail);
+        const artifactsResult = {
+          visible: !document.querySelector('#chatDeliveryNudge').classList.contains('hidden'),
+          title: document.querySelector('#chatDeliveryTitle')?.textContent || '',
+          target: document.querySelector('#openDeliveryButton')?.dataset.targetTab || '',
+          button: document.querySelector('#openDeliveryButton')?.textContent || '',
+        };
+        detail.issue_url = 'https://github.com/owner/repo/issues/1';
+        renderPublication(detail);
+        const deliveryResult = {
+          title: document.querySelector('#chatDeliveryTitle')?.textContent || '',
+          target: document.querySelector('#openDeliveryButton')?.dataset.targetTab || '',
+          button: document.querySelector('#openDeliveryButton')?.textContent || '',
+        };
+        return { artifactsResult, deliveryResult };
+      } finally {
+        detail.artifacts = saved.artifacts;
+        detail.issue_url = saved.issue_url;
+        detail.remote = saved.remote;
+        detail.in_place = saved.in_place;
+        renderPublication(detail);
+      }
+    })()`);
+    assert.deepEqual(artifactNudge.artifactsResult, {
+      visible: true,
+      title: 'Artifacts ready',
+      target: 'artifacts',
+      button: 'Open artifacts',
+    });
+    assert.deepEqual(artifactNudge.deliveryResult, {
+      title: 'Patch ready for review',
+      target: 'delivery',
+      button: 'Review and publish',
+    });
+    log('artifact evidence appears as a chat-level product without weakening delivery controls');
     log('delivery publication controls render fail-closed without an issue task');
     const deliveryShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-delivery.png'), Buffer.from(deliveryShot.data, 'base64'));
@@ -882,7 +972,7 @@ async function main() {
         }))()`);
         assert.equal(desktopState.bridge, true);
         assert.equal(desktopState.storedToken, null, 'desktop renderer must not persist the operator token');
-        assert.ok(desktopState.taskText.includes('repo · '), 'desktop sees the shared task');
+        assert.ok(desktopState.taskText.includes('Initial goal'), 'desktop sees the shared task title');
         assert.equal(desktopState.hasMarkdown, true, 'desktop sees the same durable queued markdown message');
         assert.equal(desktopState.transcriptError, false, 'queue-first missing thread log must not render as a transcript failure');
         await desktopCDP.evaluate(`document.querySelector('a.markdown-link[href="https://example.com/docs"]')?.click()`);
