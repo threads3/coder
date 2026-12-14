@@ -321,6 +321,19 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if len(messageRows) != 2 || messageRows[0].ID != firstMessage.ID || messageRows[1].ID != secondMessage.ID {
 				t.Fatalf("network operator message order %+v", messageRows)
 			}
+			openingRows, err := store.messages.OpeningOperatorPrompts(ctx, []string{messageTask})
+			if err != nil {
+				t.Fatal(err)
+			}
+			seenOpening := false
+			for _, row := range openingRows {
+				if row.Task == messageTask {
+					seenOpening = row.OperatorPrompt == "first"
+				}
+			}
+			if !seenOpening {
+				t.Fatalf("network opening operator prompts %+v", openingRows)
+			}
 			admittable, err := store.messages.AdmittableOperatorMessages(ctx, 20)
 			if err != nil {
 				t.Fatal(err)

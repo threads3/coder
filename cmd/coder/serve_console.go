@@ -46,6 +46,7 @@ type serviceTaskSummary struct {
 	IssueRepository  string   `json:"issue_repository,omitempty"`
 	IssueNumber      int      `json:"issue_number,omitempty"`
 	IssueTitle       string   `json:"issue_title,omitempty"`
+	OpeningTitle     string   `json:"opening_title,omitempty"`
 	PublishedURL     string   `json:"published_url,omitempty"`
 	Checkpoint       string   `json:"checkpoint_id,omitempty"`
 	Registered       bool     `json:"registered"`
@@ -229,6 +230,42 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(raw)
+}
+
+// serviceOpeningTitle reduces the already bounded SQL opening-input prefix to
+// a compact human-readable session title. It is display-only derived data: the
+// durable operator message remains the authority, and this helper deliberately
+// does not try to summarize semantics with a model. Markdown/list punctuation
+// is removed because operators commonly paste structured prompts whose first
+// meaningful line would otherwise start with decorative characters.
+func serviceOpeningTitle(prompt string) string {
+	const maxRunes = 72
+	line := ""
+	for _, candidate := range strings.Split(strings.ReplaceAll(prompt, "\r\n", "\n"), "\n") {
+		candidate = strings.TrimSpace(candidate)
+		candidate = strings.TrimLeft(candidate, "#> ")
+		candidate = strings.TrimSpace(candidate)
+		if len(candidate) > 1 && strings.ContainsRune("-*+", rune(candidate[0])) && candidate[1] == ' ' {
+			candidate = strings.TrimSpace(candidate[2:])
+		}
+		// A markdown bullet marker left by an otherwise blank line is decoration,
+		// not a session title; keep scanning for the first content-bearing line.
+		if candidate == "-" || candidate == "*" || candidate == "+" {
+			continue
+		}
+		if candidate != "" {
+			line = candidate
+			break
+		}
+	}
+	if line == "" {
+		return ""
+	}
+	runes := []rune(line)
+	if len(runes) <= maxRunes {
+		return line
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }
 
 func summarizeServiceTask(w workspace.Workspace, registered bool) serviceTaskSummary {
@@ -460,6 +497,26 @@ func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
 		}
 		shown[assignment.Agent] = true
 		out.Tasks = append(out.Tasks, summarizeServiceAssignmentTask(assignment))
+	}
+	// Session titles are derived in one bounded SQL read after the inventory is
+	// assembled. A title failure must not hide the authoritative task list: it
+	// is cosmetic metadata, and the console still has repository/task-ID
+	// fallbacks for rows created before durable chat admission existed.
+	visibleTaskIDs := make([]string, 0, len(out.Tasks))
+	for _, task := range out.Tasks {
+		visibleTaskIDs = append(visibleTaskIDs, task.TaskID)
+	}
+	openingPrompts, err := c.service.OpeningOperatorPrompts(r.Context(), visibleTaskIDs)
+	if err != nil {
+		out.Warnings = append(out.Warnings, "session titles unavailable: "+err.Error())
+	} else {
+		openingTitles := make(map[string]string, len(openingPrompts))
+		for _, opening := range openingPrompts {
+			openingTitles[opening.Task] = serviceOpeningTitle(opening.OperatorPrompt)
+		}
+		for i := range out.Tasks {
+			out.Tasks[i].OpeningTitle = openingTitles[out.Tasks[i].TaskID]
+		}
 	}
 	writeServiceJSON(w, http.StatusOK, out)
 }

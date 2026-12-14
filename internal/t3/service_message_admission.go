@@ -57,6 +57,17 @@ func (s *Service) OperatorMessagesForTask(ctx context.Context, task string) ([]S
 	return s.store.messages.OperatorMessagesForTask(ctx, task, 200)
 }
 
+// OpeningOperatorPrompts exposes only bounded opening-input prefixes for
+// list-level session titles. Keeping this separate from the detail read is
+// deliberate: list refreshes must stay proportional to the number of sessions,
+// not to the total size of every opening prompt in retained history.
+func (s *Service) OpeningOperatorPrompts(ctx context.Context, tasks []string) ([]ServiceOperatorOpeningPrompt, error) {
+	if s == nil || s.store == nil || s.store.messages == nil {
+		return nil, errors.New("service operator message store is unavailable")
+	}
+	return s.store.messages.OpeningOperatorPrompts(ctx, tasks)
+}
+
 // CancelOperatorMessage recalls one queued operator input for a task. The
 // operation is idempotent for an already-cancelled row because browser retries
 // after an uncertain HTTP result must not create a false conflict. Rows in

@@ -711,6 +711,23 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 		created.BudgetMaxTurns != 7 || created.BudgetMaxCostUSD != 0.25 || len(created.FallbackModels) != 1 || created.FallbackModels[0] != "openai:fallback-fixture" || !created.SandboxNetwork {
 		t.Fatalf("created workspace record %+v", created)
 	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks", "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("opening intake task list %d: %s", code, body)
+	}
+	var openingTasks serviceTasksResponse
+	if err := json.Unmarshal(body, &openingTasks); err != nil {
+		t.Fatal(err)
+	}
+	seenOpeningTitle := false
+	for _, item := range openingTasks.Tasks {
+		if item.TaskID == intake.TaskID {
+			seenOpeningTitle = item.OpeningTitle == "inspect sample.txt"
+		}
+	}
+	if !seenOpeningTitle {
+		t.Fatalf("opening intake title missing from task list %+v", openingTasks.Tasks)
+	}
 
 	oldFetch := fetchGitHubIssue
 	fetchGitHubIssue = func(context.Context, string) (codergithub.Issue, error) {
@@ -2884,5 +2901,29 @@ func TestServiceControlPlacementDecommissionAPI(t *testing.T) {
 	}
 	if code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/task-missing/migration/retry", "control-token", nil); code != http.StatusNotFound {
 		t.Fatalf("missing migration retry %d: %s", code, body)
+	}
+}
+
+func TestServiceOpeningTitle(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		prompt string
+		want   string
+	}{
+		{name: "markdown heading", prompt: "## Initial goal\nDetails follow", want: "Initial goal"},
+		{name: "blockquote bullet", prompt: "\n> - refactor the parser\nmore", want: "refactor the parser"},
+		{name: "star bullet", prompt: "* persist the session title", want: "persist the session title"},
+		{name: "plain first line", prompt: "fix the crash\nsecond line", want: "fix the crash"},
+		{name: "empty", prompt: "\n#> - \n", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := serviceOpeningTitle(tc.prompt); got != tc.want {
+				t.Fatalf("serviceOpeningTitle()=%q want %q", got, tc.want)
+			}
+		})
+	}
+	truncated := serviceOpeningTitle(strings.Repeat("界", 80))
+	if got, want := len([]rune(truncated)), 72; got != want || !strings.HasSuffix(truncated, "…") {
+		t.Fatalf("truncated title runes=%d suffix=%q", got, truncated)
 	}
 }

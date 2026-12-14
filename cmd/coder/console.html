@@ -150,6 +150,14 @@
                     </div>
                     <div id="pendingList"></div>
                   </div>
+                  <div id="chatRunStatus" class="chat-run-status hidden" aria-live="polite">
+                    <span id="chatRunStatusBadge" class="status-pill running">running</span>
+                    <div class="chat-run-copy">
+                      <strong id="chatRunStatusTitle">Run in progress</strong>
+                      <span id="chatRunStatusCopy" class="muted small">coder is working; cancellation stops at durable execution boundaries.</span>
+                    </div>
+                    <button id="chatCancelRunButton" type="button" class="danger">Stop</button>
+                  </div>
                   <div id="chatDeliveryNudge" class="chat-delivery-nudge hidden">
                     <div class="chat-delivery-copy">
                       <strong id="chatDeliveryTitle">Patch ready for review</strong>

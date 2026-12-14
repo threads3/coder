@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -393,6 +394,99 @@ func (s *ServiceOperatorMessageStore) OperatorMessagesForTask(ctx context.Contex
 	}
 	for left, right := 0, len(out)-1; left < right; left, right = left+1, right-1 {
 		out[left], out[right] = out[right], out[left]
+	}
+	return out, nil
+}
+
+// ServiceOperatorOpeningPrompt is the small display prefix of the first
+// durable operator input for one task. It exists so task-list projections can
+// build readable session titles without scanning every full chat prompt into
+// memory; the full operator message lifecycle remains available through the
+// per-task detail read.
+type ServiceOperatorOpeningPrompt struct {
+	Task           string
+	OperatorPrompt string
+}
+
+// OpeningOperatorPrompts returns one bounded opening-input prefix per
+// requested task in deterministic task order. The nested MIN scan is filtered
+// to the same bounded task-ID chunks in both outer and inner predicates, so a
+// control plane with a small visible inventory does not scan every retained
+// chat row forever. Chunking also keeps SQLite/PostgreSQL/MySQL placeholder
+// counts far below their backend-specific limits. The composite
+// (scope,task_id,message_seq) index serves the grouped lookup, and substr is
+// limited to 512 characters in SQL so a large first prompt cannot make a cheap
+// list read proportional to total prompt bytes. Supported SQLite, PostgreSQL,
+// and MySQL text semantics count substr input in characters for valid UTF-8;
+// the stored operator prompt is validated as UTF-8 before insertion.
+func (s *ServiceOperatorMessageStore) OpeningOperatorPrompts(ctx context.Context, tasks []string) ([]ServiceOperatorOpeningPrompt, error) {
+	unique := make(map[string]bool, len(tasks))
+	ordered := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		if err := validateServiceMigrationKey("task", task); err != nil {
+			return nil, err
+		}
+		if unique[task] {
+			continue
+		}
+		unique[task] = true
+		ordered = append(ordered, task)
+	}
+	sort.Strings(ordered)
+	if len(ordered) == 0 {
+		return []ServiceOperatorOpeningPrompt{}, nil
+	}
+	const chunkSize = 200
+	out := []ServiceOperatorOpeningPrompt{}
+	for start := 0; start < len(ordered); start += chunkSize {
+		end := min(start+chunkSize, len(ordered))
+		chunk := ordered[start:end]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		// task_id inherits the operator-message table's utf8mb4 binary collation
+		// on MySQL, so IN is exact there just as it is under SQLite/PostgreSQL
+		// text semantics. Scope still uses the shared exact-equality helper
+		// because it is the security boundary for every row in the table.
+		predicate := s.store.eq("scope") + ` AND task_id IN (` + placeholders + `)`
+		query := `SELECT task_id,substr(operator_prompt,1,512) FROM coder_service_operator_messages WHERE ` + predicate +
+			` AND message_seq IN (SELECT MIN(message_seq) FROM coder_service_operator_messages WHERE ` + predicate + ` GROUP BY task_id) ORDER BY task_id`
+		chunkArgs := make([]any, 0, len(chunk))
+		for _, task := range chunk {
+			chunkArgs = append(chunkArgs, task)
+		}
+		scopeArgs := s.store.eqArgs(s.store.scope)
+		scopeAndTasks := make([]any, 0, len(scopeArgs)+len(chunkArgs))
+		scopeAndTasks = append(scopeAndTasks, scopeArgs...)
+		scopeAndTasks = append(scopeAndTasks, chunkArgs...)
+		args := make([]any, 0, len(scopeAndTasks)*2)
+		args = append(args, scopeAndTasks...)
+		args = append(args, scopeAndTasks...)
+		rows, err := s.store.db.QueryContext(ctx, s.store.query(query), args...)
+		if err != nil {
+			return nil, fmt.Errorf("list opening service operator prompts: %w", err)
+		}
+		for rows.Next() {
+			var opening ServiceOperatorOpeningPrompt
+			if err := rows.Scan(&opening.Task, &opening.OperatorPrompt); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if err := validateServiceMigrationKey("task", opening.Task); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if opening.OperatorPrompt == "" || !utf8.ValidString(opening.OperatorPrompt) {
+				_ = rows.Close()
+				return nil, errors.New("stored service opening operator prompt is corrupt")
+			}
+			out = append(out, opening)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }

@@ -3,6 +3,8 @@ package t3
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -40,6 +42,13 @@ func TestServiceOperatorMessageStoreOrderingAndClaims(t *testing.T) {
 	}
 	if len(listed) != 2 || listed[0].ID != first.ID || listed[1].ID != second.ID || listed[0].OperatorPrompt != "first" {
 		t.Fatalf("task messages out of order: %+v", listed)
+	}
+	openings, err := messages.OpeningOperatorPrompts(ctx, []string{"task-b", "task-a", "task-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(openings) != 2 || openings[0].Task != "task-a" || openings[0].OperatorPrompt != "first" || openings[1].Task != "task-b" || openings[1].OperatorPrompt != "other" {
+		t.Fatalf("opening prompts %+v", openings)
 	}
 
 	earlier, err := messages.HasEarlierPendingOperatorMessage(ctx, second)
@@ -260,5 +269,57 @@ func TestServiceCancelOperatorMessageIdempotentAndStateAware(t *testing.T) {
 	}
 	if _, err := service.CancelOperatorMessage(ctx, "task-cancel-service", retried.ID); !errors.Is(err, ErrServiceOperatorMessageNotCancelable) {
 		t.Fatalf("requeued cancellation err=%v", err)
+	}
+}
+
+func TestServiceOpeningOperatorPromptsAreBounded(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	longPrompt := strings.Repeat("界面", 300)
+	if _, err := store.messages.CreateOperatorMessage(ctx, "task-long", "local/operator/task-long", "wrapped", longPrompt); err != nil {
+		t.Fatal(err)
+	}
+	openings, err := store.messages.OpeningOperatorPrompts(ctx, []string{"task-long"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(openings) != 1 {
+		t.Fatalf("opening prompts %+v", openings)
+	}
+	if got := len([]rune(openings[0].OperatorPrompt)); got != 512 {
+		t.Fatalf("opening prompt runes=%d want 512", got)
+	}
+}
+
+func TestServiceOpeningOperatorPromptsChunkLargeInventories(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	tasks := make([]string, 0, 201)
+	for i := 0; i < 201; i++ {
+		task := fmt.Sprintf("task-chunk-%03d", i)
+		tasks = append(tasks, task)
+		if _, err := store.messages.CreateOperatorMessage(ctx, task, "local/operator/"+task, "wrapped", "opening "+task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	openings, err := store.messages.OpeningOperatorPrompts(ctx, tasks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(openings) != len(tasks) || openings[0].Task != tasks[0] || openings[len(openings)-1].Task != tasks[len(tasks)-1] {
+		t.Fatalf("chunked opening prompts len=%d first=%+v last=%+v", len(openings), openings[0], openings[len(openings)-1])
+	}
+	for i, opening := range openings {
+		if opening.OperatorPrompt != "opening "+tasks[i] {
+			t.Fatalf("chunked opening prompt %d %+v", i, opening)
+		}
 	}
 }

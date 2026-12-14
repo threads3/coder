@@ -678,7 +678,7 @@ td button { margin: 0 3px 3px 0; }
   margin-bottom: 7px;
 }
 .decision-heading p { max-width: 70%; text-align: right; }
-.chat-delivery-nudge {
+.chat-delivery-nudge, .chat-run-status {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
@@ -688,14 +688,19 @@ td button { margin: 0 3px 3px 0; }
   border-top: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
   background: color-mix(in srgb, var(--accent-soft) 58%, var(--panel));
 }
-.chat-delivery-copy {
+.chat-run-status {
+  border-top-color: color-mix(in srgb, var(--warning, #d79b32) 34%, var(--border));
+  background: color-mix(in srgb, var(--panel) 76%, var(--accent-soft));
+}
+.chat-delivery-copy, .chat-run-copy {
   display: grid;
   gap: 2px;
   min-width: 0;
+  flex: 1;
 }
-.chat-delivery-copy strong { color: var(--text-strong); font-size: 12px; }
-.chat-delivery-copy span { overflow-wrap: anywhere; }
-.chat-delivery-nudge button { flex: 0 0 auto; }
+.chat-delivery-copy strong, .chat-run-copy strong { color: var(--text-strong); font-size: 12px; }
+.chat-delivery-copy span, .chat-run-copy span { overflow-wrap: anywhere; }
+.chat-delivery-nudge button, .chat-run-status button { flex: 0 0 auto; }
 .chat-composer {
   flex: 0 0 auto;
   display: grid;
