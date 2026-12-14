@@ -1124,7 +1124,7 @@ async function main() {
     });
     log('markdown, tool rendering, and XSS boundaries validated');
 
-    const activityGrouping = await cdp.evaluate(`(() => {
+    const activityGrouping = await cdp.evaluate(`(async () => {
       const previousRecord = state.transcripts.get(state.selected);
       const use = (id, command) => ({ type: 'tool_use', tool_call_id: id, tool_name: 'bash', input: { command } });
       const result = (id, text, isError) => ({ type: 'tool_result', tool_call_id: id, is_error: !!isError, content: [{ type: 'text', text }] });
@@ -1165,6 +1165,22 @@ async function main() {
         { type: 'text', text: 'intermediate assistant text' },
         use('call-j', 'after text'), result('call-j', 'after output', false),
       ]);
+      const liveUseE = use('call-live-e', 'live first command');
+      const liveResultE = result('call-live-e', 'live first output', false);
+      const liveUseF = use('call-live-f', 'live second command');
+      const liveUseG = use('call-live-g', 'live third command');
+      const liveResultF = result('call-live-f', 'live second output', false);
+      const liveResultG = result('call-live-g', 'live third output', false);
+      const liveIncomplete = chain('activity-live', [liveUseE, liveResultE, liveUseF, liveUseG]);
+      const liveComplete = chain('activity-live', [liveUseE, liveResultE, liveUseF, liveResultF, liveUseG, liveResultG]);
+      const reusedComplete = chain('activity-reused', [
+        use('call-reused', 'first repeated command'), result('call-reused', 'first repeated output', false),
+        use('call-reused', 'second repeated command'), result('call-reused', 'second repeated output', false),
+      ]);
+      const reusedIncomplete = chain('activity-reused-open', [
+        use('call-open-reused', 'first open repeated command'), result('call-open-reused', 'first open repeated output', false),
+        use('call-open-reused', 'second open repeated command'), use('call-open-reused', 'third open repeated command'),
+      ]);
       try {
         renderTranscript(successful);
         const firstGroup = document.querySelector('.transcript-activity-group');
@@ -1188,8 +1204,11 @@ async function main() {
         renderTranscript(incomplete);
         const incompleteGroup = document.querySelector('.transcript-activity-group');
         initial.incompleteOpen = !!(incompleteGroup && incompleteGroup.open);
-        incompleteGroup.open = false;
-        incompleteGroup.dispatchEvent(new Event('toggle'));
+        // Let the browser consume the queued programmatic toggle first, just
+        // as it would before a real operator can click the live summary.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        incompleteGroup.querySelector('summary').click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
         renderTranscript(incomplete);
         const collapsedIncomplete = document.querySelector('.transcript-activity-group');
         initial.incompleteCollapsePreserved = !!(collapsedIncomplete && !collapsedIncomplete.open);
@@ -1198,6 +1217,23 @@ async function main() {
         renderTranscript(brokenByText);
         initial.brokenGroups = document.querySelectorAll('.transcript-activity-group').length;
         initial.brokenTextVisible = document.querySelector('#transcriptList').textContent.includes('intermediate assistant text');
+        renderTranscript(liveIncomplete);
+        // Chrome queues details toggle events as tasks. Wait for that queue so
+        // the regression proves programmatic live-work expansion is not being
+        // remembered as an explicit operator choice.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const liveKey = state.selectedDetail.task_id + ':activity:activity-live-1';
+        initial.incompleteAutoOpenMemory = state.toolDisclosure.get(liveKey) === true;
+        renderTranscript(liveComplete);
+        const completedLive = document.querySelector('.transcript-activity-group');
+        initial.completedLiveOpen = !!(completedLive && completedLive.open);
+        renderTranscript(reusedComplete);
+        const reusedGroup = document.querySelector('.transcript-activity-group');
+        initial.reusedCountsSeparate = !!(reusedGroup && reusedGroup.querySelector('summary').textContent.includes('2 tool steps'));
+        renderTranscript(reusedIncomplete);
+        const reusedOpenGroup = document.querySelector('.transcript-activity-group');
+        initial.reusedIncompleteCountsSeparate = !!(reusedOpenGroup && reusedOpenGroup.querySelector('summary').textContent.includes('3 tool steps'));
+        initial.reusedIncompleteOpen = !!(reusedOpenGroup && reusedOpenGroup.open);
         return initial;
       } finally {
         renderTranscript(previousRecord);
@@ -1218,6 +1254,11 @@ async function main() {
       singlePairGroups: 0,
       brokenGroups: 0,
       brokenTextVisible: true,
+      incompleteAutoOpenMemory: false,
+      completedLiveOpen: false,
+      reusedCountsSeparate: true,
+      reusedIncompleteCountsSeparate: true,
+      reusedIncompleteOpen: true,
     });
     await cdp.evaluate(`(() => {
       // Freeze live detail polling while this DOM fixture is scanned. The

@@ -1837,61 +1837,76 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
   return true;
 }
 
-function mergeActivityCall(calls, key, block, transcriptToolNames) {
-  const call = calls.get(key) || { name: '', preview: '', error: false, hasUse: false, hasResult: false };
-  if (block.type === 'tool_use') {
-    call.hasUse = true;
-    if (block.tool_name) call.name = block.tool_name;
-    call.preview = toolInputPreview(block.input) || call.preview;
-  }
-  if (block.type === 'tool_result') {
-    call.hasResult = true;
-    call.error = call.error || !!block.is_error;
-    if (!call.name && block.tool_call_id && transcriptToolNames.has(block.tool_call_id)) call.name = transcriptToolNames.get(block.tool_call_id);
-  }
-  calls.set(key, call);
-}
-
 // transcriptActivityInfo recognizes model-wire messages made solely of tool
 // activity. Injected messages are deliberately excluded because their source
 // attribution is semantic conversation evidence, not repetitive work activity.
-function transcriptActivityInfo(entry, transcriptToolNames) {
+// Keep the ordered blocks rather than collapsing them here: a provider that
+// reuses a tool-call id must still produce two visible work steps instead of
+// merging the second invocation into the first one's result state.
+function transcriptActivityInfo(entry) {
   if (!entry || entry.type !== 'message') return null;
   const message = transcriptMessage(entry);
   const blocks = message && Array.isArray(message.content) ? message.content : [];
   if (!blocks.length || !blocks.every((block) => block && (block.type === 'tool_use' || block.type === 'tool_result'))) return null;
-  const calls = new Map();
-  blocks.forEach((block, index) => {
-    const key = block.tool_call_id || entry.id + ':' + index;
-    mergeActivityCall(calls, key, block, transcriptToolNames);
-  });
-  return { entry, calls };
+  return {
+    entry,
+    blocks: blocks.map((block) => ({
+      key: typeof block.tool_call_id === 'string' && block.tool_call_id ? block.tool_call_id : '',
+      block,
+    })),
+  };
 }
 
-function summarizeActivityGroup(items) {
-  const calls = new Map();
+function summarizeActivityGroup(items, transcriptToolNames) {
+  const occurrences = [];
+  const openByKey = new Map();
   let latestPreview = '';
   for (const item of items) {
-    for (const [key, source] of item.calls) {
-      const call = calls.get(key) || { name: '', preview: '', error: false, hasUse: false, hasResult: false };
-      call.name = call.name || source.name;
-      call.preview = call.preview || source.preview;
-      call.error = call.error || source.error;
-      call.hasUse = call.hasUse || source.hasUse;
-      call.hasResult = call.hasResult || source.hasResult;
-      calls.set(key, call);
-      if (source.hasUse) latestPreview = source.preview;
+    for (const part of item.blocks) {
+      const block = part.block;
+      if (block.type === 'tool_use') {
+        const call = {
+          name: block.tool_name || '',
+          preview: toolInputPreview(block.input),
+          error: false,
+          hasUse: true,
+          hasResult: false,
+        };
+        occurrences.push(call);
+        latestPreview = call.preview;
+        if (part.key) {
+          const queue = openByKey.get(part.key) || [];
+          queue.push(call);
+          openByKey.set(part.key, queue);
+        }
+        continue;
+      }
+      let call = null;
+      if (part.key) {
+        const queue = openByKey.get(part.key) || [];
+        if (queue.length) call = queue.shift();
+      }
+      if (!call) {
+        // A truncated branch can begin with a result whose use is outside the
+        // visible tail. Keep it as its own step rather than inventing a use
+        // or merging it into an unrelated invocation.
+        call = { name: '', preview: '', error: false, hasUse: false, hasResult: true };
+        occurrences.push(call);
+      }
+      call.hasResult = true;
+      call.error = call.error || !!block.is_error;
+      if (!call.name && part.key && transcriptToolNames.has(part.key)) call.name = transcriptToolNames.get(part.key);
     }
   }
   const toolCounts = new Map();
   let errors = 0;
   let incomplete = 0;
-  for (const call of calls.values()) {
+  for (const call of occurrences) {
     if (call.error) errors++;
     if (call.hasUse && !call.hasResult) incomplete++;
     if (call.name) toolCounts.set(call.name, (toolCounts.get(call.name) || 0) + 1);
   }
-  return { calls, toolCounts, errors, incomplete, latestPreview };
+  return { calls: occurrences, toolCounts, errors, incomplete, latestPreview };
 }
 
 // transcriptRenderUnits groups only a repeated run of at least four pure tool
@@ -1901,7 +1916,7 @@ function summarizeActivityGroup(items) {
 // break the run. A single use/result pair remains inline because wrapping it in
 // another disclosure would add friction without reducing noise; longer runs
 // are exactly the repetitive activity Devin teaches users to collapse.
-function transcriptRenderUnits(branch, transcriptToolNames) {
+function transcriptRenderUnits(branch) {
   const units = [];
   let pending = [];
   const flush = () => {
@@ -1911,7 +1926,7 @@ function transcriptRenderUnits(branch, transcriptToolNames) {
   };
   for (const entry of branch) {
     if (!transcriptMessage(entry)) continue;
-    const activity = transcriptActivityInfo(entry, transcriptToolNames);
+    const activity = transcriptActivityInfo(entry);
     if (!activity) {
       flush();
       units.push({ type: 'message', entry });
@@ -1933,8 +1948,8 @@ function activityDisclosureKey(items, errorCount) {
 }
 
 function appendTranscriptActivityGroup(parent, items, transcriptToolNames, operatorPromptByEntry) {
-  const summaryInfo = summarizeActivityGroup(items);
-  const stepCount = summaryInfo.calls.size;
+  const summaryInfo = summarizeActivityGroup(items, transcriptToolNames);
+  const stepCount = summaryInfo.calls.length;
   if (!stepCount) return false;
   const details = el('details', 'transcript-activity-group transcript-collapsible' + (summaryInfo.errors ? ' error' : ''));
   const summary = el('summary', 'transcript-activity-summary');
@@ -2010,7 +2025,7 @@ function renderTranscript(record) {
     if (entry.type === 'agent/input' && entry.data && typeof entry.data.key === 'string') inputKeys.add(entry.data.key);
   }
   for (const key of (record.headInputKeys || [])) inputKeys.add(key);
-  for (const unit of transcriptRenderUnits(active.branch, transcriptToolNames)) {
+  for (const unit of transcriptRenderUnits(active.branch)) {
     if (unit.type === 'activity') {
       if (appendTranscriptActivityGroup(box, unit.items, transcriptToolNames, operatorPromptByEntry)) rendered++;
       continue;
