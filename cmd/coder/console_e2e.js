@@ -1056,6 +1056,19 @@ async function main() {
       '+++i;',
       '',
     ].join('\n');
+    const duplicateModePatch = [
+      'diff --git a/tool.sh b/tool.sh',
+      'index 1..2 100644',
+      '--- a/tool.sh',
+      '+++ b/tool.sh',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new',
+      'diff --git a/tool.sh b/tool.sh',
+      'old mode 100644',
+      'new mode 100755',
+      '',
+    ].join('\n');
     const patchParserRegression = await cdp.evaluate(`(() => {
       const view = document.querySelector('#artifactView');
       renderArtifact('patch.diff', ${JSON.stringify(trickyPatch)}, false, null);
@@ -1065,10 +1078,20 @@ async function main() {
         deletedLine: document.querySelector('.diff-del')?.textContent || '',
       };
       view.textContent = '';
-      return { tricky };
+      renderArtifact('patch.diff', ${JSON.stringify(duplicateModePatch)}, false, null);
+      const duplicate = {
+        files: document.querySelectorAll('.diff-file').length,
+        navFiles: document.querySelectorAll('.patch-file-nav').length,
+        stats: document.querySelector('.patch-total-stats')?.textContent || '',
+        gitHeaders: [...document.querySelectorAll('.diff-meta')].filter((row) => row.textContent.startsWith('diff --git ')).length,
+        modeVisible: view.textContent.includes('old mode 100644') && view.textContent.includes('new mode 100755'),
+      };
+      view.textContent = '';
+      return { tricky, duplicate };
     })()`);
     assert.deepEqual(patchParserRegression, {
       tricky: { stats: '+1 −1', addedLine: '+++i;', deletedLine: '---- horizontal markdown rule' },
+      duplicate: { files: 1, navFiles: 1, stats: '+1 −1', gitHeaders: 2, modeVisible: true },
     });
 
     const sampleEvidence = {

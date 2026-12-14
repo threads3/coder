@@ -3201,13 +3201,38 @@ function parsePatchArtifactFiles(text) {
   return files;
 }
 
+function mergePatchDuplicateSections(files) {
+  const merged = [];
+  const byPath = new Map();
+  for (const file of files) {
+    const key = file.newPath || file.oldPath || file.header;
+    const existing = byPath.get(key);
+    if (!existing) {
+      const copy = { ...file, sections: [{ header: file.header, lines: file.lines }] };
+      byPath.set(key, copy);
+      merged.push(copy);
+      continue;
+    }
+    // ExtractPatch can serialize a separately staged executable-bit change as
+    // a second git section for the same path. That is one logical changed file
+    // in review navigation even though the exact artifact contains two valid
+    // patch sections.
+    existing.sections.push({ header: file.header, lines: file.lines });
+    existing.additions += file.additions;
+    existing.deletions += file.deletions;
+    existing.binary = existing.binary || file.binary;
+    if (existing.status === 'modified' && file.status !== 'modified') existing.status = file.status;
+  }
+  return merged;
+}
+
 function diffCountLabel(file) {
   if (file.binary) return 'binary';
   return '+' + file.additions + ' −' + file.deletions;
 }
 
 function renderPatchArtifact(view, text) {
-  const files = parsePatchArtifactFiles(text);
+  const files = mergePatchDuplicateSections(parsePatchArtifactFiles(text));
   if (files.length === 0) return false;
 
   const totals = files.reduce((acc, file) => {
@@ -3258,22 +3283,24 @@ function renderPatchArtifact(view, text) {
     details.appendChild(summary);
 
     const body = el('pre', 'diff-body');
-    // Keep the exact git header visible as audit content rather than reducing
-    // the review surface to the convenience filename label. Quoted/escaped
-    // paths and mode information can be security-relevant in a patch review.
-    body.appendChild(el('span', 'diff-meta', file.header));
-    let inHunk = false;
-    for (const line of file.lines) {
-      if (line.startsWith('@@')) inHunk = true;
-      let kind = 'diff-context';
-      if (line.startsWith('@@')) kind = 'diff-hunk';
-      else if (inHunk && line.startsWith('+')) kind = 'diff-add';
-      else if (inHunk && line.startsWith('-')) kind = 'diff-del';
-      else if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('---') || line.startsWith('+++') || line.startsWith('old mode ') || line.startsWith('new mode ') || line.startsWith('similarity index ') || line.startsWith('rename from ') || line.startsWith('rename to ') || line.startsWith('\\')) kind = 'diff-meta';
-      // Rows are block-level rather than newline-terminated; adding both would
-      // render a blank visual line after every diff row.
-      const row = el('span', kind, line);
-      body.appendChild(row);
+    for (const section of file.sections) {
+      // Keep the exact git header visible as audit content rather than reducing
+      // the review surface to the convenience filename label. Quoted/escaped
+      // paths and mode information can be security-relevant in a patch review.
+      body.appendChild(el('span', 'diff-meta', section.header));
+      let inHunk = false;
+      for (const line of section.lines) {
+        if (line.startsWith('@@')) inHunk = true;
+        let kind = 'diff-context';
+        if (line.startsWith('@@')) kind = 'diff-hunk';
+        else if (inHunk && line.startsWith('+')) kind = 'diff-add';
+        else if (inHunk && line.startsWith('-')) kind = 'diff-del';
+        else if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('---') || line.startsWith('+++') || line.startsWith('old mode ') || line.startsWith('new mode ') || line.startsWith('similarity index ') || line.startsWith('rename from ') || line.startsWith('rename to ') || line.startsWith('\\')) kind = 'diff-meta';
+        // Rows are block-level rather than newline-terminated; adding both would
+        // render a blank visual line after every diff row.
+        const row = el('span', kind, line);
+        body.appendChild(row);
+      }
     }
     details.appendChild(body);
     panes.appendChild(details);
