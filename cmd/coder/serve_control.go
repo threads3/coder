@@ -197,7 +197,8 @@ type serviceScanResponse struct {
 }
 
 type serviceReviseRequest struct {
-	Prompt string `json:"prompt"`
+	Prompt   string `json:"prompt"`
+	Delivery string `json:"delivery,omitempty"`
 }
 
 type serviceReviseResponse struct {
@@ -205,6 +206,7 @@ type serviceReviseResponse struct {
 	Thread    string `json:"thread"`
 	MessageID string `json:"message_id"`
 	RunID     string `json:"run_id,omitempty"`
+	Delivery  string `json:"delivery"`
 	Status    string `json:"status"`
 }
 
@@ -1059,6 +1061,14 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, http.StatusBadRequest, errors.New("prompt is required"))
 		return
 	}
+	delivery := request.Delivery
+	if delivery == "" {
+		delivery = t3.ServiceOperatorMessageKindInput
+	}
+	if delivery != t3.ServiceOperatorMessageKindInput && delivery != t3.ServiceOperatorMessageKindSteer {
+		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("unsupported message delivery %q", request.Delivery))
+		return
+	}
 	id := r.PathValue("id")
 	item, err := workspace.Open(r.Context(), c.state, id)
 	thread := ""
@@ -1113,9 +1123,15 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 	// Retired/decommissioned routing authority is a synchronous product error,
 	// not a durable chat failure that the user has to notice asynchronously.
 	// This precheck is non-reserving; the framework queue transaction remains
-	// authoritative if the assignment races after validation.
-	if err := c.service.ValidatePromptAdmission(r.Context(), id); err != nil {
-		if errors.Is(err, t3.ErrServiceWorkerAssignmentRevoked) || errors.Is(err, t3.ErrServiceWorkerAssignmentConflict) || errors.Is(err, t3.ErrServiceStoreConfigChanged) {
+	// authoritative if the assignment races after validation. Steering uses the
+	// stricter local-ownership check because it writes the thread directly
+	// rather than passing through x/serve's assignment-aware queue transaction.
+	validate := c.service.ValidatePromptAdmission
+	if delivery == t3.ServiceOperatorMessageKindSteer {
+		validate = c.service.ValidateSteeringAdmission
+	}
+	if err := validate(r.Context(), id); err != nil {
+		if errors.Is(err, t3.ErrServiceWorkerAssignmentRevoked) || errors.Is(err, t3.ErrServiceWorkerAssignmentConflict) || errors.Is(err, t3.ErrServiceStoreConfigChanged) || errors.Is(err, t3.ErrServiceSteeringRemoteWorkspace) || errors.Is(err, t3.ErrServiceWorkerAssignmentMigrating) || errors.Is(err, t3.ErrServiceWorkerAssignmentNotFound) {
 			writeServiceError(w, http.StatusConflict, err)
 		} else {
 			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("validate prompt admission: %w", err))
@@ -1127,7 +1143,11 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 	// when the durable thread reaches a real input boundary; this preserves
 	// ordering across running work and paused approvals instead of relying on
 	// browser retries or terminalizing a queued run with a state conflict.
-	message, err := c.service.QueueOperatorMessage(r.Context(), id, thread, revisionPrompt(prompt), prompt)
+	wrapped := revisionPrompt(prompt)
+	if delivery == t3.ServiceOperatorMessageKindSteer {
+		wrapped = steeringPrompt(prompt)
+	}
+	message, err := c.service.QueueOperatorMessageKind(r.Context(), id, thread, wrapped, prompt, delivery)
 	if err != nil {
 		if errors.Is(err, t3.ErrServiceWorkerAssignmentRevoked) {
 			writeServiceError(w, http.StatusConflict, err)
@@ -1136,7 +1156,7 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeServiceJSON(w, http.StatusAccepted, serviceReviseResponse{TaskID: id, Thread: thread, MessageID: message.ID, RunID: message.RunID, Status: message.State})
+	writeServiceJSON(w, http.StatusAccepted, serviceReviseResponse{TaskID: id, Thread: thread, MessageID: message.ID, RunID: message.RunID, Delivery: message.Kind, Status: message.State})
 }
 
 // scan is the explicit dynamic-registration boundary for tasks created by a

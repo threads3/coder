@@ -7,7 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/threads3/threads3/durable"
 	"github.com/threads3/threads3/log"
+	"github.com/threads3/threads3/schema"
 )
 
 const (
@@ -27,10 +29,18 @@ const (
 // provides the actual recovery guarantee after crashes, remote insertion or a
 // temporarily busy thread.
 func (s *Service) QueueOperatorMessage(ctx context.Context, task, thread, prompt, operatorPrompt string) (ServiceOperatorMessage, error) {
+	return s.QueueOperatorMessageKind(ctx, task, thread, prompt, operatorPrompt, ServiceOperatorMessageKindInput)
+}
+
+// QueueOperatorMessageKind stores operator chat input in the selected durable
+// delivery lane before acknowledging it. The immediate admission attempt is
+// still only an optimization; the SQL row and stable message ID remain the
+// crash-recovery authority for both lanes.
+func (s *Service) QueueOperatorMessageKind(ctx context.Context, task, thread, prompt, operatorPrompt, kind string) (ServiceOperatorMessage, error) {
 	if s == nil || s.store == nil || s.store.messages == nil {
 		return ServiceOperatorMessage{}, errors.New("service operator message store is unavailable")
 	}
-	message, err := s.store.messages.CreateOperatorMessage(ctx, task, thread, prompt, operatorPrompt)
+	message, err := s.store.messages.CreateOperatorMessageKind(ctx, task, thread, prompt, operatorPrompt, kind)
 	if err != nil {
 		return ServiceOperatorMessage{}, err
 	}
@@ -243,19 +253,21 @@ func (s *Service) admitOperatorMessages(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	seenTasks := map[string]bool{}
+	seenLanes := map[string]bool{}
 	for _, row := range rows {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		// Admittable rows are globally ordered. Only the oldest non-terminal row
-		// for a task may be considered in one pass; otherwise two messages typed
-		// back-to-back could both enter the queue before the first run row becomes
-		// visible, reversing or interleaving user intent.
-		if seenTasks[row.Task] {
+		// in one delivery lane may be considered in one pass; otherwise two
+		// messages typed back-to-back could both enter before the first row's
+		// effects become visible. Input and steering deliberately have separate
+		// lanes because future-turn ordering must not block current-turn guidance.
+		lane := row.Task + "\x00" + row.Kind
+		if seenLanes[lane] {
 			continue
 		}
-		seenTasks[row.Task] = true
+		seenLanes[lane] = true
 		if err := s.admitOperatorMessage(ctx, row); err != nil && errors.Is(err, context.Canceled) {
 			return err
 		}
@@ -264,6 +276,9 @@ func (s *Service) admitOperatorMessages(ctx context.Context) error {
 }
 
 func (s *Service) admitOperatorMessage(ctx context.Context, row ServiceOperatorMessage) error {
+	if row.Kind == ServiceOperatorMessageKindSteer {
+		return s.admitSteeringOperatorMessage(ctx, row)
+	}
 	earlier, err := s.store.messages.HasEarlierPendingOperatorMessage(ctx, row)
 	if err != nil || earlier {
 		return err
@@ -287,11 +302,19 @@ func (s *Service) admitOperatorMessage(ctx context.Context, row ServiceOperatorM
 		return err
 	}
 	runID, enqueueErr := s.EnqueuePromptWithKey(ctx, row.Task, row.Thread, row.Prompt, "operator-message/"+row.ID)
+	return finishOperatorMessageEnqueueAdmission(ctx, s, row, runID, enqueueErr)
+}
+
+func releaseOperatorMessageAdmission(ctx context.Context, s *Service, row ServiceOperatorMessage, cause error, retryAfter time.Duration) error {
+	if retryAfter < 0 {
+		retryAfter = 0
+	}
+	return s.store.messages.ReleaseOperatorMessageClaim(ctx, row.ID, s.workerID, cause.Error(), retryAfter)
+}
+
+func finishOperatorMessageEnqueueAdmission(ctx context.Context, s *Service, row ServiceOperatorMessage, runID string, enqueueErr error) error {
 	if enqueueErr == nil {
-		if err := s.store.messages.MarkOperatorMessageAdmitted(ctx, row.ID, s.workerID, runID); err != nil {
-			return err
-		}
-		return nil
+		return s.store.messages.MarkOperatorMessageAdmitted(ctx, row.ID, s.workerID, runID)
 	}
 	// Routing authority denials are stable operator-visible outcomes rather
 	// than transient transport failures. Backend/store errors remain queued;
@@ -311,7 +334,75 @@ func (s *Service) admitOperatorMessage(ctx context.Context, row ServiceOperatorM
 	if errors.Is(enqueueErr, ErrServiceStoreConfigChanged) && retryAfter < 5*time.Second {
 		retryAfter = 5 * time.Second
 	}
-	return s.store.messages.ReleaseOperatorMessageClaim(ctx, row.ID, s.workerID, enqueueErr.Error(), retryAfter)
+	return releaseOperatorMessageAdmission(ctx, s, row, enqueueErr, retryAfter)
+}
+
+// admitSteeringOperatorMessage delivers current-turn guidance through the
+// framework's durable steering primitive. When the race has already resolved
+// in favor of an input boundary, it intentionally uses the ordinary keyed
+// input queue instead: steering cannot change a finished turn, but the exact
+// operator instruction must still survive as the next turn. Otherwise the
+// stable message ID is both the product lifecycle key and schema.Message.ID,
+// making outcome-unknown retries of the direct write idempotent.
+func (s *Service) admitSteeringOperatorMessage(ctx context.Context, row ServiceOperatorMessage) error {
+	earlier, err := s.store.messages.HasEarlierPendingOperatorMessage(ctx, row)
+	if err != nil || earlier {
+		return err
+	}
+	// Probe the input boundary before claiming exactly like the input lane:
+	// the read does not mutate anything, so a transient storage error must not
+	// consume the operator's cancel/edit window by incrementing attempt_count.
+	key := "operator-message/" + row.ID
+	ready, readyErr := s.InputReady(ctx, row.Thread)
+	if errors.Is(readyErr, log.ErrNotFound) || errors.Is(readyErr, ErrServiceThreadNotFound) {
+		// A steering row can be submitted just as the opening run is cancelled
+		// before startup. Treat it as the next operator input rather than
+		// dropping operator intent merely because no current turn ever existed.
+		ready = true
+	} else if readyErr != nil {
+		return readyErr
+	}
+	if err := s.store.messages.ClaimOperatorMessage(ctx, row, s.workerID, serviceOperatorMessageClaimLease); err != nil {
+		return err
+	}
+	if ready {
+		runID, enqueueErr := s.EnqueuePromptWithKey(ctx, row.Task, row.Thread, row.Prompt, key)
+		return finishOperatorMessageEnqueueAdmission(ctx, s, row, runID, enqueueErr)
+	}
+
+	steerErr := s.SteerPrompt(ctx, row.Task, row.Thread, row.Prompt, key)
+	if steerErr != nil {
+		if errors.Is(steerErr, log.ErrAlreadyOwned) || errors.Is(steerErr, durable.ErrThreadBusy) {
+			// An active invocation holds the thread write lease for the whole
+			// model/tool step. This is the expected steering race, not a bad
+			// message: keep retrying with the same idempotency key until the
+			// invocation pauses, finishes, or the operator cancels the work.
+			return releaseOperatorMessageAdmission(ctx, s, row, steerErr, time.Second)
+		}
+		if errors.Is(steerErr, schema.CodeStateConflict) || errors.Is(steerErr, ErrServiceSteeringRemoteWorkspace) || errors.Is(steerErr, ErrServiceWorkerAssignmentNotFound) || errors.Is(steerErr, ErrServiceWorkerAssignmentMigrating) || errors.Is(steerErr, ErrServiceWorkerAssignmentRevoked) || errors.Is(steerErr, ErrServiceWorkerAssignmentConflict) {
+			return s.store.messages.FailOperatorMessageClaim(ctx, row.ID, s.workerID, steerErr.Error())
+		}
+		return releaseOperatorMessageAdmission(ctx, s, row, steerErr, time.Second)
+	}
+
+	runID := ""
+	answeredInput, answerErr := s.steeringAnsweredInput(ctx, row.Thread, key)
+	if answerErr != nil {
+		return releaseOperatorMessageAdmission(ctx, s, row, answerErr, time.Second)
+	}
+	if answeredInput {
+		runID, err = s.EnqueueContinuation(ctx, row.Task, row.Thread)
+		if err != nil {
+			// The steering write is durable and retried idempotently; a lost
+			// continuation admission answer can at worst produce one extra
+			// continuation-only run, never a second copy of operator text.
+			return releaseOperatorMessageAdmission(ctx, s, row, err, time.Second)
+		}
+	}
+	if runID != "" {
+		return s.store.messages.MarkOperatorMessageAdmitted(ctx, row.ID, s.workerID, runID)
+	}
+	return s.store.messages.MarkOperatorMessageSteered(ctx, row.ID, s.workerID)
 }
 
 // operatorMessageThreadActive treats every non-terminal operational run for

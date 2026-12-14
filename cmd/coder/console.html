@@ -173,6 +173,14 @@
                       <textarea id="revisionPrompt" rows="1" placeholder="Message coder…"></textarea>
                     </label>
                     <div class="composer-footer">
+                      <label class="permission-control delivery-control" for="deliveryModeSelect">
+                        <span class="permission-label">Delivery</span>
+                        <span id="deliveryModeValue" class="permission-value" aria-hidden="true"></span>
+                        <select id="deliveryModeSelect" aria-label="Message delivery mode">
+                          <option value="input">queue</option>
+                          <option value="steer">steer</option>
+                        </select>
+                      </label>
                       <label class="permission-control" for="approvalModeSelect">
                         <span class="permission-label">Permission</span>
                         <span id="approvalModeValue" class="permission-value" aria-hidden="true"></span>
