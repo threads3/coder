@@ -1118,12 +1118,17 @@ async function main() {
       setMessage('scrolled mobile toast probe', false);
       const toast = document.querySelector('#message').getBoundingClientRect();
       const send = document.querySelector('#revisionSubmit').getBoundingClientRect();
+      const composer = document.querySelector('.chat-composer').getBoundingClientRect();
+      const reservedPadding = parseFloat(getComputedStyle(document.querySelector('[data-detail-panel="chat"]')).paddingBottom);
       const result = {
         scrollY: Math.round(window.scrollY),
         top: Math.round(toast.top),
         bottom: Math.round(toast.bottom),
         inViewport: toast.bottom > 0 && toast.top < innerHeight,
         intersectsSend: toast.left < send.right && toast.right > send.left && toast.top < send.bottom && toast.bottom > send.top,
+        reservedPadding,
+        composerHeight: Math.round(composer.height),
+        toastHeight: Math.round(toast.height),
       };
       setMessage('');
       window.scrollTo(0, 0);
@@ -1133,6 +1138,7 @@ async function main() {
     assert.ok(scrolledMobileToast.scrollY > 300, 'mobile scroll regression test must start away from the document top');
     assert.equal(scrolledMobileToast.inViewport, true, 'feedback after a mobile send attempt must remain visible after scrolling');
     assert.equal(scrolledMobileToast.intersectsSend, false, 'scrolled mobile feedback must not cover Send');
+    assert.ok(scrolledMobileToast.reservedPadding >= scrolledMobileToast.composerHeight + scrolledMobileToast.toastHeight + 8, 'mobile chat must reserve enough bottom space to scroll end-of-thread approvals out from behind visible feedback');
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
     await cdp.evaluate(`(() => {
       if (document.documentElement.dataset.theme !== 'dark') document.querySelector('#themeToggle').click();

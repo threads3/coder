@@ -98,11 +98,14 @@ function setMessage(text, isError = true) {
   el.textContent = text || '';
   el.classList.toggle('success', !!text && !isError);
   el.classList.toggle('error', !!text && isError);
+  // Mobile feedback is fixed above the fixed composer. Its appearance changes
+  // the amount of bottom scroll space the chat must reserve, otherwise the
+  // banner itself becomes an unavoidable overlay over end-of-thread approvals.
+  updateMobileComposerInset();
   if (state.messageTimer) window.clearTimeout(state.messageTimer);
   if (text && !isError) {
     state.messageTimer = window.setTimeout(() => {
-      el.textContent = '';
-      el.classList.remove('success');
+      setMessage('');
     }, 5000);
   }
 }
@@ -3690,11 +3693,15 @@ function updateMobileComposerInset() {
   if (!composer) return;
   // The fixed mobile composer is removed from document flow. Publish its real
   // height separately from the larger scroll inset so transient feedback can sit
-  // just above the composer while the chat panel reserves exactly enough space
-  // for approval buttons and the final transcript row even when a multiline
-  // draft expands the textarea.
+  // just above the composer. The inset also includes any visible feedback:
+  // otherwise that fixed banner is impossible to scroll away from at the end of
+  // the thread and can cover approval buttons even though it does not cover
+  // Send itself. Multiline drafts expand both measurements through the real
+  // rendered heights rather than CSS guesses.
   const height = composer.getBoundingClientRect().height;
-  const inset = Math.max(132, Math.ceil(height + 18));
+  const feedback = $('message');
+  const feedbackHeight = feedback && feedback.textContent ? Math.ceil(feedback.getBoundingClientRect().height + 8) : 0;
+  const inset = Math.max(132, Math.ceil(height + feedbackHeight + 18));
   document.documentElement.style.setProperty('--mobile-composer-height', Math.ceil(height) + 'px');
   document.documentElement.style.setProperty('--mobile-composer-inset', inset + 'px');
 }
