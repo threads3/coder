@@ -4576,7 +4576,11 @@ function install() {
   }
   autosizeComposer();
   $('revisionPrompt').addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && state.editingOperatorMessage) {
+    // Escape first belongs to an active IME composition: cancelling the
+    // composition must not also cancel queued-message edit mode and discard
+    // the operator's unsubmitted edit. A non-composing Escape remains the
+    // explicit way to leave edit mode and restore the prior draft.
+    if (event.key === 'Escape' && !event.isComposing && state.editingOperatorMessage) {
       event.preventDefault();
       cancelQueuedMessageEdit();
       return;

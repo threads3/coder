@@ -884,6 +884,9 @@ async function main() {
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
       result.arrowRecallValue = textarea.value;
       result.arrowSubmitText = document.querySelector('#revisionSubmit').textContent;
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true }));
+      result.imeEscapeValue = textarea.value;
+      result.imeEscapeSubmitText = document.querySelector('#revisionSubmit').textContent;
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       result.afterEscape = textarea.value;
       result.escapeSubmitText = document.querySelector('#revisionSubmit').textContent;
@@ -918,6 +921,8 @@ async function main() {
     assert.equal(afterQueuedEdit.formEditing, false);
     assert.equal(afterQueuedEdit.arrowRecallValue, editedMarkdownMessage, 'ArrowUp in an empty composer recalls the latest editable queued input');
     assert.equal(afterQueuedEdit.arrowSubmitText, 'Update');
+    assert.equal(afterQueuedEdit.imeEscapeValue, editedMarkdownMessage, 'IME-composition Escape does not discard queued-message edit mode');
+    assert.equal(afterQueuedEdit.imeEscapeSubmitText, 'Update');
     assert.equal(afterQueuedEdit.afterEscape, '', 'Escape leaves queued edit mode and restores the prior empty draft');
     assert.equal(afterQueuedEdit.escapeSubmitText, 'Send');
     assert.equal(afterQueuedEdit.globalTypedValue, 'x', 'typing in the conversation surface focuses and fills the composer');
