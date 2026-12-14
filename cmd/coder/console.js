@@ -3079,22 +3079,55 @@ function renderPending(pending) {
   if (state.answeringApproval) setApprovalButtonsDisabled(true);
 }
 
+function appendArtifactSummaryCard(box, kind, title, status, copy, meta) {
+  const card = el('article', 'artifact-summary-card ' + kind);
+  const head = el('div', 'artifact-summary-head');
+  head.appendChild(el('strong', '', title));
+  head.appendChild(el('span', 'status-pill artifact-state ' + status.tone, status.label));
+  card.appendChild(head);
+  card.appendChild(el('div', 'artifact-summary-copy', copy));
+  if (meta) card.appendChild(el('div', 'artifact-meta', meta));
+  box.appendChild(card);
+}
+
 function renderArtifactSummary(artifacts) {
   const box = $('artifactSummary');
   box.textContent = '';
   const patch = artifacts.patch || {};
   const evidence = artifacts.evidence || {};
-  const lines = [];
-  lines.push(patch.available
-    ? 'patch: ' + (patch.empty ? 'empty' : patch.files + ' files') + ', ' + patch.size_bytes + ' bytes, ' + patch.excluded_files + ' excluded'
-    : 'patch: unavailable');
-  lines.push(evidence.available
-    ? 'evidence: ' + evidence.successful_commands + ' successful / ' + evidence.attempted_commands + ' attempted / ' + evidence.pending_commands + ' pending, false claims ' + evidence.false_claims
-    : 'evidence: unavailable');
-  if (artifacts.artifact_errors) lines.push('artifact errors: ' + artifacts.artifact_errors);
-  for (const detail of artifacts.artifact_error_details || []) lines.push('artifact error: ' + detail);
-  box.appendChild(el('div', 'muted', lines.join('\n')));
-  box.style.whiteSpace = 'pre-wrap';
+  if (patch.available) {
+    const copy = patch.empty ? 'No file changes' : patch.files + ' changed files';
+    appendArtifactSummaryCard(
+      box,
+      'patch',
+      'patch.diff',
+      { tone: patch.empty ? 'neutral' : 'success', label: patch.empty ? 'empty' : 'ready' },
+      copy,
+      patch.size_bytes + ' bytes · ' + patch.excluded_files + ' excluded'
+    );
+  } else {
+    appendArtifactSummaryCard(box, 'patch', 'patch.diff', { tone: 'neutral', label: 'unavailable' }, 'Patch artifact has not been generated yet.', '');
+  }
+  if (evidence.available) {
+    const falseClaims = evidence.false_claims || 0;
+    const copy = evidence.successful_commands + ' passed / ' + evidence.attempted_commands + ' attempted / ' + evidence.pending_commands + ' pending';
+    appendArtifactSummaryCard(
+      box,
+      'evidence',
+      'evidence.json',
+      { tone: falseClaims ? 'danger' : evidence.successful_commands ? 'success' : 'warning', label: falseClaims ? 'false claim' : evidence.successful_commands ? 'verified' : 'incomplete' },
+      copy,
+      'false claims ' + falseClaims
+    );
+  } else {
+    appendArtifactSummaryCard(box, 'evidence', 'evidence.json', { tone: 'neutral', label: 'unavailable' }, 'Test evidence has not been generated yet.', '');
+  }
+  if (artifacts.artifact_errors) {
+    box.appendChild(el('div', 'evidence-warning', 'artifact errors: ' + artifacts.artifact_errors));
+  }
+  for (const detail of artifacts.artifact_error_details || []) {
+    box.appendChild(el('div', 'evidence-warning', 'artifact error: ' + detail));
+  }
 }
 
 function appendArtifactNotice(view, text) {
@@ -3109,43 +3142,276 @@ function renderRawArtifact(view, text) {
   view.appendChild(pre);
 }
 
-function renderPatchArtifact(view, text) {
+function decodeGitQuotedPath(value) {
+  if (value.length < 2 || !value.startsWith('"') || !value.endsWith('"')) return value;
+  const bytes = [];
+  const simple = { a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11 };
+  const appendText = (text) => {
+    for (const byte of new TextEncoder().encode(text)) bytes.push(byte);
+  };
+  for (let index = 1; index < value.length - 1; index++) {
+    const char = value[index];
+    if (char !== '\\') {
+      appendText(char);
+      continue;
+    }
+    index++;
+    if (index >= value.length - 1) {
+      appendText('\\');
+      break;
+    }
+    const escaped = value[index];
+    if (escaped >= '0' && escaped <= '7') {
+      let digits = escaped;
+      while (digits.length < 3 && index + 1 < value.length - 1 && value[index + 1] >= '0' && value[index + 1] <= '7') {
+        index++;
+        digits += value[index];
+      }
+      bytes.push(parseInt(digits, 8));
+    } else if (escaped === '\\' || escaped === '"') {
+      bytes.push(escaped.charCodeAt(0));
+    } else if (Object.prototype.hasOwnProperty.call(simple, escaped)) {
+      bytes.push(simple[escaped]);
+    } else {
+      appendText(escaped);
+    }
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+function stripGitDiffPathPrefix(path) {
+  if (path.startsWith('a/') || path.startsWith('b/')) return path.slice(2);
+  return path;
+}
+
+function parseQuotedGitDiffHeaderPaths(line) {
+  const match = line.match(/^diff --git "((?:\\.|[^"\\])*)" "((?:\\.|[^"\\])*)"$/);
+  if (!match) return null;
+  return {
+    oldPath: stripGitDiffPathPrefix(decodeGitQuotedPath('"' + match[1] + '"')),
+    newPath: stripGitDiffPathPrefix(decodeGitQuotedPath('"' + match[2] + '"')),
+  };
+}
+
+function parseSameGitDiffHeaderPaths(line) {
+  const prefix = 'diff --git ';
+  if (!line.startsWith(prefix)) return null;
+  const rest = line.slice(prefix.length);
+  // For the common same-path form a/P b/P the total length determines the
+  // otherwise ambiguous split even when P itself contains the literal text
+  // " b/". Distinct-path renames cannot be solved by this heuristic; their
+  // rename/from or ---/+++ metadata supplies the authoritative paths instead.
+  if ((rest.length - 5) % 2 !== 0) return null;
+  const pathLength = (rest.length - 5) / 2;
+  const separator = 2 + pathLength;
+  if (rest[separator] !== ' ' || rest.slice(separator + 1, separator + 3) !== 'b/') return null;
+  const oldPath = rest.slice(2, separator);
+  const newPath = rest.slice(separator + 3);
+  return oldPath === newPath ? { oldPath, newPath } : null;
+}
+
+function patchMetadataPath(line, marker) {
+  if (!line.startsWith(marker + ' ')) return '';
+  let value = line.slice(marker.length + 1);
+  // Git appends a trailing tab to unquoted path headers containing spaces.
+  // Literal trailing tabs in filenames are C-quoted instead, so this strip is
+  // not ambiguous for the unquoted paths this convenience parser can represent.
+  while (value.endsWith('\t')) value = value.slice(0, -1);
+  if (value === '/dev/null') return '';
+  return stripGitDiffPathPrefix(decodeGitQuotedPath(value));
+}
+
+function parsePatchArtifactFiles(text) {
   const files = [];
   let current = null;
   for (const line of text.split('\n')) {
     if (line.startsWith('diff --git ')) {
-      current = { header: line, lines: [] };
+      let oldPath = '';
+      let newPath = '';
+      // Git quotes unusual paths in a C-like form. Decode the two quoted path
+      // atoms when present; unquoted same-path headers use a length-based split
+      // because paths may themselves contain the literal separator " b/".
+      const quotedPaths = parseQuotedGitDiffHeaderPaths(line);
+      const samePaths = quotedPaths ? null : parseSameGitDiffHeaderPaths(line);
+      if (quotedPaths) {
+        oldPath = quotedPaths.oldPath;
+        newPath = quotedPaths.newPath;
+      } else if (samePaths) {
+        oldPath = samePaths.oldPath;
+        newPath = samePaths.newPath;
+      } else {
+        const marker = 'diff --git a/';
+        const split = line.lastIndexOf(' b/');
+        if (line.startsWith(marker) && split >= marker.length) {
+          oldPath = line.slice(marker.length, split);
+          newPath = line.slice(split + 3);
+        }
+      }
+      current = {
+        header: line,
+        lines: [],
+        oldPath,
+        newPath,
+        path: newPath || oldPath || line,
+        status: 'modified',
+        additions: 0,
+        deletions: 0,
+        binary: false,
+        inHunk: false,
+      };
       files.push(current);
       continue;
     }
     if (!current) {
       // coder-generated patches are git unified diffs. A different preamble is
       // not an error, but this renderer should not pretend it understood it.
-      if (line.trim() !== '') return false;
+      if (line.trim() !== '') return [];
       continue;
     }
     current.lines.push(line);
+    // The `diff --git` header is ambiguous for unquoted paths containing the
+    // literal separator ` b/`. The per-file ---/+++ metadata is authoritative
+    // for ordinary content diffs and is unambiguous up to the end of the line;
+    // use it before hunk lines begin so a removed source line such as `-- x`
+    // cannot be mistaken for a file header.
+    if (!current.inHunk && line.startsWith('--- ')) {
+      const path = patchMetadataPath(line, '---');
+      if (path) current.oldPath = path;
+    }
+    if (!current.inHunk && line.startsWith('+++ ')) {
+      const path = patchMetadataPath(line, '+++');
+      if (path) current.newPath = path;
+    }
+    if (line.startsWith('new file mode')) current.status = 'added';
+    else if (line.startsWith('deleted file mode')) current.status = 'deleted';
+    else if (line.startsWith('rename from ')) {
+      current.status = 'renamed';
+      current.oldPath = line.slice('rename from '.length);
+    } else if (line.startsWith('rename to ')) {
+      current.status = 'renamed';
+      current.newPath = line.slice('rename to '.length);
+      current.path = current.newPath;
+    } else if (line.startsWith('Binary files ')) current.binary = true;
+    if (line.startsWith('@@')) current.inHunk = true;
+    // Inside a hunk every leading +/- is patch content, even when the source
+    // line itself begins with ++ or ---. Header names such as +++ b/file occur
+    // before the first hunk and therefore must not be confused with content.
+    if (current.inHunk && line.startsWith('+')) current.additions++;
+    if (current.inHunk && line.startsWith('-')) current.deletions++;
   }
+  for (const file of files) {
+    file.path = file.newPath || file.oldPath || file.path;
+  }
+  return files;
+}
+
+function mergePatchDuplicateSections(files) {
+  const merged = [];
+  const byPath = new Map();
+  for (const file of files) {
+    const key = file.newPath || file.oldPath || file.header;
+    const existing = byPath.get(key);
+    if (!existing) {
+      const copy = { ...file, sections: [{ header: file.header, lines: file.lines }] };
+      byPath.set(key, copy);
+      merged.push(copy);
+      continue;
+    }
+    // ExtractPatch can serialize a separately staged executable-bit change as
+    // a second git section for the same path. That is one logical changed file
+    // in review navigation even though the exact artifact contains two valid
+    // patch sections.
+    existing.sections.push({ header: file.header, lines: file.lines });
+    existing.additions += file.additions;
+    existing.deletions += file.deletions;
+    existing.binary = existing.binary || file.binary;
+    if (existing.status === 'modified' && file.status !== 'modified') existing.status = file.status;
+  }
+  return merged;
+}
+
+function diffCountLabel(file) {
+  if (file.binary) return 'binary';
+  return '+' + file.additions + ' −' + file.deletions;
+}
+
+function renderPatchArtifact(view, text) {
+  const files = mergePatchDuplicateSections(parsePatchArtifactFiles(text));
   if (files.length === 0) return false;
 
-  for (const file of files) {
-    const section = el('section', 'diff-file');
-    section.appendChild(el('div', 'diff-file-header', file.header));
+  const totals = files.reduce((acc, file) => {
+    acc.additions += file.additions;
+    acc.deletions += file.deletions;
+    return acc;
+  }, { additions: 0, deletions: 0 });
+
+  const workspace = el('div', 'patch-workspace');
+  const nav = el('nav', 'patch-file-list');
+  nav.setAttribute('aria-label', 'Changed files');
+  const navTitle = el('div', 'patch-file-list-title');
+  navTitle.appendChild(el('strong', '', files.length + (files.length === 1 ? ' file' : ' files')));
+  navTitle.appendChild(el('span', 'patch-total-stats', '+' + totals.additions + ' −' + totals.deletions));
+  nav.appendChild(navTitle);
+
+  const panes = el('div', 'patch-file-panes');
+  files.forEach((file, index) => {
+    const targetID = 'patch-file-' + index;
+    const navButton = el('button', 'patch-file-nav');
+    navButton.type = 'button';
+    const navPath = el('span', 'patch-file-nav-path', file.path);
+    navPath.title = file.path;
+    navButton.appendChild(navPath);
+    navButton.appendChild(el('span', 'patch-file-nav-stats ' + file.status, diffCountLabel(file)));
+    navButton.addEventListener('click', () => {
+      const target = document.getElementById(targetID);
+      if (!target) return;
+      if (target instanceof HTMLDetailsElement) target.open = true;
+      target.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    });
+    nav.appendChild(navButton);
+
+    const details = el('details', 'diff-file diff-file-' + file.status);
+    details.id = targetID;
+    // The complete patch content is mounted when the artifact is rendered,
+    // preserving the publication rule that the operator can inspect all files
+    // rather than a generated summary. Details are open by default for that
+    // reason; collapsing is a reading aid, not lazy loading that could hide
+    // unreviewed content.
+    details.open = true;
+    const summary = el('summary', 'diff-file-header');
+    const pathWrap = el('span', 'diff-file-path', file.path);
+    pathWrap.title = file.path;
+    summary.appendChild(pathWrap);
+    summary.appendChild(el('span', 'diff-file-status ' + file.status, file.status));
+    summary.appendChild(el('span', 'diff-file-stats', diffCountLabel(file)));
+    details.appendChild(summary);
+
     const body = el('pre', 'diff-body');
-    for (const line of file.lines) {
-      let kind = 'diff-context';
-      if (line.startsWith('@@')) kind = 'diff-hunk';
-      else if (line.startsWith('+') && !line.startsWith('+++')) kind = 'diff-add';
-      else if (line.startsWith('-') && !line.startsWith('---')) kind = 'diff-del';
-      else if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('---') || line.startsWith('+++') || line.startsWith('\\')) kind = 'diff-meta';
-      // Rows are block-level rather than newline-terminated; adding both would
-      // render a blank visual line after every diff row.
-      const row = el('span', kind, line);
-      body.appendChild(row);
+    for (const section of file.sections) {
+      // Keep the exact git header visible as audit content rather than reducing
+      // the review surface to the convenience filename label. Quoted/escaped
+      // paths and mode information can be security-relevant in a patch review.
+      body.appendChild(el('span', 'diff-meta', section.header));
+      let inHunk = false;
+      for (const line of section.lines) {
+        if (line.startsWith('@@')) inHunk = true;
+        let kind = 'diff-context';
+        if (line.startsWith('@@')) kind = 'diff-hunk';
+        else if (inHunk && line.startsWith('+')) kind = 'diff-add';
+        else if (inHunk && line.startsWith('-')) kind = 'diff-del';
+        else if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('---') || line.startsWith('+++') || line.startsWith('old mode ') || line.startsWith('new mode ') || line.startsWith('similarity index ') || line.startsWith('rename from ') || line.startsWith('rename to ') || line.startsWith('\\')) kind = 'diff-meta';
+        // Rows are block-level rather than newline-terminated; adding both would
+        // render a blank visual line after every diff row.
+        const row = el('span', kind, line);
+        body.appendChild(row);
+      }
     }
-    section.appendChild(body);
-    view.appendChild(section);
-  }
+    details.appendChild(body);
+    panes.appendChild(details);
+  });
+  workspace.appendChild(nav);
+  workspace.appendChild(panes);
+  view.appendChild(workspace);
   return true;
 }
 
@@ -3166,13 +3432,34 @@ function evidenceCommandText(value) {
   return JSON.stringify(value);
 }
 
+function evidenceCommandTone(className) {
+  const first = (className || '').trim().split(/\s+/)[0];
+  return first || 'attempted';
+}
+
+function evidenceStatusLabel(tone) {
+  if (tone === 'success') return 'passed';
+  if (tone === 'failed') return 'failed';
+  if (tone === 'pending') return 'pending';
+  return 'attempted';
+}
+
+function appendEvidenceCommandCard(section, command, className, index) {
+  const tone = evidenceCommandTone(className);
+  const card = el('article', 'evidence-command-card ' + (className || 'attempted'));
+  const head = el('div', 'evidence-command-head');
+  head.appendChild(el('span', 'status-pill evidence-status ' + tone, evidenceStatusLabel(tone)));
+  head.appendChild(el('span', 'artifact-meta', 'command ' + index));
+  card.appendChild(head);
+  card.appendChild(el('pre', 'evidence-command ' + (className || ''), evidenceCommandText(command)));
+  section.appendChild(card);
+}
+
 function appendEvidenceCommandSection(view, title, commands, className) {
   if (!Array.isArray(commands) || commands.length === 0) return;
   const section = el('section', 'evidence-section');
   section.appendChild(el('h4', '', title + ' (' + commands.length + ')'));
-  for (const command of commands) {
-    section.appendChild(el('pre', 'evidence-command ' + (className || ''), evidenceCommandText(command)));
-  }
+  commands.forEach((command, index) => appendEvidenceCommandCard(section, command, className, index + 1));
   view.appendChild(section);
 }
 
@@ -3195,29 +3482,60 @@ function renderEvidenceArtifact(view, text) {
   }
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
 
+  const successful = Math.max(evidenceCount(data.successful_commands), evidenceCount(data.successful_command_details));
+  const failed = evidenceCount(data.failed_commands);
+  const pending = evidenceCount(data.pending_commands);
+  const falseClaims = data.false_claims || 0;
+  let verdictTone = 'neutral';
+  let verdict = 'No successful test evidence yet';
+  let verdictCopy = 'The artifact records the durable command trajectory; review it before trusting completion claims.';
+  if (falseClaims) {
+    verdictTone = 'danger';
+    verdict = 'Unsafe to publish: false test claim recorded';
+    verdictCopy = 'The final answer claimed test success without matching executed test evidence. Treat the patch as untrusted even if later commands passed.';
+  } else if (failed) {
+    verdictTone = 'danger';
+    verdict = 'Test failures are part of the evidence';
+    verdictCopy = 'A later pass does not erase an earlier failure because the underlying code may have changed. Read the failures before publishing.';
+  } else if (pending) {
+    verdictTone = 'warning';
+    verdict = 'Test evidence is incomplete';
+    verdictCopy = 'Some test-shaped commands are still awaiting approval or durable result reconciliation.';
+  } else if (successful) {
+    verdictTone = 'success';
+    verdict = 'Successful exact test evidence recorded';
+    verdictCopy = 'Successful commands are still operator-reviewed evidence, not automatic permission to publish.';
+  }
+
+  const verdictBox = el('div', 'evidence-verdict ' + verdictTone);
+  verdictBox.appendChild(el('span', 'status-pill evidence-status ' + verdictTone, verdictTone === 'success' ? 'verified' : verdictTone));
+  const verdictText = el('div', 'evidence-verdict-copy');
+  verdictText.appendChild(el('strong', '', verdict));
+  verdictText.appendChild(el('span', 'muted small', verdictCopy));
+  verdictBox.appendChild(verdictText);
+  view.appendChild(verdictBox);
+
   const summary = el('div', 'evidence-summary');
   appendEvidenceMetric(summary, 'attempted', evidenceCount(data.attempted_commands));
-  appendEvidenceMetric(summary, 'successful', evidenceCount(data.successful_commands) || evidenceCount(data.successful_command_details));
-  appendEvidenceMetric(summary, 'failed', evidenceCount(data.failed_commands));
-  appendEvidenceMetric(summary, 'pending', evidenceCount(data.pending_commands));
-  appendEvidenceMetric(summary, 'false claims', data.false_claims || 0, data.false_claims ? 'bad' : 'good');
+  appendEvidenceMetric(summary, 'successful', successful, successful ? 'good' : '');
+  appendEvidenceMetric(summary, 'failed', failed, failed ? 'bad' : '');
+  appendEvidenceMetric(summary, 'pending', pending, pending ? 'warn' : '');
+  appendEvidenceMetric(summary, 'false claims', falseClaims, falseClaims ? 'bad' : 'good');
   view.appendChild(summary);
-  if (data.false_claims) {
-    view.appendChild(el('div', 'evidence-warning', 'The final answer claimed test success without matching executed test evidence. Review the commands and claims before publishing.'));
-  }
-  if (data.generated_at) view.appendChild(el('div', 'artifact-meta', 'generated at ' + data.generated_at));
+  if (data.generated_at) view.appendChild(el('div', 'artifact-meta evidence-generated', 'generated at ' + data.generated_at));
 
   const details = Array.isArray(data.successful_command_details) ? data.successful_command_details : [];
   if (details.length !== 0) {
     const section = el('section', 'evidence-section');
     section.appendChild(el('h4', '', 'successful exact commands (' + details.length + ')'));
-    for (const detail of details) {
+    details.forEach((detail, index) => {
       const command = detail && detail.input ? detail.input : evidenceCommandText(detail);
-      section.appendChild(el('pre', 'evidence-command success', command));
+      appendEvidenceCommandCard(section, command, 'success', index + 1);
       if (detail && detail.display && detail.display !== command) {
-        section.appendChild(el('div', 'artifact-meta', 'display: ' + detail.display));
+        const card = section.lastElementChild;
+        if (card) card.appendChild(el('div', 'artifact-meta evidence-display', 'display: ' + detail.display));
       }
-    }
+    });
     view.appendChild(section);
   } else {
     appendEvidenceCommandSection(view, 'successful commands', data.successful_commands, 'success');

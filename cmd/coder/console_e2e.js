@@ -990,6 +990,215 @@ async function main() {
     assert.equal(chunkReview.final.rawLength, 200001);
     assert.ok(chunkReview.final.complete.includes('full artifact bytes'));
 
+    const samplePatch = [
+      'diff --git a/src/app.go b/src/app.go',
+      'index 1111111..2222222 100644',
+      '--- a/src/app.go',
+      '+++ b/src/app.go',
+      '@@ -1,3 +1,3 @@',
+      ' package main',
+      '-func old() {}',
+      '+func new() {}',
+      ' func keep() {}',
+      'diff --git a/docs/new.md b/docs/new.md',
+      'new file mode 100644',
+      'index 0000000..3333333',
+      '--- /dev/null',
+      '+++ b/docs/new.md',
+      '@@ -0,0 +1,2 @@',
+      '+# New',
+      '+',
+      '',
+    ].join('\n');
+    const reviewWorkspace = await cdp.evaluate(`(() => {
+      const view = document.querySelector('#artifactView');
+      let calls = 0;
+      const patch = ${JSON.stringify(samplePatch)};
+      renderArtifact('patch.diff', patch, false, () => { calls++; });
+      const rendered = !!document.querySelector('.patch-workspace');
+      const navButtons = [...document.querySelectorAll('.patch-file-nav')];
+      const firstFile = document.querySelector('#patch-file-0');
+      if (firstFile) firstFile.open = false;
+      navButtons[0].click();
+      const result = {
+        rendered,
+        calls,
+        files: document.querySelectorAll('.diff-file').length,
+        navFiles: navButtons.length,
+        firstPath: document.querySelector('#patch-file-0 .diff-file-path')?.textContent || '',
+        secondStatus: document.querySelector('#patch-file-1 .diff-file-status')?.textContent || '',
+        totalStats: document.querySelector('.patch-total-stats')?.textContent || '',
+        navOpenedAfterClick: firstFile?.open === true,
+        exactBytesMounted: view.textContent.includes('diff --git a/src/app.go b/src/app.go') && view.textContent.includes('func old() {}') && view.textContent.includes('# New') && view.textContent.includes('index 1111111..2222222'),
+      };
+      view.textContent = '';
+      return result;
+    })()`);
+    assert.deepEqual(reviewWorkspace, {
+      rendered: true,
+      calls: 1,
+      files: 2,
+      navFiles: 2,
+      firstPath: 'src/app.go',
+      secondStatus: 'added',
+      totalStats: '+3 −1',
+      navOpenedAfterClick: true,
+      exactBytesMounted: true,
+    });
+
+    const trickyPatch = [
+      'diff --git a/counter.js b/counter.js',
+      'index 1..2 100644',
+      '--- a/counter.js',
+      '+++ b/counter.js',
+      '@@ -1,2 +1,2 @@',
+      '---- horizontal markdown rule',
+      '+++i;',
+      '',
+    ].join('\n');
+    const duplicateModePatch = [
+      'diff --git a/tool.sh b/tool.sh',
+      'index 1..2 100644',
+      '--- a/tool.sh',
+      '+++ b/tool.sh',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new',
+      'diff --git a/tool.sh b/tool.sh',
+      'old mode 100644',
+      'new mode 100755',
+      '',
+    ].join('\n');
+    const spaceCollisionPatch = [
+      'diff --git a/Plan b/config.json b/Plan b/config.json',
+      'index 1..2 100644',
+      '--- a/Plan b/config.json\t',
+      '+++ b/Plan b/config.json\t',
+      '@@ -1 +1,2 @@',
+      ' x',
+      '+y',
+      'diff --git a/config.json b/config.json',
+      'index 1..2 100644',
+      '--- a/config.json',
+      '+++ b/config.json',
+      '@@ -1 +1,2 @@',
+      ' x',
+      '+y',
+      '',
+    ].join('\n');
+    const quotedPathPatch = [
+      'diff --git "a/weird\\nname.txt" "b/weird\\nname.txt"',
+      'index 1..2 100644',
+      '--- "a/weird\\nname.txt"',
+      '+++ "b/weird\\nname.txt"',
+      '@@ -1 +1 @@',
+      '-x',
+      '+xy',
+      '',
+    ].join('\n');
+    const patchParserRegression = await cdp.evaluate(`(() => {
+      const view = document.querySelector('#artifactView');
+      renderArtifact('patch.diff', ${JSON.stringify(trickyPatch)}, false, null);
+      const tricky = {
+        stats: document.querySelector('.patch-total-stats')?.textContent || '',
+        addedLine: document.querySelector('.diff-add')?.textContent || '',
+        deletedLine: document.querySelector('.diff-del')?.textContent || '',
+      };
+      view.textContent = '';
+      renderArtifact('patch.diff', ${JSON.stringify(duplicateModePatch)}, false, null);
+      const duplicate = {
+        files: document.querySelectorAll('.diff-file').length,
+        navFiles: document.querySelectorAll('.patch-file-nav').length,
+        stats: document.querySelector('.patch-total-stats')?.textContent || '',
+        gitHeaders: [...document.querySelectorAll('.diff-meta')].filter((row) => row.textContent.startsWith('diff --git ')).length,
+        modeVisible: view.textContent.includes('old mode 100644') && view.textContent.includes('new mode 100755'),
+      };
+      view.textContent = '';
+      renderArtifact('patch.diff', ${JSON.stringify(spaceCollisionPatch)}, false, null);
+      const spaced = {
+        files: document.querySelectorAll('.diff-file').length,
+        navFiles: document.querySelectorAll('.patch-file-nav').length,
+        firstPath: document.querySelector('#patch-file-0 .diff-file-path')?.textContent || '',
+        secondPath: document.querySelector('#patch-file-1 .diff-file-path')?.textContent || '',
+        stats: document.querySelector('.patch-total-stats')?.textContent || '',
+      };
+      view.textContent = '';
+      renderArtifact('patch.diff', ${JSON.stringify(quotedPathPatch)}, false, null);
+      const quoted = {
+        path: document.querySelector('#patch-file-0 .diff-file-path')?.textContent || '',
+        stats: document.querySelector('.patch-total-stats')?.textContent || '',
+      };
+      view.textContent = '';
+      return { tricky, duplicate, spaced, quoted };
+    })()`);
+    assert.deepEqual(patchParserRegression, {
+      tricky: { stats: '+1 −1', addedLine: '+++i;', deletedLine: '---- horizontal markdown rule' },
+      duplicate: { files: 1, navFiles: 1, stats: '+1 −1', gitHeaders: 2, modeVisible: true },
+      spaced: { files: 2, navFiles: 2, firstPath: 'Plan b/config.json', secondPath: 'config.json', stats: '+2 −0' },
+      quoted: { path: 'weird\nname.txt', stats: '+1 −1' },
+    });
+
+    const sampleEvidence = {
+      version: 1,
+      generated_at: '2026-12-14T10:00:00Z',
+      attempted_commands: ['go test ./...', 'npm test'],
+      successful_commands: ['go test'],
+      successful_command_details: [{ input: 'go test ./...', display: 'go test' }],
+      failed_commands: ['npm test'],
+      pending_commands: [{ id: 'tool-1', command: 'pytest ./pkg' }],
+      claims: ['all tests passed'],
+      false_claims: 1,
+    };
+    const evidenceWorkspace = await cdp.evaluate(`(() => {
+      const view = document.querySelector('#artifactView');
+      let calls = 0;
+      renderArtifact('evidence.json', ${JSON.stringify(JSON.stringify(sampleEvidence, null, 2))}, false, () => { calls++; });
+      const rendered = !!document.querySelector('.evidence-verdict');
+      const result = {
+        rendered,
+        calls,
+        verdict: document.querySelector('.evidence-verdict-copy strong')?.textContent || '',
+        status: document.querySelector('.evidence-verdict .evidence-status')?.textContent || '',
+        metrics: [...document.querySelectorAll('.evidence-metric-value')].map((node) => node.textContent),
+        commandCards: document.querySelectorAll('.evidence-command-card').length,
+        exactInputVisible: view.textContent.includes('go test ./...'),
+        rawJSONAvailable: !!document.querySelector('.artifact-raw-details'),
+      };
+      view.textContent = '';
+      return result;
+    })()`);
+    assert.deepEqual(evidenceWorkspace, {
+      rendered: true,
+      calls: 1,
+      verdict: 'Unsafe to publish: false test claim recorded',
+      status: 'danger',
+      metrics: ['2', '1', '1', '1', '1'],
+      commandCards: 5,
+      exactInputVisible: true,
+      rawJSONAvailable: true,
+    });
+    log('artifact review workspace renders file-level patch navigation and evidence verdicts');
+    await cdp.evaluate(`document.querySelector('[data-detail-tab="artifacts"]').click()`);
+    const evidenceShotReady = await cdp.evaluate(`(() => {
+      const view = document.querySelector('#artifactView');
+      view.textContent = '';
+      renderArtifact('evidence.json', ${JSON.stringify(JSON.stringify(sampleEvidence, null, 2))}, false, null);
+      return !!document.querySelector('.evidence-verdict') && !document.querySelector('[data-detail-panel="artifacts"]').hidden;
+    })()`);
+    assert.equal(evidenceShotReady, true, 'evidence screenshot must capture the visible artifacts panel');
+    const evidenceShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    fs.writeFileSync(path.join(shotDir, 'console-evidence-review.png'), Buffer.from(evidenceShot.data, 'base64'));
+
+    const artifactShotReady = await cdp.evaluate(`(() => {
+      const view = document.querySelector('#artifactView');
+      view.textContent = '';
+      renderArtifact('patch.diff', ${JSON.stringify(samplePatch)}, false, null);
+      return !!document.querySelector('.patch-workspace') && !document.querySelector('[data-detail-panel="artifacts"]').hidden;
+    })()`);
+    assert.equal(artifactShotReady, true, 'artifact review screenshot must capture the visible artifacts panel');
+    const artifactShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    fs.writeFileSync(path.join(shotDir, 'console-artifact-review.png'), Buffer.from(artifactShot.data, 'base64'));
+
     const automaticReloadReview = await cdp.evaluate(`(async () => {
       const originalFetch = window.fetch;
       const taskID = state.selected;
