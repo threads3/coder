@@ -1046,6 +1046,31 @@ async function main() {
       exactBytesMounted: true,
     });
 
+    const trickyPatch = [
+      'diff --git a/counter.js b/counter.js',
+      'index 1..2 100644',
+      '--- a/counter.js',
+      '+++ b/counter.js',
+      '@@ -1,2 +1,2 @@',
+      '---- horizontal markdown rule',
+      '+++i;',
+      '',
+    ].join('\n');
+    const patchParserRegression = await cdp.evaluate(`(() => {
+      const view = document.querySelector('#artifactView');
+      renderArtifact('patch.diff', ${JSON.stringify(trickyPatch)}, false, null);
+      const tricky = {
+        stats: document.querySelector('.patch-total-stats')?.textContent || '',
+        addedLine: document.querySelector('.diff-add')?.textContent || '',
+        deletedLine: document.querySelector('.diff-del')?.textContent || '',
+      };
+      view.textContent = '';
+      return { tricky };
+    })()`);
+    assert.deepEqual(patchParserRegression, {
+      tricky: { stats: '+1 −1', addedLine: '+++i;', deletedLine: '---- horizontal markdown rule' },
+    });
+
     const sampleEvidence = {
       version: 1,
       generated_at: '2026-12-14T10:00:00Z',

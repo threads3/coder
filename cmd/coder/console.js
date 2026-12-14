@@ -3169,6 +3169,7 @@ function parsePatchArtifactFiles(text) {
         additions: 0,
         deletions: 0,
         binary: false,
+        inHunk: false,
       };
       files.push(current);
       continue;
@@ -3190,8 +3191,12 @@ function parsePatchArtifactFiles(text) {
       current.newPath = line.slice('rename to '.length);
       current.path = current.newPath;
     } else if (line.startsWith('Binary files ')) current.binary = true;
-    if (line.startsWith('+') && !line.startsWith('+++')) current.additions++;
-    if (line.startsWith('-') && !line.startsWith('---')) current.deletions++;
+    if (line.startsWith('@@')) current.inHunk = true;
+    // Inside a hunk every leading +/- is patch content, even when the source
+    // line itself begins with ++ or ---. Header names such as +++ b/file occur
+    // before the first hunk and therefore must not be confused with content.
+    if (current.inHunk && line.startsWith('+')) current.additions++;
+    if (current.inHunk && line.startsWith('-')) current.deletions++;
   }
   return files;
 }
@@ -3257,12 +3262,14 @@ function renderPatchArtifact(view, text) {
     // the review surface to the convenience filename label. Quoted/escaped
     // paths and mode information can be security-relevant in a patch review.
     body.appendChild(el('span', 'diff-meta', file.header));
+    let inHunk = false;
     for (const line of file.lines) {
+      if (line.startsWith('@@')) inHunk = true;
       let kind = 'diff-context';
       if (line.startsWith('@@')) kind = 'diff-hunk';
-      else if (line.startsWith('+') && !line.startsWith('+++')) kind = 'diff-add';
-      else if (line.startsWith('-') && !line.startsWith('---')) kind = 'diff-del';
-      else if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('---') || line.startsWith('+++') || line.startsWith('\\')) kind = 'diff-meta';
+      else if (inHunk && line.startsWith('+')) kind = 'diff-add';
+      else if (inHunk && line.startsWith('-')) kind = 'diff-del';
+      else if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('---') || line.startsWith('+++') || line.startsWith('old mode ') || line.startsWith('new mode ') || line.startsWith('similarity index ') || line.startsWith('rename from ') || line.startsWith('rename to ') || line.startsWith('\\')) kind = 'diff-meta';
       // Rows are block-level rather than newline-terminated; adding both would
       // render a blank visual line after every diff row.
       const row = el('span', kind, line);
