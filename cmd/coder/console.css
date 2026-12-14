@@ -1143,12 +1143,7 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   background: transparent;
 }
 .transcript-message.queued {
-  border-style: dashed;
   opacity: .78;
-}
-.transcript-message.failed {
-  border-color: color-mix(in srgb, var(--danger) 50%, var(--border));
-  opacity: 1;
 }
 .transcript-message.cancelled {
   opacity: .56;
@@ -1156,7 +1151,7 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 .transcript-actions {
   display: flex;
   justify-content: flex-end;
-  margin-top: 6px;
+  margin-top: -1px;
 }
 .small-button {
   min-height: 24px;
@@ -1165,12 +1160,23 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 }
 .transcript-message.user {
   justify-self: end;
+  justify-items: end;
   width: fit-content;
   max-width: min(690px, 88%);
+}
+.transcript-user-bubble {
+  width: fit-content;
+  max-width: 100%;
   padding: 10px 13px;
   border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
   border-radius: 17px 17px 5px 17px;
   background: color-mix(in srgb, var(--panel-muted) 82%, transparent);
+}
+.transcript-message.user.queued .transcript-user-bubble {
+  border-style: dashed;
+}
+.transcript-message.user.failed .transcript-user-bubble {
+  border-color: color-mix(in srgb, var(--danger) 50%, var(--border));
 }
 .transcript-message.assistant {
   justify-self: start;
@@ -1181,11 +1187,36 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   width: 100%;
 }
 .transcript-role {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 9px;
+  width: 100%;
   color: var(--faint);
   font-size: 10px;
   font-weight: 680;
   letter-spacing: .04em;
   text-transform: uppercase;
+}
+.transcript-role-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transcript-time {
+  flex: 0 0 auto;
+  color: var(--faint);
+  font-weight: 560;
+  letter-spacing: .02em;
+  text-transform: none;
+}
+.transcript-lifecycle {
+  width: 100%;
+  color: var(--faint);
+  font-size: 10px;
+  line-height: 1.35;
+  text-align: right;
 }
 .transcript-text {
   color: var(--text);

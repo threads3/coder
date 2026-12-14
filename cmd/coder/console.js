@@ -1237,6 +1237,47 @@ function transcriptText(value, limit) {
   return text.slice(0, limit) + '\n… truncated in console; use the durable thread entries for the complete content …';
 }
 
+function transcriptTimeLabel(value) {
+  const date = new Date(value || '');
+  if (!value || Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  const sameDay = date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
+  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  if (sameDay) return time;
+  return date.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + time;
+}
+
+function appendTranscriptRole(card, label, timeValue) {
+  const role = el('div', 'transcript-role');
+  role.appendChild(el('span', 'transcript-role-name', label));
+  const time = transcriptTimeLabel(timeValue);
+  if (time) {
+    const stamp = el('span', 'transcript-time', time);
+    stamp.title = String(timeValue);
+    role.appendChild(stamp);
+  }
+  card.appendChild(role);
+  return role;
+}
+
+function appendUserMessageContent(card, text) {
+  // Chat bubbles should contain only the words the operator wrote. Durable
+  // admission state is meaningful, but it is lifecycle metadata rather than
+  // user speech; keeping it outside the bubble is what makes the transcript
+  // read like a conversation instead of an operations log.
+  const bubble = el('div', 'transcript-user-bubble');
+  appendTranscriptMarkdown(bubble, transcriptText(text, 6000));
+  card.appendChild(bubble);
+  return bubble;
+}
+
+function appendTranscriptLifecycle(card, text, detailText) {
+  const row = el('div', 'transcript-lifecycle', text);
+  if (detailText) row.title = detailText;
+  card.appendChild(row);
+  return row;
+}
+
 function transcriptBlockText(block) {
   if (!block) return '';
   if (block.text) return block.text;
@@ -1497,12 +1538,12 @@ function appendQueuedOperatorMessages(box, inputKeys) {
       rendered++;
     } else if (!consumedByRun) {
       const card = el('div', 'transcript-message user queued');
-      card.appendChild(el('div', 'transcript-role', 'you · opening input'));
-      appendTranscriptMarkdown(card, transcriptText(openingProvision.spec.prompt, 6000));
+      appendTranscriptRole(card, 'you', openingProvision.created_at);
+      appendUserMessageContent(card, openingProvision.spec.prompt);
       const status = openingProvision.run_id
-        ? 'Admitted to durable run ' + openingProvision.run_id + '; the transcript appears when execution records it.'
-        : 'Remote provisioning completed before the run ID was visible; waiting for durable execution evidence.';
-      card.appendChild(el('div', 'muted small', status));
+        ? 'Accepted for execution; waiting for the execution transcript.'
+        : 'Provisioning finished; waiting for durable execution evidence.';
+      appendTranscriptLifecycle(card, status, openingProvision.run_id ? 'run ' + openingProvision.run_id : '');
       box.appendChild(card);
       rendered++;
     }
@@ -1519,20 +1560,19 @@ function appendQueuedOperatorMessages(box, inputKeys) {
     if (!failed && !cancelled && inputKeys && inputKeys.has('operator-message/' + message.id)) continue;
     const publicationAttempted = Number(message.attempt_count || 0) > 0;
     const card = el('div', 'transcript-message user queued' + (failed ? ' failed' : '') + (cancelled ? ' cancelled' : ''));
-    const label = failed ? 'you · not admitted' : (cancelled ? 'you · cancelled' : (message.state === 'admitted' ? 'you · admitted' : (message.state === 'admitting' ? 'you · admitting' : 'you · queued')));
-    card.appendChild(el('div', 'transcript-role', label));
-    appendTranscriptMarkdown(card, transcriptText(operatorText, 6000));
+    appendTranscriptRole(card, 'you', message.created_at);
+    appendUserMessageContent(card, operatorText);
     let status = failed
-      ? 'Admission failed: ' + (message.error || 'unknown error')
+      ? 'Could not be admitted: ' + (message.error || 'unknown error')
       : (cancelled
         ? 'Cancelled before admission; this input will not execute.'
         : (message.state === 'admitted'
-          ? 'Admitted to durable run ' + (message.run_id || '(pending run id)') + '; the transcript appears when execution records it.'
+          ? 'Accepted for execution; waiting for the execution transcript.'
           : (message.state === 'admitting'
-            ? 'Admission is in progress; cancellation cannot race queue publication safely.'
+            ? 'Admission in progress; cancellation is unavailable.'
             : (publicationAttempted
-              ? 'Admission is being retried after an uncertain queue-publication result; safe recall is unavailable. If admission completes, cancel the resulting run instead.'
-              : 'Durable input is waiting for the next safe turn boundary.'))));
+              ? 'Retrying after an uncertain queue result; cancellation is unavailable.'
+              : 'Queued; runs at the next safe turn boundary.'))));
     if (!failed && message.state === 'admitted' && message.run_id) {
       const detail = state.selectedDetail || {};
       const runsState = state.runs.get(detail.task_id) || { items: [] };
@@ -1548,21 +1588,20 @@ function appendQueuedOperatorMessages(box, inputKeys) {
         // Cancellation is especially important before worker startup: the run
         // row can be terminal without ever recording this input. Do not keep
         // promising a future transcript for a run that can no longer execute.
-        status = 'Run ' + message.run_id + ' ended as ' + run.status + ' before this exact input receipt was visible; it will not execute as part of that run. Send the instruction again if it is still needed.';
+        status = 'Run ended as ' + run.status + ' before recording this input; it will not execute there. Send the instruction again if it is still needed.';
       } else if (run && run.status === 'running') {
-        status = 'Admitted to durable run ' + message.run_id + '; execution has started and the transcript appears when the input is recorded.';
+        status = 'Execution started; waiting for the input transcript.';
       }
     }
-    card.appendChild(el('div', 'muted small', status));
-    if (message.state === 'queued' || message.state === 'admitting') {
-      const recallable = message.state === 'queued' && !publicationAttempted;
+    appendTranscriptLifecycle(card, status, message.run_id ? 'run ' + message.run_id : '');
+    const recallable = message.state === 'queued' && !publicationAttempted;
+    if (recallable) {
       const actions = el('div', 'transcript-actions');
-      const cancel = el('button', 'secondary small-button', state.cancelingOperatorMessages.has(message.id) ? 'Cancelling…' : (recallable ? 'Cancel before admission' : 'Cancellation unavailable'));
+      const cancel = el('button', 'secondary small-button', state.cancelingOperatorMessages.has(message.id) ? 'Cancelling…' : 'Cancel');
       cancel.type = 'button';
-      cancel.disabled = !recallable || state.cancelingOperatorMessages.has(message.id);
-      if (message.state === 'admitting') cancel.title = 'Admission is already in progress; cancellation cannot race queue publication safely.';
-      if (publicationAttempted) cancel.title = 'This input already crossed an uncertain queue-publication attempt; wait for admission or terminal failure, then cancel the resulting run if needed.';
-      if (recallable) cancel.addEventListener('click', () => cancelOperatorMessage(message));
+      cancel.disabled = state.cancelingOperatorMessages.has(message.id);
+      cancel.title = 'Recall this queued input before admission; once admission starts, cancellation cannot race queue publication safely.';
+      cancel.addEventListener('click', () => cancelOperatorMessage(message));
       actions.appendChild(cancel);
       card.appendChild(actions);
     }
@@ -1634,13 +1673,18 @@ function renderTranscript(record) {
     // mixed content attached to its original author.
     const displayRole = toolResultOnly ? 'tool' : (message.role || 'unknown');
     const card = el('div', 'transcript-message ' + displayRole);
-    const visibleRole = toolResultOnly ? 'tool' : (message.role === 'user' ? 'you' : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown')));
-    const title = el('div', 'transcript-role', visibleRole);
-    if (entry.type === 'injected' && entry.data && entry.data.source) title.textContent += ' · injected by ' + entry.data.source;
-    card.appendChild(title);
+    let visibleRole = toolResultOnly ? 'tool' : (message.role === 'user' ? 'you' : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown')));
+    if (entry.type === 'injected' && entry.data && entry.data.source) visibleRole += ' · injected by ' + entry.data.source;
+    appendTranscriptRole(card, visibleRole, entry.time);
     const operatorText = operatorPromptByEntry.get(entry.id);
-    if (operatorText !== undefined && message.role === 'user') {
-      appendTranscriptMarkdown(card, transcriptText(operatorText, 6000));
+    if (displayRole === 'user') {
+      const bubble = el('div', 'transcript-user-bubble');
+      if (operatorText !== undefined) {
+        appendTranscriptMarkdown(bubble, transcriptText(operatorText, 6000));
+      } else {
+        for (const block of message.content || []) renderTranscriptBlock(bubble, block, transcriptToolNames);
+      }
+      if (bubble.childNodes.length) card.appendChild(bubble);
     } else {
       for (const block of message.content || []) renderTranscriptBlock(card, block, transcriptToolNames);
     }
@@ -2879,7 +2923,14 @@ function renderChatRunStatus(runsState) {
   badge.textContent = status;
   const activeCount = activeItems.length;
   $('chatRunStatusTitle').textContent = active.status === 'running' ? 'coder is working' : 'coder run queued';
-  $('chatRunStatusCopy').textContent = (active.id || 'missing run id') + (activeCount > 1 ? ' · ' + activeCount + ' active runs' : '') + ' · cancellation stops at durable execution boundaries';
+  // Run ids are routing/debug identifiers, not conversation content. Keep the
+  // near-composer copy action-oriented and expose the exact id through the
+  // strip tooltip plus the full Runs tab.
+  strip.title = active.id ? 'run ' + active.id : '';
+  $('chatRunStatusCopy').textContent = (active.status === 'running'
+    ? 'Executing now; Stop requests cancellation at the next durable boundary.'
+    : 'Waiting for execution capacity; Stop cancels this queued run.')
+    + (activeCount > 1 ? ' ' + activeCount + ' active runs total.' : '');
   const button = $('chatCancelRunButton');
   const canceling = state.cancelingRuns.has(runCancelKey(detail.thread_id || '', active.id || ''));
   button.disabled = !detail.thread_id || canceling;
