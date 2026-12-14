@@ -10,11 +10,11 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "check": "node --check main.js && node --check preload.js && node --check build-service.js && node --check smoke-dist.js && node --check smoke-packaged-launch.js",
+    "check": "node --check main.js && node --check preload.js && node --check build-service.js && node --check dist.js && node --check smoke-dist.js && node --check smoke-packaged-launch.js",
     "build:service": "node build-service.js",
-    "dist:dir": "npm run build:service && electron-builder --dir --publish never",
+    "dist:dir": "node dist.js dir",
     "dist:smoke": "npm run dist:dir && node smoke-dist.js",
-    "dist": "npm run build:service && electron-builder --linux AppImage deb --publish never",
+    "dist": "node dist.js full",
     "postinstall": "node node_modules/electron/install.js"
   },
   "devDependencies": {
