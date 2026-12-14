@@ -51,6 +51,7 @@ func evalCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	if flags.NArg() != 0 || strings.TrimSpace(*out) == "" {
 		return fail(errors.New("usage: coder eval --out <dir> [--dataset <jsonl>] [--instances <ids>] [options]"))
 	}
+	*mode = t3.CanonicalApprovalMode(*mode)
 	if err := t3.ValidateApprovalMode(*mode); err != nil {
 		return fail(err)
 	}

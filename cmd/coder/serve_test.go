@@ -231,7 +231,7 @@ func TestServiceControlApprovalModeUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	item.Model = "openai:fixture"
-	item.ApprovalMode = "ask"
+	item.ApprovalMode = "ASK"
 	item.SessionBackend = workspace.SessionBackendSharedSQL
 	item.Thread = t3.ServiceThreadID(item.ID)
 	item.PublishedURL = "https://github.com/owner/repo/pull/7"
@@ -251,6 +251,22 @@ func TestServiceControlApprovalModeUpdate(t *testing.T) {
 	api := httptest.NewServer(control.handler("control-token", service.Handler()))
 	defer api.Close()
 	url := api.URL + "/coder/v1/tasks/" + item.ID + "/approval-mode"
+	detailURL := api.URL + "/coder/v1/tasks/" + item.ID
+
+	code, body := serviceControlRequest(t, api.Client(), "GET", detailURL, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("initial approval mode detail %d: %s", code, body)
+	}
+	var detail serviceTaskDetailResponse
+	if err := json.Unmarshal(body, &detail); err != nil {
+		t.Fatal(err)
+	}
+	// ASK is valid input to x/code's case-insensitive parser, but it is not a
+	// distinct durable policy. The console projection and mutation CAS must both
+	// use the canonical spelling or every lowercase browser base remains stale.
+	if detail.ApprovalMode != "ask" || !detail.ApprovalModeControl {
+		t.Fatalf("legacy uppercase mode was not projected canonically: %+v", detail)
+	}
 
 	if code, body := serviceControlRequest(t, api.Client(), "POST", url, "", map[string]string{"approval_mode": "auto", "base_approval_mode": "ask"}); code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated approval mode %d: %s", code, body)
@@ -264,7 +280,7 @@ func TestServiceControlApprovalModeUpdate(t *testing.T) {
 	if code, body := serviceControlRequest(t, api.Client(), "POST", url, "control-token", map[string]string{"approval_mode": "auto", "base_approval_mode": "sometimes"}); code != http.StatusBadRequest {
 		t.Fatalf("invalid base approval mode %d: %s", code, body)
 	}
-	code, body := serviceControlRequest(t, api.Client(), "POST", url, "control-token", map[string]string{"approval_mode": "AUTO", "base_approval_mode": "ask"})
+	code, body = serviceControlRequest(t, api.Client(), "POST", url, "control-token", map[string]string{"approval_mode": "AUTO", "base_approval_mode": "ask"})
 	if code != http.StatusOK {
 		t.Fatalf("approval mode update %d: %s", code, body)
 	}
@@ -304,12 +320,11 @@ func TestServiceControlApprovalModeUpdate(t *testing.T) {
 	// While that workflow is unresolved, a local mode write could otherwise
 	// look durable yet never reach the target checkout. The control plane must
 	// fail closed until the migration is completed or cancelled.
-	detailURL := api.URL + "/coder/v1/tasks/" + item.ID
 	code, body = serviceControlRequest(t, api.Client(), "GET", detailURL, "control-token", nil)
 	if code != http.StatusOK {
 		t.Fatalf("approval mode detail %d: %s", code, body)
 	}
-	var detail serviceTaskDetailResponse
+	detail = serviceTaskDetailResponse{}
 	if err := json.Unmarshal(body, &detail); err != nil {
 		t.Fatal(err)
 	}

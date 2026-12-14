@@ -255,6 +255,16 @@ type session struct {
 	closeStore func() error
 }
 
+// CanonicalApprovalMode returns the durable spelling for a mode accepted by
+// x/code's intentionally case-insensitive CLI parser. The parser treats plan,
+// ask, auto and yolo case-insensitively, while coder's compare-and-swap record
+// transitions are exact bytes; every boundary that accepts operator input must
+// therefore store this canonical form instead of preserving a cosmetic capital
+// letter as a permanently conflicting policy value.
+func CanonicalApprovalMode(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
 func ValidateApprovalMode(s string) error {
 	_, err := code.ParseApprovalMode(s)
 	return err

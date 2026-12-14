@@ -333,6 +333,7 @@ func validateServiceIssueWatchRequest(request serviceIssueWatchRequest, launch t
 	if approvalMode == "" {
 		approvalMode = launch.ApprovalMode
 	}
+	approvalMode = t3.CanonicalApprovalMode(approvalMode)
 	if err := t3.ValidateApprovalMode(approvalMode); err != nil {
 		return t3.ServiceIssueWatch{}, err
 	}

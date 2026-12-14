@@ -282,7 +282,7 @@ func summarizeServiceTask(w workspace.Workspace, registered bool) serviceTaskSum
 		Workspace:       w.Path,
 		InPlace:         w.InPlace,
 		Model:           w.Model,
-		ApprovalMode:    w.ApprovalMode,
+		ApprovalMode:    t3.CanonicalApprovalMode(w.ApprovalMode),
 		SessionBackend:  w.SessionBackend,
 		IssueURL:        w.IssueURL,
 		IssueRepository: w.IssueRepository,

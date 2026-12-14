@@ -83,6 +83,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if *output != "text" && (*output != "jsonl" || !headless) {
 		return fail(errors.New("--output accepts text, or jsonl with -p/--issue"))
 	}
+	*mode = t3.CanonicalApprovalMode(*mode)
 	if err := t3.ValidateApprovalMode(*mode); err != nil {
 		return fail(err)
 	}

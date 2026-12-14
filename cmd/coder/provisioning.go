@@ -511,6 +511,7 @@ func executeServiceProvision(ctx context.Context, state string, service *t3.Serv
 	if err != nil {
 		return "", "", fmt.Errorf("resolve target worker model: %w", err)
 	}
+	spec.ApprovalMode = t3.CanonicalApprovalMode(spec.ApprovalMode)
 	if err := t3.ValidateApprovalMode(spec.ApprovalMode); err != nil {
 		return "", "", fmt.Errorf("validate provision approval mode: %w", err)
 	}

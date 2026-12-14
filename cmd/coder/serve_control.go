@@ -958,8 +958,8 @@ func (c serviceControl) approvalMode(w http.ResponseWriter, r *http.Request) {
 	// durable control plane must still canonicalize before compare-and-swap:
 	// otherwise AUTO and auto would validate to the same policy while stale-base
 	// comparisons treated them as different bytes.
-	mode := strings.ToLower(strings.TrimSpace(request.ApprovalMode))
-	base := strings.ToLower(strings.TrimSpace(request.BaseApprovalMode))
+	mode := t3.CanonicalApprovalMode(request.ApprovalMode)
+	base := t3.CanonicalApprovalMode(request.BaseApprovalMode)
 	if mode == "" || base == "" {
 		writeServiceError(w, http.StatusBadRequest, errors.New("approval_mode and base_approval_mode are required"))
 		return
@@ -1003,7 +1003,12 @@ func (c serviceControl) approvalMode(w http.ResponseWriter, r *http.Request) {
 		if err := c.approvalModeMutationAllowed(r.Context(), *next); err != nil {
 			return err
 		}
-		if next.ApprovalMode == mode {
+		// x/code has always interpreted modes case-insensitively. Compare the
+		// durable record in that same policy space; a task launched as AUTO must
+		// not make every lowercase browser base look stale merely because the
+		// migration to canonical spellings happened after the record was written.
+		current := t3.CanonicalApprovalMode(next.ApprovalMode)
+		if current == mode {
 			return nil
 		}
 		// Thread is itself operator-mutable through /fork and merge-based record
@@ -1013,7 +1018,7 @@ func (c serviceControl) approvalMode(w http.ResponseWriter, r *http.Request) {
 		if err := t3.ApprovalModeChangeSupported(r.Context(), c.service.ThreadStore(), next.Thread); err != nil {
 			return err
 		}
-		if next.ApprovalMode != base {
+		if current != base {
 			return errApprovalModeBaseConflict
 		}
 		next.ApprovalMode = mode
@@ -1378,8 +1383,9 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 		launch.Model = modelSpec
 	}
 	if strings.TrimSpace(request.ApprovalMode) != "" {
-		launch.ApprovalMode = strings.TrimSpace(request.ApprovalMode)
+		launch.ApprovalMode = t3.CanonicalApprovalMode(request.ApprovalMode)
 	}
+	launch.ApprovalMode = t3.CanonicalApprovalMode(launch.ApprovalMode)
 	if err := t3.ValidateApprovalMode(launch.ApprovalMode); err != nil {
 		writeServiceError(w, http.StatusBadRequest, err)
 		return

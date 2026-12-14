@@ -85,6 +85,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if flags.NArg() != 0 || *workers < 0 || *issuePollInterval < 0 || *issuePollInterval != 0 && *issuePollInterval < 5*time.Second {
 		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--token-file <path>] [--tls-cert-file <path> --tls-key-file <path>] [--tls-client-ca-file <path>] [--model provider:name] [--approve-mode mode] [--issue-poll-interval 30s] [--github-webhook-secret-file <path>] [run governance flags]; issue poll interval must be 0 or at least 5s"))
 	}
+	*mode = t3.CanonicalApprovalMode(*mode)
 	if err := t3.ValidateApprovalMode(*mode); err != nil {
 		return fail(err)
 	}
