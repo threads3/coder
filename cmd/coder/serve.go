@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -22,8 +24,15 @@ import (
 
 // serveHTTP is a narrow test seam around the blocking HTTP listener loop. Tests
 // use it to inject the abnormal listener failure path; production behavior is
-// exactly http.Server.Serve and no service state passes through the hook.
+// exactly http.Server.Serve or ServeTLS according to the already validated
+// startup configuration, and no service state passes through the hook.
 var serveHTTP = func(server *http.Server, listener net.Listener) error {
+	if server.TLSConfig != nil {
+		// Certificates are loaded during startup rather than passed as paths here,
+		// so key material is validated once and never needs to appear in process
+		// diagnostics or listener goroutine state.
+		return server.ServeTLS(listener, "", "")
+	}
 	return server.Serve(listener)
 }
 
@@ -63,6 +72,9 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	sandbox := addSandboxFlags(flags)
 	issuePollInterval := flags.Duration("issue-poll-interval", 30*time.Second, "GitHub issue watch poll interval (0 disables hosted issue polling)")
 	webhookSecretFile := flags.String("github-webhook-secret-file", "", "GitHub webhook HMAC secret file (alternative to CODER_GITHUB_WEBHOOK_SECRET)")
+	tlsCertFile := flags.String("tls-cert-file", "", "TLS certificate file for remote access (requires --tls-key-file)")
+	tlsKeyFile := flags.String("tls-key-file", "", "TLS private key file for remote access (requires --tls-cert-file)")
+	tlsClientCAFile := flags.String("tls-client-ca-file", "", "optional client CA file requiring verified client certificates")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -71,12 +83,12 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	fail := func(err error) int { return commandError(ctx, stderr, err) }
 	if flags.NArg() != 0 || *workers < 0 || *issuePollInterval < 0 || *issuePollInterval != 0 && *issuePollInterval < 5*time.Second {
-		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--token-file <path>] [--model provider:name] [--approve-mode mode] [--issue-poll-interval 30s] [--github-webhook-secret-file <path>] [run governance flags]; issue poll interval must be 0 or at least 5s"))
+		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--token-file <path>] [--tls-cert-file <path> --tls-key-file <path>] [--tls-client-ca-file <path>] [--model provider:name] [--approve-mode mode] [--issue-poll-interval 30s] [--github-webhook-secret-file <path>] [run governance flags]; issue poll interval must be 0 or at least 5s"))
 	}
 	if err := t3.ValidateApprovalMode(*mode); err != nil {
 		return fail(err)
 	}
-	if err := validateLoopbackAddr(*addr); err != nil {
+	if err := validateServiceListenConfig(*addr, *tlsCertFile, *tlsKeyFile, *tlsClientCAFile); err != nil {
 		return fail(err)
 	}
 	state, err := workspace.StateDir()
@@ -123,6 +135,10 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return fail(err)
 	}
 	if err := validateServiceTokenLocation(*tokenFile, workspaces); err != nil {
+		return fail(err)
+	}
+	tlsConfig, err := loadServiceTLSConfig(*tlsCertFile, *tlsKeyFile, *tlsClientCAFile, workspaces)
+	if err != nil {
 		return fail(err)
 	}
 	store, err := t3.OpenServiceStoreForState(ctx, state)
@@ -274,13 +290,18 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		close(retireWatchDone)
 	}
 	server := newServiceHTTPServer(control.handler(token, service.Handler()))
+	server.TLSConfig = tlsConfig
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- serveHTTP(server, listener) }()
 	workerDescription := fmt.Sprintf("%d embedded workers", *workers)
 	if *workers == 0 {
 		workerDescription = "control-plane only (execution requires independent coder worker processes)"
 	}
-	fmt.Fprintf(stderr, "coder service listening on http://%s (%d workspace agents, %s; token file %s)\n", listener.Addr(), len(workspaces), workerDescription, *tokenFile)
+	scheme := "http"
+	if tlsConfig != nil {
+		scheme = "https"
+	}
+	fmt.Fprintf(stderr, "coder service listening on %s://%s (%d workspace agents, %s; token file %s)\n", scheme, listener.Addr(), len(workspaces), workerDescription, *tokenFile)
 	var runErr error
 	shutdownHTTP := func() {
 		// Stop hosted intake automation before graceful HTTP shutdown begins. An
@@ -349,13 +370,23 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 // would let the model read operator credentials through an ordinary read_file
 // call even though the default sessions subtree is hidden from shell commands.
 func validateServiceTokenLocation(path string, workspaces []t3.ServiceWorkspace) error {
+	return validateSecurityFileOutsideWorkspaces(path, "service token file", workspaces)
+}
+
+// validateSecurityFileOutsideWorkspaces is the shared location boundary for
+// local files whose disclosure or modification can weaken control-plane or
+// transport security. Both the configured lexical location and its final target
+// must be outside every exported checkout; merely relying on file permissions
+// is insufficient because workspace file tools run as the service user and can
+// read or modify any service-owned file inside their exported root.
+func validateSecurityFileOutsideWorkspaces(path, kind string, workspaces []t3.ServiceWorkspace) error {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return err
 	}
 	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		return fmt.Errorf("resolve service token file: %w", err)
+		return fmt.Errorf("resolve %s: %w", kind, err)
 	}
 	for _, workspace := range workspaces {
 		root := workspace.Config.Workdir
@@ -365,20 +396,26 @@ func validateServiceTokenLocation(path string, workspaces []t3.ServiceWorkspace)
 		if canonical, err := filepath.EvalSymlinks(root); err == nil {
 			root = canonical
 		}
-		if resolved == root {
-			return fmt.Errorf("service token file %q must not be inside exported workspace %q", abs, root)
-		}
-		if rel, err := filepath.Rel(root, resolved); err == nil && filepath.IsLocal(rel) {
-			return fmt.Errorf("service token file %q must not be inside exported workspace %q", abs, root)
+		// Check both the operator-supplied lexical location and its final target.
+		// A symlink inside the workspace can currently point outside, but the model
+		// can replace that symlink before a later service restart and turn the
+		// approved path into attacker-controlled credential or trust material.
+		for _, candidate := range []string{abs, resolved} {
+			if candidate == root {
+				return fmt.Errorf("%s %q must not be inside exported workspace %q", kind, abs, root)
+			}
+			if rel, err := filepath.Rel(root, candidate); err == nil && filepath.IsLocal(rel) {
+				return fmt.Errorf("%s %q must not be inside exported workspace %q", kind, abs, root)
+			}
 		}
 	}
 	return nil
 }
 
-// validateLoopbackAddr keeps v0's bearer-token HTTP transport off physical
-// networks. Remote service access needs TLS/OIDC or a reverse proxy design;
-// accepting a token alone on an unencrypted wildcard listener would expose
-// both the token and full workspace execution capability.
+// validateLoopbackAddr keeps plaintext bearer-token HTTP off physical
+// networks. Accepting a token alone on an unencrypted wildcard listener would
+// expose both the token and full workspace execution capability to anyone who
+// can observe or reach that network path.
 func validateLoopbackAddr(addr string) error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -389,7 +426,120 @@ func validateLoopbackAddr(addr string) error {
 	}
 	ip := net.ParseIP(host)
 	if ip == nil || !ip.IsLoopback() {
-		return errors.New("coder serve v0 only supports loopback listen addresses")
+		return errors.New("plaintext coder serve HTTP only supports loopback listen addresses")
+	}
+	return nil
+}
+
+// validateServiceListenConfig is the transport fail-closed boundary. Plaintext
+// HTTP remains a loopback-only single-operator convenience. Any certificate
+// configuration must be complete before startup; client-certificate authentication
+// is meaningful only as part of that TLS configuration. Once TLS is configured,
+// the listener address itself may be loopback, a specific physical interface,
+// or a wildcard deployment address chosen by the operator.
+func validateServiceListenConfig(addr, certFile, keyFile, clientCAFile string) error {
+	if (certFile == "") != (keyFile == "") {
+		return errors.New("TLS remote access requires both --tls-cert-file and --tls-key-file")
+	}
+	if clientCAFile != "" && certFile == "" {
+		return errors.New("--tls-client-ca-file requires TLS certificate and key files")
+	}
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		return fmt.Errorf("invalid listen address: %w", err)
+	}
+	if certFile == "" {
+		return validateLoopbackAddr(addr)
+	}
+	return nil
+}
+
+// loadServiceTLSConfig validates and loads the optional remote-access transport
+// identity. The private key is a credential on the same order as the operator
+// bearer token: it must be a regular target without group/other permissions and
+// outside every exported workspace. Certificates and CA bundles are public
+// configuration, but still must be regular files so startup fails rather than
+// accidentally following a device or other special file.
+func loadServiceTLSConfig(certFile, keyFile, clientCAFile string, workspaces []t3.ServiceWorkspace) (*tls.Config, error) {
+	if certFile == "" && keyFile == "" && clientCAFile == "" {
+		return nil, nil
+	}
+	if (certFile == "") != (keyFile == "") {
+		return nil, errors.New("TLS remote access requires both --tls-cert-file and --tls-key-file")
+	}
+	if clientCAFile != "" && certFile == "" {
+		return nil, errors.New("--tls-client-ca-file requires TLS certificate and key files")
+	}
+	if err := validateSecurityFileOutsideWorkspaces(keyFile, "service TLS private key", workspaces); err != nil {
+		return nil, err
+	}
+	if err := validateTLSKeyFile(keyFile); err != nil {
+		return nil, err
+	}
+	if err := validateRegularTLSFile(certFile, "service TLS certificate file"); err != nil {
+		return nil, err
+	}
+	certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load service TLS certificate: %w", err)
+	}
+	config := &tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		MinVersion:   tls.VersionTLS12,
+	}
+	if clientCAFile == "" {
+		return config, nil
+	}
+	if err := validateSecurityFileOutsideWorkspaces(clientCAFile, "service TLS client CA file", workspaces); err != nil {
+		return nil, err
+	}
+	if err := validateRegularTLSFile(clientCAFile, "service TLS client CA file"); err != nil {
+		return nil, err
+	}
+	pem, err := os.ReadFile(clientCAFile)
+	if err != nil {
+		return nil, fmt.Errorf("read service TLS client CA file: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, errors.New("service TLS client CA file does not contain a PEM certificate")
+	}
+	// A client CA is intentionally strict when configured: a half-provisioned
+	// remote deployment must fail closed instead of silently falling back to
+	// bearer-token-only transport security.
+	config.ClientCAs = pool
+	config.ClientAuth = tls.RequireAndVerifyClientCert
+	return config, nil
+}
+
+func validateTLSKeyFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat service TLS private key: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("service TLS private key %q is not a regular file", path)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("service TLS private key %q must not be readable or writable by group/other users", path)
+	}
+	return nil
+}
+
+func validateRegularTLSFile(path, kind string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", kind, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s %q is not a regular file", kind, path)
+	}
+	// Certificates and CA bundles do not need confidentiality, but their integrity
+	// is part of the remote-access trust decision: a group/other-writable CA file
+	// could be replaced before startup with a root that authenticates attacker
+	// client certificates. Ordinary world-readable 0644 certificate configuration
+	// remains valid; only write permission is rejected.
+	if info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%s %q must not be writable by group/other users", kind, path)
 	}
 	return nil
 }

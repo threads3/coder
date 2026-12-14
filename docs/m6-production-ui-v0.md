@@ -47,7 +47,7 @@ Electron 桌面端使用更强约束的本地注入：
 4. renderer 检测到桌面能力时隐藏手动 token卡片，其余业务逻辑保持同一 API 路径。任何 XSS 都不能从 `window` 或 sessionStorage 读取 token；现有严格 CSP 仍保留。
 5. Electron shell 不代理远程服务、不接受命令行传入的明文 token、不把 token 写入 localStorage/cookie。
 
-这不是多租户认证。它只改善单 operator loopback 使用体验；公网部署仍必须等待 OIDC/TLS/反向代理和审计设计。
+这不是多租户认证。它只改善单 operator loopback 使用体验；远程 HTTPS 传输边界见 `m6-remote-access-boundary-v0.md`，而 OIDC、受信代理身份契约和审计设计仍是公网多用户部署缺口。
 
 ## UX 信息架构
 
@@ -120,7 +120,7 @@ browser composer
 
 M6 之后仍不能把 coder 对外宣称生产级。GUI 只是生产化的必要部分，剩余硬性缺口包括：
 
-1. 认证与边界：OIDC/TLS、细粒度授权、多租户配额、远程凭据代理、审计身份归属。
+1. 认证与边界：OIDC、细粒度授权、多租户配额、远程凭据代理、审计身份归属。
 2. 安全隔离：受控 egress、依赖镜像、隐藏 oracle/future-source 信息、更多 sandbox/kernel isolation 验证。
 3. 分发与运维：桌面安装包签名、自动更新、崩溃上报、遥测、日志导出、升级迁移、离线安装包。
 4. 可靠基准：严格信息隔离后的 controlled benchmark、召回/误报统计、成本和延迟 SLO。
