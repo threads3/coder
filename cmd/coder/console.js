@@ -3065,7 +3065,8 @@ function intakePayloadFromForm(data, useCombinedSource) {
   for (const key of Object.keys(body)) {
     if (typeof body[key] === 'string' && !body[key].trim()) delete body[key];
   }
-  if (!body.prompt) return { error: 'describe the task before starting coder' };
+  if (!body.prompt && !body.issue_url) return { error: 'describe the task or provide an issue URL before starting coder' };
+  if (body.prompt && body.issue_url) return { error: 'pass either a task prompt or an issue URL, not both' };
   if (!body.repo && !body.clone_url) return { error: 'choose a repository path or clone URL' };
   if (!body.placement && body.clone_url) return { error: 'clone intake requires a target execution-domain placement' };
   if (body.placement && Boolean(body.repo) === Boolean(body.clone_url)) return { error: 'remote intake requires exactly one of repository path or clone URL' };

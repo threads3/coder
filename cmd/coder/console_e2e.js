@@ -477,14 +477,26 @@ async function main() {
       const remote = new FormData();
       remote.set('prompt', 'test');
       remote.set('source', 'https://github.com/owner/repo.git');
+      const issueOnly = new FormData();
+      issueOnly.set('issue_url', 'https://github.com/owner/repo/issues/42');
+      issueOnly.set('repo', '/tmp/repo');
+      const conflictingMessage = new FormData();
+      conflictingMessage.set('issue_url', 'https://github.com/owner/repo/issues/42');
+      conflictingMessage.set('prompt', 'do both');
+      conflictingMessage.set('repo', '/tmp/repo');
       return {
         local: intakePayloadFromForm(local, true),
         remote: intakePayloadFromForm(remote, true),
+        issueOnly: intakePayloadFromForm(issueOnly, false),
+        conflictingMessage: intakePayloadFromForm(conflictingMessage, false),
       };
     })()`);
     assert.equal(quickIntakeContracts.local.body.repo, '/tmp/repo');
     assert.equal(quickIntakeContracts.local.body.clone_url, undefined);
     assert.equal(quickIntakeContracts.remote.error, 'clone intake requires a target execution-domain placement');
+    assert.equal(quickIntakeContracts.issueOnly.error, undefined);
+    assert.equal(quickIntakeContracts.issueOnly.body.prompt, undefined);
+    assert.equal(quickIntakeContracts.conflictingMessage.error, 'pass either a task prompt or an issue URL, not both');
 
     // The empty home is the primary product entry point, so the first task in
     // this harness is created through the visible composer rather than by
