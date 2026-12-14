@@ -2188,6 +2188,22 @@ func (s *Service) validateSteeringRoute(ctx context.Context, agentName string) e
 	if assignment.Placement == "" || assignment.Placement != s.store.placementKey {
 		return fmt.Errorf("%w: assigned placement %q", ErrServiceSteeringRemoteWorkspace, assignment.Placement)
 	}
+	// The assignment freeze is necessary but not sufficient: a migration hold
+	// exists before BeginWorkerAssignmentMigration commits, and the drain scan
+	// only waits for operational runs. Direct steering creates no run, so the
+	// product-level migration row is the only evidence that covers the whole
+	// freeze window. Writes remain conversation-log-only and the log is shared
+	// SQL, but rejecting while any non-terminal migration row exists keeps the
+	// operator-visible boundary simple: no new steering once migration starts.
+	if migration, migErr := s.store.ServiceMigration(ctx, agentName); migErr == nil {
+		switch migration.State {
+		case ServiceMigrationCompleted, ServiceMigrationCancelled:
+		default:
+			return fmt.Errorf("%w: steering cannot write while checkout migration is in state %q", ErrServiceWorkerAssignmentMigrating, migration.State)
+		}
+	} else if !errors.Is(migErr, ErrServiceMigrationNotFound) {
+		return fmt.Errorf("read migration state before steering: %w", migErr)
+	}
 	return nil
 }
 
