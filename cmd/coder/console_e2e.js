@@ -614,6 +614,42 @@ async function main() {
       restoredCount: 1,
     }, 'session filter must still search repository when the visible title comes from the opening prompt');
 
+    const issueReferenceFilter = await cdp.evaluate(`(() => {
+      const input = document.querySelector('#taskFilter');
+      const originalTasks = state.tasks;
+      const originalStatuses = new Map(state.statuses);
+      state.tasks = [{
+        task_id: 'task-issue-filter-fixture',
+        repository: '/tmp/checkout',
+        workspace: '/tmp/checkout',
+        issue_repository: 'owner/repo',
+        issue_number: 42,
+        issue_title: 'Fix cache',
+        model: 'openai:gpt-5-mini',
+        approval_mode: 'auto',
+        registered: true,
+      }];
+      state.statuses.clear();
+      renderTasks([]);
+      input.value = 'owner/repo#42';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const result = {
+        count: document.querySelectorAll('.task-row').length,
+        context: document.querySelector('.task-row .task-row-context')?.textContent || '',
+      };
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      state.tasks = originalTasks;
+      state.statuses.clear();
+      for (const [key, value] of originalStatuses) state.statuses.set(key, value);
+      renderTasks([]);
+      return result;
+    })()`);
+    assert.deepEqual(issueReferenceFilter, {
+      count: 1,
+      context: 'owner/repo#42',
+    }, 'session filter must match the exact issue reference displayed in the row');
+
     const chatRunStrip = await cdp.evaluate(`(() => {
       renderChatRunStatus({ items: [{ id: 'run-chat-fixture', status: 'running' }] });
       const result = {

@@ -613,8 +613,9 @@ function renderTasks(warnings) {
     const thread = state.statuses.get(task.task_id) || {};
     // A readable opening title can replace the repository-derived fallback in
     // the visible label, but it must not narrow the search index: operators
-    // still expect a session to appear when they type its repository name.
-    return [task.task_id, taskLabel(task), task.repository, task.model, task.approval_mode, thread.status, task.remote ? 'remote' : 'local']
+    // still expect a session to appear when they type its repository name or
+    // the exact owner/repo#number reference displayed in the row context.
+    return [task.task_id, taskLabel(task), taskContextValue(task), task.repository, task.model, task.approval_mode, thread.status, task.remote ? 'remote' : 'local']
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
