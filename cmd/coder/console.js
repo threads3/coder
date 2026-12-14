@@ -565,8 +565,8 @@ function renderTasks(warnings) {
   });
   if (!visibleTasks.length) {
     const empty = el('div', 'task-list-empty');
-    empty.appendChild(el('strong', '', state.tasks.length ? 'No matching tasks' : 'No tasks yet'));
-    empty.appendChild(el('span', '', state.tasks.length ? 'Adjust or clear the filter.' : 'Scan a repository or create an intake task to begin.'));
+    empty.appendChild(el('strong', '', state.tasks.length ? 'No matching sessions' : 'No sessions yet'));
+    empty.appendChild(el('span', '', state.tasks.length ? 'Adjust or clear the filter.' : 'Start a conversation on the right or scan an existing workspace.'));
     rows.appendChild(empty);
     return;
   }
@@ -1306,10 +1306,10 @@ function appendToolResultBlock(card, block, toolNames) {
   details.appendChild(summary);
   const text = transcriptText(transcriptBlockText(block) || JSON.stringify(block.content || [], null, 2), 4000);
   if (text.trim()) details.appendChild(el('pre', 'transcript-output', text));
-  // Errors and short results are decision-relevant at a glance. Long successful
-  // output starts collapsed so the conversation remains scannable, while the
-  // bounded content stays one click away and the durable entry remains canonical.
-  details.open = !!block.is_error || text.length < 360;
+  // Errors are decision-relevant at a glance. Successful output starts as a
+  // compact summary so the conversation remains scannable, while the bounded
+  // content stays one click away and the durable entry remains canonical.
+  details.open = !!block.is_error;
   installToolDisclosureMemory(details, toolDisclosureKey('result', block));
   card.appendChild(details);
 }
@@ -2079,10 +2079,20 @@ function renderDetail() {
   const detail = state.selectedDetail;
   $('detailEmpty').classList.toggle('hidden', !!detail);
   $('detailContent').classList.toggle('hidden', !detail);
+  // Toast and mobile scroll spacing both depend on the composer's real height.
+  // Toggling the detail panels above can make it visible for the first time,
+  // so measure at this layout boundary as well as on input/tab changes.
+  updateMobileComposerInset();
   renderAssignmentControls(detail);
   renderPublication(detail);
-  if (!detail) return;
+  if (!detail) {
+    $('detailTitle').textContent = 'New conversation';
+    $('detailSubtitle').textContent = 'Describe the work; coder keeps the evidence beside the conversation.';
+    return;
+  }
   const thread = state.statuses.get(detail.task_id) || {};
+  $('detailTitle').textContent = taskLabel(detail);
+  $('detailSubtitle').textContent = (thread.status || 'loading') + ' · conversation-first workspace';
   const dl = $('detailMeta');
   dl.textContent = '';
   metaRow(dl, 'task', detail.task_id);
@@ -3031,10 +3041,7 @@ async function scanTasks() {
   }
 }
 
-async function submitIntake(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const data = new FormData(form);
+function intakePayloadFromForm(data, useCombinedSource) {
   const body = {
     repo: String(data.get('repo') || '').trim(),
     clone_url: String(data.get('clone_url') || '').trim(),
@@ -3044,32 +3051,44 @@ async function submitIntake(event) {
     model: String(data.get('model') || '').trim(),
     approval_mode: String(data.get('approval_mode') || '').trim(),
   };
-  if (!body.repo) delete body.repo;
-  if (!body.clone_url) delete body.clone_url;
-  if (!body.placement) delete body.placement;
-  if (!body.prompt.trim()) delete body.prompt;
-  if (!body.issue_url) delete body.issue_url;
-  if (!body.model) delete body.model;
-  if (!body.approval_mode) delete body.approval_mode;
-  if (!body.placement && body.clone_url) {
-    setMessage('clone intake requires a target execution-domain placement');
-    return;
+  if (useCombinedSource) {
+    const source = String(data.get('source') || '').trim();
+    body.repo = '';
+    body.clone_url = '';
+    // The home composer uses one low-friction source field because most
+    // operators think in terms of "the checkout" rather than the transport.
+    // Remote-looking values become clone URLs; everything else remains the
+    // safer local absolute-path interpretation and is validated server-side.
+    if (/^(https?|ssh|file):\/\//.test(source) || source.startsWith('git@')) body.clone_url = source;
+    else body.repo = source;
   }
-  if (body.placement && Boolean(body.repo) === Boolean(body.clone_url)) {
-    setMessage('remote intake requires exactly one of repository path or clone URL');
-    return;
+  for (const key of Object.keys(body)) {
+    if (typeof body[key] === 'string' && !body[key].trim()) delete body[key];
   }
-  const result = $('intakeResult');
+  if (!body.prompt && !body.issue_url) return { error: 'describe the task or provide an issue URL before starting coder' };
+  if (body.prompt && body.issue_url) return { error: 'pass either a task prompt or an issue URL, not both' };
+  if (!body.repo && !body.clone_url) return { error: 'choose a repository path or clone URL' };
+  if (!body.placement && body.clone_url) return { error: 'clone intake requires a target execution-domain placement' };
+  if (body.placement && Boolean(body.repo) === Boolean(body.clone_url)) return { error: 'remote intake requires exactly one of repository path or clone URL' };
+  return { body };
+}
+
+async function postIntake(form, body, result) {
+  if (form.dataset.intakeSubmitting === 'true') return;
+  form.dataset.intakeSubmitting = 'true';
   const submit = form.querySelector('button[type="submit"]');
   // Intake creates durable workspace state before it returns, so there is no
   // client-side idempotency key that can make a second concurrent POST cheap
-  // or invisible. Disable the one submit control for the duration of the
-  // admission request instead of letting a double-click create two tasks.
+  // or invisible. Key-repeat can re-enter requestSubmit even while the submit
+  // control is disabled, so the form-level in-flight guard is the authority;
+  // the disabled button is only the visible affordance.
   submit.disabled = true;
   try {
     const out = await api('/coder/v1/tasks/intake', { method: 'POST', body });
-    result.classList.remove('hidden');
-    result.textContent = JSON.stringify(out, null, 2);
+    if (result) {
+      result.classList.remove('hidden');
+      result.textContent = JSON.stringify(out, null, 2);
+    }
     form.reset();
     setMessage(out.status === 'pending' ? 'remote intake queued' : 'task queued', false);
     await refreshTasks();
@@ -3086,7 +3105,32 @@ async function submitIntake(event) {
     setMessage(err.message);
   } finally {
     submit.disabled = false;
+    delete form.dataset.intakeSubmitting;
   }
+}
+
+async function submitIntake(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const parsed = intakePayloadFromForm(new FormData(form), false);
+  if (parsed.error) {
+    setMessage(parsed.error);
+    return;
+  }
+  await postIntake(form, parsed.body, $('intakeResult'));
+}
+
+async function submitQuickIntake(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const parsed = intakePayloadFromForm(new FormData(form), true);
+  if (parsed.error) {
+    setMessage(parsed.error);
+    if (!String(new FormData(form).get('prompt') || '').trim()) $('quickPrompt').focus();
+    else $('quickSource').focus();
+    return;
+  }
+  await postIntake(form, parsed.body, null);
 }
 
 function updateRestoreControls() {
@@ -3287,7 +3331,7 @@ function clearToken() {
 }
 
 const VIEW_TITLES = {
-  tasks: 'Tasks',
+  tasks: 'Sessions',
   intake: 'New task',
   workers: 'Workers',
   remote: 'Remote intake',
@@ -3484,7 +3528,21 @@ function install() {
   $('scanButton').addEventListener('click', scanTasks);
   $('emptyScanButton').addEventListener('click', scanTasks);
   $('emptyIntakeButton').addEventListener('click', () => setView('intake'));
+  $('newConversationButton').addEventListener('click', () => selectTask(''));
   $('intakeForm').addEventListener('submit', submitIntake);
+  $('quickIntakeForm').addEventListener('submit', submitQuickIntake);
+  $('quickPrompt').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      $('quickIntakeForm').requestSubmit();
+    }
+  });
+  document.querySelectorAll('[data-suggested-prompt]').forEach((button) => {
+    button.addEventListener('click', () => {
+      $('quickPrompt').value = button.dataset.suggestedPrompt || '';
+      $('quickPrompt').focus();
+    });
+  });
   $('issueWatchForm').addEventListener('submit', submitIssueWatch);
   $('revisionForm').addEventListener('submit', submitRevision);
   $('restoreButton').addEventListener('click', () => restoreCheckpoint());

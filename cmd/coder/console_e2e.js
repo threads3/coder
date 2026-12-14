@@ -396,6 +396,20 @@ async function main() {
     })()`);
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#tokenCard').classList.contains('hidden') && document.querySelector('#connectionStatus').textContent === 'Connected'`), 'operator connection');
     await waitFor(async () => await cdp.evaluate(`!!document.querySelector('.empty-state') || !!document.querySelector('.task-list-empty')`), 'empty task shell');
+    const homeContracts = await cdp.evaluate(`(() => ({
+      quickForm: !!document.querySelector('#quickIntakeForm'),
+      promptLabel: !!document.querySelector('label[for="quickPrompt"]'),
+      sourceLabel: !!document.querySelector('label[for="quickSource"]'),
+      detailHeaderDisplay: getComputedStyle(document.querySelector('.detail-header')).display,
+      suggestions: document.querySelectorAll('[data-suggested-prompt]').length,
+    }))()`);
+    assert.deepEqual(homeContracts, {
+      quickForm: true,
+      promptLabel: true,
+      sourceLabel: true,
+      detailHeaderDisplay: 'none',
+      suggestions: 3,
+    });
 
     const emptyShot = path.join(shotDir, 'console-empty-dark.png');
     const screenshot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
@@ -456,16 +470,106 @@ async function main() {
       }
     }
 
-    const intake = await apiRequest(baseURL, token, '/coder/v1/tasks/intake', {
-      repo: fixtureRepo,
-      prompt: '## Initial goal\nStart **durably** before the first worker run.',
-      approval_mode: 'auto',
-    });
-    assert.ok(intake.task_id, 'intake returns task id');
-    assert.ok(intake.operator_message_id, 'intake exposes the durable opening chat row');
-    await cdp.evaluate('refreshTasks()');
+    // At this width the default splitter leaves only a narrow home pane. The
+    // advanced intake popover must shrink inside the composer instead of
+    // clipping its labels beyond the pane boundary.
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 768, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.evaluate(`(() => {
+      document.querySelector('.home-advanced').open = true;
+    })()`);
+    await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+    const narrowOptionsLayout = await cdp.evaluate(`(() => {
+      const composer = document.querySelector('.home-composer').getBoundingClientRect();
+      const grid = document.querySelector('.home-advanced-grid').getBoundingClientRect();
+      const labels = [...document.querySelectorAll('.home-advanced-grid label')].map((node) => node.getBoundingClientRect());
+      return {
+        width: grid.width,
+        insideComposer: grid.left >= composer.left + 1 && grid.right <= composer.right - 1,
+        labelsVisible: labels.length === 3 && labels.every((rect) => rect.left >= grid.left + 1 && rect.right <= grid.right - 1),
+      };
+    })()`);
+    assert.ok(narrowOptionsLayout.width < 300, 'narrow home composer shrinks the options popover');
+    assert.equal(narrowOptionsLayout.insideComposer, true, 'narrow options popover remains inside the composer');
+    assert.equal(narrowOptionsLayout.labelsVisible, true, 'narrow options labels remain visible');
+    await cdp.evaluate(`(() => {
+      document.querySelector('.home-advanced').open = false;
+    })()`);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+    await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+
+    const quickIntakeContracts = await cdp.evaluate(`(() => {
+      const local = new FormData();
+      local.set('prompt', 'test');
+      local.set('source', '/tmp/repo');
+      const remote = new FormData();
+      remote.set('prompt', 'test');
+      remote.set('source', 'https://github.com/owner/repo.git');
+      const issueOnly = new FormData();
+      issueOnly.set('issue_url', 'https://github.com/owner/repo/issues/42');
+      issueOnly.set('repo', '/tmp/repo');
+      const conflictingMessage = new FormData();
+      conflictingMessage.set('issue_url', 'https://github.com/owner/repo/issues/42');
+      conflictingMessage.set('prompt', 'do both');
+      conflictingMessage.set('repo', '/tmp/repo');
+      return {
+        local: intakePayloadFromForm(local, true),
+        remote: intakePayloadFromForm(remote, true),
+        issueOnly: intakePayloadFromForm(issueOnly, false),
+        conflictingMessage: intakePayloadFromForm(conflictingMessage, false),
+      };
+    })()`);
+    assert.equal(quickIntakeContracts.local.body.repo, '/tmp/repo');
+    assert.equal(quickIntakeContracts.local.body.clone_url, undefined);
+    assert.equal(quickIntakeContracts.remote.error, 'clone intake requires a target execution-domain placement');
+    assert.equal(quickIntakeContracts.issueOnly.error, undefined);
+    assert.equal(quickIntakeContracts.issueOnly.body.prompt, undefined);
+    assert.equal(quickIntakeContracts.conflictingMessage.error, 'pass either a task prompt or an issue URL, not both');
+
+    const duplicateSubmitGuard = await cdp.evaluate(`(async () => {
+      const form = document.querySelector('#quickIntakeForm');
+      const originalFetch = window.fetch;
+      let intakeCalls = 0;
+      let release;
+      const blockedResponse = new Promise((resolve) => { release = resolve; });
+      window.fetch = (input, init) => {
+        if (String(input).includes('/coder/v1/tasks/intake')) {
+          intakeCalls++;
+          return blockedResponse;
+        }
+        return originalFetch(input, init);
+      };
+      try {
+        document.querySelector('#quickPrompt').value = 'duplicate guard probe';
+        document.querySelector('#quickSource').value = ${JSON.stringify(fixtureRepo)};
+        form.requestSubmit();
+        form.requestSubmit();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return { intakeCalls, submitting: form.dataset.intakeSubmitting === 'true', disabled: document.querySelector('#quickSubmit').disabled };
+      } finally {
+        window.fetch = originalFetch;
+        release(new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+    })()`);
+    assert.deepEqual(duplicateSubmitGuard, { intakeCalls: 1, submitting: true, disabled: true }, 'repeated Enter/requestSubmit must not create duplicate intake requests');
+    await cdp.evaluate(`(() => {
+      document.querySelector('#quickIntakeForm').reset();
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('#quickIntakeForm').dataset.intakeSubmitting !== 'true'`), 'duplicate guard release', 5000);
+
+    // The empty home is the primary product entry point, so the first task in
+    // this harness is created through the visible composer rather than by
+    // bypassing it with a direct control-plane POST.
+    await cdp.evaluate(`(() => {
+      document.querySelector('#quickPrompt').value = '## Initial goal\\nStart **durably** before the first worker run.';
+      document.querySelector('#quickSource').value = ${JSON.stringify(fixtureRepo)};
+      document.querySelector('#quickIntakeForm [name="approval_mode"]').value = 'auto';
+      document.querySelector('#quickIntakeForm').requestSubmit();
+    })()`);
     await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.task-row')].length`), 'task row', 5000);
-    await cdp.evaluate(`document.querySelector('.task-row').click()`);
+    const tasksAfterIntake = await apiRequest(baseURL, token, '/coder/v1/tasks');
+    assert.equal((tasksAfterIntake.tasks || []).length, 1, 'quick intake creates exactly one task');
+    const intake = { task_id: tasksAfterIntake.tasks[0].task_id };
+    assert.ok(intake.task_id, 'quick intake returns a selectable task');
     await waitFor(async () => await cdp.evaluate(`!document.querySelector('#detailContent').classList.contains('hidden') && !!document.querySelector('#revisionPrompt')`), 'task detail');
     await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.markdown-text .markdown-heading')].some((node) => node.textContent === 'Initial goal')`), 'opening prompt projection');
     const openingState = await cdp.evaluate(`(() => ({
@@ -474,6 +578,20 @@ async function main() {
     }))()`);
     assert.deepEqual(openingState, { missingError: false, status: 'queued' });
     log('task detail and opening prompt visible');
+
+    // A selected session must still offer a first-class route back to the
+    // central new-conversation composer; otherwise the product degenerates
+    // into an inspector once any task exists.
+    await cdp.evaluate(`document.querySelector('#newConversationButton').click()`);
+    await waitFor(async () => await cdp.evaluate(`!document.querySelector('#detailEmpty').classList.contains('hidden')`), 'new conversation home');
+    const homeAfterSelection = await cdp.evaluate(`(() => ({
+      detailHeaderDisplay: getComputedStyle(document.querySelector('.detail-header')).display,
+      selectedRows: document.querySelectorAll('.task-row.selected').length,
+      quickVisible: !document.querySelector('#detailEmpty').classList.contains('hidden'),
+    }))()`);
+    assert.deepEqual(homeAfterSelection, { detailHeaderDisplay: 'none', selectedRows: 0, quickVisible: true });
+    await cdp.evaluate(`document.querySelector('.task-row').click()`);
+    await waitFor(async () => await cdp.evaluate(`!document.querySelector('#detailContent').classList.contains('hidden') && !!document.querySelector('#revisionPrompt')`), 'task detail reopened');
 
     const markdownMessage = [
       '## Goal',
@@ -678,6 +796,11 @@ async function main() {
         detailTop,
         taskListMaxHeight: parseFloat(listStyle.maxHeight),
         hiddenRunsDisplay: getComputedStyle(document.querySelector('[data-detail-panel="runs"]')).display,
+        toastIntersectsSend: (() => {
+          const toast = document.querySelector('#message').getBoundingClientRect();
+          const send = document.querySelector('#revisionSubmit').getBoundingClientRect();
+          return toast.width > 0 && toast.left < send.right && toast.right > send.left && toast.top < send.bottom && toast.bottom > send.top;
+        })(),
       };
     })()`);
     assert.equal(mobileLayout.splitter, 'none');
@@ -685,6 +808,7 @@ async function main() {
     assert.equal(mobileLayout.composerPosition, 'fixed');
     assert.equal(mobileLayout.composerVisible, true);
     assert.equal(mobileLayout.hiddenRunsDisplay, 'none');
+    assert.equal(mobileLayout.toastIntersectsSend, false, 'transient feedback must not cover the mobile send control');
     assert.ok(mobileLayout.detailTop < 360, 'mobile task detail must start near the top after a compact task list');
     assert.ok(mobileLayout.taskListMaxHeight <= 320, 'mobile task list is bounded');
     assert.ok(!mobileLayout.columns.includes(' '), 'mobile workspace collapses to one column');
