@@ -44,7 +44,7 @@ queue admission 在 x/serve 的 SQL 事务里原子创建/校验 assignment；di
 - 配置轮换/退役后：沿用 `ValidatePromptAdmission` 的既有 fail-closed；
 - migration freeze 不只依赖 assignment state 的窄窗口：只要存在非 terminal 的 migration row，direct steering 就拒绝写入，因为 migration drain 只等待 operational run，而 direct steering 本身不创建 run。
 
-HTTP 端点在存储行之前做同步预检。共享 SQL 部署里每个 worker 都会扫描到同一行，因此 admission controller 的语义不同：非 owner 不能替 owner 做最终裁决，也不能把有效 steering 永久标失败；它在 direct 与 fallback 两条路径都先判断 placement/migration 归属，不属于本执行域时静默跳过，把行留给 owner 的下一次扫描。claim 之后才暴露的路由竞态则 release 重试，只有真实的 notfound/revoked/state-conflict 才永久失败。
+HTTP 端点在存储行之前做同步预检。共享 SQL 部署里每个 worker 都会扫描到同一行，因此 admission controller 的语义不同：非 owner 不能替 owner 做最终裁决，也不能把有效 steering 永久标失败；它在 direct 与 fallback 两条路径都先判断 placement/migration 归属，不属于本执行域时静默跳过，把行留给 owner 的下一次扫描。claim 之后才暴露的路由竞态则 release 重试，只有真实的 notfound/revoked/state-conflict 才永久失败。配置指纹读取失败、assignment/migration 后端读取失败等本地 readiness 错误不是路由裁决：行保持 unclaimed/queued，由本进程恢复后或健康 owner 在后续扫描重试。
 
 ## prompt 权威边界
 
