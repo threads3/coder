@@ -31,6 +31,18 @@ const (
 )
 
 const (
+	// ServiceOperatorMessageKindInput is the default next-turn chat lane. It
+	// preserves strict submission order and waits for a real input boundary.
+	ServiceOperatorMessageKindInput = "input"
+	// ServiceOperatorMessageKindSteer is the current-turn guidance lane. It may
+	// pass queued next-turn input because its purpose is to affect work already
+	// in progress; steering rows still execute in order among themselves. If the
+	// turn has already finished, admission deliberately falls back to the same
+	// durable next-turn input path rather than pretending the past turn changed.
+	ServiceOperatorMessageKindSteer = "steer"
+)
+
+const (
 	serviceOperatorMessageMaxPromptBytes = 256 * 1024
 	serviceOperatorMessageMaxErrorBytes  = 4096
 	serviceOperatorMessageMaxTextBytes   = 4096
@@ -73,14 +85,18 @@ type ServiceOperatorMessage struct {
 	// OperatorPrompt is the exact operator-visible text before coder adds its
 	// security wrapper. It is display data only; Prompt remains the only text
 	// admitted into the workflow.
-	OperatorPrompt string    `json:"operator_prompt"`
-	State          string    `json:"state"`
-	RunID          string    `json:"run_id,omitempty"`
-	Error          string    `json:"error,omitempty"`
-	AttemptCount   int64     `json:"attempt_count"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
-	AdmittedAt     time.Time `json:"admitted_at,omitempty"`
+	OperatorPrompt string `json:"operator_prompt"`
+	// Kind is the durable delivery lane selected by the operator. It is part of
+	// admission semantics, not display-only metadata, because steering may pass
+	// queued next-turn input while an active turn is still able to consume it.
+	Kind         string    `json:"kind"`
+	State        string    `json:"state"`
+	RunID        string    `json:"run_id,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	AttemptCount int64     `json:"attempt_count"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	AdmittedAt   time.Time `json:"admitted_at,omitempty"`
 }
 
 func serviceOperatorMessageDDL(d log.SQLDialect) string {
@@ -97,6 +113,7 @@ func serviceOperatorMessageDDL(d log.SQLDialect) string {
     thread_id ` + promptType + ` NOT NULL,
     prompt ` + promptType + ` NOT NULL,
     operator_prompt ` + promptType + ` NOT NULL,
+    message_kind VARCHAR(16) NOT NULL,
     message_state VARCHAR(32) NOT NULL,
     run_id ` + key + ` NOT NULL,
     message_error VARCHAR(4096) NOT NULL,
@@ -137,6 +154,9 @@ func newServiceOperatorMessageStore(ctx context.Context, db *sql.DB, d log.SQLDi
 	if _, err := db.ExecContext(ctx, serviceOperatorMessageDDL(d)); err != nil {
 		return nil, fmt.Errorf("initialize service operator message schema: %w", err)
 	}
+	if err := ensureServiceOperatorMessageKindColumn(ctx, db, d); err != nil {
+		return nil, fmt.Errorf("migrate service operator message schema: %w", err)
+	}
 	// The controller polls admissible rows across every service process, and
 	// task detail reads rows in per-task submission order. These two composite
 	// indexes keep both hot paths bounded as retained chat history grows; the
@@ -170,6 +190,25 @@ func newServiceOperatorMessageStore(ctx context.Context, db *sql.DB, d log.SQLDi
 	return &ServiceOperatorMessageStore{store: store}, nil
 }
 
+// ensureServiceOperatorMessageKindColumn adds the delivery-lane column to
+// installations created before steering existed. The default preserves the
+// exact legacy next-turn input semantics for existing rows. Verification is a
+// lightweight SELECT rather than backend-specific catalog SQL, and doubles as
+// the race tolerance for two service processes starting together.
+func ensureServiceOperatorMessageKindColumn(ctx context.Context, db *sql.DB, d log.SQLDialect) error {
+	probe := `SELECT message_kind FROM coder_service_operator_messages WHERE 1=0`
+	if _, err := db.ExecContext(ctx, probe); err == nil {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE coder_service_operator_messages ADD COLUMN message_kind VARCHAR(16) NOT NULL DEFAULT 'input'`); err != nil {
+		if _, verify := db.ExecContext(ctx, probe); verify == nil {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
 // ensureServiceOperatorMessageIndex creates the two hot-path indexes without
 // relying on MySQL-only or PostgreSQL-only catalog mutation syntax. SQLite and
 // PostgreSQL accept idempotent CREATE INDEX IF NOT EXISTS. MySQL 8.4 does not,
@@ -199,6 +238,15 @@ func ensureServiceOperatorMessageIndex(ctx context.Context, db *sql.DB, d log.SQ
 			return nil
 		}
 		return err
+	}
+}
+
+func validateServiceOperatorMessageKind(kind string) error {
+	switch kind {
+	case ServiceOperatorMessageKindInput, ServiceOperatorMessageKindSteer:
+		return nil
+	default:
+		return fmt.Errorf("service operator message kind %q is invalid", kind)
 	}
 }
 
@@ -254,6 +302,9 @@ func validateServiceOperatorMessage(message ServiceOperatorMessage) error {
 	if err := validateServiceOperatorMessageText("operator prompt", message.OperatorPrompt, serviceOperatorMessageMaxPromptBytes, true); err != nil {
 		return err
 	}
+	if err := validateServiceOperatorMessageKind(message.Kind); err != nil {
+		return err
+	}
 	if err := validateServiceOperatorMessageState(message.State); err != nil {
 		return err
 	}
@@ -276,6 +327,13 @@ func newServiceOperatorMessageID() (string, error) {
 // log here because doing so before an input boundary would corrupt ordering;
 // the later admission claim carries this exact durable copy forward.
 func (s *ServiceOperatorMessageStore) CreateOperatorMessage(ctx context.Context, task, thread, prompt, operatorPrompt string) (ServiceOperatorMessage, error) {
+	return s.CreateOperatorMessageKind(ctx, task, thread, prompt, operatorPrompt, ServiceOperatorMessageKindInput)
+}
+
+// CreateOperatorMessageKind is the lane-aware form of CreateOperatorMessage.
+// The lane is immutable after creation because editing text must never rewrite
+// the operator's delivery decision under an already stable idempotency key.
+func (s *ServiceOperatorMessageStore) CreateOperatorMessageKind(ctx context.Context, task, thread, prompt, operatorPrompt, kind string) (ServiceOperatorMessage, error) {
 	id, err := newServiceOperatorMessageID()
 	if err != nil {
 		return ServiceOperatorMessage{}, err
@@ -286,7 +344,7 @@ func (s *ServiceOperatorMessageStore) CreateOperatorMessage(ctx context.Context,
 	}
 	message := ServiceOperatorMessage{
 		ID: id, Task: task, Thread: thread, Prompt: prompt, OperatorPrompt: operatorPrompt,
-		State: ServiceOperatorMessageQueued, CreatedAt: now, UpdatedAt: now,
+		Kind: kind, State: ServiceOperatorMessageQueued, CreatedAt: now, UpdatedAt: now,
 	}
 	if err := validateServiceOperatorMessage(message); err != nil {
 		return ServiceOperatorMessage{}, err
@@ -309,9 +367,9 @@ func (s *ServiceOperatorMessageStore) CreateOperatorMessage(ctx context.Context,
 		return ServiceOperatorMessage{}, fmt.Errorf("allocate service operator message sequence: %w", err)
 	}
 	_, err = tx.ExecContext(ctx, s.store.query(`INSERT INTO coder_service_operator_messages
-    (scope,message_id,message_seq,task_id,thread_id,prompt,operator_prompt,message_state,run_id,message_error,attempt_count,claim_owner,claim_until_ms,next_attempt_ms,created_ms,updated_ms,admitted_ms)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
-		s.store.scope, id, message.Sequence, task, thread, prompt, operatorPrompt, message.State, "", "", 0, "", 0, 0, createdMS, updatedMS, 0)
+    (scope,message_id,message_seq,task_id,thread_id,prompt,operator_prompt,message_kind,message_state,run_id,message_error,attempt_count,claim_owner,claim_until_ms,next_attempt_ms,created_ms,updated_ms,admitted_ms)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
+		s.store.scope, id, message.Sequence, task, thread, prompt, operatorPrompt, message.Kind, message.State, "", "", 0, "", 0, 0, createdMS, updatedMS, 0)
 	if err != nil {
 		return ServiceOperatorMessage{}, fmt.Errorf("create service operator message: %w", err)
 	}
@@ -336,7 +394,7 @@ func concatServiceMessageArgs(parts ...[]any) []any {
 func scanServiceOperatorMessage(scanner interface{ Scan(...any) error }) (ServiceOperatorMessage, error) {
 	var message ServiceOperatorMessage
 	var createdMS, updatedMS, admittedMS int64
-	if err := scanner.Scan(&message.ID, &message.Sequence, &message.Task, &message.Thread, &message.Prompt, &message.OperatorPrompt, &message.State, &message.RunID, &message.Error, &message.AttemptCount, &createdMS, &updatedMS, &admittedMS); err != nil {
+	if err := scanner.Scan(&message.ID, &message.Sequence, &message.Task, &message.Thread, &message.Prompt, &message.OperatorPrompt, &message.Kind, &message.State, &message.RunID, &message.Error, &message.AttemptCount, &createdMS, &updatedMS, &admittedMS); err != nil {
 		return ServiceOperatorMessage{}, err
 	}
 	message.CreatedAt = time.UnixMilli(createdMS).UTC()
@@ -353,7 +411,7 @@ func scanServiceOperatorMessage(scanner interface{ Scan(...any) error }) (Servic
 	return message, nil
 }
 
-const serviceOperatorMessageSelect = `SELECT message_id,message_seq,task_id,thread_id,prompt,operator_prompt,message_state,run_id,message_error,attempt_count,created_ms,updated_ms,admitted_ms FROM coder_service_operator_messages`
+const serviceOperatorMessageSelect = `SELECT message_id,message_seq,task_id,thread_id,prompt,operator_prompt,message_kind,message_state,run_id,message_error,attempt_count,created_ms,updated_ms,admitted_ms FROM coder_service_operator_messages`
 
 // OperatorMessage returns one durable chat row by exact scope/id.
 func (s *ServiceOperatorMessageStore) OperatorMessage(ctx context.Context, id string) (ServiceOperatorMessage, error) {
@@ -513,7 +571,7 @@ func (s *ServiceOperatorMessageStore) AdmittableOperatorMessages(ctx context.Con
 	// ready to admit their first chat turn.
 	admittable := `(message_state=? OR (message_state=? AND claim_until_ms<?)) AND next_attempt_ms<=?`
 	predicate := s.store.eq("scope") + ` AND ` + admittable
-	query := serviceOperatorMessageSelect + ` WHERE ` + predicate + ` AND message_seq IN (SELECT MIN(message_seq) FROM coder_service_operator_messages WHERE ` + predicate + ` GROUP BY task_id) ORDER BY message_seq LIMIT ?`
+	query := serviceOperatorMessageSelect + ` WHERE ` + predicate + ` AND message_seq IN (SELECT MIN(message_seq) FROM coder_service_operator_messages WHERE ` + predicate + ` GROUP BY task_id,message_kind) ORDER BY message_seq LIMIT ?`
 	scopeArgs := s.store.eqArgs(s.store.scope)
 	baseArgs := make([]any, 0, len(scopeArgs)+4)
 	baseArgs = append(baseArgs, scopeArgs...)
@@ -539,16 +597,26 @@ func (s *ServiceOperatorMessageStore) AdmittableOperatorMessages(ctx context.Con
 }
 
 // HasEarlierPendingOperatorMessage reports whether another non-terminal row
-// for the same task precedes message. Admitting only the oldest predecessor
-// preserves chat order even when multiple control-plane processes scan the
-// same shared SQL database.
+// for the same task precedes message in the lane ordering that row must obey.
+// Next-turn input waits for every earlier pending message: an older steering
+// row that missed its active turn becomes the next user input and must not be
+// reordered behind newer chat. Steering only waits for earlier steering,
+// because queued next-turn input is explicitly future-turn work and must not
+// prevent timely guidance for the turn already in progress.
 func (s *ServiceOperatorMessageStore) HasEarlierPendingOperatorMessage(ctx context.Context, message ServiceOperatorMessage) (bool, error) {
 	if err := validateServiceOperatorMessage(message); err != nil {
 		return false, err
 	}
-	query := `SELECT 1 FROM coder_service_operator_messages WHERE ` + s.store.eq("scope") + ` AND ` + s.store.eq("task_id") + ` AND message_state IN (?,?) AND message_seq<? LIMIT 1`
+	lanePredicate := ""
+	args := append([]any(nil), s.store.eqArgs(s.store.scope, message.Task)...)
+	if message.Kind == ServiceOperatorMessageKindSteer {
+		lanePredicate = ` AND message_kind=?`
+		args = append(args, ServiceOperatorMessageKindSteer)
+	}
+	query := `SELECT 1 FROM coder_service_operator_messages WHERE ` + s.store.eq("scope") + ` AND ` + s.store.eq("task_id") + lanePredicate + ` AND message_state IN (?,?) AND message_seq<? LIMIT 1`
 	var one int
-	err := s.store.db.QueryRowContext(ctx, s.store.query(query), append(s.store.eqArgs(s.store.scope, message.Task), ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, message.Sequence)...).Scan(&one)
+	args = append(args, ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, message.Sequence)
+	err := s.store.db.QueryRowContext(ctx, s.store.query(query), args...).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -707,6 +775,27 @@ func (s *ServiceOperatorMessageStore) FailOperatorMessageClaim(ctx context.Conte
 		concatServiceMessageArgs([]any{ServiceOperatorMessageFailed, cause}, s.store.eqArgs(s.store.scope, id), []any{ServiceOperatorMessageAdmitting}, s.store.eqArg(owner))...)
 	if err != nil {
 		return fmt.Errorf("fail service operator message claim: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrServiceOperatorMessageConflict
+	}
+	return nil
+}
+
+// MarkOperatorMessageSteered completes a direct durable steering write. There
+// is intentionally no operational run ID: the write joined an existing
+// invocation's thread rather than admitting a new x/serve run. The lifecycle
+// row remains the product-visible evidence until transcript projection sees
+// the framework's inbox/input copy.
+func (s *ServiceOperatorMessageStore) MarkOperatorMessageSteered(ctx context.Context, id, owner string) error {
+	res, err := s.store.db.ExecContext(ctx, s.store.query(`UPDATE coder_service_operator_messages SET message_state=?,run_id='',message_error='',claim_owner='',claim_until_ms=0,next_attempt_ms=0,updated_ms=`+s.store.nowSQL()+`,admitted_ms=`+s.store.nowSQL()+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("message_id")+` AND message_state=? AND `+s.store.eq("claim_owner")),
+		concatServiceMessageArgs([]any{ServiceOperatorMessageAdmitted}, s.store.eqArgs(s.store.scope, id), []any{ServiceOperatorMessageAdmitting}, s.store.eqArg(owner))...)
+	if err != nil {
+		return fmt.Errorf("mark service operator message steered: %w", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {

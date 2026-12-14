@@ -75,4 +75,8 @@ jobs:
           sudo chmod 4755 "$deb_sandbox"
           CODER_DESKTOP_EXECUTABLE="$deb_shell" node desktop/smoke-packaged-launch.js
       - name: Web and desktop console E2E
+        # The browser/desktop harness normally finishes in well under a minute
+        # on CI. Keep a hard step boundary so a browser process-tree leak is a
+        # diagnosable failure instead of an hour-long stuck runner.
+        timeout-minutes: 10
         run: xvfb-run -a node cmd/coder/console_e2e.js --desktop

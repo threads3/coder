@@ -466,3 +466,109 @@ func TestServiceOpeningOperatorPromptsChunkLargeInventories(t *testing.T) {
 		}
 	}
 }
+
+// TestServiceOperatorMessageSteeringLaneOrdering pins the lane semantics:
+// steering bypasses queued next-turn input because its purpose is to affect
+// work already in progress, but steering rows preserve order among themselves,
+// and later input still waits behind an older unconsumed steering row because
+// a steering row that misses its turn becomes the next user input.
+func TestServiceOperatorMessageSteeringLaneOrdering(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	messages := store.messages
+
+	input1, err := messages.CreateOperatorMessage(ctx, "task-lanes", "local/operator/task-lanes", "wrapped", "input one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	steer1, err := messages.CreateOperatorMessageKind(ctx, "task-lanes", "local/operator/task-lanes", "wrapped", "steer one", ServiceOperatorMessageKindSteer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steer2, err := messages.CreateOperatorMessageKind(ctx, "task-lanes", "local/operator/task-lanes", "wrapped", "steer two", ServiceOperatorMessageKindSteer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input2, err := messages.CreateOperatorMessage(ctx, "task-lanes", "local/operator/task-lanes", "wrapped", "input two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if input1.Kind != ServiceOperatorMessageKindInput || steer1.Kind != ServiceOperatorMessageKindSteer {
+		t.Fatalf("kinds input1=%q steer1=%q", input1.Kind, steer1.Kind)
+	}
+	earlier := func(m ServiceOperatorMessage) bool {
+		t.Helper()
+		has, err := messages.HasEarlierPendingOperatorMessage(ctx, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return has
+	}
+	if earlier(input1) {
+		t.Fatal("first input has no earlier pending message")
+	}
+	if earlier(steer1) {
+		t.Fatal("steering must bypass queued next-turn input")
+	}
+	if !earlier(steer2) {
+		t.Fatal("steering rows must preserve order among themselves")
+	}
+	if !earlier(input2) {
+		t.Fatal("later input must wait behind an older unconsumed steering row")
+	}
+
+	admittable, err := messages.AdmittableOperatorMessages(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for _, row := range admittable {
+		if row.Task == "task-lanes" {
+			kinds = append(kinds, row.Kind)
+		}
+	}
+	if len(kinds) != 2 {
+		t.Fatalf("one row per lane must be admittable in the same scan, got %v", kinds)
+	}
+}
+
+// TestServiceOperatorMessageKindMigration reproduces an installation created
+// before the steering lane existed: the additive migration must backfill the
+// legacy input semantics without rewriting any other row content.
+func TestServiceOperatorMessageKindMigration(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.messages.store.db.ExecContext(ctx, `ALTER TABLE coder_service_operator_messages DROP COLUMN message_kind`); err != nil {
+		t.Fatalf("simulate legacy schema: %v", err)
+	}
+	now := 1000
+	if _, err := store.messages.store.db.ExecContext(ctx, `INSERT INTO coder_service_operator_messages
+		(scope,message_id,message_seq,task_id,thread_id,prompt,operator_prompt,message_state,run_id,message_error,attempt_count,claim_owner,claim_until_ms,next_attempt_ms,created_ms,updated_ms,admitted_ms)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		store.messages.store.scope, "legacy-1", 1, "task-legacy", "thread-legacy", "wrapped", "legacy text", ServiceOperatorMessageQueued, "", "", 0, "", 0, 0, now, now, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureServiceOperatorMessageKindColumn(ctx, store.messages.store.db, store.messages.store.d); err != nil {
+		t.Fatal(err)
+	}
+	row, err := store.messages.OperatorMessage(ctx, "legacy-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Kind != ServiceOperatorMessageKindInput || row.OperatorPrompt != "legacy text" {
+		t.Fatalf("migrated row %+v", row)
+	}
+	// Re-running migration on the current schema is a no-op, which is what two
+	// racing service processes rely on during a rolling upgrade.
+	if err := ensureServiceOperatorMessageKindColumn(ctx, store.messages.store.db, store.messages.store.d); err != nil {
+		t.Fatal(err)
+	}
+}

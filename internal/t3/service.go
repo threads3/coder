@@ -319,6 +319,12 @@ var ErrServiceStoreConfigChanged = errors.New("service store configuration chang
 // failure without coupling their error mapping to one storage implementation.
 var ErrServiceThreadNotFound = errors.New("service thread not found")
 
+// ErrServiceSteeringRemoteWorkspace means the durable assignment for a task is
+// owned by another execution domain. Direct steering writes cannot be proxied
+// through this process's local factory without violating worker routing, so v0
+// fails closed instead of writing the wrong checkout's thread.
+var ErrServiceSteeringRemoteWorkspace = errors.New("steering requires the owning local worker; remote workspace steering is not durable yet")
+
 type workspaceAgentFactory struct {
 	cfg     Config
 	name    string
@@ -2141,6 +2147,264 @@ func (s *Service) AssignedRemoteWorkspaceRoutingThread(ctx context.Context, agen
 	return thread, true, nil
 }
 
+func validateServicePromptKey(key string) error {
+	if key == "" || len(key) > 191 || !utf8.ValidString(key) || strings.ContainsRune(key, '\x00') {
+		return errors.New("prompt idempotency key must be non-empty UTF-8 within 191 bytes and contain no NUL")
+	}
+	return nil
+}
+
+// validateSteeringRoute proves that this process is the durable owner of the
+// workspace before making a direct thread-log write. Queue admissions create
+// first-use assignment authority inside x/serve's SQL transaction; steering has
+// no equivalent cross-store transaction and therefore requires an already
+// active assignment for this exact placement. Legacy unassigned threads and
+// remote/migrating/revoked assignments fail closed rather than borrowing a
+// retained drain factory.
+func (s *Service) validateSteeringRoute(ctx context.Context, agentName string) error {
+	if err := s.ValidatePromptAdmission(ctx, agentName); err != nil {
+		return err
+	}
+	assignments, err := s.workerAssignments()
+	if err != nil {
+		return err
+	}
+	assignment, err := assignments.WorkerAssignment(ctx, agentName)
+	if errors.Is(err, serve.ErrWorkerAssignmentNotFound) {
+		return fmt.Errorf("%w: steering requires existing worker assignment", ErrServiceWorkerAssignmentNotFound)
+	}
+	if err != nil {
+		return fmt.Errorf("read worker assignment before steering: %w", err)
+	}
+	switch assignment.State {
+	case serve.SQLWorkerAssignmentActive:
+	case serve.SQLWorkerAssignmentMigrating:
+		return fmt.Errorf("%w: steering cannot write while checkout migration is unresolved", ErrServiceWorkerAssignmentMigrating)
+	case serve.SQLWorkerAssignmentRevoked:
+		return fmt.Errorf("%w: %s remains retired", ErrServiceWorkerAssignmentRevoked, agentName)
+	default:
+		return fmt.Errorf("%w: unknown worker assignment state %q", ErrServiceWorkerAssignmentConflict, assignment.State)
+	}
+	if assignment.Placement == "" || assignment.Placement != s.store.placementKey {
+		return fmt.Errorf("%w: assigned placement %q", ErrServiceSteeringRemoteWorkspace, assignment.Placement)
+	}
+	// The assignment freeze is necessary but not sufficient: a migration hold
+	// exists before BeginWorkerAssignmentMigration commits, and the drain scan
+	// only waits for operational runs. Direct steering creates no run, so the
+	// product-level migration row is the only evidence that covers the whole
+	// freeze window. Writes remain conversation-log-only and the log is shared
+	// SQL, but rejecting while any non-terminal migration row exists keeps the
+	// operator-visible boundary simple: no new steering once migration starts.
+	if migration, migErr := s.store.ServiceMigration(ctx, agentName); migErr == nil {
+		switch migration.State {
+		case ServiceMigrationCompleted, ServiceMigrationCancelled:
+		default:
+			return fmt.Errorf("%w: steering cannot write while checkout migration is in state %q", ErrServiceWorkerAssignmentMigrating, migration.State)
+		}
+	} else if !errors.Is(migErr, ErrServiceMigrationNotFound) {
+		return fmt.Errorf("read migration state before steering: %w", migErr)
+	}
+	return nil
+}
+
+func (s *Service) workspaceFactoryFor(agentName string) *workspaceAgentFactory {
+	s.factoriesMu.Lock()
+	defer s.factoriesMu.Unlock()
+	for _, factory := range s.factories {
+		if factory.name == agentName {
+			return factory
+		}
+	}
+	return nil
+}
+
+// ValidateSteeringAdmission is the non-reserving product precheck for direct
+// steering. Admission repeats it inside the worker immediately before the
+// thread write; exposing it here lets HTTP reject remote, retired or migrating
+// workspaces before storing a row that could never use the steering lane.
+func (s *Service) ValidateSteeringAdmission(ctx context.Context, agentName string) error {
+	return s.validateSteeringRoute(ctx, agentName)
+}
+
+// SteerPrompt writes operator guidance to an in-progress or paused turn using
+// the framework's durable inbox semantics. key becomes schema.Message.ID, so a
+// retry after an outcome-unknown filesystem/SQL/network result cannot duplicate
+// the instruction in the model conversation. The workspace execution lock is
+// deliberately not acquired here: the active invocation owns it while consuming
+// steering, and steering itself only appends conversation input.
+func (s *Service) SteerPrompt(ctx context.Context, agentName, thread, prompt, key string) error {
+	if err := validateServicePromptKey(key); err != nil {
+		return err
+	}
+	if prompt == "" {
+		return errors.New("steering prompt is required")
+	}
+	if err := s.validateSteeringRoute(ctx, agentName); err != nil {
+		return err
+	}
+	factory := s.workspaceFactoryFor(agentName)
+	if factory == nil {
+		return fmt.Errorf("%w: workspace factory is not local", ErrServiceSteeringRemoteWorkspace)
+	}
+	a, err := factory.build(ctx)
+	if err != nil {
+		return fmt.Errorf("construct steering workspace agent: %w", err)
+	}
+	message := schema.Message{
+		ID:   key,
+		Role: schema.RoleUser,
+		Content: []schema.Block{{
+			Type: schema.BlockText,
+			Text: prompt,
+		}},
+	}
+	return a.Steer(ctx, thread, message)
+}
+
+// steeringAnsweredInput reports whether the steering message with key crossed
+// the exact race boundary where Steer answered an input wait instead of writing
+// inbox guidance. Framework input answers preserve the message ID in the
+// durable Resume payload, so scanning that immutable evidence is more precise
+// than guessing from operational run state: a worker can still be unwinding
+// after its invocation reached the input boundary.
+func (s *Service) steeringAnsweredInput(ctx context.Context, thread, key string) (bool, error) {
+	h, err := s.store.Threads.Open(ctx, thread, log.ReadOnly)
+	if err != nil {
+		return false, err
+	}
+	closed := false
+	closeH := func() error {
+		if closed {
+			return nil
+		}
+		closed = true
+		return h.Close()
+	}
+	defer closeH()
+	all, err := log.All(ctx, h)
+	if err != nil {
+		return false, errors.Join(err, closeH())
+	}
+	path, err := log.Path(all, h.Leaf())
+	if err != nil {
+		return false, errors.Join(err, closeH())
+	}
+	answered := false
+	for _, e := range path {
+		if e.Type != log.Resume.Name() {
+			continue
+		}
+		data, err := log.Resume.Decode(e)
+		if err != nil {
+			return false, errors.Join(err, closeH())
+		}
+		if !strings.HasPrefix(data.Key, "agent/input/") {
+			continue
+		}
+		var payload struct {
+			Messages []schema.Message `json:"messages"`
+		}
+		if err := json.Unmarshal(data.Value, &payload); err != nil {
+			continue
+		}
+		for _, message := range payload.Messages {
+			if message.ID == key {
+				answered = true
+				break
+			}
+		}
+		if answered {
+			break
+		}
+	}
+	return answered, closeH()
+}
+
+// steeringWrittenInThread reports whether the steering payload for key is
+// already durable through any delivery path: an inbox entry awaiting its
+// model-step copy, an input-wait answer that preserved the message ID, or a
+// keyed input receipt from the fallback queue path. Admission retries after
+// outcome-unknown errors must check this union before choosing a path again:
+// the framework deduplicates within each path but not across them, so a retry
+// that switches from direct steering to fallback input (or back) would execute
+// the operator's instruction twice.
+func (s *Service) steeringWrittenInThread(ctx context.Context, thread, key string) (bool, error) {
+	h, err := s.store.Threads.Open(ctx, thread, log.ReadOnly)
+	if err != nil {
+		return false, err
+	}
+	closed := false
+	closeH := func() error {
+		if closed {
+			return nil
+		}
+		closed = true
+		return h.Close()
+	}
+	defer closeH()
+	all, err := log.All(ctx, h)
+	if err != nil {
+		return false, errors.Join(err, closeH())
+	}
+	path, err := log.Path(all, h.Leaf())
+	if err != nil {
+		return false, errors.Join(err, closeH())
+	}
+	written := false
+	for _, e := range path {
+		if written {
+			break
+		}
+		switch e.Type {
+		case "agent.inbox":
+			var message schema.Message
+			data, merr := json.Marshal(e.Data)
+			if merr == nil && json.Unmarshal(data, &message) == nil && message.ID == key {
+				written = true
+			}
+		case "agent/input":
+			// Keyed input receipts are their own registered entry type with a
+			// flat key field, distinct from durable Resume answers below.
+			var receipt struct {
+				Key string `json:"key"`
+			}
+			raw, merr := json.Marshal(e.Data)
+			if merr == nil && json.Unmarshal(raw, &receipt) == nil && receipt.Key == key {
+				written = true
+			}
+		case log.Resume.Name():
+			data, derr := log.Resume.Decode(e)
+			if derr != nil || !strings.HasPrefix(data.Key, "agent/input/") {
+				continue
+			}
+			var payload struct {
+				Messages []schema.Message `json:"messages"`
+			}
+			if json.Unmarshal(data.Value, &payload) != nil {
+				continue
+			}
+			for _, message := range payload.Messages {
+				if message.ID == key {
+					written = true
+					break
+				}
+			}
+		}
+	}
+	return written, closeH()
+}
+
+// EnqueueContinuation publishes continuation-only recovery after a steering
+// write answered an input wait outside any active invocation. It carries no
+// user message; duplicate operational continuations may cost one bounded run,
+// but they cannot duplicate operator text.
+func (s *Service) EnqueueContinuation(ctx context.Context, agentName, thread string) (string, error) {
+	if err := s.ValidatePromptAdmission(ctx, agentName); err != nil {
+		return "", err
+	}
+	return s.server.EnqueueRunAs(ctx, serviceTenant, serviceUser, agentName, thread, agent.Input{})
+}
+
 // EnqueuePrompt queues new user input for a registered workspace agent under
 // coder's fixed single-operator identity. Keeping this behind internal/t3
 // prevents cmd/coder from importing x/serve or reconstructing framework input
@@ -2157,8 +2421,8 @@ func (s *Service) EnqueuePrompt(ctx context.Context, agentName, thread, prompt s
 // durable replay recognize that logical first prompt instead of executing it as
 // a second user turn when at-least-once queue delivery republishes the row.
 func (s *Service) EnqueuePromptWithKey(ctx context.Context, agentName, thread, prompt, key string) (string, error) {
-	if key == "" || len(key) > 191 || !utf8.ValidString(key) || strings.ContainsRune(key, '\x00') {
-		return "", errors.New("prompt idempotency key must be non-empty UTF-8 within 191 bytes and contain no NUL")
+	if err := validateServicePromptKey(key); err != nil {
+		return "", err
 	}
 	return s.enqueuePromptWithKey(ctx, agentName, thread, prompt, key)
 }

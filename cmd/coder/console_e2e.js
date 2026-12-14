@@ -324,7 +324,20 @@ async function startModelFixture() {
 
 function stopChild(child) {
   return new Promise((resolve) => {
-    if (!child || child.exitCode !== null || child.signalCode !== null) {
+    if (!child) {
+      resolve();
+      return;
+    }
+    // Chromium and Electron spawn helper processes that inherit the parent's
+    // stderr pipe. Killing the browser main process does not always reap those
+    // helpers on a headless CI host; if one survives, the pipe stays open and
+    // Node itself never exits even though every assertion already passed. The
+    // test is finished with the child at this point, so close the parent end
+    // instead of letting process-tree cleanup depend on browser behavior.
+    for (const stream of [child.stdout, child.stderr]) {
+      try { if (stream) stream.destroy(); } catch (_) {}
+    }
+    if (child.exitCode !== null || child.signalCode !== null) {
       resolve();
       return;
     }
@@ -780,7 +793,7 @@ async function main() {
     // both directions and leaves the fixture in auto so the rest of the
     // browser regression continues under its original launch policy.
     const permissionInitial = await cdp.evaluate(`(() => {
-      const control = document.querySelector('.permission-control');
+      const control = document.querySelector('.permission-control:not(.delivery-control)');
       const select = document.querySelector('#approvalModeSelect');
       return {
         visible: !!control && !control.classList.contains('hidden'),
@@ -817,6 +830,48 @@ async function main() {
     assert.equal(await cdp.evaluate(`document.querySelector('#approvalModeValue').textContent`), 'auto', 'visible permission value tracks restored auto');
     assert.equal(detailAfterPermission.approval_mode_control, true, 'local service task exposes a real permission control affordance');
     log('composer permission control persists durable future-input policy');
+
+    // Devin/Codex-style steering is an explicit composer delivery mode rather
+    // than hidden syntax. Exercise the real product path: switching the
+    // control updates the visible mode, and submitting posts kind=steer into
+    // the durable operator-message lifecycle. Mid-turn inbox/input-wait
+    // semantics themselves are covered by focused Go integration tests.
+    const deliveryInitial = await cdp.evaluate(`(() => {
+      const control = document.querySelector('.delivery-control');
+      const select = document.querySelector('#deliveryModeSelect');
+      const steerOption = select.querySelector('option[value="steer"]');
+      return {
+        visible: !!control && !control.classList.contains('hidden'),
+        value: select.value,
+        text: document.querySelector('#deliveryModeValue').textContent,
+        steerEnabled: !steerOption.disabled,
+      };
+    })()`);
+    assert.deepEqual(deliveryInitial, { visible: true, value: 'input', text: 'queue', steerEnabled: true }, 'delivery control starts in durable queue mode');
+    await cdp.evaluate(`(() => {
+      const select = document.querySelector('#deliveryModeSelect');
+      select.value = 'steer';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    assert.equal(await cdp.evaluate(`document.querySelector('#deliveryModeValue').textContent`), 'steer', 'visible delivery value tracks steer selection');
+    const steerMessage = 'steer fixture message DELIVERY_KIND';
+    await cdp.evaluate(`(() => {
+      const textarea = document.querySelector('#revisionPrompt');
+      textarea.value = ${JSON.stringify(steerMessage)};
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#revisionForm').requestSubmit();
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`((state.selectedDetail && state.selectedDetail.operator_messages) || []).some((message) => message.kind === 'steer' && message.operator_prompt.includes('DELIVERY_KIND'))`), 'steering row reaches durable operator-message lifecycle');
+    const steeringRow = await cdp.evaluate(`((state.selectedDetail && state.selectedDetail.operator_messages) || []).find((message) => message.kind === 'steer' && message.operator_prompt.includes('DELIVERY_KIND'))`);
+    assert.equal(steeringRow.kind, 'steer', 'durable row records the steering lane');
+    assert.ok(['queued', 'admitting', 'admitted'].includes(steeringRow.state), 'steering row enters the admission lifecycle, got ' + steeringRow.state);
+    await cdp.evaluate(`(() => {
+      const select = document.querySelector('#deliveryModeSelect');
+      select.value = 'input';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    assert.equal(await cdp.evaluate(`document.querySelector('#deliveryModeValue').textContent`), 'queue', 'delivery control restored to queue for the remaining fixture');
+    log('composer delivery control posts durable steering lane');
 
     const markdownMessage = [
       '## Goal',

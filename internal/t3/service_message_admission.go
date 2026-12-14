@@ -7,7 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/threads3/threads3/durable"
 	"github.com/threads3/threads3/log"
+	"github.com/threads3/threads3/schema"
+	"github.com/threads3/threads3/x/serve"
 )
 
 const (
@@ -27,10 +30,18 @@ const (
 // provides the actual recovery guarantee after crashes, remote insertion or a
 // temporarily busy thread.
 func (s *Service) QueueOperatorMessage(ctx context.Context, task, thread, prompt, operatorPrompt string) (ServiceOperatorMessage, error) {
+	return s.QueueOperatorMessageKind(ctx, task, thread, prompt, operatorPrompt, ServiceOperatorMessageKindInput)
+}
+
+// QueueOperatorMessageKind stores operator chat input in the selected durable
+// delivery lane before acknowledging it. The immediate admission attempt is
+// still only an optimization; the SQL row and stable message ID remain the
+// crash-recovery authority for both lanes.
+func (s *Service) QueueOperatorMessageKind(ctx context.Context, task, thread, prompt, operatorPrompt, kind string) (ServiceOperatorMessage, error) {
 	if s == nil || s.store == nil || s.store.messages == nil {
 		return ServiceOperatorMessage{}, errors.New("service operator message store is unavailable")
 	}
-	message, err := s.store.messages.CreateOperatorMessage(ctx, task, thread, prompt, operatorPrompt)
+	message, err := s.store.messages.CreateOperatorMessageKind(ctx, task, thread, prompt, operatorPrompt, kind)
 	if err != nil {
 		return ServiceOperatorMessage{}, err
 	}
@@ -243,19 +254,21 @@ func (s *Service) admitOperatorMessages(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	seenTasks := map[string]bool{}
+	seenLanes := map[string]bool{}
 	for _, row := range rows {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		// Admittable rows are globally ordered. Only the oldest non-terminal row
-		// for a task may be considered in one pass; otherwise two messages typed
-		// back-to-back could both enter the queue before the first run row becomes
-		// visible, reversing or interleaving user intent.
-		if seenTasks[row.Task] {
+		// in one delivery lane may be considered in one pass; otherwise two
+		// messages typed back-to-back could both enter before the first row's
+		// effects become visible. Input and steering deliberately have separate
+		// lanes because future-turn ordering must not block current-turn guidance.
+		lane := row.Task + "\x00" + row.Kind
+		if seenLanes[lane] {
 			continue
 		}
-		seenTasks[row.Task] = true
+		seenLanes[lane] = true
 		if err := s.admitOperatorMessage(ctx, row); err != nil && errors.Is(err, context.Canceled) {
 			return err
 		}
@@ -264,6 +277,9 @@ func (s *Service) admitOperatorMessages(ctx context.Context) error {
 }
 
 func (s *Service) admitOperatorMessage(ctx context.Context, row ServiceOperatorMessage) error {
+	if row.Kind == ServiceOperatorMessageKindSteer {
+		return s.admitSteeringOperatorMessage(ctx, row)
+	}
 	earlier, err := s.store.messages.HasEarlierPendingOperatorMessage(ctx, row)
 	if err != nil || earlier {
 		return err
@@ -280,18 +296,65 @@ func (s *Service) admitOperatorMessage(ctx context.Context, row ServiceOperatorM
 		// invocation; admitting the next operator message is how the replacement
 		// first turn can ever be created.
 		ready = true
-	} else if err != nil || !ready {
+	} else if err != nil {
 		return err
+	} else if !ready {
+		// A thread with no unresolved awaits or effects and no active run is an
+		// interrupted mid-turn workflow: for example a steering continuation was
+		// cancelled after its input answer became durable, or a worker died after
+		// the queue row reached a terminal state. Without recovery, every later
+		// queued message would wait forever behind a turn nothing can resume.
+		// Publishing a continuation-only run is safe exactly-once work because
+		// it carries no user input; duplicate recovery merely costs one bounded
+		// run that pauses at the next input wait.
+		if recovered, recoverErr := s.recoverInterruptedIdleThread(ctx, row); recoverErr != nil {
+			return recoverErr
+		} else if recovered {
+			return nil
+		}
+		return nil
 	}
 	if err := s.store.messages.ClaimOperatorMessage(ctx, row, s.workerID, serviceOperatorMessageClaimLease); err != nil {
 		return err
 	}
 	runID, enqueueErr := s.EnqueuePromptWithKey(ctx, row.Task, row.Thread, row.Prompt, "operator-message/"+row.ID)
+	return finishOperatorMessageEnqueueAdmission(ctx, s, row, runID, enqueueErr)
+}
+
+// recoverInterruptedIdleThread publishes continuation-only recovery when the
+// row's thread is interrupted in the middle of a turn with nothing left to
+// drive it. The active-run check is intentionally the same broad workspace
+// barrier used for admission: a fork executing in the shared checkout counts
+// as progress even when this exact thread is idle.
+func (s *Service) recoverInterruptedIdleThread(ctx context.Context, row ServiceOperatorMessage) (bool, error) {
+	active, err := s.operatorMessageThreadActive(ctx, row)
+	if err != nil || active {
+		return false, err
+	}
+	state, err := readThread(ctx, s.store.Threads, row.Thread)
+	if err != nil {
+		return false, err
+	}
+	if state.empty || len(state.awaits) != 0 || len(state.effects) != 0 {
+		return false, nil
+	}
+	_, err = s.EnqueueContinuation(ctx, row.Task, row.Thread)
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func releaseOperatorMessageAdmission(ctx context.Context, s *Service, row ServiceOperatorMessage, cause error, retryAfter time.Duration) error {
+	if retryAfter < 0 {
+		retryAfter = 0
+	}
+	return s.store.messages.ReleaseOperatorMessageClaim(ctx, row.ID, s.workerID, cause.Error(), retryAfter)
+}
+
+func finishOperatorMessageEnqueueAdmission(ctx context.Context, s *Service, row ServiceOperatorMessage, runID string, enqueueErr error) error {
 	if enqueueErr == nil {
-		if err := s.store.messages.MarkOperatorMessageAdmitted(ctx, row.ID, s.workerID, runID); err != nil {
-			return err
-		}
-		return nil
+		return s.store.messages.MarkOperatorMessageAdmitted(ctx, row.ID, s.workerID, runID)
 	}
 	// Routing authority denials are stable operator-visible outcomes rather
 	// than transient transport failures. Backend/store errors remain queued;
@@ -311,7 +374,219 @@ func (s *Service) admitOperatorMessage(ctx context.Context, row ServiceOperatorM
 	if errors.Is(enqueueErr, ErrServiceStoreConfigChanged) && retryAfter < 5*time.Second {
 		retryAfter = 5 * time.Second
 	}
-	return s.store.messages.ReleaseOperatorMessageClaim(ctx, row.ID, s.workerID, enqueueErr.Error(), retryAfter)
+	return releaseOperatorMessageAdmission(ctx, s, row, enqueueErr, retryAfter)
+}
+
+// admitSteeringOperatorMessage delivers current-turn guidance through the
+// framework's durable steering primitive. When the race has already resolved
+// in favor of an input boundary, it intentionally uses the ordinary keyed
+// input queue instead: steering cannot change a finished turn, but the exact
+// operator instruction must still survive as the next turn. Otherwise the
+// stable message ID is both the product lifecycle key and schema.Message.ID,
+// making outcome-unknown retries of the direct write idempotent.
+func (s *Service) admitSteeringOperatorMessage(ctx context.Context, row ServiceOperatorMessage) error {
+	earlier, err := s.store.messages.HasEarlierPendingOperatorMessage(ctx, row)
+	if err != nil || earlier {
+		return err
+	}
+	key := "operator-message/" + row.ID
+
+	// Cross-path retry safety is checked before any state-dependent decision:
+	// an outcome-unknown first attempt may already have made the instruction
+	// durable through the inbox, an input-wait answer, or the keyed fallback
+	// queue. The framework deduplicates within each path but not across them,
+	// so the retry must not choose a second delivery path for the same bytes.
+	written, writtenErr := s.steeringWrittenInThread(ctx, row.Thread, key)
+	if writtenErr != nil && !errors.Is(writtenErr, log.ErrNotFound) {
+		return writtenErr
+	}
+	if written {
+		if err := s.store.messages.ClaimOperatorMessage(ctx, row, s.workerID, serviceOperatorMessageClaimLease); err != nil {
+			return err
+		}
+		return s.finishSteeringWriteAdmission(ctx, row, key)
+	}
+
+	// Probe the input boundary before claiming exactly like the input lane:
+	// the read does not mutate anything, so a transient storage error must not
+	// consume the operator's cancel/edit window by incrementing attempt_count.
+	ready, readyErr := s.InputReady(ctx, row.Thread)
+	if errors.Is(readyErr, log.ErrNotFound) || errors.Is(readyErr, ErrServiceThreadNotFound) {
+		// A steering row can be submitted just as the opening run is cancelled
+		// before startup. Treat it as the next operator input rather than
+		// dropping operator intent merely because no current turn ever existed.
+		ready = true
+	} else if readyErr != nil {
+		return readyErr
+	}
+	if ready {
+		// A thread can sit at its input wait while an earlier keyed-input run
+		// is still queued: the input is not written until that run executes.
+		// Admitting fallback input now would make the later run hit a state
+		// conflict instead of waiting for its turn boundary, so wait for the
+		// earlier run exactly like the input lane does. Once it starts, this
+		// row either steers the new turn or queues behind it honestly.
+		active, activeErr := s.operatorMessageThreadActive(ctx, row)
+		if activeErr != nil {
+			return activeErr
+		}
+		if active {
+			return nil
+		}
+		// Fallback input routes through the shared queue rather than executing
+		// locally, so a non-owner worker may legitimately publish it — but it
+		// must not consume the attempt when the assignment already belongs to
+		// another placement. Otherwise every non-owner scan would permanently
+		// fail rows that only the owning worker can admit. Migration is
+		// transient: the target owner picks the row up after completion.
+		if elsewhere, routeErr := s.steeringFallbackOwnedElsewhere(ctx, row.Task); routeErr != nil {
+			return routeErr
+		} else if elsewhere {
+			return nil
+		}
+		if err := s.store.messages.ClaimOperatorMessage(ctx, row, s.workerID, serviceOperatorMessageClaimLease); err != nil {
+			return err
+		}
+		runID, enqueueErr := s.EnqueuePromptWithKey(ctx, row.Task, row.Thread, row.Prompt, key)
+		if enqueueErr != nil && (errors.Is(enqueueErr, ErrServiceWorkerAssignmentConflict) || errors.Is(enqueueErr, ErrServiceWorkerAssignmentMigrating)) {
+			// The assignment raced to another placement after the precheck.
+			// Release rather than fail: this is a routing race, not a bad row.
+			return releaseOperatorMessageAdmission(ctx, s, row, enqueueErr, time.Second)
+		}
+		return finishOperatorMessageEnqueueAdmission(ctx, s, row, runID, enqueueErr)
+	}
+
+	// Routing ownership is a per-placement property, so check it before
+	// claiming. A worker outside the owning placement must skip the row
+	// silently: permanently failing it here would deny the owning worker its
+	// only attempt in a shared-SQL deployment. Migration-in-progress is
+	// transient for the same reason; after completion the target owner admits.
+	// Revoked assignments have no owner at all, so those rows fail honestly
+	// instead of retrying forever.
+	if routeErr := s.validateSteeringRoute(ctx, row.Task); routeErr != nil {
+		switch {
+		case errors.Is(routeErr, ErrServiceSteeringRemoteWorkspace), errors.Is(routeErr, ErrServiceWorkerAssignmentMigrating):
+			return nil
+		case errors.Is(routeErr, ErrServiceStoreConfigChanged):
+			// This process is stale; the reloaded service scans the same table.
+			return nil
+		case errors.Is(routeErr, ErrServiceWorkerAssignmentNotFound), errors.Is(routeErr, ErrServiceWorkerAssignmentRevoked), errors.Is(routeErr, ErrServiceWorkerAssignmentConflict):
+			// Missing assignments (legacy threads without any prior queue
+			// admission) and revoked/conflicted routing have no owner that could
+			// ever succeed. Those rows fail honestly instead of retrying forever.
+			if claimErr := s.store.messages.ClaimOperatorMessage(ctx, row, s.workerID, serviceOperatorMessageClaimLease); claimErr != nil {
+				return claimErr
+			}
+			return s.store.messages.FailOperatorMessageClaim(ctx, row.ID, s.workerID, routeErr.Error())
+		default:
+			// Everything else is local readiness or backend evidence rather
+			// than a routing verdict: for example this process may transiently
+			// fail to reload its store fingerprint before it can even determine
+			// ownership. Leave the row unclaimed so this worker (or a healthy
+			// owner in a shared-SQL deployment) retries on a later scan.
+			return routeErr
+		}
+	}
+
+	if err := s.store.messages.ClaimOperatorMessage(ctx, row, s.workerID, serviceOperatorMessageClaimLease); err != nil {
+		return err
+	}
+	steerErr := s.SteerPrompt(ctx, row.Task, row.Thread, row.Prompt, key)
+	if steerErr != nil {
+		if errors.Is(steerErr, log.ErrAlreadyOwned) || errors.Is(steerErr, durable.ErrThreadBusy) {
+			// An active invocation holds the thread write lease for the whole
+			// model/tool step. This is the expected steering race, not a bad
+			// message: keep retrying with the same idempotency key until the
+			// invocation pauses, finishes, or the operator cancels the work.
+			return releaseOperatorMessageAdmission(ctx, s, row, steerErr, time.Second)
+		}
+		if errors.Is(steerErr, ErrServiceSteeringRemoteWorkspace) || errors.Is(steerErr, ErrServiceWorkerAssignmentMigrating) || errors.Is(steerErr, ErrServiceStoreConfigChanged) {
+			// Routing moved after the pre-claim validation. The row is not
+			// bad: release it so the worker that owns the new placement (or
+			// this one after migration abort/reload) can admit it later.
+			return releaseOperatorMessageAdmission(ctx, s, row, steerErr, time.Second)
+		}
+		if errors.Is(steerErr, schema.CodeStateConflict) || errors.Is(steerErr, ErrServiceWorkerAssignmentNotFound) || errors.Is(steerErr, ErrServiceWorkerAssignmentRevoked) || errors.Is(steerErr, ErrServiceWorkerAssignmentConflict) {
+			return s.store.messages.FailOperatorMessageClaim(ctx, row.ID, s.workerID, steerErr.Error())
+		}
+		return releaseOperatorMessageAdmission(ctx, s, row, steerErr, time.Second)
+	}
+	return s.finishSteeringWriteAdmission(ctx, row, key)
+}
+
+// steeringFallbackOwnedElsewhere reports whether a durable assignment already
+// places the task outside this execution domain (or in the migrating limbo
+// between domains). First-use unassigned threads return false deliberately:
+// x/serve creates that assignment transactionally inside the enqueue itself.
+func (s *Service) steeringFallbackOwnedElsewhere(ctx context.Context, task string) (bool, error) {
+	assignments, err := s.workerAssignments()
+	if err != nil {
+		if errors.Is(err, ErrServiceWorkerAssignmentUnavailable) {
+			// A queue without lifecycle support is the single-placement embedded
+			// shape; there is no other owner the row could belong to.
+			return false, nil
+		}
+		return false, err
+	}
+	assignment, err := assignments.WorkerAssignment(ctx, task)
+	if errors.Is(err, serve.ErrWorkerAssignmentNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	switch {
+	case assignment.State == serve.SQLWorkerAssignmentMigrating:
+		return true, nil
+	case assignment.State == serve.SQLWorkerAssignmentActive && assignment.Placement != "" && assignment.Placement != s.store.placementKey:
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+// finishSteeringWriteAdmission completes the lifecycle after the steering
+// bytes are durable in the thread, whether this process just wrote them or a
+// retry found their evidence. A direct write that answered the input wait
+// always needs continuation because the unwinding invocation does not consume
+// it; inbox guidance in an interrupted workflow (no awaits, no effects, no
+// active run) needs continuation too, because nothing else remains to drive
+// the execution that would consume it. Paused approvals keep their ordinary
+// operator-driven resume path and must not be hidden behind an empty run.
+func (s *Service) finishSteeringWriteAdmission(ctx context.Context, row ServiceOperatorMessage, key string) error {
+	runID := ""
+	answeredInput, answerErr := s.steeringAnsweredInput(ctx, row.Thread, key)
+	if answerErr != nil {
+		return releaseOperatorMessageAdmission(ctx, s, row, answerErr, time.Second)
+	}
+	needsContinuation := answeredInput
+	if !needsContinuation {
+		active, activeErr := s.operatorMessageThreadActive(ctx, row)
+		if activeErr != nil {
+			return releaseOperatorMessageAdmission(ctx, s, row, activeErr, time.Second)
+		}
+		if !active {
+			state, stateErr := readThread(ctx, s.store.Threads, row.Thread)
+			if stateErr != nil {
+				return releaseOperatorMessageAdmission(ctx, s, row, stateErr, time.Second)
+			}
+			needsContinuation = !state.empty && len(state.awaits) == 0 && len(state.effects) == 0
+		}
+	}
+	if needsContinuation {
+		var err error
+		runID, err = s.EnqueueContinuation(ctx, row.Task, row.Thread)
+		if err != nil {
+			// The steering write is durable and retried idempotently; a lost
+			// continuation admission answer can at worst produce one extra
+			// continuation-only run, never a second copy of operator text.
+			return releaseOperatorMessageAdmission(ctx, s, row, err, time.Second)
+		}
+	}
+	if runID != "" {
+		return s.store.messages.MarkOperatorMessageAdmitted(ctx, row.ID, s.workerID, runID)
+	}
+	return s.store.messages.MarkOperatorMessageSteered(ctx, row.ID, s.workerID)
 }
 
 // operatorMessageThreadActive treats every non-terminal operational run for

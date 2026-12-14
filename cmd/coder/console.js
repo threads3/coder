@@ -1506,10 +1506,36 @@ function keyedOperatorPrompts(branch) {
     if (row && row.id && typeof row.operator_prompt === 'string') prompts.set('operator-message/' + row.id, row.operator_prompt);
   }
   const byEntry = new Map();
+  // Steering rows enter the conversation through a different durable path than
+  // queued input: a direct write either answers an input wait (the user message
+  // keeps the operator-message/<id> identity) or lands in the framework inbox
+  // and is copied into the model conversation as inbox-<log-entry-id>. Index
+  // the raw inbox entries first so both copies render operator words rather
+  // than the server-side authority wrapper.
+  const inboxKeyByEntry = new Map();
+  for (const entry of branch) {
+    const data = entry && entry.data;
+    if (entry.type === 'agent.inbox' && data && typeof data.id === 'string' && data.id.indexOf('operator-message/') === 0) {
+      inboxKeyByEntry.set(entry.id, data.id);
+    }
+  }
   for (let index = 0; index < branch.length; index++) {
     const entry = branch[index];
     const message = transcriptMessage(entry);
     if (!message || message.role !== 'user') continue;
+    if (typeof message.id === 'string') {
+      if (prompts.has(message.id)) {
+        byEntry.set(entry.id, prompts.get(message.id));
+        continue;
+      }
+      if (message.id.indexOf('inbox-') === 0) {
+        const key = inboxKeyByEntry.get(message.id.slice('inbox-'.length));
+        if (key && prompts.has(key)) {
+          byEntry.set(entry.id, prompts.get(key));
+          continue;
+        }
+      }
+    }
     for (let scan = index + 1; scan < branch.length; scan++) {
       // Execution entries may sit between the conversation message and its
       // keyed input receipt, but another conversation message means this one
@@ -1523,6 +1549,37 @@ function keyedOperatorPrompts(branch) {
     }
   }
   return byEntry;
+}
+
+// collectConsumedSteeringKeys scans immutable cached entries for the two ways
+// a steering write becomes visible in the model conversation. Positive
+// consumption is monotonic, so results are accumulated into
+// record.steeringConsumedKeys by the caller and survive bounded-tail eviction
+// exactly like keyed input receipts.
+function collectConsumedSteeringKeys(items) {
+  const inboxKeyByEntry = new Map();
+  for (const entry of items || []) {
+    const data = entry && entry.data;
+    if (entry.type === 'agent.inbox' && data && typeof data.id === 'string' && data.id.indexOf('operator-message/') === 0) {
+      inboxKeyByEntry.set(entry.id, data.id);
+    }
+  }
+  const consumed = new Set();
+  for (const entry of items || []) {
+    const message = transcriptMessage(entry);
+    if (!message || typeof message.id !== 'string') continue;
+    if (message.id.indexOf('inbox-') === 0) {
+      const key = inboxKeyByEntry.get(message.id.slice('inbox-'.length));
+      if (key) consumed.add(key);
+    } else if (inboxKeyByEntry.size && message.id.indexOf('operator-message/') === 0) {
+      consumed.add(message.id);
+    } else if (message.id.indexOf('operator-message/') === 0) {
+      // Input-wait answers preserve the stable steering ID directly; this does
+      // not require any inbox entry to exist in the bounded tail.
+      consumed.add(message.id);
+    }
+  }
+  return consumed;
 }
 
 function recallableOperatorMessage(message) {
@@ -1747,17 +1804,22 @@ function appendQueuedOperatorMessages(box, inputKeys) {
     const card = el('div', 'transcript-message user queued' + (failed ? ' failed' : '') + (cancelled ? ' cancelled' : ''));
     appendTranscriptRole(card, 'you', message.created_at);
     appendUserMessageContent(card, operatorText);
+    const steering = message.kind === 'steer';
     let status = failed
       ? 'Could not be admitted: ' + (message.error || 'unknown error')
       : (cancelled
         ? 'Cancelled before admission; this input will not execute.'
         : (message.state === 'admitted'
-          ? 'Accepted for execution; waiting for the execution transcript.'
+          ? (steering
+            ? 'Steering write accepted; enters the next model step.'
+            : 'Accepted for execution; waiting for the execution transcript.')
           : (message.state === 'admitting'
-            ? 'Admission in progress; cancellation is unavailable.'
+            ? (steering ? 'Steering write in progress; cancellation is unavailable.' : 'Admission in progress; cancellation is unavailable.')
             : (publicationAttempted
               ? 'Retrying after an uncertain queue result; cancellation is unavailable.'
-              : 'Queued; runs at the next safe turn boundary.'))));
+              : (steering
+                ? 'Steering queued; enters the current turn at the next model boundary, or the next input if the turn has finished.'
+                : 'Queued; runs at the next safe turn boundary.')))));
     if (!failed && message.state === 'admitted' && message.run_id) {
       const detail = state.selectedDetail || {};
       const runsState = state.runs.get(detail.task_id) || { items: [] };
@@ -2027,6 +2089,9 @@ function renderTranscript(record) {
     if (entry.type === 'agent/input' && entry.data && typeof entry.data.key === 'string') inputKeys.add(entry.data.key);
   }
   for (const key of (record.headInputKeys || [])) inputKeys.add(key);
+  if (!record.steeringConsumedKeys) record.steeringConsumedKeys = new Set();
+  for (const key of collectConsumedSteeringKeys(record.items || [])) record.steeringConsumedKeys.add(key);
+  for (const key of record.steeringConsumedKeys) inputKeys.add(key);
   for (const unit of transcriptRenderUnits(active.branch)) {
     if (unit.type === 'activity') {
       if (appendTranscriptActivityGroup(box, unit.items, transcriptToolNames, operatorPromptByEntry)) rendered++;
@@ -4357,7 +4422,20 @@ function updateRevisionControls() {
   const submit = $('revisionSubmit');
   const form = $('revisionForm');
   const hint = $('revisionHint');
-  const permissionControl = document.querySelector('.permission-control');
+  const deliveryControl = document.querySelector('.delivery-control');
+  const delivery = $('deliveryModeSelect');
+  const steerAllowed = !!(detail.task_id && detail.thread_id && !detail.remote);
+  const steerOption = delivery.querySelector('option[value="steer"]');
+  if (steerOption) steerOption.disabled = !steerAllowed;
+  if (!steerAllowed && delivery.value === 'steer') delivery.value = 'input';
+  deliveryControl.classList.toggle('hidden', !detail.task_id);
+  delivery.disabled = !detail.task_id || !detail.thread_id || !!state.editingOperatorMessage;
+  deliveryControl.classList.toggle('disabled', delivery.disabled);
+  delivery.title = detail.remote
+    ? 'Steering is unavailable for remote workspaces in v0; messages are queued for the next turn boundary instead.'
+    : 'queue stores the message durably for the next input boundary; steer guides the turn already in progress and becomes the next input if that turn has finished.';
+  $('deliveryModeValue').textContent = delivery.value === 'steer' ? 'steer' : 'queue';
+  const permissionControl = document.querySelector('.permission-control:not(.delivery-control)');
   const permission = $('approvalModeSelect');
   const permissionSupported = !!(detail.task_id && detail.approval_mode && detail.session_backend === 'shared-sql' && !detail.remote);
   const permissionAvailable = permissionSupported && detail.approval_mode_control === true;
@@ -4389,6 +4467,7 @@ function updateRevisionControls() {
         : 'This queued input is no longer editable; Esc restores your previous draft.');
   } else if (!hasText) hint.textContent = 'Type a message to enable Send' + (latestRecallableOperatorMessage() ? ' · ↑ edits the latest queued input' : '');
   else if (thread.status === 'ready') hint.textContent = 'Enter sends · Shift+Enter inserts a newline';
+  else if (delivery.value === 'steer') hint.textContent = 'Coder is ' + (thread.status || 'unknown') + '; Enter steers the current turn, or runs as the next input if it already finished.';
   else hint.textContent = 'Coder is ' + (thread.status || 'unknown') + '; your message is queued durably and executed in order.';
 }
 
@@ -4457,7 +4536,7 @@ async function submitRevision(event) {
     } else {
       const out = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/revise', {
         method: 'POST',
-        body: { prompt },
+        body: { prompt, delivery: $('deliveryModeSelect').value === 'steer' ? 'steer' : 'input' },
       });
       // The product endpoint wraps the operator text in coder's revision prompt
       // before queueing. Keeping that wrapping server-side prevents pasted PR or
@@ -4876,6 +4955,7 @@ function install() {
   $('issueWatchForm').addEventListener('submit', submitIssueWatch);
   $('revisionForm').addEventListener('submit', submitRevision);
   $('approvalModeSelect').addEventListener('change', changeApprovalMode);
+  $('deliveryModeSelect').addEventListener('change', updateRevisionControls);
   $('restoreButton').addEventListener('click', () => restoreCheckpoint());
   $('publishReviewed').addEventListener('change', updatePublishControls);
   $('publishIncludeEvidence').addEventListener('change', updatePublishControls);
