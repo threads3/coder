@@ -1523,6 +1523,18 @@ function latestRecallableOperatorMessage() {
   return null;
 }
 
+function composerCanCaptureConversationKey() {
+  if (document.body.dataset.view !== 'tasks' || !state.selected) return false;
+  const chatPanel = $('detailPanelChat');
+  if (!chatPanel || chatPanel.classList.contains('hidden')) return false;
+  const active = document.activeElement;
+  if (active && active !== document.body && active !== document.documentElement) {
+    if (!chatPanel.contains(active)) return false;
+    if (active.closest('input,textarea,select,button,a,summary,[contenteditable="true"]')) return false;
+  }
+  return true;
+}
+
 function editingOperatorMessageRow() {
   const editing = state.editingOperatorMessage;
   const detail = state.selectedDetail || {};
@@ -4511,12 +4523,17 @@ function install() {
   document.addEventListener('keydown', (event) => {
     const target = event.target;
     const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
-    if (event.key === '/' && !typing) {
+    // In an open conversation the chat-first typing capture has priority over
+    // legacy single-key operations shortcuts. Otherwise typing "Review" into
+    // the composer would lose its first letter to refresh, and a slash would
+    // jump to the session filter instead of becoming message text.
+    const conversationTyping = composerCanCaptureConversationKey();
+    if (event.key === '/' && !typing && !conversationTyping) {
       event.preventDefault();
       setView('tasks');
       $('taskFilter').focus();
     }
-    if ((event.key === 'r' || event.key === 'R') && !typing && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    if ((event.key === 'r' || event.key === 'R') && !typing && !conversationTyping && !event.metaKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault();
       refreshTasks();
     }
@@ -4586,14 +4603,8 @@ function install() {
   document.addEventListener('keydown', (event) => {
     if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
     if (!event.key || event.key === 'Dead' || [...event.key].length !== 1 || /^\s$/.test(event.key)) return;
-    if (document.body.dataset.view !== 'tasks' || !state.selected) return;
-    const chatPanel = $('detailPanelChat');
+    if (!composerCanCaptureConversationKey()) return;
     const active = document.activeElement;
-    if (!chatPanel || chatPanel.classList.contains('hidden')) return;
-    if (active && active !== document.body && active !== document.documentElement) {
-      if (!chatPanel.contains(active)) return;
-      if (active.closest('input,textarea,select,button,a,summary,[contenteditable="true"]')) return;
-    }
     const textarea = $('revisionPrompt');
     if (!textarea || textarea.disabled || active === textarea) return;
     event.preventDefault();
