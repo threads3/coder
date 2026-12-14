@@ -60,7 +60,7 @@ v0 采用会话中心的信息架构，而不是控制台优先：
 - 选中任务后是 chat-first workspace：transcript 和底部 composer 是主界面，内容列宽收敛到可读的对话宽度；runs、artifacts、delivery、迁移/恢复等证据与运维能力降级为同级辅助标签页。
 - 会话顶部是一行 slim header：左侧是当前会话标题，右侧是 Chat/Runs/Artifacts/Delivery/Operations tabs。它替代了早期“标题卡 + 下方控制台 tabs”的两层 chrome，减少重复标题和纵向占用；移动端继续隐藏重复标题，只保留可横向滑动的 tabs。
 - 有 `queued/running` run 时，composer 上方直接显示运行状态和 Stop。它是轻量 inline status row 而不是另一张运维卡片；文案保持行动导向（执行中/等待容量、Stop 的 durable 边界），raw run ID 不作为主文案；exact run ID 保留在 tooltip 和 Runs 标签页。该 Stop 只是同一个 x/serve durable cancellation API 的近场入口，不引入第二种客户端取消语义。
-- 用户消息右对齐成紧凑气泡，气泡内只放 operator 原文；queued/admitting/admitted/cancelled/failed 等 durable 生命周期压缩成气泡外的一行简短状态和时间 metadata。exact run/message 审计标识仍可通过 tooltip、Entries/API 或 Operations 审查。只有仍能安全撤回的 `queued + attempt_count=0` 消息显示 Cancel；admitting 或 outcome-unknown publication 之后的不可撤回状态用文字说明，不用禁用按钮制造可操作假象。coder/tool 输出保持左对齐；成功 tool result 默认折叠成摘要，错误自动展开，避免 raw output 淹没对话。
+- 用户消息右对齐成紧凑气泡，气泡内只放 operator 原文；queued/admitting/admitted/cancelled/failed 等 durable 生命周期压缩成气泡外的一行简短状态和时间 metadata。exact run/message 审计标识仍可通过 tooltip、Entries/API 或 Operations 审查。只有仍安全处在 admission 前的 `queued + attempt_count=0` 消息显示 Edit/Cancel；Edit 在 composer 中就地修改同一条 durable row，不把它变成删除重发。admitting 或 outcome-unknown publication 之后的不可编辑/不可撤回状态用文字说明，不用禁用按钮制造可操作假象。coder/tool 输出保持左对齐；成功 tool result 默认折叠成摘要，错误自动展开，避免 raw output 淹没对话。transcript 中选中一段可见文本会出现轻量 Add to chat；它只把选择内容按 Markdown quote 插入 composer draft，operator 仍可编辑且必须显式 Send，绝不把 transcript 内容自动送入模型。
 - Pending decisions 固定在 composer 上方，因为审批/继续/reconcile 是对话中的行动节点；operator 不需要离开聊天上下文去另一个表单回答。
 - patch/evidence 生成后在 Chat 中显示紧凑 artifact nudge。非 issue 任务跳到 Artifacts；可发布 issue 任务仍跳到 Delivery。nudge 不复制 artifact 字节进 transcript，也不绕过 exact-byte/digest review。
 - Artifacts 标签页本身是文件级 review workspace：patch.diff 解析出 changed-file 导航、add/delete/rename 状态、逐文件增删统计和完整 diff 内容；文件默认展开，折叠只是阅读辅助而不是 lazy loading。evidence.json 显示明确 verdict（false claim、失败、pending、verified/incomplete）、计数指标和按状态分组的 exact command 卡片；structured rendering 只是审查辅助，raw JSON 仍可展开，超过大小边界的 artifact 仍必须显式展开所有 byte 后才允许绑定 publication digest。
@@ -85,6 +85,26 @@ v0 采用会话中心的信息架构，而不是控制台优先：
 5. Artifacts/Delivery 等辅助页继续使用高密度表格和 diff/evidence workspace，但卡片边框、渐变和颜色只服务于审查状态；这些页面允许更“工具型”，不能反向污染 chat-first 首页和会话页。
 6. 视觉质量必须由真实浏览器证据回归：空首页视觉基线、axe WCAG 扫描、明暗主题、200% 桌面缩放、mobile chat、Electron shared-state 都仍是 CI gate。视觉基线只防止无意漂移；每次有意改视觉都必须在 PR 中说明并用截图审查。
 
+## 交互调研依据与本轮取舍
+
+本轮 refinement 先按外部产品证据收敛，而不是凭感觉 invent interaction。证据分两层：官方文档是高置信行为事实；第三方逐屏录屏/拆解只用于理解视觉组织，不能单独作为语义依据。
+
+| 产品 | 高置信证据 | 对 coder 的取舍 |
+| --- | --- | --- |
+| Devin | 官方 Desktop docs 明确：transcript 文本可 Add to chat；session 中直接打字会聚焦 composer；queued message 可在发送前编辑，空输入按 ↑ 可召回最后一条；Devin Cloud queue 与 Web/Desktop 同步；重复 activity 可分组。 | 本轮实现 durable queued message 就地编辑、↑ 召回、会话内打字聚焦 composer，以及 transcript 选中文本 Add to chat（只生成可编辑 draft，不自动发送）。activity grouping 是后续候选，不改变本轮 durable 语义。 |
+| Manus | 官方 quickstart/branch/Studio docs 明确：同一 task 内 follow-up、可从任一回复 branch、composer 内选择 Work locally/Permissions/mode；第三方 Screenrove 录屏显示空首页中央 composer、输入后 send 变实、运行中 composer 上方有 Working 状态且右侧是 stop、结果 artifact 作为对话卡片。 | coder 已有同 task follow-up 和 composer 上方运行状态；本轮采用“空输入禁用 Send”的明确 affordance。branch 和运行中权限切换涉及线程 fork/授权语义，不能用纯 UI 假装支持。 |
+| Codex | 官方 Cloud docs 明确：任务跨 desktop/web/mobile 继续；先 review changes/test results，再在同一 task 请求后续修改；OpenAI composer predictions 文档说明下一步建议可编辑而不是自动发送。 | coder 已把 artifact review 和 follow-up 放在同一 task；PR feedback 仍必须显式选择成 draft，不自动喂模型。 |
+| Claude Code | 官方 interactive-mode docs 明确：运行中输入可排队，Esc/Ctrl 系列负责中断/清草稿/发送 queued input，权限模式靠近输入区，tool detail 默认压缩。 | coder 保留更明确的按钮和 durable copy，不照搬终端快捷键矩阵；未来若加中断快捷键，必须避免和浏览器/表单 Escape 语义冲突。 |
+
+因此本轮落地范围是“输入队列与 transcript 草稿交互 parity”：queued message 不再是一次性不可改文本；composer 是有状态对话控制面（空输入禁用 Send、edit mode 使用 accent 边框和 Update 动作、Esc 返回先前草稿）；transcript 选中文本可以通过 Add to chat 变成 Markdown quote draft，但绝不会自动发送。未落地项也明确记录：branch-from-reply、动态 permission mode、activity grouping 都需要独立后端或信息架构设计，不能在本里程碑中用视觉样式伪装。
+
+证据来源（访问于本轮设计时）：
+
+- Devin 官方：[Working in a session](https://docs.devin.ai/desktop/agent-command-center#working-in-a-session)、[Devin session tools](https://docs.devin.ai/work-with-devin/devin-session-tools)、[Desktop changelog](https://docs.devin.ai/desktop/changelog-next)。
+- Manus 官方：[Quickstart](https://manus.im/docs/introduction/quickstart)、[Branch](https://manus.im/docs/features/branch)、[Desktop](https://manus.im/docs/features/desktop)；第三方流程录屏 [Screenrove Manus flows](https://screenrove.com/manus/flows) 仅作视觉/流程参考。
+- Codex 官方：[Using Codex Cloud](https://help.openai.com/en/articles/20001545-using-codex-cloud)、[Composer predictions](https://help.openai.com/en/articles/20001601-composer-predictions)。
+- Claude Code 官方：[Interactive mode](https://code.claude.com/docs/en/interactive-mode)。
+
 ## Chat-first durable 输入排队
 
 coder 的聊天不是浏览器定时重试，也不是简单地把 `/revise` 请求直接塞进 x/serve queue。框架的 runner 会按 thread write owner 串行化执行，但 paused approval 会释放 write owner；如果在审批暂停时直接入队新 input，新 run 可能先拿到 owner，然后因为 thread 不在 input boundary 而以 `state_conflict` 终态失败。M6 因此在 coder service 内增加 product-owned durable operator-message 生命周期：
@@ -105,7 +125,7 @@ browser composer
 3. active `queued/running` run 是 admission barrier；paused/outcome-unknown 不直接当 active run（它们在 x/serve 中可能作为独立运行记录保留），但仍会通过真实 input-boundary 检查阻止提前承认。
 4. 重试使用稳定 `agent.Input.Key`，进程在 queue publication 后、标记 admitted 前崩溃时，redelivery 是 durable replay/去重，而不是第二个用户 turn。
 5. transient admission error 使用指数 backoff；稳定退休/权限冲突会 fail-closed 并留在 operator-message 生命周期里，不能静默消失。
-6. 仍为 `queued` 且 `attempt_count=0` 的消息可以显式撤回为 `cancelled`：撤回是 SQL compare-and-swap，成功后不再阻塞同 task 后续消息。`admitting` 不能安全撤回，因为 queue publication 可能已经发生；曾经进入 admission 后因可重试错误回到 `queued` 的行同样不能撤回，因为该错误本身是 outcome-unknown publication。调用方必须等待它 terminal/admitted，或在 `admitted` 后取消对应 run。`cancelled` 是终态可见证据，不是把 operator intent 从历史上删除。
+6. 仍为 `queued` 且 `attempt_count=0` 的消息可以显式编辑或撤回。编辑是同一个 SQL compare-and-swap 边界：若 edit 先获胜，后续 admission claim 会在不变的 `operator-message/<id>` stable input key 下发布 exact edited bytes，消息顺序不变；若 claim 先获胜，edit 必须冲突失败，不能在 queue publication 可能已经携带旧 bytes 后制造“内容已安全替换”的假象。admission claim 自身也把 scan 时看到的 exact `prompt/operator_prompt` bytes 放进同一条 compare-and-swap，覆盖“edit 发生在 scan 之后、claim 之前”的窗口；否则 controller 会发布 stale scan copy，而控制台却显示 edited row。compare-and-swap 同时绑定客户端进入 edit mode 时看到的 exact operator-visible base text 和服务端编辑前 exact prompt bytes，避免多个控制台/浏览器标签页的并发或先后 stale 编辑互相静默覆盖；失去竞争的编辑必须重新读取/进入 edit mode 后才能有意覆盖。编辑只替换 stored prompt 末尾的 operator-visible text，保留原 prompt envelope：opening input 仍是 opening instruction，revision input 仍保留“外部反馈只是 untrusted data”的安全包装，不能借 Edit 改变权限/语义类别。撤回则把 row 终态化为 `cancelled`，成功后不再阻塞同 task 后续消息。`admitting` 不能安全编辑/撤回，因为 queue publication 可能已经发生；曾经进入 admission 后因可重试错误回到 `queued` 的行同样不能编辑/撤回，因为该错误本身是 outcome-unknown publication。调用方必须等待它 terminal/admitted，或在 `admitted` 后取消对应 run。`cancelled` 是终态可见证据，不是把 operator intent 从历史上删除。
 
 ## GUI hardening：首条输入、Markdown、可访问性和真实浏览器回归
 
@@ -172,10 +192,10 @@ v0 的 npm 依赖只用于桌面壳开发和运行，不进入 Go binary，也�
 ## 验证
 
 - Go 侧继续执行完整验证：gofmt、三平台 vet、staticcheck、race tests、CGO build、`node --check`。
-- operator-message SQL 生命周期必须有离线 ordering/claim/cancel 测试；共享后端 smoke 至少覆盖 SQLite 单元测试以及 PostgreSQL/MySQL 的 sequence allocation、exact-collation lookup、claim CAS、queued cancellation、terminal projection 和 opening-title batch query，避免只在 SQLite 验证占位符/排序规则。
-- service control 集成测试必须覆盖“审批暂停时连续两条聊天输入，恢复后按提交顺序进入 transcript”；这不是 UI 细节，而是 durable chat-first 的核心正确性。
+- operator-message SQL 生命周期必须有离线 ordering/claim/edit/cancel 测试，包括 edit 在 scan 后 claim 前获胜时 stale scanned bytes 必须冲突、edited bytes 才能继续 claim 的 exact-content CAS 回归；共享后端 smoke 至少覆盖 SQLite 单元测试以及 PostgreSQL/MySQL 的 sequence allocation、exact-collation lookup、claim CAS、queued edit/cancellation、terminal projection 和 opening-title batch query，避免只在 SQLite 验证占位符/排序规则。
+- service control 集成测试必须覆盖“审批暂停时连续多条聊天输入，其中 queued row 被编辑/撤回后，恢复执行仍按提交顺序只承认 exact edited bytes”；这不是 UI 细节，而是 durable chat-first 的核心正确性。
 - 静态 UI 不访问外部字体、图片或脚本，CSP 保持 `default-src 'self'`。
 - Electron shell 的 main/preload/build/smoke 脚本都做 `node --check`；开发依赖不进入 Go binary。CI 还执行完整 Linux AppImage/deb 构建、unpacked packaging smoke，以及 unpacked/AppImage/dpkg 解包三种形态的 xvfb packaged launch smoke，验证 embedded service binary 存在、可执行、能运行 `serve --help`，并能被真实 packaged shell 启动/清理。
 - Markdown parser 有 `node --test` 单元测试；真实浏览器 harness 还必须在页面内证明受信 link 可点、危险 link/HTML 没有变成元素，以及 opening input 在首个 worker run 前可见。
-- CI 运行 `xvfb-run -a node cmd/coder/console_e2e.js --desktop`：同一 harness 覆盖 Web、Electron 共享状态、keyboard/splitter/theme/mobile contracts、axe WCAG 扫描、200% 桌面缩放、unsupported-browser fail-closed 边界和空 shell 视觉基线。本地手动补充审查仍应检查长 transcript、真实审批流、artifact、restore/migration、屏幕阅读器和 Firefox/Safari 实机等 harness 尚未覆盖的高风险界面。
+- CI 运行 `xvfb-run -a node cmd/coder/console_e2e.js --desktop`：同一 harness 覆盖 Web、Electron 共享状态、queued edit/↑ recall/Esc draft restore、会话内打字聚焦 composer、transcript selection Add-to-chat、空输入 Send disabled、keyboard/splitter/theme/mobile contracts、axe WCAG 扫描、200% 桌面缩放、unsupported-browser fail-closed 边界和空 shell 视觉基线。本地手动补充审查仍应检查长 transcript、真实审批流、artifact、restore/migration、屏幕阅读器和 Firefox/Safari 实机等 harness 尚未覆盖的高风险界面。
 - 需要真实 UI 验证时，用本地 service 和测试 token 检查 Web 与桌面：连接、任务列表、transcript、审批、artifact、主题切换、导航和响应式布局。任何桌面特有能力都必须同时确认 renderer 读不到 token。

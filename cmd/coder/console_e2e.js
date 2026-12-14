@@ -442,6 +442,7 @@ async function main() {
       sourceLabel: !!document.querySelector('label[for="quickSource"]'),
       detailHeaderDisplay: getComputedStyle(document.querySelector('.detail-header')).display,
       suggestions: document.querySelectorAll('[data-suggested-prompt]').length,
+      quickSubmitDisabled: document.querySelector('#quickSubmit').disabled,
     }))()`);
     assert.deepEqual(homeContracts, {
       quickForm: true,
@@ -449,6 +450,7 @@ async function main() {
       sourceLabel: true,
       detailHeaderDisplay: 'none',
       suggestions: 3,
+      quickSubmitDisabled: true,
     });
     await runAccessibilityScan(cdp, 'empty chat-first home');
 
@@ -599,18 +601,21 @@ async function main() {
         return originalFetch(input, init);
       };
       try {
-        document.querySelector('#quickPrompt').value = 'duplicate guard probe';
+        const prompt = document.querySelector('#quickPrompt');
+        prompt.value = 'duplicate guard probe';
+        prompt.dispatchEvent(new Event('input', { bubbles: true }));
         document.querySelector('#quickSource').value = ${JSON.stringify(fixtureRepo)};
+        const enabledBefore = !document.querySelector('#quickSubmit').disabled;
         form.requestSubmit();
         form.requestSubmit();
         await new Promise((resolve) => setTimeout(resolve, 0));
-        return { intakeCalls, submitting: form.dataset.intakeSubmitting === 'true', disabled: document.querySelector('#quickSubmit').disabled };
+        return { intakeCalls, enabledBefore, submitting: form.dataset.intakeSubmitting === 'true', disabled: document.querySelector('#quickSubmit').disabled };
       } finally {
         window.fetch = originalFetch;
         release(new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
       }
     })()`);
-    assert.deepEqual(duplicateSubmitGuard, { intakeCalls: 1, submitting: true, disabled: true }, 'repeated Enter/requestSubmit must not create duplicate intake requests');
+    assert.deepEqual(duplicateSubmitGuard, { intakeCalls: 1, enabledBefore: true, submitting: true, disabled: true }, 'repeated Enter/requestSubmit must not create duplicate intake requests');
     await cdp.evaluate(`(() => {
       document.querySelector('#quickIntakeForm').reset();
     })()`);
@@ -620,7 +625,9 @@ async function main() {
     // this harness is created through the visible composer rather than by
     // bypassing it with a direct control-plane POST.
     await cdp.evaluate(`(() => {
-      document.querySelector('#quickPrompt').value = '## Initial goal\\nStart **durably** before the first worker run.';
+      const prompt = document.querySelector('#quickPrompt');
+      prompt.value = '## Initial goal\\nStart **durably** before the first worker run.';
+      prompt.dispatchEvent(new Event('input', { bubbles: true }));
       document.querySelector('#quickSource').value = ${JSON.stringify(fixtureRepo)};
       document.querySelector('#quickIntakeForm [name="approval_mode"]').value = 'auto';
       document.querySelector('#quickIntakeForm').requestSubmit();
@@ -818,6 +825,198 @@ async function main() {
     assert.equal(markdownAssertions.lifecycleInsideBubble, false, 'lifecycle state must not be rendered as part of the operator\'s words');
     assert.ok(markdownAssertions.timestamp.length > 0, 'operator chat rows expose concise timestamp metadata');
     assert.ok(markdownAssertions.composerHeight <= 70, 'composer resets after send');
+
+    // Devin's documented queued-message interaction is editable input rather
+    // than a delete-and-retype workaround. Exercise the real product path in
+    // the browser: Edit enters composer edit mode, submitting updates the same
+    // durable queued row, an unrelated draft survives, ArrowUp recalls the
+    // latest editable row, and Escape leaves edit mode without losing keys.
+    const queuedEdit = await cdp.evaluate(`(() => {
+      const textarea = document.querySelector('#revisionPrompt');
+      textarea.value = 'unsent draft that must survive';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      const card = [...document.querySelectorAll('.transcript-message')].find((node) => node.textContent.includes('Use markdown'));
+      const edit = [...(card?.querySelectorAll('.transcript-actions button') || [])].find((button) => button.textContent === 'Edit');
+      if (!edit) return { missingEdit: true };
+      edit.click();
+      const initial = {
+        missingEdit: false,
+        editingValue: textarea.value,
+        submitText: document.querySelector('#revisionSubmit').textContent,
+        formEditing: document.querySelector('#revisionForm').classList.contains('editing-queued-message'),
+        hint: document.querySelector('#revisionHint').textContent,
+      };
+      const row = (state.selectedDetail.operator_messages || []).find((message) => message.operator_prompt === textarea.value);
+      if (row) {
+        row.operator_prompt = 'externally changed queued input';
+        updateRevisionControls();
+        initial.staleDisabled = document.querySelector('#revisionSubmit').disabled;
+        initial.staleHint = document.querySelector('#revisionHint').textContent;
+        row.operator_prompt = initial.editingValue;
+        updateRevisionControls();
+      }
+      return initial;
+    })()`);
+    assert.equal(queuedEdit.missingEdit, false, 'safe queued input exposes an Edit action');
+    assert.equal(queuedEdit.editingValue, markdownMessage, 'Edit loads the exact operator-visible queued bytes into the composer');
+    assert.equal(queuedEdit.submitText, 'Update');
+    assert.equal(queuedEdit.formEditing, true);
+    assert.ok(queuedEdit.hint.includes('Editing queued input'), 'composer explains in-place queued editing');
+    assert.equal(queuedEdit.staleDisabled, true, 'stale queued edit mode disables Update');
+    assert.ok((queuedEdit.staleHint || '').includes('changed elsewhere'), 'stale queued edit explains how to rebase');
+    const editedMarkdownMessage = markdownMessage + '\n\nEdited before admission.';
+    await cdp.evaluate(`(() => {
+      const textarea = document.querySelector('#revisionPrompt');
+      textarea.value = ${JSON.stringify(editedMarkdownMessage)};
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#revisionForm').requestSubmit();
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.transcript-message')].some((node) => node.textContent.includes('Edited before admission.'))`), 'edited queued message rendering');
+    const afterQueuedEdit = await cdp.evaluate(`(() => {
+      const textarea = document.querySelector('#revisionPrompt');
+      const result = {
+        restoredDraft: textarea.value,
+        submitText: document.querySelector('#revisionSubmit').textContent,
+        formEditing: document.querySelector('#revisionForm').classList.contains('editing-queued-message'),
+      };
+      textarea.value = '';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+      result.arrowRecallValue = textarea.value;
+      result.arrowSubmitText = document.querySelector('#revisionSubmit').textContent;
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true }));
+      result.imeEscapeValue = textarea.value;
+      result.imeEscapeSubmitText = document.querySelector('#revisionSubmit').textContent;
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      result.afterEscape = textarea.value;
+      result.escapeSubmitText = document.querySelector('#revisionSubmit').textContent;
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true }));
+      result.globalTypedValue = textarea.value;
+      result.globalFocus = document.activeElement === textarea;
+      result.sendEnabledWithText = !document.querySelector('#revisionSubmit').disabled;
+      textarea.value = '';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      result.sendDisabledWhenEmpty = document.querySelector('#revisionSubmit').disabled;
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', bubbles: true }));
+      result.shortcutRValue = textarea.value;
+      result.shortcutRFocus = document.activeElement === textarea;
+      textarea.value = '';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true }));
+      result.shortcutSlashValue = textarea.value;
+      result.shortcutSlashFilterFocus = document.activeElement === document.querySelector('#taskFilter');
+      textarea.value = '';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      result.spaceValue = textarea.value;
+      result.spaceFocus = document.activeElement === textarea;
+      return result;
+    })()`);
+    assert.equal(afterQueuedEdit.restoredDraft, 'unsent draft that must survive', 'queued editing preserves the unrelated unsubmitted draft');
+    assert.equal(afterQueuedEdit.submitText, 'Send');
+    assert.equal(afterQueuedEdit.formEditing, false);
+    assert.equal(afterQueuedEdit.arrowRecallValue, editedMarkdownMessage, 'ArrowUp in an empty composer recalls the latest editable queued input');
+    assert.equal(afterQueuedEdit.arrowSubmitText, 'Update');
+    assert.equal(afterQueuedEdit.imeEscapeValue, editedMarkdownMessage, 'IME-composition Escape does not discard queued-message edit mode');
+    assert.equal(afterQueuedEdit.imeEscapeSubmitText, 'Update');
+    assert.equal(afterQueuedEdit.afterEscape, '', 'Escape leaves queued edit mode and restores the prior empty draft');
+    assert.equal(afterQueuedEdit.escapeSubmitText, 'Send');
+    assert.equal(afterQueuedEdit.globalTypedValue, 'x', 'typing in the conversation surface focuses and fills the composer');
+    assert.equal(afterQueuedEdit.globalFocus, true);
+    assert.equal(afterQueuedEdit.sendEnabledWithText, true, 'Send becomes active once the composer has text');
+    assert.equal(afterQueuedEdit.sendDisabledWhenEmpty, true, 'Send remains disabled for an empty composer');
+    assert.equal(afterQueuedEdit.shortcutRValue, 'r', 'typing r in the transcript starts composer text instead of refresh');
+    assert.equal(afterQueuedEdit.shortcutRFocus, true, 'typing r focuses the composer');
+    assert.equal(afterQueuedEdit.shortcutSlashValue, '/', 'typing / in the transcript starts composer text instead of session search');
+    assert.equal(afterQueuedEdit.shortcutSlashFilterFocus, false, 'typing / does not move focus to the session filter');
+    assert.equal(afterQueuedEdit.spaceValue, '', 'Space is not stolen as a composer key while reading the transcript');
+    assert.equal(afterQueuedEdit.spaceFocus, false, 'Space preserves normal transcript reading behavior');
+    log('editable queued input and composer keyboard interactions validated');
+
+    // Devin's Add-to-chat interaction is an explicit quote/draft handoff, not
+    // an automatic model input. Select real rendered transcript text in the
+    // browser, verify the floating affordance is inside the viewport, click it,
+    // and require the composer draft to remain unsent and editable.
+    await cdp.evaluate(`(() => {
+      const target = [...document.querySelectorAll('.transcript-user-bubble')].find((node) => node.textContent.includes('Edited before admission.'));
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      updateQuoteSelectionButton();
+    })()`);
+    await runAccessibilityScan(cdp, 'transcript selection add to chat');
+    const quoteSelection = await cdp.evaluate(`(() => {
+      const target = [...document.querySelectorAll('.transcript-user-bubble')].find((node) => node.textContent.includes('Edited before admission.'));
+      if (!target) return { missingTarget: true };
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      updateQuoteSelectionButton();
+      const button = document.querySelector('#quoteSelectionButton');
+      const rect = button.getBoundingClientRect();
+      const visible = !button.classList.contains('hidden');
+      const selectedText = button.dataset.quoteText || '';
+      button.click();
+      const textarea = document.querySelector('#revisionPrompt');
+      return {
+        missingTarget: false,
+        visible,
+        selectedText,
+        withinViewport: rect.left >= 0 && rect.top >= 0 && rect.right <= window.innerWidth && rect.bottom <= window.innerHeight,
+        composerValue: textarea.value,
+        composerFocused: document.activeElement === textarea,
+        stillHidden: button.classList.contains('hidden'),
+      };
+    })()`);
+    assert.equal(quoteSelection.missingTarget, false, 'transcript selection target exists');
+    assert.equal(quoteSelection.visible, true, 'transcript selection exposes Add to chat');
+    assert.ok(quoteSelection.selectedText.includes('Edited before admission.'), 'selection captures transcript text');
+    assert.equal(quoteSelection.withinViewport, true, 'Add to chat remains inside the viewport');
+    assert.ok(quoteSelection.composerValue.includes('> '), 'Add to chat inserts a Markdown quote draft');
+    assert.ok(quoteSelection.composerValue.includes('Edited before admission.'), 'Add to chat preserves the selected text in the draft');
+    assert.ok(quoteSelection.composerValue.split('\n').filter((line) => line.trim()).every((line) => line.startsWith('> ')), 'every quoted line carries Markdown quote structure');
+    assert.equal(quoteSelection.composerFocused, true, 'Add to chat focuses the composer without submitting');
+    assert.equal(quoteSelection.stillHidden, true, 'Add to chat hides after creating the draft');
+    await cdp.evaluate(`(() => {
+      const textarea = document.querySelector('#revisionPrompt');
+      textarea.value = '';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    const indentedQuote = await cdp.evaluate(`(() => {
+      const transcript = document.querySelector('#transcriptList');
+      const output = document.createElement('div');
+      output.className = 'transcript-output';
+      output.textContent = '  indented code\\nnext output line\\n';
+      transcript.appendChild(output);
+      const range = document.createRange();
+      range.selectNodeContents(output);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      updateQuoteSelectionButton();
+      const button = document.querySelector('#quoteSelectionButton');
+      const captured = button.dataset.quoteText || '';
+      button.click();
+      const textarea = document.querySelector('#revisionPrompt');
+      const inserted = textarea.value;
+      output.remove();
+      textarea.value = '';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      selection.removeAllRanges();
+      hideQuoteSelectionButton();
+      return { captured, inserted };
+    })()`);
+    assert.equal(indentedQuote.captured, '  indented code\nnext output line', 'selection capture preserves first-line indentation and drops only the boundary newline');
+    assert.ok(indentedQuote.inserted.startsWith('>   indented code\n> next output line'), 'Add to chat preserves selected code indentation inside Markdown quote lines');
+    log('transcript selection Add-to-chat interaction validated');
 
     const operatorLifecyclePresentation = await cdp.evaluate(`(() => {
       const previousDetail = state.selectedDetail;

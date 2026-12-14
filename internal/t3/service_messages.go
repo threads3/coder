@@ -50,6 +50,11 @@ var (
 	// return queued after a retryable failure or to become admitted and then
 	// cancel the resulting run.
 	ErrServiceOperatorMessageNotCancelable = errors.New("service operator message cannot be cancelled in its current state")
+	// ErrServiceOperatorMessageNotEditable uses the same safety boundary as
+	// cancellation. Editing is ordered before admission only while the row is
+	// queued and has never entered publication; after that point the stable
+	// input key may already identify the old bytes in the durable queue.
+	ErrServiceOperatorMessageNotEditable = errors.New("service operator message cannot be edited in its current state")
 )
 
 // ServiceOperatorMessage is one durable operator chat input. Prompt is already
@@ -553,11 +558,22 @@ func (s *ServiceOperatorMessageStore) HasEarlierPendingOperatorMessage(ctx conte
 	return true, nil
 }
 
-// ClaimOperatorMessage atomically leases one row for admission. Expired
-// admitting rows are claimable because process crash after queue publication
-// is exactly the case the stable agent input key handles during redelivery.
-func (s *ServiceOperatorMessageStore) ClaimOperatorMessage(ctx context.Context, id, owner string, lease time.Duration) error {
-	if err := validateServiceMigrationKey("message id", id); err != nil {
+// ClaimOperatorMessage atomically leases one row for admission only when its
+// durable prompt bytes still exactly match the controller's scanned copy.
+// Comparing content inside the same compare-and-swap is essential: an edit can
+// otherwise win after the scan and before the claim, causing publication of
+// stale bytes under the same stable input key while the console displays the
+// edited row. Expired admitting rows are claimable because process crash after
+// queue publication is exactly the case the stable agent input key handles
+// during redelivery.
+func (s *ServiceOperatorMessageStore) ClaimOperatorMessage(ctx context.Context, message ServiceOperatorMessage, owner string, lease time.Duration) error {
+	if err := validateServiceMigrationKey("message id", message.ID); err != nil {
+		return err
+	}
+	if err := validateServiceOperatorMessageText("prompt", message.Prompt, serviceOperatorMessageMaxPromptBytes, true); err != nil {
+		return err
+	}
+	if err := validateServiceOperatorMessageText("operator prompt", message.OperatorPrompt, serviceOperatorMessageMaxPromptBytes, true); err != nil {
 		return err
 	}
 	if err := validateServiceMigrationKey("claim owner", owner); err != nil {
@@ -571,8 +587,8 @@ func (s *ServiceOperatorMessageStore) ClaimOperatorMessage(ctx context.Context, 
 		return err
 	}
 	until := now.Add(lease).UnixMilli()
-	res, err := s.store.db.ExecContext(ctx, s.store.query(`UPDATE coder_service_operator_messages SET message_state=?,claim_owner=?,claim_until_ms=?,attempt_count=attempt_count+1,updated_ms=`+s.store.nowSQL()+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("message_id")+` AND (message_state=? OR (message_state=? AND claim_until_ms<?))`),
-		append([]any{ServiceOperatorMessageAdmitting, owner, until}, append(s.store.eqArgs(s.store.scope, id), ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, now.UnixMilli())...)...)
+	res, err := s.store.db.ExecContext(ctx, s.store.query(`UPDATE coder_service_operator_messages SET message_state=?,claim_owner=?,claim_until_ms=?,attempt_count=attempt_count+1,updated_ms=`+s.store.nowSQL()+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("message_id")+` AND `+s.store.eq("prompt")+` AND `+s.store.eq("operator_prompt")+` AND (message_state=? OR (message_state=? AND claim_until_ms<?))`),
+		append([]any{ServiceOperatorMessageAdmitting, owner, until}, append(s.store.eqArgs(s.store.scope, message.ID, message.Prompt, message.OperatorPrompt), ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, now.UnixMilli())...)...)
 	if err != nil {
 		return fmt.Errorf("claim service operator message: %w", err)
 	}
@@ -605,6 +621,47 @@ func (s *ServiceOperatorMessageStore) ReleaseOperatorMessageClaim(ctx context.Co
 		concatServiceMessageArgs([]any{ServiceOperatorMessageQueued, nextAttempt, cause}, s.store.eqArgs(s.store.scope, id), []any{ServiceOperatorMessageAdmitting}, s.store.eqArg(owner))...)
 	if err != nil {
 		return fmt.Errorf("release service operator message claim: %w", err)
+	}
+	return nil
+}
+
+// UpdateQueuedOperatorMessage atomically replaces the durable input bytes for
+// a row that is still queued and has never entered admission. The same SQL
+// compare-and-swap orders the edit against the admission claim and other
+// edits: if this edit wins, the later claim publishes exactly these bytes under
+// the unchanged stable input key; if the claim or another edit wins first,
+// this edit loses as a conflict rather than silently forking queue content
+// after publication may already have happened or overwriting a newer draft.
+func (s *ServiceOperatorMessageStore) UpdateQueuedOperatorMessage(ctx context.Context, task, id, basePrompt, baseOperatorPrompt, prompt, operatorPrompt string) error {
+	if err := validateServiceMigrationKey("task", task); err != nil {
+		return err
+	}
+	if err := validateServiceMigrationKey("message id", id); err != nil {
+		return err
+	}
+	if err := validateServiceOperatorMessageText("base prompt", basePrompt, serviceOperatorMessageMaxPromptBytes, true); err != nil {
+		return err
+	}
+	if err := validateServiceOperatorMessageText("base operator prompt", baseOperatorPrompt, serviceOperatorMessageMaxPromptBytes, true); err != nil {
+		return err
+	}
+	if err := validateServiceOperatorMessageText("prompt", prompt, serviceOperatorMessageMaxPromptBytes, true); err != nil {
+		return err
+	}
+	if err := validateServiceOperatorMessageText("operator prompt", operatorPrompt, serviceOperatorMessageMaxPromptBytes, true); err != nil {
+		return err
+	}
+	res, err := s.store.db.ExecContext(ctx, s.store.query(`UPDATE coder_service_operator_messages SET prompt=?,operator_prompt=?,updated_ms=`+s.store.nowSQL()+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("task_id")+` AND `+s.store.eq("message_id")+` AND prompt=? AND operator_prompt=? AND message_state=? AND attempt_count=0`),
+		concatServiceMessageArgs([]any{prompt, operatorPrompt}, s.store.eqArgs(s.store.scope, task, id), []any{basePrompt, baseOperatorPrompt, ServiceOperatorMessageQueued})...)
+	if err != nil {
+		return fmt.Errorf("update queued service operator message: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrServiceOperatorMessageConflict
 	}
 	return nil
 }
