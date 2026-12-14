@@ -246,6 +246,13 @@ func TestValidateServiceTokenLocationRejectsExportedWorkspace(t *testing.T) {
 	if err := validateServiceTokenLocation(outsideToken, workspaces); err != nil {
 		t.Fatalf("outside token err %v", err)
 	}
+	insideLink := filepath.Join(workdir, "linked-operator-token")
+	if err := os.Symlink(outsideToken, insideLink); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if err := validateServiceTokenLocation(insideLink, workspaces); err == nil || !strings.Contains(err.Error(), "must not be inside") {
+		t.Fatalf("workspace symlink token err %v", err)
+	}
 }
 
 func TestEnsureServiceTokenRejectsGroupOrOtherAccess(t *testing.T) {

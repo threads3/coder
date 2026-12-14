@@ -178,4 +178,4 @@ REST 创建 thread 时，`x/serve` 生成 `local/operator/thread-*`，然后由 
 ## 后续切片建议
 
 1. remote intake/托管自动化操作细化：当前支持显式 retry/cancel、exact-source mirror 复用、固定 retention GC、workspace cleanup 联动清理、显式 GitHub issue watch 轮询和 HMAC webhook 唤醒，但没有 webhook durable exactly-once inbox/replay window、凭据代理、进度字节流、operator 可调 mirror retention、按仓库粒度的 mirror 配额、把已 admitted issue 的更新自动刷新进既有任务或自动 GitHub 写回。
-2. TLS/OIDC 或多租户 principal 后再开放非 loopback listener。
+2. OIDC/多租户 principal、细粒度授权和审计身份归属；TLS/mTLS 单 operator 远程传输边界已由 `m6-remote-access-boundary-v0.md` 覆盖。

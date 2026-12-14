@@ -10,7 +10,7 @@ M5 已有 operator-managed issue watch 轮询：匹配 label 的 open issue 会�
 - webhook delivery 不追求 durable exactly-once。GitHub 事件本身可以重复、重放、乱序；重复触发会被 coalesce/rate-limit，即使真的重复执行也只是只读 GitHub fetch/scan，最终仍由共享 SQL issue-intake key 与 pending provisioning 的原子事务保证同一 issue 最多接入一次。
 - 为保持恢复语义诚实，v0 不把 webhook row 伪装成 durable correctness authority：服务崩溃可能丢失一个已 ACK 但尚未处理的触发，因此 webhook 模式必须保留周期性 polling backstop。`--issue-poll-interval 0` 与 webhook secret 同时配置会拒绝启动；需要更低 backstop 延迟时可显式配置最小 5 秒。
 - webhook endpoint 不使用 operator bearer token，因为 GitHub 不可能持有该本地控制面凭据。它使用独立的 HMAC-SHA256 secret 验证 `X-Hub-Signature-256`；secret 只来自 `CODER_GITHUB_WEBHOOK_SECRET` 或 `--github-webhook-secret-file` 指向的 regular 0600 文件，绝不写入 SQL、日志、响应或任务/artifact。webhook 会把外部事件频率转化为 GitHub 读 API 成本，因此启用 webhook 时还强制要求 `GITHUB_TOKEN`/`GH_TOKEN`；避免耗尽 unauthenticated 60 requests/hour quota。
-- service 仍只监听 loopback。 webhook 若要从公网可达，应通过 operator 自己控制的反向代理/tunnel 转发到该 endpoint；TLS 终止、公网暴露和组织级网络策略不属于本 v0。endpoint 的 HMAC 只证明 GitHub webhook 请求来源，不是 operator 控制面认证替代品。
+- service 默认仍只监听 loopback。webhook 若要从公网可达，操作者可以显式使用 `m6-remote-access-boundary-v0.md` 中的 TLS 远程监听边界（直连 webhook 不能同时使用 listener 级 mTLS），或通过自己控制的反向代理/tunnel 转发到该 endpoint；组织级网络策略、证书运营和代理安全模板不属于本 v0。endpoint 的 HMAC 只证明 GitHub webhook 请求来源，不是 operator 控制面认证替代品。
 - v0 只处理 `issues` event；其他 event 返回 202 ignored。处理动作也不根据 payload action 分支，因为权威状态必须重新拉取。
 
 ## 请求和调度形状
@@ -33,7 +33,7 @@ webhook 不引入新的产品表。watch 的 `last_poll_at/error` 仍由同一�
 
 - 不实现 organization webhook 多 secret、per-repo secret rotation、webhook delivery durable inbox 或 replay window。
 - 不处理 pull request review comment、check run、push 或 workflow event，也不自动把外部评论喂给模型。
-- 不开放非 loopback listener、不实现 TLS/OIDC/多租户 principal。
+- 不实现 OIDC/多租户 principal；TLS/mTLS 单 operator 远程传输边界见 `m6-remote-access-boundary-v0.md`。
 - 不把 webhook 当成暂停 watch 后仍允许 intake 的旁路：paused watch 不会被 webhook 处理。
 
 ## 验证
