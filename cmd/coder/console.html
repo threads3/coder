@@ -8,7 +8,7 @@
   <script src="./console_markdown.js" defer></script>
   <script src="./console.js" defer></script>
 </head>
-<body class="browser-unverified">
+<body class="browser-unverified" data-view="tasks">
   <div class="app-shell">
     <aside class="sidebar" aria-label="Console navigation">
       <a class="brand" href="#tasks" data-view-link="tasks" aria-label="coder console home">
@@ -22,6 +22,12 @@
         <a href="#remote" class="nav-link" data-view-link="remote" aria-label="Remote intake" title="Remote intake"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 11.5h6a2.5 2.5 0 0 0 .5-4.95A3.7 3.7 0 0 0 3.9 8.1a2.1 2.1 0 0 0 .6 3.4z"/></svg><span>Remote intake</span></a>
         <a href="#watches" class="nav-link" data-view-link="watches" aria-label="Issue watches" title="Issue watches"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 8s2.3-4 6.2-4 6.2 4 6.2 4-2.3 4-6.2 4-6.2-4-6.2-4z"/><path d="M8 9.8a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6z"/></svg><span>Issue watches</span></a>
       </nav>
+      <div class="sidebar-actions" role="group" aria-label="Console actions">
+        <button id="clearTokenButton" type="button" class="sidebar-action hidden" aria-label="Disconnect" title="Disconnect"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.8v4.7"/><path d="M11.1 4.7a4.2 4.2 0 1 1-6.2 0"/></svg><span class="sidebar-action-label">Disconnect</span></button>
+        <button id="themeToggle" type="button" class="sidebar-action" aria-label="Light theme" title="Light theme"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.8 2.5a5.7 5.7 0 1 0 2.7 10.1A6.8 6.8 0 0 1 10.8 2.5z"/></svg><span class="sidebar-action-label">Light theme</span></button>
+        <button id="refreshButton" type="button" class="sidebar-action" aria-label="Refresh" title="Refresh"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.7v2.8h-2.8"/></svg><span class="sidebar-action-label">Refresh</span></button>
+        <button id="scanButton" type="button" class="sidebar-action" aria-label="Scan tasks" title="Scan tasks"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4"/><path d="M10 10l3.2 3.2"/></svg><span class="sidebar-action-label">Scan tasks</span></button>
+      </div>
       <div class="sidebar-footer">
         <span class="status-dot" aria-hidden="true"></span>
         <span id="connectionStatus">Not connected</span>
@@ -35,12 +41,8 @@
           <span class="crumb-separator">/</span>
           <h1 id="viewTitle">Sessions</h1>
         </div>
-        <div class="header-actions">
-          <button id="clearTokenButton" type="button" class="ghost hidden">Disconnect</button>
-          <button id="themeToggle" type="button" class="ghost">Theme</button>
-          <button id="refreshButton" type="button" class="secondary">Refresh</button>
-          <button id="scanButton" type="button" class="secondary">Scan tasks</button>
-        </div>
+        <!-- Low-frequency global actions live in the left rail; the top bar is
+             only a lightweight title surface for auxiliary operations views. -->
       </header>
 
       <div id="message" class="toast" role="status" aria-live="polite"></div>
@@ -76,15 +78,9 @@
             </section>
             <div class="splitter" id="taskSplitter" role="separator" aria-orientation="vertical" aria-label="Resize task list" aria-valuemin="270" aria-valuemax="620" aria-valuenow="360" tabindex="0" title="Drag to resize; use arrow keys; double-click to reset"></div>
             <section class="pane detail-card" id="detailCard" aria-labelledby="detailTitle">
-              <div class="pane-header detail-header">
-                <div>
-                  <h2 id="detailTitle">New conversation</h2>
-                  <p class="muted small" id="detailSubtitle">Describe the work; coder keeps the evidence beside the conversation.</p>
-                </div>
-              </div>
               <div id="detailEmpty" class="empty-state home-empty">
                 <div class="home-hero">
-                  <div class="home-brand" aria-hidden="true">&gt;_</div>
+                  <div class="home-brand" aria-hidden="true"><span class="home-brand-mark">&gt;_</span><span class="home-brand-name">coder</span></div>
                   <h2>What should coder work on?</h2>
                   <p>Describe a coding task. Coder will work in an isolated workspace, validate the result, and continue the conversation here.</p>
                   <form id="quickIntakeForm" class="home-composer">
@@ -118,12 +114,18 @@
                     <button type="button" class="ghost" data-suggested-prompt="Review the recent changes in this repository for correctness and security risks, then fix the highest-value issue.">Review and fix</button>
                   </div>
                   <div class="empty-actions">
-                    <button id="emptyIntakeButton" type="button" class="secondary">Advanced intake</button>
+                    <button id="emptyIntakeButton" type="button" class="ghost">Advanced intake</button>
                     <button id="emptyScanButton" type="button" class="ghost">Scan workspace</button>
                   </div>
                 </div>
               </div>
               <div id="detailContent" class="hidden detail-content">
+                <div class="pane-header detail-header">
+                  <div>
+                    <h2 id="detailTitle">New conversation</h2>
+                    <p class="muted small" id="detailSubtitle">Describe the work; coder keeps the evidence beside the conversation.</p>
+                  </div>
+                </div>
                 <div class="detail-tabs" role="tablist" aria-label="Task detail sections">
                   <button type="button" class="detail-tab active" id="detailTabChat" data-detail-tab="chat" role="tab" aria-selected="true" aria-controls="detailPanelChat">Chat</button>
                   <button type="button" class="detail-tab" id="detailTabRuns" data-detail-tab="runs" role="tab" aria-selected="false" aria-controls="detailPanelRuns" tabindex="-1">Runs</button>
@@ -168,7 +170,7 @@
                   </div>
                   <form id="revisionForm" class="chat-composer">
                     <label class="composer-label">Message coder
-                      <textarea id="revisionPrompt" rows="3" placeholder="Ask for a change, answer a question, or queue the next instruction…"></textarea>
+                      <textarea id="revisionPrompt" rows="1" placeholder="Message coder…"></textarea>
                     </label>
                     <div class="composer-footer">
                       <div id="revisionHint" class="muted small"></div>

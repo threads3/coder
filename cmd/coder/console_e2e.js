@@ -415,7 +415,7 @@ async function main() {
     // at the end proves a runtime-missing API keeps it active.
     const consoleHTML = fs.readFileSync(path.join(repoRoot, 'cmd', 'coder', 'console.html'), 'utf8');
     const consoleCSS = fs.readFileSync(path.join(repoRoot, 'cmd', 'coder', 'console.css'), 'utf8');
-    assert.ok(consoleHTML.includes('<body class="browser-unverified">'), 'static HTML starts fail-closed for browsers that cannot parse console.js');
+    assert.ok(consoleHTML.includes('<body class="browser-unverified" data-view="tasks">'), 'static HTML starts fail-closed for browsers that cannot parse console.js');
     assert.ok(consoleHTML.includes('Browser compatibility could not be verified.'), 'static compatibility warning is visible without JavaScript');
     assert.ok(consoleCSS.includes('body.browser-unverified #tokenCard'), 'unverified static state hides credential input');
     assert.ok(consoleCSS.includes('body.browser-unverified [data-view-section]'), 'unverified static state hides task mutation surfaces');
@@ -1563,7 +1563,7 @@ async function main() {
       setMessage('');
       return result;
     })()`);
-    assert.ok(toastGeometry.top >= 48, 'desktop toast must not cover the global topbar');
+    assert.ok(toastGeometry.top >= 8, 'desktop toast must remain inside the document flow viewport');
     assert.equal(toastGeometry.composerOverlap, 0, 'desktop toast must not cover the chat composer');
     assert.equal(toastGeometry.runStripOverlap, 0, 'desktop toast must not cover near-composer run controls');
 

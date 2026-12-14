@@ -128,7 +128,11 @@ function applyTheme(theme) {
   localStorage.setItem('coder-console-theme', normalized);
   const toggle = $('themeToggle');
   if (toggle) {
-    toggle.textContent = normalized === 'light' ? 'Dark theme' : 'Light theme';
+    const action = normalized === 'light' ? 'Dark theme' : 'Light theme';
+    const label = toggle.querySelector('.sidebar-action-label');
+    if (label) label.textContent = action;
+    toggle.setAttribute('aria-label', action);
+    toggle.title = action;
     toggle.setAttribute('aria-pressed', normalized === 'light' ? 'true' : 'false');
   }
 }
@@ -1688,7 +1692,7 @@ function renderTranscript(record) {
     // mixed content attached to its original author.
     const displayRole = toolResultOnly ? 'tool' : (message.role || 'unknown');
     const card = el('div', 'transcript-message ' + displayRole);
-    let visibleRole = toolResultOnly ? 'tool' : (message.role === 'user' ? 'you' : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown')));
+    let visibleRole = toolResultOnly ? 'tool' : (message.role === 'user' ? 'You' : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown')));
     if (entry.type === 'injected' && entry.data && entry.data.source) visibleRole += ' · injected by ' + entry.data.source;
     appendTranscriptRole(card, visibleRole, entry.time);
     const operatorText = operatorPromptByEntry.get(entry.id);
@@ -4138,6 +4142,7 @@ function setView(view, updateHash = true) {
   document.querySelectorAll('.nav-link').forEach((link) => {
     link.classList.toggle('active', link.dataset.viewLink === normalized);
   });
+  document.body.dataset.view = normalized;
   const title = $('viewTitle');
   if (title) title.textContent = VIEW_TITLES[normalized];
   if (updateHash && location.hash !== '#' + normalized) history.replaceState(null, '', '#' + normalized);
@@ -4345,7 +4350,7 @@ function install() {
   const autosizeComposer = () => {
     const textarea = $('revisionPrompt');
     textarea.style.height = 'auto';
-    textarea.style.height = Math.min(Math.max(textarea.scrollHeight, 64), 180) + 'px';
+    textarea.style.height = Math.min(Math.max(textarea.scrollHeight, 46), 180) + 'px';
     updateMobileComposerInset();
   };
   $('revisionPrompt').addEventListener('input', autosizeComposer);
