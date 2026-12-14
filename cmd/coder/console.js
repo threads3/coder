@@ -50,6 +50,10 @@ const state = {
   approvalDrafts: new Map(),
   pendingRenderKey: '',
   queueingRevision: false,
+  // Editing a queued operator message is composer-local UI state, while the
+  // durable SQL row remains the only authority. priorDraft preserves unrelated
+  // unsubmitted operator text so choosing Edit cannot silently destroy it.
+  editingOperatorMessage: null,
   restoringCheckpoint: false,
   mutatingAssignment: false,
   // Artifact loads are asynchronous and task switches can race them. The
@@ -709,6 +713,7 @@ async function selectTask(id) {
   // real task switch may discard it. Reopening the already selected task is a
   // refresh of the same detail view and must not erase the draft.
   state.selectedDetail = null;
+  hideQuoteSelectionButton();
   if (selectionChanged) abortTranscriptStream();
   state.artifactSeq++;
   state.openArtifact = '';
@@ -727,6 +732,7 @@ async function selectTask(id) {
     state.reconcileDrafts.clear();
     state.approvalDrafts.clear();
     state.feedbackSelection.clear();
+    state.editingOperatorMessage = null;
     // The publication comment box is outward-facing operator text. Like the
     // revision draft it must not silently follow the operator into another
     // task, where the same words could be posted to the wrong pull request.
@@ -1505,6 +1511,134 @@ function keyedOperatorPrompts(branch) {
   return byEntry;
 }
 
+function recallableOperatorMessage(message) {
+  return !!(message && message.state === 'queued' && Number(message.attempt_count || 0) === 0);
+}
+
+function latestRecallableOperatorMessage() {
+  const rows = (state.selectedDetail && state.selectedDetail.operator_messages) || [];
+  for (let index = rows.length - 1; index >= 0; index--) {
+    if (recallableOperatorMessage(rows[index])) return rows[index];
+  }
+  return null;
+}
+
+function editingOperatorMessageRow() {
+  const editing = state.editingOperatorMessage;
+  const detail = state.selectedDetail || {};
+  if (!editing || editing.taskID !== detail.task_id) return null;
+  return ((detail.operator_messages || []).find((message) => message.id === editing.id)) || null;
+}
+
+function beginOperatorMessageEdit(message) {
+  const detail = state.selectedDetail || {};
+  if (!detail.task_id || !recallableOperatorMessage(message)) return;
+  const textarea = $('revisionPrompt');
+  if (state.editingOperatorMessage && state.editingOperatorMessage.id !== message.id) {
+    setMessage('finish or cancel the current queued-message edit first');
+    textarea.focus();
+    return;
+  }
+  if (!state.editingOperatorMessage) {
+    state.editingOperatorMessage = {
+      taskID: detail.task_id,
+      id: message.id,
+      baseOperatorPrompt: String(message.operator_prompt || ''),
+      priorDraft: textarea.value,
+    };
+    textarea.value = String(message.operator_prompt || '');
+    textarea.dispatchEvent(new Event('input'));
+  }
+  textarea.focus();
+  textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+  renderTranscript(state.transcripts.get(detail.task_id));
+}
+
+function cancelQueuedMessageEdit() {
+  const editing = state.editingOperatorMessage;
+  if (!editing) return;
+  state.editingOperatorMessage = null;
+  const textarea = $('revisionPrompt');
+  textarea.value = editing.priorDraft || '';
+  textarea.dispatchEvent(new Event('input'));
+  textarea.focus();
+  const detail = state.selectedDetail || {};
+  if (detail.task_id === editing.taskID) renderTranscript(state.transcripts.get(detail.task_id));
+}
+
+function hideQuoteSelectionButton() {
+  const button = $('quoteSelectionButton');
+  if (!button) return;
+  button.classList.add('hidden');
+  delete button.dataset.quoteText;
+}
+
+// updateQuoteSelectionButton implements Devin's documented transcript-to-chat
+// flow without sending anything implicitly. The button is positioned from the
+// real browser selection and stores only the operator-selected visible text;
+// clicking it quotes that text into the composer, where the normal explicit
+// Send/admission path remains authoritative.
+function updateQuoteSelectionButton() {
+  const button = $('quoteSelectionButton');
+  const transcript = $('transcriptList');
+  if (!button || !transcript) return;
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed || document.body.dataset.view !== 'tasks' || !state.selected) {
+    hideQuoteSelectionButton();
+    return;
+  }
+  const range = selection.getRangeAt(0);
+  const contentSelector = '.transcript-user-bubble,.transcript-text,.transcript-output,.transcript-json';
+  const contentElement = (node) => {
+    const element = node && node.nodeType === Node.ELEMENT_NODE ? node : node && node.parentElement;
+    return element ? element.closest(contentSelector) : null;
+  };
+  if (!transcript.contains(range.startContainer) || !transcript.contains(range.endContainer) || !contentElement(range.startContainer) || !contentElement(range.endContainer)) {
+    hideQuoteSelectionButton();
+    return;
+  }
+  const text = selection.toString().trim();
+  if (!text) {
+    hideQuoteSelectionButton();
+    return;
+  }
+  const rect = range.getBoundingClientRect();
+  if (!rect.width && !rect.height) {
+    hideQuoteSelectionButton();
+    return;
+  }
+  button.dataset.quoteText = text;
+  button.classList.remove('hidden');
+  const width = button.offsetWidth || 96;
+  const height = button.offsetHeight || 32;
+  const left = Math.min(Math.max(rect.left + rect.width / 2 - width / 2, 8), Math.max(8, window.innerWidth - width - 8));
+  let top = rect.top - height - 8;
+  if (top < 8) top = Math.min(rect.bottom + 8, Math.max(8, window.innerHeight - height - 8));
+  button.style.left = Math.round(left) + 'px';
+  button.style.top = Math.round(top) + 'px';
+}
+
+function markdownQuoteLines(text) {
+  return String(text || '').split(/\r?\n/).map((line) => '> ' + line).join('\n');
+}
+
+function addQuoteSelectionToChat() {
+  const button = $('quoteSelectionButton');
+  const text = button && button.dataset.quoteText;
+  if (!text) return;
+  const textarea = $('revisionPrompt');
+  const quote = markdownQuoteLines(text);
+  const existing = textarea.value.replace(/\s+$/g, '');
+  textarea.value = (existing ? existing + '\n\n' : '') + quote + '\n\n';
+  const end = textarea.value.length;
+  textarea.focus();
+  textarea.setSelectionRange(end, end);
+  textarea.dispatchEvent(new Event('input'));
+  const selection = window.getSelection();
+  if (selection) selection.removeAllRanges();
+  hideQuoteSelectionButton();
+}
+
 async function cancelOperatorMessage(message) {
   const detail = state.selectedDetail || {};
   const publicationAttempted = Number(message.attempt_count || 0) > 0;
@@ -1612,10 +1746,18 @@ function appendQueuedOperatorMessages(box, inputKeys) {
         status = 'Execution started; waiting for the input transcript.';
       }
     }
+    if (state.editingOperatorMessage && state.editingOperatorMessage.id === message.id) {
+      status += ' Editing in the composer; Enter updates the queued input and Esc restores the previous draft.';
+    }
     appendTranscriptLifecycle(card, status, message.run_id ? 'run ' + message.run_id : '');
-    const recallable = message.state === 'queued' && !publicationAttempted;
+    const recallable = recallableOperatorMessage(message);
     if (recallable) {
       const actions = el('div', 'transcript-actions');
+      const edit = el('button', 'secondary small-button', state.editingOperatorMessage && state.editingOperatorMessage.id === message.id ? 'Editing' : 'Edit');
+      edit.type = 'button';
+      edit.title = 'Edit this queued input before admission while preserving its place in the conversation queue.';
+      edit.addEventListener('click', () => beginOperatorMessageEdit(message));
+      actions.appendChild(edit);
       const cancel = el('button', 'secondary small-button', state.cancelingOperatorMessages.has(message.id) ? 'Cancelling…' : 'Cancel');
       cancel.type = 'button';
       cancel.disabled = state.cancelingOperatorMessages.has(message.id);
@@ -3868,6 +4010,14 @@ function intakePayloadFromForm(data, useCombinedSource) {
   return { body };
 }
 
+function updateQuickSubmit() {
+  const form = $('quickIntakeForm');
+  const prompt = $('quickPrompt');
+  const submit = $('quickSubmit');
+  if (!form || !prompt || !submit) return;
+  submit.disabled = form.dataset.intakeSubmitting === 'true' || !prompt.value.trim();
+}
+
 async function postIntake(form, body, result) {
   if (form.dataset.intakeSubmitting === 'true') return;
   form.dataset.intakeSubmitting = 'true';
@@ -3877,7 +4027,8 @@ async function postIntake(form, body, result) {
   // or invisible. Key-repeat can re-enter requestSubmit even while the submit
   // control is disabled, so the form-level in-flight guard is the authority;
   // the disabled button is only the visible affordance.
-  submit.disabled = true;
+  if (form.id === 'quickIntakeForm') updateQuickSubmit();
+  else submit.disabled = true;
   try {
     const out = await api('/coder/v1/tasks/intake', { method: 'POST', body });
     if (result) {
@@ -3899,8 +4050,9 @@ async function postIntake(form, body, result) {
   } catch (err) {
     setMessage(err.message);
   } finally {
-    submit.disabled = false;
     delete form.dataset.intakeSubmitting;
+    if (form.id === 'quickIntakeForm') updateQuickSubmit();
+    else submit.disabled = false;
   }
 }
 
@@ -4023,10 +4175,25 @@ function updateRevisionControls() {
   const detail = state.selectedDetail || {};
   const thread = detail.task_id ? (state.statuses.get(detail.task_id) || {}) : {};
   const submit = $('revisionSubmit');
-  submit.disabled = !detail.task_id || !detail.thread_id || state.queueingRevision;
+  const form = $('revisionForm');
   const hint = $('revisionHint');
+  const editing = state.editingOperatorMessage;
+  const editingRow = editing ? editingOperatorMessageRow() : null;
+  const editingBaseCurrent = !!(editing && editingRow && String(editingRow.operator_prompt || '') === editing.baseOperatorPrompt);
+  const editingStillSafe = !!(editing && editingRow && recallableOperatorMessage(editingRow) && editingBaseCurrent);
+  const hasText = !!$('revisionPrompt').value.trim();
+  submit.textContent = editing ? 'Update' : 'Send';
+  form.classList.toggle('editing-queued-message', !!editing);
+  submit.disabled = !detail.task_id || !detail.thread_id || state.queueingRevision || !hasText || (!!editing && !editingStillSafe);
   if (!detail.task_id) hint.textContent = '';
   else if (!detail.thread_id) hint.textContent = 'This task has no service thread, so chat input cannot be admitted.';
+  else if (editing) {
+    hint.textContent = editingStillSafe
+      ? 'Editing queued input · Enter updates it in place · Esc restores your previous draft'
+      : (editingRow && recallableOperatorMessage(editingRow) && !editingBaseCurrent
+        ? 'This queued input changed elsewhere; Esc restores your draft, then press Edit again for the latest text.'
+        : 'This queued input is no longer editable; Esc restores your previous draft.');
+  } else if (!hasText) hint.textContent = 'Type a message to enable Send' + (latestRecallableOperatorMessage() ? ' · ↑ edits the latest queued input' : '');
   else if (thread.status === 'ready') hint.textContent = 'Enter sends · Shift+Enter inserts a newline';
   else hint.textContent = 'Coder is ' + (thread.status || 'unknown') + '; your message is queued durably and executed in order.';
 }
@@ -4037,25 +4204,50 @@ async function submitRevision(event) {
   if (!detail || state.queueingRevision) return;
   const prompt = $('revisionPrompt').value;
   if (!prompt.trim()) {
-    setMessage('revision instruction is required');
+    setMessage('message text is required');
     return;
   }
+  const editing = state.editingOperatorMessage;
   state.queueingRevision = true;
   updateRevisionControls();
   try {
-    const out = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/revise', {
-      method: 'POST',
-      body: { prompt },
-    });
-    // The product endpoint wraps the operator text in coder's revision prompt
-    // before queueing. Keeping that wrapping server-side prevents pasted PR or
-    // issue feedback from gaining operator authority merely because it was
-    // submitted from the console.
-    $('revisionPrompt').value = '';
-    $('revisionPrompt').dispatchEvent(new Event('input'));
-    setMessage(out.run_id ? 'message admitted in durable run ' + out.run_id : 'message stored durably; waiting for the next turn boundary', false);
+    if (editing) {
+      if (editing.taskID !== detail.task_id) throw new Error('selected task changed while editing the queued message');
+      await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/operator-messages/' + encodeURIComponent(editing.id) + '/edit', {
+        method: 'POST',
+        body: { prompt, base_operator_prompt: editing.baseOperatorPrompt },
+      });
+      // The update happened before admission under the same stable input key,
+      // so the row keeps its queue position rather than becoming a new user
+      // turn. Restore the unrelated composer draft that was set aside when the
+      // operator entered edit mode.
+      state.editingOperatorMessage = null;
+      $('revisionPrompt').value = editing.priorDraft || '';
+      $('revisionPrompt').dispatchEvent(new Event('input'));
+      setMessage('queued message updated before admission', false);
+    } else {
+      const out = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/revise', {
+        method: 'POST',
+        body: { prompt },
+      });
+      // The product endpoint wraps the operator text in coder's revision prompt
+      // before queueing. Keeping that wrapping server-side prevents pasted PR or
+      // issue feedback from gaining operator authority merely because it was
+      // submitted from the console.
+      $('revisionPrompt').value = '';
+      $('revisionPrompt').dispatchEvent(new Event('input'));
+      setMessage(out.run_id ? 'message admitted in durable run ' + out.run_id : 'message stored durably; waiting for the next turn boundary', false);
+    }
     await refreshDetail(false);
   } catch (err) {
+    if (editing) {
+      // A stale-base or admission-race conflict is explained by the current
+      // row, not by the composer's older copy. Refresh best-effort while
+      // preserving the original error as the primary operator feedback.
+      try {
+        await refreshDetail(false);
+      } catch (_) {}
+    }
     setMessage(err.message);
   } finally {
     state.queueingRevision = false;
@@ -4065,6 +4257,7 @@ async function submitRevision(event) {
 
 function resetOperationalReadModels() {
   abortTranscriptStream();
+  hideQuoteSelectionButton();
   state.tasks = [];
   state.workers = [];
   state.workerDiagnostics = '';
@@ -4084,6 +4277,7 @@ function resetOperationalReadModels() {
   state.cancelingRuns.clear();
   state.cancelingOperatorMessages.clear();
   state.pendingRenderKey = '';
+  state.editingOperatorMessage = null;
   state.approvalDrafts.clear();
   state.reconcileDrafts.clear();
   state.openArtifact = '';
@@ -4136,6 +4330,7 @@ const VIEW_TITLES = {
 
 function setView(view, updateHash = true) {
   const normalized = VIEW_TITLES[view] ? view : 'tasks';
+  hideQuoteSelectionButton();
   document.querySelectorAll('[data-view-section]').forEach((section) => {
     section.classList.toggle('hidden', section.dataset.viewSection !== normalized);
   });
@@ -4168,6 +4363,7 @@ function updateMobileComposerInset() {
 
 function setDetailTab(tab) {
   const normalized = ['chat', 'runs', 'artifacts', 'delivery', 'operations'].includes(tab) ? tab : 'chat';
+  if (normalized !== 'chat') hideQuoteSelectionButton();
   document.querySelectorAll('[data-detail-tab]').forEach((button) => {
     const active = button.dataset.detailTab === normalized;
     button.classList.toggle('active', active);
@@ -4353,18 +4549,70 @@ function install() {
     textarea.style.height = Math.min(Math.max(textarea.scrollHeight, 46), 180) + 'px';
     updateMobileComposerInset();
   };
-  $('revisionPrompt').addEventListener('input', autosizeComposer);
+  $('revisionPrompt').addEventListener('input', () => {
+    autosizeComposer();
+    updateRevisionControls();
+  });
   window.addEventListener('resize', updateMobileComposerInset);
   if (typeof ResizeObserver === 'function') {
     new ResizeObserver(updateMobileComposerInset).observe(document.querySelector('.chat-composer'));
   }
   autosizeComposer();
   $('revisionPrompt').addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && state.editingOperatorMessage) {
+      event.preventDefault();
+      cancelQueuedMessageEdit();
+      return;
+    }
+    if (event.key === 'ArrowUp' && !event.isComposing && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !$('revisionPrompt').value) {
+      const message = latestRecallableOperatorMessage();
+      if (message) {
+        event.preventDefault();
+        beginOperatorMessageEdit(message);
+        return;
+      }
+    }
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
-      $('revisionForm').requestSubmit();
+      if ($('revisionPrompt').value.trim()) $('revisionForm').requestSubmit();
     }
   });
+  // Devin's session interaction starts composing as soon as the operator
+  // types in the conversation surface. Preserve that low-friction behavior
+  // without stealing keys from form controls, links, buttons, or disclosure
+  // summaries. Only non-whitespace printable keys are replayed, so Space keeps
+  // its normal reading/scroll behavior; IME composition and browser/platform
+  // shortcuts also keep their normal meaning.
+  document.addEventListener('keydown', (event) => {
+    if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (!event.key || event.key === 'Dead' || [...event.key].length !== 1 || /^\s$/.test(event.key)) return;
+    if (document.body.dataset.view !== 'tasks' || !state.selected) return;
+    const chatPanel = $('detailPanelChat');
+    const active = document.activeElement;
+    if (!chatPanel || chatPanel.classList.contains('hidden')) return;
+    if (active && active !== document.body && active !== document.documentElement) {
+      if (!chatPanel.contains(active)) return;
+      if (active.closest('input,textarea,select,button,a,summary,[contenteditable="true"]')) return;
+    }
+    const textarea = $('revisionPrompt');
+    if (!textarea || textarea.disabled || active === textarea) return;
+    event.preventDefault();
+    textarea.focus();
+    const end = textarea.value.length;
+    textarea.setSelectionRange(end, end);
+    textarea.value = textarea.value.slice(0, end) + event.key + textarea.value.slice(end);
+    textarea.setSelectionRange(end + event.key.length, end + event.key.length);
+    textarea.dispatchEvent(new Event('input'));
+  });
+  const quoteSelectionButton = $('quoteSelectionButton');
+  quoteSelectionButton.addEventListener('mousedown', (event) => {
+    // Prevent the button press itself from collapsing the transcript selection
+    // before click can copy the exact selected text into local button state.
+    event.preventDefault();
+  });
+  quoteSelectionButton.addEventListener('click', addQuoteSelectionToChat);
+  document.addEventListener('selectionchange', () => window.requestAnimationFrame(updateQuoteSelectionButton));
+  document.addEventListener('scroll', updateQuoteSelectionButton, true);
   setView(['tasks', 'intake', 'workers', 'remote', 'watches'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'tasks', false);
   $('saveTokenButton').addEventListener('click', saveToken);
   $('clearTokenButton').addEventListener('click', clearToken);
@@ -4375,15 +4623,19 @@ function install() {
   $('newConversationButton').addEventListener('click', () => selectTask(''));
   $('intakeForm').addEventListener('submit', submitIntake);
   $('quickIntakeForm').addEventListener('submit', submitQuickIntake);
+  $('quickIntakeForm').addEventListener('reset', () => window.setTimeout(updateQuickSubmit, 0));
+  $('quickPrompt').addEventListener('input', updateQuickSubmit);
+  updateQuickSubmit();
   $('quickPrompt').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
-      $('quickIntakeForm').requestSubmit();
+      if ($('quickPrompt').value.trim()) $('quickIntakeForm').requestSubmit();
     }
   });
   document.querySelectorAll('[data-suggested-prompt]').forEach((button) => {
     button.addEventListener('click', () => {
       $('quickPrompt').value = button.dataset.suggestedPrompt || '';
+      $('quickPrompt').dispatchEvent(new Event('input'));
       $('quickPrompt').focus();
     });
   });

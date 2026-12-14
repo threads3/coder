@@ -214,6 +214,18 @@ type serviceOperatorMessageCancelResponse struct {
 	State     string `json:"state"`
 }
 
+type serviceOperatorMessageEditRequest struct {
+	Prompt             string `json:"prompt"`
+	BaseOperatorPrompt string `json:"base_operator_prompt"`
+}
+
+type serviceOperatorMessageEditResponse struct {
+	TaskID    string    `json:"task_id"`
+	MessageID string    `json:"message_id"`
+	State     string    `json:"state"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 // serviceRestoreRequest carries the exact immutable checkpoint target chosen by
 // the operator. The initial task checkpoint is not privileged: safety
 // checkpoints created before earlier rollbacks are equally valid recovery
@@ -298,6 +310,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("GET /coder/v1/tasks/{id}/publication/status", operatorAuth(token, http.HandlerFunc(c.publicationStatus)))
 	mux.Handle("POST /coder/v1/tasks/{id}/publication/comment", operatorAuth(token, http.HandlerFunc(c.publicationComment)))
 	mux.Handle("POST /coder/v1/tasks/{id}/operator-messages/{message}/cancel", operatorAuth(token, http.HandlerFunc(c.cancelOperatorMessage)))
+	mux.Handle("POST /coder/v1/tasks/{id}/operator-messages/{message}/edit", operatorAuth(token, http.HandlerFunc(c.editOperatorMessage)))
 	mux.Handle("POST /coder/v1/tasks/{id}/restore", operatorAuth(token, http.HandlerFunc(c.restore)))
 	mux.Handle("POST /coder/v1/tasks/{id}/assignment/revoke", operatorAuth(token, http.HandlerFunc(c.revokeAssignment)))
 	mux.Handle("POST /coder/v1/tasks/{id}/assignment/migrate", operatorAuth(token, http.HandlerFunc(c.migrateAssignment)))
@@ -802,6 +815,49 @@ func (c serviceControl) cancelOperatorMessage(w http.ResponseWriter, r *http.Req
 		writeServiceError(w, http.StatusConflict, err)
 	default:
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("cancel operator message: %w", err))
+	}
+}
+
+// editOperatorMessage rewrites one still-queued durable chat input without
+// changing its order or stable input key. The endpoint passes only operator
+// text plus the exact base text the operator chose to edit; that optimistic
+// concurrency boundary prevents a stale second browser tab from silently
+// overwriting a newer queued edit. The service preserves the row's existing
+// prompt envelope so editing an opening instruction cannot accidentally rewrite
+// it as a revision, and editing a revision cannot strip the product wrapping
+// that keeps pasted feedback in the untrusted-data role.
+func (c serviceControl) editOperatorMessage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("operator message edit requires POST"))
+		return
+	}
+	var request serviceOperatorMessageEditRequest
+	if !decodeServiceJSON(w, r, &request) {
+		return
+	}
+	prompt := request.Prompt
+	if strings.TrimSpace(prompt) == "" {
+		writeServiceError(w, http.StatusBadRequest, errors.New("prompt is required"))
+		return
+	}
+	if strings.TrimSpace(request.BaseOperatorPrompt) == "" {
+		writeServiceError(w, http.StatusBadRequest, errors.New("base_operator_prompt is required"))
+		return
+	}
+	id := r.PathValue("id")
+	messageID := r.PathValue("message")
+	message, err := c.service.EditOperatorMessage(r.Context(), id, messageID, request.BaseOperatorPrompt, prompt)
+	if err == nil {
+		writeServiceJSON(w, http.StatusOK, serviceOperatorMessageEditResponse{TaskID: id, MessageID: message.ID, State: message.State, UpdatedAt: message.UpdatedAt})
+		return
+	}
+	switch {
+	case errors.Is(err, t3.ErrServiceOperatorMessageNotFound):
+		writeServiceError(w, http.StatusNotFound, err)
+	case errors.Is(err, t3.ErrServiceOperatorMessageNotEditable), errors.Is(err, t3.ErrServiceOperatorMessageConflict):
+		writeServiceError(w, http.StatusConflict, err)
+	default:
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("edit operator message: %w", err))
 	}
 }
 

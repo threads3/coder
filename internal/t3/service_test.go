@@ -351,6 +351,20 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if err := store.messages.MarkOperatorMessageAdmitted(ctx, firstMessage.ID, "worker-network-smoke", task.ID); err != nil {
 				t.Fatal(err)
 			}
+			// Queued editing uses the same exact-collation compare-and-swap as
+			// cancellation. Exercise it before cancellation on every network
+			// backend because placeholder numbering and MySQL binary collation
+			// are materially different from SQLite.
+			if err := store.messages.UpdateQueuedOperatorMessage(ctx, messageTask, secondMessage.ID, "wrapped second", "second", "wrapped second edited", "second edited"); err != nil {
+				t.Fatal(err)
+			}
+			editedMessage, err := store.messages.OperatorMessage(ctx, secondMessage.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if editedMessage.Prompt != "wrapped second edited" || editedMessage.OperatorPrompt != "second edited" || editedMessage.Sequence != secondMessage.Sequence {
+				t.Fatalf("network edited operator message %+v", editedMessage)
+			}
 			// Cancellation is terminal only while the row is still queued and has
 			// never crossed the uncertain queue-publication boundary. Smoke the
 			// exact-collation compare-and-swap and attempt-count guard on every
@@ -378,6 +392,9 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			}
 			if err := store.messages.CancelQueuedOperatorMessage(ctx, messageTask, thirdMessage.ID); !errors.Is(err, ErrServiceOperatorMessageConflict) {
 				t.Fatalf("network requeued cancellation err=%v", err)
+			}
+			if err := store.messages.UpdateQueuedOperatorMessage(ctx, messageTask, thirdMessage.ID, "wrapped third", "third", "wrapped too late", "too late"); !errors.Is(err, ErrServiceOperatorMessageConflict) {
+				t.Fatalf("network requeued edit err=%v", err)
 			}
 			// The release above intentionally exercises the outcome-unknown
 			// publication state, but the smoke database is a shared long-lived

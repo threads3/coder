@@ -678,6 +678,18 @@ td button { margin: 0 3px 3px 0; }
   line-height: 1;
   box-shadow: 0 4px 14px rgba(0, 0, 0, .18);
 }
+/* Composer send affordances follow the agent-product pattern researched in
+   Manus/Devin: inactive is a quiet control, while text entry is what makes the
+   action visually available. Generic disabled opacity alone leaves the normal
+   high-emphasis primary button looking more clickable than its state allows. */
+.chat-composer button:disabled,
+#quickSubmit:disabled {
+  border-color: var(--border);
+  background: var(--panel-muted);
+  color: var(--muted);
+  box-shadow: none;
+  opacity: 1;
+}
 .home-suggestions {
   display: flex;
   justify-content: center;
@@ -865,6 +877,10 @@ td button { margin: 0 3px 3px 0; }
 .chat-composer:focus-within {
   border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
   box-shadow: 0 14px 42px rgba(0, 0, 0, .22), 0 0 0 3px var(--accent-soft);
+}
+.chat-composer.editing-queued-message {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 18%, var(--panel-strong));
 }
 /* The visible composer should read as a message surface rather than a form.
    The label remains in the accessibility tree while its text is visually
@@ -1312,7 +1328,26 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 .transcript-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 6px;
   margin-top: -1px;
+}
+.quote-selection-button {
+  position: fixed;
+  z-index: 80;
+  padding: 6px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--panel-strong) 88%, var(--accent-soft));
+  color: var(--text);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .24);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.quote-selection-button:hover,
+.quote-selection-button:focus-visible {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 44%, var(--panel-strong));
 }
 .small-button {
   min-height: 24px;

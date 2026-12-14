@@ -214,6 +214,54 @@ func TestServiceOperatorMessageCancelOrderingAndClaimRace(t *testing.T) {
 	}
 }
 
+func TestServiceOperatorMessageEditOrderingAndClaimRace(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	messages := store.messages
+
+	message, err := messages.CreateOperatorMessage(ctx, "task-edit", "local/operator/task-edit", "wrapped before", "before")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := messages.UpdateQueuedOperatorMessage(ctx, "task-edit", message.ID, "wrapped before", "before", "wrapped after", "after"); err != nil {
+		t.Fatal(err)
+	}
+	edited, err := messages.OperatorMessage(ctx, message.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if edited.Sequence != message.Sequence || edited.Prompt != "wrapped after" || edited.OperatorPrompt != "after" || edited.State != ServiceOperatorMessageQueued {
+		t.Fatalf("edited queued message projection %+v", edited)
+	}
+	if err := messages.UpdateQueuedOperatorMessage(ctx, "task-edit", message.ID, "wrapped before", "before", "wrapped stale overwrite", "stale overwrite"); !errors.Is(err, ErrServiceOperatorMessageConflict) {
+		t.Fatalf("stale edit err=%v", err)
+	}
+	unchanged, err := messages.OperatorMessage(ctx, message.ID)
+	if err != nil || unchanged.Prompt != "wrapped after" || unchanged.OperatorPrompt != "after" {
+		t.Fatalf("stale edit changed durable row %+v err=%v", unchanged, err)
+	}
+
+	// Once an admission claim wins, editing must lose atomically for the same
+	// reason cancellation does: queue publication may already contain the old
+	// bytes under this row's stable input key.
+	if err := messages.ClaimOperatorMessage(ctx, message.ID, "worker-a", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := messages.UpdateQueuedOperatorMessage(ctx, "task-edit", message.ID, "wrapped after", "after", "wrapped too late", "too late"); !errors.Is(err, ErrServiceOperatorMessageConflict) {
+		t.Fatalf("claimed message edit err=%v", err)
+	}
+	if err := messages.ReleaseOperatorMessageClaim(ctx, message.ID, "worker-a", "publication outcome unknown", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := messages.UpdateQueuedOperatorMessage(ctx, "task-edit", message.ID, "wrapped after", "after", "wrapped too late", "too late"); !errors.Is(err, ErrServiceOperatorMessageConflict) {
+		t.Fatalf("requeued after publication attempt edit err=%v", err)
+	}
+}
+
 func TestServiceCancelOperatorMessageIdempotentAndStateAware(t *testing.T) {
 	ctx := context.Background()
 	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
@@ -269,6 +317,94 @@ func TestServiceCancelOperatorMessageIdempotentAndStateAware(t *testing.T) {
 	}
 	if _, err := service.CancelOperatorMessage(ctx, "task-cancel-service", retried.ID); !errors.Is(err, ErrServiceOperatorMessageNotCancelable) {
 		t.Fatalf("requeued cancellation err=%v", err)
+	}
+}
+
+func TestServiceEditOperatorMessageStateAware(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	message, err := store.messages.CreateOperatorMessage(ctx, "task-edit-service", "local/operator/task-edit-service", "wrapped before", "before")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited, err := service.EditOperatorMessage(ctx, "task-edit-service", message.ID, "before", "after")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if edited.Prompt != "wrapped after" || edited.OperatorPrompt != "after" || edited.Sequence != message.Sequence {
+		t.Fatalf("service edit projection %+v", edited)
+	}
+	again, err := service.EditOperatorMessage(ctx, "task-edit-service", message.ID, "before", "after")
+	if err != nil || again.ID != message.ID {
+		t.Fatalf("same-byte edit is not idempotently safe %+v err=%v", again, err)
+	}
+	if _, err := service.EditOperatorMessage(ctx, "task-edit-service", message.ID, "before", "stale overwrite"); !errors.Is(err, ErrServiceOperatorMessageNotEditable) {
+		t.Fatalf("stale sequential edit err=%v", err)
+	}
+	unchanged, err := store.messages.OperatorMessage(ctx, message.ID)
+	if err != nil || unchanged.Prompt != "wrapped after" || unchanged.OperatorPrompt != "after" {
+		t.Fatalf("stale sequential edit changed row %+v err=%v", unchanged, err)
+	}
+
+	// Opening input is stored without the revision safety envelope. Editing it
+	// must preserve that form exactly rather than silently turning the first
+	// task instruction into a revision prompt.
+	opening, err := store.messages.CreateOperatorMessage(ctx, "task-edit-service", "local/operator/task-edit-service", "opening before", "opening before")
+	if err != nil {
+		t.Fatal(err)
+	}
+	editedOpening, err := service.EditOperatorMessage(ctx, "task-edit-service", opening.ID, "opening before", "opening after")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if editedOpening.Prompt != "opening after" || editedOpening.OperatorPrompt != "opening after" {
+		t.Fatalf("opening edit changed the prompt envelope %+v", editedOpening)
+	}
+
+	ambiguous, err := store.messages.CreateOperatorMessage(ctx, "task-edit-service", "local/operator/task-edit-service", "wrapped without the operator suffix", "different operator text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.EditOperatorMessage(ctx, "task-edit-service", ambiguous.ID, "different operator text", "replacement"); !errors.Is(err, ErrServiceOperatorMessageNotEditable) {
+		t.Fatalf("ambiguous prompt envelope edit err=%v", err)
+	}
+	if _, err := service.EditOperatorMessage(ctx, "other-task", message.ID, "before", "after"); !errors.Is(err, ErrServiceOperatorMessageNotFound) {
+		t.Fatalf("cross-task edit err=%v", err)
+	}
+
+	claimed, err := store.messages.CreateOperatorMessage(ctx, "task-edit-service", "local/operator/task-edit-service", "wrapped", "claimed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.messages.ClaimOperatorMessage(ctx, claimed.ID, "worker-a", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.EditOperatorMessage(ctx, "task-edit-service", claimed.ID, "claimed", "changed"); !errors.Is(err, ErrServiceOperatorMessageNotEditable) {
+		t.Fatalf("claiming edit err=%v", err)
+	}
+
+	retried, err := store.messages.CreateOperatorMessage(ctx, "task-edit-service", "local/operator/task-edit-service", "wrapped", "retried")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.messages.ClaimOperatorMessage(ctx, retried.ID, "worker-a", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.messages.ReleaseOperatorMessageClaim(ctx, retried.ID, "worker-a", "publication outcome unknown", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.EditOperatorMessage(ctx, "task-edit-service", retried.ID, "retried", "changed"); !errors.Is(err, ErrServiceOperatorMessageNotEditable) {
+		t.Fatalf("requeued edit err=%v", err)
 	}
 }
 

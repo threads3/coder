@@ -927,7 +927,7 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	if err := json.Unmarshal(body, &queuedRevision); err != nil || queuedRevision.MessageID == "" || queuedRevision.RunID != "" {
 		t.Fatalf("queued chat revision admission %s (%v)", body, err)
 	}
-	code, body = serviceControlRequest(t, api.Client(), "POST", reviseURL, "control-token", map[string]string{"prompt": "inspect sample.txt after revision SECOND_CHAT_ORDER"})
+	code, body = serviceControlRequest(t, api.Client(), "POST", reviseURL, "control-token", map[string]string{"prompt": "inspect sample.txt after revision SECOND_CHAT_ORDER_ORIGINAL"})
 	if code != http.StatusAccepted {
 		t.Fatalf("second queued chat revision %d: %s", code, body)
 	}
@@ -937,6 +937,26 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 	}
 	if err := json.Unmarshal(body, &secondQueuedRevision); err != nil || secondQueuedRevision.MessageID == "" || secondQueuedRevision.RunID != "" {
 		t.Fatalf("second queued chat revision admission %s (%v)", body, err)
+	}
+	// Editing a still-queued row is the product interaction used by the chat
+	// composer. It must preserve the row's durable order and stable input key
+	// while replacing exactly the bytes that will be admitted after the approval
+	// boundary. The approval pause makes this deterministic: admission cannot
+	// win the race before the edit request.
+	editMessageURL := api.URL + "/coder/v1/tasks/" + url.PathEscape(approvalIntake.TaskID) + "/operator-messages/" + url.PathEscape(secondQueuedRevision.MessageID) + "/edit"
+	code, body = serviceControlRequest(t, api.Client(), "POST", editMessageURL, "control-token", map[string]string{"prompt": "inspect sample.txt after revision SECOND_CHAT_ORDER_EDITED", "base_operator_prompt": "inspect sample.txt after revision SECOND_CHAT_ORDER_ORIGINAL"})
+	if code != http.StatusOK {
+		t.Fatalf("edit queued chat revision %d: %s", code, body)
+	}
+	var editedRevision struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(body, &editedRevision); err != nil || editedRevision.State != "queued" {
+		t.Fatalf("edit queued chat projection %s (%v)", body, err)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", editMessageURL, "control-token", map[string]string{"prompt": "inspect sample.txt after revision SECOND_CHAT_ORDER_STALE", "base_operator_prompt": "inspect sample.txt after revision SECOND_CHAT_ORDER_ORIGINAL"})
+	if code != http.StatusConflict {
+		t.Fatalf("stale queued chat edit %d: %s", code, body)
 	}
 	// A queued operator message is safe to recall while the approval barrier
 	// prevents admission. Cancellation is synchronous and idempotent at the
@@ -1025,10 +1045,12 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 		t.Fatalf("queued chat entries %d: %s", code, body)
 	}
 	firstOrder := bytes.Index(body, []byte("FIRST_CHAT_ORDER"))
-	secondOrder := bytes.Index(body, []byte("SECOND_CHAT_ORDER"))
+	secondOrder := bytes.Index(body, []byte("SECOND_CHAT_ORDER_EDITED"))
+	originalEditedOrder := bytes.Index(body, []byte("SECOND_CHAT_ORDER_ORIGINAL"))
+	staleEditedOrder := bytes.Index(body, []byte("SECOND_CHAT_ORDER_STALE"))
 	cancelledOrder := bytes.Index(body, []byte("THIRD_CANCELLED_CHAT"))
-	if firstOrder < 0 || secondOrder < 0 || secondOrder < firstOrder || cancelledOrder >= 0 {
-		t.Fatalf("queued chat order/cancellation wrong first=%d second=%d cancelled=%d: %s", firstOrder, secondOrder, cancelledOrder, body)
+	if firstOrder < 0 || secondOrder < 0 || secondOrder < firstOrder || originalEditedOrder >= 0 || staleEditedOrder >= 0 || cancelledOrder >= 0 {
+		t.Fatalf("queued chat order/edit/cancellation wrong first=%d second=%d original=%d stale=%d cancelled=%d: %s", firstOrder, secondOrder, originalEditedOrder, staleEditedOrder, cancelledOrder, body)
 	}
 	// The chat UI deduplicates by exact durable input receipts rather than by
 	// user text. Keep the wire contract explicit here so repeated identical

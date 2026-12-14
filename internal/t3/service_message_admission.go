@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/threads3/threads3/log"
@@ -98,6 +99,79 @@ func (s *Service) CancelOperatorMessage(ctx context.Context, task, id string) (S
 					reason = "queued after an outcome-unknown admission attempt"
 				}
 				return current, fmt.Errorf("%w: %s", ErrServiceOperatorMessageNotCancelable, reason)
+			}
+		}
+		return ServiceOperatorMessage{}, err
+	}
+	return s.store.messages.OperatorMessage(ctx, id)
+}
+
+// EditOperatorMessage replaces one still-queued operator input while keeping
+// its sequence, prompt envelope and stable input key unchanged. Opening input
+// is stored without a revision envelope, while later chat input may carry a
+// product-owned safety wrapper. The operator-visible text is the exact suffix
+// in both forms, so editing replaces only that suffix and never rewrites an
+// opening instruction into a revision prompt. The edit does not reserve or
+// validate execution routing: it is only a durable queue-content mutation,
+// and the later admission pass remains authoritative for whether the edited
+// input may execute. baseOperatorPrompt is the exact text the operator began
+// editing; requiring it prevents a stale browser tab from silently replacing
+// a newer edit even when the two submissions do not overlap in flight. As with
+// cancellation, rows that have entered admission even once are rejected
+// because a retryable publication error is outcome-unknown.
+func (s *Service) EditOperatorMessage(ctx context.Context, task, id, baseOperatorPrompt, operatorPrompt string) (ServiceOperatorMessage, error) {
+	if s == nil || s.store == nil || s.store.messages == nil {
+		return ServiceOperatorMessage{}, errors.New("service operator message store is unavailable")
+	}
+	message, err := s.store.messages.OperatorMessage(ctx, id)
+	if errors.Is(err, ErrServiceOperatorMessageNotFound) || (err == nil && message.Task != task) {
+		return ServiceOperatorMessage{}, ErrServiceOperatorMessageNotFound
+	}
+	if err != nil {
+		return ServiceOperatorMessage{}, err
+	}
+	if message.State != ServiceOperatorMessageQueued || message.AttemptCount != 0 {
+		reason := message.State
+		if message.State == ServiceOperatorMessageQueued && message.AttemptCount > 0 {
+			reason = "queued after an outcome-unknown admission attempt"
+		}
+		return message, fmt.Errorf("%w: %s", ErrServiceOperatorMessageNotEditable, reason)
+	}
+	if message.OperatorPrompt == "" || !strings.HasSuffix(message.Prompt, message.OperatorPrompt) {
+		// The edit operation deliberately refuses ambiguous legacy/corrupt rows
+		// rather than guessing which surrounding bytes are a safety envelope.
+		// Creating a new message remains possible; silently changing prompt
+		// authority is not.
+		return message, fmt.Errorf("%w: stored prompt does not end with the operator-visible text", ErrServiceOperatorMessageNotEditable)
+	}
+	prompt := strings.TrimSuffix(message.Prompt, message.OperatorPrompt) + operatorPrompt
+	if message.Prompt == prompt && message.OperatorPrompt == operatorPrompt {
+		// A retry of a request whose first write succeeded but whose response
+		// was lost is safe before any further edit. Check this before enforcing
+		// the caller's stale base so the retry remains idempotent.
+		return message, nil
+	}
+	if message.OperatorPrompt != baseOperatorPrompt {
+		return message, fmt.Errorf("%w: queued content changed by another edit", ErrServiceOperatorMessageNotEditable)
+	}
+	if err := s.store.messages.UpdateQueuedOperatorMessage(ctx, task, id, message.Prompt, message.OperatorPrompt, prompt, operatorPrompt); err != nil {
+		if errors.Is(err, ErrServiceOperatorMessageConflict) {
+			if current, readErr := s.store.messages.OperatorMessage(ctx, id); readErr == nil {
+				// MySQL reports zero affected rows for a no-op UPDATE when the
+				// client does not enable found-rows semantics. Treat an exact
+				// same-byte edit of a still-safe row as idempotently successful;
+				// otherwise use the current lifecycle state to explain why the
+				// edit lost the admission race.
+				if current.State == ServiceOperatorMessageQueued && current.AttemptCount == 0 && current.Prompt == prompt && current.OperatorPrompt == operatorPrompt {
+					return current, nil
+				}
+				reason := current.State
+				if current.State == ServiceOperatorMessageQueued && current.AttemptCount > 0 {
+					reason = "queued after an outcome-unknown admission attempt"
+				} else if current.State == ServiceOperatorMessageQueued {
+					reason = "queued content changed by another edit"
+				}
+				return current, fmt.Errorf("%w: %s", ErrServiceOperatorMessageNotEditable, reason)
 			}
 		}
 		return ServiceOperatorMessage{}, err
