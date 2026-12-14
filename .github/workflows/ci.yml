@@ -33,6 +33,7 @@ jobs:
           node --check desktop/main.js
           node --check desktop/preload.js
           node --check desktop/build-service.js
+          node --check desktop/dist.js
           node --check desktop/smoke-dist.js
           node --check desktop/smoke-packaged-launch.js
           node --test cmd/coder/console_markdown_test.js
@@ -54,6 +55,12 @@ jobs:
         run: |
           npm run --prefix desktop dist
           node desktop/smoke-dist.js
+          # The unpacked artifact cannot carry host root ownership, and this
+          # checkout does not install the Debian AppArmor profile. Enable the
+          # setuid sandbox helper in the disposable CI copy instead of weakening
+          # the test with --no-sandbox.
+          sudo chown root:root desktop/dist/linux-unpacked/chrome-sandbox
+          sudo chmod 4755 desktop/dist/linux-unpacked/chrome-sandbox
           node desktop/smoke-packaged-launch.js
           appimage=(desktop/dist/*.AppImage)
           APPIMAGE_EXTRACT_AND_RUN=1 CODER_DESKTOP_SIGNAL_GROUP=1 CODER_DESKTOP_EXECUTABLE="$PWD/${appimage[0]}" node desktop/smoke-packaged-launch.js
@@ -63,6 +70,9 @@ jobs:
           dpkg-deb -x "${deb[0]}" /tmp/coder-deb-smoke
           deb_shell="$(find /tmp/coder-deb-smoke/opt -mindepth 2 -maxdepth 2 -type f -name coder-desktop | head -n 1)"
           test -n "$deb_shell"
+          deb_sandbox="$(dirname "$deb_shell")/chrome-sandbox"
+          sudo chown root:root "$deb_sandbox"
+          sudo chmod 4755 "$deb_sandbox"
           CODER_DESKTOP_EXECUTABLE="$deb_shell" node desktop/smoke-packaged-launch.js
       - name: Web and desktop console E2E
         run: xvfb-run -a node cmd/coder/console_e2e.js --desktop
