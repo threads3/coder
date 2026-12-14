@@ -1569,6 +1569,22 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
      multiline draft cannot cover docked approval buttons at the end of the
      page. */
   .chat-panel { padding-bottom: var(--mobile-composer-inset, 132px); }
+  /* Mobile uses ordinary document scrolling, so the desktop inline banner can
+     be above the viewport exactly when send feedback matters. Keep feedback
+     visible as a small fixed banner just above the fixed composer; the composer
+     height is measured in console.js because multiline drafts can expand it. */
+  .toast {
+    position: fixed;
+    left: 76px;
+    right: 12px;
+    top: auto;
+    bottom: calc(var(--mobile-composer-height, 132px) + 8px);
+    z-index: 100;
+    width: auto;
+    max-width: none;
+    margin: 0;
+    box-shadow: 0 10px 34px rgba(0, 0, 0, .3);
+  }
   .chat-composer {
     position: fixed;
     left: 64px;

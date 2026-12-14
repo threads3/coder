@@ -3688,11 +3688,13 @@ function updateMobileComposerInset() {
   const composer = document.querySelector('.chat-composer');
   if (!composer) return;
   // The fixed mobile composer is removed from document flow. Publish its real
-  // height (plus breathing room) so the chat panel reserves exactly enough
-  // scrollable space for approval buttons and the final transcript row even
-  // when a multiline draft expands the textarea.
+  // height separately from the larger scroll inset so transient feedback can sit
+  // just above the composer while the chat panel reserves exactly enough space
+  // for approval buttons and the final transcript row even when a multiline
+  // draft expands the textarea.
   const height = composer.getBoundingClientRect().height;
   const inset = Math.max(132, Math.ceil(height + 18));
+  document.documentElement.style.setProperty('--mobile-composer-height', Math.ceil(height) + 'px');
   document.documentElement.style.setProperty('--mobile-composer-inset', inset + 'px');
 }
 
