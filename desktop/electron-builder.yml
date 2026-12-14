@@ -66,3 +66,14 @@ deb:
   compression: xz
   packageCategory: devel
   priority: optional
+  # coder's documented Linux runtime requirements are real product
+  # dependencies, not optional conveniences: Git materializes task worktrees
+  # and bubblewrap is the shell sandbox backend. electron-builder replaces its
+  # default Electron dependency list when the high-level `depends` key is set,
+  # so keep those defaults intact and append repeated fpm dependency flags
+  # instead of copying a fragile full dependency list into this config.
+  fpm:
+    - --depends
+    - git
+    - --depends
+    - bubblewrap
