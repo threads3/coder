@@ -1415,7 +1415,7 @@ function toolDisclosureKey(kind, block) {
   return detail.task_id + ':' + kind + ':' + block.tool_call_id;
 }
 
-function installToolDisclosureMemory(details, key) {
+function installTranscriptDisclosureMemory(details, key) {
   if (!key) return;
   if (state.toolDisclosure.has(key)) details.open = state.toolDisclosure.get(key);
   details.addEventListener('toggle', () => {
@@ -1433,7 +1433,7 @@ function appendToolUseBlock(card, block) {
   details.appendChild(summary);
   const input = transcriptText(JSON.stringify(block.input === undefined ? null : block.input, null, 2), 3000);
   details.appendChild(el('pre', 'transcript-json', input));
-  installToolDisclosureMemory(details, toolDisclosureKey('use', block));
+  installTranscriptDisclosureMemory(details, toolDisclosureKey('use', block));
   card.appendChild(details);
 }
 
@@ -1451,7 +1451,7 @@ function appendToolResultBlock(card, block, toolNames) {
   // compact summary so the conversation remains scannable, while the bounded
   // content stays one click away and the durable entry remains canonical.
   details.open = !!block.is_error;
-  installToolDisclosureMemory(details, toolDisclosureKey('result', block));
+  installTranscriptDisclosureMemory(details, toolDisclosureKey('result', block));
   card.appendChild(details);
 }
 
@@ -1793,6 +1793,163 @@ function appendQueuedOperatorMessages(box, inputKeys) {
   return rendered;
 }
 
+function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorPromptByEntry) {
+  const message = transcriptMessage(entry);
+  if (!message) return false;
+  const contentBlocks = Array.isArray(message.content) ? message.content : [];
+  const toolResultOnly = contentBlocks.length > 0 && contentBlocks.every((block) => block && block.type === 'tool_result');
+  // threads3 uses the model-wire user role for tool-result messages. That is
+  // the correct serialization boundary, but presenting it as "you" in chat
+  // falsely attributes command output to the operator. The console projection
+  // therefore labels a pure tool-result message as tool output while keeping
+  // mixed content attached to its original author.
+  const displayRole = toolResultOnly ? 'tool' : (message.role || 'unknown');
+  const card = el('div', 'transcript-message ' + displayRole);
+  let visibleRole = toolResultOnly ? 'tool' : (message.role === 'user' ? 'You' : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown')));
+  if (entry.type === 'injected' && entry.data && entry.data.source) visibleRole += ' · injected by ' + entry.data.source;
+  appendTranscriptRole(card, visibleRole, entry.time);
+  const operatorText = operatorPromptByEntry.get(entry.id);
+  if (displayRole === 'user') {
+    const bubble = el('div', 'transcript-user-bubble');
+    if (operatorText !== undefined) {
+      appendTranscriptMarkdown(bubble, transcriptText(operatorText, 6000));
+    } else {
+      for (const block of message.content || []) renderTranscriptBlock(bubble, block, transcriptToolNames);
+    }
+    if (bubble.childNodes.length) card.appendChild(bubble);
+  } else {
+    for (const block of message.content || []) renderTranscriptBlock(card, block, transcriptToolNames);
+  }
+  if (card.childNodes.length <= 1) return false;
+  parent.appendChild(card);
+  return true;
+}
+
+function mergeActivityCall(calls, key, block, transcriptToolNames) {
+  const call = calls.get(key) || { name: '', preview: '', error: false, hasUse: false, hasResult: false };
+  if (block.type === 'tool_use') {
+    call.hasUse = true;
+    if (block.tool_name) call.name = block.tool_name;
+    call.preview = toolInputPreview(block.input) || call.preview;
+  }
+  if (block.type === 'tool_result') {
+    call.hasResult = true;
+    call.error = call.error || !!block.is_error;
+    if (!call.name && block.tool_call_id && transcriptToolNames.has(block.tool_call_id)) call.name = transcriptToolNames.get(block.tool_call_id);
+  }
+  calls.set(key, call);
+}
+
+// transcriptActivityInfo recognizes model-wire messages made solely of tool
+// activity. Injected messages are deliberately excluded because their source
+// attribution is semantic conversation evidence, not repetitive work activity.
+function transcriptActivityInfo(entry, transcriptToolNames) {
+  if (!entry || entry.type !== 'message') return null;
+  const message = transcriptMessage(entry);
+  const blocks = message && Array.isArray(message.content) ? message.content : [];
+  if (!blocks.length || !blocks.every((block) => block && (block.type === 'tool_use' || block.type === 'tool_result'))) return null;
+  const calls = new Map();
+  blocks.forEach((block, index) => {
+    const key = block.tool_call_id || entry.id + ':' + index;
+    mergeActivityCall(calls, key, block, transcriptToolNames);
+  });
+  return { entry, calls };
+}
+
+function summarizeActivityGroup(items) {
+  const calls = new Map();
+  let latestPreview = '';
+  for (const item of items) {
+    for (const [key, source] of item.calls) {
+      const call = calls.get(key) || { name: '', preview: '', error: false, hasUse: false, hasResult: false };
+      call.name = call.name || source.name;
+      call.preview = call.preview || source.preview;
+      call.error = call.error || source.error;
+      call.hasUse = call.hasUse || source.hasUse;
+      call.hasResult = call.hasResult || source.hasResult;
+      calls.set(key, call);
+      if (source.hasUse) latestPreview = source.preview;
+    }
+  }
+  const toolCounts = new Map();
+  let errors = 0;
+  let incomplete = 0;
+  for (const call of calls.values()) {
+    if (call.error) errors++;
+    if (call.hasUse && !call.hasResult) incomplete++;
+    if (call.name) toolCounts.set(call.name, (toolCounts.get(call.name) || 0) + 1);
+  }
+  return { calls, toolCounts, errors, incomplete, latestPreview };
+}
+
+// transcriptRenderUnits groups only a repeated run of at least four pure tool
+// activity messages. Durable execution bookkeeping entries sit between those
+// messages in the real thread log but are not conversation render units, so
+// they must not break visual continuity; any visible non-tool message does
+// break the run. A single use/result pair remains inline because wrapping it in
+// another disclosure would add friction without reducing noise; longer runs
+// are exactly the repetitive activity Devin teaches users to collapse.
+function transcriptRenderUnits(branch, transcriptToolNames) {
+  const units = [];
+  let pending = [];
+  const flush = () => {
+    if (pending.length >= 4) units.push({ type: 'activity', items: pending });
+    else for (const item of pending) units.push({ type: 'message', entry: item.entry });
+    pending = [];
+  };
+  for (const entry of branch) {
+    if (!transcriptMessage(entry)) continue;
+    const activity = transcriptActivityInfo(entry, transcriptToolNames);
+    if (!activity) {
+      flush();
+      units.push({ type: 'message', entry });
+      continue;
+    }
+    pending.push(activity);
+  }
+  flush();
+  return units;
+}
+
+function activityDisclosureKey(items, errorCount) {
+  const detail = state.selectedDetail || {};
+  if (!detail.task_id || !items.length || !items[0].entry.id) return '';
+  // A newly errored group gets a fresh disclosure-memory scope. This prevents
+  // an earlier manual collapse of successful work from hiding a new failure,
+  // while still letting the operator collapse that error after inspecting it.
+  return detail.task_id + ':activity:' + items[0].entry.id + (errorCount ? ':errors-' + errorCount : '');
+}
+
+function appendTranscriptActivityGroup(parent, items, transcriptToolNames, operatorPromptByEntry) {
+  const summaryInfo = summarizeActivityGroup(items);
+  const stepCount = summaryInfo.calls.size;
+  if (!stepCount) return false;
+  const details = el('details', 'transcript-activity-group transcript-collapsible' + (summaryInfo.errors ? ' error' : ''));
+  const summary = el('summary', 'transcript-activity-summary');
+  const stateLabel = summaryInfo.errors ? 'tool errors' : (summaryInfo.incomplete ? 'working' : 'work activity');
+  summary.appendChild(el('span', 'transcript-activity-state', stateLabel));
+  summary.appendChild(el('span', 'transcript-activity-count', stepCount + ' tool ' + (stepCount === 1 ? 'step' : 'steps')));
+  const toolEntries = [...summaryInfo.toolCounts.entries()];
+  let toolSummary = toolEntries.slice(0, 3).map(([name, count]) => name + (count > 1 ? ' ×' + count : '')).join(' · ');
+  if (toolEntries.length > 3) toolSummary += ' · +' + (toolEntries.length - 3);
+  if (summaryInfo.latestPreview) toolSummary += (toolSummary ? ' · ' : '') + summaryInfo.latestPreview;
+  if (toolSummary) summary.appendChild(el('span', 'transcript-activity-tools', toolSummary));
+  details.appendChild(summary);
+  const body = el('div', 'transcript-activity-items');
+  for (const item of items) appendTranscriptEntryCard(body, item.entry, transcriptToolNames, operatorPromptByEntry);
+  details.appendChild(body);
+  // Failed and still-running work starts visible because both are decision
+  // relevant. A completed successful run starts collapsed, matching the
+  // chat-first progressive-disclosure model while keeping raw evidence one
+  // click away. The operator's manual collapse is still authoritative: once
+  // they have deliberately compressed noisy live work, a background refresh
+  // must not keep reopening it and fighting that choice.
+  details.open = !!(summaryInfo.errors || summaryInfo.incomplete);
+  installTranscriptDisclosureMemory(details, activityDisclosureKey(items, summaryInfo.errors));
+  parent.appendChild(details);
+  return true;
+}
+
 function renderTranscript(record) {
   const box = $('transcriptList');
   const scroller = $('chatScroll') || box;
@@ -1842,38 +1999,12 @@ function renderTranscript(record) {
     if (entry.type === 'agent/input' && entry.data && typeof entry.data.key === 'string') inputKeys.add(entry.data.key);
   }
   for (const key of (record.headInputKeys || [])) inputKeys.add(key);
-  for (const entry of active.branch) {
-    if (entry.type === 'agent/input' && entry.data && typeof entry.data.key === 'string') inputKeys.add(entry.data.key);
-    const message = transcriptMessage(entry);
-    if (!message) continue;
-    const contentBlocks = Array.isArray(message.content) ? message.content : [];
-    const toolResultOnly = contentBlocks.length > 0 && contentBlocks.every((block) => block && block.type === 'tool_result');
-    // threads3 uses the model-wire user role for tool-result messages. That is
-    // the correct serialization boundary, but presenting it as "you" in chat
-    // falsely attributes command output to the operator. The console projection
-    // therefore labels a pure tool-result message as tool output while keeping
-    // mixed content attached to its original author.
-    const displayRole = toolResultOnly ? 'tool' : (message.role || 'unknown');
-    const card = el('div', 'transcript-message ' + displayRole);
-    let visibleRole = toolResultOnly ? 'tool' : (message.role === 'user' ? 'You' : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown')));
-    if (entry.type === 'injected' && entry.data && entry.data.source) visibleRole += ' · injected by ' + entry.data.source;
-    appendTranscriptRole(card, visibleRole, entry.time);
-    const operatorText = operatorPromptByEntry.get(entry.id);
-    if (displayRole === 'user') {
-      const bubble = el('div', 'transcript-user-bubble');
-      if (operatorText !== undefined) {
-        appendTranscriptMarkdown(bubble, transcriptText(operatorText, 6000));
-      } else {
-        for (const block of message.content || []) renderTranscriptBlock(bubble, block, transcriptToolNames);
-      }
-      if (bubble.childNodes.length) card.appendChild(bubble);
-    } else {
-      for (const block of message.content || []) renderTranscriptBlock(card, block, transcriptToolNames);
+  for (const unit of transcriptRenderUnits(active.branch, transcriptToolNames)) {
+    if (unit.type === 'activity') {
+      if (appendTranscriptActivityGroup(box, unit.items, transcriptToolNames, operatorPromptByEntry)) rendered++;
+      continue;
     }
-    if (card.childNodes.length > 1) {
-      box.appendChild(card);
-      rendered++;
-    }
+    if (appendTranscriptEntryCard(box, unit.entry, transcriptToolNames, operatorPromptByEntry)) rendered++;
   }
   rendered += appendQueuedOperatorMessages(box, inputKeys);
   if (!rendered) box.appendChild(el('div', 'empty', 'No conversation messages in the visible branch tail.'));

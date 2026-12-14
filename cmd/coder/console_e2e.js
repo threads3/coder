@@ -276,8 +276,10 @@ function writeChatCompletion(response, delta, finish) {
 
 async function startModelFixture() {
   // The fixture is intentionally small but real: coder's worker uses the
-  // production OpenAI streaming adapter against it, so tool-use transcript
-  // assertions exercise durable execution rather than DOM-only fixtures.
+  // production OpenAI streaming adapter against it. Two sequential tool calls
+  // also exercise the same use/result/use/result activity shape that long real
+  // coding sessions produce, so transcript grouping is validated against
+  // durable execution rather than only DOM-only fixtures.
   let requestCount = 0;
   const server = http.createServer((request, response) => {
     if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
@@ -292,8 +294,9 @@ async function startModelFixture() {
       requestCount++;
       let payload = {};
       try { payload = JSON.parse(raw || '{}'); } catch (_) {}
-      const sawToolResult = (payload.messages || []).some((message) => message && message.role === 'tool');
-      if (!sawToolResult) {
+      const toolResultCount = (payload.messages || []).filter((message) => message && message.role === 'tool').length;
+      if (toolResultCount < 2) {
+        const second = toolResultCount === 1;
         writeChatCompletion(response, {
           role: 'assistant',
           tool_calls: [{
@@ -302,7 +305,7 @@ async function startModelFixture() {
             type: 'function',
             function: {
               name: 'bash',
-              arguments: JSON.stringify({ command: 'printf fixture-tool-output\ni=0; while [ "$i" -lt 500 ]; do printf x; i=$((i+1)); done' }),
+              arguments: JSON.stringify({ command: second ? 'printf fixture-second-output' : 'printf fixture-tool-output\ni=0; while [ "$i" -lt 500 ]; do printf x; i=$((i+1)); done' }),
             },
           }],
         }, 'tool_calls');
@@ -1120,6 +1123,135 @@ async function main() {
       preview: 'go test ./...',
     });
     log('markdown, tool rendering, and XSS boundaries validated');
+
+    const activityGrouping = await cdp.evaluate(`(() => {
+      const previousRecord = state.transcripts.get(state.selected);
+      const use = (id, command) => ({ type: 'tool_use', tool_call_id: id, tool_name: 'bash', input: { command } });
+      const result = (id, text, isError) => ({ type: 'tool_result', tool_call_id: id, is_error: !!isError, content: [{ type: 'text', text }] });
+      const entry = (id, seq, parent, role, content) => ({ id, seq, parent, time: '2026-12-14T12:00:0' + Math.min(seq, 9) + 'Z', type: 'message', data: { role, content } });
+      const chain = (prefix, blocks) => {
+        const entries = [];
+        let parent = '';
+        blocks.forEach((block, index) => {
+          // Real threads3 logs carry execution bookkeeping between model-wire
+          // messages. The fixture intentionally mirrors that shape so grouping
+          // cannot pass merely because the test omitted those entries.
+          const stepID = prefix + '-step-' + (index + 1);
+          entries.push({ id: stepID, seq: entries.length + 1, parent, time: '2026-12-14T12:00:00Z', type: 'step', data: {} });
+          const messageID = prefix + '-' + (index + 1);
+          entries.push(entry(messageID, entries.length + 1, stepID, block.type === 'tool_result' ? 'user' : 'assistant', [block]));
+          parent = messageID;
+        });
+        return { loaded: true, items: entries, truncated: false, headInputKeys: [] };
+      };
+      const successful = chain('activity-success', [
+        use('call-a', 'first command'), result('call-a', 'first output', false),
+        use('call-b', 'second command'), result('call-b', 'second output', false),
+      ]);
+      window.__coderActivityFixture = successful;
+      const failed = chain('activity-error', [
+        use('call-c', 'third command'), result('call-c', 'third output', false),
+        use('call-d', 'failing command'), result('call-d', 'failure output', true),
+      ]);
+      const incomplete = chain('activity-incomplete', [
+        use('call-e', 'fourth command'), result('call-e', 'fourth output', false),
+        use('call-f', 'fifth command'), use('call-g', 'sixth command'),
+      ]);
+      const singlePair = chain('activity-single-pair', [
+        use('call-h', 'single command'), result('call-h', 'single output', false),
+      ]);
+      const brokenByText = chain('activity-broken', [
+        use('call-i', 'before text'), result('call-i', 'before output', false),
+        { type: 'text', text: 'intermediate assistant text' },
+        use('call-j', 'after text'), result('call-j', 'after output', false),
+      ]);
+      try {
+        renderTranscript(successful);
+        const firstGroup = document.querySelector('.transcript-activity-group');
+        const initial = {
+          groups: document.querySelectorAll('.transcript-activity-group').length,
+          open: !!(firstGroup && firstGroup.open),
+          summary: firstGroup ? firstGroup.querySelector('summary').textContent : '',
+          nestedMessages: firstGroup ? firstGroup.querySelectorAll('.transcript-activity-items > .transcript-message').length : -1,
+          nestedOutputs: firstGroup ? firstGroup.querySelectorAll('.transcript-output').length : -1,
+        };
+        firstGroup.open = true;
+        firstGroup.dispatchEvent(new Event('toggle'));
+        renderTranscript(successful);
+        const reopened = document.querySelector('.transcript-activity-group');
+        initial.openStatePreserved = !!(reopened && reopened.open);
+        renderTranscript(failed);
+        const errorGroup = document.querySelector('.transcript-activity-group');
+        initial.errorOpen = !!(errorGroup && errorGroup.open);
+        initial.errorClass = !!(errorGroup && errorGroup.classList.contains('error'));
+        initial.errorResultOpen = !!(errorGroup && errorGroup.querySelector('.transcript-tool-result.error') && errorGroup.querySelector('.transcript-tool-result.error').open);
+        renderTranscript(incomplete);
+        const incompleteGroup = document.querySelector('.transcript-activity-group');
+        initial.incompleteOpen = !!(incompleteGroup && incompleteGroup.open);
+        incompleteGroup.open = false;
+        incompleteGroup.dispatchEvent(new Event('toggle'));
+        renderTranscript(incomplete);
+        const collapsedIncomplete = document.querySelector('.transcript-activity-group');
+        initial.incompleteCollapsePreserved = !!(collapsedIncomplete && !collapsedIncomplete.open);
+        renderTranscript(singlePair);
+        initial.singlePairGroups = document.querySelectorAll('.transcript-activity-group').length;
+        renderTranscript(brokenByText);
+        initial.brokenGroups = document.querySelectorAll('.transcript-activity-group').length;
+        initial.brokenTextVisible = document.querySelector('#transcriptList').textContent.includes('intermediate assistant text');
+        return initial;
+      } finally {
+        renderTranscript(previousRecord);
+      }
+    })()`);
+    assert.deepEqual(activityGrouping, {
+      groups: 1,
+      open: false,
+      summary: 'work activity2 tool stepsbash ×2 · second command',
+      nestedMessages: 4,
+      nestedOutputs: 2,
+      openStatePreserved: true,
+      errorOpen: true,
+      errorClass: true,
+      errorResultOpen: true,
+      incompleteOpen: true,
+      incompleteCollapsePreserved: true,
+      singlePairGroups: 0,
+      brokenGroups: 0,
+      brokenTextVisible: true,
+    });
+    await cdp.evaluate(`(() => {
+      // Freeze live detail polling while this DOM fixture is scanned. The
+      // production three-second fallback refresh is otherwise free to replace
+      // the fixture with the real transcript between the collapsed scan and the
+      // expanded scan, making the test depend on browser timing rather than the
+      // interaction contract.
+      window.__coderSelectedBeforeActivityFixture = state.selected;
+      state.selected = '';
+      if (state.selectedDetail && state.selectedDetail.task_id) state.toolDisclosure.delete(state.selectedDetail.task_id + ':activity:activity-success-1');
+      renderTranscript(window.__coderActivityFixture);
+      const scroller = document.querySelector('#chatScroll');
+      if (scroller) scroller.scrollTop = 0;
+    })()`);
+    try {
+      await runAccessibilityScan(cdp, 'collapsed transcript activity group');
+      const activityShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      fs.writeFileSync(path.join(shotDir, 'console-activity-group.png'), Buffer.from(activityShot.data, 'base64'));
+      await cdp.evaluate(`(() => {
+        const group = document.querySelector('.transcript-activity-group');
+        if (!group) throw new Error('collapsed activity fixture disappeared before expansion');
+        group.open = true;
+        group.dispatchEvent(new Event('toggle'));
+      })()`);
+      await runAccessibilityScan(cdp, 'expanded transcript activity group');
+    } finally {
+      await cdp.evaluate(`(() => {
+        state.selected = window.__coderSelectedBeforeActivityFixture;
+        delete window.__coderSelectedBeforeActivityFixture;
+        renderTranscript(state.transcripts.get(state.selected));
+        delete window.__coderActivityFixture;
+      })()`);
+    }
+    log('activity grouping interactions validated');
 
     const accessibilityContracts = await cdp.evaluate(`(() => ({
       tabsLinked: [...document.querySelectorAll('[data-detail-tab]')].every((tab) => document.getElementById(tab.getAttribute('aria-controls'))),
@@ -2039,6 +2171,9 @@ async function main() {
       resultText: document.querySelector('#transcriptList .transcript-tool-result')?.textContent || '',
       resultOpen: !!document.querySelector('#transcriptList .transcript-tool-result')?.open,
       resultRole: document.querySelector('#transcriptList .transcript-tool-result')?.closest('.transcript-message')?.querySelector('.transcript-role-name')?.textContent || '',
+      activityGroups: document.querySelectorAll('#transcriptList .transcript-activity-group').length,
+      activityOpen: !!document.querySelector('#transcriptList .transcript-activity-group')?.open,
+      activitySummary: document.querySelector('#transcriptList .transcript-activity-group summary')?.textContent || '',
       assistantComplete: document.querySelector('#transcriptList')?.textContent.includes('Tool path complete.') || false,
       missingError: document.querySelector('#transcriptList')?.textContent.includes('transcript refresh failed') || false,
     }))()`);
@@ -2046,14 +2181,25 @@ async function main() {
     assert.equal(liveTranscript.resultToolName, 'bash', 'tool result correlates the tool name across durable messages');
     assert.equal(liveTranscript.resultRole, 'tool', 'tool output must not be attributed to the operator');
     assert.equal(liveTranscript.resultOpen, false, 'long successful tool output starts collapsed');
+    assert.equal(liveTranscript.activityGroups, 1, 'real use/result/use/result transcript forms one activity group');
+    assert.equal(liveTranscript.activityOpen, false, 'completed successful real activity starts collapsed');
+    assert.ok(liveTranscript.activitySummary.includes('2 tool steps'), 'real activity group counts tool calls rather than wire messages');
+    assert.ok(liveTranscript.activitySummary.includes('bash ×2'), 'real activity group summarizes repeated tool names');
     assert.ok(liveTranscript.resultText.includes('fixture-tool-output'), 'real tool result renders output');
     assert.equal(liveTranscript.assistantComplete, true, 'assistant completion renders after the real tool result');
-    await cdp.evaluate(`document.querySelector('#transcriptList .transcript-tool-result summary').click()`);
+    await cdp.evaluate(`(() => {
+      const group = document.querySelector('#transcriptList .transcript-activity-group');
+      group.open = true;
+      group.dispatchEvent(new Event('toggle'));
+      group.querySelector('.transcript-tool-result summary').click();
+    })()`);
     await cdp.evaluate('refreshDetail(false)');
     const disclosurePersisted = await cdp.evaluate(`(() => ({
+      groupOpen: !!document.querySelector('#transcriptList .transcript-activity-group')?.open,
       resultOpen: !!document.querySelector('#transcriptList .transcript-tool-result')?.open,
       resultText: document.querySelector('#transcriptList .transcript-tool-result')?.textContent || '',
     }))()`);
+    assert.equal(disclosurePersisted.groupOpen, true, 'manually expanded activity group survives transcript refresh');
     assert.equal(disclosurePersisted.resultOpen, true, 'manually expanded tool output survives transcript refresh');
     assert.ok(disclosurePersisted.resultText.includes('fixture-tool-output'), 'expanded tool output remains the same durable result');
     assert.equal(liveTranscript.missingError, false, 'live transcript has no stream/polling error');

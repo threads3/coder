@@ -1549,6 +1549,60 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   border-radius: 10px;
   background: color-mix(in srgb, var(--panel) 70%, transparent);
 }
+.transcript-activity-group {
+  width: 100%;
+  max-width: 840px;
+  justify-self: start;
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--panel-muted) 34%, transparent);
+}
+.transcript-activity-group.error {
+  border-color: color-mix(in srgb, var(--danger) 38%, var(--border));
+}
+.transcript-activity-summary {
+  min-height: 34px;
+  padding: 6px 10px;
+}
+.transcript-activity-state {
+  flex: 0 0 auto;
+  color: var(--faint);
+  font-size: 9.5px;
+  font-weight: 720;
+  letter-spacing: .045em;
+  text-transform: uppercase;
+}
+.transcript-activity-count {
+  flex: 0 0 auto;
+  color: var(--text-strong);
+  font-size: 11px;
+  font-weight: 680;
+}
+.transcript-activity-tools {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transcript-activity-items {
+  display: grid;
+  gap: 7px;
+  padding: 7px 8px 8px 22px;
+}
+.transcript-activity-items .transcript-message {
+  gap: 4px;
+  padding: 0;
+}
+/* Nested audit metadata intentionally inherits the ungrouped transcript's
+   size and contrast; shrinking or fading it would make expanded raw evidence
+   less readable and fall below the console's WCAG baseline. */
+.transcript-activity-items .transcript-tool,
+.transcript-activity-items .transcript-tool-result {
+  margin-top: 0;
+}
 .transcript-collapsible[open] summary { border-bottom: 1px solid color-mix(in srgb, var(--border) 72%, transparent); }
 .transcript-tool-result.error { border-color: color-mix(in srgb, var(--danger) 42%, var(--border)); }
 .transcript-tool-title {
