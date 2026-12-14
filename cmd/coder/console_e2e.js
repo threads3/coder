@@ -470,6 +470,33 @@ async function main() {
       }
     }
 
+    // At this width the default splitter leaves only a narrow home pane. The
+    // advanced intake popover must shrink inside the composer instead of
+    // clipping its labels beyond the pane boundary.
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 768, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.evaluate(`(() => {
+      document.querySelector('.home-advanced').open = true;
+    })()`);
+    await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+    const narrowOptionsLayout = await cdp.evaluate(`(() => {
+      const composer = document.querySelector('.home-composer').getBoundingClientRect();
+      const grid = document.querySelector('.home-advanced-grid').getBoundingClientRect();
+      const labels = [...document.querySelectorAll('.home-advanced-grid label')].map((node) => node.getBoundingClientRect());
+      return {
+        width: grid.width,
+        insideComposer: grid.left >= composer.left + 1 && grid.right <= composer.right - 1,
+        labelsVisible: labels.length === 3 && labels.every((rect) => rect.left >= grid.left + 1 && rect.right <= grid.right - 1),
+      };
+    })()`);
+    assert.ok(narrowOptionsLayout.width < 300, 'narrow home composer shrinks the options popover');
+    assert.equal(narrowOptionsLayout.insideComposer, true, 'narrow options popover remains inside the composer');
+    assert.equal(narrowOptionsLayout.labelsVisible, true, 'narrow options labels remain visible');
+    await cdp.evaluate(`(() => {
+      document.querySelector('.home-advanced').open = false;
+    })()`);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+    await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+
     const quickIntakeContracts = await cdp.evaluate(`(() => {
       const local = new FormData();
       local.set('prompt', 'test');

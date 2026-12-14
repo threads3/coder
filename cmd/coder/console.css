@@ -468,6 +468,7 @@ td button { margin: 0 3px 3px 0; }
   line-height: 1.55;
 }
 .home-composer {
+  container-type: inline-size;
   width: 100%;
   display: grid;
   gap: 8px;
@@ -535,10 +536,15 @@ td button { margin: 0 3px 3px 0; }
 .home-advanced summary:hover { background: var(--panel-muted); color: var(--text-strong); }
 .home-advanced-grid {
   position: absolute;
-  right: 0;
+  /* The Options summary sits one send-button width plus one flex gap before
+     the composer's content edge. Align the popover to that content edge, then
+     cap it by the composer's own inline size so narrow split panes shrink the
+     form instead of clipping the labels outside the card. */
+  right: -42px;
   bottom: calc(100% + 8px);
   z-index: 15;
   width: 300px;
+  width: min(300px, calc(100cqw - 30px));
   display: grid;
   gap: 9px;
   padding: 11px;
