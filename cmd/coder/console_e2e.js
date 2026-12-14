@@ -781,6 +781,41 @@ async function main() {
     }, 'admitted input keeps exact run identity available without turning chat copy into an operations log');
     assert.ok(operatorLifecyclePresentation.timestamp.length > 0, 'operator lifecycle row renders timestamp metadata');
 
+    const terminalLifecyclePresentation = await cdp.evaluate(`(() => {
+      const previousDetail = state.selectedDetail;
+      const previousRuns = state.runs;
+      try {
+        state.selectedDetail = {
+          task_id: 'terminal-lifecycle-fixture',
+          operator_messages: [{
+            id: 'operator-message-terminal-fixture',
+            operator_prompt: 'do not falsely tell me to resend this',
+            state: 'admitted',
+            run_id: 'run-terminal-fixture',
+            created_at: '2026-12-14T12:00:00Z',
+          }],
+        };
+        state.runs = new Map([['terminal-lifecycle-fixture', { items: [{ id: 'run-terminal-fixture', status: 'failed' }] }]]);
+        const box = document.createElement('div');
+        // The exact input key is intentionally absent here. In a long thread the
+        // receipt can be outside the bounded tail even though execution already
+        // recorded it, so absence from this projection is unknown rather than
+        // proof that resending is safe.
+        appendQueuedOperatorMessages(box, new Set());
+        return {
+          lifecycle: box.querySelector('.transcript-lifecycle')?.textContent || '',
+          advisesResend: box.textContent.includes('Send the instruction again'),
+          claimsWillNotExecute: box.textContent.includes('will not execute'),
+        };
+      } finally {
+        state.selectedDetail = previousDetail;
+        state.runs = previousRuns;
+      }
+    })()`);
+    assert.equal(terminalLifecyclePresentation.lifecycle, 'Run ended as failed; this input may or may not have started. Inspect run history before resending.');
+    assert.equal(terminalLifecyclePresentation.advisesResend, false, 'terminal admitted input must not use absence from the bounded transcript projection as resend advice');
+    assert.equal(terminalLifecyclePresentation.claimsWillNotExecute, false, 'terminal admitted input must not claim non-execution without positive receipt evidence');
+
     const toolRender = await cdp.evaluate(`(() => {
       const host = document.createElement('div');
       document.body.appendChild(host);

@@ -1585,10 +1585,13 @@ function appendQueuedOperatorMessages(box, inputKeys) {
         continue;
       }
       if (run && (run.status === 'cancelled' || run.status === 'failed')) {
-        // Cancellation is especially important before worker startup: the run
-        // row can be terminal without ever recording this input. Do not keep
-        // promising a future transcript for a run that can no longer execute.
-        status = 'Run ended as ' + run.status + ' before recording this input; it will not execute there. Send the instruction again if it is still needed.';
+        // A terminal run can be cancelled before worker startup without ever
+        // recording this input, but it can also fail after the receipt and
+        // substantial work have already been written. Absence from the bounded
+        // console tail is not negative evidence in a long thread, so the safe
+        // product answer is uncertainty plus inspection, never automatic
+        // resend advice.
+        status = 'Run ended as ' + run.status + '; this input may or may not have started. Inspect run history before resending.';
       } else if (run && run.status === 'running') {
         status = 'Execution started; waiting for the input transcript.';
       }
