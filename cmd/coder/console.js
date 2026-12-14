@@ -583,7 +583,10 @@ function renderTasks(warnings) {
   const filter = state.taskFilter.trim().toLowerCase();
   const visibleTasks = !filter ? state.tasks : state.tasks.filter((task) => {
     const thread = state.statuses.get(task.task_id) || {};
-    return [task.task_id, taskLabel(task), task.model, task.approval_mode, thread.status, task.remote ? 'remote' : 'local']
+    // A readable opening title can replace the repository-derived fallback in
+    // the visible label, but it must not narrow the search index: operators
+    // still expect a session to appear when they type its repository name.
+    return [task.task_id, taskLabel(task), task.repository, task.model, task.approval_mode, thread.status, task.remote ? 'remote' : 'local']
       .filter(Boolean)
       .join(' ')
       .toLowerCase()

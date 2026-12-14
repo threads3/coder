@@ -582,6 +582,24 @@ async function main() {
     assert.equal(await cdp.evaluate(`document.querySelector('#detailTitle')?.textContent || ''`), 'Initial goal');
     log('task detail, readable session title, and opening prompt visible');
 
+    const repositoryFilter = await cdp.evaluate(`(() => {
+      const input = document.querySelector('#taskFilter');
+      input.value = ${JSON.stringify(path.basename(fixtureRepo))};
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const repositoryMatch = [...document.querySelectorAll('.task-row .task-row-title')].map((node) => node.textContent);
+      input.value = 'definitely-not-a-session-match';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const unmatchedCount = document.querySelectorAll('.task-row').length;
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return { repositoryMatch, unmatchedCount, restoredCount: document.querySelectorAll('.task-row').length };
+    })()`);
+    assert.deepEqual(repositoryFilter, {
+      repositoryMatch: ['Initial goal'],
+      unmatchedCount: 0,
+      restoredCount: 1,
+    }, 'session filter must still search repository when the visible title comes from the opening prompt');
+
     const chatRunStrip = await cdp.evaluate(`(() => {
       renderChatRunStatus({ items: [{ id: 'run-chat-fixture', status: 'running' }] });
       const result = {
