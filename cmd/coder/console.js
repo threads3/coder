@@ -4363,12 +4363,14 @@ function updateRevisionControls() {
   const permissionAvailable = permissionSupported && detail.approval_mode_control === true;
   permissionControl.classList.toggle('hidden', !permissionSupported);
   permission.disabled = !permissionAvailable || state.changingApprovalMode;
+  permissionControl.classList.toggle('disabled', permission.disabled);
   permission.title = permissionAvailable
     ? 'Permission applies when the next agent operation is constructed; tools already executing are not retroactively changed.'
     : (detail.approval_mode_control_reason || 'Permission control is unavailable for this task.');
   const pendingPermission = state.pendingApprovalMode && state.pendingApprovalMode.taskID === detail.task_id ? state.pendingApprovalMode.mode : '';
   const displayedPermission = pendingPermission || detail.approval_mode;
   if (displayedPermission && displayedPermission !== permission.value) permission.value = displayedPermission;
+  $('approvalModeValue').textContent = permission.value || detail.approval_mode || '';
   const editing = state.editingOperatorMessage;
   const editingRow = editing ? editingOperatorMessageRow() : null;
   const editingBaseCurrent = !!(editing && editingRow && String(editingRow.operator_prompt || '') === editing.baseOperatorPrompt);
