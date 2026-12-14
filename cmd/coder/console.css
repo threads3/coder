@@ -920,6 +920,26 @@ td button { margin: 0 3px 3px 0; }
   cursor: pointer;
 }
 .publication-feedback-long[open] summary { margin-bottom: 5px; color: var(--accent); }
+.publication-comment-section textarea {
+  width: 100%;
+  min-height: 108px;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.publication-comment-footer {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 8px 0 9px;
+}
+.publication-comment-check { flex: 1 1 auto; }
+#publicationCommentCount {
+  flex: 0 0 auto;
+  padding-top: 1px;
+  font-family: var(--mono);
+}
 .inline-error {
   margin: 6px 0;
   padding: 7px 8px;

@@ -294,6 +294,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("GET /coder/v1/tasks/{id}/publication", operatorAuth(token, http.HandlerFunc(c.publication)))
 	mux.Handle("POST /coder/v1/tasks/{id}/publish", operatorAuth(token, http.HandlerFunc(c.publish)))
 	mux.Handle("GET /coder/v1/tasks/{id}/publication/status", operatorAuth(token, http.HandlerFunc(c.publicationStatus)))
+	mux.Handle("POST /coder/v1/tasks/{id}/publication/comment", operatorAuth(token, http.HandlerFunc(c.publicationComment)))
 	mux.Handle("POST /coder/v1/tasks/{id}/operator-messages/{message}/cancel", operatorAuth(token, http.HandlerFunc(c.cancelOperatorMessage)))
 	mux.Handle("POST /coder/v1/tasks/{id}/restore", operatorAuth(token, http.HandlerFunc(c.restore)))
 	mux.Handle("POST /coder/v1/tasks/{id}/assignment/revoke", operatorAuth(token, http.HandlerFunc(c.revokeAssignment)))
@@ -344,7 +345,7 @@ func controlStoreMutation(r *http.Request) bool {
 	if !strings.HasPrefix(path, "/coder/v1/tasks/") {
 		return false
 	}
-	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore") || strings.HasSuffix(path, "/publish") || strings.Contains(path, "/operator-messages/") || strings.Contains(path, "/assignment/") || strings.Contains(path, "/migration/")
+	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore") || strings.HasSuffix(path, "/publish") || strings.HasSuffix(path, "/publication/comment") || strings.Contains(path, "/operator-messages/") || strings.Contains(path, "/assignment/") || strings.Contains(path, "/migration/")
 }
 
 func validOperatorToken(r *http.Request, token string) bool {

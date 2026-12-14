@@ -75,6 +75,7 @@ const state = {
   reviewedEvidenceDigests: new Map(),
   publishing: false,
   refreshingPublicationStatus: false,
+  postingPublicationComment: false,
   // Review feedback selection is operator-only local UI state. It is cleared
   // on task switches like drafts and never causes an automatic model input:
   // the selected rows only seed a composer draft that the operator can edit.
@@ -722,6 +723,11 @@ async function selectTask(id) {
     state.reconcileDrafts.clear();
     state.approvalDrafts.clear();
     state.feedbackSelection.clear();
+    // The publication comment box is outward-facing operator text. Like the
+    // revision draft it must not silently follow the operator into another
+    // task, where the same words could be posted to the wrong pull request.
+    $('publicationCommentBody').value = '';
+    $('publicationCommentReviewed').checked = false;
     // Transcripts can contain full tool input/output. They are cached only
     // for the selected task; switching tasks drops that copy rather than
     // accumulating sensitive workspace data for every task visited in this
@@ -2068,6 +2074,7 @@ function renderPublication(detail) {
   renderChatDeliveryNudge(detail);
   renderPublicationSummary(detail);
   updatePublishControls();
+  updatePublicationCommentControls();
   renderPublicationStatus(detail);
 }
 
@@ -2414,7 +2421,77 @@ async function publishSelectedTask() {
   }
 }
 
-async function refreshSelectedPublicationStatus() {
+function publicationCommentByteLength(text) {
+  return new TextEncoder().encode(text).length;
+}
+
+function updatePublicationCommentControls() {
+  const detail = state.selectedDetail || {};
+  const publicationEntry = detail.task_id ? (state.publications.get(detail.task_id) || {}) : {};
+  const publication = publicationEntry.data || {};
+  const published = !!(publication.published_url || detail.published_url);
+  const bodyInput = $('publicationCommentBody');
+  const reviewed = $('publicationCommentReviewed');
+  const button = $('postPublicationCommentButton');
+  const hint = $('publicationCommentHint');
+  const count = $('publicationCommentCount');
+  if (!bodyInput || !reviewed || !button || !hint || !count) return;
+  const bytes = publicationCommentByteLength(bodyInput.value);
+  count.textContent = bytes + ' / 60000 bytes';
+  const empty = bodyInput.value.trim() === '';
+  const tooLong = bytes > 60000;
+  bodyInput.disabled = !published || state.postingPublicationComment;
+  reviewed.disabled = !published || state.postingPublicationComment;
+  button.disabled = !published || empty || tooLong || !reviewed.checked || state.postingPublicationComment;
+  button.textContent = state.postingPublicationComment ? 'Posting…' : 'Post comment';
+  if (!detail.task_id) hint.textContent = '';
+  else if (!published) hint.textContent = 'Publish the pull request before writing back to reviewers.';
+  else if (state.postingPublicationComment) hint.textContent = 'Posting the exact reviewed comment to GitHub…';
+  else if (tooLong) hint.textContent = 'Comment exceeds GitHub\'s bounded 60000-byte product limit.';
+  else if (empty) hint.textContent = 'Write the exact human-authored comment first.';
+  else if (!reviewed.checked) hint.textContent = 'Confirm that you reviewed the exact visible text before posting.';
+  else hint.textContent = 'This exact text will be posted as one explicit write; coder does not silently retry outcome-unknown writes.';
+}
+
+async function postPublicationComment() {
+  const detail = state.selectedDetail;
+  if (!detail || state.postingPublicationComment) return;
+  const bodyInput = $('publicationCommentBody');
+  const reviewed = $('publicationCommentReviewed');
+  const body = bodyInput.value;
+  if (!reviewed.checked || body.trim() === '') {
+    updatePublicationCommentControls();
+    return;
+  }
+  state.postingPublicationComment = true;
+  updatePublicationCommentControls();
+  try {
+    const out = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/publication/comment', {
+      method: 'POST',
+      body: { confirm: true, body },
+    });
+    state.publicationStatuses.delete(detail.task_id);
+    // A task switch is a navigation boundary: the shared textarea may already
+    // contain a new unsent operator comment for another pull request. Only the
+    // still-selected task may have its acknowledged form cleared or refreshed.
+    if (state.selected === detail.task_id && state.selectedDetail && state.selectedDetail.task_id === detail.task_id) {
+      bodyInput.value = '';
+      reviewed.checked = false;
+      // The acknowledged write is the operator's current context, so one direct
+      // read-only refresh is part of that same action. It is not a background
+      // poll and does not feed comment text anywhere except the visible UI.
+      await refreshSelectedPublicationStatus({ silent: true });
+    }
+    setMessage(out.notice || 'pull request comment posted', false);
+  } catch (err) {
+    setMessage(err.message);
+  } finally {
+    state.postingPublicationComment = false;
+    updatePublicationCommentControls();
+  }
+}
+
+async function refreshSelectedPublicationStatus(options = {}) {
   const detail = state.selectedDetail;
   if (!detail || !detail.published_url || state.refreshingPublicationStatus) return;
   state.refreshingPublicationStatus = true;
@@ -2422,7 +2499,7 @@ async function refreshSelectedPublicationStatus() {
   try {
     const status = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/publication/status');
     state.publicationStatuses.set(detail.task_id, { data: status, error: '' });
-    setMessage('pull request status refreshed', false);
+    if (!options.silent) setMessage('pull request status refreshed', false);
   } catch (err) {
     state.publicationStatuses.set(detail.task_id, { data: null, error: err.message });
   } finally {
@@ -4315,7 +4392,10 @@ function install() {
   $('reviewPatchButton').addEventListener('click', () => reviewArtifactForPublish('patch.diff'));
   $('reviewEvidenceButton').addEventListener('click', () => reviewArtifactForPublish('evidence.json'));
   $('publishButton').addEventListener('click', publishSelectedTask);
-  $('refreshPublicationStatusButton').addEventListener('click', refreshSelectedPublicationStatus);
+  $('refreshPublicationStatusButton').addEventListener('click', () => refreshSelectedPublicationStatus());
+  $('publicationCommentBody').addEventListener('input', updatePublicationCommentControls);
+  $('publicationCommentReviewed').addEventListener('change', updatePublicationCommentControls);
+  $('postPublicationCommentButton').addEventListener('click', postPublicationComment);
   $('draftFeedbackButton').addEventListener('click', draftSelectedFeedback);
   $('publicationStatusView').addEventListener('change', (event) => {
     const input = event.target;

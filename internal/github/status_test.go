@@ -3,9 +3,11 @@ package github
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -29,6 +31,70 @@ func TestParsePullRequestURL(t *testing.T) {
 		if _, err := ParsePullRequestURL(raw); err == nil {
 			t.Errorf("accepted invalid pull request URL %q", raw)
 		}
+	}
+}
+
+func TestCreateIssueCommentPostsExactBody(t *testing.T) {
+	var sawAuth, sawBody string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/repos/threads3/coder/issues/12/comments" {
+			http.Error(w, "wrong comment endpoint", http.StatusNotFound)
+			return
+		}
+		sawAuth = r.Header.Get("Authorization")
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
+		var input map[string]string
+		if err := json.Unmarshal(raw, &input); err != nil {
+			t.Errorf("decode request body: %v", err)
+		}
+		sawBody = input["body"]
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": 987, "body": input["body"], "html_url": "https://github.com/threads3/coder/pull/12#issuecomment-987",
+			"created_at": time.Date(2026, 1, 6, 0, 0, 0, 0, time.UTC), "user": map[string]string{"login": "operator"},
+		})
+	}))
+	defer server.Close()
+	body := "Reviewer-facing note\n\n- exact markdown survives"
+	comment, err := (Client{BaseURL: server.URL, Token: "offline-test-token"}).CreateIssueComment(t.Context(), Reference{Owner: "threads3", Repo: "coder", Number: 12}, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sawAuth != "Bearer offline-test-token" || sawBody != body {
+		t.Fatalf("comment request lost auth or exact body auth=%q body=%q", sawAuth, sawBody)
+	}
+	if comment.ID != 987 || comment.HTMLURL != "https://github.com/threads3/coder/pull/12#issuecomment-987" || comment.Author != "operator" {
+		t.Fatalf("unexpected comment response %+v", comment)
+	}
+}
+
+func TestCreateIssueCommentRejectsEmptyBeforeRequest(t *testing.T) {
+	var called atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called.Store(true)
+	}))
+	defer server.Close()
+	if _, err := (Client{BaseURL: server.URL}).CreateIssueComment(t.Context(), Reference{Owner: "threads3", Repo: "coder", Number: 12}, " \n\t"); err == nil {
+		t.Fatal("accepted empty issue comment body")
+	}
+	if called.Load() {
+		t.Fatal("empty issue comment reached the HTTP transport")
+	}
+}
+
+func TestCreateIssueCommentRejectsIncompleteResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 0, "html_url": ""})
+	}))
+	defer server.Close()
+	if _, err := (Client{BaseURL: server.URL}).CreateIssueComment(t.Context(), Reference{Owner: "threads3", Repo: "coder", Number: 12}, "body"); err == nil {
+		t.Fatal("accepted incomplete GitHub comment response")
 	}
 }
 
