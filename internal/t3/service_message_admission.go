@@ -283,7 +283,7 @@ func (s *Service) admitOperatorMessage(ctx context.Context, row ServiceOperatorM
 	} else if err != nil || !ready {
 		return err
 	}
-	if err := s.store.messages.ClaimOperatorMessage(ctx, row.ID, s.workerID, serviceOperatorMessageClaimLease); err != nil {
+	if err := s.store.messages.ClaimOperatorMessage(ctx, row, s.workerID, serviceOperatorMessageClaimLease); err != nil {
 		return err
 	}
 	runID, enqueueErr := s.EnqueuePromptWithKey(ctx, row.Task, row.Thread, row.Prompt, "operator-message/"+row.ID)

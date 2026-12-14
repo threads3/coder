@@ -60,10 +60,10 @@ func TestServiceOperatorMessageStoreOrderingAndClaims(t *testing.T) {
 		t.Fatalf("first message reported a predecessor: %v %v", earlier, err)
 	}
 
-	if err := messages.ClaimOperatorMessage(ctx, first.ID, "worker-a", time.Second); err != nil {
+	if err := messages.ClaimOperatorMessage(ctx, first, "worker-a", time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if err := messages.ClaimOperatorMessage(ctx, first.ID, "worker-b", time.Second); !errors.Is(err, ErrServiceOperatorMessageConflict) {
+	if err := messages.ClaimOperatorMessage(ctx, first, "worker-b", time.Second); !errors.Is(err, ErrServiceOperatorMessageConflict) {
 		t.Fatalf("conflicting claim err=%v", err)
 	}
 	if err := messages.MarkOperatorMessageAdmitted(ctx, first.ID, "worker-a", "run-a"); err != nil {
@@ -74,11 +74,11 @@ func TestServiceOperatorMessageStoreOrderingAndClaims(t *testing.T) {
 		t.Fatalf("admitted first message still blocks second: %v %v", earlier, err)
 	}
 
-	if err := messages.ClaimOperatorMessage(ctx, second.ID, "worker-a", time.Millisecond); err != nil {
+	if err := messages.ClaimOperatorMessage(ctx, second, "worker-a", time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(3 * time.Millisecond)
-	if err := messages.ClaimOperatorMessage(ctx, second.ID, "worker-b", time.Second); err != nil {
+	if err := messages.ClaimOperatorMessage(ctx, second, "worker-b", time.Second); err != nil {
 		t.Fatalf("expired claim was not recoverable: %v", err)
 	}
 	if err := messages.FailOperatorMessageClaim(ctx, second.ID, "worker-b", "denied"); err != nil {
@@ -195,7 +195,7 @@ func TestServiceOperatorMessageCancelOrderingAndClaimRace(t *testing.T) {
 	// Once an admission claim wins, cancellation must lose atomically. The
 	// input may already be inside queue publication, so pretending it was
 	// recalled would be a correctness bug rather than a UX improvement.
-	if err := messages.ClaimOperatorMessage(ctx, second.ID, "worker-a", time.Second); err != nil {
+	if err := messages.ClaimOperatorMessage(ctx, second, "worker-a", time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if err := messages.CancelQueuedOperatorMessage(ctx, "task-cancel", second.ID); !errors.Is(err, ErrServiceOperatorMessageConflict) {
@@ -245,12 +245,19 @@ func TestServiceOperatorMessageEditOrderingAndClaimRace(t *testing.T) {
 		t.Fatalf("stale edit changed durable row %+v err=%v", unchanged, err)
 	}
 
-	// Once an admission claim wins, editing must lose atomically for the same
-	// reason cancellation does: queue publication may already contain the old
-	// bytes under this row's stable input key.
-	if err := messages.ClaimOperatorMessage(ctx, message.ID, "worker-a", time.Second); err != nil {
+	// The scan/claim race must be ordered in the opposite direction as well: if
+	// the edit commits after a controller scanned the row, the scanned copy must
+	// not be allowed to publish stale bytes under this row's stable input key.
+	// The claim therefore carries exact content compare-and-swap semantics.
+	if err := messages.ClaimOperatorMessage(ctx, message, "worker-a", time.Second); !errors.Is(err, ErrServiceOperatorMessageConflict) {
+		t.Fatalf("stale scanned message claim err=%v", err)
+	}
+	if err := messages.ClaimOperatorMessage(ctx, edited, "worker-a", time.Second); err != nil {
 		t.Fatal(err)
 	}
+	// Once the exact-content admission claim wins, editing must lose atomically
+	// for the same reason cancellation does: queue publication may already
+	// contain these bytes under the row's stable input key.
 	if err := messages.UpdateQueuedOperatorMessage(ctx, "task-edit", message.ID, "wrapped after", "after", "wrapped too late", "too late"); !errors.Is(err, ErrServiceOperatorMessageConflict) {
 		t.Fatalf("claimed message edit err=%v", err)
 	}
@@ -298,7 +305,7 @@ func TestServiceCancelOperatorMessageIdempotentAndStateAware(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.messages.ClaimOperatorMessage(ctx, claimed.ID, "worker-a", time.Second); err != nil {
+	if err := store.messages.ClaimOperatorMessage(ctx, claimed, "worker-a", time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.CancelOperatorMessage(ctx, "task-cancel-service", claimed.ID); !errors.Is(err, ErrServiceOperatorMessageNotCancelable) {
@@ -309,7 +316,7 @@ func TestServiceCancelOperatorMessageIdempotentAndStateAware(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.messages.ClaimOperatorMessage(ctx, retried.ID, "worker-a", time.Second); err != nil {
+	if err := store.messages.ClaimOperatorMessage(ctx, retried, "worker-a", time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.messages.ReleaseOperatorMessageClaim(ctx, retried.ID, "worker-a", "publication outcome unknown", 0); err != nil {
@@ -386,7 +393,7 @@ func TestServiceEditOperatorMessageStateAware(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.messages.ClaimOperatorMessage(ctx, claimed.ID, "worker-a", time.Second); err != nil {
+	if err := store.messages.ClaimOperatorMessage(ctx, claimed, "worker-a", time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.EditOperatorMessage(ctx, "task-edit-service", claimed.ID, "claimed", "changed"); !errors.Is(err, ErrServiceOperatorMessageNotEditable) {
@@ -397,7 +404,7 @@ func TestServiceEditOperatorMessageStateAware(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.messages.ClaimOperatorMessage(ctx, retried.ID, "worker-a", time.Second); err != nil {
+	if err := store.messages.ClaimOperatorMessage(ctx, retried, "worker-a", time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.messages.ReleaseOperatorMessageClaim(ctx, retried.ID, "worker-a", "publication outcome unknown", 0); err != nil {

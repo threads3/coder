@@ -345,7 +345,7 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if !seenAdmittable {
 				t.Fatalf("first network operator message not admittable: %+v", admittable)
 			}
-			if err := store.messages.ClaimOperatorMessage(ctx, firstMessage.ID, "worker-network-smoke", time.Second); err != nil {
+			if err := store.messages.ClaimOperatorMessage(ctx, firstMessage, "worker-network-smoke", time.Second); err != nil {
 				t.Fatal(err)
 			}
 			if err := store.messages.MarkOperatorMessageAdmitted(ctx, firstMessage.ID, "worker-network-smoke", task.ID); err != nil {
@@ -384,7 +384,7 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := store.messages.ClaimOperatorMessage(ctx, thirdMessage.ID, "worker-network-smoke", time.Second); err != nil {
+			if err := store.messages.ClaimOperatorMessage(ctx, thirdMessage, "worker-network-smoke", time.Second); err != nil {
 				t.Fatal(err)
 			}
 			if err := store.messages.ReleaseOperatorMessageClaim(ctx, thirdMessage.ID, "worker-network-smoke", "publication outcome unknown", 0); err != nil {
@@ -402,7 +402,7 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			// row to a terminal admitted state after the cancellation assertion
 			// so repeated local smoke runs cannot accumulate an artificial
 			// admission backlog and starve the bounded admissibility query.
-			if err := store.messages.ClaimOperatorMessage(ctx, thirdMessage.ID, "worker-network-smoke", time.Second); err != nil {
+			if err := store.messages.ClaimOperatorMessage(ctx, thirdMessage, "worker-network-smoke", time.Second); err != nil {
 				t.Fatal(err)
 			}
 			if err := store.messages.MarkOperatorMessageAdmitted(ctx, thirdMessage.ID, "worker-network-smoke", task.ID); err != nil {

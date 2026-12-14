@@ -558,11 +558,22 @@ func (s *ServiceOperatorMessageStore) HasEarlierPendingOperatorMessage(ctx conte
 	return true, nil
 }
 
-// ClaimOperatorMessage atomically leases one row for admission. Expired
-// admitting rows are claimable because process crash after queue publication
-// is exactly the case the stable agent input key handles during redelivery.
-func (s *ServiceOperatorMessageStore) ClaimOperatorMessage(ctx context.Context, id, owner string, lease time.Duration) error {
-	if err := validateServiceMigrationKey("message id", id); err != nil {
+// ClaimOperatorMessage atomically leases one row for admission only when its
+// durable prompt bytes still exactly match the controller's scanned copy.
+// Comparing content inside the same compare-and-swap is essential: an edit can
+// otherwise win after the scan and before the claim, causing publication of
+// stale bytes under the same stable input key while the console displays the
+// edited row. Expired admitting rows are claimable because process crash after
+// queue publication is exactly the case the stable agent input key handles
+// during redelivery.
+func (s *ServiceOperatorMessageStore) ClaimOperatorMessage(ctx context.Context, message ServiceOperatorMessage, owner string, lease time.Duration) error {
+	if err := validateServiceMigrationKey("message id", message.ID); err != nil {
+		return err
+	}
+	if err := validateServiceOperatorMessageText("prompt", message.Prompt, serviceOperatorMessageMaxPromptBytes, true); err != nil {
+		return err
+	}
+	if err := validateServiceOperatorMessageText("operator prompt", message.OperatorPrompt, serviceOperatorMessageMaxPromptBytes, true); err != nil {
 		return err
 	}
 	if err := validateServiceMigrationKey("claim owner", owner); err != nil {
@@ -576,8 +587,8 @@ func (s *ServiceOperatorMessageStore) ClaimOperatorMessage(ctx context.Context, 
 		return err
 	}
 	until := now.Add(lease).UnixMilli()
-	res, err := s.store.db.ExecContext(ctx, s.store.query(`UPDATE coder_service_operator_messages SET message_state=?,claim_owner=?,claim_until_ms=?,attempt_count=attempt_count+1,updated_ms=`+s.store.nowSQL()+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("message_id")+` AND (message_state=? OR (message_state=? AND claim_until_ms<?))`),
-		append([]any{ServiceOperatorMessageAdmitting, owner, until}, append(s.store.eqArgs(s.store.scope, id), ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, now.UnixMilli())...)...)
+	res, err := s.store.db.ExecContext(ctx, s.store.query(`UPDATE coder_service_operator_messages SET message_state=?,claim_owner=?,claim_until_ms=?,attempt_count=attempt_count+1,updated_ms=`+s.store.nowSQL()+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("message_id")+` AND `+s.store.eq("prompt")+` AND `+s.store.eq("operator_prompt")+` AND (message_state=? OR (message_state=? AND claim_until_ms<?))`),
+		append([]any{ServiceOperatorMessageAdmitting, owner, until}, append(s.store.eqArgs(s.store.scope, message.ID, message.Prompt, message.OperatorPrompt), ServiceOperatorMessageQueued, ServiceOperatorMessageAdmitting, now.UnixMilli())...)...)
 	if err != nil {
 		return fmt.Errorf("claim service operator message: %w", err)
 	}
