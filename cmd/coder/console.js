@@ -3142,6 +3142,85 @@ function renderRawArtifact(view, text) {
   view.appendChild(pre);
 }
 
+function decodeGitQuotedPath(value) {
+  if (value.length < 2 || !value.startsWith('"') || !value.endsWith('"')) return value;
+  const bytes = [];
+  const simple = { a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11 };
+  const appendText = (text) => {
+    for (const byte of new TextEncoder().encode(text)) bytes.push(byte);
+  };
+  for (let index = 1; index < value.length - 1; index++) {
+    const char = value[index];
+    if (char !== '\\') {
+      appendText(char);
+      continue;
+    }
+    index++;
+    if (index >= value.length - 1) {
+      appendText('\\');
+      break;
+    }
+    const escaped = value[index];
+    if (escaped >= '0' && escaped <= '7') {
+      let digits = escaped;
+      while (digits.length < 3 && index + 1 < value.length - 1 && value[index + 1] >= '0' && value[index + 1] <= '7') {
+        index++;
+        digits += value[index];
+      }
+      bytes.push(parseInt(digits, 8));
+    } else if (escaped === '\\' || escaped === '"') {
+      bytes.push(escaped.charCodeAt(0));
+    } else if (Object.prototype.hasOwnProperty.call(simple, escaped)) {
+      bytes.push(simple[escaped]);
+    } else {
+      appendText(escaped);
+    }
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+function stripGitDiffPathPrefix(path) {
+  if (path.startsWith('a/') || path.startsWith('b/')) return path.slice(2);
+  return path;
+}
+
+function parseQuotedGitDiffHeaderPaths(line) {
+  const match = line.match(/^diff --git "((?:\\.|[^"\\])*)" "((?:\\.|[^"\\])*)"$/);
+  if (!match) return null;
+  return {
+    oldPath: stripGitDiffPathPrefix(decodeGitQuotedPath('"' + match[1] + '"')),
+    newPath: stripGitDiffPathPrefix(decodeGitQuotedPath('"' + match[2] + '"')),
+  };
+}
+
+function parseSameGitDiffHeaderPaths(line) {
+  const prefix = 'diff --git ';
+  if (!line.startsWith(prefix)) return null;
+  const rest = line.slice(prefix.length);
+  // For the common same-path form a/P b/P the total length determines the
+  // otherwise ambiguous split even when P itself contains the literal text
+  // " b/". Distinct-path renames cannot be solved by this heuristic; their
+  // rename/from or ---/+++ metadata supplies the authoritative paths instead.
+  if ((rest.length - 5) % 2 !== 0) return null;
+  const pathLength = (rest.length - 5) / 2;
+  const separator = 2 + pathLength;
+  if (rest[separator] !== ' ' || rest.slice(separator + 1, separator + 3) !== 'b/') return null;
+  const oldPath = rest.slice(2, separator);
+  const newPath = rest.slice(separator + 3);
+  return oldPath === newPath ? { oldPath, newPath } : null;
+}
+
+function patchMetadataPath(line, marker) {
+  if (!line.startsWith(marker + ' ')) return '';
+  let value = line.slice(marker.length + 1);
+  // Git appends a trailing tab to unquoted path headers containing spaces.
+  // Literal trailing tabs in filenames are C-quoted instead, so this strip is
+  // not ambiguous for the unquoted paths this convenience parser can represent.
+  while (value.endsWith('\t')) value = value.slice(0, -1);
+  if (value === '/dev/null') return '';
+  return stripGitDiffPathPrefix(decodeGitQuotedPath(value));
+}
+
 function parsePatchArtifactFiles(text) {
   const files = [];
   let current = null;
@@ -3149,15 +3228,24 @@ function parsePatchArtifactFiles(text) {
     if (line.startsWith('diff --git ')) {
       let oldPath = '';
       let newPath = '';
-      // Git quotes unusual paths in a C-like form, so this parser intentionally
-      // handles only the common unquoted spelling. Quoted headers still render
-      // completely in the diff body; only the convenience file label falls back
-      // to the exact header.
-      const marker = 'diff --git a/';
-      const split = line.lastIndexOf(' b/');
-      if (line.startsWith(marker) && split >= marker.length) {
-        oldPath = line.slice(marker.length, split);
-        newPath = line.slice(split + 3);
+      // Git quotes unusual paths in a C-like form. Decode the two quoted path
+      // atoms when present; unquoted same-path headers use a length-based split
+      // because paths may themselves contain the literal separator " b/".
+      const quotedPaths = parseQuotedGitDiffHeaderPaths(line);
+      const samePaths = quotedPaths ? null : parseSameGitDiffHeaderPaths(line);
+      if (quotedPaths) {
+        oldPath = quotedPaths.oldPath;
+        newPath = quotedPaths.newPath;
+      } else if (samePaths) {
+        oldPath = samePaths.oldPath;
+        newPath = samePaths.newPath;
+      } else {
+        const marker = 'diff --git a/';
+        const split = line.lastIndexOf(' b/');
+        if (line.startsWith(marker) && split >= marker.length) {
+          oldPath = line.slice(marker.length, split);
+          newPath = line.slice(split + 3);
+        }
       }
       current = {
         header: line,
@@ -3181,6 +3269,19 @@ function parsePatchArtifactFiles(text) {
       continue;
     }
     current.lines.push(line);
+    // The `diff --git` header is ambiguous for unquoted paths containing the
+    // literal separator ` b/`. The per-file ---/+++ metadata is authoritative
+    // for ordinary content diffs and is unambiguous up to the end of the line;
+    // use it before hunk lines begin so a removed source line such as `-- x`
+    // cannot be mistaken for a file header.
+    if (!current.inHunk && line.startsWith('--- ')) {
+      const path = patchMetadataPath(line, '---');
+      if (path) current.oldPath = path;
+    }
+    if (!current.inHunk && line.startsWith('+++ ')) {
+      const path = patchMetadataPath(line, '+++');
+      if (path) current.newPath = path;
+    }
     if (line.startsWith('new file mode')) current.status = 'added';
     else if (line.startsWith('deleted file mode')) current.status = 'deleted';
     else if (line.startsWith('rename from ')) {
@@ -3197,6 +3298,9 @@ function parsePatchArtifactFiles(text) {
     // before the first hunk and therefore must not be confused with content.
     if (current.inHunk && line.startsWith('+')) current.additions++;
     if (current.inHunk && line.startsWith('-')) current.deletions++;
+  }
+  for (const file of files) {
+    file.path = file.newPath || file.oldPath || file.path;
   }
   return files;
 }

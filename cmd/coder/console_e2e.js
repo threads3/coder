@@ -1069,6 +1069,33 @@ async function main() {
       'new mode 100755',
       '',
     ].join('\n');
+    const spaceCollisionPatch = [
+      'diff --git a/Plan b/config.json b/Plan b/config.json',
+      'index 1..2 100644',
+      '--- a/Plan b/config.json\t',
+      '+++ b/Plan b/config.json\t',
+      '@@ -1 +1,2 @@',
+      ' x',
+      '+y',
+      'diff --git a/config.json b/config.json',
+      'index 1..2 100644',
+      '--- a/config.json',
+      '+++ b/config.json',
+      '@@ -1 +1,2 @@',
+      ' x',
+      '+y',
+      '',
+    ].join('\n');
+    const quotedPathPatch = [
+      'diff --git "a/weird\\nname.txt" "b/weird\\nname.txt"',
+      'index 1..2 100644',
+      '--- "a/weird\\nname.txt"',
+      '+++ "b/weird\\nname.txt"',
+      '@@ -1 +1 @@',
+      '-x',
+      '+xy',
+      '',
+    ].join('\n');
     const patchParserRegression = await cdp.evaluate(`(() => {
       const view = document.querySelector('#artifactView');
       renderArtifact('patch.diff', ${JSON.stringify(trickyPatch)}, false, null);
@@ -1087,11 +1114,28 @@ async function main() {
         modeVisible: view.textContent.includes('old mode 100644') && view.textContent.includes('new mode 100755'),
       };
       view.textContent = '';
-      return { tricky, duplicate };
+      renderArtifact('patch.diff', ${JSON.stringify(spaceCollisionPatch)}, false, null);
+      const spaced = {
+        files: document.querySelectorAll('.diff-file').length,
+        navFiles: document.querySelectorAll('.patch-file-nav').length,
+        firstPath: document.querySelector('#patch-file-0 .diff-file-path')?.textContent || '',
+        secondPath: document.querySelector('#patch-file-1 .diff-file-path')?.textContent || '',
+        stats: document.querySelector('.patch-total-stats')?.textContent || '',
+      };
+      view.textContent = '';
+      renderArtifact('patch.diff', ${JSON.stringify(quotedPathPatch)}, false, null);
+      const quoted = {
+        path: document.querySelector('#patch-file-0 .diff-file-path')?.textContent || '',
+        stats: document.querySelector('.patch-total-stats')?.textContent || '',
+      };
+      view.textContent = '';
+      return { tricky, duplicate, spaced, quoted };
     })()`);
     assert.deepEqual(patchParserRegression, {
       tricky: { stats: '+1 −1', addedLine: '+++i;', deletedLine: '---- horizontal markdown rule' },
       duplicate: { files: 1, navFiles: 1, stats: '+1 −1', gitHeaders: 2, modeVisible: true },
+      spaced: { files: 2, navFiles: 2, firstPath: 'Plan b/config.json', secondPath: 'config.json', stats: '+2 −0' },
+      quoted: { path: 'weird\nname.txt', stats: '+1 −1' },
     });
 
     const sampleEvidence = {
