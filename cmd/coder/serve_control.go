@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
@@ -294,6 +296,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("GET /coder/v1/tasks/{id}/publication", operatorAuth(token, http.HandlerFunc(c.publication)))
 	mux.Handle("POST /coder/v1/tasks/{id}/publish", operatorAuth(token, http.HandlerFunc(c.publish)))
 	mux.Handle("GET /coder/v1/tasks/{id}/publication/status", operatorAuth(token, http.HandlerFunc(c.publicationStatus)))
+	mux.Handle("POST /coder/v1/tasks/{id}/publication/comment", operatorAuth(token, http.HandlerFunc(c.publicationComment)))
 	mux.Handle("POST /coder/v1/tasks/{id}/operator-messages/{message}/cancel", operatorAuth(token, http.HandlerFunc(c.cancelOperatorMessage)))
 	mux.Handle("POST /coder/v1/tasks/{id}/restore", operatorAuth(token, http.HandlerFunc(c.restore)))
 	mux.Handle("POST /coder/v1/tasks/{id}/assignment/revoke", operatorAuth(token, http.HandlerFunc(c.revokeAssignment)))
@@ -344,7 +347,7 @@ func controlStoreMutation(r *http.Request) bool {
 	if !strings.HasPrefix(path, "/coder/v1/tasks/") {
 		return false
 	}
-	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore") || strings.HasSuffix(path, "/publish") || strings.Contains(path, "/operator-messages/") || strings.Contains(path, "/assignment/") || strings.Contains(path, "/migration/")
+	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/restore") || strings.HasSuffix(path, "/publish") || strings.HasSuffix(path, "/publication/comment") || strings.Contains(path, "/operator-messages/") || strings.Contains(path, "/assignment/") || strings.Contains(path, "/migration/")
 }
 
 func validOperatorToken(r *http.Request, token string) bool {
@@ -379,8 +382,21 @@ func writeServiceJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func decodeServiceJSON(w http.ResponseWriter, r *http.Request, value any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	decoder := json.NewDecoder(r.Body)
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("read JSON request: %w", err))
+		return false
+	}
+	// encoding/json intentionally replaces malformed UTF-8 inside strings with
+	// U+FFFD. That is unacceptable for exact outward text such as reviewer
+	// comments: silently posting replacement characters would make the wire
+	// payload differ from what the operator supplied. JSON is defined as Unicode
+	// text, so reject malformed input before decoding any control-plane request.
+	if !utf8.Valid(raw) {
+		writeServiceError(w, http.StatusBadRequest, errors.New("JSON request must be valid UTF-8"))
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(value); err != nil {
 		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("decode JSON request: %w", err))

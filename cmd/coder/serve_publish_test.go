@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -108,6 +109,8 @@ func TestServicePublishAndStatusConsoleAPI(t *testing.T) {
 	reviewedEvidenceSHA := reviewedEvidence.SHA256
 
 	var createPosts atomic.Int32
+	var commentPosts atomic.Int32
+	var commentBody atomic.Value
 	var pullRequestOpen atomic.Bool
 	publishedHead := func() string {
 		published, readErr := workspace.Open(context.Background(), state, item.ID)
@@ -175,7 +178,29 @@ func TestServicePublishAndStatusConsoleAPI(t *testing.T) {
 				"created_at": time.Now().UTC(), "user": map[string]string{"login": "reviewer"},
 			}})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/project/issues/33/comments":
-			_ = json.NewEncoder(rw).Encode([]map[string]any{})
+			comments := []map[string]any{}
+			if body, ok := commentBody.Load().(string); ok && body != "" {
+				comments = append(comments, map[string]any{
+					"body": body, "html_url": "https://github.com/acme/project/pull/33#issuecomment-77",
+					"created_at": time.Now().UTC(), "user": map[string]string{"login": "operator"},
+				})
+			}
+			_ = json.NewEncoder(rw).Encode(comments)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/project/issues/33/comments":
+			commentPosts.Add(1)
+			var input struct {
+				Body string `json:"body"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			commentBody.Store(input.Body)
+			rw.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(rw).Encode(map[string]any{
+				"id": 77, "body": input.Body, "html_url": "https://github.com/acme/project/pull/33#issuecomment-77",
+				"created_at": time.Now().UTC(), "user": map[string]string{"login": "operator"},
+			})
 		default:
 			http.NotFound(rw, r)
 		}
@@ -183,15 +208,20 @@ func TestServicePublishAndStatusConsoleAPI(t *testing.T) {
 	defer server.Close()
 	oldPublishClient := publishGitHubClient
 	oldStatusClient := statusGitHubClient
+	oldCommentClient := publicationCommentGitHubClient
 	publishGitHubClient = func() codergithub.Client {
 		return codergithub.Client{BaseURL: server.URL, Token: "offline-test-token"}
 	}
 	statusGitHubClient = func() codergithub.Client {
 		return codergithub.Client{BaseURL: server.URL, Token: "offline-test-token"}
 	}
+	publicationCommentGitHubClient = func() codergithub.Client {
+		return codergithub.Client{BaseURL: server.URL, Token: "offline-test-token"}
+	}
 	defer func() {
 		publishGitHubClient = oldPublishClient
 		statusGitHubClient = oldStatusClient
+		publicationCommentGitHubClient = oldCommentClient
 	}()
 
 	api := newServiceControlTestAPI(t, state)
@@ -329,5 +359,66 @@ func TestServicePublishAndStatusConsoleAPI(t *testing.T) {
 	if !status.HeadMatchesPublishedCommit || status.CheckSummary.Passed != 1 || status.CheckSummary.Pending != 1 ||
 		status.ReviewSummary.ChangesRequested != 1 || len(status.PullRequestStatus.ReviewComments) != 1 {
 		t.Fatalf("unexpected service publication status %+v", status)
+	}
+
+	commentURL := api.URL + "/coder/v1/tasks/" + url.PathEscape(item.ID) + "/publication/comment"
+	if code, body := serviceControlRequest(t, api.Client(), "POST", commentURL, "", map[string]any{"confirm": true, "body": "unauthenticated"}); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated publication comment %d: %s", code, body)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", commentURL, "control-token", map[string]any{"body": "unconfirmed"}); code != http.StatusBadRequest {
+		t.Fatalf("unconfirmed publication comment %d: %s", code, body)
+	}
+	if code, body := serviceControlRequest(t, api.Client(), "POST", commentURL, "control-token", map[string]any{"confirm": true, "body": " \n\t"}); code != http.StatusBadRequest {
+		t.Fatalf("empty publication comment %d: %s", code, body)
+	}
+	malformedJSON := []byte(`{"confirm":true,"body":"bad`)
+	malformedJSON = append(malformedJSON, 0xff)
+	malformedJSON = append(malformedJSON, '"', '}')
+	malformedReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, commentURL, bytes.NewReader(malformedJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformedReq.Header.Set("Content-Type", "application/json")
+	malformedReq.Header.Set("Authorization", "Bearer control-token")
+	malformedResp, err := api.Client().Do(malformedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformedBody, err := io.ReadAll(malformedResp.Body)
+	_ = malformedResp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if malformedResp.StatusCode != http.StatusBadRequest || !bytes.Contains(malformedBody, []byte("valid UTF-8")) {
+		t.Fatalf("malformed UTF-8 publication comment %d: %s", malformedResp.StatusCode, malformedBody)
+	}
+	if commentPosts.Load() != 0 {
+		t.Fatalf("invalid publication comments reached GitHub")
+	}
+	commentText := "Validation is green.\n\n- exact operator markdown\n- no automatic model text"
+	code, body = serviceControlRequest(t, api.Client(), "POST", commentURL, "control-token", map[string]any{"confirm": true, "body": commentText})
+	if code != http.StatusOK {
+		t.Fatalf("publication comment %d: %s", code, body)
+	}
+	var comment servicePublicationCommentResponse
+	if err := json.Unmarshal(body, &comment); err != nil {
+		t.Fatal(err)
+	}
+	if comment.CommentID != 77 || comment.HTMLURL != "https://github.com/acme/project/pull/33#issuecomment-77" || commentPosts.Load() != 1 {
+		t.Fatalf("unexpected publication comment response %+v posts=%d", comment, commentPosts.Load())
+	}
+	if got, _ := commentBody.Load().(string); got != commentText {
+		t.Fatalf("GitHub comment body %q, want exact %q", got, commentText)
+	}
+
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+url.PathEscape(item.ID)+"/publication/status", "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("publication status after comment %d: %s", code, body)
+	}
+	if err := json.Unmarshal(body, &status); err != nil {
+		t.Fatal(err)
+	}
+	if len(status.PullRequestStatus.IssueComments) != 1 || status.PullRequestStatus.IssueComments[0].Body != commentText {
+		t.Fatalf("posted comment missing from refreshed status %+v", status.PullRequestStatus.IssueComments)
 	}
 }

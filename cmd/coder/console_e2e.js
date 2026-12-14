@@ -1325,6 +1325,128 @@ async function main() {
     assert.ok(feedbackDraft.message.includes('then press Send'), 'draft insertion does not submit feedback automatically');
     log('pull request feedback selection drafts an explicit untrusted revision without auto-submitting');
 
+    const publicationCommentText = 'Reviewer update ✅\nexact operator text';
+    const publicationCommentStatus = {
+      fetched_at: '2026-12-14T05:40:00Z',
+      pull_request_status: {
+        number: 7,
+        title: 'Fix sample bug',
+        html_url: 'https://github.com/owner/repo/pull/7',
+        state: 'open',
+        head_sha: '0123456789abcdef0123456789abcdef01234567',
+        checks: [], reviews: [], review_comments: [],
+        issue_comments: [
+          { author: 'operator', body: publicationCommentText, html_url: 'https://github.com/owner/repo/pull/7#issuecomment-77', created_at: '2026-12-14T05:39:00Z' },
+        ],
+      },
+    };
+    const publicationCommentResult = await cdp.evaluate(`(async () => {
+      const detail = state.selectedDetail;
+      const exactBody = ${JSON.stringify(publicationCommentText)};
+      const statusFixture = ${JSON.stringify(publicationCommentStatus)};
+      const saved = {
+        published: detail.published_url,
+        statuses: state.publicationStatuses.get(detail.task_id),
+        hadStatus: state.publicationStatuses.has(detail.task_id),
+      };
+      const originalFetch = window.fetch;
+      const calls = [];
+      try {
+        delete detail.published_url;
+        renderPublication(detail);
+        const unpublished = {
+          disabled: document.querySelector('#postPublicationCommentButton').disabled,
+          hint: document.querySelector('#publicationCommentHint').textContent,
+        };
+        detail.published_url = 'https://github.com/owner/repo/pull/7';
+        renderPublication(detail);
+        const bodyInput = document.querySelector('#publicationCommentBody');
+        const reviewed = document.querySelector('#publicationCommentReviewed');
+        const button = document.querySelector('#postPublicationCommentButton');
+        bodyInput.value = exactBody;
+        bodyInput.dispatchEvent(new Event('input', { bubbles: true }));
+        const unchecked = {
+          disabled: button.disabled,
+          count: document.querySelector('#publicationCommentCount').textContent,
+          byteLength: new TextEncoder().encode(exactBody).length,
+        };
+        reviewed.checked = true;
+        reviewed.dispatchEvent(new Event('change', { bubbles: true }));
+        const checkedDisabled = button.disabled;
+        bodyInput.value = exactBody + ' edited';
+        bodyInput.dispatchEvent(new Event('input', { bubbles: true }));
+        const edited = {
+          checked: reviewed.checked,
+          disabled: button.disabled,
+        };
+        bodyInput.value = exactBody;
+        bodyInput.dispatchEvent(new Event('input', { bubbles: true }));
+        reviewed.checked = true;
+        reviewed.dispatchEvent(new Event('change', { bubbles: true }));
+        const reconfirmedDisabled = button.disabled;
+        window.fetch = async (url, options = {}) => {
+          const target = String(url);
+          if (target.endsWith('/publication/comment')) {
+            calls.push({ kind: 'comment', method: options.method || 'GET', body: options.body || '' });
+            return new Response(JSON.stringify({
+              task_id: detail.task_id,
+              html_url: 'https://github.com/owner/repo/pull/7#issuecomment-77',
+              comment_id: 77,
+              notice: 'pull request comment posted; refresh status to load it in the feedback snapshot',
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+          if (target.endsWith('/publication/status')) {
+            calls.push({ kind: 'status', method: options.method || 'GET', body: options.body || '' });
+            return new Response(JSON.stringify(statusFixture), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+          return originalFetch(url, options);
+        };
+        button.click();
+        for (let index = 0; index < 100 && state.postingPublicationComment; index++) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        return {
+          unpublished,
+          unchecked,
+          checkedDisabled,
+          edited,
+          reconfirmedDisabled,
+          postingDone: !state.postingPublicationComment,
+          calls,
+          cleared: bodyInput.value === '' && reviewed.checked === false,
+          visibleComment: document.querySelector('#publicationStatusView').textContent.includes('exact operator text'),
+          message: document.querySelector('#message')?.textContent || '',
+          postDisabled: button.disabled,
+        };
+      } finally {
+        window.fetch = originalFetch;
+        detail.published_url = saved.published;
+        if (saved.hadStatus) state.publicationStatuses.set(detail.task_id, saved.statuses);
+        else state.publicationStatuses.delete(detail.task_id);
+        document.querySelector('#publicationCommentBody').value = '';
+        document.querySelector('#publicationCommentReviewed').checked = false;
+        renderPublication(detail);
+      }
+    })()`);
+    assert.deepEqual(publicationCommentResult.unpublished.disabled, true);
+    assert.ok(publicationCommentResult.unpublished.hint.includes('Publish the pull request'));
+    assert.equal(publicationCommentResult.unchecked.disabled, true);
+    assert.equal(publicationCommentResult.unchecked.count, publicationCommentResult.unchecked.byteLength + ' / 60000 bytes');
+    assert.equal(publicationCommentResult.checkedDisabled, false);
+    assert.deepEqual(publicationCommentResult.edited, { checked: false, disabled: true }, 'editing a confirmed comment must require fresh confirmation');
+    assert.equal(publicationCommentResult.reconfirmedDisabled, false);
+    assert.equal(publicationCommentResult.postingDone, true);
+    assert.equal(publicationCommentResult.calls.length, 2);
+    assert.equal(publicationCommentResult.calls[0].kind, 'comment');
+    assert.equal(publicationCommentResult.calls[0].method, 'POST');
+    assert.deepEqual(JSON.parse(publicationCommentResult.calls[0].body), { confirm: true, body: publicationCommentText });
+    assert.equal(publicationCommentResult.calls[1].kind, 'status');
+    assert.equal(publicationCommentResult.cleared, true);
+    assert.equal(publicationCommentResult.visibleComment, true);
+    assert.ok(publicationCommentResult.message.includes('comment posted'));
+    assert.equal(publicationCommentResult.postDisabled, true);
+    log('pull request comment writeback posts exact reviewed text once and refreshes visible status');
+
     const artifactNudge = await cdp.evaluate(`(() => {
       const detail = state.selectedDetail;
       const saved = {

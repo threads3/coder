@@ -250,6 +250,24 @@
                     </div>
                     <div id="publicationStatusView"></div>
                   </div>
+
+                  <div class="operation-section publication-comment-section">
+                    <h3>Comment on pull request</h3>
+                    <p class="muted small">Write a human-authored note on the published pull request. Coder sends exactly this text as one explicit write after your confirmation; it never drafts or posts it automatically, and it does not retry an outcome-unknown network write silently.</p>
+                    <label class="sr-only" for="publicationCommentBody">Pull request comment body</label>
+                    <textarea id="publicationCommentBody" rows="5" placeholder="Share context, validation evidence, or next steps with reviewers"></textarea>
+                    <div class="publication-comment-footer">
+                      <label class="check-row publication-comment-check">
+                        <input id="publicationCommentReviewed" type="checkbox">
+                        <span>I reviewed this exact comment and understand it will be visible on GitHub.</span>
+                      </label>
+                      <span id="publicationCommentCount" class="muted small"></span>
+                    </div>
+                    <div class="row control-row">
+                      <button id="postPublicationCommentButton" type="button" disabled>Post comment</button>
+                      <span id="publicationCommentHint" class="muted small"></span>
+                    </div>
+                  </div>
                 </section>
 
                 <section class="detail-panel hidden scroll-panel" id="detailPanelOperations" data-detail-panel="operations" role="tabpanel" aria-labelledby="detailTabOperations" tabindex="0" hidden>

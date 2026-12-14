@@ -125,7 +125,7 @@ M6 之后仍不能把 coder 对外宣称生产级。GUI 只是生产化的必要
 2. 安全隔离：受控 egress、依赖镜像、隐藏 oracle/future-source 信息、更多 sandbox/kernel isolation 验证。
 3. 分发与运维：桌面安装包签名、自动更新、崩溃上报、遥测、日志导出、升级迁移、离线安装包。
 4. 可靠基准：严格信息隔离后的 controlled benchmark、召回/误报统计、成本和延迟 SLO。
-5. GitHub 产品闭环：webhook durable exactly-once/replay window 与更多事件类型、PR 回写、review comment 处理、组织级权限模型。
+5. GitHub 产品闭环：webhook durable exactly-once/replay window 与更多事件类型、自动/机器人 PR 回写、inline review comment 处理、组织级权限模型；当前只有人工逐条确认的 conversation comment 写回。
 6. Web console 的 Firefox/Safari 真实浏览器持续矩阵、屏幕阅读器审计、触摸设备实测，以及覆盖更多用户旅程的视觉回归。
 
 因此 M6 的完成标准是“高质感单 operator GUI beta”，不是“生产级 SaaS/企业产品”。

@@ -94,11 +94,49 @@ type PullRequestReviewComment struct {
 // issue side. It is kept separate from inline review comments because the two
 // feedback channels have different review semantics and API endpoints.
 type PullRequestIssueComment struct {
+	ID        int64     `json:"id,omitempty"`
 	Author    string    `json:"author"`
 	Body      string    `json:"body"`
 	HTMLURL   string    `json:"html_url,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
+}
+
+type createIssueCommentResponse struct {
+	ID        int64     `json:"id"`
+	Body      string    `json:"body"`
+	HTMLURL   string    `json:"html_url"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	User      User      `json:"user"`
+}
+
+// CreateIssueComment writes one human-authored conversation comment to the
+// issue side of a pull request. GitHub provides no idempotency key for this
+// endpoint, so callers must not silently retry after an outcome-unknown error;
+// the response ID and URL are returned only after GitHub acknowledged the
+// write. The method accepts no author, labels, review state, or mutation of
+// inline review threads because this product boundary is deliberately limited
+// to explicit operator-visible text.
+func (c Client) CreateIssueComment(ctx context.Context, ref Reference, body string) (PullRequestIssueComment, error) {
+	if strings.TrimSpace(body) == "" {
+		return PullRequestIssueComment{}, errors.New("GitHub issue comment body must not be empty")
+	}
+	input := struct {
+		Body string `json:"body"`
+	}{Body: body}
+	endpoint := fmt.Sprintf("/repos/%s/%s/issues/%d/comments", url.PathEscape(ref.Owner), url.PathEscape(ref.Repo), ref.Number)
+	var response createIssueCommentResponse
+	if err := c.doJSON(ctx, http.MethodPost, endpoint, input, &response, http.StatusCreated); err != nil {
+		return PullRequestIssueComment{}, err
+	}
+	if response.ID <= 0 || response.HTMLURL == "" {
+		return PullRequestIssueComment{}, errors.New("GitHub issue comment response was incomplete")
+	}
+	return PullRequestIssueComment{
+		ID: response.ID, Author: response.User.Login, Body: response.Body, HTMLURL: response.HTMLURL,
+		CreatedAt: response.CreatedAt, UpdatedAt: response.UpdatedAt,
+	}, nil
 }
 
 // PullRequestStatus is a bounded read-only snapshot. The truncated booleans
