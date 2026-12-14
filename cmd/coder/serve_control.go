@@ -498,12 +498,14 @@ func (c serviceControl) migrateAssignment(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := r.PathValue("id")
-	// Migration start and permission-mode mutation both serialize on the task
-	// record mutex. This does not make SQL and files one transaction, but it
-	// does remove the control-plane interleaving that matters here: once the
-	// migration row exists, approvalModeMutationAllowed rejects further local
-	// mode writes until the operator resolves or completes that migration, so
-	// an immutable exported package cannot silently carry a stale policy.
+	// When this endpoint runs on the source execution domain, the local record
+	// mutex gives migration start and permission mutation a fast same-machine
+	// ordering. Cross-domain correctness must not depend on that accidental
+	// topology because another control plane does not share these files: the
+	// source exporter separately takes the owning worker's record mutex before
+	// reading workspace.json. Once the SQL row exists, new mode writes reject;
+	// a write that validated just before row creation is therefore either
+	// committed before export reads the record or impossible afterward.
 	unlock, err := workspace.LockRecord(r.Context(), c.state, id)
 	if err != nil {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("lock task record for migration: %w", err))

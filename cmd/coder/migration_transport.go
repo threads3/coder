@@ -390,16 +390,33 @@ func validateMigrationWorkspacePathBinding(ctx context.Context, service *t3.Serv
 }
 
 // exportServiceMigration executes the source worker's claimed package step.
-// The workspace lock is local to this execution domain, which is sufficient:
-// migration holds prevent replacement work from starting anywhere else, while
-// already admitted drain must have reached a terminal operational state before
-// this worker claims export.
+// The workspace lock is local to this execution domain, which is sufficient for
+// checkout contents: migration holds prevent replacement work from starting
+// anywhere else, while already admitted drain must have reached a terminal
+// operational state before this worker claims export. Operator-mutable record
+// metadata needs the additional ordering explained below because control-plane
+// migration creation is shared-SQL rather than local-filesystem serialized.
 func exportServiceMigration(ctx context.Context, state string, service *t3.Service, migration t3.ServiceMigration) error {
 	unlock, err := workspace.Lock(ctx, state, migration.Task)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	// The execution lock does not exclude operator metadata mutations by
+	// design: permission changes must remain possible while ordinary work is
+	// active. Export is the one place where that independence would be unsafe.
+	// A permission write may have validated "no migration" just before another
+	// control plane created the shared migration row; because export always
+	// happens after that row exists, waiting for the same record mutex here
+	// either lets that earlier write commit first or proves that any later write
+	// will observe the migration and fail. Without this serialization the
+	// package can capture the pre-write workspace.json even though the operator
+	// received a successful permission response.
+	recordUnlock, err := workspace.LockRecord(ctx, state, migration.Task)
+	if err != nil {
+		return fmt.Errorf("lock migration source task record: %w", err)
+	}
+	defer recordUnlock()
 	item, err := workspace.Open(ctx, state, migration.Task)
 	if err != nil {
 		return fmt.Errorf("reopen locked migration source workspace: %w", err)
