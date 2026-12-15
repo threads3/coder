@@ -809,6 +809,12 @@ async function main() {
       probe.style.visibility = 'hidden';
       probe.style.maxWidth = 'none';
       probe.style.width = 'max-content';
+      // The h2's ellipsis/nowrap rules are scoped under .detail-header, so a
+      // clone appended to body must carry the one formatting property that
+      // defines its intrinsic single-line width. Without this, some browser
+      // font/layout combinations wrap the probe and the regression stops
+      // measuring overflow at all.
+      probe.style.whiteSpace = 'nowrap';
       document.body.appendChild(probe);
       const naturalWidth = probe.getBoundingClientRect().width;
       probe.remove();
