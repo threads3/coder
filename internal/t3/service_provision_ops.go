@@ -88,6 +88,9 @@ func (s *Service) RetryServiceProvisionForControl(ctx context.Context, task stri
 	}
 	assignment, err := s.WorkerAssignment(ctx, provision.Spec.Source)
 	if err != nil {
+		if errors.Is(err, ErrServiceWorkerAssignmentNotFound) {
+			return provision, fmt.Errorf("%w: branch source has no active owning placement", ErrServiceWorkerAssignmentConflict)
+		}
 		return provision, fmt.Errorf("read branch source assignment before provision retry: %w", err)
 	}
 	if assignment.State != ServiceWorkerAssignmentActive || assignment.Placement == "" {
