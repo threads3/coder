@@ -408,6 +408,32 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if err := store.messages.MarkOperatorMessageAdmitted(ctx, thirdMessage.ID, "worker-network-smoke", task.ID); err != nil {
 				t.Fatal(err)
 			}
+			// Branch snapshot indexing is likewise product-owned SQL. Exercise
+			// insert/replace, exact task collation and the bounded newest-first
+			// projection on network dialects because its MySQL equality clause
+			// deliberately duplicates parameters and PostgreSQL uses numbered
+			// placeholders.
+			snapshotTask := fmt.Sprintf("task-snapshot-smoke-%d", time.Now().UnixNano())
+			snapshotBoundary := fmt.Sprintf("boundary-%d", time.Now().UnixNano())
+			snapshotRow := ServiceTurnSnapshot{Task: snapshotTask, Thread: thread, BoundaryEntry: snapshotBoundary, Checkpoint: "0123456789abcdef01234567"}
+			if err := store.turnSnapshots.Record(ctx, snapshotRow); err != nil {
+				t.Fatal(err)
+			}
+			gotSnapshot, err := store.turnSnapshots.Lookup(ctx, snapshotTask, snapshotBoundary)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotSnapshot.Thread != thread || gotSnapshot.Checkpoint != snapshotRow.Checkpoint || gotSnapshot.Error != "" {
+				t.Fatalf("network turn snapshot %+v", gotSnapshot)
+			}
+			snapshotRows, err := store.turnSnapshots.List(ctx, snapshotTask, 4)
+			if err != nil || len(snapshotRows) != 1 {
+				t.Fatalf("network turn snapshot list rows=%+v err=%v", snapshotRows, err)
+			}
+			if _, err := store.turnSnapshots.Lookup(ctx, strings.ToUpper(snapshotTask), snapshotBoundary); !errors.Is(err, ErrServiceTurnSnapshotNotFound) {
+				t.Fatalf("network turn snapshot case-folded lookup err=%v", err)
+			}
+
 			// Artifact transport is product-owned SQL beside the queue. Exercise a
 			// multi-chunk binary payload here because SQLite unit tests cannot catch
 			// PostgreSQL BYTEA/MySQL LONGBLOB driver and placeholder differences.

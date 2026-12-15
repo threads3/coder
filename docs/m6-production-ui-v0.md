@@ -92,11 +92,11 @@ v0 采用会话中心的信息架构，而不是控制台优先：
 | 产品 | 高置信证据 | 对 coder 的取舍 |
 | --- | --- | --- |
 | Devin | 官方 Desktop docs 明确：transcript 文本可 Add to chat；session 中直接打字会聚焦 composer；queued message 可在发送前编辑，空输入按 ↑ 可召回最后一条；Devin Cloud queue 与 Web/Desktop 同步；重复 activity 可分组。 | 本轮实现 durable queued message 就地编辑、↑ 召回、会话内打字聚焦 composer、transcript 选中文本 Add to chat（只生成可编辑 draft，不自动发送），以及纯展示层的连续 activity grouping；分组不改变 durable transcript，raw tool evidence 仍可展开。 |
-| Manus | 官方 quickstart/branch/Studio docs 明确：同一 task 内 follow-up、可从任一回复 branch、composer 内选择 Work locally/Permissions/mode；第三方 Screenrove 录屏显示空首页中央 composer、输入后 send 变实、运行中 composer 上方有 Working 状态且右侧是 stop、结果 artifact 作为对话卡片。 | coder 已有同 task follow-up 和 composer 上方运行状态；本轮采用“空输入禁用 Send”的明确 affordance，并把本地 service task 的 Permission 控件放到 composer 附近且接入 durable 后端。branch 仍需独立线程 fork/工作区语义，不能用纯 UI 假装支持。 |
+| Manus | 官方 quickstart/branch/Studio docs 明确：同一 task 内 follow-up、可从任一回复 branch、composer 内选择 Work locally/Permissions/mode；第三方 Screenrove 录屏显示空首页中央 composer、输入后 send 变实、运行中 composer 上方有 Working 状态且右侧是 stop、结果 artifact 作为对话卡片。 | coder 已有同 task follow-up 和 composer 上方运行状态；本轮采用“空输入禁用 Send”的明确 affordance，并把本地 service task 的 Permission 控件放到 composer 附近且接入 durable 后端。branch v0 已在 [branch-from-reply 设计](m6-branch-continuation-v0.md) 中按独立 thread fork + post-turn checkpoint 落地，不能用纯 UI 假装支持的原则保持不变。 |
 | Codex | 官方 Cloud docs 明确：任务跨 desktop/web/mobile 继续；先 review changes/test results，再在同一 task 请求后续修改；OpenAI composer predictions 文档说明下一步建议可编辑而不是自动发送。 | coder 已把 artifact review 和 follow-up 放在同一 task；PR feedback 仍必须显式选择成 draft，不自动喂模型。 |
 | Claude Code | 官方 interactive-mode docs 明确：运行中输入可排队，Esc/Ctrl 系列负责中断/清草稿/发送 queued input，权限模式靠近输入区，tool detail 默认压缩。 | coder 保留更明确的按钮和 durable copy，不照搬终端快捷键矩阵；未来若加中断快捷键，必须避免和浏览器/表单 Escape 语义冲突。 |
 
-因此本轮落地范围是“输入队列、transcript 草稿、活动时间线与权限控制 parity”：queued message 不再是一次性不可改文本；composer 是有状态对话控制面（空输入禁用 Send、edit mode 使用 accent 边框和 Update 动作、Esc 返回先前草稿）；transcript 选中文本可以通过 Add to chat 变成 Markdown quote draft，但绝不会自动发送；重复 tool activity 默认压缩、按需展开；本地 service task 的 permission mode 可以在 composer 附近显式切换并持久化。未落地项也明确记录：branch-from-reply 需要独立后端线程/工作区语义设计，远程 worker 的 permission desired-state 传播也还没有 durable reconcile 通道，不能用视觉样式伪装。
+因此本轮落地范围是“输入队列、transcript 草稿、活动时间线与权限控制 parity”：queued message 不再是一次性不可改文本；composer 是有状态对话控制面（空输入禁用 Send、edit mode 使用 accent 边框和 Update 动作、Esc 返回先前草稿）；transcript 选中文本可以通过 Add to chat 变成 Markdown quote draft，但绝不会自动发送；重复 tool activity 默认压缩、按需展开；本地 service task 的 permission mode 可以在 composer 附近显式切换并持久化。未落地项也明确记录：远程 worker 的 branch 与 permission desired-state 传播还没有 durable reconcile/transport 通道，不能用视觉样式伪装。
 
 证据来源（访问于本轮设计时）：
 

@@ -468,3 +468,37 @@ func TestCleanupWithHookRunsAfterValidationAndBlocksDeletion(t *testing.T) {
 		t.Fatalf("workspace record after cleanup: %v", err)
 	}
 }
+
+func TestPrepareBranchFailureCleansUnpublishedWorktree(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	mustGit(t, root, "init", "-q", repo)
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("base"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repo, "add", "sample.txt")
+	commit(t, repo)
+	state := filepath.Join(root, "state")
+	source, err := Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branchID, err := GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	branchThread := "local/operator/" + branchID
+	_, err = PrepareBranch(t.Context(), state, source, branchID, branchThread, func(context.Context, string, *Workspace) error {
+		return errors.New("injected materialization failure")
+	})
+	if err == nil || !strings.Contains(err.Error(), "injected materialization failure") {
+		t.Fatalf("PrepareBranch err=%v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(state, "tasks", branchID)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("failed branch left task directory stat=%v", statErr)
+	}
+	worktrees := mustGit(t, repo, "worktree", "list", "--porcelain")
+	if strings.Contains(worktrees, branchID) {
+		t.Fatalf("failed branch left registered worktree:\n%s", worktrees)
+	}
+}

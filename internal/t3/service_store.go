@@ -606,7 +606,11 @@ type ServiceStore struct {
 	// exact backend generation as the queue so an operator message cannot be
 	// durable in one database while the run it targets is admitted to another.
 	messages *ServiceOperatorMessageStore
-	db       io.Closer
+	// turnSnapshots is the product-owned branch-snapshot index. It is metadata
+	// only: the checkpoint objects remain in the execution domain's Git store,
+	// but the SQL row must share the backend generation that executed the turn.
+	turnSnapshots *ServiceTurnSnapshotStore
+	db            io.Closer
 }
 
 // OpenServiceStore opens the historical SQLite shared service database. It is
@@ -697,7 +701,12 @@ func openConfiguredServiceStore(ctx context.Context, cfg ServiceStoreConfig, sql
 		_ = backend.closer.Close()
 		return nil, err
 	}
-	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, fingerprint: fingerprint, artifacts: artifacts, migrations: migrations, provisions: provisions, messages: messages, db: backend.closer}, nil
+	turnSnapshots, err := newServiceTurnSnapshotStore(openCtx, backend.writer, backend.dialect, serviceSQLScope)
+	if err != nil {
+		_ = backend.closer.Close()
+		return nil, err
+	}
+	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, fingerprint: fingerprint, artifacts: artifacts, migrations: migrations, provisions: provisions, messages: messages, turnSnapshots: turnSnapshots, db: backend.closer}, nil
 }
 
 // executionPlacementKey derives the opaque equality token shared by every

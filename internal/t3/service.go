@@ -59,6 +59,9 @@ const (
 	ServiceWorkspaceMetadataIssueRepo      = "issue_repository"
 	ServiceWorkspaceMetadataIssueNumber    = "issue_number"
 	ServiceWorkspaceMetadataIssueTitle     = "issue_title"
+	ServiceWorkspaceMetadataOpeningTitle   = "opening_title"
+	ServiceWorkspaceMetadataBranchSource   = "branch_source_task"
+	ServiceWorkspaceMetadataBranchBoundary = "branch_boundary_entry"
 	// ServiceWorkspaceMetadataMigrationRetained marks a heartbeat row for a
 	// checkout whose admission registration has already migrated away. The row
 	// is scan evidence for an explicit reverse migration, not ordinary routing
@@ -326,12 +329,13 @@ var ErrServiceThreadNotFound = errors.New("service thread not found")
 var ErrServiceSteeringRemoteWorkspace = errors.New("steering requires the owning local worker; remote workspace steering is not durable yet")
 
 type workspaceAgentFactory struct {
-	cfg     Config
-	name    string
-	lock    func(context.Context) (func() error, error)
-	reload  func(context.Context) (Config, error)
-	observe func(context.Context, string, Result)
-	store   log.Store
+	cfg       Config
+	name      string
+	lock      func(context.Context) (func() error, error)
+	reload    func(context.Context) (Config, error)
+	observe   func(context.Context, string, Result)
+	store     log.Store
+	snapshots *ServiceTurnSnapshotStore
 
 	mu      sync.Mutex
 	key     string
@@ -392,7 +396,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	if f.a != nil && f.key == key {
 		a := f.a
 		f.mu.Unlock()
-		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe}, nil
+		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe, snapshots: f.snapshots, task: f.name, workdir: cfg.Workdir, threads: f.store}, nil
 	}
 	f.mu.Unlock()
 
@@ -412,7 +416,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 		a := f.a
 		f.mu.Unlock()
 		_ = built.Close()
-		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe}, nil
+		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe, snapshots: f.snapshots, task: f.name, workdir: cfg.Workdir, threads: f.store}, nil
 	}
 	if f.a != nil {
 		// Do not close a superseded agent immediately: an operation that already
@@ -422,7 +426,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	}
 	f.a, f.key = built, key
 	f.mu.Unlock()
-	return lockedWorkspaceAgent{Agent: built, lock: f.lock, observe: f.observe}, nil
+	return lockedWorkspaceAgent{Agent: built, lock: f.lock, observe: f.observe, snapshots: f.snapshots, task: f.name, workdir: cfg.Workdir, threads: f.store}, nil
 }
 
 func (f *workspaceAgentFactory) close() error {
@@ -447,8 +451,12 @@ func (f *workspaceAgentFactory) close() error {
 // without pushing product policy into the framework kernel.
 type lockedWorkspaceAgent struct {
 	serve.Agent
-	lock    func(context.Context) (func() error, error)
-	observe func(context.Context, string, Result)
+	lock      func(context.Context) (func() error, error)
+	observe   func(context.Context, string, Result)
+	snapshots *ServiceTurnSnapshotStore
+	task      string
+	workdir   string
+	threads   log.Store
 }
 
 func (a lockedWorkspaceAgent) acquireLock(ctx context.Context) (func() error, error) {
@@ -576,8 +584,8 @@ func (a lockedWorkspaceAgent) lockedStream(ctx context.Context, thread string, s
 		// cancellation-independent deadline inside the product hook, while the hook
 		// as a whole still observes worker cancellation instead of hanging the queue
 		// lease on unrelated Git metadata operations.
-		if !stopped && terminal && a.observe != nil {
-			a.observe(ctx, thread, observed)
+		if !stopped && terminal {
+			a.observeTerminalResult(ctx, thread, observed)
 		}
 		unlockErr := unlock()
 		if !stopped && unlockErr != nil {
@@ -609,12 +617,79 @@ func observedServiceResult(r *agent.Result) (Result, bool) {
 }
 
 func (a lockedWorkspaceAgent) observeResult(ctx context.Context, thread string, r *agent.Result) {
-	if r == nil || a.observe == nil {
+	if r == nil {
 		return
 	}
 	if observed, ok := observedServiceResult(r); ok {
+		a.observeTerminalResult(ctx, thread, observed)
+	}
+}
+
+// observeTerminalResult records branchable file state before invoking the
+// host's artifact hook. Both operations remain inside the workspace lock, and
+// both are best-effort observers: the durable agent result is already
+// authoritative, so snapshot/artifact failure must never rewrite a successful
+// model turn into an execution failure.
+func (a lockedWorkspaceAgent) observeTerminalResult(ctx context.Context, thread string, observed Result) {
+	if observed.Status == Completed {
+		a.captureTurnSnapshot(ctx, thread)
+	}
+	if a.observe != nil {
 		a.observe(ctx, thread, observed)
 	}
+}
+
+// captureTurnSnapshot creates the post-turn whole-worktree checkpoint used by
+// branch-from-reply. The lookup/record table is product metadata; the immutable
+// Git object remains local execution evidence. Errors are recorded when a
+// boundary is known, but otherwise deliberately only make branching
+// unavailable: this observer runs after durable execution and cannot honestly
+// turn its own storage problem into a model/workflow failure.
+func (a lockedWorkspaceAgent) captureTurnSnapshot(ctx context.Context, thread string) {
+	if a.snapshots == nil || a.threads == nil || a.task == "" || a.workdir == "" {
+		return
+	}
+	// agent.Result deliberately hides internal input waits from Pending. The
+	// durable thread projection is therefore the authority here: after a
+	// completed invocation exactly one unresolved agent/input await should be
+	// present on the active branch. The caller still holds the workspace lock,
+	// so cancellation of the invoking run must not turn this terminal observation
+	// into a missing snapshot merely because the operator or service is shutting
+	// down at the same moment.
+	snapshotCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	state, err := readThread(snapshotCtx, a.threads, thread)
+	if err != nil {
+		return
+	}
+	inputKey := ""
+	for key := range state.awaits {
+		if !strings.HasPrefix(key, "agent/input/") {
+			continue
+		}
+		if inputKey != "" {
+			return
+		}
+		inputKey = key
+	}
+	if inputKey == "" {
+		return
+	}
+	boundary := state.awaitEntries[inputKey]
+	if boundary == "" {
+		return
+	}
+	if existing, err := a.snapshots.Lookup(snapshotCtx, a.task, boundary); err == nil && existing.Checkpoint != "" {
+		return
+	}
+	record := ServiceTurnSnapshot{Task: a.task, Thread: thread, BoundaryEntry: boundary}
+	checkpoint, err := code.CreateCheckpoint(snapshotCtx, a.workdir, "after completed input "+boundary)
+	if err != nil {
+		record.Error = truncateServiceTurnSnapshotError(err.Error())
+	} else {
+		record.Checkpoint = checkpoint.ID
+	}
+	_ = a.snapshots.Record(snapshotCtx, record)
 }
 
 // ServiceTranscript is one cursor-respecting reconstruction of committed tool
@@ -1997,7 +2072,7 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	// its fail-closed validation for untagged threads rather than treating
 	// missing workspace metadata as legacy terminal state.
 	agentCfg.SessionStore = s.store.Threads
-	factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, observe: workspace.ObserveRun, store: s.store.Threads}
+	factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, observe: workspace.ObserveRun, store: s.store.Threads, snapshots: s.store.turnSnapshots}
 
 	s.bindingsMu.Lock()
 	if _, exists := s.bindings[workspace.Name]; exists {

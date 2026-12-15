@@ -318,6 +318,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("POST /coder/v1/issue-watches/{id}/resume", operatorAuth(token, http.HandlerFunc(c.resumeIssueWatch)))
 	mux.Handle("DELETE /coder/v1/issue-watches/{id}", operatorAuth(token, http.HandlerFunc(c.deleteIssueWatch)))
 	mux.Handle("POST /coder/v1/tasks/{id}/revise", operatorAuth(token, http.HandlerFunc(c.revise)))
+	mux.Handle("POST /coder/v1/tasks/{id}/branch", operatorAuth(token, http.HandlerFunc(c.branch)))
 	mux.Handle("POST /coder/v1/tasks/{id}/approval-mode", operatorAuth(token, http.HandlerFunc(c.approvalMode)))
 	mux.Handle("GET /coder/v1/tasks/{id}/publication", operatorAuth(token, http.HandlerFunc(c.publication)))
 	mux.Handle("POST /coder/v1/tasks/{id}/publish", operatorAuth(token, http.HandlerFunc(c.publish)))
@@ -1618,6 +1619,9 @@ func serviceWorkspaceMetadata(item workspace.Workspace) map[string]string {
 	put(t3.ServiceWorkspaceMetadataIssueURL, item.IssueURL)
 	put(t3.ServiceWorkspaceMetadataIssueRepo, item.IssueRepository)
 	put(t3.ServiceWorkspaceMetadataIssueTitle, item.IssueTitle)
+	put(t3.ServiceWorkspaceMetadataOpeningTitle, item.OpeningTitle)
+	put(t3.ServiceWorkspaceMetadataBranchSource, item.BranchSourceTaskID)
+	put(t3.ServiceWorkspaceMetadataBranchBoundary, item.BranchBoundaryEntry)
 	if item.IssueNumber != 0 {
 		metadata[t3.ServiceWorkspaceMetadataIssueNumber] = strconv.Itoa(item.IssueNumber)
 	}

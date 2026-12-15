@@ -86,6 +86,19 @@ type Workspace struct {
 	IssueRepository string `json:"issue_repository,omitempty"`
 	IssueNumber     int    `json:"issue_number,omitempty"`
 	IssueTitle      string `json:"issue_title,omitempty"`
+	// OpeningTitle is immutable display metadata for forked/branch tasks whose
+	// opening input was inherited rather than admitted as a new operator-message
+	// row. Ordinary tasks leave it empty so the SQL operator-message lifecycle
+	// projection remains the sole title authority; changing a queued opening
+	// input cannot invalidate this field because it is populated only after a
+	// branch's conversation history has already become immutable.
+	OpeningTitle string `json:"opening_title,omitempty"`
+	// BranchSourceTaskID/BranchBoundaryEntry are immutable provenance for a
+	// branch task. They are display/audit metadata only; the log fork header
+	// remains the canonical conversation provenance and the checkpoint snapshot
+	// remains the file-state authority.
+	BranchSourceTaskID  string `json:"branch_source_task_id,omitempty"`
+	BranchBoundaryEntry string `json:"branch_boundary_entry,omitempty"`
 	// Publication metadata is written only after the operator explicitly runs
 	// task publish. It makes retries idempotent and leaves a durable audit trail
 	// without storing any credential. PublishedCommit is the exact commit whose
@@ -252,6 +265,120 @@ func PrepareWithID(ctx context.Context, dir, state string, inPlace bool, id stri
 	return w, nil
 }
 
+// PrepareBranch creates an independent task worktree whose Git HEAD remains
+// the original task base while initialize materializes an already validated
+// checkpoint as uncommitted work. Keeping HEAD at Base is deliberate: patch
+// artifacts diff the worktree against HEAD, so inherited branch-point changes
+// must remain visible in review instead of becoming the new baseline.
+//
+// The workspace record is written only after initialize succeeds. initialize
+// is the product seam that applies checkpoint bytes and forks the durable
+// conversation; internal/workspace deliberately knows neither threads3 nor
+// checkpoint semantics. Failure before the record write is cleaned up as
+// creation scratch. A crash can still leave an unreferenced Git worktree or
+// thread fork because SQL and Git are not one transaction, but no operator
+// visible workspace record is published before initialization succeeds.
+func PrepareBranch(ctx context.Context, state string, source Workspace, id, thread string, initialize func(context.Context, string, *Workspace) error) (Workspace, error) {
+	if source.ID == "" || source.Repository == "" || source.Path == "" || source.Base == "" {
+		return Workspace{}, errors.New("source workspace record is incomplete")
+	}
+	if thread == "" {
+		return Workspace{}, errors.New("branch workspace thread is required")
+	}
+	if len(thread) > 256 || !threadID.MatchString(thread) {
+		return Workspace{}, errors.New("branch workspace thread is invalid")
+	}
+	if id == "" {
+		var err error
+		id, err = GenerateTaskID()
+		if err != nil {
+			return Workspace{}, err
+		}
+	}
+	if _, err := taskPath(state, id); err != nil {
+		return Workspace{}, err
+	}
+	root, err := RepositoryRoot(ctx, source.Repository)
+	if err != nil {
+		return Workspace{}, err
+	}
+	if root != source.Repository {
+		return Workspace{}, fmt.Errorf("source repository moved from %q to %q", source.Repository, root)
+	}
+	cacheUnlock, cacheLocked, err := lockProvisionSourceCache(ctx, state, root)
+	if err != nil {
+		return Workspace{}, fmt.Errorf("lock shared provision source cache: %w", err)
+	}
+	if cacheLocked {
+		defer func() { _ = cacheUnlock() }()
+	}
+	state, err = resolvePath(state)
+	if err != nil {
+		return Workspace{}, fmt.Errorf("resolve state directory: %w", err)
+	}
+	tasks, err := resolvePath(filepath.Join(state, "tasks"))
+	if err != nil {
+		return Workspace{}, err
+	}
+	if tasks != filepath.Join(state, "tasks") {
+		return Workspace{}, errors.New("coder tasks directory must not relocate through a symlink")
+	}
+	if err := os.MkdirAll(tasks, 0o700); err != nil {
+		return Workspace{}, err
+	}
+	task := filepath.Join(tasks, id)
+	if err := os.Mkdir(task, 0o700); err != nil {
+		return Workspace{}, err
+	}
+	created := false
+	cleanup := func() {
+		if created {
+			return
+		}
+		worktree := filepath.Join(task, "worktree")
+		// The branch intentionally contains uncommitted inherited changes before
+		// the first operator input. --force is safe only inside this creation
+		// cleanup path because the workspace record has not been published and
+		// no operator can have added independent work to it.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		_, _ = git(cleanupCtx, root, "worktree", "remove", "--force", "--", worktree)
+		_ = os.RemoveAll(task)
+	}
+	worktree := filepath.Join(task, "worktree")
+	if _, err := git(ctx, root, "worktree", "add", "--detach", "--", worktree, source.Base); err != nil {
+		cleanup()
+		return Workspace{}, fmt.Errorf("create branch task worktree: %w", err)
+	}
+	branch := source
+	branch.ID = id
+	branch.Path = worktree
+	branch.InPlace = false
+	branch.Thread = thread
+	branch.BranchSourceTaskID = source.ID
+	// A branch has not published anything. Copying the source publication
+	// fields would make a later publish look like an update to the source PR and
+	// could overwrite review state the operator never chose to reuse.
+	branch.PublishedURL = ""
+	branch.PublishedBranch = ""
+	branch.PublishedCommit = ""
+	branch.PublishedAt = time.Time{}
+	branch.PublishPendingCommits = nil
+	branch.PublishUpdatedAt = time.Time{}
+	if initialize != nil {
+		if err := initialize(ctx, worktree, &branch); err != nil {
+			cleanup()
+			return Workspace{}, err
+		}
+	}
+	if err := branch.save(task); err != nil {
+		cleanup()
+		return Workspace{}, fmt.Errorf("record branch workspace: %w", err)
+	}
+	created = true
+	return branch, nil
+}
+
 func (w Workspace) save(task string) error {
 	b, err := json.MarshalIndent(w, "", "  ")
 	if err != nil {
@@ -290,15 +417,29 @@ func resolvePath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err == nil {
-		return resolved, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
-		return "", err
+	var resolved string
+	for attempt := 0; ; attempt++ {
+		resolved, err = filepath.EvalSymlinks(path)
+		if err == nil {
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		info, statErr := os.Lstat(path)
+		if errors.Is(statErr, os.ErrNotExist) {
+			break
+		}
+		if statErr != nil {
+			return "", err
+		}
+		// A concurrent creator can publish the path between EvalSymlinks and
+		// Lstat. Retry that race instead of returning the stale first error. A
+		// dangling symlink also Lstat's successfully but must not spin forever:
+		// it is precisely the relocation primitive this helper refuses.
+		if info.Mode()&os.ModeSymlink != 0 || attempt == 9 {
+			return "", err
+		}
 	}
 	resolved, err = resolvePath(filepath.Dir(path))
 	if err != nil {

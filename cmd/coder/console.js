@@ -56,6 +56,12 @@ const state = {
   // durable SQL row remains the only authority. priorDraft preserves unrelated
   // unsubmitted operator text so choosing Edit cannot silently destroy it.
   editingOperatorMessage: null,
+  // Branch creation is a conversation-local mutation, but confirmation is UI
+  // state keyed by the immutable reply entry. The server remains authoritative
+  // because snapshot/worktree/migration eligibility can change after render.
+  branchConfirmEntry: '',
+  creatingBranchEntry: '',
+  branchIdempotencyKeys: new Map(),
   restoringCheckpoint: false,
   mutatingAssignment: false,
   // Artifact loads are asynchronous and task switches can race them. The
@@ -683,6 +689,7 @@ function renderTasks(warnings) {
     // Keep only execution shape, model/mode, and exceptional lifecycle states;
     // the exact task ID remains searchable and in the tooltip/Operations view.
     const parts = [task.remote ? 'remote worker' : (task.in_place ? 'in-place' : 'worktree')];
+    if (task.branch_source_task_id) parts.push('branch');
     parts.push(task.model || 'default model', task.approval_mode || 'default mode');
     if (task.remote) {
       if (!task.remote_registered) parts.push('registration pending');
@@ -735,6 +742,10 @@ async function selectTask(id) {
     state.approvalDrafts.clear();
     state.feedbackSelection.clear();
     state.editingOperatorMessage = null;
+    state.branchConfirmEntry = '';
+    // A branch POST deliberately continues server-side even if the operator
+    // navigates away; creatingBranchEntry remains in-flight evidence until the
+    // fetch settles so returning to the source cannot start a duplicate.
     // The publication comment box is outward-facing operator text. Like the
     // revision draft it must not silently follow the operator into another
     // task, where the same words could be posted to the wrong pull request.
@@ -1869,7 +1880,7 @@ function appendQueuedOperatorMessages(box, inputKeys) {
   return rendered;
 }
 
-function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorPromptByEntry) {
+function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorPromptByEntry, branchableReplies) {
   const message = transcriptMessage(entry);
   if (!message) return false;
   const contentBlocks = Array.isArray(message.content) ? message.content : [];
@@ -1897,8 +1908,132 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
     for (const block of message.content || []) renderTranscriptBlock(card, block, transcriptToolNames);
   }
   if (card.childNodes.length <= 1) return false;
+  if (branchableReplies && branchableReplies.has(entry.id)) {
+    const actions = el('div', 'transcript-actions branch-actions');
+    if (state.branchConfirmEntry === entry.id) {
+      actions.appendChild(el('span', 'branch-confirm-copy', 'Create an independent task with the conversation and file state through this reply?'));
+      const confirm = el('button', 'primary small-button', state.creatingBranchEntry === entry.id ? 'Creating…' : 'Create branch');
+      confirm.type = 'button';
+      confirm.dataset.branchConfirm = entry.id;
+      confirm.disabled = !!state.creatingBranchEntry;
+      confirm.addEventListener('click', () => createBranchFromReply(entry.id));
+      const cancel = el('button', 'secondary small-button', 'Cancel');
+      cancel.type = 'button';
+      cancel.dataset.branchCancel = entry.id;
+      cancel.disabled = !!state.creatingBranchEntry;
+      cancel.addEventListener('click', () => {
+        state.branchConfirmEntry = '';
+        renderTranscript(state.transcripts.get(state.selected));
+        const branchButton = [...document.querySelectorAll('button[data-branch-reply]')].find((node) => node.dataset.branchReply === entry.id);
+        if (branchButton) branchButton.focus();
+      });
+      actions.appendChild(confirm);
+      actions.appendChild(cancel);
+    } else {
+      const branch = el('button', 'secondary small-button', 'Branch');
+      branch.type = 'button';
+      branch.dataset.branchReply = entry.id;
+      branch.title = 'Create a new independent task from this completed reply. The original task is unchanged.';
+      branch.disabled = !!state.creatingBranchEntry;
+      branch.addEventListener('click', () => {
+        state.branchConfirmEntry = entry.id;
+        renderTranscript(state.transcripts.get(state.selected));
+        // The transcript re-render detaches the passive Branch button that had
+        // keyboard focus. Move focus to the destructive/creation confirmation
+        // rather than dropping keyboard operators back at document body.
+        const confirmButton = [...document.querySelectorAll('button[data-branch-confirm]')].find((node) => node.dataset.branchConfirm === entry.id);
+        if (confirmButton) confirmButton.focus();
+      });
+      actions.appendChild(branch);
+    }
+    card.appendChild(actions);
+  }
   parent.appendChild(card);
   return true;
+}
+
+// branchableReplyEntries mirrors the server's conservative reply-boundary
+// rule closely enough to avoid a false affordance in the common case: the
+// reply must be a pure assistant message, the next durable boundary must be an
+// agent/input await, and the shared service index must contain a successful
+// checkpoint for that exact await. Remote, in-place, legacy and migrated
+// workspaces are hidden because v0 cannot honestly copy their file state. A
+// terminal migration row is history rather than a routing conflict; whether its
+// checkpoint refs were transported remains the POST endpoint's fail-closed
+// responsibility. The endpoint revalidates every condition at mutation time.
+function branchableReplyEntries(branch) {
+  const detail = state.selectedDetail || {};
+  const migrationActive = detail.migration && detail.migration.state !== 'completed' && detail.migration.state !== 'cancelled';
+  if (!detail.task_id || detail.remote || detail.in_place || detail.session_backend !== 'shared-sql' || migrationActive) return new Set();
+  const snapshots = new Set();
+  for (const snapshot of (Array.isArray(detail.branch_snapshots) ? detail.branch_snapshots : [])) {
+    if (snapshot && snapshot.boundary_entry && snapshot.checkpoint && !snapshot.error) snapshots.add(snapshot.boundary_entry);
+  }
+  if (!snapshots.size) return new Set();
+  const out = new Set();
+  for (let index = 0; index < branch.length; index++) {
+    const entry = branch[index];
+    const message = transcriptMessage(entry);
+    if (!message || message.role !== 'assistant') continue;
+    const blocks = Array.isArray(message.content) ? message.content : [];
+    if (blocks.some((block) => block && (block.type === 'tool_use' || block.type === 'tool_result'))) continue;
+    for (let scan = index + 1; scan < branch.length; scan++) {
+      const candidate = branch[scan];
+      if (transcriptMessage(candidate)) break;
+      if (candidate.type !== 'await' || !candidate.data || typeof candidate.data.key !== 'string' || !candidate.data.key.startsWith('agent/input/')) continue;
+      if (snapshots.has(candidate.id)) out.add(entry.id);
+      break;
+    }
+  }
+  return out;
+}
+
+
+function branchIdempotencyKey(taskID, entryID) {
+  const storageKey = 'coder-branch-key:' + taskID + ':' + entryID;
+  try {
+    const stored = sessionStorage.getItem(storageKey);
+    if (stored) return stored;
+  } catch (_) {}
+  let key = state.branchIdempotencyKeys.get(storageKey) || '';
+  if (!key) {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    key = [...bytes].map((value) => value.toString(16).padStart(2, '0')).join('');
+    state.branchIdempotencyKeys.set(storageKey, key);
+  }
+  try { sessionStorage.setItem(storageKey, key); } catch (_) {}
+  return key;
+}
+
+function clearBranchIdempotencyKey(taskID, entryID) {
+  const storageKey = 'coder-branch-key:' + taskID + ':' + entryID;
+  state.branchIdempotencyKeys.delete(storageKey);
+  try { sessionStorage.removeItem(storageKey); } catch (_) {}
+}
+
+async function createBranchFromReply(entryID) {
+  const detail = state.selectedDetail || {};
+  if (!detail.task_id || state.creatingBranchEntry) return;
+  state.creatingBranchEntry = entryID;
+  renderTranscript(state.transcripts.get(state.selected));
+  try {
+    const created = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/branch', {
+      method: 'POST',
+      body: { entry_id: entryID, idempotency_key: branchIdempotencyKey(detail.task_id, entryID) },
+    });
+    state.branchConfirmEntry = '';
+    clearBranchIdempotencyKey(detail.task_id, entryID);
+    const stillOnSource = state.selected === detail.task_id;
+    setMessage('Branch task created' + (stillOnSource ? '; opening its independent conversation.' : ' in the session list.') + (created.registration_warning ? ' Service registration is delayed: ' + created.registration_warning : ''), false);
+    try { await refreshTasks(); } catch (_) {}
+    if (stillOnSource) await selectTask(created.task_id);
+  } catch (err) {
+    setMessage(err.message || 'branch creation failed');
+  } finally {
+    state.creatingBranchEntry = '';
+    if (state.selected === detail.task_id) renderTranscript(state.transcripts.get(state.selected));
+  }
 }
 
 // transcriptActivityInfo recognizes model-wire messages made solely of tool
@@ -2043,6 +2178,14 @@ function appendTranscriptActivityGroup(parent, items, transcriptToolNames, opera
 function renderTranscript(record) {
   const box = $('transcriptList');
   const scroller = $('chatScroll') || box;
+  // Branch confirmation is a two-step inline mutation choice. Re-rendering for
+  // a poll/stream refresh must not drop keyboard focus out of that choice when
+  // the same authoritative action still exists in the replacement DOM.
+  const activeBranchAction = document.activeElement && document.activeElement.dataset
+    ? (document.activeElement.dataset.branchConfirm ? ['confirm', document.activeElement.dataset.branchConfirm] :
+      document.activeElement.dataset.branchCancel ? ['cancel', document.activeElement.dataset.branchCancel] :
+      document.activeElement.dataset.branchReply ? ['reply', document.activeElement.dataset.branchReply] : null)
+    : null;
   // Capture the reading position before replacing children: DOM removal can
   // clamp scrollTop and make a user halfway through the transcript look
   // indistinguishable from someone already following the bottom.
@@ -2092,12 +2235,13 @@ function renderTranscript(record) {
   if (!record.steeringConsumedKeys) record.steeringConsumedKeys = new Set();
   for (const key of collectConsumedSteeringKeys(record.items || [])) record.steeringConsumedKeys.add(key);
   for (const key of record.steeringConsumedKeys) inputKeys.add(key);
+  const branchableReplies = branchableReplyEntries(active.branch);
   for (const unit of transcriptRenderUnits(active.branch)) {
     if (unit.type === 'activity') {
       if (appendTranscriptActivityGroup(box, unit.items, transcriptToolNames, operatorPromptByEntry)) rendered++;
       continue;
     }
-    if (appendTranscriptEntryCard(box, unit.entry, transcriptToolNames, operatorPromptByEntry)) rendered++;
+    if (appendTranscriptEntryCard(box, unit.entry, transcriptToolNames, operatorPromptByEntry, branchableReplies)) rendered++;
   }
   rendered += appendQueuedOperatorMessages(box, inputKeys);
   if (!rendered) box.appendChild(el('div', 'empty', 'No conversation messages in the visible branch tail.'));
@@ -2105,6 +2249,12 @@ function renderTranscript(record) {
   // before this refresh replaced the DOM. An explicit upward scroll is a
   // reading position, not something a background refresh may steal.
   if (wasNearBottom) scroller.scrollTop = scroller.scrollHeight;
+  if (activeBranchAction) {
+    const [kind, entryID] = activeBranchAction;
+    const selector = kind === 'confirm' ? 'button[data-branch-confirm]' : kind === 'cancel' ? 'button[data-branch-cancel]' : 'button[data-branch-reply]';
+    const replacement = [...box.querySelectorAll(selector)].find((node) => node.dataset[kind === 'confirm' ? 'branchConfirm' : kind === 'cancel' ? 'branchCancel' : 'branchReply'] === entryID);
+    if (replacement) replacement.focus({ preventScroll: true });
+  }
 }
 
 function metaRow(dl, name, value) {
