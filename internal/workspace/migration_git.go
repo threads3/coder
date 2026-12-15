@@ -18,19 +18,21 @@ const migrationFetchMaxCommandChars = 8192
 // commit IDs make unreferenced publication-recovery objects reachable in the
 // bundle. When baseCommit is non-empty it is added as a negative prerequisite
 // so transport does not copy repository objects already implied by the
-// workspace's recorded base. The command is fixed-argv and offline: bundle transport is a
-// local Git object operation, never repository-configured hook execution or a
-// network fetch.
+// workspace's recorded base. Positive revisions are streamed through rev-list
+// --stdin rather than argv so a large but legal checkpoint history cannot hit
+// operating-system command-line limits. The command is offline: bundle
+// transport is a local Git object operation, never repository-configured hook
+// execution or a network fetch.
 func CreateMigrationBundle(ctx context.Context, dir, output, baseCommit string, refs []string) error {
 	if output == "" || len(refs) == 0 {
 		return errors.New("migration bundle requires an output path and at least one ref")
 	}
-	args := []string{"bundle", "create", output}
-	args = append(args, refs...)
+	args := []string{"bundle", "create", output, "--stdin"}
 	if baseCommit != "" {
 		args = append(args, "^"+baseCommit)
 	}
-	_, err := gitOffline(ctx, dir, args...)
+	input := strings.Join(refs, "\n") + "\n"
+	_, err := gitOfflineInput(ctx, dir, input, args...)
 	if err != nil {
 		return fmt.Errorf("create migration checkpoint bundle: %w", err)
 	}

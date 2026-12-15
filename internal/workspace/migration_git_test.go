@@ -9,8 +9,8 @@ import (
 )
 
 func TestMigrationFetchRefBatchesStayWithinWindowsCommandBudget(t *testing.T) {
-	refs := make([]string, 0, 300)
-	for i := 0; i < 100; i++ {
+	refs := make([]string, 0, 540)
+	for i := 0; i < 180; i++ {
 		base := "refs/worktree/threads3/checkpoints/" + fmt.Sprintf("%024x", i)
 		refs = append(refs, base, base+"-index", base+"-meta")
 	}
@@ -58,13 +58,20 @@ func TestFetchMigrationBundleRefsHandlesWindowsSizedRefSet(t *testing.T) {
 	head := mustGit(t, source, "rev-parse", "HEAD")
 	mustGit(t, root, "init", "-q", target)
 
-	refs := make([]string, 0, 300)
-	for i := 0; i < 100; i++ {
+	refs := make([]string, 0, 540)
+	for i := 0; i < 180; i++ {
 		base := "refs/worktree/threads3/checkpoints/" + fmt.Sprintf("%024x", i)
 		for _, ref := range []string{base, base + "-index", base + "-meta"} {
 			mustGit(t, source, "update-ref", ref, head)
 			refs = append(refs, ref)
 		}
+	}
+	positiveChars := 0
+	for _, ref := range refs {
+		positiveChars += len(ref) + 1
+	}
+	if positiveChars < 32767 {
+		t.Fatalf("test fixture no longer reproduces bundle-create argv overflow: %d chars", positiveChars)
 	}
 	bundle := filepath.Join(root, "migration.bundle")
 	if err := CreateMigrationBundle(ctx, source, bundle, "", refs); err != nil {
