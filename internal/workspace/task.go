@@ -556,13 +556,56 @@ func Cleanup(ctx context.Context, state, id string) error {
 	return CleanupWithHook(ctx, state, id, nil)
 }
 
-// CleanupWithHook runs retire exactly once after every non-destructive
-// cleanliness validation has passed and immediately before the first
-// destructive removal. The ordering matters for shared-SQL service tasks: if
-// retirement fails, cleanup must fail closed before deleting either the
-// worktree or workspace.json. The inverse ordering cannot be atomic because
-// files and SQL are separate systems, so a later filesystem failure may still
-// leave the task retired but recoverable only through explicit reinstatement.
+// validateProvisionSourcePreservedRefs detects operator-controlled refs whose
+// commits would disappear with a provision-owned source cache. A stash or
+// saved branch makes both porcelain status and HEAD look clean after the
+// operator returns to the base commit, even though the ref deliberately
+// preserves work. Remote-tracking refs are restorable clone metadata and
+// framework checkpoint refs are coder-owned recovery state; local heads and
+// the stash are the operator-controlled refs that can hide unique commits in
+// this cache. Recognition deliberately uses the same cache-layout rule as the
+// later deletion path rather than guessing ownership from the current task ID.
+func validateProvisionSourcePreservedRefs(ctx context.Context, state, repository, base string) error {
+	_, _, _, cacheOwned, err := provisionSourceCacheForRepository(state, repository)
+	if err != nil {
+		return err
+	}
+	if !cacheOwned {
+		return nil
+	}
+	preservedRefs, err := git(ctx, repository, "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads", "refs/stash")
+	if err != nil {
+		return fmt.Errorf("inspect provision source preserved refs: %w", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(preservedRefs), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\x00", 2)
+		if len(parts) != 2 {
+			return fmt.Errorf("parse provision source preserved ref %q", line)
+		}
+		// A branch that still points exactly at the immutable base carries no
+		// unique work. The clone/empty-source default branch has that shape, so
+		// allowing it preserves normal cleanup while any advanced branch or stash
+		// fails closed before repository deletion.
+		if parts[1] != base {
+			return fmt.Errorf("task repository contains preserved ref %s; restore or drop it before cleanup", parts[0])
+		}
+	}
+	return nil
+}
+
+// CleanupWithHook runs retire exactly once after the initial non-destructive
+// cleanliness validation and before the first destructive removal. The ordering
+// matters for shared-SQL service tasks: if retirement itself fails, cleanup
+// must fail closed before deleting either the worktree or workspace.json.
+// Preserved Git refs are validated both before and after retirement: the first
+// check prevents a pre-existing branch from causing a retired-but-present
+// task, while the second catches operator refs created during the retirement
+// window. The inverse ordering cannot be atomic because files and SQL are
+// separate systems, so a later filesystem failure may still leave the task
+// retired but recoverable only through explicit reinstatement.
 func CleanupWithHook(ctx context.Context, state, id string, retire func(context.Context) error) error {
 	w, err := Open(ctx, state, id)
 	if err != nil {
@@ -592,56 +635,30 @@ func CleanupWithHook(ctx context.Context, state, id string, retire func(context.
 		if dirty != "" || head != w.Base {
 			return errors.New("task worktree contains changes, ignored files, or commits; preserve them before cleanup")
 		}
-		// A stash or saved branch makes both porcelain status and HEAD look
-		// clean after the operator returns to the base commit, even though the
-		// ref deliberately preserves work. For ordinary repositories those refs
-		// survive cleanup because only the linked worktree is removed. A
-		// provision-owned source cache is different: successful cleanup deletes
-		// the repository itself, so the same validation would silently destroy
-		// the preserved commit. Remote-tracking refs are restorable clone
-		// metadata and framework checkpoint refs are coder-owned recovery state;
-		// local heads and the stash are the operator-controlled refs that can
-		// hide unique commits in this cache. Check them before the first
-		// destructive filesystem operation, using the same cache-layout
-		// recognition as the later deletion rule rather than merely guessing from
-		// the current task ID.
-		_, _, _, cacheOwned, err := provisionSourceCacheForRepository(state, w.Repository)
-		if err != nil {
+		// Validate before retirement so a pre-existing saved branch cannot turn
+		// cleanup into a revoked-but-still-present task. Retirement may perform
+		// shared-SQL operations and is not instantaneous, so validate again after
+		// it before the first destructive filesystem operation; a branch or stash
+		// created during that window must still fail closed rather than be
+		// deleted as cache contents.
+		if err := validateProvisionSourcePreservedRefs(ctx, state, w.Repository, w.Base); err != nil {
 			return err
-		}
-		if cacheOwned {
-			preservedRefs, err := git(ctx, w.Repository, "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads", "refs/stash")
-			if err != nil {
-				return fmt.Errorf("inspect provision source preserved refs: %w", err)
-			}
-			for _, line := range strings.Split(strings.TrimSpace(preservedRefs), "\n") {
-				if line == "" {
-					continue
-				}
-				parts := strings.SplitN(line, "\x00", 2)
-				if len(parts) != 2 {
-					return fmt.Errorf("parse provision source preserved ref %q", line)
-				}
-				// A branch that still points exactly at the immutable base carries
-				// no unique work. The clone/empty-source default branch has that
-				// shape, so allowing it preserves normal cleanup while any advanced
-				// branch or stash fails closed before repository deletion.
-				if parts[1] != w.Base {
-					return fmt.Errorf("task repository contains preserved ref %s; restore or drop it before cleanup", parts[0])
-				}
-			}
 		}
 		if retire != nil {
 			if err := retire(ctx); err != nil {
 				return err
 			}
 		}
+		if err := validateProvisionSourcePreservedRefs(ctx, state, w.Repository, w.Base); err != nil {
+			return err
+		}
 		if _, err := git(ctx, w.Repository, "worktree", "remove", "--", w.Path); err != nil {
 			return err
 		}
 		// Clone-backed remote intake and empty-workspace intake keep their parent
-		// repository inside worker state solely so the task worktree has Git metadata. Once Git has
-		// removed that worktree registration and checkout, retaining the clone is
+		// repository inside worker state solely so the task worktree has Git
+		// metadata. Once Git has removed that worktree registration and checkout,
+		// retaining the clone is
 		// pure disk pressure rather than recovery evidence. Delete it before the
 		// workspace record disappears. File deletion and record removal cannot be
 		// one atomic operation, so a failure here remains operator-visible through

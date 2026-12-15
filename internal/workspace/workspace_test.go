@@ -551,6 +551,45 @@ func TestCleanupProvisionSourcePreservesSavedBranch(t *testing.T) {
 	}
 }
 
+func TestCleanupDetectsBranchCreatedDuringRetirement(t *testing.T) {
+	state := t.TempDir()
+	id := "task-latebranch"
+	source, err := ProvisionSourceRepositoryPath(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := InitializeEmptyRepository(t.Context(), source); err != nil {
+		t.Fatal(err)
+	}
+	w, err := PrepareWithID(t.Context(), source, state, false, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retire := func(context.Context) error {
+		if err := os.WriteFile(filepath.Join(w.Path, "late.txt"), []byte("created during retirement"), 0o600); err != nil {
+			return err
+		}
+		mustGit(t, w.Path, "checkout", "-q", "-b", "late-work")
+		mustGit(t, w.Path, "add", "late.txt")
+		commit(t, w.Path)
+		mustGit(t, w.Path, "checkout", "-q", "--detach", w.Base)
+		return nil
+	}
+	if err := CleanupWithHook(t.Context(), state, id, retire); err == nil {
+		t.Fatal("cleanup deleted a branch created while retirement was in progress")
+	}
+	if !IsGitWorktree(t.Context(), source) {
+		t.Fatal("cleanup deleted the provision source repository despite the late saved branch")
+	}
+	if got := mustGit(t, source, "rev-parse", "refs/heads/late-work"); got == w.Base {
+		t.Fatalf("late branch still points at base %q", got)
+	}
+	mustGit(t, source, "branch", "-D", "late-work")
+	if err := Cleanup(t.Context(), state, id); err != nil {
+		t.Fatalf("cleanup after dropping late branch: %v", err)
+	}
+}
+
 func TestCleanupSharedProvisionSourcePreservesSavedBranch(t *testing.T) {
 	state := t.TempDir()
 	ownerID := "task-cacheowner"
