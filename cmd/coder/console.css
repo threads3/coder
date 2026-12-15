@@ -740,6 +740,9 @@ td button { margin: 0 3px 3px 0; }
   background: transparent;
 }
 .detail-tabs::-webkit-scrollbar { display: none; }
+/* Progressive disclosure uses the hidden attribute on both irrelevant tabs and
+   a one-entry tab list. Keep it authoritative even though the list is flex. */
+.detail-tabs[hidden], .detail-tab[hidden] { display: none !important; }
 .detail-tab {
   height: 30px;
   padding: 0 10px;
