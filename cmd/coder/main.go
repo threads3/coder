@@ -272,7 +272,7 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, stat
 		fmt.Fprintln(stderr, "coder:", err)
 		result.Status = t3.Failed
 	}
-	patchFile, patchError := writeIssuePatchArtifact(ctx, state, w, stderr)
+	patchFile, patchError := writeCurrentPatchArtifact(ctx, state, w, stderr)
 	evidenceFile, evidenceError := writeIssueEvidenceArtifact(state, w, result)
 	if evidenceError != nil {
 		fmt.Fprintln(stderr, "coder: test evidence artifact unavailable:", evidenceError)
@@ -335,17 +335,6 @@ func writeCurrentPatchArtifact(ctx context.Context, state string, w workspace.Wo
 		return "", err.Error()
 	}
 	return artifact.Path, ""
-}
-
-// writeIssuePatchArtifact is the post-run automatic artifact path. Routine
-// model runs only pay for patch extraction on GitHub-issue tasks; explicit
-// patch/restore operations call writeCurrentPatchArtifact directly because
-// the operator has already made the current diff reviewable.
-func writeIssuePatchArtifact(ctx context.Context, state string, w workspace.Workspace, stderr io.Writer) (string, string) {
-	if w.IssueURL == "" {
-		return "", ""
-	}
-	return writeCurrentPatchArtifact(ctx, state, w, stderr)
 }
 
 func exitCode(status t3.Status) int {

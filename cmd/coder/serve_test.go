@@ -2307,6 +2307,43 @@ func TestWriteServiceReviewArtifactsEmptyWorkspace(t *testing.T) {
 	}
 }
 
+func TestWriteServiceReviewArtifactsRegularWorkspace(t *testing.T) {
+	repo, state := coderTestRoot(t), coderTestRoot(t)
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+	w, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.Path, "notes.md"), []byte("# Notes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeServiceReviewArtifacts(t.Context(), state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{}, "")
+
+	taskDir, err := workspace.TaskDir(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch, err := os.ReadFile(filepath.Join(taskDir, "patch.diff"))
+	if err != nil {
+		t.Fatalf("regular workspace patch artifact: %v", err)
+	}
+	if !bytes.Contains(patch, []byte("notes.md")) || !bytes.Contains(patch, []byte("# Notes")) {
+		t.Fatalf("regular workspace patch missing created file: %s", patch)
+	}
+	if _, err := os.Stat(filepath.Join(taskDir, "evidence.json")); err != nil {
+		t.Fatalf("regular workspace evidence artifact: %v", err)
+	}
+}
+
 func TestWriteServiceReviewArtifactsAfterCancellation(t *testing.T) {
 	repo, state := coderTestRoot(t), coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")

@@ -1716,10 +1716,11 @@ type serviceArtifactError struct {
 	Error string    `json:"error"`
 }
 
-// writeServiceReviewArtifacts gives service-started issue tasks the same local
-// review artifacts as headless CLI issue runs. Empty workspaces are included
-// because their operator did not provide another project checkout in which
-// the created files can be reviewed. The hook is intentionally best-effort
+// writeServiceReviewArtifacts gives service-started tasks the same local
+// review artifacts as headless CLI runs. This is task-scoped rather than
+// issue-scoped because coder is a general workspace agent: a local writing or
+// analysis task can create exactly the same reviewable files and validation
+// evidence as a GitHub issue task. The hook is intentionally best-effort
 // because the model's durable result is already authoritative; artifact I/O
 // failures are appended to a local diagnostic file instead of rewriting the
 // run outcome or causing a replay loop.
@@ -1748,13 +1749,10 @@ func writeServiceReviewArtifacts(ctx context.Context, state, id, thread string, 
 	if thread != t3.ServiceThreadID(id) && thread != w.Thread {
 		// Workspace agents can also serve operator-created REST threads. Those
 		// threads are not the issue's canonical execution history, so merging
-		// their commands would misrepresent unrelated work as verification for
-		// the issue patch. The active workspace thread is different: `/fork`
+		// their commands would misrepresent unrelated work as validation for
+		// the task patch. The active workspace thread is different: `/fork`
 		// deliberately moves the task conversation there, and later approved or
-		// revised execution is still evidence for the same issue.
-		return
-	}
-	if w.IssueURL == "" && !w.EmptyWorkspace {
+		// revised execution is still evidence for the same task.
 		return
 	}
 	transport = true
