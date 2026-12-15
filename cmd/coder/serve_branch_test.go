@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
@@ -380,6 +381,9 @@ func TestBranchControlBlockLifecycleBoundaries(t *testing.T) {
 	if err := branchControlBlock(item, t3.ServiceWorkerAssignment{}, false, activeMigration, "local"); !errors.Is(err, errBranchMigrationActive) {
 		t.Fatalf("active migration branch err=%v", err)
 	}
+	if err := branchControlBlock(item, remoteAssignment, true, activeMigration, "local"); !errors.Is(err, errBranchMigrationActive) {
+		t.Fatalf("active migration should precede remote branch err=%v", err)
+	}
 	completedMigration := &t3.ServiceMigration{State: t3.ServiceMigrationCompleted}
 	if err := branchControlBlock(item, t3.ServiceWorkerAssignment{}, false, completedMigration, "local"); err != nil {
 		t.Fatalf("completed migration should leave object checks authoritative: %v", err)
@@ -388,5 +392,244 @@ func TestBranchControlBlockLifecycleBoundaries(t *testing.T) {
 	inPlace.InPlace = true
 	if err := branchControlBlock(inPlace, t3.ServiceWorkerAssignment{}, false, nil, "local"); !errors.Is(err, errBranchInPlaceWorkspace) {
 		t.Fatalf("in-place branch err=%v", err)
+	}
+}
+
+// TestRemoteBranchProvisionEndToEnd proves the control-plane path honestly:
+// the console only writes a deterministic shared-SQL operation, while the
+// owning worker materializes the independent worktree/thread from the exact
+// pinned post-turn checkpoint after revalidating placement and migration state.
+func TestRemoteBranchProvisionEndToEnd(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeChatCompletionFixture(w, map[string]any{"content": "remote branchable reply"}, "stop")
+	}))
+	defer provider.Close()
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "fixture")
+
+	ctx := context.Background()
+	root := coderTestRoot(t)
+	repo := provisionTestRepo(t, root, "remote-branch-source-repo")
+	targetState := filepath.Join(root, "target-state")
+	controlState := filepath.Join(root, "control-state")
+	dbPath := t3.ServiceStorePath(targetState)
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	openStore := func(identity string) *t3.ServiceStore {
+		t.Helper()
+		identityDir := filepath.Join(root, identity)
+		if err := os.MkdirAll(identityDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		store, err := t3.OpenServiceStoreWithPlacementIdentity(dbPath, identityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	controlService, err := t3.NewService(t3.ServiceConfig{Store: openStore("control-identity"), DisableWorkers: true, Token: "test-token", WorkerHeartbeatInterval: 20 * time.Millisecond}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controlService.Close()
+	targetService, err := t3.NewService(t3.ServiceConfig{Store: openStore("target-identity"), Workers: 1, Token: "test-token", WorkerHeartbeatInterval: 20 * time.Millisecond}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer targetService.Close()
+	if controlService.ExecutionPlacement() == targetService.ExecutionPlacement() {
+		t.Fatal("test placements must be distinct")
+	}
+
+	item, err := workspace.Prepare(ctx, repo, targetState, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.Model = "openai:fixture"
+	item.ApprovalMode = "auto"
+	item.SessionBackend = workspace.SessionBackendSharedSQL
+	item.Thread = t3.ServiceThreadID(item.ID)
+	if err := item.Save(targetState); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(item.Path, "sample.txt"), []byte("remote checkpoint state\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exported, err := serviceWorkspaceFor(ctx, targetState, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := targetService.RegisterWorkspace(exported); err != nil {
+		t.Fatal(err)
+	}
+	targetControl := serviceControl{state: targetState, service: targetService}
+	targetAPI := httptest.NewServer(targetControl.handler("test-token", targetService.Handler()))
+	defer targetAPI.Close()
+	code, body := serviceControlRequest(t, targetAPI.Client(), "POST", targetAPI.URL+"/v1/threads", "test-token", map[string]string{"agent": item.ID, "id": item.Thread})
+	if code != http.StatusCreated {
+		t.Fatalf("create target thread %d: %s", code, body)
+	}
+	code, body = serviceControlRequest(t, targetAPI.Client(), "POST", targetAPI.URL+"/v1/threads/"+url.PathEscape(item.Thread)+"/runs", "test-token", map[string]any{"agent": item.ID, "prompt": "produce remote branch reply"})
+	if code != http.StatusOK {
+		t.Fatalf("target run %d: %s", code, body)
+	}
+	var run struct {
+		Status string `json:"status"`
+		Error  string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &run); err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != "done" || run.Error != "" {
+		t.Fatalf("target run %+v body=%s", run, body)
+	}
+	assignment, err := targetService.WorkerAssignment(ctx, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assignment.State != t3.ServiceWorkerAssignmentActive || assignment.Placement != targetService.ExecutionPlacement() {
+		t.Fatalf("source assignment %+v", assignment)
+	}
+	if err := targetService.PublishWorkerHeartbeatNow(ctx, item.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	readerStore := openStore("reader-identity")
+	defer readerStore.Close()
+	threadHandle, err := readerStore.Threads.Open(ctx, item.Thread, log.ReadOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := log.All(ctx, threadHandle)
+	closeErr := threadHandle.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	replyEntry := ""
+	for _, entry := range entries {
+		if entry.Type != log.Message.Name() {
+			continue
+		}
+		message, err := log.Message.Decode(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if message.Role == schema.RoleAssistant {
+			replyEntry = entry.ID
+		}
+	}
+	if replyEntry == "" {
+		t.Fatal("assistant reply entry not found")
+	}
+
+	control := serviceControl{state: controlState, service: controlService}
+	controlAPI := httptest.NewServer(control.handler("test-token", controlService.Handler()))
+	defer controlAPI.Close()
+	branchBody := map[string]string{"entry_id": replyEntry, "idempotency_key": "remote-branch-key-0001"}
+	code, body = serviceControlRequest(t, controlAPI.Client(), "POST", controlAPI.URL+"/coder/v1/tasks/"+item.ID+"/branch", "test-token", branchBody)
+	if code != http.StatusAccepted {
+		t.Fatalf("remote branch admission %d: %s", code, body)
+	}
+	var response serviceBranchResponse
+	if err := json.Unmarshal(body, &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.TaskID == "" || response.ProvisionState != t3.ServiceProvisionPending || response.BoundaryEntry == "" || response.Checkpoint == "" || response.Thread != "" || response.Status != t3.ServiceProvisionPending {
+		t.Fatalf("remote branch response %+v", response)
+	}
+	// A repeated same-key browser retry before the worker scan is the exact
+	// network-uncertainty case: it must observe the same row rather than create
+	// a second mutation or incorrectly claim that files already exist.
+	code, body = serviceControlRequest(t, controlAPI.Client(), "POST", controlAPI.URL+"/coder/v1/tasks/"+item.ID+"/branch", "test-token", branchBody)
+	if code != http.StatusAccepted {
+		t.Fatalf("remote branch retry before scan %d: %s", code, body)
+	}
+	var retryResponse serviceBranchResponse
+	if err := json.Unmarshal(body, &retryResponse); err != nil {
+		t.Fatal(err)
+	}
+	if retryResponse.TaskID != response.TaskID || retryResponse.ProvisionState != t3.ServiceProvisionPending {
+		t.Fatalf("remote branch retry response %+v", retryResponse)
+	}
+	if _, err := workspace.Open(ctx, targetState, response.TaskID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("branch workspace exists before owning worker scan: %v", err)
+	}
+
+	// The control plane cannot prove remote Git-object availability. Delete the
+	// exact commit ref before the first worker claim to prove that failure is
+	// recorded on the provision row, that the same browser key is the explicit
+	// retry edge, and that restoring the object allows the same deterministic
+	// branch identity to complete instead of creating a duplicate task.
+	commitRef, _, _, err := t3.CheckpointRefs(response.Checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit := strings.TrimSpace(gitTest(t, item.Path, "rev-parse", "--verify", commitRef+"^{commit}"))
+	gitTest(t, item.Path, "update-ref", "-d", commitRef)
+	if _, _, scanWarnings := scanServiceWorkspacesWithMigrations(ctx, targetState, targetService, ""); len(scanWarnings) != 0 {
+		t.Fatalf("target scan warnings after missing-ref failure: %v", scanWarnings)
+	}
+	failedProvision, err := controlService.ServiceProvision(ctx, response.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failedProvision.State != t3.ServiceProvisionFailed || !strings.Contains(failedProvision.Error, "not present") {
+		t.Fatalf("missing-ref branch provision %+v", failedProvision)
+	}
+	gitTest(t, item.Path, "update-ref", commitRef, commit)
+	code, body = serviceControlRequest(t, controlAPI.Client(), "POST", controlAPI.URL+"/coder/v1/tasks/"+item.ID+"/branch", "test-token", branchBody)
+	if code != http.StatusAccepted {
+		t.Fatalf("remote branch failed-row retry admission %d: %s", code, body)
+	}
+	var retryAfterFailure serviceBranchResponse
+	if err := json.Unmarshal(body, &retryAfterFailure); err != nil {
+		t.Fatal(err)
+	}
+	if retryAfterFailure.TaskID != response.TaskID || retryAfterFailure.ProvisionState != t3.ServiceProvisionPending {
+		t.Fatalf("remote branch failed-row retry response %+v", retryAfterFailure)
+	}
+
+	if _, _, scanWarnings := scanServiceWorkspacesWithMigrations(ctx, targetState, targetService, ""); len(scanWarnings) != 0 {
+		t.Fatalf("target scan warnings: %v", scanWarnings)
+	}
+	provision, err := controlService.ServiceProvision(ctx, response.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provision.State != t3.ServiceProvisionCompleted || provision.RunID != "" {
+		t.Fatalf("completed branch provision %+v", provision)
+	}
+	if provision.Spec.SourceKind != t3.ServiceProvisionSourceBranch || provision.Spec.Source != item.ID || provision.Spec.BranchSourceThread != item.Thread || provision.Spec.BranchCheckpoint != response.Checkpoint {
+		t.Fatalf("branch provision spec %+v", provision.Spec)
+	}
+	branch, err := workspace.Open(ctx, targetState, response.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if branch.BranchSourceTaskID != item.ID || branch.BranchBoundaryEntry != response.BoundaryEntry || branch.Thread != t3.ServiceThreadID(response.TaskID) {
+		t.Fatalf("remote branch workspace %+v", branch)
+	}
+	raw, err := os.ReadFile(filepath.Join(branch.Path, "sample.txt"))
+	if err != nil || string(raw) != "remote checkpoint state\n" {
+		t.Fatalf("remote branch sample contents=%q err=%v", raw, err)
+	}
+	diff := gitTest(t, branch.Path, "diff", "--name-only", "HEAD", "--")
+	if !strings.Contains(diff, "sample.txt") {
+		t.Fatalf("remote branch inherited state is not reviewable against base HEAD: %q", diff)
+	}
+	code, body = serviceControlRequest(t, controlAPI.Client(), "POST", controlAPI.URL+"/coder/v1/tasks/"+item.ID+"/branch", "test-token", branchBody)
+	if code != http.StatusOK {
+		t.Fatalf("remote branch retry after completion %d: %s", code, body)
+	}
+	var completedResponse serviceBranchResponse
+	if err := json.Unmarshal(body, &completedResponse); err != nil {
+		t.Fatal(err)
+	}
+	if completedResponse.TaskID != response.TaskID || completedResponse.ProvisionState != t3.ServiceProvisionCompleted || completedResponse.Status != "existing" || completedResponse.Thread != t3.ServiceThreadID(response.TaskID) {
+		t.Fatalf("completed remote branch response %+v", completedResponse)
 	}
 }

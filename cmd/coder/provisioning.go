@@ -496,6 +496,77 @@ func resetIncompleteProvisionWorkspace(ctx context.Context, repository, state, t
 	return nil
 }
 
+func serviceMigrationRecord(ctx context.Context, service *t3.Service, task string) (*t3.ServiceMigration, error) {
+	migration, err := service.ServiceMigration(ctx, task)
+	if errors.Is(err, t3.ErrServiceMigrationNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &migration, nil
+}
+
+// executeServiceBranchProvision materializes a control-plane branch on the
+// worker that owns the source execution domain. The row is only a claim: all
+// placement, migration, snapshot and Git-object facts are re-read here after
+// claiming because a browser response cannot be a transaction with either the
+// remote checkout or lifecycle changes.
+func executeServiceBranchProvision(ctx context.Context, state string, service *t3.Service, tokenFile string, provision t3.ServiceProvision) (string, error) {
+	spec := provision.Spec
+	if service.ExecutionPlacement() != provision.TargetPlacement {
+		return "", fmt.Errorf("branch provision target %q is not this execution placement %q", provision.TargetPlacement, service.ExecutionPlacement())
+	}
+	if err := service.CheckStoreConfigCurrent(); err != nil {
+		return "", err
+	}
+	item, err := workspace.Open(ctx, state, spec.Source)
+	if err != nil {
+		return "", fmt.Errorf("open branch source workspace: %w", err)
+	}
+	assignment, err := service.WorkerAssignment(ctx, spec.Source)
+	hasAssignment := true
+	if errors.Is(err, t3.ErrServiceWorkerAssignmentNotFound) || errors.Is(err, t3.ErrServiceWorkerAssignmentUnavailable) {
+		hasAssignment = false
+	} else if err != nil {
+		return "", fmt.Errorf("read branch source worker assignment: %w", err)
+	}
+	// Remote branch rows are routing claims, not first-use placement ownership.
+	// They are valid only while the exact preallocated target remains the active
+	// assignment; otherwise migration/decommission could make a control-plane
+	// worker mutate a checkout it no longer owns.
+	if !hasAssignment || assignment.State != t3.ServiceWorkerAssignmentActive || assignment.Placement != provision.TargetPlacement || assignment.Placement != service.ExecutionPlacement() {
+		return "", fmt.Errorf("branch source task is no longer actively assigned to target placement %q", provision.TargetPlacement)
+	}
+	migration, err := serviceMigrationRecord(ctx, service, spec.Source)
+	if err != nil {
+		return "", fmt.Errorf("read branch source migration state: %w", err)
+	}
+	if err := branchControlBlock(item, assignment, hasAssignment, migration, service.ExecutionPlacement()); err != nil {
+		return "", err
+	}
+	// The pinned source thread remains valid even if the operator later forks
+	// the source task onto a new active branch: threads are immutable
+	// conversation branches, and the provision must never silently retarget to
+	// whichever branch happens to be active when the worker claims it.
+	boundary := spec.BranchBoundaryEntry
+	if boundary == "" {
+		return "", errors.New("branch provision has an empty boundary entry")
+	}
+	snapshot, err := service.TurnSnapshot(ctx, spec.Source, boundary)
+	if err != nil {
+		return "", fmt.Errorf("read pinned branch turn snapshot: %w", err)
+	}
+	if snapshot.Error != "" || snapshot.Checkpoint == "" {
+		return "", fmt.Errorf("%w: %s", errBranchSnapshotUnhealthy, snapshot.Error)
+	}
+	if snapshot.Checkpoint != spec.BranchCheckpoint {
+		return "", fmt.Errorf("branch turn snapshot checkpoint changed from pinned %q to %q", spec.BranchCheckpoint, snapshot.Checkpoint)
+	}
+	_, _, warning, err := createServiceBranchWorkspaceWithCreationLock(ctx, state, service, tokenFile, item, spec.BranchSourceThread, boundary, snapshot, provision.Task)
+	return warning, err
+}
+
 // executeServiceProvision performs the worker-local half of remote intake. The
 // order is deliberate: materialize and record a constructible workspace first,
 // register the factory second, and only then publish the first durable input.
@@ -503,6 +574,10 @@ func resetIncompleteProvisionWorkspace(ctx context.Context, repository, state, t
 // crash after admission is bounded by the provisioning-stable input key.
 func executeServiceProvision(ctx context.Context, state string, service *t3.Service, tokenFile string, provision t3.ServiceProvision) (runID, warning string, err error) {
 	spec := provision.Spec
+	if spec.SourceKind == t3.ServiceProvisionSourceBranch {
+		warning, err := executeServiceBranchProvision(ctx, state, service, tokenFile, provision)
+		return "", warning, err
+	}
 	// Validate execution-environment dependent settings before any clone or
 	// workspace mutation. A missing worker credential or malformed approval mode
 	// is a clean provisioning failure, not a partially materialized checkout that

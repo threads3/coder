@@ -2395,6 +2395,27 @@ async function main() {
       const button = card && [...card.querySelectorAll('.branch-actions button')].find((node) => node.textContent === 'Branch');
       return !!(button && !button.disabled);
     })()`), 'branch action on completed assistant reply', 10000, 250);
+    const remoteBranchProbe = await cdp.evaluate(`(() => {
+      const detail = state.selectedDetail;
+      const record = state.transcripts.get(state.selected);
+      if (!detail || !record) return { error: 'missing detail or transcript' };
+      const active = activeTranscriptBranch(record.items || []);
+      const entryID = branchableReplyEntries(active.branch).values().next().value;
+      if (!entryID) return { error: 'missing branchable entry' };
+      const originalRemote = detail.remote;
+      detail.remote = true;
+      const stillEligible = branchableReplyEntries(active.branch).has(entryID);
+      const key = branchRequestKey(detail.task_id, entryID);
+      state.branchProvisionRequests.set(key, { taskID: detail.task_id, entryID, branchTaskID: 'task-remote-probe', state: 'pending', error: '' });
+      renderTranscript(record);
+      const pendingCopy = [...document.querySelectorAll('#transcriptList .branch-confirm-copy')].map((node) => node.textContent).join('\\n');
+      state.branchProvisionRequests.delete(key);
+      detail.remote = originalRemote;
+      renderTranscript(record);
+      return { stillEligible, pendingCopy };
+    })()`);
+    assert.equal(remoteBranchProbe.stillEligible, true, 'remote shared-SQL tasks keep the real branch affordance');
+    assert.ok(remoteBranchProbe.pendingCopy.includes('pending on the owning worker'), 'async remote branch state is visible inline');
     const branchConfirmation = await cdp.evaluate(`(() => {
       const card = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
       const button = card && [...card.querySelectorAll('.branch-actions button')].find((node) => node.textContent === 'Branch');
