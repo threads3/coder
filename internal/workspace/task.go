@@ -597,25 +597,43 @@ func CleanupWithHook(ctx context.Context, state, id string, retire func(context.
 				return err
 			}
 		}
-		// A stash makes both porcelain status and HEAD look clean even though the
-		// operator deliberately preserved work in repository refs. For ordinary
-		// repositories that ref survives cleanup because only the linked worktree
-		// is removed. A provision-owned source cache is different: successful
-		// cleanup deletes the repository itself, so the same validation would
-		// silently destroy the stash. Check this before the first destructive
-		// filesystem operation; the exact ownership test must match the later
-		// cache deletion rule rather than merely guessing from the task ID.
+		// A stash or saved branch makes both porcelain status and HEAD look
+		// clean after the operator returns to the base commit, even though the
+		// ref deliberately preserves work. For ordinary repositories those refs
+		// survive cleanup because only the linked worktree is removed. A
+		// provision-owned source cache is different: successful cleanup deletes
+		// the repository itself, so the same validation would silently destroy
+		// the preserved commit. Remote-tracking refs are restorable clone
+		// metadata and framework checkpoint refs are coder-owned recovery state;
+		// local heads and the stash are the operator-controlled refs that can
+		// hide unique commits in this cache. Check them before the first
+		// destructive filesystem operation, using the exact ownership test that
+		// matches the later cache deletion rule rather than merely guessing from
+		// the task ID.
 		cacheRepository, err := ProvisionSourceRepositoryPath(state, id)
 		if err != nil {
 			return err
 		}
 		if w.Repository == cacheRepository {
-			stashRefs, err := git(ctx, w.Repository, "for-each-ref", "--format=%(refname)", "refs/stash")
+			preservedRefs, err := git(ctx, w.Repository, "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads", "refs/stash")
 			if err != nil {
-				return fmt.Errorf("inspect provision source stash refs: %w", err)
+				return fmt.Errorf("inspect provision source preserved refs: %w", err)
 			}
-			if strings.TrimSpace(stashRefs) != "" {
-				return errors.New("task repository contains stashed changes; restore or drop them before cleanup")
+			for _, line := range strings.Split(strings.TrimSpace(preservedRefs), "\n") {
+				if line == "" {
+					continue
+				}
+				parts := strings.SplitN(line, "\x00", 2)
+				if len(parts) != 2 {
+					return fmt.Errorf("parse provision source preserved ref %q", line)
+				}
+				// A branch that still points exactly at the immutable base carries
+				// no unique work. The clone/empty-source default branch has that
+				// shape, so allowing it preserves normal cleanup while any advanced
+				// branch or stash fails closed before repository deletion.
+				if parts[1] != w.Base {
+					return fmt.Errorf("task repository contains preserved ref %s; restore or drop it before cleanup", parts[0])
+				}
 			}
 		}
 		if _, err := git(ctx, w.Repository, "worktree", "remove", "--", w.Path); err != nil {

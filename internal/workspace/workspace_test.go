@@ -503,6 +503,47 @@ func TestPrepareBranchFailureCleansUnpublishedWorktree(t *testing.T) {
 	}
 }
 
+func TestCleanupProvisionSourcePreservesSavedBranch(t *testing.T) {
+	state := t.TempDir()
+	id := "task-cleanupbranch"
+	source, err := ProvisionSourceRepositoryPath(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := InitializeEmptyRepository(t.Context(), source); err != nil {
+		t.Fatal(err)
+	}
+	w, err := PrepareWithID(t.Context(), source, state, false, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.Path, "saved.txt"), []byte("saved work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, w.Path, "checkout", "-q", "-b", "saved-work")
+	mustGit(t, w.Path, "add", "saved.txt")
+	commit(t, w.Path)
+	mustGit(t, w.Path, "checkout", "-q", "--detach", w.Base)
+
+	if err := Cleanup(t.Context(), state, id); err == nil {
+		t.Fatal("cleanup succeeded while the provision repository held a saved branch")
+	}
+	if !IsGitWorktree(t.Context(), source) {
+		t.Fatal("cleanup deleted the provision source repository despite the saved branch")
+	}
+	if got := mustGit(t, source, "rev-parse", "refs/heads/saved-work"); got == w.Base {
+		t.Fatalf("saved branch still points at base %q", got)
+	}
+
+	mustGit(t, source, "branch", "-D", "saved-work")
+	if err := Cleanup(t.Context(), state, id); err != nil {
+		t.Fatalf("cleanup after dropping saved branch: %v", err)
+	}
+	if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("provision source after clean cleanup: %v", err)
+	}
+}
+
 func TestInitializeEmptyRepositoryIgnoresInheritedSigningConfig(t *testing.T) {
 	t.Setenv("GIT_CONFIG_COUNT", "1")
 	t.Setenv("GIT_CONFIG_KEY_0", "commit.gpgsign")
