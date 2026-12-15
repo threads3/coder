@@ -9,7 +9,7 @@ v0 同时建立中英双语界面基础：首先支持 English 和简体中文�
 ## 定位修正
 
 1. 面向用户的核心文案不再说 “coding task”。首页、intake、composer 和 suggestion 聚焦“描述要完成的工作”；文件、代码、文档和自动化都是 workspace 中的任务形态。主 agent workflow prompt 同步从“coding agent”修正为 general-purpose workspace agent；编码任务仍保留 code/test/semantic_review 的严格路径，非编码任务使用文件复查和任务适配验证，不强行要求测试；prompt 还要求模型默认使用用户请求的语言回答，同时保持路径、命令、标识符和证据原文不变。
-2. 产品不谎称已经支持任意无 workspace 的通用云任务。v0 支持两种诚实路径：operator 提供项目文件夹（远程 clone URL 仍必须显式选择目标 execution-domain placement），或留空后由本机 worker 创建一个空的隔离 workspace。空 workspace 在内部仍使用 coder 已有的 checkpoint/patch 安全边界：服务先创建一个 worker-owned empty source repository 和一条空 root commit，再创建普通 detached task worktree；因此通用任务创建的文件仍可审查为 patch。服务运行到达终态后也会为 empty workspace 写本地 patch/evidence artifact，因为 operator 没有另一个项目 checkout 可用来检查结果；普通仓库任务仍保持历史上的 issue-only 自动提取成本边界。它不声称能访问 operator 未提供的任意本地文件，也不是云沙箱。
+2. 产品不谎称已经支持任意无 workspace 的通用云任务。v0 支持两种诚实路径：operator 提供项目文件夹（远程 clone URL 仍必须显式选择目标 execution-domain placement），或留空后由本机 worker 创建一个空的隔离 workspace。空 workspace 在内部仍使用 coder 已有的 checkpoint/patch 安全边界：服务先创建一个 worker-owned empty source repository 和一条空 root commit，再创建普通 detached task worktree；因此通用任务创建的文件仍可审查为 patch。服务运行到达终态后也会为 empty workspace 写本地 patch/evidence artifact，因为 operator 没有另一个项目 checkout 可用来检查结果。后续通用 Agent 渐进披露里程碑把同一 task-scoped 提取扩展到普通仓库任务：非编码任务创建的文档、数据或脚本同样需要可审查结果；headless JSONL CLI 仍保持历史上的 issue-only 自动提取兼容边界。它不声称能访问 operator 未提供的任意本地文件，也不是云沙箱。
 3. 技术控制仍保留，但归入 Options/Advanced/Operations。小白用户首要路径是：输入任务 → 选择或确认工作区 → 观察会话 → 审批/继续 → 查看结果。
 4. agent/model/thread/checkpoint/run 等内部词不翻译成用户必须理解的术语；需要显示时优先使用“会话、运行、结果、待确认、工作区”。
 

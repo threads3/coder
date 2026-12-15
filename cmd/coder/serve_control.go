@@ -1758,6 +1758,14 @@ func writeServiceReviewArtifacts(ctx context.Context, state, id, thread string, 
 	transport = true
 	if _, patchError := writeCurrentPatchArtifact(artifactCtx, state, w, io.Discard); patchError != "" {
 		recordServiceArtifactError(state, id, "patch", errors.New(patchError))
+		// The mutable top-level patch is a current-workspace projection, not
+		// immutable historical evidence. Once extraction fails, the previous bytes
+		// may describe an older run (for example before a user-requested local
+		// commit) and must not remain clickable as the ready result. Immutable
+		// before/after copies are preserved separately by restore artifact history.
+		if err := removeServicePatchArtifact(state, id); err != nil {
+			recordServiceArtifactError(state, id, "patch", fmt.Errorf("remove stale patch artifact after extraction failure: %w", err))
+		}
 	}
 	cursors, err := readIssueEvidenceCursorSnapshot(state, id)
 	if err != nil {
@@ -1787,6 +1795,24 @@ func writeServiceReviewArtifacts(ctx context.Context, state, id, thread string, 
 	if _, err := writeTaskEvidenceArtifactWithCursors(state, w, result, transcript.Cursors); err != nil {
 		recordServiceArtifactError(state, id, "evidence", err)
 	}
+}
+
+// removeServicePatchArtifact deletes only the mutable current patch projection.
+// It intentionally does not touch restore-scoped immutable copies: those copies
+// are labeled by checkpoint and direction, whereas an unlabeled top-level patch
+// has no honest meaning once the extraction that owns it has failed.
+func removeServicePatchArtifact(state, id string) error {
+	task, err := workspace.TaskDir(state, id)
+	if err != nil {
+		return err
+	}
+	var removalErrors []error
+	for _, name := range []string{"patch.diff", "patch.json"} {
+		if err := os.Remove(filepath.Join(task, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			removalErrors = append(removalErrors, fmt.Errorf("remove %s: %w", name, err))
+		}
+	}
+	return errors.Join(removalErrors...)
 }
 
 func recordServiceArtifactError(state, id, kind string, artifactErr error) {

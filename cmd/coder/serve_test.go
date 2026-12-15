@@ -2345,6 +2345,58 @@ func TestWriteServiceReviewArtifactsRegularWorkspace(t *testing.T) {
 	}
 }
 
+func TestWriteServiceReviewArtifactsRemovesStalePatchAfterAgentCommit(t *testing.T) {
+	repo, state := coderTestRoot(t), coderTestRoot(t)
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+	w, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.Path, "notes.md"), []byte("# Notes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeServiceReviewArtifacts(t.Context(), state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{}, "")
+
+	taskDir, err := workspace.TaskDir(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(taskDir, "patch.diff")); err != nil {
+		t.Fatalf("initial patch artifact: %v", err)
+	}
+
+	// A user can explicitly ask the general workspace agent to create a local
+	// commit. Patch extraction then correctly refuses to treat committed work as
+	// an uncommitted patch; the older mutable artifact must not remain visible as
+	// if it still described the current workspace.
+	gitTest(t, w.Path, "add", "notes.md")
+	gitTest(t, w.Path, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "agent commit")
+	writeServiceReviewArtifacts(t.Context(), state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{}, "")
+
+	if _, err := os.Stat(filepath.Join(taskDir, "patch.diff")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale patch.diff after agent commit err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(taskDir, "patch.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale patch.json after agent commit err=%v", err)
+	}
+	rawErrors, err := os.ReadFile(filepath.Join(taskDir, "artifact-errors.jsonl"))
+	if err != nil {
+		t.Fatalf("read artifact errors: %v", err)
+	}
+	if !strings.Contains(string(rawErrors), "final HEAD") {
+		t.Fatalf("missing patch extraction diagnostic: %s", rawErrors)
+	}
+}
+
 func TestWriteServiceReviewArtifactsBranchSkipsInheritedEvidence(t *testing.T) {
 	repo, state := coderTestRoot(t), coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")
@@ -2491,7 +2543,6 @@ func TestWriteServiceReviewArtifactsBranchSkipsInheritedEvidence(t *testing.T) {
 		t.Fatalf("same-workspace branch fork lost branch-local rerun evidence: %+v", evidence)
 	}
 }
-
 
 func TestWriteServiceReviewArtifactsAfterCancellation(t *testing.T) {
 	repo, state := coderTestRoot(t), coderTestRoot(t)
