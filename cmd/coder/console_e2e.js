@@ -804,20 +804,14 @@ async function main() {
       const titleRect = title.getBoundingClientRect();
       const tabsRect = document.querySelector('.detail-tabs').getBoundingClientRect();
       const overlap = Math.max(0, Math.min(titleRect.right, tabsRect.right) - Math.max(titleRect.left, tabsRect.left));
-      const probe = title.cloneNode(true);
-      probe.style.position = 'absolute';
-      probe.style.visibility = 'hidden';
-      probe.style.maxWidth = 'none';
-      probe.style.width = 'max-content';
-      // The h2's ellipsis/nowrap rules are scoped under .detail-header, so a
-      // clone appended to body must carry the one formatting property that
-      // defines its intrinsic single-line width. Without this, some browser
-      // font/layout combinations wrap the probe and the regression stops
-      // measuring overflow at all.
-      probe.style.whiteSpace = 'nowrap';
-      document.body.appendChild(probe);
-      const naturalWidth = probe.getBoundingClientRect().width;
-      probe.remove();
+      // Measure the text itself rather than cloning layout. A cloned h2 loses
+      // the scoped .detail-header cascade outside that container, and browser
+      // shrink-to-fit rules for positioned boxes can otherwise make the probe
+      // report the same constrained width it is supposed to expose.
+      const titleStyle = getComputedStyle(title);
+      const measure = document.createElement('canvas').getContext('2d');
+      measure.font = titleStyle.fontWeight + ' ' + titleStyle.fontSize + ' ' + titleStyle.fontFamily;
+      const naturalWidth = measure.measureText(title.textContent).width;
       const result = {
         overlap,
         titleRight: Math.round(titleRect.right),
