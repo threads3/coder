@@ -544,6 +544,51 @@ func TestCleanupProvisionSourcePreservesSavedBranch(t *testing.T) {
 	}
 }
 
+func TestCleanupSharedProvisionSourcePreservesSavedBranch(t *testing.T) {
+	state := t.TempDir()
+	ownerID := "task-cacheowner"
+	dependentID := "task-cachedependent"
+	source, err := ProvisionSourceRepositoryPath(state, ownerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := InitializeEmptyRepository(t.Context(), source); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := PrepareWithID(t.Context(), source, state, false, ownerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dependent, err := PrepareWithID(t.Context(), source, state, false, dependentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Cleanup(t.Context(), state, owner.ID); err != nil {
+		t.Fatalf("owner cleanup while dependent worktree remains: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dependent.Path, "saved.txt"), []byte("saved work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, dependent.Path, "checkout", "-q", "-b", "saved-work")
+	mustGit(t, dependent.Path, "add", "saved.txt")
+	commit(t, dependent.Path)
+	mustGit(t, dependent.Path, "checkout", "-q", "--detach", dependent.Base)
+	if err := Cleanup(t.Context(), state, dependent.ID); err == nil {
+		t.Fatal("last dependent cleanup succeeded while the shared provision repository held a saved branch")
+	}
+	if !IsGitWorktree(t.Context(), source) {
+		t.Fatal("dependent cleanup deleted the shared provision source despite the saved branch")
+	}
+	mustGit(t, source, "branch", "-D", "saved-work")
+	if err := Cleanup(t.Context(), state, dependent.ID); err != nil {
+		t.Fatalf("dependent cleanup after dropping saved branch: %v", err)
+	}
+	if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("shared provision source after final cleanup: %v", err)
+	}
+}
+
 func TestInitializeEmptyRepositoryIgnoresInheritedSigningConfig(t *testing.T) {
 	t.Setenv("GIT_CONFIG_COUNT", "1")
 	t.Setenv("GIT_CONFIG_KEY_0", "commit.gpgsign")

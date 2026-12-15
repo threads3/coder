@@ -607,14 +607,14 @@ func CleanupWithHook(ctx context.Context, state, id string, retire func(context.
 		// metadata and framework checkpoint refs are coder-owned recovery state;
 		// local heads and the stash are the operator-controlled refs that can
 		// hide unique commits in this cache. Check them before the first
-		// destructive filesystem operation, using the exact ownership test that
-		// matches the later cache deletion rule rather than merely guessing from
-		// the task ID.
-		cacheRepository, err := ProvisionSourceRepositoryPath(state, id)
+		// destructive filesystem operation, using the same cache-layout
+		// recognition as the later deletion rule rather than merely guessing from
+		// the current task ID.
+		_, _, _, cacheOwned, err := provisionSourceCacheForRepository(state, w.Repository)
 		if err != nil {
 			return err
 		}
-		if w.Repository == cacheRepository {
+		if cacheOwned {
 			preservedRefs, err := git(ctx, w.Repository, "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads", "refs/stash")
 			if err != nil {
 				return fmt.Errorf("inspect provision source preserved refs: %w", err)
