@@ -234,6 +234,34 @@ func TestServiceControlBranchFromReply(t *testing.T) {
 	for _, ref := range []string{commitRef, indexRef, metaRef} {
 		gitTest(t, branch.Path, "rev-parse", "--verify", ref+"^{commit}")
 	}
+
+	// A cancelled deterministic branch operation is terminal for its logical
+	// idempotency key. Once shared-SQL control evidence exists, the synchronous
+	// local path must not bypass it merely because this service is now the
+	// owning placement.
+	cancelledKey := "branch-test-key-cancelled"
+	cancelledID := serviceBranchTaskID(item.ID, response.BoundaryEntry, cancelledKey)
+	cancelledSpec := t3.ServiceProvisionSpec{
+		Version:             1,
+		SourceKind:          t3.ServiceProvisionSourceBranch,
+		Source:              item.ID,
+		BranchBoundaryEntry: response.BoundaryEntry,
+		BranchCheckpoint:    response.Checkpoint,
+		BranchSourceThread:  item.Thread,
+	}
+	if _, created, err := service.StartRemoteBranchProvision(t.Context(), cancelledID, service.ExecutionPlacement(), cancelledSpec); err != nil || !created {
+		t.Fatalf("start cancelled-branch fixture created=%v err=%v", created, err)
+	}
+	if _, err := service.CancelPendingServiceProvision(t.Context(), cancelledID); err != nil {
+		t.Fatal(err)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/"+item.ID+"/branch", "control-token", map[string]string{"entry_id": replyEntry, "idempotency_key": cancelledKey})
+	if code != http.StatusConflict {
+		t.Fatalf("cancelled branch replay %d: %s", code, body)
+	}
+	if _, err := workspace.Open(t.Context(), state, cancelledID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cancelled branch replay created workspace err=%v", err)
+	}
 }
 
 func TestPrepareBranchMaterializesFileDirectoryRefactors(t *testing.T) {

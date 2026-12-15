@@ -90,6 +90,34 @@ func serviceBranchTaskID(sourceTask, boundary, idempotencyKey string) string {
 	return "task-" + hex.EncodeToString(seed[:12])
 }
 
+// writeServiceBranchProvisionResponse reports the authoritative control-plane
+// lifecycle without claiming that workspace materialization already happened.
+// Thread identity is useful only after completion; before then exposing it as a
+// conversation link would invite the console to open a task that does not yet
+// exist on the owning worker.
+func writeServiceBranchProvisionResponse(w http.ResponseWriter, provision t3.ServiceProvision, sourceTask, sourceThread, boundary, checkpoint string) {
+	status := provision.State
+	httpStatus := http.StatusAccepted
+	branchThread := ""
+	if provision.State == t3.ServiceProvisionCompleted {
+		status = "existing"
+		httpStatus = http.StatusOK
+		branchThread = t3.ServiceThreadID(provision.Task)
+	}
+	writeServiceJSON(w, httpStatus, serviceBranchResponse{
+		TaskID:         provision.Task,
+		Agent:          provision.Task,
+		Thread:         branchThread,
+		SourceTaskID:   sourceTask,
+		SourceThread:   sourceThread,
+		BoundaryEntry:  boundary,
+		Checkpoint:     checkpoint,
+		Status:         status,
+		ProvisionState: provision.State,
+		ProvisionError: provision.Error,
+	})
+}
+
 // createServiceBranchWorkspace performs the worker-local mutation shared by
 // synchronous local branch creation and asynchronous remote provisioning. The
 // deterministic ID makes same-key retries converge, while the provisioning-
@@ -384,34 +412,32 @@ func (c serviceControl) branch(w http.ResponseWriter, r *http.Request) {
 	// idempotent while still allowing intentionally separate branches to use
 	// separate keys.
 	newID := serviceBranchTaskID(id, boundary, idempotencyKey)
-	if remoteControl {
-		provision, provisionErr := c.admitRemoteBranchProvision(r.Context(), id, thread, boundary, snapshot.Checkpoint, assignment.Placement, newID)
+	provisionExists := false
+	if _, err := c.service.ServiceProvision(r.Context(), newID); err == nil {
+		provisionExists = true
+	} else if errors.Is(err, t3.ErrServiceProvisionNotFound) {
+		provisionExists = false
+	} else {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read deterministic branch provision: %w", err))
+		return
+	}
+	if remoteControl || provisionExists {
+		// Once deterministic control evidence exists, it owns the lifecycle for
+		// that logical branch mutation even if assignment later moves back to
+		// this service. In particular, a cancelled row must stay terminal instead
+		// of being bypassed by the synchronous local creation path. Failed rows
+		// still use this same POST as their explicit retry edge; pending or
+		// in-flight rows are reported rather than duplicated.
+		target := c.service.ExecutionPlacement()
+		if remoteControl {
+			target = assignment.Placement
+		}
+		provision, provisionErr := c.admitRemoteBranchProvision(r.Context(), id, thread, boundary, snapshot.Checkpoint, target, newID)
 		if provisionErr != nil {
 			writeServiceError(w, http.StatusConflict, provisionErr)
 			return
 		}
-		status := provision.State
-		httpStatus := http.StatusAccepted
-		if provision.State == t3.ServiceProvisionCompleted {
-			status = "existing"
-			httpStatus = http.StatusOK
-		}
-		branchThread := ""
-		if provision.State == t3.ServiceProvisionCompleted {
-			branchThread = t3.ServiceThreadID(newID)
-		}
-		writeServiceJSON(w, httpStatus, serviceBranchResponse{
-			TaskID:         newID,
-			Agent:          newID,
-			Thread:         branchThread,
-			SourceTaskID:   id,
-			SourceThread:   thread,
-			BoundaryEntry:  boundary,
-			Checkpoint:     snapshot.Checkpoint,
-			Status:         status,
-			ProvisionState: provision.State,
-			ProvisionError: provision.Error,
-		})
+		writeServiceBranchProvisionResponse(w, provision, id, thread, boundary, snapshot.Checkpoint)
 		return
 	}
 	opCtx, cancelOperation := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
