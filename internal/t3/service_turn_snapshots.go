@@ -276,6 +276,39 @@ func (s *ServiceTurnSnapshotStore) List(ctx context.Context, task string, limit 
 	return out, rows.Err()
 }
 
+// CheckpointIDs returns the distinct successful snapshot checkpoint IDs for one
+// task in deterministic order. Error rows and empty checkpoints are excluded
+// because they are already unavailable branch state and have no Git refs to
+// transport. The limit is a transport/conservation bound enforced by the
+// caller; SQL LIMIT keeps the scan bounded instead of materializing an
+// unbounded history merely to learn that the bound was exceeded. Exactly limit
+// rows may mean truncation, so callers that need certainty should ask for
+// their maximum plus one and fail when it is reached.
+func (s *ServiceTurnSnapshotStore) CheckpointIDs(ctx context.Context, task string, limit int) ([]string, error) {
+	if s == nil || s.store == nil {
+		return nil, errors.New("service turn snapshot store is required")
+	}
+	if limit <= 0 {
+		limit = 10000
+	}
+	where := " WHERE scope = ? AND " + s.store.eq("task_id") + " AND checkpoint_id <> '' AND snapshot_error = '' ORDER BY checkpoint_id LIMIT ?"
+	args := append(append([]any{s.store.scope}, s.store.eqArgs(task)...), limit)
+	rows, err := s.store.db.QueryContext(ctx, s.store.query("SELECT DISTINCT checkpoint_id FROM coder_service_turn_snapshots"+where), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0, limit)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // Delete removes the exact product metadata row for one unpublished failed
 // branch creation. It is deliberately not used for ordinary task cleanup: once
 // a workspace record is visible, snapshot rows are audit/evidence metadata even

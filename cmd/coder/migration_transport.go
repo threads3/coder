@@ -74,35 +74,45 @@ func writeMigrationTarEntry(tw *tar.Writer, name string, data []byte, mode int64
 }
 
 // migrationPackageCheckpointIDs returns the current checkpoint plus every
-// historical checkpoint still available in the source object database. Missing
-// historical refs are skipped rather than blocking migration: they were already
-// unrestorable on the source (for example after operator Git maintenance), and
-// migration must preserve that state instead of making the whole checkout
-// immovable. Existing refs are included so the target's transported restore
-// audit does not become a list of checkpoints that cannot actually be examined
-// or reverse-restored. The current checkpoint is mandatory and its absence is
-// still caught by bundle creation.
-func migrationPackageCheckpointIDs(ctx context.Context, state string, item workspace.Workspace, checkpointID string) ([]string, error) {
+// historical restore/branch checkpoint still available in the source object
+// database. Missing historical refs are skipped rather than blocking migration:
+// they were already unrestorable/unbranchable on the source (for example after
+// operator Git maintenance), and migration must preserve that state instead of
+// making the whole checkout immovable. Existing refs are included so the
+// target's transported restore audit and branch snapshot index do not become
+// lists of checkpoints that cannot actually be examined or recovered. The
+// current checkpoint is mandatory and its absence is still caught by bundle
+// creation.
+func migrationPackageCheckpointIDs(ctx context.Context, state string, item workspace.Workspace, checkpointID string, turnSnapshotCheckpointIDs []string) ([]string, error) {
 	ids := []string{checkpointID}
 	seen := map[string]bool{checkpointID: true}
 	entries, err := workspace.ReadRestoreAudit(state, item.ID)
 	if err != nil {
 		return nil, fmt.Errorf("read restore audit for migration checkpoint transport: %w", err)
 	}
-	var candidates []string
+	var auditCandidates []string
 	for _, entry := range entries {
 		for _, id := range []string{entry.Checkpoint, entry.SafetyCheckpoint} {
 			if !seen[id] {
 				seen[id] = true
-				candidates = append(candidates, id)
+				auditCandidates = append(auditCandidates, id)
 			}
 		}
 	}
-	sort.Strings(candidates)
+	sort.Strings(auditCandidates)
+	snapshotCandidates := make([]string, 0, len(turnSnapshotCheckpointIDs))
+	for _, id := range turnSnapshotCheckpointIDs {
+		if !seen[id] {
+			seen[id] = true
+			snapshotCandidates = append(snapshotCandidates, id)
+		}
+	}
+	sort.Strings(snapshotCandidates)
+	candidates := append(auditCandidates, snapshotCandidates...)
 	for _, id := range candidates {
 		commitRef, indexRef, metaRef, err := t3.CheckpointRefs(id)
 		if err != nil {
-			return nil, fmt.Errorf("restore audit contains malformed checkpoint id: %w", err)
+			return nil, fmt.Errorf("migration checkpoint transport metadata contains malformed checkpoint id: %w", err)
 		}
 		available := true
 		for _, ref := range []string{commitRef, indexRef, metaRef} {
@@ -166,9 +176,10 @@ func migrationPublicationCommitIDs(item workspace.Workspace) ([]string, error) {
 // makes one coder workspace resumable/reviewable at the target. It is not a
 // generic checkout copy: ordinary repository bytes are reconstructed by Git,
 // while the bundle carries only the checkpoint refs needed to recreate the
-// exact source worktree state through the framework's recovery contract.
-func buildServiceMigrationPackage(ctx context.Context, state string, item workspace.Workspace, checkpointID string) ([]byte, error) {
-	checkpointIDs, err := migrationPackageCheckpointIDs(ctx, state, item, checkpointID)
+// exact source worktree state and already captured branch snapshots through
+// the framework's recovery contract.
+func buildServiceMigrationPackage(ctx context.Context, state string, item workspace.Workspace, checkpointID string, turnSnapshotCheckpointIDs []string) ([]byte, error) {
+	checkpointIDs, err := migrationPackageCheckpointIDs(ctx, state, item, checkpointID, turnSnapshotCheckpointIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -449,7 +460,14 @@ func exportServiceMigration(ctx context.Context, state string, service *t3.Servi
 	if err != nil {
 		return fmt.Errorf("create migration source checkpoint: %w", err)
 	}
-	packageData, err := buildServiceMigrationPackage(ctx, state, item, checkpointID)
+	turnSnapshotCheckpointIDs, err := service.TurnSnapshotCheckpointIDs(ctx, migration.Task, serviceMigrationPackageMaxCheckpointIDs+1)
+	if err != nil {
+		return fmt.Errorf("read turn snapshots for migration checkpoint transport: %w", err)
+	}
+	if len(turnSnapshotCheckpointIDs) > serviceMigrationPackageMaxCheckpointIDs {
+		return fmt.Errorf("migration source has more than %d successful turn snapshot checkpoints; incremental snapshot transport is not implemented", serviceMigrationPackageMaxCheckpointIDs)
+	}
+	packageData, err := buildServiceMigrationPackage(ctx, state, item, checkpointID, turnSnapshotCheckpointIDs)
 	if err != nil {
 		return err
 	}

@@ -27,7 +27,7 @@ v0 不做纯 UI 假象：如果无法同时复制会话边界和文件快照，�
 ## 非目标与显式边界
 
 - v0 不支持远程 workspace 创建分支，因为 checkpoint Git object 和新 worktree 都必须在本地 execution domain 物化；控制面只看见共享 SQL 元数据时会明确 409。
-- v0 不把 migration 中的 checkpoint snapshot 语义伪装成跨机器可移植。迁移后如果 checkpoint ref 不在本地 Git common dir，分支创建必须失败；完整跨机器快照传输属于后续里程碑。
+- migration checkpoint transport 会搬运本地仍可用的 turn-snapshot refs（见 `m6-migration-turn-snapshots-v0.md`）；但已被 pruning/缺失的 refs 不会被伪装成可移植。迁移后如果 checkpoint ref 不在本地 Git common dir，分支创建仍必须失败。
 - v0 不支持从 tool activity 中间步骤精确分支文件状态。会话上也只能从最终回复分支，避免把“回复”解释成模型内部步骤。
 - v0 不复制 ignored files。这沿用 threads3 checkpoint 的明确语义；ordinary untracked files 会复制，ignored files 不会。
 - v0 不提供 same-workspace branch。共享同一个可变 checkout 会让两个分支互相覆盖，违背独立文件语义。
@@ -37,7 +37,7 @@ v0 不做纯 UI 假象：如果无法同时复制会话边界和文件快照，�
 - Branch 操作只出现在满足服务端 eligibility 投影的最终 assistant reply 下方；tool activity、用户消息、远程任务、in-place 任务、legacy session 和 migration 非终态不显示假入口。
 - 第一击只把操作改成 inline confirmation，文案明确“独立任务 + 会话和文件状态到该回复为止”；第二击 `Create branch` 才调用 `POST /coder/v1/tasks/{id}/branch`。
 - transcript 重绘后键盘焦点移到 `Create branch`；取消后焦点回到原 Branch。创建成功后任务列表刷新并直接进入新分支会话；失败以 toast 显示服务端 exact conflict/error，不自动重试。
-- console 只把 detail 中的 `branch_snapshots` 当 affordance projection。它不是 mutation authority，快照可能因 migration/object pruning 而失效，POST 必须重新验证。
+- console 只把 detail 中的 `branch_snapshots` 当 affordance projection。它不是 mutation authority，快照可能因 object pruning 或未完成/失败的 migration transport 而失效，POST 必须重新验证。
 
 ## 失败原子性
 

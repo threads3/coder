@@ -19,6 +19,7 @@ import (
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 	"github.com/threads3/threads3/log"
+	"github.com/threads3/threads3/schema"
 )
 
 func migrationTestGit(t *testing.T, dir string, args ...string) string {
@@ -84,7 +85,7 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sourceWorkspace.Thread = t3.ServiceThreadID(sourceWorkspace.ID)
+	sourceWorkspace.Thread = t3.ServiceThreadID(sourceWorkspace.ID) + "-branch-source"
 	sourceWorkspace.SessionBackend = workspace.SessionBackendSharedSQL
 	sourceWorkspace.SessionStoreBackend = t3.ServiceStoreBackendSQLite
 	sourceWorkspace.Model = "test-model"
@@ -166,6 +167,20 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	turnSnapshotCheckpoint, err := t3.CreateCheckpoint(ctx, sourceWorkspace.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turnCommitRef, turnIndexRef, turnMetaRef, err := t3.CheckpointRefs(turnSnapshotCheckpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The target repository was cloned before this checkpoint existed. If the
+	// ref is already visible there, the test would stop proving object transport
+	// and merely observe same-machine fixture sharing.
+	if err := workspace.MigrationObjectExists(ctx, targetPath, turnCommitRef); err == nil {
+		t.Fatal("target fixture unexpectedly already contains the turn snapshot checkpoint ref")
+	}
 	if err := os.WriteFile(filepath.Join(sourceTaskDir, "patch.diff"), []byte("diff evidence\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +223,43 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 		return service
 	}
 	sourceStore := openStore("source-identity")
+	// Seed one completed assistant reply at a real input boundary before the
+	// migration. The branch snapshot row below points at that exact boundary,
+	// making the later target-side branch API call depend on transported Git
+	// refs rather than merely on shared SQL metadata.
+	threadHandle, err := sourceStore.Threads.Create(ctx, log.Header{ID: sourceWorkspace.Thread, Meta: map[string]string{
+		"agent": sourceWorkspace.ID, "thread": sourceWorkspace.Thread,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userEntry, err := log.Message.New(schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockText, Text: "migration opening input"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assistantEntry, err := log.Message.New(schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{{Type: schema.BlockText, Text: "migration branchable reply"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitEntry, err := log.Await.New(log.AwaitData{Key: "agent/input/migration-branch", Prompt: json.RawMessage(`null`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	branchEntries, err := threadHandle.Append(ctx, userEntry, assistantEntry, awaitEntry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := threadHandle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	branchReplyEntry := branchEntries[1].ID
+	branchBoundaryEntry := branchEntries[2].ID
 	sourceService := newService(sourceStore, false)
+	if err := sourceService.RecordTurnSnapshot(ctx, t3.ServiceTurnSnapshot{
+		Task: sourceWorkspace.ID, Thread: sourceWorkspace.Thread, BoundaryEntry: branchBoundaryEntry, Checkpoint: turnSnapshotCheckpoint,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	// Checkout migration normally applies to a task whose first-use routing
 	// authority already exists at the source. Create that row before the target
 	// and control-plane services start their discovery loops; otherwise either
@@ -363,6 +414,58 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 	if !migratedHeartbeatOK {
 		t.Fatalf("target heartbeat did not publish migrated active thread %q", sourceWorkspace.Thread)
 	}
+	for _, ref := range []string{turnCommitRef, turnIndexRef, turnMetaRef} {
+		if err := workspace.MigrationObjectExists(ctx, targetPath, ref); err != nil {
+			t.Fatalf("migration did not materialize turn snapshot ref %s: %v", ref, err)
+		}
+	}
+	// The regression that matters to operators is not merely that refs exist:
+	// the target-side branch endpoint must be able to use the shared SQL
+	// snapshot row plus those transported per-worktree Git refs to create a real
+	// independent branch after routing authority moves.
+	branchControl := serviceControl{state: targetState, service: targetService}
+	branchAPI := httptest.NewServer(branchControl.handler("test-token", targetService.Handler()))
+	defer branchAPI.Close()
+	code, body := serviceControlRequest(t, branchAPI.Client(), "GET", branchAPI.URL+"/coder/v1/tasks/"+sourceWorkspace.ID, "test-token", nil)
+	if code != 200 {
+		t.Fatalf("post-migration task detail %d: %s", code, body)
+	}
+	var migratedDetail serviceTaskDetailResponse
+	if err := json.Unmarshal(body, &migratedDetail); err != nil {
+		t.Fatal(err)
+	}
+	projectedSnapshot := false
+	for _, snapshot := range migratedDetail.BranchSnapshots {
+		if snapshot.Thread == sourceWorkspace.Thread && snapshot.BoundaryEntry == branchBoundaryEntry && snapshot.Checkpoint == turnSnapshotCheckpoint {
+			projectedSnapshot = true
+		}
+	}
+	if !projectedSnapshot {
+		t.Fatalf("post-migration console detail does not project the branch snapshot affordance: %+v", migratedDetail.BranchSnapshots)
+	}
+	code, body = serviceControlRequest(t, branchAPI.Client(), "POST", branchAPI.URL+"/coder/v1/tasks/"+sourceWorkspace.ID+"/branch", "test-token", map[string]string{"entry_id": branchReplyEntry, "idempotency_key": "migration-branch-key-0001"})
+	if code != 201 {
+		t.Fatalf("post-migration branch creation %d: %s", code, body)
+	}
+	var branchResponse serviceBranchResponse
+	if err := json.Unmarshal(body, &branchResponse); err != nil {
+		t.Fatal(err)
+	}
+	migratedBranch, err := workspace.Open(ctx, targetState, branchResponse.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branchSample, err := os.ReadFile(filepath.Join(migratedBranch.Path, "sample.txt"))
+	if err != nil || string(branchSample) != "migrated\n" {
+		t.Fatalf("post-migration branch sample=%q err=%v", branchSample, err)
+	}
+	branchUntracked, err := os.ReadFile(filepath.Join(migratedBranch.Path, "untracked.txt"))
+	if err != nil || string(branchUntracked) != "carried\n" {
+		t.Fatalf("post-migration branch untracked=%q err=%v", branchUntracked, err)
+	}
+	if migratedBranch.OpeningTitle != "migration opening input" {
+		t.Fatalf("post-migration branch opening title %q", migratedBranch.OpeningTitle)
+	}
 	// The source service intentionally retains its old checkout/factory for
 	// drain evidence, but once assignment authority moves it must act as an
 	// admission client of the target rather than failing every revision with a
@@ -382,6 +485,12 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 		handle, err := seedStore.Threads.Create(ctx, log.Header{ID: thread, Meta: map[string]string{
 			"agent": sourceWorkspace.ID, "thread": thread, "workdir": targetPath,
 		}})
+		if errors.Is(err, log.ErrExists) {
+			// The pre-migration branchable active thread already exists in the
+			// shared log. It only needs to remain readable here; the fork still
+			// receives target-local metadata for the post-migration admission check.
+			handle, err = seedStore.Threads.Open(ctx, thread, log.ReadOnly)
+		}
 		if err != nil {
 			_ = seedStore.Close()
 			t.Fatal(err)
@@ -415,7 +524,7 @@ func TestServiceCheckoutMigrationTransportEndToEnd(t *testing.T) {
 	control := serviceControl{state: sourceState, service: sourceService}
 	api := httptest.NewServer(control.handler("test-token", sourceService.Handler()))
 	defer api.Close()
-	code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/"+sourceWorkspace.ID+"/revise", "test-token", map[string]string{"prompt": "post-migration revision"})
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/"+sourceWorkspace.ID+"/revise", "test-token", map[string]string{"prompt": "post-migration revision"})
 	if code != 202 {
 		t.Fatalf("post-migration revise through source console %d: %s", code, body)
 	}
@@ -743,6 +852,63 @@ func TestStripTransportedRestoreHistoryPrefix(t *testing.T) {
 	}
 }
 
+func TestMigrationPackageIncludesAvailableTurnSnapshotCheckpoints(t *testing.T) {
+	ctx := context.Background()
+	state, repo := coderTestRoot(t), coderTestRoot(t)
+	migrationTestGit(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, repo, "add", "sample.txt")
+	migrationTestGit(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	item, err := workspace.Prepare(ctx, repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(item.Path, "sample.txt"), []byte("snapshot state\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	turnCheckpoint, err := t3.CreateCheckpoint(ctx, item.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrationCheckpoint, err := t3.CreateCheckpoint(ctx, item.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := "ffffffffffffffffffffffff"
+	pkg, err := buildServiceMigrationPackage(ctx, state, item, migrationCheckpoint, []string{missing, turnCheckpoint, turnCheckpoint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, _, err := inspectServiceMigrationPackage(pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	included := map[string]bool{}
+	for _, id := range manifest.CheckpointIDs {
+		included[id] = true
+	}
+	if !included[turnCheckpoint] {
+		t.Fatalf("migration manifest omitted available turn snapshot checkpoint: %+v", manifest.CheckpointIDs)
+	}
+	if included[missing] {
+		t.Fatalf("migration manifest transported already-missing turn snapshot checkpoint: %+v", manifest.CheckpointIDs)
+	}
+	count := 0
+	for _, id := range manifest.CheckpointIDs {
+		if id == turnCheckpoint {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("turn snapshot checkpoint duplicated %d times in %+v", count, manifest.CheckpointIDs)
+	}
+	if _, err := buildServiceMigrationPackage(ctx, state, item, migrationCheckpoint, []string{"not-a-checkpoint"}); err == nil {
+		t.Fatal("migration package accepted malformed turn snapshot checkpoint metadata")
+	}
+}
+
 // TestMigrationPackageToleratesPrunedPublicationObjects reproduces the normal
 // Git object-lifecycle edge for publication recovery metadata. Once the object
 // is gone locally it is already unusable to publish retry logic; that loss must
@@ -769,7 +935,7 @@ func TestMigrationPackageToleratesPrunedPublicationObjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pkg, err := buildServiceMigrationPackage(ctx, state, item, checkpointID)
+	pkg, err := buildServiceMigrationPackage(ctx, state, item, checkpointID, nil)
 	if err != nil {
 		t.Fatalf("build migration package with pruned publication objects: %v", err)
 	}
@@ -814,7 +980,7 @@ func TestMigrationPackageToleratesPrunedPublicationObject(t *testing.T) {
 	if err := workspace.MigrationObjectExists(ctx, item.Path, item.PublishedCommit+"^{commit}"); err == nil {
 		t.Fatal("test fixture publication object is still present after prune")
 	}
-	if _, err := buildServiceMigrationPackage(ctx, state, item, checkpointID); err != nil {
+	if _, err := buildServiceMigrationPackage(ctx, state, item, checkpointID, nil); err != nil {
 		t.Fatalf("migration package with pruned publication object: %v", err)
 	}
 }

@@ -20,6 +20,16 @@ func (s *Service) TurnSnapshotsForTask(ctx context.Context, task string, limit i
 	return s.store.turnSnapshots.List(ctx, task, limit)
 }
 
+// TurnSnapshotCheckpointIDs exposes the distinct successful checkpoint IDs for
+// migration object transport without making cmd/coder parse snapshot rows or
+// infer product table semantics.
+func (s *Service) TurnSnapshotCheckpointIDs(ctx context.Context, task string, limit int) ([]string, error) {
+	if task == "" {
+		return nil, errors.New("service task id is required")
+	}
+	return s.store.turnSnapshots.CheckpointIDs(ctx, task, limit)
+}
+
 // BranchInputBoundaryForReply validates one operator-selected assistant reply
 // and returns the immutable input-await entry representing the end of that
 // completed turn. The scan is intentionally against the active branch rather
