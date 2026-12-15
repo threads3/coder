@@ -1384,6 +1384,18 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   gap: 6px;
   margin-top: -1px;
 }
+.branch-actions {
+  justify-content: flex-start;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.branch-confirm-copy {
+  max-width: 430px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
 .quote-selection-button {
   position: fixed;
   z-index: 80;

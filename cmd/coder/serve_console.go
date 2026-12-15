@@ -33,28 +33,30 @@ var consoleAssets embed.FS
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 type serviceTaskSummary struct {
-	TaskID           string   `json:"task_id"`
-	Agent            string   `json:"agent"`
-	Thread           string   `json:"thread_id,omitempty"`
-	Repository       string   `json:"repository"`
-	Workspace        string   `json:"workspace"`
-	InPlace          bool     `json:"in_place"`
-	Model            string   `json:"model,omitempty"`
-	ApprovalMode     string   `json:"approval_mode,omitempty"`
-	SessionBackend   string   `json:"session_backend,omitempty"`
-	IssueURL         string   `json:"issue_url,omitempty"`
-	IssueRepository  string   `json:"issue_repository,omitempty"`
-	IssueNumber      int      `json:"issue_number,omitempty"`
-	IssueTitle       string   `json:"issue_title,omitempty"`
-	OpeningTitle     string   `json:"opening_title,omitempty"`
-	PublishedURL     string   `json:"published_url,omitempty"`
-	Checkpoint       string   `json:"checkpoint_id,omitempty"`
-	Registered       bool     `json:"registered"`
-	Remote           bool     `json:"remote,omitempty"`
-	RemotePlacement  string   `json:"remote_placement,omitempty"`
-	RemoteWorkers    []string `json:"remote_workers,omitempty"`
-	RemoteStale      bool     `json:"remote_stale,omitempty"`
-	RemoteRegistered bool     `json:"remote_registered,omitempty"`
+	TaskID              string   `json:"task_id"`
+	Agent               string   `json:"agent"`
+	Thread              string   `json:"thread_id,omitempty"`
+	Repository          string   `json:"repository"`
+	Workspace           string   `json:"workspace"`
+	InPlace             bool     `json:"in_place"`
+	Model               string   `json:"model,omitempty"`
+	ApprovalMode        string   `json:"approval_mode,omitempty"`
+	SessionBackend      string   `json:"session_backend,omitempty"`
+	IssueURL            string   `json:"issue_url,omitempty"`
+	IssueRepository     string   `json:"issue_repository,omitempty"`
+	IssueNumber         int      `json:"issue_number,omitempty"`
+	IssueTitle          string   `json:"issue_title,omitempty"`
+	OpeningTitle        string   `json:"opening_title,omitempty"`
+	BranchSourceTaskID  string   `json:"branch_source_task_id,omitempty"`
+	BranchBoundaryEntry string   `json:"branch_boundary_entry,omitempty"`
+	PublishedURL        string   `json:"published_url,omitempty"`
+	Checkpoint          string   `json:"checkpoint_id,omitempty"`
+	Registered          bool     `json:"registered"`
+	Remote              bool     `json:"remote,omitempty"`
+	RemotePlacement     string   `json:"remote_placement,omitempty"`
+	RemoteWorkers       []string `json:"remote_workers,omitempty"`
+	RemoteStale         bool     `json:"remote_stale,omitempty"`
+	RemoteRegistered    bool     `json:"remote_registered,omitempty"`
 	// Assignment* is durable lifecycle authority rather than heartbeat display
 	// evidence. It can exist for a local task (usually because cleanup retired
 	// the identity), for a live remote task, or alone after task metadata was
@@ -147,6 +149,11 @@ type serviceTaskDetailResponse struct {
 	// the record mutation, because this detail snapshot can already be stale.
 	ApprovalModeControl       bool   `json:"approval_mode_control,omitempty"`
 	ApprovalModeControlReason string `json:"approval_mode_control_reason,omitempty"`
+	// BranchSnapshots is the bounded newest-first eligibility index used to
+	// render reply-level branch affordances. The POST endpoint remains
+	// authoritative because these rows can become stale immediately after the
+	// detail projection is read.
+	BranchSnapshots []t3.ServiceTurnSnapshot `json:"branch_snapshots,omitempty"`
 }
 
 // installConsole registers the human console and its product read APIs. The
@@ -275,23 +282,26 @@ func serviceOpeningTitle(prompt string) string {
 
 func summarizeServiceTask(w workspace.Workspace, registered bool) serviceTaskSummary {
 	return serviceTaskSummary{
-		TaskID:          w.ID,
-		Agent:           w.ID,
-		Thread:          w.Thread,
-		Repository:      w.Repository,
-		Workspace:       w.Path,
-		InPlace:         w.InPlace,
-		Model:           w.Model,
-		ApprovalMode:    t3.CanonicalApprovalMode(w.ApprovalMode),
-		SessionBackend:  w.SessionBackend,
-		IssueURL:        w.IssueURL,
-		IssueRepository: w.IssueRepository,
-		IssueNumber:     w.IssueNumber,
-		IssueTitle:      w.IssueTitle,
-		PublishedURL:    w.PublishedURL,
-		Checkpoint:      w.Checkpoint,
-		Registered:      registered,
-		PublishedAt:     w.PublishedAt,
+		TaskID:              w.ID,
+		Agent:               w.ID,
+		Thread:              w.Thread,
+		Repository:          w.Repository,
+		Workspace:           w.Path,
+		InPlace:             w.InPlace,
+		Model:               w.Model,
+		ApprovalMode:        t3.CanonicalApprovalMode(w.ApprovalMode),
+		SessionBackend:      w.SessionBackend,
+		IssueURL:            w.IssueURL,
+		IssueRepository:     w.IssueRepository,
+		IssueNumber:         w.IssueNumber,
+		IssueTitle:          w.IssueTitle,
+		OpeningTitle:        w.OpeningTitle,
+		BranchSourceTaskID:  w.BranchSourceTaskID,
+		BranchBoundaryEntry: w.BranchBoundaryEntry,
+		PublishedURL:        w.PublishedURL,
+		Checkpoint:          w.Checkpoint,
+		Registered:          registered,
+		PublishedAt:         w.PublishedAt,
 	}
 }
 
@@ -334,22 +344,25 @@ func summarizeRemoteServiceTask(remote t3.ServiceRemoteWorkspace, remoteRegister
 		workers = []string{}
 	}
 	return serviceTaskSummary{
-		TaskID:           remote.Name,
-		Agent:            remote.Name,
-		Thread:           t3.ServiceWorkspaceRoutingThread(metadata),
-		Repository:       metadata[t3.ServiceWorkspaceMetadataRepository],
-		Workspace:        metadata[t3.ServiceWorkspaceMetadataWorkspace],
-		InPlace:          inPlace,
-		SessionBackend:   metadata[t3.ServiceWorkspaceMetadataSessionBackend],
-		IssueURL:         metadata[t3.ServiceWorkspaceMetadataIssueURL],
-		IssueRepository:  metadata[t3.ServiceWorkspaceMetadataIssueRepo],
-		IssueNumber:      issueNumber,
-		IssueTitle:       metadata[t3.ServiceWorkspaceMetadataIssueTitle],
-		Remote:           true,
-		RemotePlacement:  remote.Placement,
-		RemoteWorkers:    workers,
-		RemoteStale:      age > serviceWorkerStaleAfter,
-		RemoteRegistered: remoteRegistered,
+		TaskID:              remote.Name,
+		Agent:               remote.Name,
+		Thread:              t3.ServiceWorkspaceRoutingThread(metadata),
+		Repository:          metadata[t3.ServiceWorkspaceMetadataRepository],
+		Workspace:           metadata[t3.ServiceWorkspaceMetadataWorkspace],
+		InPlace:             inPlace,
+		SessionBackend:      metadata[t3.ServiceWorkspaceMetadataSessionBackend],
+		IssueURL:            metadata[t3.ServiceWorkspaceMetadataIssueURL],
+		IssueRepository:     metadata[t3.ServiceWorkspaceMetadataIssueRepo],
+		IssueNumber:         issueNumber,
+		IssueTitle:          metadata[t3.ServiceWorkspaceMetadataIssueTitle],
+		OpeningTitle:        metadata[t3.ServiceWorkspaceMetadataOpeningTitle],
+		BranchSourceTaskID:  metadata[t3.ServiceWorkspaceMetadataBranchSource],
+		BranchBoundaryEntry: metadata[t3.ServiceWorkspaceMetadataBranchBoundary],
+		Remote:              true,
+		RemotePlacement:     remote.Placement,
+		RemoteWorkers:       workers,
+		RemoteStale:         age > serviceWorkerStaleAfter,
+		RemoteRegistered:    remoteRegistered,
 	}
 }
 
@@ -520,7 +533,9 @@ func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
 			openingTitles[opening.Task] = serviceOpeningTitle(opening.OperatorPrompt)
 		}
 		for i := range out.Tasks {
-			out.Tasks[i].OpeningTitle = openingTitles[out.Tasks[i].TaskID]
+			if openingTitle := openingTitles[out.Tasks[i].TaskID]; openingTitle != "" {
+				out.Tasks[i].OpeningTitle = openingTitle
+			}
 		}
 	}
 	writeServiceJSON(w, http.StatusOK, out)
@@ -612,6 +627,11 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read checkout migration: %w", migrationErr))
 		return
 	}
+	branchSnapshots, branchSnapshotsErr := c.service.TurnSnapshotsForTask(r.Context(), id, 10000)
+	if branchSnapshotsErr != nil {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read branch snapshots: %w", branchSnapshotsErr))
+		return
+	}
 	assignment, hasAssignment, assignmentErr := c.taskAssignment(r.Context(), id)
 	if assignmentErr != nil {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read worker assignment: %w", assignmentErr))
@@ -648,6 +668,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 			Artifacts:          c.readRemoteServiceArtifactSummary(r.Context(), id),
 			Migration:          migration,
 			OperatorMessages:   operatorMessages,
+			BranchSnapshots:    branchSnapshots,
 		})
 		return
 	}
@@ -674,6 +695,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 		OperatorMessages:          operatorMessages,
 		ApprovalModeControl:       approvalModeControl,
 		ApprovalModeControlReason: approvalModeReason,
+		BranchSnapshots:           branchSnapshots,
 	})
 }
 

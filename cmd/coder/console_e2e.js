@@ -2385,6 +2385,58 @@ async function main() {
     fs.writeFileSync(path.join(shotDir, 'console-live-tool-transcript.png'), Buffer.from(liveShot.data, 'base64'));
     log('real worker tool transcript validated');
 
+    // Branch-from-reply is not a decorative transcript action: the browser
+    // drives the real control-plane mutation, then verifies that the selected
+    // task is a new independent thread which inherited the conversation but did
+    // not start work merely because it was created.
+    const sourceDetailBeforeBranch = await apiRequest(baseURL, token, '/coder/v1/tasks/' + intake.task_id);
+    await waitFor(async () => await cdp.evaluate(`(() => {
+      const card = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
+      const button = card && [...card.querySelectorAll('.branch-actions button')].find((node) => node.textContent === 'Branch');
+      return !!(button && !button.disabled);
+    })()`), 'branch action on completed assistant reply', 10000, 250);
+    const branchConfirmation = await cdp.evaluate(`(() => {
+      const card = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
+      const button = card && [...card.querySelectorAll('.branch-actions button')].find((node) => node.textContent === 'Branch');
+      button.click();
+      // Clicking Branch intentionally re-renders the transcript so the inline
+      // confirmation cannot be confused with the original passive action. The
+      // old card reference is detached; query the live replacement instead.
+      const updated = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
+      return {
+        copy: updated?.querySelector('.branch-confirm-copy')?.textContent || '',
+        actions: [...(updated?.querySelectorAll('.branch-actions button') || [])].map((node) => node.textContent),
+        focus: document.activeElement?.textContent || '',
+      };
+    })()`);
+    assert.ok(branchConfirmation.copy.includes('independent task'), 'branch action explains independent conversation/file semantics before mutation');
+    assert.deepEqual(branchConfirmation.actions, ['Create branch', 'Cancel'], 'branch action requires an explicit confirmation');
+    assert.equal(branchConfirmation.focus, 'Create branch', 'branch confirmation keeps keyboard focus inside the inline choice');
+    await runAccessibilityScan(cdp, 'branch confirmation');
+    await cdp.evaluate(`(() => {
+      const card = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
+      [...card.querySelectorAll('.branch-actions button')].find((node) => node.textContent === 'Create branch').click();
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`state.selected && state.selected !== ${JSON.stringify(intake.task_id)} && !!state.selectedDetail && state.selectedDetail.task_id === state.selected`), 'branch task selection', 10000, 250);
+    const branchTaskID = await cdp.evaluate('state.selected');
+    const branchDetail = await apiRequest(baseURL, token, '/coder/v1/tasks/' + branchTaskID);
+    const branchThread = await apiRequest(baseURL, token, '/v1/threads/' + encodeURIComponent(branchDetail.thread_id));
+    const branchRuns = await apiRequest(baseURL, token, '/v1/threads/' + encodeURIComponent(branchDetail.thread_id) + '/runs');
+    const tasksAfterBranch = await apiRequest(baseURL, token, '/coder/v1/tasks');
+    assert.equal((tasksAfterBranch.tasks || []).length, 2, 'branch creation adds exactly one task');
+    assert.equal((tasksAfterBranch.tasks || []).find((task) => task.task_id === branchTaskID)?.opening_title, 'Initial goal', 'branch session keeps a readable inherited opening title');
+    assert.equal((tasksAfterBranch.tasks || []).find((task) => task.task_id === branchTaskID)?.branch_source_task_id, intake.task_id, 'branch session carries source-task provenance');
+    assert.notEqual(branchDetail.task_id, intake.task_id, 'branch creation selects a new task id');
+    assert.equal(branchThread.parent, sourceDetailBeforeBranch.thread_id, 'branch thread records durable fork provenance');
+    assert.equal(branchThread.id.startsWith('local/operator/'), true, 'branch uses a canonical service thread');
+    assert.equal((branchRuns.runs || []).length, 0, 'branch creation does not automatically start a run');
+    await waitFor(async () => await cdp.evaluate(`(() => {
+      const text = document.querySelector('#transcriptList')?.textContent || '';
+      const card = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
+      return text.includes('Initial goal') && text.includes('Tool path complete.') && !!(card && [...card.querySelectorAll('.branch-actions button')].some((node) => node.textContent === 'Branch'));
+    })()`), 'inherited branch conversation and repeatable branch affordance', 10000, 250);
+    log('branch-from-reply interaction validated');
+
     // Browser compatibility is enforced as a fail-closed product boundary, not
     // as a best-effort user-agent sniff. Remove one required capability before
     // the page scripts run and verify that no credential/control-plane form is

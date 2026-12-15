@@ -513,7 +513,35 @@ func lockWithID(ctx context.Context, state, taskID, lockID string) (func() error
 	store := log.NewJSONL(dir)
 	h, err := store.Create(ctx, log.Header{ID: lockID})
 	if errors.Is(err, log.ErrExists) {
-		h, err = store.Open(ctx, lockID, log.ReadWrite)
+		// JSONL creation publishes the thread directory before its first
+		// generation file. A racing creator already owns the write lock while it
+		// writes that file, so waiting briefly here is not a semantic retry of a
+		// legitimately held task lock; it only closes the publication window. Once
+		// the generation exists, Open's ErrAlreadyOwned remains the non-blocking
+		// conflict contract used by service admission.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			// Stat is read-only and therefore cannot steal the creator's write
+			// lock during initialization. Only after the first generation is
+			// visible do we attempt the non-blocking write open.
+			if _, statErr := store.Stat(ctx, lockID); statErr == nil {
+				h, err = store.Open(ctx, lockID, log.ReadWrite)
+				break
+			} else if !errors.Is(statErr, log.ErrNotFound) {
+				err = statErr
+				break
+			} else if time.Now().After(deadline) {
+				err = statErr
+				break
+			}
+			timer := time.NewTimer(time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
 	}
 	if errors.Is(err, log.ErrAlreadyOwned) {
 		return nil, fmt.Errorf("task %s is in use: %w", taskID, err)
