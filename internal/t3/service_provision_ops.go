@@ -68,6 +68,34 @@ func (s *Service) RetryServiceProvision(ctx context.Context, task string) (Servi
 	return s.store.RetryServiceProvision(ctx, task)
 }
 
+// RetryServiceProvisionForControl is the explicit operator retry used by the
+// control-plane API. Ordinary intake keeps its original target because the
+// source bytes are immutable input. A branch, by contrast, must be materialized
+// beside its source checkout; after migration the old target may be offline or
+// decommissioned even though the source is healthy elsewhere. The retry edge is
+// therefore the one place that may re-read the source's current assignment and
+// atomically move the still-failed branch row to that placement.
+func (s *Service) RetryServiceProvisionForControl(ctx context.Context, task string) (ServiceProvision, error) {
+	if err := s.CheckStoreConfigCurrent(); err != nil {
+		return ServiceProvision{}, err
+	}
+	provision, err := s.store.ServiceProvision(ctx, task)
+	if err != nil {
+		return ServiceProvision{}, err
+	}
+	if provision.Spec.SourceKind != ServiceProvisionSourceBranch {
+		return s.store.RetryServiceProvision(ctx, task)
+	}
+	assignment, err := s.WorkerAssignment(ctx, provision.Spec.Source)
+	if err != nil {
+		return provision, fmt.Errorf("read branch source assignment before provision retry: %w", err)
+	}
+	if assignment.State != ServiceWorkerAssignmentActive || assignment.Placement == "" {
+		return provision, fmt.Errorf("%w: branch source has no active owning placement", ErrServiceWorkerAssignmentConflict)
+	}
+	return s.store.RetryServiceProvisionToTarget(ctx, task, assignment.Placement)
+}
+
 // RetryServiceProvisionToTarget is restricted to control-plane operations whose
 // task identity preexists independently of placement, currently branch rows.
 // Ordinary intake still uses RetryServiceProvision so a source-path task cannot

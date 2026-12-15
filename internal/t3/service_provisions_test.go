@@ -241,6 +241,16 @@ func TestRemoteBranchProvisionRetryCanRetargetAfterMove(t *testing.T) {
 		BranchCheckpoint:    "0123456789abcdef01234567",
 		BranchSourceThread:  ServiceThreadID("task-source"),
 	}
+	assignments, err := service.workerAssignments()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assignments.EnsureWorkerAssignment(ctx, "task-source", "coder-exec-old"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assignments.MigrateWorkerAssignment(ctx, "task-source", "coder-exec-old", "coder-exec-new"); err != nil {
+		t.Fatal(err)
+	}
 	started, created, err := service.StartRemoteBranchProvision(ctx, "task-branch", "coder-exec-old", spec)
 	if err != nil || !created || started.State != ServiceProvisionPending {
 		t.Fatalf("start branch provision = %+v %v %v", started, created, err)
@@ -256,7 +266,7 @@ func TestRemoteBranchProvisionRetryCanRetargetAfterMove(t *testing.T) {
 	if err != nil || created || existing.State != ServiceProvisionFailed || existing.TargetPlacement != "coder-exec-old" {
 		t.Fatalf("failed branch idempotency lookup = %+v %v %v", existing, created, err)
 	}
-	retried, err := service.RetryServiceProvisionToTarget(ctx, "task-branch", "coder-exec-new")
+	retried, err := service.RetryServiceProvisionForControl(ctx, "task-branch")
 	if err != nil || retried.State != ServiceProvisionPending || retried.TargetPlacement != "coder-exec-new" {
 		t.Fatalf("retargeted branch retry = %+v, %v", retried, err)
 	}
