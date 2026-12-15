@@ -1748,7 +1748,7 @@ func writeServiceReviewArtifacts(ctx context.Context, state, id, thread string, 
 	}
 	if thread != t3.ServiceThreadID(id) && thread != w.Thread {
 		// Workspace agents can also serve operator-created REST threads. Those
-		// threads are not the issue's canonical execution history, so merging
+		// threads are not the task's canonical execution history, so merging
 		// their commands would misrepresent unrelated work as validation for
 		// the task patch. The active workspace thread is different: `/fork`
 		// deliberately moves the task conversation there, and later approved or

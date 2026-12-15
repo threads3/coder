@@ -817,6 +817,9 @@ async function main() {
         titleRight: Math.round(titleRect.right),
         tabsLeft: Math.round(tabsRect.left),
         width: Math.round(titleRect.width),
+        naturalWidth: Math.round(naturalWidth),
+        font: measure.font,
+        textLength: title.textContent.length,
         constrained: titleRect.width < naturalWidth - 1,
         runsVisible: !document.querySelector('[data-detail-tab="runs"]').hidden,
       };
@@ -825,7 +828,7 @@ async function main() {
     })()`);
     assert.equal(longTitleLayout.overlap, 0, 'long session titles must not overlap detail tabs');
     assert.ok(longTitleLayout.titleRight <= longTitleLayout.tabsLeft + 1, 'long session titles must stay in the slim header title column');
-    assert.equal(longTitleLayout.constrained, true, 'long session title regression must exercise constrained overflow rather than intrinsic-width layout');
+    assert.equal(longTitleLayout.constrained, true, 'long session title regression must exercise constrained overflow rather than intrinsic-width layout: ' + JSON.stringify(longTitleLayout));
     assert.equal(longTitleLayout.runsVisible, true, 'long title regression must measure the multi-tab header rather than the simple-chat hidden-tab layout');
     const sessionRowPresentation = await cdp.evaluate(`(() => ({
       context: document.querySelector('.task-row .task-row-context')?.textContent || '',
@@ -2671,6 +2674,14 @@ async function main() {
       return cdp.evaluate(`document.querySelector('#transcriptList')?.textContent.includes('Weather summary complete.') || false`);
     }, 'simple empty-workspace completion', 60000, 250);
     await cdp.evaluate('refreshDetail(false)');
+    // Artifact extraction is part of terminal workspace execution. The model
+    // answer can therefore become visible while the operational run row is
+    // still closing; Activity is correctly relevant during that short window.
+    // Wait for the terminal projection before asserting the simple-chat shape.
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`[...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab).join(',') === 'chat'`);
+    }, 'simple task terminal progressive disclosure', 15000, 250);
     const tabVisibilityTransition = await cdp.evaluate(`(() => {
       const originalDetail = state.selectedDetail;
       try {

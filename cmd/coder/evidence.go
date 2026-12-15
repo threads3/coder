@@ -78,9 +78,10 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 	return writeIssueEvidenceArtifactWithCursors(state, w, result, nil)
 }
 
-// writeIssueEvidenceArtifactWithCursors is the service-aware form of the
-// artifact writer. A nil cursor map is the streaming CLI path: it has no
-// durable shared service log cursor to persist. A non-nil map is stored only
+// writeIssueEvidenceArtifactWithCursors preserves the legacy issue/empty-workspace
+// automatic artifact scope while sharing the task-scoped implementation below.
+// A nil cursor map is the streaming CLI path: it has no durable shared service
+// log cursor to persist. A non-nil map is stored only
 // after the evidence merge succeeds, so interrupted service workers re-read
 // exactly the committed messages that never made it into the prior artifact.
 func writeIssueEvidenceArtifactWithCursors(state string, w workspace.Workspace, result t3.Result, threadCursors map[string]int64) (string, error) {
