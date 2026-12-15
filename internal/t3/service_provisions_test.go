@@ -54,6 +54,9 @@ func TestServiceProvisionStoreLifecycle(t *testing.T) {
 	if err := store.RenewServiceProvisionClaim(ctx, "task-provision", "worker-target"); err != nil {
 		t.Fatalf("renew claim: %v", err)
 	}
+	if _, err := store.CompleteServiceProvision(ctx, "task-provision", "worker-target", "", "", claimed.Revision); err == nil || !strings.Contains(err.Error(), "requires a run ID") {
+		t.Fatalf("ordinary provision completion without run error = %v", err)
+	}
 	completed, err := store.CompleteServiceProvision(ctx, "task-provision", "worker-target", "run-provision", "", claimed.Revision)
 	if err != nil || completed.State != ServiceProvisionCompleted || completed.RunID != "run-provision" {
 		t.Fatalf("complete provision = %+v, %v", completed, err)
@@ -209,5 +212,132 @@ func TestServiceProvisionRetryRejectedAfterDecommission(t *testing.T) {
 	}
 	if _, err := service.RetryServiceProvision(ctx, "task-retired-retry"); !errors.Is(err, ErrServiceWorkerAssignmentConflict) {
 		t.Fatalf("retry after placement decommission error = %v", err)
+	}
+}
+
+// TestRemoteBranchProvisionRetryCanRetargetAfterMove pins the difference
+// between ordinary random intake and deterministic branch identity: a failed
+// branch row may be retargeted only through the explicit POST retry edge after
+// migration, while an in-flight row must remain pinned to the worker that may
+// already be mutating it.
+func TestRemoteBranchProvisionRetryCanRetargetAfterMove(t *testing.T) {
+	dir := serviceTestRoot(t)
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	ctx := t.Context()
+	spec := ServiceProvisionSpec{
+		Version:             1,
+		SourceKind:          ServiceProvisionSourceBranch,
+		Source:              "task-source",
+		BranchBoundaryEntry: "0123456789abcdef",
+		BranchCheckpoint:    "0123456789abcdef01234567",
+		BranchSourceThread:  ServiceThreadID("task-source"),
+	}
+	assignments, err := service.workerAssignments()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assignments.EnsureWorkerAssignment(ctx, "task-source", "coder-exec-old"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assignments.MigrateWorkerAssignment(ctx, "task-source", "coder-exec-old", "coder-exec-new"); err != nil {
+		t.Fatal(err)
+	}
+	started, created, err := service.StartRemoteBranchProvision(ctx, "task-branch", "coder-exec-old", spec)
+	if err != nil || !created || started.State != ServiceProvisionPending {
+		t.Fatalf("start branch provision = %+v %v %v", started, created, err)
+	}
+	claimed, ok, err := store.ClaimServiceProvision(ctx, "task-branch", "worker-old", started.Revision)
+	if err != nil || !ok {
+		t.Fatalf("claim branch provision = %v %v", ok, err)
+	}
+	if _, err := store.FailServiceProvision(ctx, "task-branch", "worker-old", claimed.Revision, errors.New("source moved before execution")); err != nil {
+		t.Fatal(err)
+	}
+	existing, created, err := service.StartRemoteBranchProvision(ctx, "task-branch", "coder-exec-new", spec)
+	if err != nil || created || existing.State != ServiceProvisionFailed || existing.TargetPlacement != "coder-exec-old" {
+		t.Fatalf("failed branch idempotency lookup = %+v %v %v", existing, created, err)
+	}
+	retried, err := service.RetryServiceProvisionForControl(ctx, "task-branch")
+	if err != nil || retried.State != ServiceProvisionPending || retried.TargetPlacement != "coder-exec-new" {
+		t.Fatalf("retargeted branch retry = %+v, %v", retried, err)
+	}
+	if pending, err := store.ListPendingServiceProvisionsForPlacement(ctx, "coder-exec-new", 8); err != nil || len(pending) != 1 {
+		t.Fatalf("new target pending = %+v, %v", pending, err)
+	}
+}
+
+// TestRemoteBranchProvisionCompletedReplaySurvivesSourceMove pins terminal
+// idempotency: once the deterministic branch exists, replaying the same key is
+// a read of that logical mutation, not a request to materialize it again on the
+// source's new placement.
+func TestRemoteBranchProvisionCompletedReplaySurvivesSourceMove(t *testing.T) {
+	dir := serviceTestRoot(t)
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	ctx := t.Context()
+	spec := ServiceProvisionSpec{
+		Version:             1,
+		SourceKind:          ServiceProvisionSourceBranch,
+		Source:              "task-source-complete",
+		BranchBoundaryEntry: "0123456789abcdef",
+		BranchCheckpoint:    "0123456789abcdef01234567",
+		BranchSourceThread:  ServiceThreadID("task-source-complete"),
+	}
+	started, created, err := service.StartRemoteBranchProvision(ctx, "task-branch-complete", "coder-exec-old", spec)
+	if err != nil || !created {
+		t.Fatalf("start completed branch fixture = %+v %v %v", started, created, err)
+	}
+	claimed, ok, err := store.ClaimServiceProvision(ctx, "task-branch-complete", "worker-old", started.Revision)
+	if err != nil || !ok {
+		t.Fatalf("claim completed branch fixture = %v %v", ok, err)
+	}
+	if _, err := store.CompleteServiceProvision(ctx, "task-branch-complete", "worker-old", "", "", claimed.Revision); err != nil {
+		t.Fatal(err)
+	}
+	existing, created, err := service.StartRemoteBranchProvision(ctx, "task-branch-complete", "coder-exec-new", spec)
+	if err != nil || created || existing.State != ServiceProvisionCompleted || existing.TargetPlacement != "coder-exec-old" {
+		t.Fatalf("completed branch replay after source move = %+v created=%v err=%v", existing, created, err)
+	}
+
+	pendingSpec := spec
+	pendingSpec.Source = "task-source-pending"
+	pendingSpec.BranchSourceThread = ServiceThreadID("task-source-pending")
+	if _, created, err := service.StartRemoteBranchProvision(ctx, "task-branch-pending", "coder-exec-old", pendingSpec); err != nil || !created {
+		t.Fatalf("start pending branch fixture created=%v err=%v", created, err)
+	}
+	pending, created, err := service.StartRemoteBranchProvision(ctx, "task-branch-pending", "coder-exec-new", pendingSpec)
+	if err != nil || created || pending.State != ServiceProvisionPending || pending.TargetPlacement != "coder-exec-old" {
+		t.Fatalf("pending branch replay after source move = %+v created=%v err=%v", pending, created, err)
+	}
+
+	cancelledSpec := spec
+	cancelledSpec.Source = "task-source-cancelled"
+	cancelledSpec.BranchSourceThread = ServiceThreadID("task-source-cancelled")
+	if _, created, err := service.StartRemoteBranchProvision(ctx, "task-branch-cancelled", "coder-exec-old", cancelledSpec); err != nil || !created {
+		t.Fatalf("start cancelled branch fixture created=%v err=%v", created, err)
+	}
+	if _, err := service.CancelPendingServiceProvision(ctx, "task-branch-cancelled"); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, created, err := service.StartRemoteBranchProvision(ctx, "task-branch-cancelled", "coder-exec-new", cancelledSpec)
+	if err != nil || created || cancelled.State != ServiceProvisionCancelled || cancelled.TargetPlacement != "coder-exec-old" {
+		t.Fatalf("cancelled branch replay after source move = %+v created=%v err=%v", cancelled, created, err)
 	}
 }

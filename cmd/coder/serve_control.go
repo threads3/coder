@@ -1308,7 +1308,7 @@ func (c serviceControl) retryProvision(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("provision retry requires POST"))
 		return
 	}
-	provision, err := c.service.RetryServiceProvision(r.Context(), r.PathValue("id"))
+	provision, err := c.service.RetryServiceProvisionForControl(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeServiceProvisionError(w, err)
 		return

@@ -37,16 +37,210 @@ type serviceBranchResponse struct {
 	Checkpoint          string `json:"checkpoint"`
 	Workspace           string `json:"workspace"`
 	Status              string `json:"status"`
+	ProvisionState      string `json:"provision_state,omitempty"`
+	ProvisionError      string `json:"provision_error,omitempty"`
 }
 
 var (
-	errBranchRemoteWorkspace   = errors.New("branch creation for remote workspaces is not implemented; run it on the owning worker")
+	errBranchRemoteWorkspace   = errors.New("branch creation requires an active owning worker placement")
 	errBranchMigrationActive   = errors.New("branch creation is unavailable while checkout migration is unresolved")
 	errBranchNotServiceThread  = errors.New("branch creation requires a shared-SQL service thread")
 	errBranchInPlaceWorkspace  = errors.New("branch creation requires an isolated worktree task; in-place workspaces are not supported")
 	errBranchSnapshotMissing   = errors.New("this reply does not have a completed-turn file snapshot")
 	errBranchSnapshotUnhealthy = errors.New("the completed-turn file snapshot for this reply failed")
+	errBranchCreateConcurrent  = errors.New("this exact branch request is already being created; retry after that creation settles")
+	errBranchIdentityConflict  = errors.New("deterministic branch task identity conflicts with existing unrelated workspace metadata")
 )
+
+// admitRemoteBranchProvision converts one validated browser intent into the
+// deterministic shared-SQL worker operation. Exact rows are idempotent; a
+// failed row is retried only because this POST is itself the explicit operator
+// retry. Retrying after migration may retarget to the source's current active
+// placement, while pending/provisioning rows are never duplicated.
+func (c serviceControl) admitRemoteBranchProvision(ctx context.Context, sourceTask, sourceThread, boundary, checkpoint, target, newID string) (t3.ServiceProvision, error) {
+	spec := t3.ServiceProvisionSpec{
+		Version:             1,
+		SourceKind:          t3.ServiceProvisionSourceBranch,
+		Source:              sourceTask,
+		BranchBoundaryEntry: boundary,
+		BranchCheckpoint:    checkpoint,
+		BranchSourceThread:  sourceThread,
+	}
+	provision, created, err := c.service.StartRemoteBranchProvision(ctx, newID, target, spec)
+	if err != nil {
+		return t3.ServiceProvision{}, err
+	}
+	if created || provision.State == t3.ServiceProvisionPending || provision.State == t3.ServiceProvisionProvisioning || provision.State == t3.ServiceProvisionCompleted {
+		return provision, nil
+	}
+	if provision.State != t3.ServiceProvisionFailed {
+		return provision, fmt.Errorf("%w: branch provision is %s", t3.ErrServiceProvisionConflict, provision.State)
+	}
+	retried, err := c.service.RetryServiceProvisionToTarget(ctx, newID, target)
+	if err != nil {
+		return provision, err
+	}
+	return retried, nil
+}
+
+func serviceBranchTaskID(sourceTask, boundary, idempotencyKey string) string {
+	// Hashing avoids placing operator-controlled text in durable file paths and
+	// preserves the lowercase task-ID alphabet.
+	seed := sha256.Sum256([]byte("coder-branch-v1\x00" + sourceTask + "\x00" + boundary + "\x00" + idempotencyKey))
+	return "task-" + hex.EncodeToString(seed[:12])
+}
+
+// writeServiceBranchProvisionResponse reports the authoritative control-plane
+// lifecycle without claiming that workspace materialization already happened.
+// Thread identity is useful only after completion; before then exposing it as a
+// conversation link would invite the console to open a task that does not yet
+// exist on the owning worker.
+func writeServiceBranchProvisionResponse(w http.ResponseWriter, provision t3.ServiceProvision, sourceTask, sourceThread, boundary, checkpoint string) {
+	status := provision.State
+	httpStatus := http.StatusAccepted
+	branchThread := ""
+	if provision.State == t3.ServiceProvisionCompleted {
+		status = "existing"
+		httpStatus = http.StatusOK
+		branchThread = t3.ServiceThreadID(provision.Task)
+	}
+	writeServiceJSON(w, httpStatus, serviceBranchResponse{
+		TaskID:         provision.Task,
+		Agent:          provision.Task,
+		Thread:         branchThread,
+		SourceTaskID:   sourceTask,
+		SourceThread:   sourceThread,
+		BoundaryEntry:  boundary,
+		Checkpoint:     checkpoint,
+		Status:         status,
+		ProvisionState: provision.State,
+		ProvisionError: provision.Error,
+	})
+}
+
+// createServiceBranchWorkspace performs the worker-local mutation shared by
+// synchronous local branch creation and asynchronous remote provisioning. The
+// deterministic ID makes same-key retries converge, while the provisioning-
+// shaped lock closes the live creation race before workspace.json exists.
+// Git refs, SQL thread rows and workspace.json are still separate systems, so
+// crash recovery is exact and conservative rather than falsely atomic.
+func createServiceBranchWorkspace(ctx context.Context, state string, service *t3.Service, tokenFile string, item workspace.Workspace, thread, boundary string, snapshot t3.ServiceTurnSnapshot, newID string) (workspace.Workspace, string, string, error) {
+	creationUnlock, lockErr := workspace.LockProvisioning(ctx, state, newID)
+	if lockErr != nil {
+		if workspace.LockInUse(lockErr) {
+			return workspace.Workspace{}, "", "", errBranchCreateConcurrent
+		}
+		return workspace.Workspace{}, "", "", fmt.Errorf("lock branch creation: %w", lockErr)
+	}
+	defer func() { _ = creationUnlock() }()
+	return createServiceBranchWorkspaceWithCreationLock(ctx, state, service, tokenFile, item, thread, boundary, snapshot, newID)
+}
+
+// createServiceBranchWorkspaceWithCreationLock is the mutation body used by the
+// provisioning scanner, which already owns the same deterministic provisioning
+// lock as part of claim recovery. It must only be called with that lock held.
+func createServiceBranchWorkspaceWithCreationLock(ctx context.Context, state string, service *t3.Service, tokenFile string, item workspace.Workspace, thread, boundary string, snapshot t3.ServiceTurnSnapshot, newID string) (workspace.Workspace, string, string, error) {
+	commitRef, indexRef, metaRef, err := t3.CheckpointRefs(snapshot.Checkpoint)
+	if err != nil {
+		return workspace.Workspace{}, "", "", fmt.Errorf("invalid turn snapshot checkpoint: %w", err)
+	}
+	refs := []string{commitRef, indexRef, metaRef}
+	for _, ref := range refs {
+		if err := workspace.MigrationObjectExists(ctx, item.Path, ref); err != nil {
+			return workspace.Workspace{}, "", "", fmt.Errorf("turn snapshot checkpoint is not present in the local workspace object store: %w", err)
+		}
+	}
+	newThread := t3.ServiceThreadID(newID)
+	if existing, openErr := workspace.Open(ctx, state, newID); openErr == nil {
+		if existing.BranchSourceTaskID != item.ID || existing.BranchBoundaryEntry != boundary || existing.Thread != newThread ||
+			existing.Checkpoint != snapshot.Checkpoint || existing.Repository != item.Repository || existing.Base != item.Base || existing.InPlace {
+			return workspace.Workspace{}, "", "", errBranchIdentityConflict
+		}
+		return existing, "existing", "", nil
+	} else if !errors.Is(openErr, os.ErrNotExist) {
+		return workspace.Workspace{}, "", "", fmt.Errorf("existing deterministic branch task is unavailable; not retrying over it: %w", openErr)
+	}
+	// While holding the deterministic creation lock, a task directory without
+	// workspace.json can only be residue from a crashed/interrupted invisible
+	// creation. Remove its exact worktree registration before retrying; a live
+	// concurrent creator cannot be inside that directory because it would own
+	// this lock. Complete threads are recovered inside ForkInputBoundary.
+	taskDir, taskDirErr := workspace.TaskDir(state, newID)
+	if taskDirErr != nil {
+		return workspace.Workspace{}, "", "", fmt.Errorf("resolve branch task directory: %w", taskDirErr)
+	}
+	if _, statErr := os.Stat(taskDir); statErr == nil {
+		if _, recordErr := os.Stat(filepath.Join(taskDir, "workspace.json")); errors.Is(recordErr, os.ErrNotExist) {
+			if err := workspace.RemoveWorktreeRegistration(ctx, item.Repository, filepath.Join(taskDir, "worktree")); err != nil {
+				return workspace.Workspace{}, "", "", fmt.Errorf("remove interrupted branch worktree registration: %w", err)
+			}
+			if err := os.RemoveAll(taskDir); err != nil {
+				return workspace.Workspace{}, "", "", fmt.Errorf("remove interrupted branch task directory: %w", err)
+			}
+		} else if recordErr != nil {
+			return workspace.Workspace{}, "", "", fmt.Errorf("inspect interrupted branch workspace record: %w", recordErr)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return workspace.Workspace{}, "", "", fmt.Errorf("inspect interrupted branch task directory: %w", statErr)
+	}
+	branch, err := workspace.PrepareBranch(ctx, state, item, newID, newThread, func(ctx context.Context, worktree string, draft *workspace.Workspace) error {
+		if err := workspace.CopyGitRefs(ctx, item.Path, worktree, refs); err != nil {
+			return fmt.Errorf("copy branch checkpoint refs: %w", err)
+		}
+		if err := t3.UndoCheckpoint(ctx, worktree, snapshot.Checkpoint); err != nil {
+			return fmt.Errorf("materialize branch checkpoint: %w", err)
+		}
+		draft.Checkpoint = snapshot.Checkpoint
+		if err := service.ForkInputBoundary(ctx, thread, boundary, newThread, newID, worktree); err != nil {
+			return err
+		}
+		openingText, err := service.ForkOpeningUserText(ctx, newThread)
+		if err != nil {
+			return fmt.Errorf("read inherited opening input: %w", err)
+		}
+		draft.OpeningTitle = serviceOpeningTitle(openingText)
+		draft.BranchBoundaryEntry = boundary
+		// The inherited reply remains branchable inside the new conversation:
+		// its initial worktree is exactly this immutable checkpoint and the refs
+		// were copied above, so recording the same snapshot for the branch is
+		// truthful rather than a UI convenience.
+		branchSnapshot := snapshot
+		branchSnapshot.Task = newID
+		branchSnapshot.Thread = newThread
+		if err := service.RecordTurnSnapshot(ctx, branchSnapshot); err != nil {
+			return fmt.Errorf("record inherited branch snapshot: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return workspace.Workspace{}, "", "", errBranchCreateConcurrent
+		}
+		// The workspace record was never published when PrepareBranch fails, so
+		// the inherited snapshot row must not make an invisible fork look
+		// branchable. The forked thread itself is append-only framework audit
+		// history and remains an unreferenced residue by design.
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		_ = service.DeleteTurnSnapshot(cleanupCtx, newID, boundary)
+		cancelCleanup()
+		return workspace.Workspace{}, "", "", fmt.Errorf("create branch task: %w", err)
+	}
+	// Registration uses ordinary scan-based workspace discovery as its repair
+	// path: the periodic scanner will retry because workspace.json is now
+	// durable. A duplicate means a scan won the race and is benign. Other errors
+	// cannot roll back the already visible branch, so surface them explicitly
+	// rather than either hiding them or misreporting the successful mutation as
+	// failed.
+	registrationWarning := ""
+	if exported, exportErr := serviceWorkspaceFor(ctx, state, branch.ID); exportErr != nil {
+		registrationWarning = exportErr.Error()
+	} else if validateErr := validateDynamicServiceToken(tokenFile, exported); validateErr != nil {
+		registrationWarning = validateErr.Error()
+	} else if registerErr := service.RegisterWorkspace(exported); registerErr != nil && !errors.Is(registerErr, t3.ErrServiceWorkspaceExists) {
+		registrationWarning = registerErr.Error()
+	}
+	return branch, "created", registrationWarning, nil
+}
 
 // branchControlBlock is the pure lifecycle predicate for branch creation. It
 // is intentionally narrower than input admission: copying an immutable
@@ -60,11 +254,11 @@ func branchControlBlock(item workspace.Workspace, assignment t3.ServiceWorkerAss
 	if item.InPlace {
 		return errBranchInPlaceWorkspace
 	}
-	if hasAssignment && assignment.State == t3.ServiceWorkerAssignmentActive && assignment.Placement != "" && assignment.Placement != localPlacement {
-		return errBranchRemoteWorkspace
-	}
 	if migration != nil && migration.State != t3.ServiceMigrationCompleted && migration.State != t3.ServiceMigrationCancelled {
 		return errBranchMigrationActive
+	}
+	if hasAssignment && assignment.State == t3.ServiceWorkerAssignmentActive && assignment.Placement != "" && assignment.Placement != localPlacement {
+		return errBranchRemoteWorkspace
 	}
 	return nil
 }
@@ -100,16 +294,35 @@ func (c serviceControl) branch(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	item, err := workspace.Open(r.Context(), c.state, id)
+	remoteInventory := false
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			_ = c.service.SyncRemoteWorkspaces(r.Context())
-			if remote, ok, remoteErr := c.remoteWorkspace(r.Context(), id); remoteErr == nil && ok && remote.Name != "" {
-				writeServiceError(w, http.StatusConflict, errBranchRemoteWorkspace)
+			remote, ok, remoteErr := c.remoteWorkspace(r.Context(), id)
+			if remoteErr != nil {
+				writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("discover remote branch source: %w", remoteErr))
 				return
 			}
+			if ok && remote.Name != "" {
+				// Heartbeat metadata is sufficient for control-plane admission
+				// because it names immutable workspace policy and the routing
+				// thread. It is not checkout evidence: the owning worker reopens
+				// workspace.json and validates every Git object before mutation.
+				item = workspace.Workspace{
+					ID:             id,
+					Thread:         t3.ServiceWorkspaceRoutingThread(remote.Metadata),
+					InPlace:        remote.Metadata[t3.ServiceWorkspaceMetadataInPlace] == "true",
+					SessionBackend: remote.Metadata[t3.ServiceWorkspaceMetadataSessionBackend],
+				}
+				remoteInventory = true
+			} else {
+				writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+				return
+			}
+		} else {
+			writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+			return
 		}
-		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
-		return
 	}
 	assignment, hasAssignment, err := c.taskAssignment(r.Context(), id)
 	if err != nil {
@@ -121,8 +334,16 @@ func (c serviceControl) branch(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read branch migration state: %w", err))
 		return
 	}
-	if err := branchControlBlock(item, assignment, hasAssignment, migration, c.service.ExecutionPlacement()); err != nil {
-		writeServiceError(w, http.StatusConflict, err)
+	controlErr := branchControlBlock(item, assignment, hasAssignment, migration, c.service.ExecutionPlacement())
+	remoteControl := errors.Is(controlErr, errBranchRemoteWorkspace)
+	if controlErr != nil && !remoteControl {
+		writeServiceError(w, http.StatusConflict, controlErr)
+		return
+	}
+	if remoteInventory && !remoteControl {
+		// A remote heartbeat without an active remote assignment is only cached
+		// display evidence, not a delivery address for new mutation.
+		writeServiceError(w, http.StatusConflict, errBranchRemoteWorkspace)
 		return
 	}
 	if err := c.service.CheckStoreConfigCurrent(); err != nil {
@@ -130,6 +351,23 @@ func (c serviceControl) branch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	thread := item.Thread
+	if remoteControl {
+		authoritativeThread, remoteAuthority, threadErr := c.service.AssignedRemoteWorkspaceRoutingThread(r.Context(), id)
+		if threadErr != nil {
+			writeServiceError(w, http.StatusConflict, fmt.Errorf("read authoritative remote branch thread: %w", threadErr))
+			return
+		}
+		if !remoteAuthority || authoritativeThread == "" {
+			writeServiceError(w, http.StatusConflict, errBranchRemoteWorkspace)
+			return
+		}
+		// A retained source checkout freezes workspace.json at its pre-migration
+		// thread. The control-plane request must pin the same active routing
+		// thread the operator is reading; otherwise a crafted old-branch reply
+		// could be branched even though it is no longer in the visible
+		// conversation.
+		thread = authoritativeThread
+	}
 	boundary, err := c.service.BranchInputBoundaryForReply(r.Context(), thread, replyEntry)
 	if err != nil {
 		writeServiceError(w, http.StatusConflict, err)
@@ -159,10 +397,12 @@ func (c serviceControl) branch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	refs := []string{commitRef, indexRef, metaRef}
-	for _, ref := range refs {
-		if err := workspace.MigrationObjectExists(r.Context(), item.Path, ref); err != nil {
-			writeServiceError(w, http.StatusConflict, fmt.Errorf("turn snapshot checkpoint is not present in the local workspace object store: %w", err))
-			return
+	if !remoteControl {
+		for _, ref := range refs {
+			if err := workspace.MigrationObjectExists(r.Context(), item.Path, ref); err != nil {
+				writeServiceError(w, http.StatusConflict, fmt.Errorf("turn snapshot checkpoint is not present in the local workspace object store: %w", err))
+				return
+			}
 		}
 	}
 	// Branch creation is deliberately cancellation-independent once mutation
@@ -170,135 +410,52 @@ func (c serviceControl) branch(w http.ResponseWriter, r *http.Request) {
 	// result a duplicate-task trap. The operator/browser supplies a random key
 	// for one logical confirmation; the derived task ID makes a same-key retry
 	// idempotent while still allowing intentionally separate branches to use
-	// separate keys. Hashing avoids placing operator-controlled text in durable
-	// file paths and preserves the lowercase task-ID alphabet.
-	seed := sha256.Sum256([]byte("coder-branch-v1\x00" + id + "\x00" + boundary + "\x00" + idempotencyKey))
-	newID := "task-" + hex.EncodeToString(seed[:12])
-	newThread := t3.ServiceThreadID(newID)
-	// A disconnected browser must not abandon a half-materialized checkout, but
-	// cancellation independence is not a license for an unbounded Git/SQL
-	// critical section. Keep the same bounded shape as artifact capture while
-	// leaving enough room for cold object stores and large checkpoints.
+	// separate keys.
+	newID := serviceBranchTaskID(id, boundary, idempotencyKey)
+	provisionExists := false
+	if _, err := c.service.ServiceProvision(r.Context(), newID); err == nil {
+		provisionExists = true
+	} else if errors.Is(err, t3.ErrServiceProvisionNotFound) {
+		provisionExists = false
+	} else {
+		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("read deterministic branch provision: %w", err))
+		return
+	}
+	if remoteControl || provisionExists {
+		// Once deterministic control evidence exists, it owns the lifecycle for
+		// that logical branch mutation even if assignment later moves back to
+		// this service. In particular, a cancelled row must stay terminal instead
+		// of being bypassed by the synchronous local creation path. Failed rows
+		// still use this same POST as their explicit retry edge; pending or
+		// in-flight rows are reported rather than duplicated.
+		target := c.service.ExecutionPlacement()
+		if remoteControl {
+			target = assignment.Placement
+		}
+		provision, provisionErr := c.admitRemoteBranchProvision(r.Context(), id, thread, boundary, snapshot.Checkpoint, target, newID)
+		if provisionErr != nil {
+			writeServiceError(w, http.StatusConflict, provisionErr)
+			return
+		}
+		writeServiceBranchProvisionResponse(w, provision, id, thread, boundary, snapshot.Checkpoint)
+		return
+	}
 	opCtx, cancelOperation := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
 	defer cancelOperation()
-	// The deterministic ID makes same-key retries converge, but convergence must
-	// not race two live creators. The provisioning-shaped lock is the existing
-	// pre-workspace mutex for exactly the period before workspace.json exists.
-	creationUnlock, lockErr := workspace.LockProvisioning(opCtx, c.state, newID)
-	if lockErr != nil {
-		if workspace.LockInUse(lockErr) {
-			writeServiceError(w, http.StatusConflict, errors.New("this exact branch request is already being created; retry after that creation settles"))
-			return
-		}
-		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("lock branch creation: %w", lockErr))
-		return
-	}
-	defer func() { _ = creationUnlock() }()
-	if existing, openErr := workspace.Open(opCtx, c.state, newID); openErr == nil {
-		if existing.BranchSourceTaskID != id || existing.BranchBoundaryEntry != boundary || existing.Thread != newThread {
-			writeServiceError(w, http.StatusConflict, errors.New("deterministic branch task identity conflicts with existing unrelated workspace metadata"))
-			return
-		}
-		writeServiceJSON(w, http.StatusOK, serviceBranchResponse{
-			TaskID: existing.ID, Agent: existing.ID, Thread: existing.Thread,
-			SourceTaskID: id, SourceThread: thread, BoundaryEntry: boundary,
-			Checkpoint: existing.Checkpoint, Workspace: existing.Path,
-			Status: "existing",
-		})
-		return
-	} else if !errors.Is(openErr, os.ErrNotExist) {
-		writeServiceError(w, http.StatusConflict, fmt.Errorf("existing deterministic branch task is unavailable; not retrying over it: %w", openErr))
-		return
-	}
-	// While holding the deterministic creation lock, a task directory without
-	// workspace.json can only be residue from a crashed/interrupted invisible
-	// creation. Remove its exact worktree registration before retrying; a live
-	// concurrent creator cannot be inside that directory because it would own
-	// this lock. Complete threads are recovered inside ForkInputBoundary.
-	taskDir, taskDirErr := workspace.TaskDir(c.state, newID)
-	if taskDirErr != nil {
-		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("resolve branch task directory: %w", taskDirErr))
-		return
-	}
-	if _, statErr := os.Stat(taskDir); statErr == nil {
-		if _, recordErr := os.Stat(filepath.Join(taskDir, "workspace.json")); errors.Is(recordErr, os.ErrNotExist) {
-			if err := workspace.RemoveWorktreeRegistration(opCtx, item.Repository, filepath.Join(taskDir, "worktree")); err != nil {
-				writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("remove interrupted branch worktree registration: %w", err))
-				return
-			}
-			if err := os.RemoveAll(taskDir); err != nil {
-				writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("remove interrupted branch task directory: %w", err))
-				return
-			}
-		} else if recordErr != nil {
-			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("inspect interrupted branch workspace record: %w", recordErr))
-			return
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("inspect interrupted branch task directory: %w", statErr))
-		return
-	}
-	branch, err := workspace.PrepareBranch(opCtx, c.state, item, newID, newThread, func(ctx context.Context, worktree string, draft *workspace.Workspace) error {
-		if err := workspace.CopyGitRefs(ctx, item.Path, worktree, refs); err != nil {
-			return fmt.Errorf("copy branch checkpoint refs: %w", err)
-		}
-		if err := t3.UndoCheckpoint(ctx, worktree, snapshot.Checkpoint); err != nil {
-			return fmt.Errorf("materialize branch checkpoint: %w", err)
-		}
-		draft.Checkpoint = snapshot.Checkpoint
-		if err := c.service.ForkInputBoundary(ctx, thread, boundary, newThread, newID, worktree); err != nil {
-			return err
-		}
-		openingText, err := c.service.ForkOpeningUserText(ctx, newThread)
-		if err != nil {
-			return fmt.Errorf("read inherited opening input: %w", err)
-		}
-		draft.OpeningTitle = serviceOpeningTitle(openingText)
-		draft.BranchBoundaryEntry = boundary
-		// The inherited reply remains branchable inside the new conversation:
-		// its initial worktree is exactly this immutable checkpoint and the refs
-		// were copied above, so recording the same snapshot for the branch is
-		// truthful rather than a UI convenience.
-		branchSnapshot := snapshot
-		branchSnapshot.Task = newID
-		branchSnapshot.Thread = newThread
-		if err := c.service.RecordTurnSnapshot(ctx, branchSnapshot); err != nil {
-			return fmt.Errorf("record inherited branch snapshot: %w", err)
-		}
-		return nil
-	})
+	branch, status, registrationWarning, err := createServiceBranchWorkspace(opCtx, c.state, c.service, c.tokenFile, item, thread, boundary, snapshot, newID)
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			writeServiceError(w, http.StatusConflict, errors.New("this exact branch request is already in progress or was interrupted before publication; retry after the first creation settles"))
-			return
+		statusCode := http.StatusInternalServerError
+		if errors.Is(err, errBranchCreateConcurrent) || errors.Is(err, errBranchIdentityConflict) {
+			statusCode = http.StatusConflict
 		}
-		// The workspace record was never published when PrepareBranch fails, so
-		// the inherited snapshot row must not make an invisible fork look
-		// branchable. The forked thread itself is append-only framework audit
-		// history and remains an unreferenced residue by design; use a fresh
-		// bounded cleanup context because the mutation deadline may be the very
-		// error being handled.
-		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
-		_ = c.service.DeleteTurnSnapshot(cleanupCtx, newID, boundary)
-		cancelCleanup()
-		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("create branch task: %w", err))
+		writeServiceError(w, statusCode, err)
 		return
 	}
-	// Registration uses ordinary scan-based workspace discovery as its repair
-	// path: the periodic scanner will retry because workspace.json is now
-	// durable. A duplicate means a scan won the race and is benign. Other errors
-	// cannot roll back the already visible branch, so surface them explicitly
-	// rather than either hiding them or misreporting the successful mutation as
-	// failed.
-	registrationWarning := ""
-	if exported, exportErr := serviceWorkspaceFor(opCtx, c.state, branch.ID); exportErr != nil {
-		registrationWarning = exportErr.Error()
-	} else if validateErr := validateDynamicServiceToken(c.tokenFile, exported); validateErr != nil {
-		registrationWarning = validateErr.Error()
-	} else if registerErr := c.service.RegisterWorkspace(exported); registerErr != nil && !errors.Is(registerErr, t3.ErrServiceWorkspaceExists) {
-		registrationWarning = registerErr.Error()
+	httpStatus := http.StatusCreated
+	if status == "existing" {
+		httpStatus = http.StatusOK
 	}
-	writeServiceJSON(w, http.StatusCreated, serviceBranchResponse{
+	writeServiceJSON(w, httpStatus, serviceBranchResponse{
 		TaskID:              branch.ID,
 		RegistrationWarning: registrationWarning,
 		Agent:               branch.ID,
@@ -308,6 +465,7 @@ func (c serviceControl) branch(w http.ResponseWriter, r *http.Request) {
 		BoundaryEntry:       boundary,
 		Checkpoint:          snapshot.Checkpoint,
 		Workspace:           branch.Path,
-		Status:              "created",
+		Status:              status,
 	})
+
 }

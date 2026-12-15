@@ -27,8 +27,9 @@ const (
 )
 
 const (
-	ServiceProvisionSourcePath  = "path"
-	ServiceProvisionSourceClone = "clone"
+	ServiceProvisionSourcePath   = "path"
+	ServiceProvisionSourceClone  = "clone"
+	ServiceProvisionSourceBranch = "branch"
 )
 
 var (
@@ -59,21 +60,28 @@ const (
 // duplicating them here is what lets provisioning recover across control-plane
 // and worker restarts without introducing a second input authority.
 type ServiceProvisionSpec struct {
-	Version          int             `json:"version"`
-	SourceKind       string          `json:"source_kind"`
-	Source           string          `json:"source"`
-	Prompt           string          `json:"prompt"`
-	Model            string          `json:"model,omitempty"`
-	ApprovalMode     string          `json:"approval_mode,omitempty"`
-	Budget           Budget          `json:"budget,omitempty"`
-	FallbackModels   []string        `json:"fallback_models,omitempty"`
-	SandboxNetwork   bool            `json:"sandbox_network,omitempty"`
-	SandboxReadRoots []string        `json:"sandbox_read_roots,omitempty"`
-	Policy           json.RawMessage `json:"policy,omitempty"`
-	IssueURL         string          `json:"issue_url,omitempty"`
-	IssueRepository  string          `json:"issue_repository,omitempty"`
-	IssueNumber      int             `json:"issue_number,omitempty"`
-	IssueTitle       string          `json:"issue_title,omitempty"`
+	Version    int    `json:"version"`
+	SourceKind string `json:"source_kind"`
+	Source     string `json:"source"`
+	// BranchBoundaryEntry and BranchCheckpoint are populated only when
+	// SourceKind is branch. They pin the exact post-turn snapshot the owning
+	// worker must materialize; recomputing on the worker could silently branch
+	// a different reply after migration, pruning or operator correction.
+	BranchBoundaryEntry string          `json:"branch_boundary_entry,omitempty"`
+	BranchCheckpoint    string          `json:"branch_checkpoint,omitempty"`
+	BranchSourceThread  string          `json:"branch_source_thread,omitempty"`
+	Prompt              string          `json:"prompt"`
+	Model               string          `json:"model,omitempty"`
+	ApprovalMode        string          `json:"approval_mode,omitempty"`
+	Budget              Budget          `json:"budget,omitempty"`
+	FallbackModels      []string        `json:"fallback_models,omitempty"`
+	SandboxNetwork      bool            `json:"sandbox_network,omitempty"`
+	SandboxReadRoots    []string        `json:"sandbox_read_roots,omitempty"`
+	Policy              json.RawMessage `json:"policy,omitempty"`
+	IssueURL            string          `json:"issue_url,omitempty"`
+	IssueRepository     string          `json:"issue_repository,omitempty"`
+	IssueNumber         int             `json:"issue_number,omitempty"`
+	IssueTitle          string          `json:"issue_title,omitempty"`
 }
 
 // ServiceProvision is the current SQL coordination row for remote intake. It
@@ -224,23 +232,50 @@ func validateServiceProvisionSpec(spec ServiceProvisionSpec) error {
 	if spec.Version != 1 {
 		return fmt.Errorf("service provision spec version %d is unsupported", spec.Version)
 	}
-	if spec.SourceKind != ServiceProvisionSourcePath && spec.SourceKind != ServiceProvisionSourceClone {
+	branch := spec.SourceKind == ServiceProvisionSourceBranch
+	if spec.SourceKind != ServiceProvisionSourcePath && spec.SourceKind != ServiceProvisionSourceClone && !branch {
 		return fmt.Errorf("service provision source kind %q is invalid", spec.SourceKind)
 	}
 	if err := validateServiceProvisionText("source", spec.Source, serviceProvisionMaxFieldBytes, true); err != nil {
 		return err
 	}
-	if err := validateServiceProvisionText("prompt", spec.Prompt, 256*1024, true); err != nil {
-		return err
-	}
-	// Model and approval mode are part of the exact launch snapshot. Missing
-	// values must not turn a corrupted provisioning row into an implicit
-	// worker-environment provider choice.
-	if err := validateServiceProvisionText("model", spec.Model, serviceProvisionMaxFieldBytes, true); err != nil {
-		return err
-	}
-	if err := validateServiceProvisionText("approval mode", spec.ApprovalMode, serviceProvisionMaxFieldBytes, true); err != nil {
-		return err
+	if branch {
+		if err := validateServiceMigrationKey("branch source task", spec.Source); err != nil {
+			return err
+		}
+		if err := validateServiceProvisionText("branch boundary entry", spec.BranchBoundaryEntry, 128, true); err != nil {
+			return err
+		}
+		if _, _, _, err := CheckpointRefs(spec.BranchCheckpoint); err != nil {
+			return fmt.Errorf("service provision branch checkpoint is invalid: %w", err)
+		}
+		if err := validateServiceProvisionText("branch source thread", spec.BranchSourceThread, serviceTurnSnapshotMaxThreadBytes, true); err != nil {
+			return err
+		}
+		// Branch workspaces inherit immutable launch policy from the source
+		// workspace record. Accepting intake-only fields here would create a
+		// second, ignored policy authority inside the control row.
+		if spec.Prompt != "" || spec.Model != "" || spec.ApprovalMode != "" || spec.Budget != (Budget{}) ||
+			len(spec.FallbackModels) != 0 || spec.SandboxNetwork || len(spec.SandboxReadRoots) != 0 || len(spec.Policy) != 0 ||
+			spec.IssueURL != "" || spec.IssueRepository != "" || spec.IssueNumber != 0 || spec.IssueTitle != "" {
+			return errors.New("branch service provision must inherit launch and issue metadata from its source workspace")
+		}
+	} else {
+		if spec.BranchBoundaryEntry != "" || spec.BranchCheckpoint != "" || spec.BranchSourceThread != "" {
+			return errors.New("non-branch service provision must not carry branch snapshot metadata")
+		}
+		if err := validateServiceProvisionText("prompt", spec.Prompt, 256*1024, true); err != nil {
+			return err
+		}
+		// Model and approval mode are part of the exact launch snapshot. Missing
+		// values must not turn a corrupted provisioning row into an implicit
+		// worker-environment provider choice.
+		if err := validateServiceProvisionText("model", spec.Model, serviceProvisionMaxFieldBytes, true); err != nil {
+			return err
+		}
+		if err := validateServiceProvisionText("approval mode", spec.ApprovalMode, serviceProvisionMaxFieldBytes, true); err != nil {
+			return err
+		}
 	}
 	if err := spec.Budget.validate(); err != nil {
 		return fmt.Errorf("service provision budget: %w", err)
@@ -733,14 +768,26 @@ func (s *ServiceProvisionStore) RenewClaim(ctx context.Context, task, worker str
 	return nil
 }
 
-// Complete records that the worker reached durable queue admission. Queue input
+// Complete records that the worker finished task materialization. Ordinary
+// remote intake must additionally reach durable queue admission; branch
+// provisioning has no first run by design and therefore completes with an
+// empty run ID only after workspace/thread/checkpoint publication. Queue input
 // is additionally keyed by the provisioning identity because completion cannot
 // be atomically committed with framework queue publication; a crash or stale
 // claimant may therefore publish an at-least-once duplicate row, but durable
 // replay must not execute the logical prompt twice.
 func (s *ServiceProvisionStore) Complete(ctx context.Context, task, worker, runID, warning string, expectedRevision int64) (ServiceProvision, error) {
-	if runID == "" || len(runID) > 191 {
+	if len(runID) > 191 {
 		return ServiceProvision{}, errors.New("service provision completion requires a bounded run ID")
+	}
+	if runID == "" {
+		current, err := s.Get(ctx, task)
+		if err != nil {
+			return ServiceProvision{}, err
+		}
+		if current.Spec.SourceKind != ServiceProvisionSourceBranch {
+			return ServiceProvision{}, errors.New("non-branch service provision completion requires a run ID")
+		}
 	}
 	if err := validateServiceMigrationKey("worker", worker); err != nil {
 		return ServiceProvision{}, err
@@ -767,8 +814,22 @@ func (s *ServiceProvisionStore) Fail(ctx context.Context, task, worker string, e
 // valid exact workspace can be reused or a provision-owned partial directory
 // must be reset before materialization.
 func (s *ServiceProvisionStore) Retry(ctx context.Context, task string) (ServiceProvision, error) {
+	return s.RetryToTarget(ctx, task, "")
+}
+
+// RetryToTarget is the explicit operator retry edge for placements that may
+// have moved since the failed row was written. An empty target preserves the
+// existing target; a non-empty target is validated and atomically becomes the
+// retried row's only delivery placement inside the lifecycle critical section.
+func (s *ServiceProvisionStore) RetryToTarget(ctx context.Context, task, target string) (ServiceProvision, error) {
 	current, err := s.Get(ctx, task)
 	if err != nil {
+		return ServiceProvision{}, err
+	}
+	if target == "" {
+		target = current.TargetPlacement
+	}
+	if err := validateServiceMigrationKey("target placement", target); err != nil {
 		return ServiceProvision{}, err
 	}
 	var outcome ServiceProvision
@@ -779,7 +840,7 @@ func (s *ServiceProvisionStore) Retry(ctx context.Context, task string) (Service
 		// serialized critical section as the failed→pending compare-and-swap;
 		// otherwise decommission can win between the check and this update and
 		// leave undeliverable pending work on a retired execution domain.
-		retired, err := s.store.placementDecommissionedTx(ctx, tx, current.TargetPlacement)
+		retired, err := s.store.placementDecommissionedTx(ctx, tx, target)
 		if err != nil {
 			return err
 		}
@@ -788,8 +849,9 @@ func (s *ServiceProvisionStore) Retry(ctx context.Context, task string) (Service
 			transitionErr = fmt.Errorf("%w: target placement is decommissioned", ErrServiceWorkerAssignmentConflict)
 			return transitionErr
 		}
-		update := "UPDATE coder_service_provisions SET provision_state='pending',worker_id='',run_id='',provision_error='',provision_warning='',revision=revision+1,updated_ms=" + s.store.nowSQL() + " WHERE " + s.store.taskWhere() + " AND revision=? AND provision_state='failed'"
-		args := append([]any{}, s.store.taskArgs(task)...)
+		update := "UPDATE coder_service_provisions SET provision_state='pending',target_placement=?,worker_id='',run_id='',provision_error='',provision_warning='',revision=revision+1,updated_ms=" + s.store.nowSQL() + " WHERE " + s.store.taskWhere() + " AND revision=? AND provision_state='failed'"
+		args := []any{target}
+		args = append(args, s.store.taskArgs(task)...)
 		args = append(args, current.Revision)
 		res, err := tx.ExecContext(ctx, s.store.query(update), args...)
 		if err != nil {
@@ -982,6 +1044,14 @@ func (s *ServiceStore) RetryServiceProvision(ctx context.Context, task string) (
 		return ServiceProvision{}, err
 	}
 	return store.Retry(ctx, task)
+}
+
+func (s *ServiceStore) RetryServiceProvisionToTarget(ctx context.Context, task, target string) (ServiceProvision, error) {
+	store, err := s.serviceProvisions()
+	if err != nil {
+		return ServiceProvision{}, err
+	}
+	return store.RetryToTarget(ctx, task, target)
 }
 
 func (s *ServiceStore) CancelPendingServiceProvision(ctx context.Context, task string) (ServiceProvision, error) {

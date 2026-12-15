@@ -62,6 +62,11 @@ const state = {
   branchConfirmEntry: '',
   creatingBranchEntry: '',
   branchIdempotencyKeys: new Map(),
+  // Remote branch creation is asynchronous. This map is display-only evidence
+  // keyed by source task+reply; the SQL provision row remains authoritative
+  // across reloads and the stable idempotency key remains in sessionStorage
+  // until completion/cancellation proves that the original mutation settled.
+  branchProvisionRequests: new Map(),
   restoringCheckpoint: false,
   mutatingAssignment: false,
   // Artifact loads are asynchronous and task switches can race them. The
@@ -276,6 +281,29 @@ async function refreshThreadStatus(task) {
   }
 }
 
+function updateBranchProvisionRequests() {
+  let changed = false;
+  for (const [key, request] of state.branchProvisionRequests) {
+    const provision = state.provisions.find((row) => row.task === request.branchTaskID);
+    if (!provision) continue;
+    if (request.state !== provision.state || request.error !== (provision.error || '')) {
+      request.state = provision.state;
+      request.error = provision.error || '';
+      changed = true;
+    }
+    if (provision.state === 'completed' || provision.state === 'cancelled') {
+      clearBranchIdempotencyKey(request.taskID, request.entryID);
+    }
+    if (provision.state === 'cancelled' || (provision.state === 'completed' && state.tasks.some((task) => task.task_id === request.branchTaskID))) {
+      state.branchProvisionRequests.delete(key);
+      changed = true;
+    }
+  }
+  if (changed && state.selectedDetail && state.transcripts.has(state.selected)) {
+    renderTranscript(state.transcripts.get(state.selected));
+  }
+}
+
 async function refreshTasks() {
   if (!state.token || state.refreshing) return;
   state.refreshing = true;
@@ -301,6 +329,7 @@ async function refreshTasks() {
     state.decommissionedPlacements = decommissioned.placements || [];
     state.provisions = provisions.provisions || [];
     state.provisionFetchError = provisions.fetch_error || '';
+    updateBranchProvisionRequests();
     state.issueWatches = issueWatchData.watches || [];
     state.issueIntakes = issueWatchData.intakes || [];
     state.issueWatchFetchError = issueWatchData.fetch_error || '';
@@ -418,7 +447,9 @@ async function decommissionPlacement(placement) {
 function provisionSourceLabel(spec) {
   if (!spec) return '(unknown source)';
   const source = spec.source || '';
-  return (spec.source_kind || 'path') + ' · ' + (source.length > 72 ? source.slice(0, 69) + '...' : source);
+  const compact = source.length > 72 ? source.slice(0, 69) + '...' : source;
+  if (spec.source_kind === 'branch') return 'branch · ' + compact + ' @ ' + (spec.branch_boundary_entry || 'boundary');
+  return (spec.source_kind || 'path') + ' · ' + compact;
 }
 
 function issueWatchSourceLabel(watch) {
@@ -1910,7 +1941,21 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
   if (card.childNodes.length <= 1) return false;
   if (branchableReplies && branchableReplies.has(entry.id)) {
     const actions = el('div', 'transcript-actions branch-actions');
-    if (state.branchConfirmEntry === entry.id) {
+    const detail = state.selectedDetail || {};
+    const branchRequest = state.branchProvisionRequests.get(branchRequestKey(detail.task_id, entry.id));
+    if (branchRequest && branchRequest.state !== 'failed') {
+      const copy = branchRequest.state === 'completed'
+        ? 'Branch created on the owning worker; it appears in Sessions after synchronization.'
+        : 'Branch creation is ' + branchRequest.state + ' on the owning worker. You can leave this page; the durable request continues.';
+      actions.appendChild(el('span', 'branch-confirm-copy', copy));
+    } else if (branchRequest && branchRequest.state === 'failed') {
+      actions.appendChild(el('span', 'branch-confirm-copy', 'Branch creation failed on the owning worker: ' + (branchRequest.error || 'unknown error')));
+      const retry = el('button', 'secondary small-button', state.creatingBranchEntry === entry.id ? 'Retrying…' : 'Retry branch');
+      retry.type = 'button';
+      retry.disabled = !!state.creatingBranchEntry;
+      retry.addEventListener('click', () => createBranchFromReply(entry.id));
+      actions.appendChild(retry);
+    } else if (state.branchConfirmEntry === entry.id) {
       actions.appendChild(el('span', 'branch-confirm-copy', 'Create an independent task with the conversation and file state through this reply?'));
       const confirm = el('button', 'primary small-button', state.creatingBranchEntry === entry.id ? 'Creating…' : 'Create branch');
       confirm.type = 'button';
@@ -1956,21 +2001,23 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
 // rule closely enough to avoid a false affordance in the common case: the
 // reply must be a pure assistant message, the next durable boundary must be an
 // agent/input await, and the shared service index must contain a successful
-// checkpoint for that exact await. Remote, in-place, legacy and migrated
-// workspaces are hidden because v0 cannot honestly copy their file state. A
+// checkpoint for that exact await. In-place, legacy and migration-active
+// workspaces are hidden because the endpoint cannot honestly copy their file
+// state; remote shared-SQL tasks remain eligible because the owning worker
+// materializes them through the branch provisioning control plane. A
 // terminal migration row is history rather than a routing conflict; whether its
 // checkpoint refs were transported remains the POST endpoint's fail-closed
 // responsibility. The endpoint revalidates every condition at mutation time.
-function branchableReplyEntries(branch) {
+function branchReplyBoundaryMap(branch) {
   const detail = state.selectedDetail || {};
   const migrationActive = detail.migration && detail.migration.state !== 'completed' && detail.migration.state !== 'cancelled';
-  if (!detail.task_id || detail.remote || detail.in_place || detail.session_backend !== 'shared-sql' || migrationActive) return new Set();
+  if (!detail.task_id || detail.in_place || detail.session_backend !== 'shared-sql' || migrationActive) return new Map();
   const snapshots = new Set();
   for (const snapshot of (Array.isArray(detail.branch_snapshots) ? detail.branch_snapshots : [])) {
     if (snapshot && snapshot.boundary_entry && snapshot.checkpoint && !snapshot.error) snapshots.add(snapshot.boundary_entry);
   }
-  if (!snapshots.size) return new Set();
-  const out = new Set();
+  if (!snapshots.size) return new Map();
+  const out = new Map();
   for (let index = 0; index < branch.length; index++) {
     const entry = branch[index];
     const message = transcriptMessage(entry);
@@ -1981,16 +2028,28 @@ function branchableReplyEntries(branch) {
       const candidate = branch[scan];
       if (transcriptMessage(candidate)) break;
       if (candidate.type !== 'await' || !candidate.data || typeof candidate.data.key !== 'string' || !candidate.data.key.startsWith('agent/input/')) continue;
-      if (snapshots.has(candidate.id)) out.add(entry.id);
+      if (snapshots.has(candidate.id)) out.set(entry.id, candidate.id);
       break;
     }
   }
   return out;
 }
 
+function branchableReplyEntries(branch) {
+  return new Set(branchReplyBoundaryMap(branch).keys());
+}
+
+
+function branchRequestKey(taskID, entryID) {
+  return taskID + ':' + entryID;
+}
+
+function branchIdempotencyStorageKey(taskID, entryID) {
+  return 'coder-branch-key:' + taskID + ':' + entryID;
+}
 
 function branchIdempotencyKey(taskID, entryID) {
-  const storageKey = 'coder-branch-key:' + taskID + ':' + entryID;
+  const storageKey = branchIdempotencyStorageKey(taskID, entryID);
   try {
     const stored = sessionStorage.getItem(storageKey);
     if (stored) return stored;
@@ -2007,9 +2066,80 @@ function branchIdempotencyKey(taskID, entryID) {
 }
 
 function clearBranchIdempotencyKey(taskID, entryID) {
-  const storageKey = 'coder-branch-key:' + taskID + ':' + entryID;
+  const storageKey = branchIdempotencyStorageKey(taskID, entryID);
   state.branchIdempotencyKeys.delete(storageKey);
   try { sessionStorage.removeItem(storageKey); } catch (_) {}
+}
+
+// browserBranchTaskID recomputes the server's deterministic branch identity.
+// The console needs it after a reload because sessionStorage contains the
+// operator's idempotency key, while the SQL provision row contains only the
+// derived task ID. Web Crypto lets exact terminal rows retire their key without
+// guessing from the boundary alone; boundary-only matching would be ambiguous
+// once an operator intentionally creates two branches from the same reply.
+async function browserBranchTaskID(taskID, boundary, idempotencyKey) {
+  const parts = ['coder-branch-v1', taskID, boundary, idempotencyKey].map((part) => new TextEncoder().encode(part));
+  const length = parts.reduce((sum, part) => sum + part.length, 3);
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (let index = 0; index < parts.length; index++) {
+    bytes.set(parts[index], offset);
+    offset += parts[index].length;
+    if (index < parts.length - 1) bytes[offset++] = 0;
+  }
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  let hex = '';
+  for (const byte of digest.slice(0, 12)) hex += byte.toString(16).padStart(2, '0');
+  return 'task-' + hex;
+}
+
+// reconcileBranchIdempotencyKeys is asynchronous repair, not mutation
+// authority. Pending and failed rows keep their key so a retry converges on the
+// same branch identity; completed and cancelled rows are terminal for that
+// logical mutation, so retaining their key across a reload would only produce a
+// permanent conflict on the next confirmation.
+async function reconcileBranchIdempotencyKeys(branch) {
+  const detail = state.selectedDetail || {};
+  if (!detail.task_id || typeof crypto === 'undefined' || !crypto.subtle) return;
+  const boundaries = branchReplyBoundaryMap(branch);
+  if (!boundaries.size) return;
+  const rows = state.provisions.filter((row) => row && row.spec && row.spec.source_kind === 'branch' && row.spec.source === detail.task_id);
+  if (!rows.length) return;
+  const prefix = 'coder-branch-key:' + detail.task_id + ':';
+  const keys = [];
+  try {
+    for (let index = 0; index < sessionStorage.length; index++) {
+      const storageKey = sessionStorage.key(index);
+      if (storageKey && storageKey.startsWith(prefix)) keys.push(storageKey);
+    }
+  } catch (_) {
+    return;
+  }
+  const remove = [];
+  for (const storageKey of keys) {
+    const entryID = storageKey.slice(prefix.length);
+    const boundary = boundaries.get(entryID);
+    if (!boundary) continue;
+    let idempotencyKey = '';
+    try {
+      idempotencyKey = sessionStorage.getItem(storageKey) || '';
+    } catch (_) {
+      continue;
+    }
+    if (!idempotencyKey) continue;
+    let branchTaskID = '';
+    try {
+      branchTaskID = await browserBranchTaskID(detail.task_id, boundary, idempotencyKey);
+    } catch (_) {
+      continue;
+    }
+    const provision = rows.find((row) => row.task === branchTaskID);
+    if (provision && (provision.state === 'completed' || provision.state === 'cancelled')) remove.push(storageKey);
+  }
+  for (const storageKey of remove) {
+    state.branchIdempotencyKeys.delete(storageKey);
+    try { sessionStorage.removeItem(storageKey); } catch (_) {}
+  }
 }
 
 async function createBranchFromReply(entryID) {
@@ -2023,11 +2153,28 @@ async function createBranchFromReply(entryID) {
       body: { entry_id: entryID, idempotency_key: branchIdempotencyKey(detail.task_id, entryID) },
     });
     state.branchConfirmEntry = '';
-    clearBranchIdempotencyKey(detail.task_id, entryID);
-    const stillOnSource = state.selected === detail.task_id;
-    setMessage('Branch task created' + (stillOnSource ? '; opening its independent conversation.' : ' in the session list.') + (created.registration_warning ? ' Service registration is delayed: ' + created.registration_warning : ''), false);
-    try { await refreshTasks(); } catch (_) {}
-    if (stillOnSource) await selectTask(created.task_id);
+    const requestKey = branchRequestKey(detail.task_id, entryID);
+    if (created.provision_state) {
+      state.branchProvisionRequests.set(requestKey, {
+        taskID: detail.task_id,
+        entryID,
+        branchTaskID: created.task_id,
+        state: created.provision_state,
+        error: created.provision_error || '',
+      });
+      if (created.provision_state === 'completed' || created.provision_state === 'cancelled') {
+        clearBranchIdempotencyKey(detail.task_id, entryID);
+      }
+      setMessage(created.provision_state === 'completed' ? 'Branch created on the owning worker; synchronizing it into Sessions.' : 'Branch creation queued on the owning worker.', false);
+      try { await refreshTasks(); } catch (_) {}
+    } else {
+      state.branchProvisionRequests.delete(requestKey);
+      clearBranchIdempotencyKey(detail.task_id, entryID);
+      const stillOnSource = state.selected === detail.task_id;
+      setMessage('Branch task created' + (stillOnSource ? '; opening its independent conversation.' : ' in the session list.') + (created.registration_warning ? ' Service registration is delayed: ' + created.registration_warning : ''), false);
+      try { await refreshTasks(); } catch (_) {}
+      if (stillOnSource) await selectTask(created.task_id);
+    }
   } catch (err) {
     setMessage(err.message || 'branch creation failed');
   } finally {
@@ -2207,6 +2354,7 @@ function renderTranscript(record) {
     box.appendChild(el('div', 'muted small', 'Showing the bounded recent tail of the durable thread; use CLI/API entries for earlier history.'));
   }
   const active = activeTranscriptBranch(record.items || []);
+  reconcileBranchIdempotencyKeys(active.branch).catch(() => {});
   if (active.missingAncestor) {
     box.appendChild(el('div', 'muted small', 'Earlier ancestors of this branch are outside the bounded console tail.'));
   }

@@ -2,7 +2,9 @@ package t3
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 )
 
 // StartRemoteServiceProvision is the control-plane admission boundary for
@@ -24,6 +26,32 @@ func (s *Service) StartRemoteServiceProvision(ctx context.Context, task, target 
 	return s.store.StartServiceProvision(ctx, task, target, spec)
 }
 
+// StartRemoteBranchProvision is the idempotent control-plane edge for one
+// deterministic branch identity. Ordinary intake deliberately treats a duplicate
+// task ID as unrelated evidence because its ID is random; branch IDs are instead
+// derived from the source/boundary/idempotency key, so an exact spec+target match
+// is the same logical mutation after an uncertain network result and must be
+// returned rather than rejected.
+func (s *Service) StartRemoteBranchProvision(ctx context.Context, task, target string, spec ServiceProvisionSpec) (ServiceProvision, bool, error) {
+	if spec.SourceKind != ServiceProvisionSourceBranch {
+		return ServiceProvision{}, false, errors.New("StartRemoteBranchProvision requires a branch source spec")
+	}
+	provision, err := s.StartRemoteServiceProvision(ctx, task, target, spec)
+	if err == nil {
+		return provision, true, nil
+	}
+	existing, readErr := s.store.ServiceProvision(ctx, task)
+	if readErr == nil && reflect.DeepEqual(existing.Spec, spec) {
+		// Target placement is delivery state, not identity. Once source, reply
+		// boundary, checkpoint and browser key all match, replaying the request
+		// must report that same logical row even after migration changed the
+		// source's active placement. Returning pending/provisioning rows does not
+		// move them; only the explicit failed-row retry edge may retarget.
+		return existing, false, nil
+	}
+	return ServiceProvision{}, false, err
+}
+
 func (s *Service) ServiceProvision(ctx context.Context, task string) (ServiceProvision, error) {
 	return s.store.ServiceProvision(ctx, task)
 }
@@ -37,6 +65,55 @@ func (s *Service) RetryServiceProvision(ctx context.Context, task string) (Servi
 		return ServiceProvision{}, err
 	}
 	return s.store.RetryServiceProvision(ctx, task)
+}
+
+// RetryServiceProvisionForControl is the explicit operator retry used by the
+// control-plane API. Ordinary intake keeps its original target because the
+// source bytes are immutable input. A branch, by contrast, must be materialized
+// beside its source checkout; after migration the old target may be offline or
+// decommissioned even though the source is healthy elsewhere. The retry edge is
+// therefore the one place that may re-read the source's current assignment and
+// atomically move the still-failed branch row to that placement.
+func (s *Service) RetryServiceProvisionForControl(ctx context.Context, task string) (ServiceProvision, error) {
+	if err := s.CheckStoreConfigCurrent(); err != nil {
+		return ServiceProvision{}, err
+	}
+	provision, err := s.store.ServiceProvision(ctx, task)
+	if err != nil {
+		return ServiceProvision{}, err
+	}
+	if provision.Spec.SourceKind != ServiceProvisionSourceBranch {
+		return s.store.RetryServiceProvision(ctx, task)
+	}
+	assignment, err := s.WorkerAssignment(ctx, provision.Spec.Source)
+	if err != nil {
+		if errors.Is(err, ErrServiceWorkerAssignmentNotFound) {
+			return provision, fmt.Errorf("%w: branch source has no active owning placement", ErrServiceWorkerAssignmentConflict)
+		}
+		return provision, fmt.Errorf("read branch source assignment before provision retry: %w", err)
+	}
+	if assignment.State != ServiceWorkerAssignmentActive || assignment.Placement == "" {
+		return provision, fmt.Errorf("%w: branch source has no active owning placement", ErrServiceWorkerAssignmentConflict)
+	}
+	return s.store.RetryServiceProvisionToTarget(ctx, task, assignment.Placement)
+}
+
+// RetryServiceProvisionToTarget is restricted to control-plane operations whose
+// task identity preexists independently of placement, currently branch rows.
+// Ordinary intake still uses RetryServiceProvision so a source-path task cannot
+// silently move execution domains after its original admission.
+func (s *Service) RetryServiceProvisionToTarget(ctx context.Context, task, target string) (ServiceProvision, error) {
+	if err := s.CheckStoreConfigCurrent(); err != nil {
+		return ServiceProvision{}, err
+	}
+	provision, err := s.store.ServiceProvision(ctx, task)
+	if err != nil {
+		return ServiceProvision{}, err
+	}
+	if provision.Spec.SourceKind != ServiceProvisionSourceBranch {
+		return ServiceProvision{}, errors.New("only branch service provisions can be retargeted across placements")
+	}
+	return s.store.RetryServiceProvisionToTarget(ctx, task, target)
 }
 
 func (s *Service) CancelPendingServiceProvision(ctx context.Context, task string) (ServiceProvision, error) {

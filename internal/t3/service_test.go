@@ -438,6 +438,50 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 				t.Fatalf("network turn snapshot case-folded lookup err=%v", err)
 			}
 
+			// Branch provisioning reuses the same SQL coordination table but has
+			// two dialect-sensitive edges ordinary intake does not: retargeting a
+			// failed deterministic row writes target_placement inside the retry
+			// compare-and-swap, and successful completion deliberately has no first
+			// run ID. Smoke both on network backends instead of only proving SQLite.
+			branchTask := fmt.Sprintf("task-branch-provision-smoke-%d", time.Now().UnixNano())
+			branchSpec := ServiceProvisionSpec{
+				Version:             1,
+				SourceKind:          ServiceProvisionSourceBranch,
+				Source:              snapshotTask,
+				BranchBoundaryEntry: snapshotBoundary,
+				BranchCheckpoint:    snapshotRow.Checkpoint,
+				BranchSourceThread:  thread,
+			}
+			branchProvision, err := store.provisions.Start(ctx, branchTask, "coder-exec-network-old", branchSpec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			branchClaim, branchClaimed, err := store.provisions.Claim(ctx, branchTask, "worker-network-smoke", branchProvision.Revision)
+			if err != nil || !branchClaimed {
+				t.Fatalf("network branch provision claim claimed=%v err=%v", branchClaimed, err)
+			}
+			if _, err := store.provisions.Fail(ctx, branchTask, "worker-network-smoke", branchClaim.Revision, errors.New("network branch failure")); err != nil {
+				t.Fatal(err)
+			}
+			branchRetry, err := store.provisions.RetryToTarget(ctx, branchTask, store.placementKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if branchRetry.State != ServiceProvisionPending || branchRetry.TargetPlacement != store.placementKey {
+				t.Fatalf("network retargeted branch provision %+v", branchRetry)
+			}
+			branchClaim, branchClaimed, err = store.provisions.Claim(ctx, branchTask, "worker-network-smoke", branchRetry.Revision)
+			if err != nil || !branchClaimed {
+				t.Fatalf("network retargeted branch claim claimed=%v err=%v", branchClaimed, err)
+			}
+			branchCompleted, err := store.provisions.Complete(ctx, branchTask, "worker-network-smoke", "", "network warning", branchClaim.Revision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if branchCompleted.State != ServiceProvisionCompleted || branchCompleted.RunID != "" || branchCompleted.Warning != "network warning" {
+				t.Fatalf("network completed branch provision %+v", branchCompleted)
+			}
+
 			// Artifact transport is product-owned SQL beside the queue. Exercise a
 			// multi-chunk binary payload here because SQLite unit tests cannot catch
 			// PostgreSQL BYTEA/MySQL LONGBLOB driver and placeholder differences.
