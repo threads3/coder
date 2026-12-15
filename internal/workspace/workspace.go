@@ -550,6 +550,10 @@ func InitializeEmptyRepository(ctx context.Context, path string) error {
 	_, err := git(ctx, path,
 		"-c", "user.name=coder",
 		"-c", "user.email=coder@localhost",
+		// This root commit is synthetic workspace metadata, not operator
+		// authorship. Inherit neither machine signing policy nor a requirement
+		// for a private key that may not exist on a beginner's machine.
+		"-c", "commit.gpgsign=false",
 		"commit", "--allow-empty", "-m", "Initialize workspace",
 	)
 	return err

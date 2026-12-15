@@ -503,6 +503,19 @@ func TestPrepareBranchFailureCleansUnpublishedWorktree(t *testing.T) {
 	}
 }
 
+func TestInitializeEmptyRepositoryIgnoresInheritedSigningConfig(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "commit.gpgsign")
+	t.Setenv("GIT_CONFIG_VALUE_0", "true")
+	path := filepath.Join(t.TempDir(), "signed-empty-source")
+	if err := InitializeEmptyRepository(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RepositoryHead(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestInitializeEmptyRepository(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "empty-source")
 	if err := InitializeEmptyRepository(t.Context(), path); err != nil {
