@@ -315,4 +315,29 @@ func TestRemoteBranchProvisionCompletedReplaySurvivesSourceMove(t *testing.T) {
 	if err != nil || created || existing.State != ServiceProvisionCompleted || existing.TargetPlacement != "coder-exec-old" {
 		t.Fatalf("completed branch replay after source move = %+v created=%v err=%v", existing, created, err)
 	}
+
+	pendingSpec := spec
+	pendingSpec.Source = "task-source-pending"
+	pendingSpec.BranchSourceThread = ServiceThreadID("task-source-pending")
+	if _, created, err := service.StartRemoteBranchProvision(ctx, "task-branch-pending", "coder-exec-old", pendingSpec); err != nil || !created {
+		t.Fatalf("start pending branch fixture created=%v err=%v", created, err)
+	}
+	pending, created, err := service.StartRemoteBranchProvision(ctx, "task-branch-pending", "coder-exec-new", pendingSpec)
+	if err != nil || created || pending.State != ServiceProvisionPending || pending.TargetPlacement != "coder-exec-old" {
+		t.Fatalf("pending branch replay after source move = %+v created=%v err=%v", pending, created, err)
+	}
+
+	cancelledSpec := spec
+	cancelledSpec.Source = "task-source-cancelled"
+	cancelledSpec.BranchSourceThread = ServiceThreadID("task-source-cancelled")
+	if _, created, err := service.StartRemoteBranchProvision(ctx, "task-branch-cancelled", "coder-exec-old", cancelledSpec); err != nil || !created {
+		t.Fatalf("start cancelled branch fixture created=%v err=%v", created, err)
+	}
+	if _, err := service.CancelPendingServiceProvision(ctx, "task-branch-cancelled"); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, created, err := service.StartRemoteBranchProvision(ctx, "task-branch-cancelled", "coder-exec-new", cancelledSpec)
+	if err != nil || created || cancelled.State != ServiceProvisionCancelled || cancelled.TargetPlacement != "coder-exec-old" {
+		t.Fatalf("cancelled branch replay after source move = %+v created=%v err=%v", cancelled, created, err)
+	}
 }

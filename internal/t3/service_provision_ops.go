@@ -41,15 +41,12 @@ func (s *Service) StartRemoteBranchProvision(ctx context.Context, task, target s
 		return provision, true, nil
 	}
 	existing, readErr := s.store.ServiceProvision(ctx, task)
-	if readErr == nil && reflect.DeepEqual(existing.Spec, spec) &&
-		(existing.TargetPlacement == target || existing.State == ServiceProvisionFailed || existing.State == ServiceProvisionCompleted) {
-		// Completed branch rows are terminal idempotency evidence: replaying the
-		// same key after migration must report that exact branch rather than
-		// confusing its original materialization placement with a request to
-		// create it again. Failed rows are also returned across placements because
-		// the explicit POST retry is the only safe point that may retarget that
-		// preallocated identity. Pending or in-flight rows must never silently
-		// move because their worker may already be materializing the original target.
+	if readErr == nil && reflect.DeepEqual(existing.Spec, spec) {
+		// Target placement is delivery state, not identity. Once source, reply
+		// boundary, checkpoint and browser key all match, replaying the request
+		// must report that same logical row even after migration changed the
+		// source's active placement. Returning pending/provisioning rows does not
+		// move them; only the explicit failed-row retry edge may retarget.
 		return existing, false, nil
 	}
 	return ServiceProvision{}, false, err
