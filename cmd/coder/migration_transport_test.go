@@ -852,6 +852,63 @@ func TestStripTransportedRestoreHistoryPrefix(t *testing.T) {
 	}
 }
 
+func TestMigrationPackageFiltersMissingSnapshotsBeyondTransportCap(t *testing.T) {
+	ctx := context.Background()
+	state, repo := coderTestRoot(t), coderTestRoot(t)
+	migrationTestGit(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrationTestGit(t, repo, "add", "sample.txt")
+	migrationTestGit(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	item, err := workspace.Prepare(ctx, repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrationCheckpoint, err := t3.CreateCheckpoint(ctx, item.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(coderTestRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "migration-snapshot-cap-test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	// Reproduce the object-lifecycle case behind the review failure: more
+	// successful snapshot metadata rows than the object transport cap, but every
+	// historical checkpoint ref has already been pruned. Those rows were already
+	// unbranchable on the source, so they must not make the checkout immovable.
+	for i := 0; i < serviceMigrationPackageMaxCheckpointIDs+1; i++ {
+		if err := service.RecordTurnSnapshot(ctx, t3.ServiceTurnSnapshot{
+			Task: item.ID, Thread: t3.ServiceThreadID(item.ID), BoundaryEntry: fmt.Sprintf("boundary-%04d", i), Checkpoint: fmt.Sprintf("%024x", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := migrationTurnSnapshotCheckpointIDs(ctx, service, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != serviceMigrationPackageMaxCheckpointIDs+1 {
+		t.Fatalf("snapshot metadata scan returned %d ids", len(ids))
+	}
+	pkg, err := buildServiceMigrationPackage(ctx, state, item, migrationCheckpoint, ids)
+	if err != nil {
+		t.Fatalf("migration package rejected already-missing snapshot refs: %v", err)
+	}
+	manifest, _, err := inspectServiceMigrationPackage(pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.CheckpointIDs) != 1 || manifest.CheckpointIDs[0] != migrationCheckpoint {
+		t.Fatalf("missing snapshot refs were transported or duplicated: %+v", manifest.CheckpointIDs)
+	}
+}
+
 func TestMigrationPackageIncludesAvailableTurnSnapshotCheckpoints(t *testing.T) {
 	ctx := context.Background()
 	state, repo := coderTestRoot(t), coderTestRoot(t)

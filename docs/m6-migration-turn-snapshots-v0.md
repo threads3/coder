@@ -22,7 +22,7 @@
 ## 边界与失败策略
 
 - 该设计不实现远程控制面直接创建 branch；migration 完成并把 routing authority 移到 target 后，branch 仍在 owning worker 本地执行。
-- checkpoint 数量仍受 migration package 固定上限 `serviceMigrationPackageMaxCheckpointIDs` 和 SQL artifact 64 MiB compressed transport bound 限制。超出时 migration 明确失败，而不是静默丢弃新快照或假装传输完成。增量 object transport、snapshot GC/compaction 属于后续生产运维工作。
+- 需要实际搬运的 checkpoint 数量仍受 migration package 固定上限 `serviceMigrationPackageMaxCheckpointIDs` 和 SQL artifact 64 MiB compressed transport bound 限制。该上限只在过滤 source 已缺失 refs 后适用；已经不可分支的历史 metadata 不会让整个 checkout 永久不可迁移。snapshot metadata scan 还有更大的固定上限 `serviceMigrationSnapshotMetadataScanLimit`，超过后或可用对象仍超 transport cap 时 migration 明确失败，而不是静默丢弃新快照或假装传输完成。增量 object transport、snapshot GC/compaction 属于后续生产运维工作。
 - unlock/rollback 不删除已经 fetch 到 target object database 的 snapshot objects。它们只是不可见的内容寻址对象和 per-worktree refs；routing 回 source 后不构成执行权威。对象清理属于后续 Git maintenance。
 - ignored files 仍不属于 threads3 checkpoint 契约；migration 不改变这个边界。
 

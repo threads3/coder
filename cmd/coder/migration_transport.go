@@ -31,6 +31,11 @@ const (
 	serviceMigrationPackageMaxUncompressedBytes = 256 << 20
 	serviceMigrationManifestMaxBytes            = 1 << 20
 	serviceMigrationPackageMaxCheckpointIDs     = 1024
+	// The transport cap applies to checkpoint objects that still exist and
+	// therefore need bytes. Snapshot metadata itself can be older and mostly
+	// pruned; scan a bounded amount of it so already-unbranchable rows do not
+	// make an otherwise transportable checkout permanently immovable.
+	serviceMigrationSnapshotMetadataScanLimit   = 10000
 	serviceMigrationRestoreHistoryStaging       = ".migration-restore-history.source"
 	serviceMigrationTargetWorkspaceBackupPrefix = ".migration-target-workspace-"
 )
@@ -400,6 +405,23 @@ func validateMigrationWorkspacePathBinding(ctx context.Context, service *t3.Serv
 	return nil
 }
 
+// migrationTurnSnapshotCheckpointIDs reads bounded snapshot metadata before
+// local object availability filtering. The 1024-checkpoint package cap is
+// deliberately not applied here: rows whose refs were already pruned have no
+// bytes to transport and must not count against the cap. Rows beyond the larger
+// metadata scan bound still fail honestly because this v0 format does not
+// implement incremental snapshot metadata/object transport.
+func migrationTurnSnapshotCheckpointIDs(ctx context.Context, service *t3.Service, task string) ([]string, error) {
+	ids, err := service.TurnSnapshotCheckpointIDs(ctx, task, serviceMigrationSnapshotMetadataScanLimit+1)
+	if err != nil {
+		return nil, fmt.Errorf("read turn snapshots for migration checkpoint transport: %w", err)
+	}
+	if len(ids) > serviceMigrationSnapshotMetadataScanLimit {
+		return nil, fmt.Errorf("migration source has more than %d successful turn snapshot checkpoint IDs; incremental snapshot transport is not implemented", serviceMigrationSnapshotMetadataScanLimit)
+	}
+	return ids, nil
+}
+
 // exportServiceMigration executes the source worker's claimed package step.
 // The workspace lock is local to this execution domain, which is sufficient for
 // checkout contents: migration holds prevent replacement work from starting
@@ -460,12 +482,9 @@ func exportServiceMigration(ctx context.Context, state string, service *t3.Servi
 	if err != nil {
 		return fmt.Errorf("create migration source checkpoint: %w", err)
 	}
-	turnSnapshotCheckpointIDs, err := service.TurnSnapshotCheckpointIDs(ctx, migration.Task, serviceMigrationPackageMaxCheckpointIDs+1)
+	turnSnapshotCheckpointIDs, err := migrationTurnSnapshotCheckpointIDs(ctx, service, migration.Task)
 	if err != nil {
-		return fmt.Errorf("read turn snapshots for migration checkpoint transport: %w", err)
-	}
-	if len(turnSnapshotCheckpointIDs) > serviceMigrationPackageMaxCheckpointIDs {
-		return fmt.Errorf("migration source has more than %d successful turn snapshot checkpoints; incremental snapshot transport is not implemented", serviceMigrationPackageMaxCheckpointIDs)
+		return err
 	}
 	packageData, err := buildServiceMigrationPackage(ctx, state, item, checkpointID, turnSnapshotCheckpointIDs)
 	if err != nil {
