@@ -87,6 +87,13 @@ type Workspace struct {
 	IssueRepository string `json:"issue_repository,omitempty"`
 	IssueNumber     int    `json:"issue_number,omitempty"`
 	IssueTitle      string `json:"issue_title,omitempty"`
+	// EmptyWorkspace marks a worker-owned source repository created without an
+	// operator-provided project. It is immutable launch provenance rather than a
+	// UI hint: service completion must produce local patch/evidence artifacts
+	// for these tasks because the operator has no pre-existing project checkout
+	// in which the result can be inspected, while routine repository tasks keep
+	// the historical issue-only automatic extraction cost boundary.
+	EmptyWorkspace bool `json:"empty_workspace,omitempty"`
 	// OpeningTitle is immutable display metadata for forked/branch tasks whose
 	// opening input was inherited rather than admitted as a new operator-message
 	// row. Ordinary tasks leave it empty so the SQL operator-message lifecycle

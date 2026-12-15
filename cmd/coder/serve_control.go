@@ -1534,6 +1534,10 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 			writeServiceError(w, http.StatusBadRequest, fmt.Errorf("prepare empty workspace: %w", err))
 			return
 		}
+		// Preserve the empty-source provenance after successful preparation.
+		// Branch workspaces copy their source record, so this marker also keeps
+		// review artifact behavior correct for a branch continuation of an empty task.
+		taskWorkspace.EmptyWorkspace = true
 	} else {
 		taskWorkspace, err = workspace.Prepare(r.Context(), repo, c.state, request.InPlace)
 		if err != nil {
@@ -1701,7 +1705,7 @@ func serviceWorkspaceFor(ctx context.Context, state, id string) (t3.ServiceWorks
 			return serviceWorkspaceConfig(ctx, state, id, false)
 		},
 		ObserveRun: func(ctx context.Context, thread string, result t3.Result) {
-			writeServiceIssueArtifacts(ctx, state, id, thread, result, cfg.ExpectedServiceStoreFingerprint)
+			writeServiceReviewArtifacts(ctx, state, id, thread, result, cfg.ExpectedServiceStoreFingerprint)
 		},
 	}, nil
 }
@@ -1712,12 +1716,14 @@ type serviceArtifactError struct {
 	Error string    `json:"error"`
 }
 
-// writeServiceIssueArtifacts gives service-started issue tasks the same local
-// review artifacts as headless CLI runs. The hook is intentionally best-effort
+// writeServiceReviewArtifacts gives service-started issue tasks the same local
+// review artifacts as headless CLI issue runs. Empty workspaces are included
+// because their operator did not provide another project checkout in which
+// the created files can be reviewed. The hook is intentionally best-effort
 // because the model's durable result is already authoritative; artifact I/O
 // failures are appended to a local diagnostic file instead of rewriting the
 // run outcome or causing a replay loop.
-func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, result t3.Result, expectedStoreFingerprint string) {
+func writeServiceReviewArtifacts(ctx context.Context, state, id, thread string, result t3.Result, expectedStoreFingerprint string) {
 	// Operators cancel runs precisely when they still need a trustworthy local
 	// review artifact. Artifact generation therefore gets a bounded
 	// cancellation-independent context; without it the first Git metadata read
@@ -1748,11 +1754,11 @@ func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, r
 		// revised execution is still evidence for the same issue.
 		return
 	}
-	if w.IssueURL == "" {
+	if w.IssueURL == "" && !w.EmptyWorkspace {
 		return
 	}
 	transport = true
-	if _, patchError := writeIssuePatchArtifact(artifactCtx, state, w, io.Discard); patchError != "" {
+	if _, patchError := writeCurrentPatchArtifact(artifactCtx, state, w, io.Discard); patchError != "" {
 		recordServiceArtifactError(state, id, "patch", errors.New(patchError))
 	}
 	cursors, err := readIssueEvidenceCursorSnapshot(state, id)

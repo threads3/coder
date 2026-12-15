@@ -2268,7 +2268,46 @@ func TestServiceConsoleBackgroundReconcile(t *testing.T) {
 	}
 }
 
-func TestWriteServiceIssueArtifactsAfterCancellation(t *testing.T) {
+func TestWriteServiceReviewArtifactsEmptyWorkspace(t *testing.T) {
+	state := coderTestRoot(t)
+	id := "task-emptyartifacts"
+	source, err := workspace.ProvisionSourceRepositoryPath(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := workspace.InitializeEmptyRepository(t.Context(), source); err != nil {
+		t.Fatal(err)
+	}
+	w, err := workspace.PrepareWithID(t.Context(), source, state, false, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.EmptyWorkspace = true
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.Path, "plan.md"), []byte("# Plan\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeServiceReviewArtifacts(t.Context(), state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{}, "")
+
+	taskDir, err := workspace.TaskDir(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch, err := os.ReadFile(filepath.Join(taskDir, "patch.diff"))
+	if err != nil {
+		t.Fatalf("empty-workspace patch artifact: %v", err)
+	}
+	if !bytes.Contains(patch, []byte("plan.md")) || !bytes.Contains(patch, []byte("# Plan")) {
+		t.Fatalf("empty-workspace patch missing created file: %s", patch)
+	}
+	if _, err := os.Stat(filepath.Join(taskDir, "evidence.json")); err != nil {
+		t.Fatalf("empty-workspace evidence artifact: %v", err)
+	}
+}
+
+func TestWriteServiceReviewArtifactsAfterCancellation(t *testing.T) {
 	repo, state := coderTestRoot(t), coderTestRoot(t)
 	gitTest(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
@@ -2287,7 +2326,7 @@ func TestWriteServiceIssueArtifactsAfterCancellation(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
-	writeServiceIssueArtifacts(cancelled, state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{}, "")
+	writeServiceReviewArtifacts(cancelled, state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{}, "")
 
 	taskDir, err := workspace.TaskDir(state, w.ID)
 	if err != nil {
@@ -2310,7 +2349,7 @@ func TestWriteServiceIssueArtifactsAfterCancellation(t *testing.T) {
 	if err := w.Save(state); err != nil {
 		t.Fatal(err)
 	}
-	writeServiceIssueArtifacts(cancelled, state, w.ID, w.Thread, t3.Result{}, "")
+	writeServiceReviewArtifacts(cancelled, state, w.ID, w.Thread, t3.Result{}, "")
 	if _, err := os.Stat(filepath.Join(taskDir, "evidence.json")); err != nil {
 		t.Fatalf("forked run evidence: %v", err)
 	}
@@ -3181,8 +3220,8 @@ func TestServiceIntakeEmptyWorkspace(t *testing.T) {
 	if head != item.Base {
 		t.Fatalf("empty workspace head %q base %q", head, item.Base)
 	}
-	if item.SessionBackend != workspace.SessionBackendSharedSQL {
-		t.Fatalf("empty workspace session backend %q", item.SessionBackend)
+	if item.SessionBackend != workspace.SessionBackendSharedSQL || !item.EmptyWorkspace {
+		t.Fatalf("empty workspace session/provenance markers %+v", item)
 	}
 
 	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", map[string]any{
