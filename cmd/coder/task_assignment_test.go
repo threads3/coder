@@ -58,6 +58,53 @@ func TestManageTaskCleanupRetiresSharedSQLAssignment(t *testing.T) {
 	}
 }
 
+func TestManageTaskCleanupDoesNotRetireWhenSavedBranchBlocks(t *testing.T) {
+	state := coderTestRoot(t)
+	t.Setenv("CODER_HOME", state)
+	ctx := t.Context()
+	id := "task-cleanupbranchretire"
+	source, err := workspace.ProvisionSourceRepositoryPath(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := workspace.InitializeEmptyRepository(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	w, err := workspace.PrepareWithID(ctx, source, state, false, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.SessionBackend = workspace.SessionBackendSharedSQL
+	w.SessionStoreBackend = t3.ServiceStoreBackendSQLite
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.Path, "saved.txt"), []byte("saved work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, w.Path, "checkout", "-q", "-b", "saved-work")
+	gitTest(t, w.Path, "add", "saved.txt")
+	gitTest(t, w.Path, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "save operator work")
+	gitTest(t, w.Path, "checkout", "-q", "--detach", w.Base)
+
+	var stdout, stderr bytes.Buffer
+	if err := manageTask(ctx, []string{"cleanup", id}, &stdout, &stderr); err == nil {
+		t.Fatal("cleanup succeeded while the provision repository held a saved branch")
+	}
+	store, err := t3.OpenServiceStoreForState(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	assignment, assignmentErr := t3.ReadStoreWorkerAssignment(ctx, store, id)
+	if !errors.Is(assignmentErr, t3.ErrServiceWorkerAssignmentNotFound) {
+		t.Fatalf("rejected cleanup changed assignment to %+v (err %v)", assignment, assignmentErr)
+	}
+	if _, err := workspace.Open(ctx, state, id); err != nil {
+		t.Fatalf("rejected cleanup removed workspace metadata: %v", err)
+	}
+}
+
 func TestManageTaskCleanupRefusesRotatedServiceStore(t *testing.T) {
 	state, repo := coderTestRoot(t), coderTestRoot(t)
 	t.Setenv("CODER_HOME", state)

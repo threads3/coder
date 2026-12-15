@@ -525,8 +525,15 @@ func TestCleanupProvisionSourcePreservesSavedBranch(t *testing.T) {
 	commit(t, w.Path)
 	mustGit(t, w.Path, "checkout", "-q", "--detach", w.Base)
 
-	if err := Cleanup(t.Context(), state, id); err == nil {
+	hookCalls := 0
+	if err := CleanupWithHook(t.Context(), state, id, func(context.Context) error {
+		hookCalls++
+		return nil
+	}); err == nil {
 		t.Fatal("cleanup succeeded while the provision repository held a saved branch")
+	}
+	if hookCalls != 0 {
+		t.Fatalf("cleanup retirement hook ran %d times before preserved-ref validation failed", hookCalls)
 	}
 	if !IsGitWorktree(t.Context(), source) {
 		t.Fatal("cleanup deleted the provision source repository despite the saved branch")

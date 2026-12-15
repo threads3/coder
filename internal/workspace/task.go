@@ -592,11 +592,6 @@ func CleanupWithHook(ctx context.Context, state, id string, retire func(context.
 		if dirty != "" || head != w.Base {
 			return errors.New("task worktree contains changes, ignored files, or commits; preserve them before cleanup")
 		}
-		if retire != nil {
-			if err := retire(ctx); err != nil {
-				return err
-			}
-		}
 		// A stash or saved branch makes both porcelain status and HEAD look
 		// clean after the operator returns to the base commit, even though the
 		// ref deliberately preserves work. For ordinary repositories those refs
@@ -634,6 +629,11 @@ func CleanupWithHook(ctx context.Context, state, id string, retire func(context.
 				if parts[1] != w.Base {
 					return fmt.Errorf("task repository contains preserved ref %s; restore or drop it before cleanup", parts[0])
 				}
+			}
+		}
+		if retire != nil {
+			if err := retire(ctx); err != nil {
+				return err
 			}
 		}
 		if _, err := git(ctx, w.Repository, "worktree", "remove", "--", w.Path); err != nil {
