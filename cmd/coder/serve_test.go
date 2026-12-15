@@ -3126,3 +3126,81 @@ func TestServiceOpeningTitle(t *testing.T) {
 		t.Fatalf("truncated title runes=%d suffix=%q", got, truncated)
 	}
 }
+
+func TestServiceIntakeEmptyWorkspace(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	state := coderTestRoot(t)
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "control-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	control := serviceControl{
+		state:   state,
+		service: service,
+		launch: taskLaunchSettings{
+			Model:        "openai:fixture",
+			ApprovalMode: "auto",
+		},
+	}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+
+	code, body := serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", map[string]string{
+		"prompt": "write a short project plan",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("empty-workspace intake %d: %s", code, body)
+	}
+	var intake serviceIntakeResponse
+	if err := json.Unmarshal(body, &intake); err != nil {
+		t.Fatal(err)
+	}
+	if intake.TaskID == "" || intake.Thread == "" {
+		t.Fatalf("empty-workspace intake response %+v", intake)
+	}
+	item, err := workspace.Open(t.Context(), state, intake.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := workspace.ProvisionSourceRepositoryPath(state, intake.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Repository != source || item.Path == item.Repository || item.InPlace {
+		t.Fatalf("empty workspace did not use worker-owned source plus detached worktree: %+v source=%q", item, source)
+	}
+	head, err := workspace.RepositoryHead(t.Context(), item.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head != item.Base {
+		t.Fatalf("empty workspace head %q base %q", head, item.Base)
+	}
+	if item.SessionBackend != workspace.SessionBackendSharedSQL {
+		t.Fatalf("empty workspace session backend %q", item.SessionBackend)
+	}
+
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", map[string]any{
+		"prompt":   "write a short project plan",
+		"in_place": true,
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("in-place empty-workspace intake %d: %s", code, body)
+	}
+
+	// Empty workspaces are for direct general-purpose prompts. GitHub issue
+	// execution still needs the corresponding project checkout/clone source;
+	// otherwise coder would silently detach the issue from the repository it
+	// describes and make publication evidence meaningless.
+	code, body = serviceControlRequest(t, api.Client(), "POST", api.URL+"/coder/v1/tasks/intake", "control-token", map[string]string{
+		"issue_url": "https://github.com/threads3/coder/issues/42",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("issue empty-workspace intake %d: %s", code, body)
+	}
+}

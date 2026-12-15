@@ -56,11 +56,11 @@ func CanonicalStateDir(state string) (string, error) {
 	return resolvePath(state)
 }
 
-// ProvisionSourceRepositoryPath returns the worker-managed clone repository
-// for one remote-intake task. The layout is owned here rather than in the
-// provisioning command because workspace cleanup must later prove that a
-// repository being deleted is exactly this provision-owned cache and not an
-// operator checkout that merely happens to be nearby.
+// ProvisionSourceRepositoryPath returns the worker-managed source repository
+// for one remote-intake or empty-workspace task. The layout is owned here
+// rather than in the provisioning command because workspace cleanup must later
+// prove that a repository being deleted is exactly this provision-owned cache
+// and not an operator checkout that merely happens to be nearby.
 func ProvisionSourceRepositoryPath(state, id string) (string, error) {
 	task, err := taskPath(state, id)
 	if err != nil {
@@ -172,7 +172,7 @@ func provisionSourceCacheInUse(ctx context.Context, state, currentTask, reposito
 	return false, nil
 }
 
-// cleanupProvisionSourceCache removes a per-task clone cache only when no
+// cleanupProvisionSourceCache removes a per-task source cache only when no
 // workspace or registered Git worktree still depends on it. Ownership usually
 // belongs to the task being cleaned, but shared-repository recovery is
 // deliberately possible: when the original owner's record has already been
@@ -621,8 +621,8 @@ func CleanupWithHook(ctx context.Context, state, id string, retire func(context.
 		if _, err := git(ctx, w.Repository, "worktree", "remove", "--", w.Path); err != nil {
 			return err
 		}
-		// Clone-backed remote intake keeps its parent repository inside worker
-		// state solely so the task worktree has Git metadata. Once Git has
+		// Clone-backed remote intake and empty-workspace intake keep their parent
+		// repository inside worker state solely so the task worktree has Git metadata. Once Git has
 		// removed that worktree registration and checkout, retaining the clone is
 		// pure disk pressure rather than recovery evidence. Delete it before the
 		// workspace record disappears. File deletion and record removal cannot be

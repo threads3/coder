@@ -523,6 +523,38 @@ func IsGitWorktree(ctx context.Context, path string) bool {
 	return err == nil && root == path
 }
 
+// InitializeEmptyRepository creates a worker-owned non-bare repository with
+// one empty root commit. General-purpose tasks can therefore start without an
+// existing coding project while preserving coder's normal checkpoint/patch
+// invariant: every file the agent later creates is reviewable as a diff against
+// that immutable root commit. The repository content is empty, so using fixed
+// test identity here is not authorship spoofing; it only satisfies Git's commit
+// metadata requirement without depending on machine-global git config.
+func InitializeEmptyRepository(ctx context.Context, path string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("empty repository path %q must be absolute", path)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	// Creation is intentionally no-replace. Empty-workspace intake generates a
+	// fresh task identity rather than retrying a previously chosen one, so an
+	// existing directory is evidence of a collision or recovery leftover that a
+	// human must inspect; git init must never adopt it silently.
+	if err := os.Mkdir(path, 0o700); err != nil {
+		return err
+	}
+	if _, err := git(ctx, "", "init", "--", path); err != nil {
+		return err
+	}
+	_, err := git(ctx, path,
+		"-c", "user.name=coder",
+		"-c", "user.email=coder@localhost",
+		"commit", "--allow-empty", "-m", "Initialize workspace",
+	)
+	return err
+}
+
 // CloneRepository performs one fixed-argv Git clone. URL policy belongs to the
 // caller; this helper deliberately keeps hooks disabled and never invokes a
 // shell so validating/quoting the source is not confused with shell escaping.

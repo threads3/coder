@@ -469,6 +469,91 @@ async function main() {
       suggestions: 3,
       quickSubmitDisabled: true,
     });
+
+    // Browser-language detection is the default onboarding path: without any
+    // stored preference, a primary zh-CN locale must open the Chinese product
+    // surface. The explicit switch below then proves operator choice persists.
+    const zhLocaleScript = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `Object.defineProperty(navigator, 'language', { get: () => 'zh-CN' }); Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN', 'en'] });`,
+    });
+    await cdp.evaluate(`localStorage.removeItem('coder-console-language'); location.reload()`);
+    await waitFor(async () => await cdp.evaluate('document.readyState') === 'complete' && await cdp.evaluate(`document.documentElement.lang === 'zh-CN'`), 'browser-locale Chinese console reload');
+    assert.equal(await cdp.evaluate(`document.querySelector('.home-hero h2')?.textContent || ''`), '你想让 coder 做什么？');
+    assert.equal(await cdp.evaluate(`localStorage.getItem('coder-console-language')`), null, 'browser-language default must not masquerade as an explicit stored choice');
+    await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: zhLocaleScript.identifier });
+
+    // Chinese is a first-class product surface, not a translated screenshot.
+    // Exercise the real reload-based language switch, localized static chrome,
+    // localized near-composer dynamic state, persistence, and the evidence
+    // boundary that user text must never be dictionary-translated. The browser
+    // returns to English before the visual-baseline capture below.
+    await cdp.evaluate(`localStorage.setItem('coder-console-language', 'zh-CN'); location.reload()`);
+    await waitFor(async () => await cdp.evaluate('document.readyState') === 'complete', 'Chinese console reload');
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('#connectionStatus').textContent === '已连接'`), 'Chinese operator connection');
+    const chineseHome = await cdp.evaluate(`(() => {
+      state.selectedDetail = { task_id: 'i18n-fixture', thread_id: 'thread-i18n-fixture' };
+      renderChatRunStatus({ items: [{ id: 'run-i18n-fixture', status: 'running' }] });
+      const host = document.createElement('div');
+      appendUserMessageContent(host, 'Cancel');
+      const userEvidence = host.querySelector('.transcript-user-bubble')?.textContent || '';
+      host.remove();
+      const evidenceHost = document.createElement('div');
+      renderEvidenceArtifact(evidenceHost, JSON.stringify({
+        attempted_commands: ['printf exact user bytes'],
+        successful_commands: ['printf exact user bytes'],
+        failed_commands: [], pending_commands: [], claims: [], false_claims: 0,
+      }));
+      const evidenceVerdict = evidenceHost.querySelector('.evidence-verdict strong')?.textContent || '';
+      const evidenceMetric = evidenceHost.querySelector('.evidence-metric-label')?.textContent || '';
+      const evidenceCommand = evidenceHost.querySelector('.evidence-command')?.textContent || '';
+      evidenceHost.remove();
+      return {
+        lang: document.documentElement.lang,
+        title: document.title,
+        heading: document.querySelector('.home-hero h2')?.textContent || '',
+        copy: document.querySelector('.home-hero p')?.textContent || '',
+        placeholder: document.querySelector('#quickPrompt')?.getAttribute('placeholder') || '',
+        sourcePlaceholder: document.querySelector('#quickSource')?.getAttribute('placeholder') || '',
+        firstSuggestionPrompt: document.querySelector('[data-suggested-prompt]')?.getAttribute('data-suggested-prompt') || '',
+        newButton: document.querySelector('#newConversationButton')?.textContent || '',
+        permissionOption: document.querySelector('#approvalModeSelect option[value="ask"]')?.textContent || '',
+        languageButton: document.querySelector('#languageToggle .sidebar-action-label')?.textContent || '',
+        runTitle: document.querySelector('#chatRunStatusTitle')?.textContent || '',
+        stopText: document.querySelector('#chatCancelRunButton')?.textContent || '',
+        userEvidence,
+        evidenceVerdict,
+        evidenceMetric,
+        evidenceCommand,
+        stored: localStorage.getItem('coder-console-language'),
+      };
+    })()`);
+    assert.equal(chineseHome.lang, 'zh-CN');
+    assert.equal(chineseHome.title, 'coder 控制台');
+    assert.equal(chineseHome.heading, '你想让 coder 做什么？');
+    assert.ok(chineseHome.copy.includes('描述你想完成的工作'), 'Chinese home copy explains the general-agent task input');
+    assert.equal(chineseHome.placeholder, '让 coder 修复问题、创建内容、整理文件，或改进这个工作区');
+    assert.equal(chineseHome.sourcePlaceholder, '可选：/absolute/path/to/project');
+    assert.equal(chineseHome.firstSuggestionPrompt, '找到这个工作区中最重要的问题，修复它，并展示你验证过的内容。');
+    assert.equal(chineseHome.newButton, '新建');
+    assert.equal(chineseHome.permissionOption, '询问');
+    assert.equal(chineseHome.languageButton, 'English', 'language control offers the other language');
+    assert.equal(chineseHome.runTitle, 'coder 正在工作');
+    assert.equal(chineseHome.stopText, '停止');
+    assert.equal(chineseHome.userEvidence, 'Cancel', 'user evidence must never be dictionary-translated even when it matches UI text');
+    assert.equal(chineseHome.evidenceVerdict, '已记录精确的成功测试证据');
+    assert.equal(chineseHome.evidenceMetric, '已尝试');
+    assert.equal(chineseHome.evidenceCommand, 'printf exact user bytes', 'command evidence bytes must not be dictionary-translated');
+    assert.equal(chineseHome.stored, 'zh-CN');
+    await runAccessibilityScan(cdp, 'Chinese chat-first home');
+    const chineseShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    fs.writeFileSync(path.join(shotDir, 'console-home-zh.png'), Buffer.from(chineseShot.data, 'base64'));
+    await cdp.evaluate(`document.querySelector('#languageToggle').click()`);
+    await waitFor(async () => await cdp.evaluate('document.readyState') === 'complete' && await cdp.evaluate(`document.documentElement.lang === 'en'`), 'English console reload');
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('#connectionStatus').textContent === 'Connected'`), 'English operator connection');
+    assert.equal(await cdp.evaluate(`localStorage.getItem('coder-console-language')`), 'en');
+    assert.equal(await cdp.evaluate(`document.querySelector('.home-hero h2')?.textContent || ''`), 'What should coder work on?');
+    log('Chinese/English language switching and user-evidence boundary validated');
+
     await runAccessibilityScan(cdp, 'empty chat-first home');
 
     // The primary chat journey is necessary but not sufficient: the same shell
@@ -583,6 +668,8 @@ async function main() {
       const remote = new FormData();
       remote.set('prompt', 'test');
       remote.set('source', 'https://github.com/owner/repo.git');
+      const emptyWorkspace = new FormData();
+      emptyWorkspace.set('prompt', 'create something new');
       const issueOnly = new FormData();
       issueOnly.set('issue_url', 'https://github.com/owner/repo/issues/42');
       issueOnly.set('repo', '/tmp/repo');
@@ -592,6 +679,7 @@ async function main() {
       conflictingMessage.set('repo', '/tmp/repo');
       return {
         local: intakePayloadFromForm(local, true),
+        emptyWorkspace: intakePayloadFromForm(emptyWorkspace, true),
         remote: intakePayloadFromForm(remote, true),
         issueOnly: intakePayloadFromForm(issueOnly, false),
         conflictingMessage: intakePayloadFromForm(conflictingMessage, false),
@@ -599,6 +687,8 @@ async function main() {
     })()`);
     assert.equal(quickIntakeContracts.local.body.repo, '/tmp/repo');
     assert.equal(quickIntakeContracts.local.body.clone_url, undefined);
+    assert.equal(quickIntakeContracts.emptyWorkspace.error, undefined, 'general-agent intake may start in a new empty workspace');
+    assert.equal(quickIntakeContracts.emptyWorkspace.body.repo, undefined);
     assert.equal(quickIntakeContracts.remote.error, 'clone intake requires a target execution-domain placement');
     assert.equal(quickIntakeContracts.issueOnly.error, undefined);
     assert.equal(quickIntakeContracts.issueOnly.body.prompt, undefined);
@@ -2260,6 +2350,20 @@ async function main() {
         assert.ok(desktopState.taskText.includes('Initial goal'), 'desktop sees the shared task title');
         assert.equal(desktopState.hasMarkdown, true, 'desktop sees the same durable queued markdown message');
         assert.equal(desktopState.transcriptError, false, 'queue-first missing thread log must not render as a transcript failure');
+        await desktopCDP.evaluate(`localStorage.setItem('coder-console-language', 'zh-CN'); location.reload()`);
+        await waitFor(async () => await desktopCDP.evaluate(`document.readyState === 'complete' && document.documentElement.lang === 'zh-CN' && document.querySelector('#connectionStatus')?.textContent === '桌面安全会话'`), 'desktop Chinese console reload', 15000);
+        const desktopChinese = await desktopCDP.evaluate(`(() => ({
+          heading: document.querySelector('.home-hero h2')?.textContent || '',
+          taskText: document.querySelector('.task-row')?.textContent || '',
+          language: localStorage.getItem('coder-console-language'),
+        }))()`);
+        assert.equal(desktopChinese.heading, '你想让 coder 做什么？');
+        assert.ok(desktopChinese.taskText.includes('Initial goal'), 'desktop Chinese localization must not translate shared user evidence');
+        assert.equal(desktopChinese.language, 'zh-CN');
+        await desktopCDP.evaluate(`document.querySelector('#languageToggle').click()`);
+        await waitFor(async () => await desktopCDP.evaluate(`document.readyState === 'complete' && document.documentElement.lang === 'en' && document.querySelector('#connectionStatus')?.textContent === 'Desktop secure session'`), 'desktop English console reload', 15000);
+        await desktopCDP.evaluate(`document.querySelector('.task-row').click()`);
+        await waitFor(async () => await desktopCDP.evaluate(`!!document.querySelector('.markdown-text .markdown-heading')`), 'desktop transcript after language switch', 15000);
         await desktopCDP.evaluate(`document.querySelector('a.markdown-link[href="https://example.com/docs"]')?.click()`);
         await waitFor(async () => fs.existsSync(openerLog) && fs.readFileSync(openerLog, 'utf8').includes('https://example.com/docs'), 'desktop safe external link dispatch', 5000, 100);
         const desktopShot = await desktopCDP.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
@@ -2485,6 +2589,31 @@ async function main() {
       return text.includes('Initial goal') && text.includes('Tool path complete.') && !!(card && [...card.querySelectorAll('.branch-actions button')].some((node) => node.textContent === 'Branch'));
     })()`), 'inherited branch conversation and repeatable branch affordance', 10000, 250);
     log('branch-from-reply interaction validated');
+
+    // A beginner can start a general task without understanding Git or preparing
+    // a repository. Drive the real home composer with the optional source left
+    // empty; the service must create its worker-owned empty source repository
+    // and still select the resulting ordinary task workspace.
+    await cdp.evaluate(`(() => {
+      document.querySelector('#newConversationButton').click();
+      const prompt = document.querySelector('#quickPrompt');
+      prompt.value = 'Create a short project plan in the empty workspace.';
+      prompt.dispatchEvent(new Event('input'));
+      document.querySelector('#quickSource').value = '';
+      document.querySelector('#quickIntakeForm').requestSubmit();
+    })()`);
+    await waitFor(async () => {
+      const tasks = await apiRequest(baseURL, token, '/coder/v1/tasks');
+      return (tasks.tasks || []).length === 3;
+    }, 'empty-workspace browser intake registration', 10000, 250);
+    const tasksAfterEmptyIntake = await apiRequest(baseURL, token, '/coder/v1/tasks');
+    const emptyTask = (tasksAfterEmptyIntake.tasks || []).find((task) => task.task_id !== intake.task_id && task.task_id !== branchTaskID);
+    assert.ok(emptyTask, 'empty-workspace task appears in the shared task list');
+    const emptyDetail = await apiRequest(baseURL, token, '/coder/v1/tasks/' + emptyTask.task_id);
+    assert.ok(emptyDetail.repository.includes('/provision-sources/' + emptyTask.task_id + '/repository'), 'empty workspace uses the worker-owned source repository layout');
+    assert.notEqual(emptyDetail.workspace, emptyDetail.repository, 'empty workspace still executes in a detached task worktree');
+    await waitFor(async () => await cdp.evaluate(`state.selected === ${JSON.stringify(emptyTask.task_id)}`), 'empty-workspace task selection', 10000, 250);
+    log('empty-workspace browser intake validated');
 
     // Browser compatibility is enforced as a fail-closed product boundary, not
     // as a best-effort user-agent sniff. Remove one required capability before

@@ -198,3 +198,14 @@ func TestTaskReviseRejectsOptionSwallowedAsPrompt(t *testing.T) {
 		t.Fatalf("missing prompt exit=%d stderr=%q", code, &stderr)
 	}
 }
+
+func TestGeneralWorkspacePromptWrappers(t *testing.T) {
+	revision := revisionPrompt("organize these notes")
+	if !strings.Contains(revision, "existing workspace task") || strings.Contains(revision, "coding task") {
+		t.Fatalf("revision wrapper does not use general workspace positioning: %s", revision)
+	}
+	steering := steeringPrompt("use Chinese in the final answer")
+	if !strings.Contains(steering, "work in progress") || strings.Contains(steering, "coding work") {
+		t.Fatalf("steering wrapper does not use general workspace positioning: %s", steering)
+	}
+}

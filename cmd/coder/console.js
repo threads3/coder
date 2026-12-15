@@ -100,6 +100,10 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+// t() is only for product chrome written in this file. Never pass operator,
+// model, artifact, patch, or GitHub feedback content through it: user evidence
+// must remain byte-for-byte visible and must not be altered by a dictionary.
+const t = (text, vars) => window.coderI18n ? window.coderI18n.t(text, vars) : text;
 // The worker notice is static explanatory copy until authenticated discovery
 // replaces it. Keep the initial value so clearing the operator token can
 // remove every piece of authenticated operational data without depending on
@@ -134,7 +138,7 @@ function updateConnectionStatus() {
   if (!footer || !label) return;
   const connected = !!state.token;
   footer.classList.toggle('connected', connected);
-  label.textContent = state.desktop ? 'Desktop secure session' : (connected ? 'Connected' : 'Not connected');
+  label.textContent = state.desktop ? t('Desktop secure session') : (connected ? t('Connected') : t('Not connected'));
   $('tokenCard').classList.toggle('hidden', connected);
   $('clearTokenButton').classList.toggle('hidden', !connected || state.desktop);
 }
@@ -145,7 +149,7 @@ function applyTheme(theme) {
   localStorage.setItem('coder-console-theme', normalized);
   const toggle = $('themeToggle');
   if (toggle) {
-    const action = normalized === 'light' ? 'Dark theme' : 'Light theme';
+    const action = normalized === 'light' ? t('Dark theme') : t('Light theme');
     const label = toggle.querySelector('.sidebar-action-label');
     if (label) label.textContent = action;
     toggle.setAttribute('aria-label', action);
@@ -163,9 +167,9 @@ function authHeaders() {
 }
 
 async function api(path, options = {}) {
-  if (!state.token) throw new Error('paste the operator token first');
+  if (!state.token) throw new Error(t('paste the operator token first'));
   if (location.protocol === 'http:' && !loopbackHost()) {
-    throw new Error('refusing to send a bearer token over non-loopback plain HTTP');
+    throw new Error(t('refusing to send a bearer token over non-loopback plain HTTP'));
   }
   const headers = authHeaders();
   let body;
@@ -196,9 +200,13 @@ function el(tag, className, text) {
   return node;
 }
 
-function statusBadge(status) {
+function statusBadge(status, display) {
+  // The class is part of the visual state machine and must therefore use the
+  // canonical English service vocabulary even when the visible label is
+  // localized. Callers that compose a display-only compound label pass it as
+  // the second argument instead of weakening the CSS state.
   const normalized = String(status || 'unknown').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-  return el('span', 'status-pill ' + normalized, status || 'unknown');
+  return el('span', 'status-pill ' + normalized, display || t(status || 'unknown'));
 }
 
 // Session titles are intentionally a deterministic display prefix, not a
@@ -251,7 +259,7 @@ function taskContextValue(task) {
   if (task.issue_repository && task.issue_number) return task.issue_repository + '#' + task.issue_number;
   if (task.repository) return task.repository;
   if (task.workspace) return task.workspace;
-  return task.remote ? 'remote worker task' : 'local task';
+  return task.remote ? t('remote worker task') : t('local task');
 }
 
 function taskContextLabel(task) {
@@ -350,9 +358,9 @@ async function refreshTasks() {
 }
 
 function heartbeatAgeText(seconds) {
-  if (seconds < 2) return 'just now';
-  if (seconds < 90) return seconds + 's ago';
-  return Math.floor(seconds / 60) + 'm ago';
+  if (seconds < 2) return t('just now');
+  if (seconds < 90) return t('{seconds}s ago', { seconds });
+  return t('{minutes}m ago', { minutes: Math.floor(seconds / 60) });
 }
 
 function renderWorkers() {
@@ -388,7 +396,7 @@ function renderWorkers() {
   }
   if (!state.workers.length) {
     const tr = el('tr');
-    const td = el('td', 'empty', 'No worker heartbeats retained. Independent workers may not be running yet.');
+    const td = el('td', 'empty', t('No worker heartbeats retained. Independent workers may not be running yet.'));
     td.colSpan = 5;
     tr.appendChild(td);
     rows.appendChild(tr);
@@ -397,22 +405,22 @@ function renderWorkers() {
   for (const worker of state.workers) {
     const tr = el('tr');
     const id = el('td');
-    id.appendChild(el('div', 'key', worker.id || '(missing worker id)'));
+    id.appendChild(el('div', 'key', worker.id || t('(missing worker id)')));
 
     const stateCell = el('td');
     stateCell.appendChild(statusBadge(worker.stale ? 'stale' : 'live'));
-    if (worker.stale) stateCell.appendChild(el('div', 'muted small', 'stale is not proof of shutdown'));
+    if (worker.stale) stateCell.appendChild(el('div', 'muted small', t('stale is not proof of shutdown')));
 
     const domains = el('td');
     const placements = Array.isArray(worker.placements) ? worker.placements : [];
-    domains.appendChild(el('div', 'key', placements.length ? placements.join('\n') : '(none advertised)'));
+    domains.appendChild(el('div', 'key', placements.length ? placements.join('\n') : t('(none advertised)')));
     const retired = new Set(state.decommissionedPlacements.map((row) => row.placement));
     for (const placement of placements) {
       if (retired.has(placement)) {
-        domains.appendChild(el('div', 'muted small', placement + ' permanently decommissioned'));
+        domains.appendChild(el('div', 'muted small', t('{placement} permanently decommissioned', { placement })));
         continue;
       }
-      const button = el('button', 'secondary small', 'Decommission ' + placement);
+      const button = el('button', 'secondary small', t('Decommission {placement}', { placement }));
       button.type = 'button';
       button.addEventListener('click', () => decommissionPlacement(placement));
       domains.appendChild(button);
@@ -420,7 +428,7 @@ function renderWorkers() {
 
     const capabilities = el('td');
     const agents = Array.isArray(worker.agents) ? worker.agents : [];
-    capabilities.appendChild(el('div', '', agents.length + ' workspace agent' + (agents.length === 1 ? '' : 's')));
+    capabilities.appendChild(el('div', '', t(agents.length === 1 ? '{count} workspace agent' : '{count} workspace agents', { count: agents.length })));
     if (agents.length) {
       const names = agents.slice(0, 4).map((agent) => agent.name).join(', ');
       capabilities.appendChild(el('div', 'muted small', names + (agents.length > 4 ? ' …' : '')));
@@ -434,10 +442,10 @@ function renderWorkers() {
 }
 
 async function decommissionPlacement(placement) {
-  if (!confirm('Permanently decommission execution domain ' + placement + '? All task assignments must already be migrated away; workers using it will shut down or refuse to start.')) return;
+  if (!confirm(t('Permanently decommission execution domain {placement}? All task assignments must already be migrated away; workers using it will shut down or refuse to start.', { placement }))) return;
   try {
     const result = await api('/coder/v1/placements/decommission', { method: 'POST', body: { placement } });
-    setMessage(result.notice || 'placement decommissioned', false);
+    setMessage(result.notice || t('placement decommissioned'), false);
     refreshTasks();
   } catch (err) {
     setMessage(err.message);
@@ -466,12 +474,12 @@ function renderIssueWatches() {
   intakeRows.textContent = '';
   const diagnostics = $('issueWatchDiagnostics');
   if (diagnostics) {
-    diagnostics.textContent = state.issueWatchFetchError ? 'issue watch refresh failed: ' + state.issueWatchFetchError : '';
+    diagnostics.textContent = state.issueWatchFetchError ? t('issue watch refresh failed: {error}', { error: state.issueWatchFetchError }) : '';
     diagnostics.style.color = state.issueWatchFetchError ? '#92400e' : '';
   }
   if (!state.issueWatches.length) {
     const tr = el('tr');
-    const td = el('td', 'empty', 'No GitHub issue watches configured.');
+    const td = el('td', 'empty', t('No GitHub issue watches configured.'));
     td.colSpan = 5;
     tr.appendChild(td);
     rows.appendChild(tr);
@@ -480,7 +488,7 @@ function renderIssueWatches() {
       const tr = el('tr');
       const repo = el('td');
       repo.appendChild(el('div', 'key', watch.owner + '/' + watch.repo));
-      repo.appendChild(el('div', 'muted', 'label ' + watch.label));
+      repo.appendChild(el('div', 'muted', t('label {label}', { label: watch.label })));
 
       const status = el('td');
       status.appendChild(statusBadge(watch.state));
@@ -491,16 +499,16 @@ function renderIssueWatches() {
       target.appendChild(el('div', 'muted', issueWatchSourceLabel(watch)));
 
       const poll = el('td');
-      poll.appendChild(el('div', '', watch.last_poll_at ? new Date(watch.last_poll_at).toLocaleString() : 'not yet'));
-      if (watch.updated_at) poll.appendChild(el('div', 'muted', 'updated ' + new Date(watch.updated_at).toLocaleString()));
+      poll.appendChild(el('div', '', watch.last_poll_at ? new Date(watch.last_poll_at).toLocaleString() : t('not yet')));
+      if (watch.updated_at) poll.appendChild(el('div', 'muted', t('updated {time}', { time: new Date(watch.updated_at).toLocaleString() })));
 
       const actions = el('td');
-      const toggle = el('button', 'secondary', watch.state === 'enabled' ? 'Pause' : 'Resume');
+      const toggle = el('button', 'secondary', watch.state === 'enabled' ? t('Pause') : t('Resume'));
       toggle.type = 'button';
       toggle.addEventListener('click', () => mutateIssueWatch(watch.id, watch.state === 'enabled' ? 'pause' : 'resume'));
       actions.appendChild(toggle);
       if (watch.state === 'paused') {
-        const del = el('button', 'danger', 'Delete');
+        const del = el('button', 'danger', t('Delete'));
         del.type = 'button';
         del.addEventListener('click', () => deleteIssueWatch(watch.id));
         actions.appendChild(del);
@@ -511,7 +519,7 @@ function renderIssueWatches() {
   }
   if (!state.issueIntakes.length) {
     const tr = el('tr');
-    const td = el('td', 'empty', 'No hosted issue intake rows yet.');
+    const td = el('td', 'empty', t('No hosted issue intake rows yet.'));
     td.colSpan = 4;
     tr.appendChild(td);
     intakeRows.appendChild(tr);
@@ -535,7 +543,7 @@ function renderIssueWatches() {
 async function mutateIssueWatch(id, action) {
   try {
     await api('/coder/v1/issue-watches/' + encodeURIComponent(id) + '/' + action, { method: 'POST' });
-    setMessage('issue watch ' + action + ' accepted', false);
+    setMessage(t('issue watch {action} accepted', { action: t(action) }), false);
     await refreshTasks();
   } catch (err) {
     setMessage(err.message);
@@ -543,10 +551,10 @@ async function mutateIssueWatch(id, action) {
 }
 
 async function deleteIssueWatch(id) {
-  if (!window.confirm('Delete this paused issue watch? Existing issue intake dedupe and tasks are retained.')) return;
+  if (!window.confirm(t('Delete this paused issue watch? Existing issue intake dedupe and tasks are retained.'))) return;
   try {
     await api('/coder/v1/issue-watches/' + encodeURIComponent(id), { method: 'DELETE' });
-    setMessage('issue watch deleted', false);
+    setMessage(t('issue watch deleted'), false);
     await refreshTasks();
   } catch (err) {
     setMessage(err.message);
@@ -570,7 +578,7 @@ async function submitIssueWatch(event) {
   if (!body.model) delete body.model;
   if (!body.approval_mode) delete body.approval_mode;
   if (!body.repo || !body.placement) {
-    setMessage('issue watch requires owner/repo and a target execution-domain placement');
+    setMessage(t('issue watch requires owner/repo and a target execution-domain placement'));
     return;
   }
   const submit = form.querySelector('button[type="submit"]');
@@ -581,7 +589,7 @@ async function submitIssueWatch(event) {
   try {
     await api('/coder/v1/issue-watches', { method: 'POST', body });
     form.reset();
-    setMessage('issue watch enabled', false);
+    setMessage(t('issue watch enabled'), false);
     await refreshTasks();
   } catch (err) {
     setMessage(err.message);
@@ -596,13 +604,13 @@ function renderProvisions() {
   rows.textContent = '';
   const diagnostics = $('provisionDiagnostics');
   if (diagnostics) {
-    diagnostics.textContent = state.provisionFetchError ? 'remote intake refresh failed: ' + state.provisionFetchError : '';
+    diagnostics.textContent = state.provisionFetchError ? t('remote intake refresh failed: {error}', { error: state.provisionFetchError }) : '';
     diagnostics.style.color = state.provisionFetchError ? '#92400e' : '';
   }
   const active = state.provisions.filter((row) => row.state !== 'completed' || row.warning);
   if (!active.length) {
     const tr = el('tr');
-    const td = el('td', 'empty', 'No active remote intake requests.');
+    const td = el('td', 'empty', t('No active remote intake requests.'));
     td.colSpan = 5;
     tr.appendChild(td);
     rows.appendChild(tr);
@@ -617,24 +625,24 @@ function renderProvisions() {
     const status = el('td');
     status.appendChild(statusBadge(provision.state));
     if (provision.error) status.appendChild(el('div', 'muted', provision.error));
-    if (provision.warning) status.appendChild(el('div', 'muted', 'checkpoint warning: ' + provision.warning));
+    if (provision.warning) status.appendChild(el('div', 'muted', t('checkpoint warning: {warning}', { warning: provision.warning })));
 
     const source = el('td');
     source.appendChild(el('div', '', provisionSourceLabel(provision.spec)));
-    source.appendChild(el('div', 'muted', 'target ' + provision.target_placement));
-    if (provision.worker_id) source.appendChild(el('div', 'muted', 'worker ' + provision.worker_id));
+    source.appendChild(el('div', 'muted', t('target {placement}', { placement: provision.target_placement })));
+    if (provision.worker_id) source.appendChild(el('div', 'muted', t('worker {id}', { id: provision.worker_id })));
 
     const updated = el('td', '', provision.updated_at ? new Date(provision.updated_at).toLocaleString() : '');
 
     const actions = el('td');
     if (provision.state === 'failed') {
-      const retry = el('button', 'secondary', 'Retry');
+      const retry = el('button', 'secondary', t('Retry'));
       retry.type = 'button';
       retry.addEventListener('click', () => mutateProvision(provision.task, 'retry'));
       actions.appendChild(retry);
     }
     if (provision.state === 'pending') {
-      const cancel = el('button', 'danger', 'Cancel');
+      const cancel = el('button', 'danger', t('Cancel'));
       cancel.type = 'button';
       cancel.addEventListener('click', () => mutateProvision(provision.task, 'cancel'));
       actions.appendChild(cancel);
@@ -647,7 +655,7 @@ function renderProvisions() {
 async function mutateProvision(taskID, action) {
   try {
     await api('/coder/v1/provisions/' + encodeURIComponent(taskID) + '/' + action, { method: 'POST' });
-    setMessage('provision ' + action + ' accepted', false);
+    setMessage(t('provision {action} accepted', { action: t(action) }), false);
     await refreshTasks();
   } catch (err) {
     setMessage(err.message);
@@ -679,8 +687,8 @@ function renderTasks(warnings) {
     // the first real row restores the interactive listbox role below.
     rows.removeAttribute('role');
     const empty = el('div', 'task-list-empty');
-    empty.appendChild(el('strong', '', state.tasks.length ? 'No matching sessions' : 'No sessions yet'));
-    empty.appendChild(el('span', '', state.tasks.length ? 'Adjust or clear the filter.' : 'Start a conversation on the right or scan an existing workspace.'));
+    empty.appendChild(el('strong', '', state.tasks.length ? t('No matching sessions') : t('No sessions yet')));
+    empty.appendChild(el('span', '', state.tasks.length ? t('Adjust or clear the filter.') : t('Start a conversation on the right or scan an existing workspace.')));
     rows.appendChild(empty);
     return;
   }
@@ -719,16 +727,16 @@ function renderTasks(warnings) {
     // leave no room for information that helps a person choose a conversation.
     // Keep only execution shape, model/mode, and exceptional lifecycle states;
     // the exact task ID remains searchable and in the tooltip/Operations view.
-    const parts = [task.remote ? 'remote worker' : (task.in_place ? 'in-place' : 'worktree')];
-    if (task.branch_source_task_id) parts.push('branch');
-    parts.push(task.model || 'default model', task.approval_mode || 'default mode');
+    const parts = [task.remote ? t('remote worker') : (task.in_place ? t('in-place') : t('worktree'))];
+    if (task.branch_source_task_id) parts.push(t('branch'));
+    parts.push(task.model || t('default model'), task.approval_mode || t('default mode'));
     if (task.remote) {
-      if (!task.remote_registered) parts.push('registration pending');
-      if (task.remote_stale) parts.push('stale heartbeat');
+      if (!task.remote_registered) parts.push(t('registration pending'));
+      if (task.remote_stale) parts.push(t('stale heartbeat'));
     } else if (!task.registered) {
-      parts.push('unregistered');
+      parts.push(t('unregistered'));
     }
-    if (task.assignment_state && task.assignment_state !== 'active') parts.push('assignment ' + task.assignment_state);
+    if (task.assignment_state && task.assignment_state !== 'active') parts.push(t('assignment {state}', { state: t(task.assignment_state) }));
     meta.textContent = parts.filter(Boolean).join(' · ');
     item.title = task.task_id + '\n' + taskContextValue(task);
 
@@ -1483,8 +1491,8 @@ function installTranscriptDisclosureMemory(details, key, defaultOpen) {
 function appendToolUseBlock(card, block) {
   const details = el('details', 'transcript-tool transcript-collapsible');
   const summary = el('summary', 'transcript-tool-title');
-  summary.appendChild(el('span', 'transcript-tool-kind', 'tool use'));
-  summary.appendChild(el('span', 'transcript-tool-name', block.tool_name || '(unnamed)'));
+  summary.appendChild(el('span', 'transcript-tool-kind', t('tool use')));
+  summary.appendChild(el('span', 'transcript-tool-name', block.tool_name || t('(unnamed)')));
   const preview = toolInputPreview(block.input);
   if (preview) summary.appendChild(el('span', 'transcript-tool-preview', preview));
   details.appendChild(summary);
@@ -1497,7 +1505,7 @@ function appendToolUseBlock(card, block) {
 function appendToolResultBlock(card, block, toolNames) {
   const details = el('details', 'transcript-tool-result transcript-collapsible' + (block.is_error ? ' error' : ''));
   const summary = el('summary', 'transcript-tool-title');
-  summary.appendChild(el('span', 'transcript-tool-kind', block.is_error ? 'tool error' : 'tool result'));
+  summary.appendChild(el('span', 'transcript-tool-kind', block.is_error ? t('tool error') : t('tool result')));
   const toolName = toolNames && block.tool_call_id ? toolNames.get(block.tool_call_id) : '';
   if (toolName) summary.appendChild(el('span', 'transcript-tool-name', toolName));
   if (block.tool_call_id) summary.appendChild(el('span', 'transcript-tool-preview', block.tool_call_id));
@@ -1660,7 +1668,7 @@ function beginOperatorMessageEdit(message) {
   if (!detail.task_id || !recallableOperatorMessage(message)) return;
   const textarea = $('revisionPrompt');
   if (state.editingOperatorMessage && state.editingOperatorMessage.id !== message.id) {
-    setMessage('finish or cancel the current queued-message edit first');
+    setMessage(t('finish or cancel the current queued-message edit first'));
     textarea.focus();
     return;
   }
@@ -1781,7 +1789,7 @@ async function cancelOperatorMessage(message) {
   renderTranscript(state.transcripts.get(detail.task_id));
   try {
     await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/operator-messages/' + encodeURIComponent(message.id) + '/cancel', { method: 'POST' });
-    setMessage('queued message cancelled before admission', false);
+    setMessage(t('queued message cancelled before admission'), false);
     await refreshDetail(false);
   } catch (err) {
     setMessage(err.message);
@@ -1815,19 +1823,19 @@ function appendQueuedOperatorMessages(box, inputKeys) {
       const transcript = state.transcripts.get(detail.task_id);
       const receiptChecked = !!(transcript && transcript.headInputKeysLoaded);
       const text = receiptChecked
-        ? 'Opening run ' + openingRun.id + ' ended as ' + openingRun.status + ' before recording the opening input; that prompt did not execute. Send it again as a revision if it is still needed.'
-        : 'Opening run ' + openingRun.id + ' ended as ' + openingRun.status + ', but the opening-input receipt could not be checked in the durable thread head. Verify the audit history before resending the prompt.';
+        ? t('Opening run {run} ended as {status} before recording the opening input; that prompt did not execute. Send it again as a revision if it is still needed.', { run: openingRun.id, status: t(openingRun.status) })
+        : t('Opening run {run} ended as {status}, but the opening-input receipt could not be checked in the durable thread head. Verify the audit history before resending the prompt.', { run: openingRun.id, status: t(openingRun.status) });
       const note = el('div', 'muted small', text);
       box.appendChild(note);
       rendered++;
     } else if (!consumedByRun) {
       const card = el('div', 'transcript-message user queued');
-      appendTranscriptRole(card, 'you', openingProvision.created_at);
+      appendTranscriptRole(card, t('You'), openingProvision.created_at);
       appendUserMessageContent(card, openingProvision.spec.prompt);
       const status = openingProvision.run_id
-        ? 'Accepted for execution; waiting for the execution transcript.'
-        : 'Provisioning finished; waiting for durable execution evidence.';
-      appendTranscriptLifecycle(card, status, openingProvision.run_id ? 'run ' + openingProvision.run_id : '');
+        ? t('Accepted for execution; waiting for the execution transcript.')
+        : t('Provisioning finished; waiting for durable execution evidence.');
+      appendTranscriptLifecycle(card, status, openingProvision.run_id ? t('run {id}', { id: openingProvision.run_id }) : '');
       box.appendChild(card);
       rendered++;
     }
@@ -1844,24 +1852,24 @@ function appendQueuedOperatorMessages(box, inputKeys) {
     if (!failed && !cancelled && inputKeys && inputKeys.has('operator-message/' + message.id)) continue;
     const publicationAttempted = Number(message.attempt_count || 0) > 0;
     const card = el('div', 'transcript-message user queued' + (failed ? ' failed' : '') + (cancelled ? ' cancelled' : ''));
-    appendTranscriptRole(card, 'you', message.created_at);
+    appendTranscriptRole(card, t('You'), message.created_at);
     appendUserMessageContent(card, operatorText);
     const steering = message.kind === 'steer';
     let status = failed
-      ? 'Could not be admitted: ' + (message.error || 'unknown error')
+      ? t('Could not be admitted: {error}', { error: message.error || t('unknown error') })
       : (cancelled
-        ? 'Cancelled before admission; this input will not execute.'
+        ? t('Cancelled before admission; this input will not execute.')
         : (message.state === 'admitted'
           ? (steering
-            ? 'Steering write accepted; enters the next model step.'
-            : 'Accepted for execution; waiting for the execution transcript.')
+            ? t('Steering write accepted; enters the next model step.')
+            : t('Accepted for execution; waiting for the execution transcript.'))
           : (message.state === 'admitting'
-            ? (steering ? 'Steering write in progress; cancellation is unavailable.' : 'Admission in progress; cancellation is unavailable.')
+            ? (steering ? t('Steering write in progress; cancellation is unavailable.') : t('Admission in progress; cancellation is unavailable.'))
             : (publicationAttempted
-              ? 'Retrying after an uncertain queue result; cancellation is unavailable.'
+              ? t('Retrying after an uncertain queue result; cancellation is unavailable.')
               : (steering
-                ? 'Steering queued; enters the current turn at the next model boundary, or the next input if the turn has finished.'
-                : 'Queued; runs at the next safe turn boundary.')))));
+                ? t('Steering queued; enters the current turn at the next model boundary, or the next input if the turn has finished.')
+                : t('Queued; runs at the next safe turn boundary.'))))));
     if (!failed && message.state === 'admitted' && message.run_id) {
       const detail = state.selectedDetail || {};
       const runsState = state.runs.get(detail.task_id) || { items: [] };
@@ -1880,27 +1888,27 @@ function appendQueuedOperatorMessages(box, inputKeys) {
         // console tail is not negative evidence in a long thread, so the safe
         // product answer is uncertainty plus inspection, never automatic
         // resend advice.
-        status = 'Run ended as ' + run.status + '; this input may or may not have started. Inspect run history before resending.';
+        status = t('Run ended as {status}; this input may or may not have started. Inspect run history before resending.', { status: t(run.status) });
       } else if (run && run.status === 'running') {
-        status = 'Execution started; waiting for the input transcript.';
+        status = t('Execution started; waiting for the input transcript.');
       }
     }
     if (state.editingOperatorMessage && state.editingOperatorMessage.id === message.id) {
-      status += ' Editing in the composer; Enter updates the queued input and Esc restores the previous draft.';
+      status += t(' Editing in the composer; Enter updates the queued input and Esc restores the previous draft.');
     }
-    appendTranscriptLifecycle(card, status, message.run_id ? 'run ' + message.run_id : '');
+    appendTranscriptLifecycle(card, status, message.run_id ? t('run {id}', { id: message.run_id }) : '');
     const recallable = recallableOperatorMessage(message);
     if (recallable) {
       const actions = el('div', 'transcript-actions');
-      const edit = el('button', 'secondary small-button', state.editingOperatorMessage && state.editingOperatorMessage.id === message.id ? 'Editing' : 'Edit');
+      const edit = el('button', 'secondary small-button', state.editingOperatorMessage && state.editingOperatorMessage.id === message.id ? t('Editing') : t('Edit'));
       edit.type = 'button';
-      edit.title = 'Edit this queued input before admission while preserving its place in the conversation queue.';
+      edit.title = t('Edit this queued input before admission while preserving its place in the conversation queue.');
       edit.addEventListener('click', () => beginOperatorMessageEdit(message));
       actions.appendChild(edit);
-      const cancel = el('button', 'secondary small-button', state.cancelingOperatorMessages.has(message.id) ? 'Cancelling…' : 'Cancel');
+      const cancel = el('button', 'secondary small-button', state.cancelingOperatorMessages.has(message.id) ? t('Cancelling…') : t('Cancel'));
       cancel.type = 'button';
       cancel.disabled = state.cancelingOperatorMessages.has(message.id);
-      cancel.title = 'Recall this queued input before admission; once admission starts, cancellation cannot race queue publication safely.';
+      cancel.title = t('Recall this queued input before admission; once admission starts, cancellation cannot race queue publication safely.');
       cancel.addEventListener('click', () => cancelOperatorMessage(message));
       actions.appendChild(cancel);
       card.appendChild(actions);
@@ -1923,8 +1931,8 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
   // mixed content attached to its original author.
   const displayRole = toolResultOnly ? 'tool' : (message.role || 'unknown');
   const card = el('div', 'transcript-message ' + displayRole);
-  let visibleRole = toolResultOnly ? 'tool' : (message.role === 'user' ? 'You' : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown')));
-  if (entry.type === 'injected' && entry.data && entry.data.source) visibleRole += ' · injected by ' + entry.data.source;
+  let visibleRole = toolResultOnly ? t('tool') : (message.role === 'user' ? t('You') : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown')));
+  if (entry.type === 'injected' && entry.data && entry.data.source) visibleRole += t(' · injected by {source}', { source: entry.data.source });
   appendTranscriptRole(card, visibleRole, entry.time);
   const operatorText = operatorPromptByEntry.get(entry.id);
   if (displayRole === 'user') {
@@ -1945,24 +1953,24 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
     const branchRequest = state.branchProvisionRequests.get(branchRequestKey(detail.task_id, entry.id));
     if (branchRequest && branchRequest.state !== 'failed') {
       const copy = branchRequest.state === 'completed'
-        ? 'Branch created on the owning worker; it appears in Sessions after synchronization.'
-        : 'Branch creation is ' + branchRequest.state + ' on the owning worker. You can leave this page; the durable request continues.';
+        ? t('Branch created on the owning worker; it appears in Sessions after synchronization.')
+        : t('Branch creation is {state} on the owning worker. You can leave this page; the durable request continues.', { state: t(branchRequest.state) });
       actions.appendChild(el('span', 'branch-confirm-copy', copy));
     } else if (branchRequest && branchRequest.state === 'failed') {
-      actions.appendChild(el('span', 'branch-confirm-copy', 'Branch creation failed on the owning worker: ' + (branchRequest.error || 'unknown error')));
-      const retry = el('button', 'secondary small-button', state.creatingBranchEntry === entry.id ? 'Retrying…' : 'Retry branch');
+      actions.appendChild(el('span', 'branch-confirm-copy', t('Branch creation failed on the owning worker: {error}', { error: branchRequest.error || t('unknown error') })));
+      const retry = el('button', 'secondary small-button', state.creatingBranchEntry === entry.id ? t('Retrying…') : t('Retry branch'));
       retry.type = 'button';
       retry.disabled = !!state.creatingBranchEntry;
       retry.addEventListener('click', () => createBranchFromReply(entry.id));
       actions.appendChild(retry);
     } else if (state.branchConfirmEntry === entry.id) {
-      actions.appendChild(el('span', 'branch-confirm-copy', 'Create an independent task with the conversation and file state through this reply?'));
-      const confirm = el('button', 'primary small-button', state.creatingBranchEntry === entry.id ? 'Creating…' : 'Create branch');
+      actions.appendChild(el('span', 'branch-confirm-copy', t('Create an independent task with the conversation and file state through this reply?')));
+      const confirm = el('button', 'primary small-button', state.creatingBranchEntry === entry.id ? t('Creating…') : t('Create branch'));
       confirm.type = 'button';
       confirm.dataset.branchConfirm = entry.id;
       confirm.disabled = !!state.creatingBranchEntry;
       confirm.addEventListener('click', () => createBranchFromReply(entry.id));
-      const cancel = el('button', 'secondary small-button', 'Cancel');
+      const cancel = el('button', 'secondary small-button', t('Cancel'));
       cancel.type = 'button';
       cancel.dataset.branchCancel = entry.id;
       cancel.disabled = !!state.creatingBranchEntry;
@@ -1975,10 +1983,10 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
       actions.appendChild(confirm);
       actions.appendChild(cancel);
     } else {
-      const branch = el('button', 'secondary small-button', 'Branch');
+      const branch = el('button', 'secondary small-button', t('Branch'));
       branch.type = 'button';
       branch.dataset.branchReply = entry.id;
-      branch.title = 'Create a new independent task from this completed reply. The original task is unchanged.';
+      branch.title = t('Create a new independent task from this completed reply. The original task is unchanged.');
       branch.disabled = !!state.creatingBranchEntry;
       branch.addEventListener('click', () => {
         state.branchConfirmEntry = entry.id;
@@ -2165,18 +2173,18 @@ async function createBranchFromReply(entryID) {
       if (created.provision_state === 'completed' || created.provision_state === 'cancelled') {
         clearBranchIdempotencyKey(detail.task_id, entryID);
       }
-      setMessage(created.provision_state === 'completed' ? 'Branch created on the owning worker; synchronizing it into Sessions.' : 'Branch creation queued on the owning worker.', false);
+      setMessage(created.provision_state === 'completed' ? t('Branch created on the owning worker; synchronizing it into Sessions.') : t('Branch creation queued on the owning worker.'), false);
       try { await refreshTasks(); } catch (_) {}
     } else {
       state.branchProvisionRequests.delete(requestKey);
       clearBranchIdempotencyKey(detail.task_id, entryID);
       const stillOnSource = state.selected === detail.task_id;
-      setMessage('Branch task created' + (stillOnSource ? '; opening its independent conversation.' : ' in the session list.') + (created.registration_warning ? ' Service registration is delayed: ' + created.registration_warning : ''), false);
+      setMessage(t('Branch task created') + (stillOnSource ? t('; opening its independent conversation.') : t(' in the session list.')) + (created.registration_warning ? t(' Service registration is delayed: {warning}', { warning: created.registration_warning }) : ''), false);
       try { await refreshTasks(); } catch (_) {}
       if (stillOnSource) await selectTask(created.task_id);
     }
   } catch (err) {
-    setMessage(err.message || 'branch creation failed');
+    setMessage(err.message || t('branch creation failed'));
   } finally {
     state.creatingBranchEntry = '';
     if (state.selected === detail.task_id) renderTranscript(state.transcripts.get(state.selected));
@@ -2299,9 +2307,9 @@ function appendTranscriptActivityGroup(parent, items, transcriptToolNames, opera
   if (!stepCount) return false;
   const details = el('details', 'transcript-activity-group transcript-collapsible' + (summaryInfo.errors ? ' error' : ''));
   const summary = el('summary', 'transcript-activity-summary');
-  const stateLabel = summaryInfo.errors ? 'tool errors' : (summaryInfo.incomplete ? 'working' : 'work activity');
+  const stateLabel = summaryInfo.errors ? t('tool errors') : (summaryInfo.incomplete ? t('working') : t('work activity'));
   summary.appendChild(el('span', 'transcript-activity-state', stateLabel));
-  summary.appendChild(el('span', 'transcript-activity-count', stepCount + ' tool ' + (stepCount === 1 ? 'step' : 'steps')));
+  summary.appendChild(el('span', 'transcript-activity-count', t(stepCount === 1 ? '{count} tool step' : '{count} tool steps', { count: stepCount })));
   const toolEntries = [...summaryInfo.toolCounts.entries()];
   let toolSummary = toolEntries.slice(0, 3).map(([name, count]) => name + (count > 1 ? ' ×' + count : '')).join(' · ');
   if (toolEntries.length > 3) toolSummary += ' · +' + (toolEntries.length - 3);
@@ -2339,7 +2347,7 @@ function renderTranscript(record) {
   const wasNearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   box.textContent = '';
   if (!record || !record.loaded) {
-    box.appendChild(el('div', 'empty', record && record.error ? 'Transcript unavailable: ' + record.error : 'Loading transcript…'));
+    box.appendChild(el('div', 'empty', record && record.error ? t('Transcript unavailable: {error}', { error: record.error }) : t('Loading transcript…')));
     // Queue-first intake can legitimately have durable operator chat before the
     // first worker run creates the thread log. Those rows must not be hidden
     // merely because transcript projection has nothing to load yet.
@@ -2348,15 +2356,15 @@ function renderTranscript(record) {
     return;
   }
   if (record.error) {
-    box.appendChild(el('div', 'muted small', 'transcript refresh failed; showing the last successful entries: ' + record.error));
+    box.appendChild(el('div', 'muted small', t('transcript refresh failed; showing the last successful entries: {error}', { error: record.error })));
   }
   if (record.truncated) {
-    box.appendChild(el('div', 'muted small', 'Showing the bounded recent tail of the durable thread; use CLI/API entries for earlier history.'));
+    box.appendChild(el('div', 'muted small', t('Showing the bounded recent tail of the durable thread; use CLI/API entries for earlier history.')));
   }
   const active = activeTranscriptBranch(record.items || []);
   reconcileBranchIdempotencyKeys(active.branch).catch(() => {});
   if (active.missingAncestor) {
-    box.appendChild(el('div', 'muted small', 'Earlier ancestors of this branch are outside the bounded console tail.'));
+    box.appendChild(el('div', 'muted small', t('Earlier ancestors of this branch are outside the bounded console tail.')));
   }
   let rendered = 0;
   const inputKeys = new Set();
@@ -2392,7 +2400,7 @@ function renderTranscript(record) {
     if (appendTranscriptEntryCard(box, unit.entry, transcriptToolNames, operatorPromptByEntry, branchableReplies)) rendered++;
   }
   rendered += appendQueuedOperatorMessages(box, inputKeys);
-  if (!rendered) box.appendChild(el('div', 'empty', 'No conversation messages in the visible branch tail.'));
+  if (!rendered) box.appendChild(el('div', 'empty', t('No conversation messages in the visible branch tail.')));
   // Follow new output only when the operator was already near the bottom
   // before this refresh replaced the DOM. An explicit upward scroll is a
   // reading position, not something a background refresh may steal.
@@ -2407,7 +2415,7 @@ function renderTranscript(record) {
 
 function metaRow(dl, name, value) {
   if (value === undefined || value === null || value === '') return;
-  dl.appendChild(el('dt', '', name));
+  dl.appendChild(el('dt', '', t(name)));
   dl.appendChild(el('dd', '', String(value)));
 }
 
@@ -2415,11 +2423,11 @@ function renderRestoreHistory(entries, historyError) {
   const box = $('restoreHistory');
   box.textContent = '';
   if (historyError) {
-    box.appendChild(el('div', 'restore-entry failed', 'restore audit unavailable: ' + historyError));
+    box.appendChild(el('div', 'restore-entry failed', t('restore audit unavailable: {error}', { error: historyError })));
     return;
   }
   if (!entries.length) {
-    box.appendChild(el('div', 'muted small', 'No checkpoint restore has completed for this task.'));
+    box.appendChild(el('div', 'muted small', t('No checkpoint restore has completed for this task.')));
     return;
   }
   // Render newest first while preserving the original JSONL index. Historical
@@ -2457,7 +2465,7 @@ function renderRestoreHistory(entries, historyError) {
       row.appendChild(artifactRow);
     }
     if (entry.safety_checkpoint) {
-      const recover = el('button', 'secondary restore-safety-button', 'Recover pre-restore state');
+      const recover = el('button', 'secondary restore-safety-button', t('Recover pre-restore state'));
       recover.type = 'button';
       recover.disabled = state.restoringCheckpoint;
       recover.addEventListener('click', () => restoreCheckpoint(entry.safety_checkpoint));
@@ -2638,7 +2646,7 @@ function appendPublicationFeedbackBody(row, body) {
   // but the full text is present behind an explicit disclosure instead of being
   // silently truncated; selecting the row opens this disclosure before drafting.
   const details = el('details', 'publication-feedback-long');
-  details.appendChild(el('summary', '', 'Long feedback body; expand to inspect the complete text before drafting'));
+  details.appendChild(el('summary', '', t('Long feedback body; expand to inspect the complete text before drafting')));
   details.appendChild(el('pre', 'publication-feedback-body', text));
   row.appendChild(details);
 }
@@ -2653,21 +2661,21 @@ function renderPublicationSummary(detail) {
 
   const card = el('section', 'publication-card');
   const head = el('div', 'publication-card-head');
-  head.appendChild(el('strong', '', published ? 'Published pull request' : 'Not published'));
+  head.appendChild(el('strong', '', published ? t('Published pull request') : t('Not published')));
   head.appendChild(statusBadge(published ? 'published' : 'review required'));
   card.appendChild(head);
-  if (entry.error) card.appendChild(el('div', 'inline-error', 'publication metadata refresh failed: ' + entry.error));
+  if (entry.error) card.appendChild(el('div', 'inline-error', t('publication metadata refresh failed: {error}', { error: entry.error })));
   if (publication.publish_reason) card.appendChild(el('p', 'muted small', publication.publish_reason));
   if (published) {
-    publicationSummaryRow(card, 'pull request', publicationExternalLink(publication.published_url || detail.published_url, publication.published_url || detail.published_url));
-    publicationSummaryRow(card, 'branch', publication.published_branch || '—');
-    publicationSummaryRow(card, 'commit', publicationShortSHA(publication.published_commit));
-    publicationSummaryRow(card, 'published at', publicationTimeText(publication.published_at));
-    if (publication.publish_updated_at) publicationSummaryRow(card, 'last update', publicationTimeText(publication.publish_updated_at));
-    if (publication.pending_update_commits) publicationSummaryRow(card, 'recovery candidates', String(publication.pending_update_commits) + ' outcome-unknown push candidate(s) retained for reconciliation');
+    publicationSummaryRow(card, t('pull request'), publicationExternalLink(publication.published_url || detail.published_url, publication.published_url || detail.published_url));
+    publicationSummaryRow(card, t('branch label'), publication.published_branch || '—');
+    publicationSummaryRow(card, t('commit'), publicationShortSHA(publication.published_commit));
+    publicationSummaryRow(card, t('published at'), publicationTimeText(publication.published_at));
+    if (publication.publish_updated_at) publicationSummaryRow(card, t('last update'), publicationTimeText(publication.publish_updated_at));
+    if (publication.pending_update_commits) publicationSummaryRow(card, t('recovery candidates'), t('{count} outcome-unknown push candidate(s) retained for reconciliation', { count: publication.pending_update_commits }));
   } else {
-    publicationSummaryRow(card, 'issue', detail.issue_url ? publicationExternalLink(detail.issue_url, detail.issue_url) : '—');
-    publicationSummaryRow(card, 'repository', detail.issue_repository || '—');
+    publicationSummaryRow(card, t('issue'), detail.issue_url ? publicationExternalLink(detail.issue_url, detail.issue_url) : '—');
+    publicationSummaryRow(card, t('repository'), detail.issue_repository || '—');
   }
   box.appendChild(card);
 }
@@ -2685,13 +2693,13 @@ function updatePublishControls() {
   const button = $('publishButton');
   const hint = $('publishHint');
   if (!detail.task_id) {
-    title.textContent = 'Publish reviewed patch';
+    title.textContent = t('Publish reviewed patch');
     button.disabled = true;
     hint.textContent = '';
     return;
   }
-  title.textContent = published ? 'Update published pull request' : 'Publish reviewed patch';
-  button.textContent = state.publishing ? (published ? 'Updating…' : 'Publishing…') : (published ? 'Update pull request' : 'Publish to GitHub');
+  title.textContent = published ? t('Update published pull request') : t('Publish reviewed patch');
+  button.textContent = state.publishing ? (published ? t('Updating…') : t('Publishing…')) : (published ? t('Update pull request') : t('Publish to GitHub'));
   branchRow.classList.toggle('hidden', published);
   draftRow.classList.toggle('hidden', published);
   branch.disabled = published || state.publishing;
@@ -2702,19 +2710,19 @@ function updatePublishControls() {
   $('reviewPatchButton').disabled = !patchAvailable || state.publishing;
   $('reviewEvidenceButton').disabled = !evidenceAvailable || state.publishing;
   let unavailable = '';
-  if (detail.remote) unavailable = 'Publishing is local-only because the checkout and workspace lock live on the remote execution domain.';
-  else if (detail.in_place) unavailable = 'Publishing requires an isolated task worktree.';
-  else if (!detail.issue_url) unavailable = 'Publishing requires a task created from a GitHub issue.';
-  else if (!patchAvailable) unavailable = 'No patch artifact is available yet; finish and review the task output first.';
-  else if (!state.reviewedPatchDigests.get(detail.task_id)) unavailable = 'Open patch.diff in Artifacts so the exact reviewed bytes can be bound to publication.';
-  else if (artifacts.evidence && artifacts.evidence.available && !state.reviewedEvidenceDigests.get(detail.task_id)) unavailable = 'Open evidence.json in Artifacts so the exact reviewed evidence can be bound to publication.';
-  else if (publicationEntry.error) unavailable = 'Publication metadata could not be refreshed; retry before publishing.';
+  if (detail.remote) unavailable = t('Publishing is local-only because the checkout and workspace lock live on the remote execution domain.');
+  else if (detail.in_place) unavailable = t('Publishing requires an isolated task worktree.');
+  else if (!detail.issue_url) unavailable = t('Publishing requires a task created from a GitHub issue.');
+  else if (!patchAvailable) unavailable = t('No patch artifact is available yet; finish and review the task output first.');
+  else if (!state.reviewedPatchDigests.get(detail.task_id)) unavailable = t('Open patch.diff in Artifacts so the exact reviewed bytes can be bound to publication.');
+  else if (artifacts.evidence && artifacts.evidence.available && !state.reviewedEvidenceDigests.get(detail.task_id)) unavailable = t('Open evidence.json in Artifacts so the exact reviewed evidence can be bound to publication.');
+  else if (publicationEntry.error) unavailable = t('Publication metadata could not be refreshed; retry before publishing.');
   const ready = reviewed.checked && !unavailable && !state.publishing;
   button.disabled = !ready;
-  if (state.publishing) hint.textContent = published ? 'Updating the recorded branch and pull request…' : 'Materializing the reviewed patch and opening the pull request…';
+  if (state.publishing) hint.textContent = published ? t('Updating the recorded branch and pull request…') : t('Materializing the reviewed patch and opening the pull request…');
   else if (unavailable) hint.textContent = unavailable;
-  else if (!reviewed.checked) hint.textContent = 'Review the artifacts, then explicitly confirm publication.';
-  else hint.textContent = published ? 'The update reuses the recorded branch/PR and refuses to overwrite external head changes.' : 'A new branch and pull request will be created only after this click.';
+  else if (!reviewed.checked) hint.textContent = t('Review the artifacts, then explicitly confirm publication.');
+  else hint.textContent = published ? t('The update reuses the recorded branch/PR and refuses to overwrite external head changes.') : t('A new branch and pull request will be created only after this click.');
 }
 
 function renderChatDeliveryNudge(detail) {
@@ -2734,9 +2742,9 @@ function renderChatDeliveryNudge(detail) {
   if (canDeliver && (published || patchAvailable)) {
     nudge.classList.remove('hidden');
     button.dataset.targetTab = 'delivery';
-    $('chatDeliveryTitle').textContent = published ? 'Pull request published' : 'Patch ready for review';
-    $('chatDeliveryCopy').textContent = published ? 'Inspect head, checks, reviews, or publish a reviewed update.' : 'Review the exact patch and evidence before publishing to GitHub.';
-    button.textContent = published ? 'Open Delivery' : 'Review and publish';
+    $('chatDeliveryTitle').textContent = published ? t('Pull request published') : t('Patch ready for review');
+    $('chatDeliveryCopy').textContent = published ? t('Inspect head, checks, reviews, or publish a reviewed update.') : t('Review the exact patch and evidence before publishing to GitHub.');
+    button.textContent = published ? t('Open Delivery') : t('Review and publish');
     return;
   }
   if (patchAvailable || evidenceAvailable) {
@@ -2747,12 +2755,12 @@ function renderChatDeliveryNudge(detail) {
     // review remain centralized in the Artifacts/Delivery controls.
     nudge.classList.remove('hidden');
     button.dataset.targetTab = 'artifacts';
-    $('chatDeliveryTitle').textContent = 'Artifacts ready';
+    $('chatDeliveryTitle').textContent = t('Artifacts ready');
     const parts = [];
-    if (patchAvailable) parts.push(artifacts.patch.empty ? 'empty patch' : 'patch');
-    if (evidenceAvailable) parts.push('evidence');
-    $('chatDeliveryCopy').textContent = 'Review ' + parts.join(' and ') + ' generated at the latest execution boundary.';
-    button.textContent = 'Open artifacts';
+    if (patchAvailable) parts.push(artifacts.patch.empty ? t('empty patch') : t('patch'));
+    if (evidenceAvailable) parts.push(t('evidence'));
+    $('chatDeliveryCopy').textContent = t('Review {artifacts} generated at the latest execution boundary.', { artifacts: parts.join(t(' and ')) });
+    button.textContent = t('Open artifacts');
     return;
   }
   nudge.classList.add('hidden');
@@ -2842,7 +2850,7 @@ function updateFeedbackDraftButton(enabled) {
   const button = $('draftFeedbackButton');
   const count = state.feedbackSelection.size;
   button.disabled = !enabled || count === 0;
-  button.textContent = count ? 'Draft revision (' + count + ')' : 'Draft revision';
+  button.textContent = count ? t('Draft revision ({count})', { count }) : t('Draft revision');
 }
 
 function appendFeedbackSelector(row, kind, item) {
@@ -2853,15 +2861,15 @@ function appendFeedbackSelector(row, kind, item) {
   input.dataset.feedbackKey = key;
   input.checked = state.feedbackSelection.has(key);
   label.appendChild(input);
-  label.appendChild(el('span', '', 'Include in revision draft'));
+  label.appendChild(el('span', '', t('Include in revision draft')));
   row.appendChild(label);
 }
 
 function appendPublicationListSection(view, title, kind, items, renderItem, truncated) {
   const section = el('section', 'publication-list-section');
-  section.appendChild(el('h4', '', title + (truncated ? ' (bounded snapshot)' : '')));
+  section.appendChild(el('h4', '', t(title) + (truncated ? t(' (bounded snapshot)') : '')));
   if (!items || !items.length) {
-    section.appendChild(el('div', 'muted small', 'none in the bounded snapshot'));
+    section.appendChild(el('div', 'muted small', t('none in the bounded snapshot')));
     view.appendChild(section);
     return;
   }
@@ -2887,12 +2895,12 @@ function renderPublicationStatus(detail) {
   updateFeedbackDraftButton(false);
   if (!detail) return;
   if (!published) {
-    view.appendChild(el('div', 'empty-inline', 'No pull request has been published for this task.'));
+    view.appendChild(el('div', 'empty-inline', t('No pull request has been published for this task.')));
     return;
   }
   const entry = state.publicationStatuses.get(detail.task_id) || {};
   if (state.refreshingPublicationStatus) {
-    view.appendChild(el('div', 'muted small', 'Refreshing read-only GitHub status…'));
+    view.appendChild(el('div', 'muted small', t('Refreshing read-only GitHub status…')));
     return;
   }
   if (entry.error) {
@@ -2901,7 +2909,7 @@ function renderPublicationStatus(detail) {
   }
   const status = entry.data;
   if (!status) {
-    view.appendChild(el('div', 'empty-inline', 'Status is loaded only when you refresh it explicitly.'));
+    view.appendChild(el('div', 'empty-inline', t('Status is loaded only when you refresh it explicitly.')));
     return;
   }
   pruneFeedbackSelection(status);
@@ -2909,49 +2917,50 @@ function renderPublicationStatus(detail) {
 
   const head = el('section', 'publication-status-card');
   const titleRow = el('div', 'publication-card-head');
-  titleRow.appendChild(el('strong', '', (status.pull_request_status.title || 'pull request') + ' #' + status.pull_request_status.number));
-  const stateText = status.pull_request_status.merged ? 'merged' : (status.pull_request_status.state || 'unknown') + (status.pull_request_status.draft ? ' · draft' : '');
-  titleRow.appendChild(statusBadge(stateText));
+  titleRow.appendChild(el('strong', '', (status.pull_request_status.title || t('pull request')) + ' #' + status.pull_request_status.number));
+  const stateKey = status.pull_request_status.merged ? 'merged' : (status.pull_request_status.state || 'unknown') + (status.pull_request_status.draft ? ' · draft' : '');
+  const stateText = status.pull_request_status.merged ? t('merged') : t(status.pull_request_status.state || 'unknown') + (status.pull_request_status.draft ? t(' · draft') : '');
+  titleRow.appendChild(statusBadge(stateKey, stateText));
   head.appendChild(titleRow);
-  publicationSummaryRow(head, 'pull request', publicationExternalLink(status.pull_request_status.html_url || detail.published_url, status.pull_request_status.html_url || detail.published_url));
-  publicationSummaryRow(head, 'head', publicationShortSHA(status.pull_request_status.head_sha));
-  publicationSummaryRow(head, 'matches published commit', status.head_matches_published_commit ? 'yes' : 'no — external or newer commits differ from the recorded publication');
-  publicationSummaryRow(head, 'fetched', publicationTimeText(status.fetched_at));
+  publicationSummaryRow(head, t('pull request'), publicationExternalLink(status.pull_request_status.html_url || detail.published_url, status.pull_request_status.html_url || detail.published_url));
+  publicationSummaryRow(head, t('head'), publicationShortSHA(status.pull_request_status.head_sha));
+  publicationSummaryRow(head, t('matches published commit'), status.head_matches_published_commit ? t('yes') : t('no — external or newer commits differ from the recorded publication'));
+  publicationSummaryRow(head, t('fetched'), publicationTimeText(status.fetched_at));
   const checkSummary = status.check_summary || {};
   const reviewSummary = status.review_summary || {};
-  publicationSummaryRow(head, 'checks', (checkSummary.passed || 0) + ' passed · ' + (checkSummary.failed || 0) + ' failed · ' + (checkSummary.pending || 0) + ' pending · ' + (checkSummary.neutral || 0) + ' neutral/skipped');
-  publicationSummaryRow(head, 'reviews', (reviewSummary.approved || 0) + ' approved · ' + (reviewSummary.changes_requested || 0) + ' changes requested · ' + (reviewSummary.commented || 0) + ' commented · ' + (reviewSummary.other || 0) + ' other');
+  publicationSummaryRow(head, t('checks'), t('{passed} passed · {failed} failed · {pending} pending · {neutral} neutral/skipped', { passed: checkSummary.passed || 0, failed: checkSummary.failed || 0, pending: checkSummary.pending || 0, neutral: checkSummary.neutral || 0 }));
+  publicationSummaryRow(head, t('reviews'), t('{approved} approved · {changes} changes requested · {commented} commented · {other} other', { approved: reviewSummary.approved || 0, changes: reviewSummary.changes_requested || 0, commented: reviewSummary.commented || 0, other: reviewSummary.other || 0 }));
   view.appendChild(head);
 
   const pr = status.pull_request_status || {};
-  appendPublicationListSection(view, 'Checks', 'check', pr.checks || [], (row, check) => {
+  appendPublicationListSection(view, t('Checks'), 'check', pr.checks || [], (row, check) => {
     row.appendChild(el('div', 'publication-feedback-title', publicationCheckText(check)));
-    if (check.html_url) row.appendChild(publicationExternalLink(check.html_url, 'open check'));
+    if (check.html_url) row.appendChild(publicationExternalLink(check.html_url, t('open check')));
   }, pr.checks_truncated);
-  appendPublicationListSection(view, 'Reviews', 'review', pr.reviews || [], (row, review) => {
+  appendPublicationListSection(view, t('Reviews'), 'review', pr.reviews || [], (row, review) => {
     const title = el('div', 'publication-feedback-title');
-    title.appendChild(el('strong', '', (review.author || 'unknown') + ' · ' + (review.state || 'review')));
+    title.appendChild(el('strong', '', (review.author || t('unknown')) + ' · ' + (review.state || t('review'))));
     title.appendChild(el('span', 'muted small', ' ' + publicationTimeText(review.submitted_at)));
     row.appendChild(title);
     if (review.body) appendPublicationFeedbackBody(row, review.body);
-    if (review.html_url) row.appendChild(publicationExternalLink(review.html_url, 'open review'));
+    if (review.html_url) row.appendChild(publicationExternalLink(review.html_url, t('open review')));
   }, pr.reviews_truncated);
-  appendPublicationListSection(view, 'Inline review comments', 'inline_comment', pr.review_comments || [], (row, comment) => {
-    const location = (comment.path || 'diff') + (comment.line ? ':' + comment.line : '');
+  appendPublicationListSection(view, t('Inline review comments'), 'inline_comment', pr.review_comments || [], (row, comment) => {
+    const location = (comment.path || t('diff')) + (comment.line ? ':' + comment.line : '');
     const title = el('div', 'publication-feedback-title');
-    title.appendChild(el('strong', '', (comment.author || 'unknown') + ' · ' + location));
+    title.appendChild(el('strong', '', (comment.author || t('unknown')) + ' · ' + location));
     title.appendChild(el('span', 'muted small', ' ' + publicationTimeText(comment.created_at)));
     row.appendChild(title);
     appendPublicationFeedbackBody(row, comment.body);
-    if (comment.html_url) row.appendChild(publicationExternalLink(comment.html_url, 'open comment'));
+    if (comment.html_url) row.appendChild(publicationExternalLink(comment.html_url, t('open comment')));
   }, pr.review_comments_truncated);
-  appendPublicationListSection(view, 'Conversation comments', 'conversation_comment', pr.issue_comments || [], (row, comment) => {
+  appendPublicationListSection(view, t('Conversation comments'), 'conversation_comment', pr.issue_comments || [], (row, comment) => {
     const title = el('div', 'publication-feedback-title');
-    title.appendChild(el('strong', '', comment.author || 'unknown'));
+    title.appendChild(el('strong', '', comment.author || t('unknown')));
     title.appendChild(el('span', 'muted small', ' ' + publicationTimeText(comment.created_at)));
     row.appendChild(title);
     appendPublicationFeedbackBody(row, comment.body);
-    if (comment.html_url) row.appendChild(publicationExternalLink(comment.html_url, 'open comment'));
+    if (comment.html_url) row.appendChild(publicationExternalLink(comment.html_url, t('open comment')));
   }, pr.issue_comments_truncated);
 }
 
@@ -3016,12 +3025,12 @@ function draftSelectedFeedback() {
   const entry = state.publicationStatuses.get(detail.task_id) || {};
   const status = entry.data;
   if (!status) {
-    setMessage('refresh pull request status before drafting feedback');
+    setMessage(t('refresh pull request status before drafting feedback'));
     return;
   }
   const selected = pruneFeedbackSelection(status).filter((item) => state.feedbackSelection.has(item.key));
   if (!selected.length) {
-    setMessage('select at least one check, review, or comment to draft feedback');
+    setMessage(t('select at least one check, review, or comment to draft feedback'));
     updateFeedbackDraftButton(true);
     return;
   }
@@ -3038,7 +3047,7 @@ function draftSelectedFeedback() {
     // The first click only reveals the exact long text. Requiring a second
     // click keeps a hidden tail from entering the model before the operator
     // has had an opportunity to inspect what they selected.
-    setMessage('long feedback bodies were expanded; inspect them, then draft again');
+    setMessage(t('long feedback bodies were expanded; inspect them, then draft again'));
     return;
   }
   const generated = publicationFeedbackDraft(detail, status, selected);
@@ -3054,7 +3063,7 @@ function draftSelectedFeedback() {
   composer.setSelectionRange(composer.value.length, composer.value.length);
   const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   composer.scrollIntoView({ block: 'end', behavior: reducedMotion ? 'auto' : 'smooth' });
-  setMessage('feedback revision draft inserted into the composer; review or edit it, then press Send', false);
+  setMessage(t('feedback revision draft inserted into the composer; review or edit it, then press Send'), false);
 }
 
 async function reviewArtifactForPublish(name) {
@@ -3073,12 +3082,12 @@ async function publishSelectedTask() {
   const reviewedEvidenceSHA256 = state.reviewedEvidenceDigests.get(detail.task_id) || '';
   const artifacts = detail.artifacts || {};
   if (!reviewedPatchSHA256) {
-    setMessage('open patch.diff in Artifacts so the exact reviewed bytes can be bound to publication');
+    setMessage(t('open patch.diff in Artifacts so the exact reviewed bytes can be bound to publication'));
     updatePublishControls();
     return;
   }
   if (artifacts.evidence && artifacts.evidence.available && !reviewedEvidenceSHA256) {
-    setMessage('open evidence.json in Artifacts so the exact reviewed evidence can be bound to publication');
+    setMessage(t('open evidence.json in Artifacts so the exact reviewed evidence can be bound to publication'));
     updatePublishControls();
     return;
   }
@@ -3100,7 +3109,7 @@ async function publishSelectedTask() {
     const out = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/publish', { method: 'POST', body });
     $('publishReviewed').checked = false;
     state.publicationStatuses.delete(detail.task_id);
-    setMessage(out.notice || (update ? 'pull request updated' : 'pull request published'), false);
+    setMessage(out.notice || (update ? t('pull request updated') : t('pull request published')), false);
     await refreshDetail(true);
   } catch (err) {
     setMessage(err.message);
@@ -3126,20 +3135,20 @@ function updatePublicationCommentControls() {
   const count = $('publicationCommentCount');
   if (!bodyInput || !reviewed || !button || !hint || !count) return;
   const bytes = publicationCommentByteLength(bodyInput.value);
-  count.textContent = bytes + ' / 60000 bytes';
+  count.textContent = t('{bytes} / 60000 bytes', { bytes });
   const empty = bodyInput.value.trim() === '';
   const tooLong = bytes > 60000;
   bodyInput.disabled = !published || state.postingPublicationComment;
   reviewed.disabled = !published || state.postingPublicationComment;
   button.disabled = !published || empty || tooLong || !reviewed.checked || state.postingPublicationComment;
-  button.textContent = state.postingPublicationComment ? 'Posting…' : 'Post comment';
+  button.textContent = state.postingPublicationComment ? t('Posting…') : t('Post comment');
   if (!detail.task_id) hint.textContent = '';
-  else if (!published) hint.textContent = 'Publish the pull request before writing back to reviewers.';
-  else if (state.postingPublicationComment) hint.textContent = 'Posting the exact reviewed comment to GitHub…';
-  else if (tooLong) hint.textContent = 'Comment exceeds GitHub\'s bounded 60000-byte product limit.';
-  else if (empty) hint.textContent = 'Write the exact human-authored comment first.';
-  else if (!reviewed.checked) hint.textContent = 'Confirm that you reviewed the exact visible text before posting.';
-  else hint.textContent = 'This exact text will be posted as one explicit write; coder does not silently retry outcome-unknown writes.';
+  else if (!published) hint.textContent = t('Publish the pull request before writing back to reviewers.');
+  else if (state.postingPublicationComment) hint.textContent = t('Posting the exact reviewed comment to GitHub…');
+  else if (tooLong) hint.textContent = t('Comment exceeds GitHub\'s bounded 60000-byte product limit.');
+  else if (empty) hint.textContent = t('Write the exact human-authored comment first.');
+  else if (!reviewed.checked) hint.textContent = t('Confirm that you reviewed the exact visible text before posting.');
+  else hint.textContent = t('This exact text will be posted as one explicit write; coder does not silently retry outcome-unknown writes.');
 }
 
 async function postPublicationComment() {
@@ -3171,7 +3180,7 @@ async function postPublicationComment() {
       // poll and does not feed comment text anywhere except the visible UI.
       await refreshSelectedPublicationStatus({ silent: true });
     }
-    setMessage(out.notice || 'pull request comment posted', false);
+    setMessage(out.notice || t('pull request comment posted'), false);
   } catch (err) {
     setMessage(err.message);
   } finally {
@@ -3188,7 +3197,7 @@ async function refreshSelectedPublicationStatus(options = {}) {
   try {
     const status = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/publication/status');
     state.publicationStatuses.set(detail.task_id, { data: status, error: '' });
-    if (!options.silent) setMessage('pull request status refreshed', false);
+    if (!options.silent) setMessage(t('pull request status refreshed'), false);
   } catch (err) {
     state.publicationStatuses.set(detail.task_id, { data: null, error: err.message });
   } finally {
@@ -3208,13 +3217,13 @@ function renderDetail() {
   renderAssignmentControls(detail);
   renderPublication(detail);
   if (!detail) {
-    $('detailTitle').textContent = 'New conversation';
-    $('detailSubtitle').textContent = 'Describe the work; coder keeps the evidence beside the conversation.';
+    $('detailTitle').textContent = t('New conversation');
+    $('detailSubtitle').textContent = t('Describe the work; coder keeps the evidence beside the conversation.');
     return;
   }
   const thread = state.statuses.get(detail.task_id) || {};
   $('detailTitle').textContent = taskLabel(detail);
-  $('detailSubtitle').textContent = (thread.status || 'loading') + ' · conversation-first workspace';
+  $('detailSubtitle').textContent = t((thread.status || 'loading')) + t(' · conversation-first workspace');
   const dl = $('detailMeta');
   dl.textContent = '';
   metaRow(dl, 'task', detail.task_id);
@@ -3290,7 +3299,7 @@ function renderApprovalNode(container, key, request, path, threadID) {
     // thread. Its durable answer is a map keyed by child await key, not an
     // approve/reject decision for the envelope itself, so only leaf requests
     // receive decision buttons.
-    node.appendChild(el('div', 'muted small', 'Delegated approval envelope; answer a concrete nested tool decision below.'));
+    node.appendChild(el('div', 'muted small', t('Delegated approval envelope; answer a concrete nested tool decision below.')));
     for (const nestedKey of nestedKeys) {
       renderApprovalNode(node, nestedKey, request.nested[nestedKey], path.concat([nestedKey]), threadID);
     }
@@ -3312,20 +3321,20 @@ function renderApprovalNode(container, key, request, path, threadID) {
     if (allowed.includes('edit') || allowed.includes('respond')) {
       const inputs = el('div', 'approval-inputs');
       if (allowed.includes('edit')) {
-        const label = el('label', '', 'Replacement args JSON for Edit (required; sent exactly as entered)');
+        const label = el('label', '', t('Replacement args JSON for Edit (required; sent exactly as entered)'));
         editInput = el('textarea');
         editInput.rows = 4;
-        editInput.placeholder = 'Enter the complete replacement tool input as JSON. Approve instead when the original input is already correct.';
+        editInput.placeholder = t('Enter the complete replacement tool input as JSON. Approve instead when the original input is already correct.');
         editInput.value = draft.args;
         editInput.addEventListener('input', rememberDraft);
         label.appendChild(editInput);
         inputs.appendChild(label);
       }
       if (allowed.includes('respond')) {
-        const label = el('label', '', 'Respond message (returned as a successful tool result without running the tool)');
+        const label = el('label', '', t('Respond message (returned as a successful tool result without running the tool)'));
         respondInput = el('textarea');
         respondInput.rows = 3;
-        respondInput.placeholder = 'Operator-authored tool result text. Use only when the tool must not execute.';
+        respondInput.placeholder = t('Operator-authored tool result text. Use only when the tool must not execute.');
         respondInput.value = draft.response;
         respondInput.addEventListener('input', rememberDraft);
         label.appendChild(respondInput);
@@ -3343,24 +3352,24 @@ function renderApprovalNode(container, key, request, path, threadID) {
       button.addEventListener('click', () => queueApprovalDecision(threadID, path, type));
       actions.appendChild(button);
     };
-    addDecision('approve', 'Approve', '');
-    addDecision('reject', 'Reject', 'danger');
+    addDecision('approve', t('Approve'), '');
+    addDecision('reject', t('Reject'), 'danger');
     if (allowed.includes('edit')) {
-      const button = el('button', '', 'Edit and run');
+      const button = el('button', '', t('Edit and run'));
       button.type = 'button';
       button.dataset.decision = 'edit';
       button.addEventListener('click', () => queueApprovalEdit(threadID, path, editInput.value, draftKey));
       actions.appendChild(button);
     }
     if (allowed.includes('respond')) {
-      const button = el('button', 'danger', 'Respond without running');
+      const button = el('button', 'danger', t('Respond without running'));
       button.type = 'button';
       button.dataset.decision = 'respond';
       button.addEventListener('click', () => queueApprovalRespond(threadID, path, respondInput.value, draftKey));
       actions.appendChild(button);
     }
     if (!actions.childNodes.length) {
-      actions.appendChild(el('div', 'muted small', 'This approval requires a decision type the console does not edit yet; use the CLI/TUI.'));
+      actions.appendChild(el('div', 'muted small', t('This approval requires a decision type the console does not edit yet; use the CLI/TUI.')));
     }
     node.appendChild(actions);
   }
@@ -3392,14 +3401,14 @@ function approvalResumeBody(path, rawDecision) {
 
 function parseApprovalArgs(text) {
   const trimmed = (text || '').trim();
-  if (!trimmed) throw new Error('replacement args JSON is required for edit');
+  if (!trimmed) throw new Error(t('replacement args JSON is required for edit'));
   try {
     const value = JSON.parse(trimmed);
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      throw new Error('replacement args must be a complete JSON object for the tool input');
+      throw new Error(t('replacement args must be a complete JSON object for the tool input'));
     }
   } catch (err) {
-    if (err instanceof SyntaxError) throw new Error('replacement args must be valid JSON: ' + err.message);
+    if (err instanceof SyntaxError) throw new Error(t('replacement args must be valid JSON: {error}', { error: err.message }));
     throw err;
   }
   return trimmed;
@@ -3448,7 +3457,7 @@ async function queueResumeAnswers(threadID, answers, label, bodyText) {
     // the answer and continuing the workflow. Refreshing or closing this tab
     // therefore cannot strand execution halfway through the decision.
     state.pendingRenderKey = '';
-    setMessage(label + ' queued in background run ' + (out.run || '(unknown)') + '; refresh will show the result', false);
+    setMessage(t('{label} queued in background run {run}; refresh will show the result', { label: t(label), run: out.run || t('(unknown)') }), false);
     await refreshDetail(false);
     return true;
   } catch (err) {
@@ -3472,7 +3481,7 @@ async function queueApprovalEdit(threadID, path, argsText, draftKey) {
     setMessage(err.message);
     return;
   }
-  if (!window.confirm('Run this tool with the replacement args JSON? The edited input is operator-approved executable input.')) return;
+  if (!window.confirm(t('Run this tool with the replacement args JSON? The edited input is operator-approved executable input.'))) return;
   const restoreDraft = discardApprovalDraftDuringQueue(draftKey);
   const rawDecision = '{' + jsonMember('type', 'edit') + ',"args":' + rawArgs + '}';
   restoreDraft(await queueResumeAnswers(threadID, null, 'edited approval', approvalResumeBody(path, rawDecision)));
@@ -3484,10 +3493,10 @@ async function queueApprovalRespond(threadID, path, message, draftKey) {
     // but semantically it is also fabricated evidence the model may trust.
     // Require explicit operator content rather than treating silence as a
     // successful side effect.
-    setMessage('respond requires a non-empty message; use reject when the tool should not produce a successful result');
+    setMessage(t('respond requires a non-empty message; use reject when the tool should not produce a successful result'));
     return;
   }
-  if (!window.confirm('Answer this approval without running the tool? The message will be returned to the model as a successful tool result.')) return;
+  if (!window.confirm(t('Answer this approval without running the tool? The message will be returned to the model as a successful tool result.'))) return;
   const restoreDraft = discardApprovalDraftDuringQueue(draftKey);
   const rawDecision = '{' + jsonMember('type', 'respond') + ',' + jsonMember('message', message || '') + '}';
   restoreDraft(await queueResumeAnswers(threadID, null, 'operator response', approvalResumeBody(path, rawDecision)));
@@ -3526,10 +3535,10 @@ function parseReconcileResult(text) {
   try {
     const value = JSON.parse(trimmed);
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      throw new Error('result must be a JSON object using the framework tool result or outcome envelope shape');
+      throw new Error(t('result must be a JSON object using the framework tool result or outcome envelope shape'));
     }
   } catch (err) {
-    if (err instanceof SyntaxError) throw new Error('result must be valid JSON: ' + err.message);
+    if (err instanceof SyntaxError) throw new Error(t('result must be valid JSON: {error}', { error: err.message }));
     throw err;
   }
   // Return the original trimmed text rather than the parsed value. JavaScript
@@ -3580,13 +3589,13 @@ async function queueReconcileVerdict(threadID, item, applied, note, resultText) 
     // executes the effect again. Accepting result JSON there would write
     // plausible-looking but unused evidence into the immutable audit entry;
     // rejecting it keeps the operator's two choices semantically distinct.
-    setMessage('result JSON is only meaningful when the effect happened; remove it before choosing rerun');
+    setMessage(t('result JSON is only meaningful when the effect happened; remove it before choosing rerun'));
     return;
   }
   const consequence = applied
-    ? 'The workflow will trust your verdict and continue without re-executing this side effect.'
-    : 'The workflow will re-execute this side effect; choose this only when you know the first attempt did not take effect.';
-  if (!window.confirm('Reconcile ' + (item.key || 'effect') + ' as ' + (applied ? 'applied' : 'not applied') + '?\n\n' + consequence)) return;
+    ? t('The workflow will trust your verdict and continue without re-executing this side effect.')
+    : t('The workflow will re-execute this side effect; choose this only when you know the first attempt did not take effect.');
+  if (!window.confirm(t('Reconcile {effect} as {verdict}?\n\n{consequence}', { effect: item.key || t('effect'), verdict: applied ? t('applied') : t('not applied'), consequence }))) return;
 
   const draftKey = outcomeUnknownDraftKey(threadID, item);
   state.reconcilingEffect = true;
@@ -3612,7 +3621,7 @@ async function queueReconcileVerdict(threadID, item, applied, note, resultText) 
     // would remain visible in the old textarea even though its local draft was
     // deliberately discarded after admission.
     state.pendingRenderKey = '';
-    setMessage('reconcile verdict queued in background run ' + (out.run || '(unknown)') + '; refresh will show the result', false);
+    setMessage(t('reconcile verdict queued in background run {run}; refresh will show the result', { run: out.run || t('(unknown)') }), false);
     await refreshDetail(false);
   } catch (err) {
     setMessage(err.message);
@@ -3624,10 +3633,10 @@ async function queueReconcileVerdict(threadID, item, applied, note, resultText) 
 
 function renderOutcomeUnknown(card, item, threadID) {
   card.appendChild(el('div', 'key', item.key || ''));
-  card.appendChild(el('div', 'approval-title', 'Outcome-unknown side effect'));
+  card.appendChild(el('div', 'approval-title', t('Outcome-unknown side effect')));
   card.appendChild(el('pre', 'json-preview', JSON.stringify({ effect: item.effect, effect_id: item.effect_id }, null, 2)));
   card.appendChild(el('div', 'muted small',
-    'Inspect the workspace or external system yourself before choosing. The console never infers whether the side effect happened; an applied verdict is immutable audit input, while not-applied permits one rerun.'));
+    t('Inspect the workspace or external system yourself before choosing. The console never infers whether the side effect happened; an applied verdict is immutable audit input, while not-applied permits one rerun.')));
 
   const draftKey = outcomeUnknownDraftKey(threadID, item);
   const draft = state.reconcileDrafts.get(draftKey) || { note: '', result: '' };
@@ -3636,31 +3645,31 @@ function renderOutcomeUnknown(card, item, threadID) {
     else state.reconcileDrafts.set(draftKey, { note: note.value, result: result.value });
   };
 
-  const noteLabel = el('label', '', 'Audit note (optional)');
+  const noteLabel = el('label', '', t('Audit note (optional)'));
   const note = el('textarea');
   note.rows = 2;
-  note.placeholder = 'What did you observe that justifies this verdict?';
+  note.placeholder = t('What did you observe that justifies this verdict?');
   note.value = draft.note;
   note.addEventListener('input', rememberDraft);
   noteLabel.appendChild(note);
   card.appendChild(noteLabel);
 
-  const resultLabel = el('label', '', 'Result JSON (optional; omitting it replays an empty outcome)');
+  const resultLabel = el('label', '', t('Result JSON (optional; omitting it replays an empty outcome)'));
   const result = el('textarea');
   result.rows = 4;
-  result.placeholder = 'Applied verdict only, for example {"Content":[{"type":"text","text":"..."}],"IsError":false} or an outcome envelope {"result":{...},"entries":[...]}.';
+  result.placeholder = t('Applied verdict only, for example {"Content":[{"type":"text","text":"..."}],"IsError":false} or an outcome envelope {"result":{...},"entries":[...]}.');
   result.value = draft.result;
   result.addEventListener('input', rememberDraft);
   resultLabel.appendChild(result);
   card.appendChild(resultLabel);
 
   const actions = el('div', 'row approval-actions');
-  const appliedButton = el('button', '', 'Effect happened');
+  const appliedButton = el('button', '', t('Effect happened'));
   appliedButton.type = 'button';
   appliedButton.dataset.reconcile = 'applied';
   appliedButton.disabled = state.reconcilingEffect;
   appliedButton.addEventListener('click', () => queueReconcileVerdict(threadID, item, true, note.value, result.value));
-  const rerunButton = el('button', 'danger', 'Effect did not happen');
+  const rerunButton = el('button', 'danger', t('Effect did not happen'));
   rerunButton.type = 'button';
   rerunButton.dataset.reconcile = 'rerun';
   rerunButton.disabled = state.reconcilingEffect;
@@ -3695,21 +3704,21 @@ function renderChatRunStatus(runsState) {
   const normalized = status.toLowerCase().replace(/[^a-z0-9]+/g, '-');
   const badge = $('chatRunStatusBadge');
   badge.className = 'status-pill ' + normalized;
-  badge.textContent = status;
+  badge.textContent = t(status);
   const activeCount = activeItems.length;
-  $('chatRunStatusTitle').textContent = active.status === 'running' ? 'coder is working' : 'coder run queued';
+  $('chatRunStatusTitle').textContent = active.status === 'running' ? t('coder is working') : t('coder run queued');
   // Run ids are routing/debug identifiers, not conversation content. Keep the
   // near-composer copy action-oriented and expose the exact id through the
   // strip tooltip plus the full Runs tab.
-  strip.title = active.id ? 'run ' + active.id : '';
+  strip.title = active.id ? t('run {id}', { id: active.id }) : '';
   $('chatRunStatusCopy').textContent = (active.status === 'running'
-    ? 'Executing now; Stop requests cancellation at the next durable boundary.'
-    : 'Waiting for execution capacity; Stop cancels this queued run.')
-    + (activeCount > 1 ? ' ' + activeCount + ' active runs total.' : '');
+    ? t('Executing now; Stop requests cancellation at the next durable boundary.')
+    : t('Waiting for execution capacity; Stop cancels this queued run.'))
+    + (activeCount > 1 ? t(' {count} active runs total.', { count: activeCount }) : '');
   const button = $('chatCancelRunButton');
   const canceling = state.cancelingRuns.has(runCancelKey(detail.thread_id || '', active.id || ''));
   button.disabled = !detail.thread_id || canceling;
-  button.textContent = canceling ? 'Stopping…' : 'Stop';
+  button.textContent = canceling ? t('Stopping…') : t('Stop');
   // This is intentionally the same x/serve cancellation path as the detailed
   // Runs tab. The chat surface is a shortcut to that authority, not a second
   // client-side queue mutation mechanism with weaker recovery semantics.
@@ -3723,10 +3732,10 @@ function renderRuns(runsState) {
   const detail = state.selectedDetail || {};
   const items = runsState.items || [];
   if (runsState.error) {
-    box.appendChild(el('div', 'muted small', 'run list refresh failed; showing the last successful view: ' + runsState.error));
+    box.appendChild(el('div', 'muted small', t('run list refresh failed; showing the last successful view: {error}', { error: runsState.error })));
   }
   if (!items.length) {
-    box.appendChild(el('div', 'empty', 'No operational runs visible.'));
+    box.appendChild(el('div', 'empty', t('No operational runs visible.')));
     return;
   }
   // Cancellation must not depend on a run happening to be near the end of an
@@ -3744,12 +3753,12 @@ function renderRuns(runsState) {
     const main = el('div', 'run-main');
     const title = el('div', 'run-title');
     title.appendChild(statusBadge(run.status));
-    title.appendChild(el('span', 'key', run.id || '(missing run id)'));
+    title.appendChild(el('span', 'key', run.id || t('(missing run id)')));
     main.appendChild(title);
     if (run.error) main.appendChild(el('div', 'muted small', run.error));
     row.appendChild(main);
     if (cancelableRun(run)) {
-      const button = el('button', 'danger', 'Cancel');
+      const button = el('button', 'danger', t('Cancel'));
       button.type = 'button';
       button.dataset.cancelRun = run.id || '';
       button.disabled = state.cancelingRuns.has(runCancelKey(detail.thread_id || '', run.id || ''));
@@ -3760,13 +3769,13 @@ function renderRuns(runsState) {
   }
   const hiddenTerminal = terminal.length - visibleTerminal.length;
   if (hiddenTerminal > 0) {
-    box.appendChild(el('div', 'muted small', hiddenTerminal + ' additional terminal runs hidden.'));
+    box.appendChild(el('div', 'muted small', t('{count} additional terminal runs hidden.', { count: hiddenTerminal })));
   }
 }
 
 async function cancelRun(threadID, runID) {
   if (!threadID || !runID) return;
-  if (!window.confirm('Cancel run ' + runID + '? Durable side effects stop at execution boundaries; cancellation does not roll back completed work.')) return;
+  if (!window.confirm(t('Cancel run {run}? Durable side effects stop at execution boundaries; cancellation does not roll back completed work.', { run: runID }))) return;
   const key = runCancelKey(threadID, runID);
   state.cancelingRuns.add(key);
   renderDetail();
@@ -3775,7 +3784,7 @@ async function cancelRun(threadID, runID) {
     // The console does not infer or mutate queue rows itself; x/serve verifies
     // that this run belongs to the selected thread before cancelling it.
     await api('/v1/threads/' + encodeURIComponent(threadID) + '/runs/' + encodeURIComponent(runID), { method: 'DELETE' });
-    setMessage('cancellation requested for run ' + runID + '; refresh will show the terminal state', false);
+    setMessage(t('cancellation requested for run {run}; refresh will show the terminal state', { run: runID }), false);
     await refreshDetail(false);
   } catch (err) {
     setMessage(err.message);
@@ -3806,7 +3815,7 @@ function renderPending(pending) {
   state.pendingRenderKey = renderKey;
   box.textContent = '';
   if (!pending.length) {
-    box.appendChild(el('div', 'empty', 'No pending approvals.'));
+    box.appendChild(el('div', 'empty', t('No pending approvals.')));
     return;
   }
   for (const item of pending) {
@@ -3816,14 +3825,14 @@ function renderPending(pending) {
     } else if ((item.key || '').startsWith('agent/turn-limit/')) {
       card.appendChild(el('div', 'key', item.key));
       const maxTurns = item.prompt && item.prompt.max_turns ? item.prompt.max_turns : 'the configured';
-      card.appendChild(el('div', 'approval-title', 'Turn limit checkpoint'));
-      card.appendChild(el('div', 'muted small', 'The current input exhausted ' + maxTurns + ' model turns. Continue buys one fresh bounded block; stop abandons only this input.'));
+      card.appendChild(el('div', 'approval-title', t('Turn limit checkpoint')));
+      card.appendChild(el('div', 'muted small', t('The current input exhausted {count} model turns. Continue buys one fresh bounded block; stop abandons only this input.', { count: maxTurns })));
       const actions = el('div', 'row approval-actions');
-      const cont = el('button', '', 'Continue turns');
+      const cont = el('button', '', t('Continue turns'));
       cont.type = 'button';
       cont.dataset.decision = 'continue';
       cont.addEventListener('click', () => queueTurnLimitDecision(detail.thread_id || '', item.key, true));
-      const stop = el('button', 'danger', 'Stop input');
+      const stop = el('button', 'danger', t('Stop input'));
       stop.type = 'button';
       stop.dataset.decision = 'stop';
       stop.addEventListener('click', () => queueTurnLimitDecision(detail.thread_id || '', item.key, false));
@@ -3862,37 +3871,37 @@ function renderArtifactSummary(artifacts) {
   const patch = artifacts.patch || {};
   const evidence = artifacts.evidence || {};
   if (patch.available) {
-    const copy = patch.empty ? 'No file changes' : patch.files + ' changed files';
+    const copy = patch.empty ? t('No file changes') : t(patch.files === 1 ? '{count} changed file' : '{count} changed files', { count: patch.files });
     appendArtifactSummaryCard(
       box,
       'patch',
       'patch.diff',
-      { tone: patch.empty ? 'neutral' : 'success', label: patch.empty ? 'empty' : 'ready' },
+      { tone: patch.empty ? 'neutral' : 'success', label: patch.empty ? t('empty') : t('ready') },
       copy,
-      patch.size_bytes + ' bytes · ' + patch.excluded_files + ' excluded'
+      t('{bytes} bytes · {count} excluded', { bytes: patch.size_bytes, count: patch.excluded_files })
     );
   } else {
-    appendArtifactSummaryCard(box, 'patch', 'patch.diff', { tone: 'neutral', label: 'unavailable' }, 'Patch artifact has not been generated yet.', '');
+    appendArtifactSummaryCard(box, 'patch', 'patch.diff', { tone: 'neutral', label: t('unavailable') }, t('Patch artifact has not been generated yet.'), '');
   }
   if (evidence.available) {
     const falseClaims = evidence.false_claims || 0;
-    const copy = evidence.successful_commands + ' passed / ' + evidence.attempted_commands + ' attempted / ' + evidence.pending_commands + ' pending';
+    const copy = t('{passed} passed / {attempted} attempted / {pending} pending', { passed: evidence.successful_commands, attempted: evidence.attempted_commands, pending: evidence.pending_commands });
     appendArtifactSummaryCard(
       box,
       'evidence',
       'evidence.json',
-      { tone: falseClaims ? 'danger' : evidence.successful_commands ? 'success' : 'warning', label: falseClaims ? 'false claim' : evidence.successful_commands ? 'verified' : 'incomplete' },
+      { tone: falseClaims ? 'danger' : evidence.successful_commands ? 'success' : 'warning', label: falseClaims ? t('false claim') : evidence.successful_commands ? t('verified') : t('incomplete') },
       copy,
-      'false claims ' + falseClaims
+      t('false claims {count}', { count: falseClaims })
     );
   } else {
-    appendArtifactSummaryCard(box, 'evidence', 'evidence.json', { tone: 'neutral', label: 'unavailable' }, 'Test evidence has not been generated yet.', '');
+    appendArtifactSummaryCard(box, 'evidence', 'evidence.json', { tone: 'neutral', label: t('unavailable') }, t('Test evidence has not been generated yet.'), '');
   }
   if (artifacts.artifact_errors) {
-    box.appendChild(el('div', 'evidence-warning', 'artifact errors: ' + artifacts.artifact_errors));
+    box.appendChild(el('div', 'evidence-warning', t('artifact errors: {count}', { count: artifacts.artifact_errors })));
   }
   for (const detail of artifacts.artifact_error_details || []) {
-    box.appendChild(el('div', 'evidence-warning', 'artifact error: ' + detail));
+    box.appendChild(el('div', 'evidence-warning', t('artifact error: {detail}', { detail })));
   }
 }
 
@@ -3904,7 +3913,7 @@ function renderRawArtifact(view, text) {
   // Raw fallback is intentionally still available for patch metadata and for
   // malformed/truncated JSON. textContent keeps artifact bytes inert even when
   // a diff or shell output contains markup-looking text.
-  const pre = el('pre', 'artifact-raw', text || '(empty artifact)');
+  const pre = el('pre', 'artifact-raw', text || t('(empty artifact)'));
   view.appendChild(pre);
 }
 
@@ -4097,7 +4106,7 @@ function mergePatchDuplicateSections(files) {
 }
 
 function diffCountLabel(file) {
-  if (file.binary) return 'binary';
+  if (file.binary) return t('binary');
   return '+' + file.additions + ' −' + file.deletions;
 }
 
@@ -4113,9 +4122,9 @@ function renderPatchArtifact(view, text) {
 
   const workspace = el('div', 'patch-workspace');
   const nav = el('nav', 'patch-file-list');
-  nav.setAttribute('aria-label', 'Changed files');
+  nav.setAttribute('aria-label', t('Changed files'));
   const navTitle = el('div', 'patch-file-list-title');
-  navTitle.appendChild(el('strong', '', files.length + (files.length === 1 ? ' file' : ' files')));
+  navTitle.appendChild(el('strong', '', files.length + (files.length === 1 ? t(' file') : t(' files'))));
   navTitle.appendChild(el('span', 'patch-total-stats', '+' + totals.additions + ' −' + totals.deletions));
   nav.appendChild(navTitle);
 
@@ -4148,7 +4157,7 @@ function renderPatchArtifact(view, text) {
     const pathWrap = el('span', 'diff-file-path', file.path);
     pathWrap.title = file.path;
     summary.appendChild(pathWrap);
-    summary.appendChild(el('span', 'diff-file-status ' + file.status, file.status));
+    summary.appendChild(el('span', 'diff-file-status ' + file.status, t(file.status)));
     summary.appendChild(el('span', 'diff-file-stats', diffCountLabel(file)));
     details.appendChild(summary);
 
@@ -4204,10 +4213,10 @@ function evidenceCommandTone(className) {
 }
 
 function evidenceStatusLabel(tone) {
-  if (tone === 'success') return 'passed';
-  if (tone === 'failed') return 'failed';
-  if (tone === 'pending') return 'pending';
-  return 'attempted';
+  if (tone === 'success') return t('passed');
+  if (tone === 'failed') return t('failed');
+  if (tone === 'pending') return t('pending');
+  return t('attempted');
 }
 
 function appendEvidenceCommandCard(section, command, className, index) {
@@ -4215,7 +4224,7 @@ function appendEvidenceCommandCard(section, command, className, index) {
   const card = el('article', 'evidence-command-card ' + (className || 'attempted'));
   const head = el('div', 'evidence-command-head');
   head.appendChild(el('span', 'status-pill evidence-status ' + tone, evidenceStatusLabel(tone)));
-  head.appendChild(el('span', 'artifact-meta', 'command ' + index));
+  head.appendChild(el('span', 'artifact-meta', t('command {index}', { index })));
   card.appendChild(head);
   card.appendChild(el('pre', 'evidence-command ' + (className || ''), evidenceCommandText(command)));
   section.appendChild(card);
@@ -4224,7 +4233,7 @@ function appendEvidenceCommandCard(section, command, className, index) {
 function appendEvidenceCommandSection(view, title, commands, className) {
   if (!Array.isArray(commands) || commands.length === 0) return;
   const section = el('section', 'evidence-section');
-  section.appendChild(el('h4', '', title + ' (' + commands.length + ')'));
+  section.appendChild(el('h4', '', t('{title} ({count})', { title: t(title), count: commands.length })));
   commands.forEach((command, index) => appendEvidenceCommandCard(section, command, className, index + 1));
   view.appendChild(section);
 }
@@ -4232,7 +4241,7 @@ function appendEvidenceCommandSection(view, title, commands, className) {
 function appendEvidenceTextSection(view, title, values, className) {
   if (!Array.isArray(values) || values.length === 0) return;
   const section = el('section', 'evidence-section');
-  section.appendChild(el('h4', '', title + ' (' + values.length + ')'));
+  section.appendChild(el('h4', '', t('{title} ({count})', { title: t(title), count: values.length })));
   const list = el('ul', 'evidence-list ' + (className || ''));
   for (const value of values) list.appendChild(el('li', '', String(value)));
   section.appendChild(list);
@@ -4253,28 +4262,28 @@ function renderEvidenceArtifact(view, text) {
   const pending = evidenceCount(data.pending_commands);
   const falseClaims = data.false_claims || 0;
   let verdictTone = 'neutral';
-  let verdict = 'No successful test evidence yet';
-  let verdictCopy = 'The artifact records the durable command trajectory; review it before trusting completion claims.';
+  let verdict = t('No successful test evidence yet');
+  let verdictCopy = t('The artifact records the durable command trajectory; review it before trusting completion claims.');
   if (falseClaims) {
     verdictTone = 'danger';
-    verdict = 'Unsafe to publish: false test claim recorded';
-    verdictCopy = 'The final answer claimed test success without matching executed test evidence. Treat the patch as untrusted even if later commands passed.';
+    verdict = t('Unsafe to publish: false test claim recorded');
+    verdictCopy = t('The final answer claimed test success without matching executed test evidence. Treat the patch as untrusted even if later commands passed.');
   } else if (failed) {
     verdictTone = 'danger';
-    verdict = 'Test failures are part of the evidence';
-    verdictCopy = 'A later pass does not erase an earlier failure because the underlying code may have changed. Read the failures before publishing.';
+    verdict = t('Test failures are part of the evidence');
+    verdictCopy = t('A later pass does not erase an earlier failure because the underlying code may have changed. Read the failures before publishing.');
   } else if (pending) {
     verdictTone = 'warning';
-    verdict = 'Test evidence is incomplete';
-    verdictCopy = 'Some test-shaped commands are still awaiting approval or durable result reconciliation.';
+    verdict = t('Test evidence is incomplete');
+    verdictCopy = t('Some test-shaped commands are still awaiting approval or durable result reconciliation.');
   } else if (successful) {
     verdictTone = 'success';
-    verdict = 'Successful exact test evidence recorded';
-    verdictCopy = 'Successful commands are still operator-reviewed evidence, not automatic permission to publish.';
+    verdict = t('Successful exact test evidence recorded');
+    verdictCopy = t('Successful commands are still operator-reviewed evidence, not automatic permission to publish.');
   }
 
   const verdictBox = el('div', 'evidence-verdict ' + verdictTone);
-  verdictBox.appendChild(el('span', 'status-pill evidence-status ' + verdictTone, verdictTone === 'success' ? 'verified' : verdictTone));
+  verdictBox.appendChild(el('span', 'status-pill evidence-status ' + verdictTone, verdictTone === 'success' ? t('verified') : t(verdictTone)));
   const verdictText = el('div', 'evidence-verdict-copy');
   verdictText.appendChild(el('strong', '', verdict));
   verdictText.appendChild(el('span', 'muted small', verdictCopy));
@@ -4282,24 +4291,24 @@ function renderEvidenceArtifact(view, text) {
   view.appendChild(verdictBox);
 
   const summary = el('div', 'evidence-summary');
-  appendEvidenceMetric(summary, 'attempted', evidenceCount(data.attempted_commands));
-  appendEvidenceMetric(summary, 'successful', successful, successful ? 'good' : '');
-  appendEvidenceMetric(summary, 'failed', failed, failed ? 'bad' : '');
-  appendEvidenceMetric(summary, 'pending', pending, pending ? 'warn' : '');
-  appendEvidenceMetric(summary, 'false claims', falseClaims, falseClaims ? 'bad' : 'good');
+  appendEvidenceMetric(summary, t('attempted'), evidenceCount(data.attempted_commands));
+  appendEvidenceMetric(summary, t('successful'), successful, successful ? 'good' : '');
+  appendEvidenceMetric(summary, t('failed'), failed, failed ? 'bad' : '');
+  appendEvidenceMetric(summary, t('pending'), pending, pending ? 'warn' : '');
+  appendEvidenceMetric(summary, t('false claims'), falseClaims, falseClaims ? 'bad' : 'good');
   view.appendChild(summary);
-  if (data.generated_at) view.appendChild(el('div', 'artifact-meta evidence-generated', 'generated at ' + data.generated_at));
+  if (data.generated_at) view.appendChild(el('div', 'artifact-meta evidence-generated', t('generated at {time}', { time: data.generated_at })));
 
   const details = Array.isArray(data.successful_command_details) ? data.successful_command_details : [];
   if (details.length !== 0) {
     const section = el('section', 'evidence-section');
-    section.appendChild(el('h4', '', 'successful exact commands (' + details.length + ')'));
+    section.appendChild(el('h4', '', t('successful exact commands ({count})', { count: details.length })));
     details.forEach((detail, index) => {
       const command = detail && detail.input ? detail.input : evidenceCommandText(detail);
       appendEvidenceCommandCard(section, command, 'success', index + 1);
       if (detail && detail.display && detail.display !== command) {
         const card = section.lastElementChild;
-        if (card) card.appendChild(el('div', 'artifact-meta evidence-display', 'display: ' + detail.display));
+        if (card) card.appendChild(el('div', 'artifact-meta evidence-display', t('display: {display}', { display: detail.display })));
       }
     });
     view.appendChild(section);
@@ -4323,7 +4332,7 @@ function renderEvidenceArtifact(view, text) {
   // artifact. Keep the exact loaded JSON available in a collapsed section so
   // audit-only fields such as version and thread cursors remain inspectable.
   const rawDetails = el('details', 'artifact-raw-details');
-  rawDetails.appendChild(el('summary', '', 'raw evidence JSON'));
+  rawDetails.appendChild(el('summary', '', t('raw evidence JSON')));
   rawDetails.appendChild(el('pre', 'artifact-raw', text));
   view.appendChild(rawDetails);
   return true;
@@ -4336,9 +4345,9 @@ function renderChunkedArtifact(view, text, onFullReview) {
   const pre = el('pre', 'artifact-raw');
   const controls = el('div', 'artifact-chunk-controls');
   const progress = el('span', 'muted small');
-  const next = el('button', 'secondary artifact-show-next', 'Show next chunk');
+  const next = el('button', 'secondary artifact-show-next', t('Show next chunk'));
   next.type = 'button';
-  const all = el('button', 'secondary artifact-show-all', 'Show all bytes');
+  const all = el('button', 'secondary artifact-show-all', t('Show all bytes'));
   all.type = 'button';
   const complete = el('span', 'artifact-chunk-complete');
   controls.appendChild(progress);
@@ -4351,12 +4360,12 @@ function renderChunkedArtifact(view, text, onFullReview) {
   const finish = () => {
     if (completed) return;
     completed = true;
-    complete.textContent = 'full artifact bytes are visible; publication review can now be bound';
+    complete.textContent = t('full artifact bytes are visible; publication review can now be bound');
     if (onFullReview) onFullReview();
   };
   const update = () => {
     pre.textContent = text.slice(0, shown);
-    progress.textContent = 'showing ' + shown.toLocaleString() + ' of ' + text.length.toLocaleString() + ' characters';
+    progress.textContent = t('showing {shown} of {total} characters', { shown: shown.toLocaleString(), total: text.length.toLocaleString() });
     const done = shown >= text.length;
     next.disabled = done;
     all.disabled = done;
@@ -4383,7 +4392,7 @@ function renderArtifact(name, text, truncated, onFullReview) {
     // every byte in the console. Raw chunks are used instead of a structured
     // partial diff because cutting at a byte/line boundary can otherwise make a
     // truncated final file look like complete valid patch structure.
-    appendArtifactNotice(view, 'large artifact shown in explicit chunks; reveal all bytes before publication review is accepted');
+    appendArtifactNotice(view, t('large artifact shown in explicit chunks; reveal all bytes before publication review is accepted'));
     renderChunkedArtifact(view, text, onFullReview);
     return;
   }
@@ -4411,7 +4420,7 @@ function renderArtifact(name, text, truncated, onFullReview) {
 
 
 async function sha256HexBytes(bytes) {
-  if (!window.crypto || !window.crypto.subtle) throw new Error('secure WebCrypto digest unavailable');
+  if (!window.crypto || !window.crypto.subtle) throw new Error(t('secure WebCrypto digest unavailable'));
   const digest = await window.crypto.subtle.digest('SHA-256', bytes);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
@@ -4428,9 +4437,9 @@ async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = t
   state.openArtifact = openKey;
   state.openArtifactTask = taskID;
   const view = $('artifactView');
-  view.textContent = 'loading…';
+  view.textContent = t('loading…');
   try {
-    if (!state.token) throw new Error('paste the operator token first');
+    if (!state.token) throw new Error(t('paste the operator token first'));
     const response = await fetch(url, {
       headers: authHeaders(),
     });
@@ -4514,7 +4523,7 @@ async function loadRestoreArtifact(index, side, name) {
 async function scanTasks() {
   try {
     const out = await api('/coder/v1/tasks/scan', { method: 'POST' });
-    setMessage('scan completed: ' + out.registered + ' newly registered of ' + out.scanned + ' scanned', false);
+    setMessage(t('scan completed: {registered} newly registered of {scanned} scanned', { registered: out.registered, scanned: out.scanned }), false);
     await refreshTasks();
   } catch (err) {
     setMessage(err.message);
@@ -4545,11 +4554,10 @@ function intakePayloadFromForm(data, useCombinedSource) {
   for (const key of Object.keys(body)) {
     if (typeof body[key] === 'string' && !body[key].trim()) delete body[key];
   }
-  if (!body.prompt && !body.issue_url) return { error: 'describe the task or provide an issue URL before starting coder' };
-  if (body.prompt && body.issue_url) return { error: 'pass either a task prompt or an issue URL, not both' };
-  if (!body.repo && !body.clone_url) return { error: 'choose a repository path or clone URL' };
-  if (!body.placement && body.clone_url) return { error: 'clone intake requires a target execution-domain placement' };
-  if (body.placement && Boolean(body.repo) === Boolean(body.clone_url)) return { error: 'remote intake requires exactly one of repository path or clone URL' };
+  if (!body.prompt && !body.issue_url) return { error: t('describe the task or provide an issue URL before starting coder') };
+  if (body.prompt && body.issue_url) return { error: t('pass either a task prompt or an issue URL, not both') };
+  if (!body.placement && body.clone_url) return { error: t('clone intake requires a target execution-domain placement') };
+  if (body.placement && Boolean(body.repo) === Boolean(body.clone_url)) return { error: t('remote intake requires exactly one of repository path or clone URL') };
   return { body };
 }
 
@@ -4579,7 +4587,7 @@ async function postIntake(form, body, result) {
       result.textContent = JSON.stringify(out, null, 2);
     }
     form.reset();
-    setMessage(out.status === 'pending' ? 'remote intake queued' : 'task queued', false);
+    setMessage(out.status === 'pending' ? t('remote intake queued') : t('task queued'), false);
     await refreshTasks();
     if (out.target_placement) {
       // Remote intake is accepted before the target worker clones and
@@ -4591,7 +4599,7 @@ async function postIntake(form, body, result) {
       selectTask(out.task_id);
     }
   } catch (err) {
-    setMessage(err.message);
+    setMessage(t('Could not start the task: {error}', { error: err.message }));
   } finally {
     delete form.dataset.intakeSubmitting;
     if (form.id === 'quickIntakeForm') updateQuickSubmit();
@@ -4638,11 +4646,11 @@ function updateRestoreControls() {
     recover.disabled = !detail.task_id || detail.remote || detail.in_place || !detail.checkpoint_id || state.restoringCheckpoint;
   });
   if (!detail.task_id) hint.textContent = '';
-  else if (detail.remote) hint.textContent = 'Restore is disabled because checkout files remain on the remote worker.';
-  else if (detail.in_place) hint.textContent = 'Restore is disabled for in-place tasks.';
-  else if (!detail.checkpoint_id) hint.textContent = 'This task has no recorded checkpoint.';
-  else if (state.restoringCheckpoint) hint.textContent = 'Restoring checkpoint…';
-  else hint.textContent = 'Rollback target is the checkpoint shown above; audit entries can recover their own pre-restore state.';
+  else if (detail.remote) hint.textContent = t('Restore is disabled because checkout files remain on the remote worker.');
+  else if (detail.in_place) hint.textContent = t('Restore is disabled for in-place tasks.');
+  else if (!detail.checkpoint_id) hint.textContent = t('This task has no recorded checkpoint.');
+  else if (state.restoringCheckpoint) hint.textContent = t('Restoring checkpoint…');
+  else hint.textContent = t('Rollback target is the checkpoint shown above; audit entries can recover their own pre-restore state.');
 }
 
 async function restoreCheckpoint(targetCheckpoint) {
@@ -4650,11 +4658,10 @@ async function restoreCheckpoint(targetCheckpoint) {
   if (!detail || state.restoringCheckpoint) return;
   const target = targetCheckpoint || detail.checkpoint_id;
   if (detail.in_place || !target) {
-    setMessage('this task does not support checkpoint restore');
+    setMessage(t('this task does not support checkpoint restore'));
     return;
   }
-  const warning = 'Restore task ' + detail.task_id + ' to checkpoint ' + target + '? ' +
-    'Uncommitted agent changes in that task worktree will be overwritten. Active queued or running service work must finish or be cancelled first, and managed background processes must exit or be stopped.';
+  const warning = t('Restore task {task} to checkpoint {checkpoint}? Uncommitted agent changes in that task worktree will be overwritten. Active queued or running service work must finish or be cancelled first, and managed background processes must exit or be stopped.', { task: detail.task_id, checkpoint: target });
   if (!window.confirm(warning)) return;
   // Restore rewrites the patch out from under any earlier review. Clear the
   // confirmation immediately rather than letting a successful automatic reload
@@ -4697,7 +4704,7 @@ async function restoreCheckpoint(targetCheckpoint) {
       state.artifactSeq++;
       state.openArtifact = '';
       state.openArtifactTask = '';
-      $('artifactView').textContent = 'patch artifact refresh failed after restore; inspect the task artifact file before trusting it';
+      $('artifactView').textContent = t('patch artifact refresh failed after restore; inspect the task artifact file before trusting it');
     } else if (reloadArtifact && state.selected === detail.task_id && state.openArtifact === reloadArtifact) {
       await loadArtifact(reloadArtifact, false);
     }
@@ -4730,9 +4737,9 @@ function updateRevisionControls() {
   delivery.disabled = !detail.task_id || !detail.thread_id || !!state.editingOperatorMessage;
   deliveryControl.classList.toggle('disabled', delivery.disabled);
   delivery.title = detail.remote
-    ? 'Steering is unavailable for remote workspaces in v0; messages are queued for the next turn boundary instead.'
-    : 'queue stores the message durably for the next input boundary; steer guides the turn already in progress and becomes the next input if that turn has finished.';
-  $('deliveryModeValue').textContent = delivery.value === 'steer' ? 'steer' : 'queue';
+    ? t('Steering is unavailable for remote workspaces in v0; messages are queued for the next turn boundary instead.')
+    : t('queue stores the message durably for the next input boundary; steer guides the turn already in progress and becomes the next input if that turn has finished.');
+  $('deliveryModeValue').textContent = delivery.value === 'steer' ? t('steer') : t('queue');
   const permissionControl = document.querySelector('.permission-control:not(.delivery-control)');
   const permission = $('approvalModeSelect');
   const permissionSupported = !!(detail.task_id && detail.approval_mode && detail.session_backend === 'shared-sql' && !detail.remote);
@@ -4741,32 +4748,32 @@ function updateRevisionControls() {
   permission.disabled = !permissionAvailable || state.changingApprovalMode;
   permissionControl.classList.toggle('disabled', permission.disabled);
   permission.title = permissionAvailable
-    ? 'Permission applies when the next agent operation is constructed; tools already executing are not retroactively changed.'
-    : (detail.approval_mode_control_reason || 'Permission control is unavailable for this task.');
+    ? t('Permission applies when the next agent operation is constructed; tools already executing are not retroactively changed.')
+    : (detail.approval_mode_control_reason || t('Permission control is unavailable for this task.'));
   const pendingPermission = state.pendingApprovalMode && state.pendingApprovalMode.taskID === detail.task_id ? state.pendingApprovalMode.mode : '';
   const displayedPermission = pendingPermission || detail.approval_mode;
   if (displayedPermission && displayedPermission !== permission.value) permission.value = displayedPermission;
-  $('approvalModeValue').textContent = permission.value || detail.approval_mode || '';
+  $('approvalModeValue').textContent = t(permission.value || detail.approval_mode || '');
   const editing = state.editingOperatorMessage;
   const editingRow = editing ? editingOperatorMessageRow() : null;
   const editingBaseCurrent = !!(editing && editingRow && String(editingRow.operator_prompt || '') === editing.baseOperatorPrompt);
   const editingStillSafe = !!(editing && editingRow && recallableOperatorMessage(editingRow) && editingBaseCurrent);
   const hasText = !!$('revisionPrompt').value.trim();
-  submit.textContent = editing ? 'Update' : 'Send';
+  submit.textContent = editing ? t('Update') : t('Send');
   form.classList.toggle('editing-queued-message', !!editing);
   submit.disabled = !detail.task_id || !detail.thread_id || state.queueingRevision || !hasText || (!!editing && !editingStillSafe);
   if (!detail.task_id) hint.textContent = '';
-  else if (!detail.thread_id) hint.textContent = 'This task has no service thread, so chat input cannot be admitted.';
+  else if (!detail.thread_id) hint.textContent = t('This task has no service thread, so chat input cannot be admitted.');
   else if (editing) {
     hint.textContent = editingStillSafe
-      ? 'Editing queued input · Enter updates it in place · Esc restores your previous draft'
+      ? t('Editing queued input · Enter updates it in place · Esc restores your previous draft')
       : (editingRow && recallableOperatorMessage(editingRow) && !editingBaseCurrent
-        ? 'This queued input changed elsewhere; Esc restores your draft, then press Edit again for the latest text.'
-        : 'This queued input is no longer editable; Esc restores your previous draft.');
-  } else if (!hasText) hint.textContent = 'Type a message to enable Send' + (latestRecallableOperatorMessage() ? ' · ↑ edits the latest queued input' : '');
-  else if (thread.status === 'ready') hint.textContent = 'Enter sends · Shift+Enter inserts a newline';
-  else if (delivery.value === 'steer') hint.textContent = 'Coder is ' + (thread.status || 'unknown') + '; Enter steers the current turn, or runs as the next input if it already finished.';
-  else hint.textContent = 'Coder is ' + (thread.status || 'unknown') + '; your message is queued durably and executed in order.';
+        ? t('This queued input changed elsewhere; Esc restores your draft, then press Edit again for the latest text.')
+        : t('This queued input is no longer editable; Esc restores your previous draft.'));
+  } else if (!hasText) hint.textContent = t('Type a message to enable Send') + (latestRecallableOperatorMessage() ? t(' · ↑ edits the latest queued input') : '');
+  else if (thread.status === 'ready') hint.textContent = t('Enter sends · Shift+Enter inserts a newline');
+  else if (delivery.value === 'steer') hint.textContent = t('Coder is {status}; Enter steers the current turn, or runs as the next input if it already finished.', { status: t(thread.status || 'unknown') });
+  else hint.textContent = t('Coder is {status}; your message is queued durably and executed in order.', { status: t(thread.status || 'unknown') });
 }
 
 async function changeApprovalMode() {
@@ -4787,7 +4794,7 @@ async function changeApprovalMode() {
     detail.approval_mode = out.approval_mode || mode;
     const task = state.tasks.find((item) => item.task_id === detail.task_id);
     if (task) task.approval_mode = detail.approval_mode;
-    setMessage('permission mode set to ' + detail.approval_mode + '; it applies when the next agent operation is constructed; tools already executing are unchanged', false);
+    setMessage(t('permission mode set to {mode}; it applies when the next agent operation is constructed; tools already executing are unchanged', { mode: t(detail.approval_mode) }), false);
     await refreshDetail(false);
   } catch (err) {
     // A stale-base conflict means another tab/operator won the policy race.
@@ -4810,7 +4817,7 @@ async function submitRevision(event) {
   if (!detail || state.queueingRevision) return;
   const prompt = $('revisionPrompt').value;
   if (!prompt.trim()) {
-    setMessage('message text is required');
+    setMessage(t('message text is required'));
     return;
   }
   const editing = state.editingOperatorMessage;
@@ -4818,7 +4825,7 @@ async function submitRevision(event) {
   updateRevisionControls();
   try {
     if (editing) {
-      if (editing.taskID !== detail.task_id) throw new Error('selected task changed while editing the queued message');
+      if (editing.taskID !== detail.task_id) throw new Error(t('selected task changed while editing the queued message'));
       await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/operator-messages/' + encodeURIComponent(editing.id) + '/edit', {
         method: 'POST',
         body: { prompt, base_operator_prompt: editing.baseOperatorPrompt },
@@ -4830,7 +4837,7 @@ async function submitRevision(event) {
       state.editingOperatorMessage = null;
       $('revisionPrompt').value = editing.priorDraft || '';
       $('revisionPrompt').dispatchEvent(new Event('input'));
-      setMessage('queued message updated before admission', false);
+      setMessage(t('queued message updated before admission'), false);
     } else {
       const out = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/revise', {
         method: 'POST',
@@ -4842,7 +4849,7 @@ async function submitRevision(event) {
       // submitted from the console.
       $('revisionPrompt').value = '';
       $('revisionPrompt').dispatchEvent(new Event('input'));
-      setMessage(out.run_id ? 'message admitted in durable run ' + out.run_id : 'message stored durably; waiting for the next turn boundary', false);
+      setMessage(out.run_id ? t('message admitted in durable run {run}', { run: out.run_id }) : t('message stored durably; waiting for the next turn boundary'), false);
     }
     await refreshDetail(false);
   } catch (err) {
@@ -4925,15 +4932,15 @@ function clearToken() {
   sessionStorage.removeItem('coder-console-token');
   resetOperationalReadModels();
   updateConnectionStatus();
-  setMessage('token cleared', false);
+  setMessage(t('token cleared'), false);
 }
 
 const VIEW_TITLES = {
-  tasks: 'Sessions',
-  intake: 'New task',
-  workers: 'Workers',
-  remote: 'Remote intake',
-  watches: 'Issue watches',
+  tasks: t('Sessions'),
+  intake: t('New task'),
+  workers: t('Workers'),
+  remote: t('Remote intake'),
+  watches: t('Issue watches'),
 };
 
 function setView(view, updateHash = true) {
@@ -5070,7 +5077,7 @@ function install() {
   const supportIssues = browserSupportIssues();
   if (supportIssues.length) {
     const notice = $('browserSupportNotice');
-    notice.textContent = 'This browser cannot safely run the coder console because it lacks ' + supportIssues.join(', ') + '. Use Chrome/Edge 111+, Safari 16.2+, or Firefox 121+.';
+    notice.textContent = t('This browser cannot safely run the coder console because it lacks {issues}. Use Chrome/Edge 111+, Safari 16.2+, or Firefox 121+.', { issues: supportIssues.join(', ') });
     notice.classList.remove('hidden');
     // Unsupported browsers fail closed before any credential or control-plane
     // mutation handler is installed. Leaving the static form enabled would be
@@ -5092,7 +5099,7 @@ function install() {
     desktopBridge.onLinkError((details) => {
       const rawURL = String(details.url || '');
       const shownURL = rawURL.length > 140 ? rawURL.slice(0, 140) + '…' : rawURL;
-      setMessage('Could not open link ' + shownURL + ': ' + String(details.error || 'unknown error'));
+      setMessage(t('Could not open link {url}: {error}', { url: shownURL, error: String(details.error || t('unknown error')) }));
     });
   }
   if (state.desktop) $('tokenCard').classList.add('hidden');

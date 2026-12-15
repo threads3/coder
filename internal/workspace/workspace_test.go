@@ -502,3 +502,31 @@ func TestPrepareBranchFailureCleansUnpublishedWorktree(t *testing.T) {
 		t.Fatalf("failed branch left registered worktree:\n%s", worktrees)
 	}
 }
+
+func TestInitializeEmptyRepository(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty-source")
+	if err := InitializeEmptyRepository(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	if !IsGitWorktree(t.Context(), path) {
+		t.Fatalf("%q is not a non-bare Git worktree", path)
+	}
+	head, err := RepositoryHead(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(head) != 40 {
+		t.Fatalf("empty repository head %q", head)
+	}
+	state := t.TempDir()
+	item, err := Prepare(t.Context(), path, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Base != head || item.Repository != path || item.Path == path {
+		t.Fatalf("prepared empty workspace %+v head %q", item, head)
+	}
+	if err := InitializeEmptyRepository(t.Context(), path); err == nil {
+		t.Fatal("initializing over an existing repository unexpectedly succeeded")
+	}
+}
