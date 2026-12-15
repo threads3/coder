@@ -34,6 +34,7 @@
     'required remote worker placement': '必填的远程执行器位置',
     'Operator bearer token': '操作者 Bearer token',
     'Connect': '连接',
+    'Unsent text will be discarded when the language switches. Switch language?': '切换语言会丢弃尚未发送的文本。仍要切换吗？',
     'Sessions workspace': '会话工作区',
     'Recent conversations and running work.': '最近的会话和正在运行的工作。',
     'Filter  /': '筛选  /',
@@ -630,6 +631,14 @@
     button.setAttribute('aria-label', 'Switch language / 切换语言: ' + label);
     button.setAttribute('title', 'Switch language / 切换语言: ' + label);
     button.addEventListener('click', () => {
+      // Reload is deliberately simple and evidence-safe, but it also drops
+      // in-memory composer/approval/reconcile text. Textareas are the console's
+      // operator-authored freeform inputs; placeholders and artifact bytes are
+      // not values, so a non-empty textarea is a concrete unsent-draft signal.
+      // Token/filter/path inputs are either already persisted or inexpensive
+      // navigation state and do not justify blocking language switching.
+      const hasUnsentText = [...document.querySelectorAll('textarea')].some((area) => !area.disabled && area.value.trim());
+      if (hasUnsentText && !window.confirm(t('Unsent text will be discarded when the language switches. Switch language?'))) return;
       try { localStorage.setItem(storageKey, target); } catch (_) {}
       location.reload();
     });

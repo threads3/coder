@@ -547,7 +547,36 @@ async function main() {
     await runAccessibilityScan(cdp, 'Chinese chat-first home');
     const chineseShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-home-zh.png'), Buffer.from(chineseShot.data, 'base64'));
-    await cdp.evaluate(`document.querySelector('#languageToggle').click()`);
+
+    // Language switching intentionally reloads static product chrome, but an
+    // operator may already have typed a task or approval response. The reload
+    // must require an explicit confirmation in that state instead of silently
+    // discarding the only in-memory copy of the draft.
+    await cdp.evaluate(`(() => {
+      const quick = document.querySelector('#quickPrompt');
+      quick.value = 'draft that must not be discarded silently';
+      quick.dispatchEvent(new Event('input', { bubbles: true }));
+      window.__languageConfirmMessages = [];
+      window.confirm = (message) => {
+        window.__languageConfirmMessages.push(message);
+        return false;
+      };
+      document.querySelector('#languageToggle').click();
+    })()`);
+    await cdp.evaluate(`new Promise((resolve) => setTimeout(resolve, 200))`);
+    const guardedSwitch = await cdp.evaluate(`({
+      lang: document.documentElement.lang,
+      draft: document.querySelector('#quickPrompt').value,
+      messages: window.__languageConfirmMessages,
+    })`);
+    assert.equal(guardedSwitch.lang, 'zh-CN', 'cancelling the draft warning must not reload');
+    assert.equal(guardedSwitch.draft, 'draft that must not be discarded silently');
+    assert.equal(guardedSwitch.messages.length, 1);
+    assert.ok(guardedSwitch.messages[0].includes('尚未发送'), 'draft warning is localized in the active Chinese UI');
+    await cdp.evaluate(`(() => {
+      window.confirm = () => true;
+      document.querySelector('#languageToggle').click();
+    })()`);
     await waitFor(async () => await cdp.evaluate('document.readyState') === 'complete' && await cdp.evaluate(`document.documentElement.lang === 'en'`), 'English console reload');
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#connectionStatus').textContent === 'Connected'`), 'English operator connection');
     assert.equal(await cdp.evaluate(`localStorage.getItem('coder-console-language')`), 'en');

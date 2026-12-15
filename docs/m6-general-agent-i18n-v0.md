@@ -17,7 +17,7 @@ v0 同时建立中英双语界面基础：首先支持 English 和简体中文�
 
 1. 新增 `console_i18n.js`，在 `console.js` 前加载。语言资源是显式 dictionary，不做自动机器翻译，也不翻译缺失条目；缺失时回退 English，避免错误或半生不熟文案。
 2. `en` 是源代码中的 canonical fallback，`zh-CN` 是第一批完整产品界面资源。浏览器语言以 `zh` 开头时默认中文，否则英文；operator 可在左侧 rail 切换，选择存入 `localStorage`。
-3. v0 的语言切换使用 reload 重放静态界面。这样不会把已经渲染的用户消息、artifact 或 server evidence 错误重新翻译；token 仍在 sessionStorage，语言偏好在 localStorage，reload 不登出。
+3. v0 的语言切换使用 reload 重放静态界面。这样不会把已经渲染的用户消息、artifact 或 server evidence 错误重新翻译；token 仍在 sessionStorage，语言偏好在 localStorage，reload 不登出。若页面 textarea 中仍有未发送草稿，切换前必须显式确认会丢弃草稿，不能把 operator 输入静默清掉。
 4. 初始静态 HTML 中没有用户内容，因此启动时可以有界翻译静态 text/placeholder/title/ARIA。动态 UI 必须通过 `t(...)` 显式选择产品 chrome 文案；模型输出、operator 输入、文件内容、patch/evidence bytes、GitHub feedback、server exact error 永远不进入 dictionary 替换。
 5. `html lang` 同步更新，ARIA label 与可见文案一致；语言切换控件本身有双语可理解 label。
 6. v0 不做服务端错误消息全量翻译。server error 是 exact operational evidence，UI 可用本地化前缀说明“操作失败”，但保留原文以便检索、审查和日志关联。
