@@ -14,6 +14,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 
 const repoRoot = path.resolve(__dirname, '..', '..');
 const defaultBaseline = path.join(repoRoot, 'cmd', 'coder', 'testdata', 'console-empty-dark.png');
@@ -2400,8 +2401,10 @@ async function main() {
       const record = state.transcripts.get(state.selected);
       if (!detail || !record) return { error: 'missing detail or transcript' };
       const active = activeTranscriptBranch(record.items || []);
-      const entryID = branchableReplyEntries(active.branch).values().next().value;
-      if (!entryID) return { error: 'missing branchable entry' };
+      const firstBoundary = branchReplyBoundaryMap(active.branch).entries().next().value;
+      if (!firstBoundary) return { error: 'missing branchable entry' };
+      const entryID = firstBoundary[0];
+      const boundary = firstBoundary[1];
       const originalRemote = detail.remote;
       detail.remote = true;
       const stillEligible = branchableReplyEntries(active.branch).has(entryID);
@@ -2412,10 +2415,35 @@ async function main() {
       state.branchProvisionRequests.delete(key);
       detail.remote = originalRemote;
       renderTranscript(record);
-      return { stillEligible, pendingCopy };
+      return { stillEligible, pendingCopy, taskID: detail.task_id, entryID, boundary };
     })()`);
     assert.equal(remoteBranchProbe.stillEligible, true, 'remote shared-SQL tasks keep the real branch affordance');
     assert.ok(remoteBranchProbe.pendingCopy.includes('pending on the owning worker'), 'async remote branch state is visible inline');
+    const cancelledProbeKey = 'cancelled-remote-branch-probe';
+    const cancelledSeed = 'coder-branch-v1\0' + remoteBranchProbe.taskID + '\0' + remoteBranchProbe.boundary + '\0' + cancelledProbeKey;
+    const cancelledTaskID = 'task-' + crypto.createHash('sha256').update(cancelledSeed, 'utf8').digest('hex').slice(0, 24);
+    const cancelledKeyState = await cdp.evaluate(`(async () => {
+      const taskID = ${JSON.stringify(remoteBranchProbe.taskID)};
+      const entryID = ${JSON.stringify(remoteBranchProbe.entryID)};
+      const boundary = ${JSON.stringify(remoteBranchProbe.boundary)};
+      const idempotencyKey = ${JSON.stringify(cancelledProbeKey)};
+      const cancelledTaskID = ${JSON.stringify(cancelledTaskID)};
+      const storageKey = branchIdempotencyStorageKey(taskID, entryID);
+      sessionStorage.setItem(storageKey, idempotencyKey);
+      const originalProvisions = state.provisions;
+      state.provisions = [...originalProvisions, {
+        task: cancelledTaskID,
+        state: 'cancelled',
+        spec: { source_kind: 'branch', source: taskID, branch_boundary_entry: boundary },
+      }];
+      const record = state.transcripts.get(state.selected);
+      await reconcileBranchIdempotencyKeys(activeTranscriptBranch(record.items || []).branch);
+      const removed = sessionStorage.getItem(storageKey) === null;
+      sessionStorage.removeItem(storageKey);
+      state.provisions = originalProvisions;
+      return { removed };
+    })()`);
+    assert.equal(cancelledKeyState.removed, true, 'terminal cancelled branch provisions retire their saved idempotency key after reload');
     const branchConfirmation = await cdp.evaluate(`(() => {
       const card = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
       const button = card && [...card.querySelectorAll('.branch-actions button')].find((node) => node.textContent === 'Branch');
