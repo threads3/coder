@@ -337,10 +337,10 @@ func writeCurrentPatchArtifact(ctx context.Context, state string, w workspace.Wo
 	return artifact.Path, ""
 }
 
-// writeIssuePatchArtifact is the post-run automatic artifact path. Routine
-// model runs only pay for patch extraction on GitHub-issue tasks; explicit
-// patch/restore operations call writeCurrentPatchArtifact directly because
-// the operator has already made the current diff reviewable.
+// writeIssuePatchArtifact is the legacy headless automatic artifact path. The
+// CLI compatibility contract still pays for automatic patch extraction only on
+// GitHub-issue tasks; the service console uses writeCurrentPatchArtifact for
+// every general-agent task because its review surface depends on that signal.
 func writeIssuePatchArtifact(ctx context.Context, state string, w workspace.Workspace, stderr io.Writer) (string, string) {
 	if w.IssueURL == "" {
 		return "", ""

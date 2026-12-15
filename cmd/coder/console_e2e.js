@@ -296,7 +296,20 @@ async function startModelFixture() {
       let payload = {};
       try { payload = JSON.parse(raw || '{}'); } catch (_) {}
       const toolResultCount = (payload.messages || []).filter((message) => message && message.role === 'tool').length;
-      if (toolResultCount < 2) {
+      const userText = (payload.messages || [])
+        .filter((message) => message && message.role === 'user')
+        .map((message) => {
+          if (typeof message.content === 'string') return message.content;
+          if (Array.isArray(message.content)) return message.content.map((part) => part && typeof part.text === 'string' ? part.text : '').join('\n');
+          return '';
+        })
+        .join('\n');
+      if (userText.includes('Summarize the weather in one short sentence.')) {
+        // A beginner's simple question must be able to complete without shell
+        // commands or file changes. That gives the console a real worker-run
+        // empty artifact case instead of a DOM-only pretend state.
+        writeChatCompletion(response, { role: 'assistant', content: 'Weather summary complete.' }, 'stop');
+      } else if (toolResultCount < 2) {
         const second = toolResultCount === 1;
         writeChatCompletion(response, {
           role: 'assistant',
@@ -787,22 +800,40 @@ async function main() {
       const title = document.querySelector('#detailTitle');
       const original = title.textContent;
       title.textContent = 'A very long session title that must ellipsis instead of overlapping the workspace tabs '.repeat(4);
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      // Force layout synchronously inside this evaluation. Waiting for animation
+      // frames gives the detail poller an opportunity to re-render and restore the
+      // short real title before the probe reads it, which makes the regression
+      // measurement flaky rather than testing overflow at all.
+      void title.offsetWidth;
       const titleRect = title.getBoundingClientRect();
       const tabsRect = document.querySelector('.detail-tabs').getBoundingClientRect();
       const overlap = Math.max(0, Math.min(titleRect.right, tabsRect.right) - Math.max(titleRect.left, tabsRect.left));
+      // Measure the text itself rather than cloning layout. A cloned h2 loses
+      // the scoped .detail-header cascade outside that container, and browser
+      // shrink-to-fit rules for positioned boxes can otherwise make the probe
+      // report the same constrained width it is supposed to expose.
+      const titleStyle = getComputedStyle(title);
+      const measure = document.createElement('canvas').getContext('2d');
+      measure.font = titleStyle.fontWeight + ' ' + titleStyle.fontSize + ' ' + titleStyle.fontFamily;
+      const naturalWidth = measure.measureText(title.textContent).width;
       const result = {
         overlap,
         titleRight: Math.round(titleRect.right),
         tabsLeft: Math.round(tabsRect.left),
         width: Math.round(titleRect.width),
+        naturalWidth: Math.round(naturalWidth),
+        font: measure.font,
+        textLength: title.textContent.length,
+        constrained: titleRect.width < naturalWidth - 1,
+        runsVisible: !document.querySelector('[data-detail-tab="runs"]').hidden,
       };
       title.textContent = original;
       return result;
     })()`);
     assert.equal(longTitleLayout.overlap, 0, 'long session titles must not overlap detail tabs');
     assert.ok(longTitleLayout.titleRight <= longTitleLayout.tabsLeft + 1, 'long session titles must stay in the slim header title column');
-    assert.ok(longTitleLayout.width < 700, 'long session title regression must exercise constrained overflow rather than intrinsic-width layout');
+    assert.equal(longTitleLayout.constrained, true, 'long session title regression must exercise constrained overflow rather than intrinsic-width layout: ' + JSON.stringify(longTitleLayout));
+    assert.equal(longTitleLayout.runsVisible, true, 'long title regression must measure the multi-tab header rather than the simple-chat hidden-tab layout');
     const sessionRowPresentation = await cdp.evaluate(`(() => ({
       context: document.querySelector('.task-row .task-row-context')?.textContent || '',
       meta: document.querySelector('.task-row .task-row-meta')?.textContent || '',
@@ -1544,7 +1575,7 @@ async function main() {
     })()`);
     assert.deepEqual(tabResult, { active: 'runs', aria: 'true', focused: true, chatHidden: true, runsHidden: false });
 
-    await cdp.evaluate(`document.querySelector('[data-detail-tab="delivery"]').click()`);
+    await cdp.evaluate(`setDetailTab('delivery')`);
     await waitFor(async () => await cdp.evaluate(`!document.querySelector('[data-detail-panel="delivery"]').hidden`), 'delivery tab panel', 3000);
     const deliveryState = await cdp.evaluate(`(() => ({
       summary: document.querySelector('#publicationSummary')?.textContent || '',
@@ -1788,7 +1819,7 @@ async function main() {
       rawJSONAvailable: true,
     });
     log('artifact review workspace renders file-level patch navigation and evidence verdicts');
-    await cdp.evaluate(`document.querySelector('[data-detail-tab="artifacts"]').click()`);
+    await cdp.evaluate(`setDetailTab('artifacts')`);
     const evidenceShotReady = await cdp.evaluate(`(() => {
       const view = document.querySelector('#artifactView');
       view.textContent = '';
@@ -2098,9 +2129,9 @@ async function main() {
     })()`);
     assert.deepEqual(artifactNudge.artifactsResult, {
       visible: true,
-      title: 'Artifacts ready',
+      title: 'Results ready',
       target: 'artifacts',
-      button: 'Open artifacts',
+      button: 'Open results',
     });
     assert.deepEqual(artifactNudge.deliveryResult, {
       title: 'Patch ready for review',
@@ -2626,7 +2657,7 @@ async function main() {
     await cdp.evaluate(`(() => {
       document.querySelector('#newConversationButton').click();
       const prompt = document.querySelector('#quickPrompt');
-      prompt.value = 'Create a short project plan in the empty workspace.';
+      prompt.value = 'Summarize the weather in one short sentence.';
       prompt.dispatchEvent(new Event('input'));
       document.querySelector('#quickSource').value = '';
       document.querySelector('#quickIntakeForm').requestSubmit();
@@ -2642,7 +2673,126 @@ async function main() {
     assert.ok(emptyDetail.repository.includes('/provision-sources/' + emptyTask.task_id + '/repository'), 'empty workspace uses the worker-owned source repository layout');
     assert.notEqual(emptyDetail.workspace, emptyDetail.repository, 'empty workspace still executes in a detached task worktree');
     await waitFor(async () => await cdp.evaluate(`state.selected === ${JSON.stringify(emptyTask.task_id)}`), 'empty-workspace task selection', 10000, 250);
-    log('empty-workspace browser intake validated');
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`document.querySelector('#transcriptList')?.textContent.includes('Weather summary complete.') || false`);
+    }, 'simple empty-workspace completion', 60000, 250);
+    await cdp.evaluate('refreshDetail(false)');
+    // Artifact extraction is part of terminal workspace execution. The model
+    // answer can therefore become visible while the operational run row is
+    // still closing; Activity is correctly relevant during that short window.
+    // Wait for the terminal projection before asserting the simple-chat shape.
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`[...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab).join(',') === 'chat'`);
+    }, 'simple task terminal progressive disclosure', 15000, 250);
+    const tabVisibilityTransition = await cdp.evaluate(`(() => {
+      const originalDetail = state.selectedDetail;
+      try {
+        state.selectedDetail = {
+          ...originalDetail,
+          checkpoint_id: originalDetail.checkpoint_id || 'fixture-checkpoint',
+          artifacts: {
+            patch: { available: true, empty: false, files: 1, additions: 1, deletions: 0, excluded_files: 0, size_bytes: 20 },
+            evidence: { available: false },
+            artifact_errors: 0,
+          },
+        };
+        renderDetail();
+        setDetailTab('artifacts');
+        const artifactState = {
+          active: document.querySelector('[data-detail-tab].active')?.dataset.detailTab || '',
+          visibleTabs: [...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab),
+        };
+        state.selectedDetail = {
+          ...originalDetail,
+          artifacts: {
+            patch: { available: true, empty: true, files: 0, excluded_files: 0, size_bytes: 0 },
+            evidence: { available: true, attempted_commands: 0, successful_commands: 0, pending_commands: 0, false_claims: 0 },
+            artifact_errors: 0,
+          },
+          assignment_state: 'active',
+          assignment_revision: 1,
+          assignment_placement: 'fixture-domain',
+        };
+        renderDetail();
+        const assignmentState = {
+          visibleTabs: [...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab),
+          chatRetireVisible: !document.querySelector('#chatRetireButton').hidden,
+          chatRetireEnabled: !document.querySelector('#chatRetireButton').disabled,
+        };
+        state.selectedDetail = originalDetail;
+        renderDetail();
+        return {
+          artifactState,
+          assignmentState,
+          after: {
+            active: document.querySelector('[data-detail-tab].active')?.dataset.detailTab || '',
+            visibleTabs: [...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab),
+            artifactsPanelHidden: document.querySelector('[data-detail-panel="artifacts"]').hidden,
+          },
+        };
+      } finally {
+        state.selectedDetail = originalDetail;
+        renderDetail();
+      }
+    })()`);
+    assert.deepEqual(tabVisibilityTransition.artifactState, {
+      active: 'artifacts',
+      visibleTabs: ['chat', 'artifacts', 'operations'],
+    }, 'meaningful patch evidence must reveal Results and Advanced controls');
+    assert.deepEqual(tabVisibilityTransition.assignmentState, {
+      visibleTabs: ['chat'],
+      chatRetireVisible: true,
+      chatRetireEnabled: true,
+    }, 'an active durable assignment keeps the Retire control reachable without exposing empty Advanced chrome');
+    assert.deepEqual(tabVisibilityTransition.after, {
+      active: 'chat',
+      visibleTabs: ['chat'],
+      artifactsPanelHidden: true,
+    }, 'when refreshed evidence no longer justifies a tab, the console falls back to Chat');
+    const simpleTaskChrome = await cdp.evaluate(`(() => ({
+      visibleTabs: [...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab),
+      tabListHidden: document.querySelector('.detail-tabs').hidden,
+      nudgeHidden: document.querySelector('#chatDeliveryNudge').classList.contains('hidden'),
+      activeTab: document.querySelector('[data-detail-tab].active')?.dataset.detailTab || '',
+      completionVisible: document.querySelector('#transcriptList')?.textContent.includes('Weather summary complete.') || false,
+      selectedRowStatus: document.querySelector('.task-row.selected .status-pill')?.textContent || '',
+      chatRetireVisible: !document.querySelector('#chatRetireButton').hidden,
+    }))()`);
+    assert.deepEqual(simpleTaskChrome, {
+      visibleTabs: ['chat'],
+      tabListHidden: true,
+      nudgeHidden: true,
+      activeTab: 'chat',
+      completionVisible: true,
+      selectedRowStatus: 'ready',
+      chatRetireVisible: true,
+    }, 'a simple conversational task must not expose empty run/artifact/delivery/operations chrome');
+    const simpleShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    fs.writeFileSync(path.join(shotDir, 'console-simple-chat.png'), Buffer.from(simpleShot.data, 'base64'));
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 700, height: 900, deviceScaleFactor: 1, mobile: true });
+    await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+    const simpleMobileChrome = await cdp.evaluate(`(() => {
+      const composer = document.querySelector('.chat-composer').getBoundingClientRect();
+      return {
+        visibleTabs: [...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab),
+        tabListHidden: document.querySelector('.detail-tabs').hidden,
+        composerPosition: getComputedStyle(document.querySelector('.chat-composer')).position,
+        composerVisible: composer.bottom <= innerHeight && composer.bottom > innerHeight - 170,
+        nudgeHidden: document.querySelector('#chatDeliveryNudge').classList.contains('hidden'),
+      };
+    })()`);
+    assert.deepEqual(simpleMobileChrome, {
+      visibleTabs: ['chat'],
+      tabListHidden: true,
+      composerPosition: 'fixed',
+      composerVisible: true,
+      nudgeHidden: true,
+    }, 'mobile simple-chat layout keeps only the conversation composer');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+    await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+    log('empty-workspace browser intake and simple-task progressive disclosure validated');
 
     // Browser compatibility is enforced as a fail-closed product boundary, not
     // as a best-effort user-agent sniff. Remove one required capability before

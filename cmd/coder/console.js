@@ -272,8 +272,13 @@ function threadLogNotFound(err) {
   return message.includes('not found') || message.includes('404');
 }
 
+function threadListProjectionKey(thread) {
+  return (thread && thread.status ? thread.status : '') + '|' + ((thread && Array.isArray(thread.pending) ? thread.pending.length : 0)) + '|' + (thread && thread.thread_missing ? 'missing' : '');
+}
+
 async function refreshThreadStatus(task) {
-  if (!task.thread_id) return;
+  if (!task.thread_id) return false;
+  const previousKey = threadListProjectionKey(state.statuses.get(task.task_id));
   try {
     const thread = await api('/v1/threads/' + encodeURIComponent(task.thread_id));
     state.statuses.set(task.task_id, thread);
@@ -283,10 +288,15 @@ async function refreshThreadStatus(task) {
       // worker has had a safe execution boundary at which to create the log.
       // That absence is a pending conversation state, not a broken transcript.
       state.statuses.set(task.task_id, { status: 'queued', entries: 0, pending: [], thread_missing: true });
-      return;
+    } else {
+      state.statuses.set(task.task_id, { status: 'unavailable', error: err.message, pending: [] });
     }
-    state.statuses.set(task.task_id, { status: 'unavailable', error: err.message, pending: [] });
   }
+  // Detail polling observes queued→running→ready transitions before the
+  // slower task-list refresh. Return whether the list-visible projection
+  // changed so the caller can update that row without rewriting the session
+  // list—and disturbing keyboard focus or scroll—on every transcript poll.
+  return threadListProjectionKey(state.statuses.get(task.task_id)) !== previousKey;
 }
 
 function updateBranchProvisionRequests() {
@@ -1253,7 +1263,8 @@ async function refreshDetail(showErrors) {
       // Thread projection and operational run discovery answer different
       // questions: the thread may not exist yet for queue-first intake, while
       // the run list is exactly the cancellation surface for that early work.
-      await Promise.all([refreshThreadStatus(detail), refreshRuns(detail), refreshPublication(detail)]);
+      const [threadListChanged] = await Promise.all([refreshThreadStatus(detail), refreshRuns(detail), refreshPublication(detail)]);
+      if (threadListChanged) renderTasks(state.taskWarnings);
       // Transcript pagination uses the fresh projection's entry count, so it
       // intentionally runs after the status read rather than racing it with a
       // stale tail offset. The entries API is still only a read projection;
@@ -2483,6 +2494,7 @@ function renderAssignmentControls(detail) {
   const migrate = $('assignmentMigrateButton');
   const reinstate = $('assignmentReinstateButton');
   const revoke = $('assignmentRevokeButton');
+  const chatRetire = $('chatRetireButton');
   const migrationMeta = $('migrationMeta');
   const migrationHint = $('migrationHint');
   const migrationRetry = $('migrationRetryButton');
@@ -2551,6 +2563,15 @@ function renderAssignmentControls(detail) {
   migrate.disabled = state.mutatingAssignment || retired || migrationUnresolved;
   reinstate.disabled = state.mutatingAssignment || !retired || migrationUnresolved;
   revoke.disabled = state.mutatingAssignment || retired || migrationUnresolved;
+  if (chatRetire) {
+    // Keep one primary presentation of the destructive lifecycle action. When
+    // Advanced is relevant it owns the full assignment/migration workspace;
+    // otherwise the collapsed Task context still preserves the operator's only
+    // console path to retire future input for this task identity.
+    const operationsTab = $('detailTabOperations');
+    chatRetire.hidden = !!(operationsTab && !operationsTab.hidden);
+    chatRetire.disabled = revoke.disabled;
+  }
   input.disabled = state.mutatingAssignment || migrationUnresolved;
   sourceInput.disabled = input.disabled;
 }
@@ -2580,7 +2601,7 @@ async function mutateAssignment(action) {
   if (!detail || state.mutatingAssignment) return;
   const placement = $('assignmentPlacement').value.trim();
   const source = $('assignmentSource').value.trim();
-  if (action === 'revoke' && !confirm('Retire durable assignment for ' + detail.task_id + '? New input and rediscovery will stay blocked until explicit reinstatement. Remote files and already queued work are not deleted.')) return;
+  if (action === 'revoke' && !confirm(t('Retire durable assignment for {task}? New input and rediscovery will stay blocked until explicit reinstatement. Remote files and already queued work are not deleted.', { task: detail.task_id }))) return;
   if (action !== 'revoke' && !placement) {
     setMessage('target execution-domain placement is required');
     return;
@@ -2714,15 +2735,84 @@ function updatePublishControls() {
   else if (detail.in_place) unavailable = t('Publishing requires an isolated task worktree.');
   else if (!detail.issue_url) unavailable = t('Publishing requires a task created from a GitHub issue.');
   else if (!patchAvailable) unavailable = t('No patch artifact is available yet; finish and review the task output first.');
-  else if (!state.reviewedPatchDigests.get(detail.task_id)) unavailable = t('Open patch.diff in Artifacts so the exact reviewed bytes can be bound to publication.');
-  else if (artifacts.evidence && artifacts.evidence.available && !state.reviewedEvidenceDigests.get(detail.task_id)) unavailable = t('Open evidence.json in Artifacts so the exact reviewed evidence can be bound to publication.');
+  else if (!state.reviewedPatchDigests.get(detail.task_id)) unavailable = t('Open patch.diff in Results so the exact reviewed bytes can be bound to publication.');
+  else if (artifacts.evidence && artifacts.evidence.available && !state.reviewedEvidenceDigests.get(detail.task_id)) unavailable = t('Open evidence.json in Results so the exact reviewed evidence can be bound to publication.');
   else if (publicationEntry.error) unavailable = t('Publication metadata could not be refreshed; retry before publishing.');
   const ready = reviewed.checked && !unavailable && !state.publishing;
   button.disabled = !ready;
   if (state.publishing) hint.textContent = published ? t('Updating the recorded branch and pull request…') : t('Materializing the reviewed patch and opening the pull request…');
   else if (unavailable) hint.textContent = unavailable;
-  else if (!reviewed.checked) hint.textContent = t('Review the artifacts, then explicitly confirm publication.');
+  else if (!reviewed.checked) hint.textContent = t('Review the results, then explicitly confirm publication.');
   else hint.textContent = published ? t('The update reuses the recorded branch/PR and refuses to overwrite external head changes.') : t('A new branch and pull request will be created only after this click.');
+}
+
+function evidenceHasValidationSignals(evidence) {
+  // Execution evidence is useful to beginners only when it records concrete
+  // validation or a false claim. Empty-workspace completion can generate an
+  // evidence.json skeleton with zero commands; that operational artifact must
+  // not advertise itself as a user-facing result.
+  return ['successful_commands', 'attempted_commands', 'pending_commands', 'false_claims']
+    .some((key) => Number((evidence || {})[key] || 0) > 0);
+}
+
+function detailArtifactsRelevant(detail) {
+  const artifacts = (detail && detail.artifacts) || {};
+  const patch = artifacts.patch || {};
+  const evidence = artifacts.evidence || {};
+  if ((patch.available && (!patch.empty || patch.excluded_files > 0)) || (evidence.available && evidenceHasValidationSignals(evidence))) return true;
+  if (artifacts.artifact_errors || (artifacts.artifact_error_details || []).length) return true;
+  // Restore history stores immutable before/after artifact copies. Even when
+  // the current patch is empty after a rollback, those copies are meaningful
+  // review evidence and therefore justify exposing the artifact viewer.
+  return ((detail && detail.restore_history) || []).some((entry) => entry && entry.artifacts && Object.keys(entry.artifacts).length);
+}
+
+function detailTabsRelevant(detail) {
+  if (!detail) return { runs: false, artifacts: false, delivery: false, operations: false };
+  const runsState = state.runs.get(detail.task_id) || {};
+  const runs = runsState.items || [];
+  const artifacts = detailArtifactsRelevant(detail);
+  const publicationEntry = state.publications.get(detail.task_id) || {};
+  const publication = publicationEntry.data || {};
+  const published = !!(publication.published_url || detail.published_url);
+  const migration = detail.migration;
+  const thread = state.statuses.get(detail.task_id) || {};
+  const activeThread = ['queued', 'admitting', 'admitted', 'running', 'cancelling'].includes(thread.status);
+  const restoreActionable = !!(detail.checkpoint_id && !detail.in_place && !detail.remote);
+  // Progressive disclosure is a relevance filter, not a permission boundary:
+  // every tab remains available whenever its evidence or control is meaningful,
+  // while successful run bookkeeping, empty artifact skeletons, non-issue
+  // delivery chrome, and healthy unrouted local metadata stay out of the
+  // conversation. Retirement stays reachable through the collapsed Task
+  // context instead of forcing every routed task to expose Advanced chrome.
+  return {
+    runs: activeThread || !!runsState.error || runs.some((run) => cancelableRun(run) || run.error || run.status === 'failed' || run.status === 'outcome_unknown'),
+    artifacts,
+    delivery: !!detail.issue_url || published,
+    operations: (artifacts && restoreActionable) || !!detail.remote || detail.assignment_state === 'revoked' || !!migration ||
+      (detail.restore_history || []).length > 0 || !!detail.restore_history_error,
+  };
+}
+
+function renderDetailTabs(detail) {
+  const relevant = detailTabsRelevant(detail);
+  let visibleCount = 0;
+  document.querySelectorAll('[data-detail-tab]').forEach((button) => {
+    const tab = button.dataset.detailTab;
+    const visible = tab === 'chat' || !!relevant[tab];
+    button.hidden = !visible;
+    button.classList.toggle('hidden', !visible);
+    if (visible) visibleCount++;
+  });
+  const tabList = document.querySelector('.detail-tabs');
+  if (tabList) {
+    // A one-button tab list is noise rather than navigation. Hiding it leaves
+    // the slim conversation title as the only header chrome for simple tasks.
+    tabList.hidden = visibleCount <= 1;
+    tabList.classList.toggle('hidden', visibleCount <= 1);
+  }
+  const active = document.querySelector('[data-detail-tab].active');
+  if (!active || active.hidden) setDetailTab('chat');
 }
 
 function renderChatDeliveryNudge(detail) {
@@ -2739,28 +2829,31 @@ function renderChatDeliveryNudge(detail) {
   const publication = publicationEntry.data || {};
   const published = !!(publication.published_url || detail.published_url);
   const canDeliver = !detail.remote && !detail.in_place && !!detail.issue_url;
-  if (canDeliver && (published || patchAvailable)) {
+  if (canDeliver && (published || (patchAvailable && (!artifacts.patch.empty || artifacts.patch.excluded_files > 0)))) {
     nudge.classList.remove('hidden');
     button.dataset.targetTab = 'delivery';
     $('chatDeliveryTitle').textContent = published ? t('Pull request published') : t('Patch ready for review');
     $('chatDeliveryCopy').textContent = published ? t('Inspect head, checks, reviews, or publish a reviewed update.') : t('Review the exact patch and evidence before publishing to GitHub.');
-    button.textContent = published ? t('Open Delivery') : t('Review and publish');
+    button.textContent = published ? t('Open publishing') : t('Review and publish');
     return;
   }
-  if (patchAvailable || evidenceAvailable) {
-    // Artifacts are products of the conversation and therefore deserve a
-    // compact chat-level presence for every task, not only GitHub delivery.
+  if (detailArtifactsRelevant(detail)) {
+    // Meaningful artifacts are products of the conversation and therefore
+    // deserve a compact chat-level presence for every task, not only GitHub
+    // delivery. Empty patch/evidence skeletons do not: they are operational
+    // bookkeeping and would teach beginners that nothing happened.
     // This nudge intentionally links to the artifact viewer instead of copying
     // patch/evidence bytes into the transcript: digest binding and exact-byte
-    // review remain centralized in the Artifacts/Delivery controls.
+    // review remain centralized in the Results/Publish controls.
     nudge.classList.remove('hidden');
     button.dataset.targetTab = 'artifacts';
-    $('chatDeliveryTitle').textContent = t('Artifacts ready');
+    $('chatDeliveryTitle').textContent = t('Results ready');
     const parts = [];
-    if (patchAvailable) parts.push(artifacts.patch.empty ? t('empty patch') : t('patch'));
-    if (evidenceAvailable) parts.push(t('evidence'));
+    if (patchAvailable && (!artifacts.patch.empty || artifacts.patch.excluded_files > 0)) parts.push(t('patch'));
+    if (evidenceAvailable && evidenceHasValidationSignals(artifacts.evidence)) parts.push(t('evidence'));
+    if (!parts.length) parts.push(t('artifact details'));
     $('chatDeliveryCopy').textContent = t('Review {artifacts} generated at the latest execution boundary.', { artifacts: parts.join(t(' and ')) });
-    button.textContent = t('Open artifacts');
+    button.textContent = t('Open results');
     return;
   }
   nudge.classList.add('hidden');
@@ -3082,12 +3175,12 @@ async function publishSelectedTask() {
   const reviewedEvidenceSHA256 = state.reviewedEvidenceDigests.get(detail.task_id) || '';
   const artifacts = detail.artifacts || {};
   if (!reviewedPatchSHA256) {
-    setMessage(t('open patch.diff in Artifacts so the exact reviewed bytes can be bound to publication'));
+    setMessage(t('open patch.diff in Results so the exact reviewed bytes can be bound to publication'));
     updatePublishControls();
     return;
   }
   if (artifacts.evidence && artifacts.evidence.available && !reviewedEvidenceSHA256) {
-    setMessage(t('open evidence.json in Artifacts so the exact reviewed evidence can be bound to publication'));
+    setMessage(t('open evidence.json in Results so the exact reviewed evidence can be bound to publication'));
     updatePublishControls();
     return;
   }
@@ -3214,6 +3307,7 @@ function renderDetail() {
   // Toggling the detail panels above can make it visible for the first time,
   // so measure at this layout boundary as well as on input/tab changes.
   updateMobileComposerInset();
+  renderDetailTabs(detail);
   renderAssignmentControls(detail);
   renderPublication(detail);
   if (!detail) {
@@ -5148,12 +5242,18 @@ function install() {
     });
   });
   document.querySelectorAll('[data-detail-tab]').forEach((button) => {
-    button.addEventListener('click', () => setDetailTab(button.dataset.detailTab));
+    button.addEventListener('click', () => {
+      // Hidden tabs remain in the DOM so their controlled panels keep one
+      // accessible implementation, but they are not active navigation targets.
+      if (!button.hidden) setDetailTab(button.dataset.detailTab);
+    });
     button.addEventListener('keydown', (event) => {
-      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) || button.hidden) return;
       event.preventDefault();
-      const tabs = Array.from(document.querySelectorAll('[data-detail-tab]'));
+      const tabs = Array.from(document.querySelectorAll('[data-detail-tab]')).filter((tab) => !tab.hidden);
+      if (!tabs.length) return;
       const current = tabs.indexOf(button);
+      if (current < 0) return;
       let next = current;
       if (event.key === 'ArrowRight') next = (current + 1) % tabs.length;
       if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length;
@@ -5295,6 +5395,7 @@ function install() {
   $('assignmentMigrateButton').addEventListener('click', () => mutateAssignment('migrate'));
   $('assignmentReinstateButton').addEventListener('click', () => mutateAssignment('reinstate'));
   $('assignmentRevokeButton').addEventListener('click', () => mutateAssignment('revoke'));
+  $('chatRetireButton').addEventListener('click', () => mutateAssignment('revoke'));
   $('migrationRetryButton').addEventListener('click', () => mutateMigration('retry'));
   $('migrationUnlockButton').addEventListener('click', () => mutateMigration('unlock'));
   $('migrationCancelButton').addEventListener('click', () => mutateMigration('cancel'));

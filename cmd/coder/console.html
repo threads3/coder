@@ -130,16 +130,19 @@
                 </div>
                 <div class="detail-tabs" role="tablist" aria-label="Task detail sections">
                   <button type="button" class="detail-tab active" id="detailTabChat" data-detail-tab="chat" role="tab" aria-selected="true" aria-controls="detailPanelChat">Chat</button>
-                  <button type="button" class="detail-tab" id="detailTabRuns" data-detail-tab="runs" role="tab" aria-selected="false" aria-controls="detailPanelRuns" tabindex="-1">Runs</button>
-                  <button type="button" class="detail-tab" id="detailTabArtifacts" data-detail-tab="artifacts" role="tab" aria-selected="false" aria-controls="detailPanelArtifacts" tabindex="-1">Artifacts</button>
-                  <button type="button" class="detail-tab" id="detailTabDelivery" data-detail-tab="delivery" role="tab" aria-selected="false" aria-controls="detailPanelDelivery" tabindex="-1">Delivery</button>
-                  <button type="button" class="detail-tab" id="detailTabOperations" data-detail-tab="operations" role="tab" aria-selected="false" aria-controls="detailPanelOperations" tabindex="-1">Operations</button>
+                  <button type="button" class="detail-tab" id="detailTabRuns" data-detail-tab="runs" role="tab" aria-selected="false" aria-controls="detailPanelRuns" tabindex="-1">Activity</button>
+                  <button type="button" class="detail-tab" id="detailTabArtifacts" data-detail-tab="artifacts" role="tab" aria-selected="false" aria-controls="detailPanelArtifacts" tabindex="-1">Results</button>
+                  <button type="button" class="detail-tab" id="detailTabDelivery" data-detail-tab="delivery" role="tab" aria-selected="false" aria-controls="detailPanelDelivery" tabindex="-1">Publish</button>
+                  <button type="button" class="detail-tab" id="detailTabOperations" data-detail-tab="operations" role="tab" aria-selected="false" aria-controls="detailPanelOperations" tabindex="-1">Advanced</button>
                 </div>
 
                 <section class="detail-panel chat-panel" id="detailPanelChat" data-detail-panel="chat" role="tabpanel" aria-labelledby="detailTabChat" tabindex="0">
                   <details class="detail-section meta-section">
                     <summary>Task context</summary>
                     <dl id="detailMeta"></dl>
+                    <div class="task-context-actions">
+                      <button id="chatRetireButton" type="button" class="danger secondary" hidden>Retire task</button>
+                    </div>
                   </details>
                   <div class="chat-scroll" id="chatScroll">
                     <div class="conversation-heading">
@@ -166,7 +169,7 @@
                   <div id="chatDeliveryNudge" class="chat-delivery-nudge hidden">
                     <div class="chat-delivery-copy">
                       <strong id="chatDeliveryTitle">Patch ready for review</strong>
-                      <span id="chatDeliveryCopy" class="muted small">Review the exact artifacts before publishing.</span>
+                      <span id="chatDeliveryCopy" class="muted small">Review the exact files and evidence before publishing.</span>
                     </div>
                     <button id="openDeliveryButton" type="button" class="secondary">Review and publish</button>
                   </div>
@@ -176,7 +179,7 @@
                     </label>
                     <div class="composer-footer">
                       <label class="permission-control delivery-control" for="deliveryModeSelect">
-                        <span class="permission-label">Delivery</span>
+                        <span class="permission-label">Send mode</span>
                         <span id="deliveryModeValue" class="permission-value" aria-hidden="true"></span>
                         <select id="deliveryModeSelect" aria-label="Message delivery mode">
                           <option value="input">queue</option>
@@ -201,7 +204,7 @@
 
                 <section class="detail-panel hidden scroll-panel" id="detailPanelRuns" data-detail-panel="runs" role="tabpanel" aria-labelledby="detailTabRuns" tabindex="0" hidden>
                   <div class="panel-copy">
-                    <h3>Runs</h3>
+                    <h3>Activity</h3>
                     <p class="muted small">Queued and running work discovered through the service API. Cancellation is durable but cooperative.</p>
                   </div>
                   <div id="runList"></div>
@@ -209,7 +212,7 @@
 
                 <section class="detail-panel hidden scroll-panel" id="detailPanelArtifacts" data-detail-panel="artifacts" role="tabpanel" aria-labelledby="detailTabArtifacts" tabindex="0" hidden>
                   <div class="panel-copy">
-                    <h3>Artifacts</h3>
+                    <h3>Results</h3>
                     <p class="muted small">Patch and evidence bytes generated after execution boundaries.</p>
                   </div>
                   <div id="artifactSummary"></div>
@@ -223,8 +226,8 @@
 
                 <section class="detail-panel hidden scroll-panel" id="detailPanelDelivery" data-detail-panel="delivery" role="tabpanel" aria-labelledby="detailTabDelivery" tabindex="0" hidden>
                   <div class="panel-copy">
-                    <h3>Delivery</h3>
-                    <p class="muted small">Review the exact patch and evidence in Artifacts first. Publishing is an explicit operator write; the model never receives the GitHub credential or controls this action.</p>
+                    <h3>Publish</h3>
+                    <p class="muted small">Review the exact patch and evidence in Results first. Publishing is an explicit operator write; the model never receives the GitHub credential or controls this action.</p>
                   </div>
                   <div id="publicationSummary" class="publication-summary"></div>
 

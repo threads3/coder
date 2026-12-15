@@ -27,6 +27,7 @@ import (
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 	"github.com/threads3/threads3/log"
+	"github.com/threads3/threads3/schema"
 )
 
 func TestValidateLoopbackAddr(t *testing.T) {
@@ -2304,6 +2305,242 @@ func TestWriteServiceReviewArtifactsEmptyWorkspace(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(taskDir, "evidence.json")); err != nil {
 		t.Fatalf("empty-workspace evidence artifact: %v", err)
+	}
+}
+
+func TestWriteServiceReviewArtifactsRegularWorkspace(t *testing.T) {
+	repo, state := coderTestRoot(t), coderTestRoot(t)
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+	w, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.Path, "notes.md"), []byte("# Notes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeServiceReviewArtifacts(t.Context(), state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{}, "")
+
+	taskDir, err := workspace.TaskDir(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch, err := os.ReadFile(filepath.Join(taskDir, "patch.diff"))
+	if err != nil {
+		t.Fatalf("regular workspace patch artifact: %v", err)
+	}
+	if !bytes.Contains(patch, []byte("notes.md")) || !bytes.Contains(patch, []byte("# Notes")) {
+		t.Fatalf("regular workspace patch missing created file: %s", patch)
+	}
+	if _, err := os.Stat(filepath.Join(taskDir, "evidence.json")); err != nil {
+		t.Fatalf("regular workspace evidence artifact: %v", err)
+	}
+}
+
+func TestWriteServiceReviewArtifactsRemovesStalePatchAfterAgentCommit(t *testing.T) {
+	repo, state := coderTestRoot(t), coderTestRoot(t)
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+	w, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.Path, "notes.md"), []byte("# Notes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeServiceReviewArtifacts(t.Context(), state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{}, "")
+
+	taskDir, err := workspace.TaskDir(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(taskDir, "patch.diff")); err != nil {
+		t.Fatalf("initial patch artifact: %v", err)
+	}
+
+	// A user can explicitly ask the general workspace agent to create a local
+	// commit. Patch extraction then correctly refuses to treat committed work as
+	// an uncommitted patch; the older mutable artifact must not remain visible as
+	// if it still described the current workspace.
+	gitTest(t, w.Path, "add", "notes.md")
+	gitTest(t, w.Path, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "agent commit")
+	writeServiceReviewArtifacts(t.Context(), state, w.ID, t3.ServiceThreadID(w.ID), t3.Result{}, "")
+
+	if _, err := os.Stat(filepath.Join(taskDir, "patch.diff")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale patch.diff after agent commit err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(taskDir, "patch.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale patch.json after agent commit err=%v", err)
+	}
+	rawErrors, err := os.ReadFile(filepath.Join(taskDir, "artifact-errors.jsonl"))
+	if err != nil {
+		t.Fatalf("read artifact errors: %v", err)
+	}
+	if !strings.Contains(string(rawErrors), "final HEAD") {
+		t.Fatalf("missing patch extraction diagnostic: %s", rawErrors)
+	}
+}
+
+func TestWriteServiceReviewArtifactsBranchSkipsInheritedEvidence(t *testing.T) {
+	repo, state := coderTestRoot(t), coderTestRoot(t)
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+	w, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.BranchSourceTaskID = "task-source"
+	w.Thread = t3.ServiceThreadID(w.ID)
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	messageEntry := func(id, command, output string) []log.Entry {
+		use := schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{{
+			Type: schema.BlockToolUse, ToolCallID: id, ToolName: "bash", Input: json.RawMessage(`{"command":` + strconv.Quote(command) + `}`),
+		}}}
+		result := schema.Message{Role: schema.RoleUser, Content: []schema.Block{{
+			Type: schema.BlockToolResult, ToolCallID: id, Content: []schema.Block{{Type: schema.BlockText, Text: output}},
+		}}}
+		useEntry, err := log.Message.New(use)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resultEntry, err := log.Message.New(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []log.Entry{useEntry, resultEntry}
+	}
+	appendEntries := func(thread string, entries ...log.Entry) {
+		t.Helper()
+		h, err := store.Threads.Open(t.Context(), thread, log.ReadWrite)
+		if errors.Is(err, log.ErrNotFound) {
+			h, err = store.Threads.Create(t.Context(), log.Header{ID: thread})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Append(t.Context(), entries...); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sourceThread := t3.ServiceThreadID("task-source")
+	appendEntries(sourceThread, messageEntry("inherited-pass", "pytest -q", "1 passed\n[exit code: 0]")...)
+	source, err := store.Threads.Open(t.Context(), sourceThread, log.ReadOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Production branches fork at a durable input boundary. This fixture uses
+	// the copied leaf as that immutable boundary identity; the evidence rule
+	// depends on exact entry identity, not on the entry type.
+	w.BranchBoundaryEntry = source.Leaf()
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	branchHandle, err := log.Fork(t.Context(), store.Threads, source, "", log.Header{ID: w.Thread, Meta: map[string]string{
+		"agent": w.ID, "thread": w.Thread, "workdir": w.Path,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := branchHandle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	appendEntries(w.Thread, messageEntry("branch-rerun", "pytest -q", "1 failed\n[exit code: 1]")...)
+
+	writeServiceReviewArtifacts(t.Context(), state, w.ID, w.Thread, t3.Result{Text: "Tests passed."}, "")
+
+	taskDir, err := workspace.TaskDir(state, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawEvidence, err := os.ReadFile(filepath.Join(taskDir, "evidence.json"))
+	if err != nil {
+		t.Fatalf("branch evidence artifact: %v", err)
+	}
+	var evidence issueEvidenceArtifact
+	if err := json.Unmarshal(rawEvidence, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	// The inherited pass belongs to the source workspace execution copied into
+	// the branch conversation. Only the branch's own failed rerun is fresh
+	// validation evidence, so the final success claim must remain dishonest.
+	if evidence.FalseClaims != 1 {
+		t.Fatalf("inherited pass masked branch failure: %+v", evidence)
+	}
+
+	// A later same-workspace fork copies valid branch-local execution as well as
+	// the original inherited source context. The explicit source boundary must
+	// exclude only the inherited prefix; it must not discard the branch's own
+	// copied rerun merely because the active continuation is itself a fork.
+	nestedThread := w.Thread + "/fork/continue"
+	branch, err := store.Threads.Open(t.Context(), w.Thread, log.ReadOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nestedHandle, err := log.Fork(t.Context(), store.Threads, branch, "", log.Header{ID: nestedThread, Meta: map[string]string{
+		"agent": w.ID, "thread": nestedThread, "workdir": w.Path,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := branch.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := nestedHandle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w.Thread = nestedThread
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(taskDir, "evidence.json")); err != nil {
+		t.Fatal(err)
+	}
+	writeServiceReviewArtifacts(t.Context(), state, w.ID, w.Thread, t3.Result{Text: "Tests passed."}, "")
+	rawEvidence, err = os.ReadFile(filepath.Join(taskDir, "evidence.json"))
+	if err != nil {
+		t.Fatalf("nested branch evidence artifact: %v", err)
+	}
+	evidence = issueEvidenceArtifact{}
+	if err := json.Unmarshal(rawEvidence, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	if len(evidence.FailedCommands) != 1 || evidence.FailedCommands[0] != "pytest -q" || evidence.FalseClaims != 1 {
+		t.Fatalf("same-workspace branch fork lost branch-local rerun evidence: %+v", evidence)
 	}
 }
 
