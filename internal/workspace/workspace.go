@@ -346,7 +346,13 @@ func PrepareBranch(ctx context.Context, state string, source Workspace, id, thre
 		_ = os.RemoveAll(task)
 	}
 	worktree := filepath.Join(task, "worktree")
-	if _, err := git(ctx, root, "worktree", "add", "--detach", "--", worktree, source.Base); err != nil {
+	// Branch creation starts from an empty checkout even though HEAD already
+	// points at the source base. The initialize hook then materializes an exact
+	// checkpoint. Checking out the base first would make framework recovery
+	// mistake tracked base bytes for post-checkpoint operator work whenever a
+	// file became a directory (or vice versa), while this fresh worktree cannot
+	// contain operator work before the record is published.
+	if _, err := git(ctx, root, "worktree", "add", "--detach", "--no-checkout", "--", worktree, source.Base); err != nil {
 		cleanup()
 		return Workspace{}, fmt.Errorf("create branch task worktree: %w", err)
 	}

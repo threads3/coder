@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -231,6 +232,76 @@ func TestServiceControlBranchFromReply(t *testing.T) {
 	}
 	for _, ref := range []string{commitRef, indexRef, metaRef} {
 		gitTest(t, branch.Path, "rev-parse", "--verify", ref+"^{commit}")
+	}
+}
+
+func TestPrepareBranchMaterializesFileDirectoryRefactors(t *testing.T) {
+	repo, state := coderTestRoot(t), coderTestRoot(t)
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "file-to-dir"), []byte("base file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "dir-to-file"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "dir-to-file", "child.txt"), []byte("base child\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "file-to-dir", "dir-to-file/child.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	source, err := workspace.Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The checkpoint represents a reply whose edits inverted both path shapes:
+	// a base file became a directory and a nonempty base directory became a
+	// file. Branch materialization must not mistake those base-checkout bytes
+	// for post-checkpoint operator work, because the branch worktree is newly
+	// created and cannot contain operator work yet.
+	if err := os.Remove(filepath.Join(source.Path, "file-to-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(source.Path, "file-to-dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source.Path, "file-to-dir", "inner.txt"), []byte("new inner\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(source.Path, "dir-to-file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source.Path, "dir-to-file"), []byte("new file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := t3.CreateCheckpoint(t.Context(), source.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitRef, indexRef, metaRef, err := t3.CheckpointRefs(checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branchID, err := workspace.GenerateTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	branchThread := t3.ServiceThreadID(branchID)
+	branch, err := workspace.PrepareBranch(t.Context(), state, source, branchID, branchThread, func(ctx context.Context, worktree string, draft *workspace.Workspace) error {
+		if err := workspace.CopyGitRefs(ctx, source.Path, worktree, []string{commitRef, indexRef, metaRef}); err != nil {
+			return err
+		}
+		return t3.UndoCheckpoint(ctx, worktree, checkpoint)
+	})
+	if err != nil {
+		t.Fatalf("PrepareBranch file/directory refactor: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(branch.Path, "file-to-dir", "inner.txt"))
+	if err != nil || string(raw) != "new inner\n" {
+		t.Fatalf("file-to-dir contents=%q err=%v", raw, err)
+	}
+	raw, err = os.ReadFile(filepath.Join(branch.Path, "dir-to-file"))
+	if err != nil || string(raw) != "new file\n" {
+		t.Fatalf("dir-to-file contents=%q err=%v", raw, err)
 	}
 }
 

@@ -18,7 +18,7 @@ v0 不做纯 UI 假象：如果无法同时复制会话边界和文件快照，�
 2. 服务端把该回复映射到它之后第一个 `agent/input/` durable await 边界。fork 会话时复制到该边界为止；后续用户输入和后续 turn 不会进入分支。
 3. 每次服务侧 invocation 到达 `Completed` 且线程进入 input await 后，worker 在仍持有 workspace lock 的临界区内创建 whole-worktree checkpoint，并把 `(task, thread, input-await entry) -> checkpoint` 写入共享 service SQL 的 product table。
 4. 分支文件状态只接受该边界对应的 post-turn checkpoint。没有快照的旧任务、快照创建失败、远程 checkout、migration 非终态、legacy/非 shared-sql 任务都 fail closed。
-5. 新分支任务使用原任务的 base commit 创建独立 worktree，然后把 checkpoint 精确 materialize 为未提交工作区状态。这样 patch/evidence 仍然相对原 base 评审，继承的修改不会从 patch 中消失。
+5. 新分支任务使用原任务的 base commit 创建独立 worktree，然后把 checkpoint 精确 materialize 为未提交工作区状态。这样 patch/evidence 仍然相对原 base 评审，继承的修改不会从 patch 中消失。worktree 创建时使用 `--no-checkout`：新目录在发布前不可能包含操作者改动，先检出 base 只会让通用 Undo 的正确性保护把 base 字节误判为 post-checkpoint 内容，从而错误拒绝 file↔directory refactor。
 6. 新分支线程 fork 到独立 canonical service thread。线程元数据必须重写为新 task agent 和新 workdir；保留 log fork 的 parent/forked_at 作为 canonical provenance，并在 workspace/heartbeat 中保存 source task/boundary 的显示与审计元数据。
 7. checkpoint refs 会复制进新 worktree 的 per-worktree namespace；同一个初始快照也会为新 task/thread 记录一条 snapshot 索引。因此 inherited reply 在新分支中仍可再次分支，且分支的初始文件状态不依赖源任务之后是否继续变化。
 8. 创建分支只创建任务，不自动开始新 run。operator 在新任务中显式发送下一条输入。分支没有新的 opening operator-message 生命周期行；为避免把继承输入误当成可重新准入的新 intent，创建时只把不可变的 opening title 作为显示元数据写入 workspace/heartbeat，durable thread 仍是内容权威。
