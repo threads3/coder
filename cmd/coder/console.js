@@ -2494,6 +2494,7 @@ function renderAssignmentControls(detail) {
   const migrate = $('assignmentMigrateButton');
   const reinstate = $('assignmentReinstateButton');
   const revoke = $('assignmentRevokeButton');
+  const chatRetire = $('chatRetireButton');
   const migrationMeta = $('migrationMeta');
   const migrationHint = $('migrationHint');
   const migrationRetry = $('migrationRetryButton');
@@ -2562,6 +2563,15 @@ function renderAssignmentControls(detail) {
   migrate.disabled = state.mutatingAssignment || retired || migrationUnresolved;
   reinstate.disabled = state.mutatingAssignment || !retired || migrationUnresolved;
   revoke.disabled = state.mutatingAssignment || retired || migrationUnresolved;
+  if (chatRetire) {
+    // Keep one primary presentation of the destructive lifecycle action. When
+    // Advanced is relevant it owns the full assignment/migration workspace;
+    // otherwise the collapsed Task context still preserves the operator's only
+    // console path to retire future input for this task identity.
+    const operationsTab = $('detailTabOperations');
+    chatRetire.hidden = !!(operationsTab && !operationsTab.hidden);
+    chatRetire.disabled = revoke.disabled;
+  }
   input.disabled = state.mutatingAssignment || migrationUnresolved;
   sourceInput.disabled = input.disabled;
 }
@@ -2591,7 +2601,7 @@ async function mutateAssignment(action) {
   if (!detail || state.mutatingAssignment) return;
   const placement = $('assignmentPlacement').value.trim();
   const source = $('assignmentSource').value.trim();
-  if (action === 'revoke' && !confirm('Retire durable assignment for ' + detail.task_id + '? New input and rediscovery will stay blocked until explicit reinstatement. Remote files and already queued work are not deleted.')) return;
+  if (action === 'revoke' && !confirm(t('Retire durable assignment for {task}? New input and rediscovery will stay blocked until explicit reinstatement. Remote files and already queued work are not deleted.', { task: detail.task_id }))) return;
   if (action !== 'revoke' && !placement) {
     setMessage('target execution-domain placement is required');
     return;
@@ -2772,8 +2782,9 @@ function detailTabsRelevant(detail) {
   // Progressive disclosure is a relevance filter, not a permission boundary:
   // every tab remains available whenever its evidence or control is meaningful,
   // while successful run bookkeeping, empty artifact skeletons, non-issue
-  // delivery chrome, and routine local assignment metadata stay out of the
-  // conversation.
+  // delivery chrome, and healthy unrouted local metadata stay out of the
+  // conversation. Retirement stays reachable through the collapsed Task
+  // context instead of forcing every routed task to expose Advanced chrome.
   return {
     runs: activeThread || !!runsState.error || runs.some((run) => cancelableRun(run) || run.error || run.status === 'failed' || run.status === 'outcome_unknown'),
     artifacts,
@@ -5384,6 +5395,7 @@ function install() {
   $('assignmentMigrateButton').addEventListener('click', () => mutateAssignment('migrate'));
   $('assignmentReinstateButton').addEventListener('click', () => mutateAssignment('reinstate'));
   $('assignmentRevokeButton').addEventListener('click', () => mutateAssignment('revoke'));
+  $('chatRetireButton').addEventListener('click', () => mutateAssignment('revoke'));
   $('migrationRetryButton').addEventListener('click', () => mutateMigration('retry'));
   $('migrationUnlockButton').addEventListener('click', () => mutateMigration('unlock'));
   $('migrationCancelButton').addEventListener('click', () => mutateMigration('cancel'));

@@ -2695,10 +2695,28 @@ async function main() {
           active: document.querySelector('[data-detail-tab].active')?.dataset.detailTab || '',
           visibleTabs: [...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab),
         };
+        state.selectedDetail = {
+          ...originalDetail,
+          artifacts: {
+            patch: { available: true, empty: true, files: 0, excluded_files: 0, size_bytes: 0 },
+            evidence: { available: true, attempted_commands: 0, successful_commands: 0, pending_commands: 0, false_claims: 0 },
+            artifact_errors: 0,
+          },
+          assignment_state: 'active',
+          assignment_revision: 1,
+          assignment_placement: 'fixture-domain',
+        };
+        renderDetail();
+        const assignmentState = {
+          visibleTabs: [...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab),
+          chatRetireVisible: !document.querySelector('#chatRetireButton').hidden,
+          chatRetireEnabled: !document.querySelector('#chatRetireButton').disabled,
+        };
         state.selectedDetail = originalDetail;
         renderDetail();
         return {
           artifactState,
+          assignmentState,
           after: {
             active: document.querySelector('[data-detail-tab].active')?.dataset.detailTab || '',
             visibleTabs: [...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab),
@@ -2714,6 +2732,11 @@ async function main() {
       active: 'artifacts',
       visibleTabs: ['chat', 'artifacts', 'operations'],
     }, 'meaningful patch evidence must reveal Results and Advanced controls');
+    assert.deepEqual(tabVisibilityTransition.assignmentState, {
+      visibleTabs: ['chat'],
+      chatRetireVisible: true,
+      chatRetireEnabled: true,
+    }, 'an active durable assignment keeps the Retire control reachable without exposing empty Advanced chrome');
     assert.deepEqual(tabVisibilityTransition.after, {
       active: 'chat',
       visibleTabs: ['chat'],
@@ -2726,6 +2749,7 @@ async function main() {
       activeTab: document.querySelector('[data-detail-tab].active')?.dataset.detailTab || '',
       completionVisible: document.querySelector('#transcriptList')?.textContent.includes('Weather summary complete.') || false,
       selectedRowStatus: document.querySelector('.task-row.selected .status-pill')?.textContent || '',
+      chatRetireVisible: !document.querySelector('#chatRetireButton').hidden,
     }))()`);
     assert.deepEqual(simpleTaskChrome, {
       visibleTabs: ['chat'],
@@ -2734,6 +2758,7 @@ async function main() {
       activeTab: 'chat',
       completionVisible: true,
       selectedRowStatus: 'ready',
+      chatRetireVisible: true,
     }, 'a simple conversational task must not expose empty run/artifact/delivery/operations chrome');
     const simpleShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-simple-chat.png'), Buffer.from(simpleShot.data, 'base64'));
