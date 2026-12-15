@@ -702,6 +702,24 @@ type ServiceTranscript struct {
 	Cursors map[string]int64
 }
 
+// ServiceTranscriptOptions controls evidence projection over durable service
+// history. It does not change the conversation itself; it only decides which
+// committed messages may count as fresh validation evidence for the workspace
+// currently being reviewed.
+type ServiceTranscriptOptions struct {
+	// InheritedForkBoundary is the immutable source-input boundary copied into a
+	// coder branch thread. log.Fork copies the parent turn's already committed
+	// entries into the branch conversation so the model has continuity, but
+	// those tool calls did not execute in the branch workspace after the fork.
+	// Treating them as current evidence would let an inherited pass mask a
+	// failing rerun in the branch. The boundary is explicit rather than merely
+	// "this is a fork" because a later same-workspace /fork continuation copies
+	// valid branch-local execution too: entries before this boundary are
+	// inherited source evidence, while entries after it remain branch evidence
+	// even when copied again. Ordinary non-branch tasks leave it empty.
+	InheritedForkBoundary string
+}
+
 // ReadServiceTranscript reconstructs newly committed tool-use/result pairs in
 // one service thread and its delegated child threads. Messages are read in log
 // order within each thread; transcript.observe pairs repeated provider call IDs
@@ -709,6 +727,15 @@ type ServiceTranscript struct {
 // /task/ and /async/ namespaces under the canonical root rather than any
 // operator-created sibling thread.
 func ReadServiceTranscript(ctx context.Context, store log.Store, rootThread string, cursors map[string]int64) (ServiceTranscript, error) {
+	return ReadServiceTranscriptWithOptions(ctx, store, rootThread, cursors, ServiceTranscriptOptions{})
+}
+
+// ReadServiceTranscriptWithOptions is the explicit evidence-projection form of
+// ReadServiceTranscript. Keeping the option at this boundary prevents branch
+// provenance in workspace.json from being confused with generic fork semantics:
+// only the caller that knows the workspace was materialized as a branch may ask
+// for inherited copied history to be excluded.
+func ReadServiceTranscriptWithOptions(ctx context.Context, store log.Store, rootThread string, cursors map[string]int64, options ServiceTranscriptOptions) (ServiceTranscript, error) {
 	infos, err := store.List(ctx)
 	if err != nil {
 		return ServiceTranscript{}, err
@@ -770,6 +797,7 @@ func ReadServiceTranscript(ctx context.Context, store log.Store, rootThread stri
 		if err != nil {
 			return ServiceTranscript{}, err
 		}
+		header := h.Header()
 		entries, readErr := log.All(ctx, h)
 		closeErr := h.Close()
 		if readErr != nil {
@@ -781,6 +809,30 @@ func ReadServiceTranscript(ctx context.Context, store log.Store, rootThread stri
 		start := cursors[id]
 		if start < 0 || start > int64(len(entries)) {
 			return ServiceTranscript{}, fmt.Errorf("service transcript cursor for %s is outside the durable log", id)
+		}
+		if options.InheritedForkBoundary != "" && id == rootThread {
+			if header.Parent == "" {
+				return ServiceTranscript{}, fmt.Errorf("branch evidence thread %s is missing fork provenance", id)
+			}
+			forkEnd := int64(-1)
+			for index, entry := range entries {
+				if entry.ID == options.InheritedForkBoundary {
+					forkEnd = int64(index + 1)
+					break
+				}
+			}
+			if forkEnd < 0 {
+				return ServiceTranscript{}, fmt.Errorf("branch evidence thread %s does not contain inherited fork boundary %s", id, options.InheritedForkBoundary)
+			}
+			// The inherited source path is contiguous before the immutable input
+			// boundary in every fork descendant. Starting after that boundary
+			// excludes only source-turn context; post-boundary branch execution
+			// remains visible even when no prior evidence artifact exists to
+			// supply a cursor or when the branch conversation itself was forked
+			// again as a same-workspace continuation.
+			if start < forkEnd {
+				start = forkEnd
+			}
 		}
 		task := delegatedServiceTaskID(rootThread, id)
 		for _, entry := range entries[start:] {

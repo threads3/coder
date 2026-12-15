@@ -916,12 +916,20 @@ func openServiceSQLite(path string) (*sqlite.Store, error) {
 // per terminal run, so this small extra connection is preferable to threading
 // a service-owned store handle back through workspace registration closures.
 func ReadServiceTranscriptAtConfig(ctx context.Context, cfg ServiceStoreConfig, sqlitePath, rootThread string, cursors map[string]int64) (ServiceTranscript, error) {
+	return ReadServiceTranscriptAtConfigWithOptions(ctx, cfg, sqlitePath, rootThread, cursors, ServiceTranscriptOptions{})
+}
+
+// ReadServiceTranscriptAtConfigWithOptions opens the configured thread store
+// for one explicit evidence projection. The options are deliberately passed
+// only by product code that knows the workspace provenance; store access alone
+// must not decide whether copied fork history is valid workspace evidence.
+func ReadServiceTranscriptAtConfigWithOptions(ctx context.Context, cfg ServiceStoreConfig, sqlitePath, rootThread string, cursors map[string]int64, options ServiceTranscriptOptions) (ServiceTranscript, error) {
 	threads, closer, err := openSQLThreadStoreConfig(ctx, cfg, sqlitePath)
 	if err != nil {
 		return ServiceTranscript{}, err
 	}
 	defer closer.Close()
-	return ReadServiceTranscript(ctx, threads, rootThread, cursors)
+	return ReadServiceTranscriptWithOptions(ctx, threads, rootThread, cursors, options)
 }
 
 // ReadServiceTranscriptAtPath is the SQLite compatibility wrapper used by

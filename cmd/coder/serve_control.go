@@ -1773,7 +1773,8 @@ func writeServiceReviewArtifacts(ctx context.Context, state, id, thread string, 
 		recordServiceArtifactError(state, id, "evidence", errors.New("service store configuration changed while service was running"))
 		return
 	}
-	transcript, err := t3.ReadServiceTranscriptAtConfig(artifactCtx, storeCfg, t3.ServiceStorePath(state), thread, cursors)
+	transcriptOptions := t3.ServiceTranscriptOptions{InheritedForkBoundary: w.BranchBoundaryEntry}
+	transcript, err := t3.ReadServiceTranscriptAtConfigWithOptions(artifactCtx, storeCfg, t3.ServiceStorePath(state), thread, cursors, transcriptOptions)
 	if err != nil {
 		recordServiceArtifactError(state, id, "evidence", err)
 		return
