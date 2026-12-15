@@ -800,7 +800,11 @@ async function main() {
       const title = document.querySelector('#detailTitle');
       const original = title.textContent;
       title.textContent = 'A very long session title that must ellipsis instead of overlapping the workspace tabs '.repeat(4);
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      // Force layout synchronously inside this evaluation. Waiting for animation
+      // frames gives the detail poller an opportunity to re-render and restore the
+      // short real title before the probe reads it, which makes the regression
+      // measurement flaky rather than testing overflow at all.
+      void title.offsetWidth;
       const titleRect = title.getBoundingClientRect();
       const tabsRect = document.querySelector('.detail-tabs').getBoundingClientRect();
       const overlap = Math.max(0, Math.min(titleRect.right, tabsRect.right) - Math.max(titleRect.left, tabsRect.left));
