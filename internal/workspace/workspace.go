@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -579,6 +580,11 @@ func gitOffline(ctx context.Context, dir string, args ...string) (string, error)
 	return strings.TrimSuffix(out, "\n"), err
 }
 
+func gitOfflineInput(ctx context.Context, dir, input string, args ...string) (string, error) {
+	out, err := runGitEnvInput(ctx, dir, true, nil, strings.NewReader(input), args...)
+	return strings.TrimSuffix(out, "\n"), err
+}
+
 // runGit returns stdout byte-for-byte; callers that display scalar values use
 // the git/gitOffline wrappers to remove one trailing newline.
 func runGit(ctx context.Context, dir string, offline bool, args ...string) (string, error) {
@@ -586,8 +592,13 @@ func runGit(ctx context.Context, dir string, offline bool, args ...string) (stri
 }
 
 func runGitEnv(ctx context.Context, dir string, offline bool, extraEnv []string, args ...string) (string, error) {
+	return runGitEnvInput(ctx, dir, offline, extraEnv, nil, args...)
+}
+
+func runGitEnvInput(ctx context.Context, dir string, offline bool, extraEnv []string, stdin io.Reader, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=" + os.DevNull}, args...)...)
 	cmd.Dir = dir
+	cmd.Stdin = stdin
 	// Git can spawn transport helpers such as ssh that inherit its output pipes.
 	// Killing the direct git process on cancellation does not always close those
 	// grandchildren immediately, and cmd.Output would otherwise wait for pipe EOF

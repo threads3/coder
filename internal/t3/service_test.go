@@ -430,6 +430,10 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			if err != nil || len(snapshotRows) != 1 {
 				t.Fatalf("network turn snapshot list rows=%+v err=%v", snapshotRows, err)
 			}
+			snapshotIDs, err := store.turnSnapshots.CheckpointIDs(ctx, snapshotTask, 4)
+			if err != nil || len(snapshotIDs) != 1 || snapshotIDs[0] != snapshotRow.Checkpoint {
+				t.Fatalf("network turn snapshot checkpoint ids=%+v err=%v", snapshotIDs, err)
+			}
 			if _, err := store.turnSnapshots.Lookup(ctx, strings.ToUpper(snapshotTask), snapshotBoundary); !errors.Is(err, ErrServiceTurnSnapshotNotFound) {
 				t.Fatalf("network turn snapshot case-folded lookup err=%v", err)
 			}

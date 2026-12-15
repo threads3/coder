@@ -95,3 +95,40 @@ func TestTruncateServiceTurnSnapshotErrorPreservesUTF8(t *testing.T) {
 		t.Fatal("truncated error is invalid UTF-8")
 	}
 }
+
+func TestServiceTurnSnapshotCheckpointIDs(t *testing.T) {
+	store, err := OpenServiceStore(ServiceStorePath(serviceTestRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	snapshots := store.turnSnapshots
+	task := "task-snapshot-ids"
+	thread := ServiceThreadID(task)
+	rows := []ServiceTurnSnapshot{
+		{Task: task, Thread: thread, BoundaryEntry: "boundary-z", Checkpoint: "ffffffffffffffffffffffff"},
+		{Task: task, Thread: thread, BoundaryEntry: "boundary-a", Checkpoint: "0123456789abcdef01234567"},
+		{Task: task, Thread: thread, BoundaryEntry: "boundary-copy", Checkpoint: "0123456789abcdef01234567"},
+		{Task: task, Thread: thread, BoundaryEntry: "boundary-error", Error: "capture failed"},
+		{Task: "task-other-snapshot-ids", Thread: thread, BoundaryEntry: "boundary-other", Checkpoint: "aaaaaaaaaaaaaaaaaaaaaaaa"},
+	}
+	for _, row := range rows {
+		if err := snapshots.Record(t.Context(), row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := snapshots.CheckpointIDs(t.Context(), task, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 || ids[0] != "0123456789abcdef01234567" || ids[1] != "ffffffffffffffffffffffff" {
+		t.Fatalf("checkpoint ids %+v", ids)
+	}
+	limited, err := snapshots.CheckpointIDs(t.Context(), task, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(limited) != 1 || limited[0] != "0123456789abcdef01234567" {
+		t.Fatalf("limited checkpoint ids %+v", limited)
+	}
+}
