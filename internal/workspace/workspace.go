@@ -87,6 +87,13 @@ type Workspace struct {
 	IssueRepository string `json:"issue_repository,omitempty"`
 	IssueNumber     int    `json:"issue_number,omitempty"`
 	IssueTitle      string `json:"issue_title,omitempty"`
+	// EmptyWorkspace marks a worker-owned source repository created without an
+	// operator-provided project. It is immutable launch provenance rather than a
+	// UI hint: service completion must produce local patch/evidence artifacts
+	// for these tasks because the operator has no pre-existing project checkout
+	// in which the result can be inspected, while routine repository tasks keep
+	// the historical issue-only automatic extraction cost boundary.
+	EmptyWorkspace bool `json:"empty_workspace,omitempty"`
 	// OpeningTitle is immutable display metadata for forked/branch tasks whose
 	// opening input was inherited rather than admitted as a new operator-message
 	// row. Ordinary tasks leave it empty so the SQL operator-message lifecycle
@@ -521,6 +528,42 @@ func IsGitWorktree(ctx context.Context, path string) bool {
 	}
 	root, err = resolvePath(root)
 	return err == nil && root == path
+}
+
+// InitializeEmptyRepository creates a worker-owned non-bare repository with
+// one empty root commit. General-purpose tasks can therefore start without an
+// existing coding project while preserving coder's normal checkpoint/patch
+// invariant: every file the agent later creates is reviewable as a diff against
+// that immutable root commit. The repository content is empty, so using fixed
+// test identity here is not authorship spoofing; it only satisfies Git's commit
+// metadata requirement without depending on machine-global git config.
+func InitializeEmptyRepository(ctx context.Context, path string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("empty repository path %q must be absolute", path)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	// Creation is intentionally no-replace. Empty-workspace intake generates a
+	// fresh task identity rather than retrying a previously chosen one, so an
+	// existing directory is evidence of a collision or recovery leftover that a
+	// human must inspect; git init must never adopt it silently.
+	if err := os.Mkdir(path, 0o700); err != nil {
+		return err
+	}
+	if _, err := git(ctx, "", "init", "--", path); err != nil {
+		return err
+	}
+	_, err := git(ctx, path,
+		"-c", "user.name=coder",
+		"-c", "user.email=coder@localhost",
+		// This root commit is synthetic workspace metadata, not operator
+		// authorship. Inherit neither machine signing policy nor a requirement
+		// for a private key that may not exist on a beginner's machine.
+		"-c", "commit.gpgsign=false",
+		"commit", "--allow-empty", "-m", "Initialize workspace",
+	)
+	return err
 }
 
 // CloneRepository performs one fixed-argv Git clone. URL policy belongs to the

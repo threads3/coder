@@ -84,7 +84,7 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 // after the evidence merge succeeds, so interrupted service workers re-read
 // exactly the committed messages that never made it into the prior artifact.
 func writeIssueEvidenceArtifactWithCursors(state string, w workspace.Workspace, result t3.Result, threadCursors map[string]int64) (string, error) {
-	if w.IssueURL == "" {
+	if w.IssueURL == "" && !w.EmptyWorkspace {
 		return "", nil
 	}
 	task, err := workspace.TaskDir(state, w.ID)

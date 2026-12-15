@@ -42,7 +42,7 @@ func TestWorkflowPromptReachesModel(t *testing.T) {
 				prompt += text
 			}
 		}
-		for _, want := range []string{"1. Understand", "2. Locate", "3. Plan", "4. Modify", "5. Verify", "6. Review", "7. Report", "passed, failed, blocked, and not run", "unless you ran it and observed success"} {
+		for _, want := range []string{"general-purpose workspace agent", "coding, writing, file organization, analysis", "Respond in the language of the user", "1. Understand", "2. Locate", "3. Plan", "4. Modify", "5. Verify", "6. Review", "7. Report", "passed, failed, blocked, and not run", "unless you ran it and observed success"} {
 			if !strings.Contains(prompt, want) {
 				t.Errorf("model system prompt missing %q", want)
 			}

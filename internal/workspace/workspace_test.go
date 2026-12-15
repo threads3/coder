@@ -502,3 +502,176 @@ func TestPrepareBranchFailureCleansUnpublishedWorktree(t *testing.T) {
 		t.Fatalf("failed branch left registered worktree:\n%s", worktrees)
 	}
 }
+
+func TestCleanupProvisionSourcePreservesSavedBranch(t *testing.T) {
+	state := t.TempDir()
+	id := "task-cleanupbranch"
+	source, err := ProvisionSourceRepositoryPath(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := InitializeEmptyRepository(t.Context(), source); err != nil {
+		t.Fatal(err)
+	}
+	w, err := PrepareWithID(t.Context(), source, state, false, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.Path, "saved.txt"), []byte("saved work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, w.Path, "checkout", "-q", "-b", "saved-work")
+	mustGit(t, w.Path, "add", "saved.txt")
+	commit(t, w.Path)
+	mustGit(t, w.Path, "checkout", "-q", "--detach", w.Base)
+
+	hookCalls := 0
+	if err := CleanupWithHook(t.Context(), state, id, func(context.Context) error {
+		hookCalls++
+		return nil
+	}); err == nil {
+		t.Fatal("cleanup succeeded while the provision repository held a saved branch")
+	}
+	if hookCalls != 0 {
+		t.Fatalf("cleanup retirement hook ran %d times before preserved-ref validation failed", hookCalls)
+	}
+	if !IsGitWorktree(t.Context(), source) {
+		t.Fatal("cleanup deleted the provision source repository despite the saved branch")
+	}
+	if got := mustGit(t, source, "rev-parse", "refs/heads/saved-work"); got == w.Base {
+		t.Fatalf("saved branch still points at base %q", got)
+	}
+
+	mustGit(t, source, "branch", "-D", "saved-work")
+	if err := Cleanup(t.Context(), state, id); err != nil {
+		t.Fatalf("cleanup after dropping saved branch: %v", err)
+	}
+	if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("provision source after clean cleanup: %v", err)
+	}
+}
+
+func TestCleanupDetectsBranchCreatedDuringRetirement(t *testing.T) {
+	state := t.TempDir()
+	id := "task-latebranch"
+	source, err := ProvisionSourceRepositoryPath(state, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := InitializeEmptyRepository(t.Context(), source); err != nil {
+		t.Fatal(err)
+	}
+	w, err := PrepareWithID(t.Context(), source, state, false, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retire := func(context.Context) error {
+		if err := os.WriteFile(filepath.Join(w.Path, "late.txt"), []byte("created during retirement"), 0o600); err != nil {
+			return err
+		}
+		mustGit(t, w.Path, "checkout", "-q", "-b", "late-work")
+		mustGit(t, w.Path, "add", "late.txt")
+		commit(t, w.Path)
+		mustGit(t, w.Path, "checkout", "-q", "--detach", w.Base)
+		return nil
+	}
+	if err := CleanupWithHook(t.Context(), state, id, retire); err == nil {
+		t.Fatal("cleanup deleted a branch created while retirement was in progress")
+	}
+	if !IsGitWorktree(t.Context(), source) {
+		t.Fatal("cleanup deleted the provision source repository despite the late saved branch")
+	}
+	if got := mustGit(t, source, "rev-parse", "refs/heads/late-work"); got == w.Base {
+		t.Fatalf("late branch still points at base %q", got)
+	}
+	mustGit(t, source, "branch", "-D", "late-work")
+	if err := Cleanup(t.Context(), state, id); err != nil {
+		t.Fatalf("cleanup after dropping late branch: %v", err)
+	}
+}
+
+func TestCleanupSharedProvisionSourcePreservesSavedBranch(t *testing.T) {
+	state := t.TempDir()
+	ownerID := "task-cacheowner"
+	dependentID := "task-cachedependent"
+	source, err := ProvisionSourceRepositoryPath(state, ownerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := InitializeEmptyRepository(t.Context(), source); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := PrepareWithID(t.Context(), source, state, false, ownerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dependent, err := PrepareWithID(t.Context(), source, state, false, dependentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Cleanup(t.Context(), state, owner.ID); err != nil {
+		t.Fatalf("owner cleanup while dependent worktree remains: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dependent.Path, "saved.txt"), []byte("saved work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, dependent.Path, "checkout", "-q", "-b", "saved-work")
+	mustGit(t, dependent.Path, "add", "saved.txt")
+	commit(t, dependent.Path)
+	mustGit(t, dependent.Path, "checkout", "-q", "--detach", dependent.Base)
+	if err := Cleanup(t.Context(), state, dependent.ID); err == nil {
+		t.Fatal("last dependent cleanup succeeded while the shared provision repository held a saved branch")
+	}
+	if !IsGitWorktree(t.Context(), source) {
+		t.Fatal("dependent cleanup deleted the shared provision source despite the saved branch")
+	}
+	mustGit(t, source, "branch", "-D", "saved-work")
+	if err := Cleanup(t.Context(), state, dependent.ID); err != nil {
+		t.Fatalf("dependent cleanup after dropping saved branch: %v", err)
+	}
+	if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("shared provision source after final cleanup: %v", err)
+	}
+}
+
+func TestInitializeEmptyRepositoryIgnoresInheritedSigningConfig(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "commit.gpgsign")
+	t.Setenv("GIT_CONFIG_VALUE_0", "true")
+	path := filepath.Join(t.TempDir(), "signed-empty-source")
+	if err := InitializeEmptyRepository(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RepositoryHead(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInitializeEmptyRepository(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty-source")
+	if err := InitializeEmptyRepository(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	if !IsGitWorktree(t.Context(), path) {
+		t.Fatalf("%q is not a non-bare Git worktree", path)
+	}
+	head, err := RepositoryHead(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(head) != 40 {
+		t.Fatalf("empty repository head %q", head)
+	}
+	state := t.TempDir()
+	item, err := Prepare(t.Context(), path, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item.Base != head || item.Repository != path || item.Path == path {
+		t.Fatalf("prepared empty workspace %+v head %q", item, head)
+	}
+	if err := InitializeEmptyRepository(t.Context(), path); err == nil {
+		t.Fatal("initializing over an existing repository unexpectedly succeeded")
+	}
+}

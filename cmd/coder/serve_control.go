@@ -1357,11 +1357,14 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	case placement == "" && cloneURL != "":
 		writeServiceError(w, http.StatusBadRequest, errors.New("clone_url requires a target placement"))
 		return
-	case placement == "" && repo == "":
-		writeServiceError(w, http.StatusBadRequest, errors.New("repo is required"))
-		return
-	case placement == "" && !filepath.IsAbs(repo):
+	case placement == "" && repo != "" && !filepath.IsAbs(repo):
 		writeServiceError(w, http.StatusBadRequest, errors.New("repo must be an absolute path"))
+		return
+	case placement == "" && repo == "" && request.InPlace:
+		writeServiceError(w, http.StatusBadRequest, errors.New("a new empty workspace cannot be in-place"))
+		return
+	case placement == "" && repo == "" && issueURL != "":
+		writeServiceError(w, http.StatusBadRequest, errors.New("issue intake requires a repository path or remote clone placement"))
 		return
 	case placement != "" && request.InPlace:
 		writeServiceError(w, http.StatusBadRequest, errors.New("remote intake does not support in-place workspaces"))
@@ -1487,10 +1490,60 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	taskWorkspace, err := workspace.Prepare(r.Context(), repo, c.state, request.InPlace)
-	if err != nil {
-		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("prepare workspace: %w", err))
-		return
+	var taskWorkspace workspace.Workspace
+	if repo == "" {
+		// General-purpose tasks must not require beginners to understand Git or
+		// prepare a coding repository before they can ask for help. Create a
+		// worker-owned empty source repository under the same provision-cache
+		// layout cleanup already understands, then prepare the normal detached
+		// task worktree from its single empty root commit. The agent's output
+		// therefore remains checkpointable and reviewable as a patch even when
+		// the task is writing a document, organizing files, or creating a new
+		// project from scratch.
+		taskID, idErr := workspace.GenerateTaskID()
+		if idErr != nil {
+			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("allocate empty-workspace task ID: %w", idErr))
+			return
+		}
+		source, pathErr := workspace.ProvisionSourceRepositoryPath(c.state, taskID)
+		if pathErr != nil {
+			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("locate empty workspace repository: %w", pathErr))
+			return
+		}
+		if initErr := workspace.InitializeEmptyRepository(r.Context(), source); initErr != nil {
+			// Same worker-owned scratch cleanup as preparation failure below: no
+			// operator content can exist in a repository whose root commit was
+			// never created.
+			_ = os.RemoveAll(filepath.Dir(source))
+			writeServiceError(w, http.StatusBadRequest, fmt.Errorf("initialize empty workspace repository: %w", initErr))
+			return
+		}
+		taskWorkspace, err = workspace.PrepareWithID(r.Context(), source, c.state, false, taskID)
+		if err != nil {
+			// The source is empty worker-owned scratch state. Remove it eagerly on
+			// this creation failure because no operator content can exist yet; the
+			// ordinary shared-cache cleanup path remains authoritative once a
+			// workspace record has been published. Remove a partially registered
+			// worktree before deleting its parent repository so Git metadata is not
+			// stranded pointing at the scratch source.
+			if taskDir, taskErr := workspace.TaskDir(c.state, taskID); taskErr == nil {
+				_ = workspace.RemoveWorktreeRegistration(r.Context(), source, filepath.Join(taskDir, "worktree"))
+				_ = os.RemoveAll(taskDir)
+			}
+			_ = os.RemoveAll(filepath.Dir(source))
+			writeServiceError(w, http.StatusBadRequest, fmt.Errorf("prepare empty workspace: %w", err))
+			return
+		}
+		// Preserve the empty-source provenance after successful preparation.
+		// Branch workspaces copy their source record, so this marker also keeps
+		// review artifact behavior correct for a branch continuation of an empty task.
+		taskWorkspace.EmptyWorkspace = true
+	} else {
+		taskWorkspace, err = workspace.Prepare(r.Context(), repo, c.state, request.InPlace)
+		if err != nil {
+			writeServiceError(w, http.StatusBadRequest, fmt.Errorf("prepare workspace: %w", err))
+			return
+		}
 	}
 	taskWorkspace.SessionBackend = workspace.SessionBackendSharedSQL
 	storeCfg, err := t3.LoadServiceStoreConfig(c.state)
@@ -1652,7 +1705,7 @@ func serviceWorkspaceFor(ctx context.Context, state, id string) (t3.ServiceWorks
 			return serviceWorkspaceConfig(ctx, state, id, false)
 		},
 		ObserveRun: func(ctx context.Context, thread string, result t3.Result) {
-			writeServiceIssueArtifacts(ctx, state, id, thread, result, cfg.ExpectedServiceStoreFingerprint)
+			writeServiceReviewArtifacts(ctx, state, id, thread, result, cfg.ExpectedServiceStoreFingerprint)
 		},
 	}, nil
 }
@@ -1663,12 +1716,14 @@ type serviceArtifactError struct {
 	Error string    `json:"error"`
 }
 
-// writeServiceIssueArtifacts gives service-started issue tasks the same local
-// review artifacts as headless CLI runs. The hook is intentionally best-effort
+// writeServiceReviewArtifacts gives service-started issue tasks the same local
+// review artifacts as headless CLI issue runs. Empty workspaces are included
+// because their operator did not provide another project checkout in which
+// the created files can be reviewed. The hook is intentionally best-effort
 // because the model's durable result is already authoritative; artifact I/O
 // failures are appended to a local diagnostic file instead of rewriting the
 // run outcome or causing a replay loop.
-func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, result t3.Result, expectedStoreFingerprint string) {
+func writeServiceReviewArtifacts(ctx context.Context, state, id, thread string, result t3.Result, expectedStoreFingerprint string) {
 	// Operators cancel runs precisely when they still need a trustworthy local
 	// review artifact. Artifact generation therefore gets a bounded
 	// cancellation-independent context; without it the first Git metadata read
@@ -1699,11 +1754,11 @@ func writeServiceIssueArtifacts(ctx context.Context, state, id, thread string, r
 		// revised execution is still evidence for the same issue.
 		return
 	}
-	if w.IssueURL == "" {
+	if w.IssueURL == "" && !w.EmptyWorkspace {
 		return
 	}
 	transport = true
-	if _, patchError := writeIssuePatchArtifact(artifactCtx, state, w, io.Discard); patchError != "" {
+	if _, patchError := writeCurrentPatchArtifact(artifactCtx, state, w, io.Discard); patchError != "" {
 		recordServiceArtifactError(state, id, "patch", errors.New(patchError))
 	}
 	cursors, err := readIssueEvidenceCursorSnapshot(state, id)

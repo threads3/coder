@@ -29,6 +29,8 @@ jobs:
         run: |
           node --check cmd/coder/console.js
           node --check cmd/coder/console_markdown.js
+          node --check cmd/coder/console_i18n.js
+          node --check cmd/coder/console_i18n_test.js
           node --check cmd/coder/console_e2e.js
           node --check desktop/main.js
           node --check desktop/preload.js
@@ -37,6 +39,7 @@ jobs:
           node --check desktop/smoke-dist.js
           node --check desktop/smoke-packaged-launch.js
           node --test cmd/coder/console_markdown_test.js
+          node --test cmd/coder/console_i18n_test.js
       - name: install desktop shell
         run: npm ci --prefix desktop
       - name: install browser regression dependencies

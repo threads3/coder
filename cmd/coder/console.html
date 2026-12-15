@@ -6,6 +6,7 @@
   <title>coder console</title>
   <link rel="stylesheet" href="./console.css">
   <script src="./console_markdown.js" defer></script>
+  <script src="./console_i18n.js" defer></script>
   <script src="./console.js" defer></script>
 </head>
 <body class="browser-unverified" data-view="tasks">
@@ -24,6 +25,7 @@
       </nav>
       <div class="sidebar-actions" role="group" aria-label="Console actions">
         <button id="clearTokenButton" type="button" class="sidebar-action hidden" aria-label="Disconnect" title="Disconnect"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.8v4.7"/><path d="M11.1 4.7a4.2 4.2 0 1 1-6.2 0"/></svg><span class="sidebar-action-label">Disconnect</span></button>
+        <button id="languageToggle" type="button" class="sidebar-action" aria-label="Switch language" title="Switch language"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2z"/><path d="M2.2 6h11.6M2.2 10h11.6M8 2c1.8 1.7 2.7 3.7 2.7 6S9.8 12.3 8 14c-1.8-1.7-2.7-3.7-2.7-6S6.2 3.7 8 2z"/></svg><span class="sidebar-action-label">中文</span></button>
         <button id="themeToggle" type="button" class="sidebar-action" aria-label="Light theme" title="Light theme"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.8 2.5a5.7 5.7 0 1 0 2.7 10.1A6.8 6.8 0 0 1 10.8 2.5z"/></svg><span class="sidebar-action-label">Light theme</span></button>
         <button id="refreshButton" type="button" class="sidebar-action" aria-label="Refresh" title="Refresh"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.7v2.8h-2.8"/></svg><span class="sidebar-action-label">Refresh</span></button>
         <button id="scanButton" type="button" class="sidebar-action" aria-label="Scan tasks" title="Scan tasks"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4"/><path d="M10 10l3.2 3.2"/></svg><span class="sidebar-action-label">Scan tasks</span></button>
@@ -70,7 +72,7 @@
                 </div>
                 <div class="sessions-toolbar">
                   <input id="taskFilter" type="search" placeholder="Filter  /" aria-label="Filter sessions">
-                  <button id="newConversationButton" type="button" class="secondary" aria-label="Start a new conversation">New</button>
+                  <button id="newConversationButton" type="button" class="secondary">New</button>
                 </div>
               </div>
               <div id="taskWarnings"></div>
@@ -82,13 +84,13 @@
                 <div class="home-hero">
                   <div class="home-brand" aria-hidden="true"><span class="home-brand-mark">&gt;_</span><span class="home-brand-name">coder</span></div>
                   <h2>What should coder work on?</h2>
-                  <p>Describe a coding task. Coder will work in an isolated workspace, validate the result, and continue the conversation here.</p>
+                  <p>Describe what you want done. Coder can start in a new isolated workspace or use a project folder you provide, validate the result, and continue the conversation here.</p>
                   <form id="quickIntakeForm" class="home-composer">
-                    <label class="sr-only" for="quickPrompt">Describe the coding task</label>
-                    <textarea id="quickPrompt" name="prompt" rows="4" placeholder="Ask coder to fix a bug, build a feature, or review your code"></textarea>
+                    <label class="sr-only" for="quickPrompt">Describe the task</label>
+                    <textarea id="quickPrompt" name="prompt" rows="4" placeholder="Ask coder to fix a problem, create something, organize files, or improve this workspace"></textarea>
                     <div class="home-composer-controls">
-                      <label class="sr-only" for="quickSource">Repository path or clone URL</label>
-                      <input id="quickSource" name="source" autocomplete="off" placeholder="/absolute/path/to/repo">
+                      <label class="sr-only" for="quickSource">Project folder (optional)</label>
+                      <input id="quickSource" name="source" autocomplete="off" placeholder="Optional: /absolute/path/to/project">
                       <details class="home-advanced">
                         <summary>Options</summary>
                         <div class="home-advanced-grid">
@@ -109,9 +111,9 @@
                     </div>
                   </form>
                   <div class="home-suggestions" aria-label="Task suggestions">
-                    <button type="button" class="ghost" data-suggested-prompt="Fix the failing tests in this repository, identify the root cause, and validate the fix.">Fix failing tests</button>
-                    <button type="button" class="ghost" data-suggested-prompt="Implement a focused feature in this repository and include regression tests with evidence.">Build a feature</button>
-                    <button type="button" class="ghost" data-suggested-prompt="Review the recent changes in this repository for correctness and security risks, then fix the highest-value issue.">Review and fix</button>
+                    <button type="button" class="ghost" data-suggested-prompt="Find the most important problem in this workspace, fix it, and show what you validated.">Fix a problem</button>
+                    <button type="button" class="ghost" data-suggested-prompt="Create the file, feature, or document I describe, then validate the result before reporting back.">Create something</button>
+                    <button type="button" class="ghost" data-suggested-prompt="Organize this workspace, explain the changes you recommend, and improve the most valuable item.">Organize files</button>
                   </div>
                   <div class="empty-actions">
                     <button id="emptyIntakeButton" type="button" class="ghost">Advanced intake</button>
@@ -332,14 +334,14 @@
             <div class="pane-header">
               <div>
                 <h2>New task</h2>
-                <p class="muted small">Start with the conversation; repository and execution controls stay secondary.</p>
+                <p class="muted small">Start with the conversation. Leave the project folder empty to create something new, or provide a project folder when you want coder to work there.</p>
               </div>
             </div>
             <form id="intakeForm" class="form-grid intake-form">
               <label class="span-two intake-primary">Message coder
-                <textarea name="prompt" rows="8" placeholder="Describe the change you want. Coder will work in the repository, validate it, and continue the conversation here…"></textarea>
+                <textarea name="prompt" rows="8" placeholder="Describe what you want done. Coder will work in the workspace, validate it, and continue the conversation here…"></textarea>
               </label>
-              <label>Repository absolute path <input name="repo" placeholder="/absolute/path/to/repo"></label>
+              <label>Project folder (optional) <input name="repo" placeholder="Optional: /absolute/path/to/project"></label>
               <label>Clone URL <input name="clone_url" placeholder="https://example.com/owner/repo.git"></label>
               <details class="span-two advanced-options">
                 <summary>Advanced intake options</summary>
