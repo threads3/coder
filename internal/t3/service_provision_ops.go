@@ -42,12 +42,14 @@ func (s *Service) StartRemoteBranchProvision(ctx context.Context, task, target s
 	}
 	existing, readErr := s.store.ServiceProvision(ctx, task)
 	if readErr == nil && reflect.DeepEqual(existing.Spec, spec) &&
-		(existing.TargetPlacement == target || existing.State == ServiceProvisionFailed) {
-		// Failed branch rows are returned even after migration changed the
-		// source's active placement: the explicit POST retry is the only safe
-		// point that may retarget that preallocated identity. Pending or in-flight
-		// rows must never silently move because their worker may already be
-		// materializing the original target.
+		(existing.TargetPlacement == target || existing.State == ServiceProvisionFailed || existing.State == ServiceProvisionCompleted) {
+		// Completed branch rows are terminal idempotency evidence: replaying the
+		// same key after migration must report that exact branch rather than
+		// confusing its original materialization placement with a request to
+		// create it again. Failed rows are also returned across placements because
+		// the explicit POST retry is the only safe point that may retarget that
+		// preallocated identity. Pending or in-flight rows must never silently
+		// move because their worker may already be materializing the original target.
 		return existing, false, nil
 	}
 	return ServiceProvision{}, false, err

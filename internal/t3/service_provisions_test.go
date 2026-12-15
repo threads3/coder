@@ -274,3 +274,45 @@ func TestRemoteBranchProvisionRetryCanRetargetAfterMove(t *testing.T) {
 		t.Fatalf("new target pending = %+v, %v", pending, err)
 	}
 }
+
+// TestRemoteBranchProvisionCompletedReplaySurvivesSourceMove pins terminal
+// idempotency: once the deterministic branch exists, replaying the same key is
+// a read of that logical mutation, not a request to materialize it again on the
+// source's new placement.
+func TestRemoteBranchProvisionCompletedReplaySurvivesSourceMove(t *testing.T) {
+	dir := serviceTestRoot(t)
+	store, err := OpenServiceStore(filepath.Join(dir, "service", "coder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	service, err := NewService(ServiceConfig{Store: store, DisableWorkers: true, Token: "test-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	ctx := t.Context()
+	spec := ServiceProvisionSpec{
+		Version:             1,
+		SourceKind:          ServiceProvisionSourceBranch,
+		Source:              "task-source-complete",
+		BranchBoundaryEntry: "0123456789abcdef",
+		BranchCheckpoint:    "0123456789abcdef01234567",
+		BranchSourceThread:  ServiceThreadID("task-source-complete"),
+	}
+	started, created, err := service.StartRemoteBranchProvision(ctx, "task-branch-complete", "coder-exec-old", spec)
+	if err != nil || !created {
+		t.Fatalf("start completed branch fixture = %+v %v %v", started, created, err)
+	}
+	claimed, ok, err := store.ClaimServiceProvision(ctx, "task-branch-complete", "worker-old", started.Revision)
+	if err != nil || !ok {
+		t.Fatalf("claim completed branch fixture = %v %v", ok, err)
+	}
+	if _, err := store.CompleteServiceProvision(ctx, "task-branch-complete", "worker-old", "", "", claimed.Revision); err != nil {
+		t.Fatal(err)
+	}
+	existing, created, err := service.StartRemoteBranchProvision(ctx, "task-branch-complete", "coder-exec-new", spec)
+	if err != nil || created || existing.State != ServiceProvisionCompleted || existing.TargetPlacement != "coder-exec-old" {
+		t.Fatalf("completed branch replay after source move = %+v created=%v err=%v", existing, created, err)
+	}
+}
