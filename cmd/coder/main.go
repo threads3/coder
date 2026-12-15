@@ -272,7 +272,7 @@ func runHeadless(ctx context.Context, w workspace.Workspace, cfg t3.Config, stat
 		fmt.Fprintln(stderr, "coder:", err)
 		result.Status = t3.Failed
 	}
-	patchFile, patchError := writeCurrentPatchArtifact(ctx, state, w, stderr)
+	patchFile, patchError := writeIssuePatchArtifact(ctx, state, w, stderr)
 	evidenceFile, evidenceError := writeIssueEvidenceArtifact(state, w, result)
 	if evidenceError != nil {
 		fmt.Fprintln(stderr, "coder: test evidence artifact unavailable:", evidenceError)
@@ -335,6 +335,17 @@ func writeCurrentPatchArtifact(ctx context.Context, state string, w workspace.Wo
 		return "", err.Error()
 	}
 	return artifact.Path, ""
+}
+
+// writeIssuePatchArtifact is the legacy headless automatic artifact path. The
+// CLI compatibility contract still pays for automatic patch extraction only on
+// GitHub-issue tasks; the service console uses writeCurrentPatchArtifact for
+// every general-agent task because its review surface depends on that signal.
+func writeIssuePatchArtifact(ctx context.Context, state string, w workspace.Workspace, stderr io.Writer) (string, string) {
+	if w.IssueURL == "" {
+		return "", ""
+	}
+	return writeCurrentPatchArtifact(ctx, state, w, stderr)
 }
 
 func exitCode(status t3.Status) int {

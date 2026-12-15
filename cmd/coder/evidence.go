@@ -84,10 +84,17 @@ func writeIssueEvidenceArtifact(state string, w workspace.Workspace, result t3.R
 // after the evidence merge succeeds, so interrupted service workers re-read
 // exactly the committed messages that never made it into the prior artifact.
 func writeIssueEvidenceArtifactWithCursors(state string, w workspace.Workspace, result t3.Result, threadCursors map[string]int64) (string, error) {
-	// The artifact predates coder's general-agent scope and keeps its historical
-	// "issue" name, but evidence is now task-scoped rather than issue-scoped:
-	// file, analysis, and empty-workspace tasks need the same validation audit
-	// as GitHub issue work.
+	if w.IssueURL == "" && !w.EmptyWorkspace {
+		return "", nil
+	}
+	return writeTaskEvidenceArtifactWithCursors(state, w, result, threadCursors)
+}
+
+// writeTaskEvidenceArtifactWithCursors is the service console's task-scoped
+// form. It intentionally remains separate from the legacy headless issue-only
+// path above: coder is a general workspace agent in the service UI, while the
+// headless JSONL compatibility contract is unchanged by this console milestone.
+func writeTaskEvidenceArtifactWithCursors(state string, w workspace.Workspace, result t3.Result, threadCursors map[string]int64) (string, error) {
 	task, err := workspace.TaskDir(state, w.ID)
 	if err != nil {
 		return "", err

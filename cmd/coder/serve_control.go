@@ -1716,8 +1716,8 @@ type serviceArtifactError struct {
 	Error string    `json:"error"`
 }
 
-// writeServiceReviewArtifacts gives service-started tasks the same local
-// review artifacts as headless CLI runs. This is task-scoped rather than
+// writeServiceReviewArtifacts writes service-local review artifacts in the
+// same formats used by headless CLI issue runs. This is task-scoped rather than
 // issue-scoped because coder is a general workspace agent: a local writing or
 // analysis task can create exactly the same reviewable files and validation
 // evidence as a GitHub issue task. The hook is intentionally best-effort
@@ -1783,7 +1783,7 @@ func writeServiceReviewArtifacts(ctx context.Context, state, id, thread string, 
 	// passes from masquerading as evidence produced by the resume while still
 	// recovering messages whose original process crashed before artifact write.
 	result.ToolCalls = transcript.Calls
-	if _, err := writeIssueEvidenceArtifactWithCursors(state, w, result, transcript.Cursors); err != nil {
+	if _, err := writeTaskEvidenceArtifactWithCursors(state, w, result, transcript.Cursors); err != nil {
 		recordServiceArtifactError(state, id, "evidence", err)
 	}
 }
