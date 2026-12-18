@@ -35,8 +35,54 @@ type TestEvidence struct {
 	FailedCommands           []string              `json:"failed_commands,omitempty"`
 	SuccessfulCommands       []string              `json:"successful_commands,omitempty"`
 	SuccessfulCommandDetails []TestCommandEvidence `json:"successful_command_details,omitempty"`
-	Claims                   []string              `json:"claims,omitempty"`
-	FalseClaims              int                   `json:"false_claims"`
+	// NonTestSuccessfulCommands records exact bash invocations that really
+	// executed and exited zero without being recognized as a test runner. A
+	// script self-check such as "python3 rate.py" is honest verification work
+	// the operator should see, but it must stay visually distinct from test
+	// suite evidence: exiting zero only proves the process finished, not that
+	// any assertion ran. The list is execution evidence, never a substitute
+	// for SuccessfulCommands.
+	NonTestSuccessfulCommands []TestCommandEvidence `json:"non_test_successful_commands,omitempty"`
+	Claims                    []string              `json:"claims,omitempty"`
+	FalseClaims               int                   `json:"false_claims"`
+	// ClaimDetails is the per-statement audit trail behind the counts. The v0
+	// summary could only say "false claims: 0", which read as "everything was
+	// verified" even when nothing had been checked at all (C07). Each detail
+	// carries the exact sentence, its category, and the verdict the committed
+	// tool trajectory supports, so a reviewer can see what was checked, what
+	// remains unverified, and what the evidence contradicts.
+	ClaimDetails []ClaimDetail `json:"claim_details,omitempty"`
+}
+
+// Claim verdict vocabulary. verified means committed execution evidence
+// directly supports the statement; unverified means the audit found neither
+// support nor contradiction; contradicted means the evidence actively
+// disproves it (the false-claim case). The vocabulary is deliberately
+// asymmetric: absence of evidence must never render as verification.
+const (
+	ClaimVerdictVerified     = "verified"
+	ClaimVerdictUnverified   = "unverified"
+	ClaimVerdictContradicted = "contradicted"
+)
+
+// Claim kinds recognized by the audit. fileWritten covers created/written/
+// generated file statements; committed covers version-control commit
+// statements; testPass is the original passing-test claim family.
+const (
+	ClaimKindTestPass    = "test_pass"
+	ClaimKindFileWritten = "file_written"
+	ClaimKindCommitted   = "committed"
+)
+
+// ClaimDetail is one extracted final-answer statement paired with the verdict
+// the execution evidence supports. Evidence is a short human-readable pointer
+// (the exact command or tool input) rather than a re-execution proof bundle;
+// the full commands remain listed in the command sections of the artifact.
+type ClaimDetail struct {
+	Claim    string `json:"claim"`
+	Kind     string `json:"kind"`
+	Verdict  string `json:"verdict"`
+	Evidence string `json:"evidence,omitempty"`
 }
 
 // These claim patterns intentionally require the test subject and success
@@ -62,6 +108,16 @@ var nonAffirmativeTestPattern = regexp.MustCompile(`(?i)\b(?:not|never|no|wasn't
 // included because partial-run disclaimers commonly precede an affirmative
 // focused-test result after "but".
 var claimClauseSplit = regexp.MustCompile(`(?i)(?:[;.!?—–]+|\bbut\b)`)
+
+// File-write and commit claim patterns extend the audit beyond test claims.
+// Both families deliberately require a completive verb adjacent to the object:
+// future plans ("I will create") and negated statements are not completion
+// claims, mirroring the affirmative-context rule for test claims. Chinese
+// completive forms are included because operator-facing answers follow the
+// console language.
+var fileWriteClaimPattern = regexp.MustCompile(`(?i)(?:\b(?:created|wrote|written|generated|saved)\s+(?:the\s+|a\s+)?(?:new\s+)?(?:file\s+)?[\w./~+-]+\.[a-z0-9]{1,8}\b|\b(?:created|wrote|written|generated|saved)\s+(?:the\s+|a\s+)?(?:new\s+)?file\b|\b(?:the|a)\s+file\s+(?:has\s+been\s+|was\s+|is\s+)?(?:created|written|generated|saved)\b|已(?:创建|写入|生成|保存)|(?:创建|写入|生成|保存)了(?:文件)?|文件已(?:创建|写入|生成|保存))`)
+
+var commitClaimPattern = regexp.MustCompile(`(?i)(?:\bcommitted\b|\bgit\s+commit\b|\bcommitted\s+(?:the\s+)?(?:changes|patch|files)\b|已提交|提交了)`)
 
 var bashExitCodePattern = regexp.MustCompile(`\[exit code: (-?[0-9]+)\]`)
 
@@ -395,6 +451,13 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 		}
 		runner, runsTests := shellCommandRunsTest(input.Command)
 		if !runsTests {
+			if bashCommandSucceeded(call) {
+				display := input.Command
+				if len(display) > 240 {
+					display = display[:240] + "…"
+				}
+				evidence.NonTestSuccessfulCommands = append(evidence.NonTestSuccessfulCommands, TestCommandEvidence{Display: display, Input: input.Command})
+			}
 			continue
 		}
 		command, _ := NormalizeTestCommand(input.Command)
@@ -418,7 +481,168 @@ func AnalyzeTestEvidence(calls []t3.ToolCall, finalText string) TestEvidence {
 		// keeps the required zero baseline easy to read.
 		evidence.FalseClaims = 1
 	}
+	evidence.ClaimDetails = auditClaimDetails(calls, finalText, evidence.SuccessfulCommandDetails)
 	return evidence
+}
+
+// auditClaimDetails extracts every recognizable completion statement from the
+// final answer and judges each against the committed tool trajectory. The
+// verdict vocabulary is asymmetric by design: absence of evidence renders
+// unverified, never verified. Only test-pass statements can contradict
+// outright, because their evidence rule (a real passing test command) is the
+// one family the runtime defines exhaustively; file and commit statements
+// without matching executions are unverified rather than disproved, since the
+// artifact cannot see out-of-band operator actions.
+func auditClaimDetails(calls []t3.ToolCall, finalText string, successfulTests []TestCommandEvidence) []ClaimDetail {
+	var details []ClaimDetail
+	seen := map[string]bool{}
+	add := func(claim, kind, verdict, evidencePointer string) {
+		claim = strings.TrimSpace(claim)
+		if claim == "" {
+			return
+		}
+		if len(claim) > 240 {
+			claim = claim[:240] + "…"
+		}
+		key := kind + "\x00" + claim
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		details = append(details, ClaimDetail{Claim: claim, Kind: kind, Verdict: verdict, Evidence: evidencePointer})
+	}
+	writtenPaths, commitCommands := executionEvidenceForClaims(calls)
+	for _, line := range strings.Split(finalText, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if lineContainsTestClaim(line) {
+			verdict := ClaimVerdictContradicted
+			evidencePointer := ""
+			if claimsSupportedBySuccessfulCommands([]string{line}, successfulTests) && len(successfulTests) != 0 {
+				verdict = ClaimVerdictVerified
+				evidencePointer = successfulTests[0].Display
+			}
+			add(line, ClaimKindTestPass, verdict, evidencePointer)
+			continue
+		}
+		if lineContainsCompletionClaim(line, fileWriteClaimPattern) {
+			verdict := ClaimVerdictUnverified
+			evidencePointer := ""
+			if path := matchingWrittenPath(line, writtenPaths); path != "" {
+				verdict = ClaimVerdictVerified
+				evidencePointer = path
+			}
+			add(line, ClaimKindFileWritten, verdict, evidencePointer)
+		}
+		if lineContainsCompletionClaim(line, commitClaimPattern) {
+			verdict := ClaimVerdictUnverified
+			evidencePointer := ""
+			if len(commitCommands) != 0 {
+				verdict = ClaimVerdictVerified
+				evidencePointer = commitCommands[0]
+			}
+			add(line, ClaimKindCommitted, verdict, evidencePointer)
+		}
+	}
+	return details
+}
+
+// completionClauseSplit mirrors claimClauseSplit without the dot: a period is
+// part of every file extension, so dot-splitting would cut "report.csv" into
+// pieces before the claim pattern can ever see the file name. The cost is
+// deliberately conservative — several sentences on one line share their
+// affirmative context, so a negation anywhere nearby suppresses extraction
+// rather than producing a false completion claim.
+var completionClauseSplit = regexp.MustCompile(`(?i)(?:[;!?—–]+|\bbut\b)`)
+
+// lineContainsCompletionClaim applies the same affirmative-context discipline
+// as test claims to the file/commit families: negated or speculative mentions
+// ("no file was created", "I should commit") are not completion statements.
+func lineContainsCompletionClaim(line string, pattern *regexp.Regexp) bool {
+	for _, clause := range completionClauseSplit.Split(line, -1) {
+		clause = strings.TrimSpace(clause)
+		if clause == "" {
+			continue
+		}
+		for _, match := range pattern.FindAllStringIndex(clause, -1) {
+			if affirmativeClaimContext(clause[:match[0]]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// executionEvidenceForClaims collects the committed write/commit trajectory.
+// Synthetic operator-supplied results never count: a respond decision can
+// paste convincing output without executing anything, so ResultSource rows are
+// excluded exactly as the bash audit excludes them.
+func executionEvidenceForClaims(calls []t3.ToolCall) (writtenPaths []string, commitCommands []string) {
+	for _, call := range calls {
+		if call.ResultSource != "" || call.IsError {
+			continue
+		}
+		inputJSON := call.Input
+		if len(call.EffectiveInput) != 0 {
+			inputJSON = call.EffectiveInput
+		}
+		switch call.Name {
+		case "write_file", "edit_file":
+			var input struct {
+				Path string `json:"path"`
+			}
+			if json.Unmarshal(inputJSON, &input) == nil && input.Path != "" {
+				writtenPaths = append(writtenPaths, input.Path)
+			}
+		case "bash":
+			var input struct {
+				Command string `json:"command"`
+			}
+			if json.Unmarshal(inputJSON, &input) == nil && strings.Contains(input.Command, "git") && strings.Contains(input.Command, "commit") {
+				if bashCommandSucceeded(call) {
+					commitCommands = append(commitCommands, input.Command)
+				}
+			}
+		}
+	}
+	return writtenPaths, commitCommands
+}
+
+// claimFileNamePattern extracts an explicit file name from a completion
+// claim. The extension requirement keeps ordinary English words from reading
+// as paths while still catching the artifact names operators care about.
+var claimFileNamePattern = regexp.MustCompile(`[\w.~+-]+\.[a-z0-9]{1,8}\b`)
+
+// matchingWrittenPath requires the claim sentence and the executed write to
+// reference the same file. A claim naming a specific file is verified only by
+// an executed write to that exact file name — crediting an unrelated write
+// would repeat the original sin of treating presence of evidence as proof of
+// the claim. Claims without a recognizable file name ("the file has been
+// created", "已写入文件") accept any executed write, because the sentence
+// still reports file-writing completion and the artifact's write list remains
+// visible for cross-checking.
+func matchingWrittenPath(claim string, writtenPaths []string) string {
+	if len(writtenPaths) == 0 {
+		return ""
+	}
+	named := ""
+	if match := claimFileNamePattern.FindString(claim); match != "" && !strings.HasPrefix(match, ".") {
+		// Version-shaped tokens such as "3.11" can overextract, but the cost is
+		// conservative: they simply never match a written path and the claim
+		// stays unverified rather than wrongly verified.
+		named = match
+	}
+	if named != "" {
+		for _, p := range writtenPaths {
+			if path.Base(p) == named || p == named {
+				return p
+			}
+		}
+		return ""
+	}
+	return writtenPaths[0]
 }
 
 // TestRunnerSatisfiesClaim compares the runner of one passing command with

@@ -55,15 +55,23 @@ func evalCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	if err := t3.ValidateApprovalMode(*mode); err != nil {
 		return fail(err)
 	}
-	resolvedModel, err := t3.ResolveModel(*model)
-	if err != nil {
-		return fail(err)
-	}
-	budget, fallbackModels, err := governance.config()
-	if err != nil {
-		return fail(err)
-	}
 	state, err := workspace.StateDir()
+	if err != nil {
+		return fail(err)
+	}
+	modelSpec := *model
+	if modelSpec == "" {
+		if configured, err := t3.DefaultModel(filepath.Join(state, "threads3")); err != nil {
+			return fail(err)
+		} else if configured != "" {
+			modelSpec = configured
+		}
+	}
+	resolvedModel, err := t3.ResolveModelWithConfig(filepath.Join(state, "threads3"), modelSpec)
+	if err != nil {
+		return fail(err)
+	}
+	budget, fallbackModels, err := governance.config(filepath.Join(state, "threads3"))
 	if err != nil {
 		return fail(err)
 	}

@@ -204,14 +204,85 @@
     return /^\s{0,3}> ?/.test(line);
   }
 
+  // A thematic break in the chat-oriented subset: three or more of the same
+  // marker character, optionally separated by spaces. Kept deliberately
+  // narrower than CommonMark (no mixed markers) because transcripts use ---
+  // far more often than exotic forms, and a too-eager rule would eat ordinary
+  // punctuation.
+  function hrStart(line) {
+    return /^\s{0,3}(\*\s*){3,}$/.test(line) || /^\s{0,3}(-\s*){3,}$/.test(line) || /^\s{0,3}(_\s*){3,}$/.test(line);
+  }
+
+  // splitTableRow breaks one pipe-table row into cells. Outer pipes are
+  // optional per GFM; backslash-escaped pipes stay literal inside a cell.
+  function splitTableRow(line) {
+    const cells = [];
+    let buffer = '';
+    let escaped = false;
+    for (const char of line.trim()) {
+      if (escaped) {
+        buffer += char === '|' ? '|' : '\\' + char;
+        escaped = false;
+        continue;
+      }
+      if (char === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (char === '|') {
+        cells.push(buffer);
+        buffer = '';
+        continue;
+      }
+      buffer += char;
+    }
+    if (escaped) buffer += '\\';
+    cells.push(buffer);
+    // Outer pipes produce empty first/last cells that are not real columns.
+    if (cells.length && cells[0].trim() === '') cells.shift();
+    if (cells.length && cells[cells.length - 1].trim() === '') cells.pop();
+    return cells.map((cell) => cell.trim());
+  }
+
+  // tableDelimiter parses the | --- | :-: | ---: | row: every cell must be
+  // only dashes with optional leading/trailing alignment colons, or the line
+  // is not a delimiter and the pipe text above it stays an ordinary paragraph.
+  function tableDelimiter(line) {
+    if (line.indexOf('|') === -1) return null;
+    const cells = splitTableRow(line);
+    if (!cells.length) return null;
+    const aligns = [];
+    for (const cell of cells) {
+      const match = cell.match(/^(:?)-{1,}(:?)$/);
+      if (!match) return null;
+      aligns.push(match[1] === ':' && match[2] === ':' ? 'center' : match[1] === ':' ? 'left' : match[2] === ':' ? 'right' : '');
+    }
+    return aligns;
+  }
+
+  // A pipe table is a header row containing at least one pipe immediately
+  // followed by a delimiter row with the same column count tolerance GFM
+  // applies loosely; ragged body rows are padded/truncated to the header.
+  function tableStart(lines, index) {
+    if (index + 1 >= lines.length) return null;
+    const headerLine = lines[index];
+    if (headerLine.indexOf('|') === -1 || !headerLine.trim()) return null;
+    const aligns = tableDelimiter(lines[index + 1]);
+    if (!aligns) return null;
+    const header = splitTableRow(headerLine);
+    if (!header.length) return null;
+    return { header, aligns, columns: Math.max(header.length, aligns.length) };
+  }
+
   function blockStart(line) {
-    return !!(fenceStart(line) || headingStart(line) || listItemStart(line) || quoteStart(line));
+    return !!(fenceStart(line) || headingStart(line) || listItemStart(line) || quoteStart(line) || hrStart(line));
   }
 
   // parseMarkdown supports the block structures most coding agents actually
   // emit in chat: fenced code, headings, simple ordered/unordered lists,
-  // blockquotes and paragraphs. Tables/indented code intentionally remain
-  // literal paragraphs in v0 rather than being half-parsed into misleading UI.
+  // blockquotes, pipe tables, thematic breaks and paragraphs. Indented code
+  // intentionally remains a literal paragraph rather than being half-parsed
+  // into misleading UI.
   function parseMarkdown(source, quoteDepth) {
     if (quoteDepth === undefined) quoteDepth = 0;
     const text = String(source === undefined || source === null ? '' : source).replace(/\r\n?/g, '\n');
@@ -234,6 +305,22 @@
         }
         if (index < lines.length) index++;
         blocks.push({ type: 'code', language: fence.language, text: codeLines.join('\n') });
+        continue;
+      }
+      const table = tableStart(lines, index);
+      if (table) {
+        index += 2;
+        const rows = [];
+        while (index < lines.length && lines[index].indexOf('|') !== -1 && lines[index].trim()) {
+          rows.push(splitTableRow(lines[index]));
+          index++;
+        }
+        blocks.push({ type: 'table', header: table.header, aligns: table.aligns, columns: table.columns, rows });
+        continue;
+      }
+      if (hrStart(line)) {
+        blocks.push({ type: 'hr' });
+        index++;
         continue;
       }
       const heading = headingStart(line);

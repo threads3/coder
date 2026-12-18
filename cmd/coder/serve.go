@@ -96,7 +96,17 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return fail(err)
 	}
-	budget, fallbackModels, err := governance.config()
+	if *model == "" {
+		// Console intake treats the service launch model as its default. An
+		// operator-configured default fills the same gap when the flag is
+		// absent; environment auto-selection remains the final fallback.
+		if configured, err := t3.DefaultModel(filepath.Join(state, "threads3")); err != nil {
+			return fail(err)
+		} else if configured != "" {
+			*model = configured
+		}
+	}
+	budget, fallbackModels, err := governance.config(filepath.Join(state, "threads3"))
 	if err != nil {
 		return fail(err)
 	}
@@ -179,7 +189,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return fail(err)
 	}
 	issueWebhookWake := make(chan serviceIssueWebhookWake, githubWebhookWakeDepth)
-	control := serviceControl{state: state, service: service, launch: launch, tokenFile: *tokenFile, restoreOps: newServiceRestoreTracker(), githubWebhookSecret: webhookSecret, githubWebhookWake: issueWebhookWake}
+	control := serviceControl{state: state, service: service, launch: launch, tokenFile: *tokenFile, restoreOps: newServiceRestoreTracker(), githubWebhookSecret: webhookSecret, githubWebhookWake: issueWebhookWake, issuePollInterval: *issuePollInterval}
 	// Embedded serve intentionally has no workspace filesystem watcher, but
 	// already admitted migration and provisioning rows cannot wait for a manual
 	// scan on the only process capable of materializing them. Registration and

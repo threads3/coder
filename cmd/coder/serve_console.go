@@ -6,16 +6,21 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"embed"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
@@ -33,39 +38,48 @@ var consoleAssets embed.FS
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 type serviceTaskSummary struct {
-	TaskID              string   `json:"task_id"`
-	Agent               string   `json:"agent"`
-	Thread              string   `json:"thread_id,omitempty"`
-	Repository          string   `json:"repository"`
-	Workspace           string   `json:"workspace"`
-	InPlace             bool     `json:"in_place"`
-	Model               string   `json:"model,omitempty"`
-	ApprovalMode        string   `json:"approval_mode,omitempty"`
-	SessionBackend      string   `json:"session_backend,omitempty"`
-	IssueURL            string   `json:"issue_url,omitempty"`
-	IssueRepository     string   `json:"issue_repository,omitempty"`
-	IssueNumber         int      `json:"issue_number,omitempty"`
-	IssueTitle          string   `json:"issue_title,omitempty"`
-	OpeningTitle        string   `json:"opening_title,omitempty"`
-	BranchSourceTaskID  string   `json:"branch_source_task_id,omitempty"`
-	BranchBoundaryEntry string   `json:"branch_boundary_entry,omitempty"`
-	PublishedURL        string   `json:"published_url,omitempty"`
-	Checkpoint          string   `json:"checkpoint_id,omitempty"`
-	Registered          bool     `json:"registered"`
-	Remote              bool     `json:"remote,omitempty"`
-	RemotePlacement     string   `json:"remote_placement,omitempty"`
-	RemoteWorkers       []string `json:"remote_workers,omitempty"`
-	RemoteStale         bool     `json:"remote_stale,omitempty"`
-	RemoteRegistered    bool     `json:"remote_registered,omitempty"`
+	TaskID              string `json:"task_id"`
+	Agent               string `json:"agent"`
+	Thread              string `json:"thread_id,omitempty"`
+	Repository          string `json:"repository"`
+	Workspace           string `json:"workspace"`
+	InPlace             bool   `json:"in_place"`
+	Model               string `json:"model,omitempty"`
+	ApprovalMode        string `json:"approval_mode,omitempty"`
+	SessionBackend      string `json:"session_backend,omitempty"`
+	IssueURL            string `json:"issue_url,omitempty"`
+	IssueRepository     string `json:"issue_repository,omitempty"`
+	IssueNumber         int    `json:"issue_number,omitempty"`
+	IssueTitle          string `json:"issue_title,omitempty"`
+	OpeningTitle        string `json:"opening_title,omitempty"`
+	BranchSourceTaskID  string `json:"branch_source_task_id,omitempty"`
+	BranchBoundaryEntry string `json:"branch_boundary_entry,omitempty"`
+	PublishedURL        string `json:"published_url,omitempty"`
+	Checkpoint          string `json:"checkpoint_id,omitempty"`
+	// ArtifactFiles is the bounded list-level projection of delivered file
+	// names. It exists for the console's session search (C29): users remember
+	// the file a task produced long after forgetting the opening prompt, and
+	// requiring a detail fetch per session would make the filter uselessly
+	// slow. Thirty names bound the list payload while covering ordinary
+	// single-artifact deliveries completely.
+	ArtifactFiles    []string `json:"artifact_files,omitempty"`
+	Registered       bool     `json:"registered"`
+	Remote           bool     `json:"remote,omitempty"`
+	RemotePlacement  string   `json:"remote_placement,omitempty"`
+	RemoteWorkers    []string `json:"remote_workers,omitempty"`
+	RemoteStale      bool     `json:"remote_stale,omitempty"`
+	RemoteRegistered bool     `json:"remote_registered,omitempty"`
 	// Assignment* is durable lifecycle authority rather than heartbeat display
 	// evidence. It can exist for a local task (usually because cleanup retired
 	// the identity), for a live remote task, or alone after task metadata was
 	// removed. The UI must therefore render it independently of RemoteRegistered.
-	AssignmentState     string    `json:"assignment_state,omitempty"`
-	AssignmentPlacement string    `json:"assignment_placement,omitempty"`
-	AssignmentRevision  int64     `json:"assignment_revision,omitempty"`
-	AssignmentUpdatedAt time.Time `json:"assignment_updated_at,omitempty"`
-	PublishedAt         time.Time `json:"published_at,omitempty"`
+	AssignmentState     string     `json:"assignment_state,omitempty"`
+	AssignmentPlacement string     `json:"assignment_placement,omitempty"`
+	AssignmentRevision  int64      `json:"assignment_revision,omitempty"`
+	AssignmentUpdatedAt time.Time  `json:"assignment_updated_at,omitempty"`
+	PublishedAt         time.Time  `json:"published_at,omitempty"`
+	ArchivedAt          *time.Time `json:"archived_at,omitempty"`
+	EmptyWorkspace      bool       `json:"empty_workspace,omitempty"`
 }
 
 type serviceTasksResponse struct {
@@ -109,6 +123,26 @@ type servicePatchSummary struct {
 	Files         int       `json:"files"`
 	ExcludedFiles int       `json:"excluded_files"`
 	SizeBytes     int64     `json:"size_bytes"`
+	// FileNames is a bounded copy of the delivered file list. Operators find
+	// past work by the name of the thing it produced far more often than by
+	// the first prompt sentence (C29), so both the detail artifact view and
+	// the session-list search index draw from this same bounded projection.
+	FileNames []string `json:"file_names,omitempty"`
+	// FileValidations type-checks each delivered file against its format
+	// contract (CSV column consistency, JSON parseability, magic bytes for
+	// common binary types). Computed live at read time like FileSizes, so the
+	// check applies retroactively to tasks delivered before it existed and can
+	// never diverge from the bytes a reviewer would download (C10).
+	FileValidations map[string]serviceFileValidation `json:"file_validations,omitempty"`
+	// FileSizes maps each delivered file to its current workspace size in
+	// bytes. Size belongs to the file object, never to the patch: the review
+	// report caught operators unable to tell whether a byte count described
+	// the file, the diff, or the whole artifact bundle (C11). Only the local
+	// detail read fills this map because remote control planes cannot stat
+	// the worker's worktree; the download endpoint serves the same object,
+	// so the numbers always reconcile byte-for-byte with what the operator
+	// can take away.
+	FileSizes map[string]int64 `json:"file_sizes,omitempty"`
 }
 
 type serviceEvidenceSummary struct {
@@ -170,7 +204,11 @@ func (c serviceControl) installConsole(mux *http.ServeMux, token string) {
 	mux.Handle("GET /coder/v1/workers", operatorAuth(token, http.HandlerFunc(c.workers)))
 	mux.Handle("GET /coder/v1/tasks/{id}", operatorAuth(token, http.HandlerFunc(c.taskDetail)))
 	mux.Handle("GET /coder/v1/tasks/{id}/artifacts/{name}", operatorAuth(token, http.HandlerFunc(c.taskArtifact)))
+	mux.Handle("GET /coder/v1/tasks/{id}/files/{path...}", operatorAuth(token, http.HandlerFunc(c.taskWorkspaceFile)))
 	mux.Handle("GET /coder/v1/tasks/{id}/restore-artifacts/{index}/{side}/{name}", operatorAuth(token, http.HandlerFunc(c.taskRestoreArtifact)))
+	mux.Handle("GET /coder/v1/config/models", operatorAuth(token, http.HandlerFunc(c.getModelsConfig)))
+	mux.Handle("PUT /coder/v1/config/models", operatorAuth(token, http.HandlerFunc(c.putModelsConfig)))
+	mux.Handle("POST /coder/v1/config/models/test", operatorAuth(token, http.HandlerFunc(c.testModelsConfig)))
 }
 
 type serviceDesktopProofRequest struct {
@@ -280,6 +318,18 @@ func serviceOpeningTitle(prompt string) string {
 	return string(runes[:maxRunes-1]) + "…"
 }
 
+// archivedAtOrNil keeps the zero time out of the wire format: encoding/json
+// omitempty has never applied to struct values, so a bare time.Time zero
+// serializes as "0001-01-01T00:00:00Z" — truthy in JavaScript, which would
+// file every unarchived session under the archived group.
+func archivedAtOrNil(at time.Time) *time.Time {
+	if at.IsZero() {
+		return nil
+	}
+	value := at
+	return &value
+}
+
 func summarizeServiceTask(w workspace.Workspace, registered bool) serviceTaskSummary {
 	return serviceTaskSummary{
 		TaskID:              w.ID,
@@ -302,6 +352,8 @@ func summarizeServiceTask(w workspace.Workspace, registered bool) serviceTaskSum
 		Checkpoint:          w.Checkpoint,
 		Registered:          registered,
 		PublishedAt:         w.PublishedAt,
+		ArchivedAt:          archivedAtOrNil(w.ArchivedAt),
+		EmptyWorkspace:      w.EmptyWorkspace,
 	}
 }
 
@@ -461,7 +513,9 @@ func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
 	for _, item := range items {
 		shown[item.ID] = true
 		assignment, hasAssignment := assignments[item.ID]
-		out.Tasks = append(out.Tasks, withServiceAssignment(c.summarizeLocalServiceTask(r.Context(), item, c.service.WorkspaceRegistered(item.ID)), assignment, hasAssignment))
+		summary := withServiceAssignment(c.summarizeLocalServiceTask(r.Context(), item, c.service.WorkspaceRegistered(item.ID)), assignment, hasAssignment)
+		summary.ArtifactFiles = serviceArtifactFileNames(c.state, item.ID, 30)
+		out.Tasks = append(out.Tasks, summary)
 	}
 	for _, warning := range warnings {
 		out.Warnings = append(out.Warnings, warning.Error())
@@ -615,6 +669,36 @@ func (c serviceControl) taskMigration(ctx context.Context, id string) (*t3.Servi
 	return &migration, nil
 }
 
+// inheritedOperatorMessages walks the branch-source chain collecting operator
+// message provenance rows. A forked thread copies user messages verbatim —
+// including the operator-message/<id> identity the console resolves through
+// these rows — but the rows themselves stay owned by the parent task, so
+// without this merge a branch renders the server-side authority wrapper as if
+// the operator had typed it (C06). Rows are read-only provenance here:
+// admission and lifecycle mutations always consult the owning task's queue
+// state, never this projection. The walk is depth-bounded because workspace
+// records are operator-visible data rather than a trusted acyclic graph.
+func (c serviceControl) inheritedOperatorMessages(ctx context.Context, item workspace.Workspace) []t3.ServiceOperatorMessage {
+	var out []t3.ServiceOperatorMessage
+	current := item
+	for depth := 0; depth < 8; depth++ {
+		source := current.BranchSourceTaskID
+		if source == "" {
+			break
+		}
+		rows, err := c.service.OperatorMessagesForTask(ctx, source)
+		if err == nil {
+			out = append(out, rows...)
+		}
+		next, openErr := workspace.Open(ctx, c.state, source)
+		if openErr != nil {
+			break
+		}
+		current = next
+	}
+	return out
+}
+
 func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	operatorMessages, operatorMessagesErr := c.service.OperatorMessagesForTask(r.Context(), id)
@@ -686,13 +770,16 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 	} else if item.ApprovalMode == "" {
 		approvalModeReason = "task has no recorded approval mode"
 	}
+	artifacts := readServiceArtifactSummary(c.state, id)
+	artifacts.Patch.FileSizes = serviceWorkspaceFileSizes(item, artifacts.Patch.FileNames)
+	artifacts.Patch.FileValidations = serviceWorkspaceFileValidations(item, artifacts.Patch.FileNames)
 	writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
 		serviceTaskSummary:        summary,
-		Artifacts:                 readServiceArtifactSummary(c.state, id),
+		Artifacts:                 artifacts,
 		RestoreHistory:            history,
 		RestoreHistoryError:       historyError,
 		Migration:                 migration,
-		OperatorMessages:          operatorMessages,
+		OperatorMessages:          append(operatorMessages, c.inheritedOperatorMessages(r.Context(), item)...),
 		ApprovalModeControl:       approvalModeControl,
 		ApprovalModeControlReason: approvalModeReason,
 		BranchSnapshots:           branchSnapshots,
@@ -718,6 +805,12 @@ func summarizeServiceArtifactParts(patchAvailable bool, patchSize int64, readArt
 			out.Patch.GeneratedAt = patch.GeneratedAt
 			out.Patch.Files = len(patch.Files)
 			out.Patch.ExcludedFiles = len(patch.ExcludedFiles)
+			const maxSummaryFileNames = 100
+			names := patch.Files
+			if len(names) > maxSummaryFileNames {
+				names = names[:maxSummaryFileNames]
+			}
+			out.Patch.FileNames = append([]string(nil), names...)
 		}
 	}
 	if raw, err := readArtifact("evidence.json"); err == nil {
@@ -763,6 +856,247 @@ func summarizeServiceArtifactParts(patchAvailable bool, patchSize int64, readArt
 // fetch one artifact explicitly; list/detail responses stay small even when a
 // patch is large, and corrupt artifact JSON never makes the task itself
 // disappear from the operational view.
+// serviceArtifactFileNames reads only the delivered-file list for the
+// list-level search index. It deliberately shares the os.Root-constrained
+// artifact directory access of the detail reader: search indexing must never
+// become a second path-resolution implementation with its own traversal
+// exposure. Missing or corrupt metadata simply yields no names — search
+// absence is the honest projection of "no recorded delivery".
+func serviceArtifactFileNames(state, id string, limit int) []string {
+	task, err := workspace.TaskDir(state, id)
+	if err != nil {
+		return nil
+	}
+	root, err := os.OpenRoot(task)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	file, err := root.Open("patch.json")
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, 4<<20))
+	if err != nil {
+		return nil
+	}
+	var patch workspace.PatchArtifact
+	if json.Unmarshal(raw, &patch) != nil {
+		return nil
+	}
+	names := patch.Files
+	if len(names) > limit {
+		names = names[:limit]
+	}
+	return append([]string(nil), names...)
+}
+
+// serviceFileValidation is the type-aware integrity verdict for one
+// delivered file. "Valid" means the bytes satisfy the format's structural
+// contract — a CSV parses with consistent column counts, JSON parses, a PNG
+// carries its magic header. It deliberately says nothing about semantic
+// correctness of the content itself, which remains the evidence artifact's
+// job; conflating the two would overclaim verification.
+type serviceFileValidation struct {
+	Type   string `json:"type"`
+	Valid  bool   `json:"valid"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// serviceWorkspaceFileValidations parses delivered files in-process according
+// to their extension-implied format. Confinement matches the file endpoint:
+// os.Root inside the worktree, corrupt metadata paths simply yield no row.
+// Files larger than the validation cap are reported as unchecked rather than
+// silently skipped — honesty about coverage matters more than a green badge,
+// and executing the file (py_compile et al.) is never validation, so no
+// interpreter ever runs here.
+func serviceWorkspaceFileValidations(item workspace.Workspace, names []string) map[string]serviceFileValidation {
+	if len(names) == 0 || item.Path == "" {
+		return nil
+	}
+	root, err := os.OpenRoot(item.Path)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	out := map[string]serviceFileValidation{}
+	for _, name := range names {
+		rel := strings.TrimPrefix(path.Clean("/"+name), "/")
+		if rel == "" || rel == "." || rel == ".git" || strings.HasPrefix(rel, ".git/") {
+			continue
+		}
+		validation, checked := validateServiceWorkspaceFile(root, rel)
+		if checked {
+			out[name] = validation
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+const serviceFileValidationCap = 4 << 20
+
+func validateServiceWorkspaceFile(root *os.Root, rel string) (serviceFileValidation, bool) {
+	info, err := root.Stat(rel)
+	if err != nil || !info.Mode().IsRegular() {
+		return serviceFileValidation{}, false
+	}
+	kind := serviceFileValidationType(rel)
+	if kind == "" {
+		return serviceFileValidation{}, false
+	}
+	if info.Size() > serviceFileValidationCap {
+		return serviceFileValidation{Type: kind, Valid: false, Detail: "unchecked: file exceeds the 4 MiB validation cap"}, true
+	}
+	file, err := root.Open(rel)
+	if err != nil {
+		return serviceFileValidation{}, false
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, serviceFileValidationCap+1))
+	if err != nil {
+		return serviceFileValidation{Type: kind, Valid: false, Detail: "unreadable: " + err.Error()}, true
+	}
+	return validateServiceFileBytes(kind, data), true
+}
+
+// serviceFileValidationType maps a delivered file name to its validation
+// contract. Code files intentionally have no entry: their honest check is
+// execution, which the evidence artifact already records — a syntax-only
+// parse would add a second, weaker verdict that contradicts nothing and
+// teaches reviewers to trust the wrong signal.
+func serviceFileValidationType(name string) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".csv":
+		return "csv"
+	case ".tsv":
+		return "tsv"
+	case ".json", ".jsonl":
+		return "json"
+	case ".md", ".markdown":
+		return "markdown"
+	case ".txt", ".text":
+		return "text"
+	case ".png":
+		return "png"
+	case ".jpg", ".jpeg":
+		return "jpeg"
+	case ".gif":
+		return "gif"
+	case ".pdf":
+		return "pdf"
+	case ".zip":
+		return "zip"
+	}
+	return ""
+}
+
+func validateServiceFileBytes(kind string, data []byte) serviceFileValidation {
+	switch kind {
+	case "csv", "tsv":
+		return validateServiceSeparatedValues(kind, data)
+	case "json":
+		if !json.Valid(data) {
+			return serviceFileValidation{Type: kind, Valid: false, Detail: "invalid JSON"}
+		}
+		return serviceFileValidation{Type: kind, Valid: true, Detail: "parses as JSON"}
+	case "markdown", "text":
+		if !utf8.Valid(data) {
+			return serviceFileValidation{Type: kind, Valid: false, Detail: "not valid UTF-8 text"}
+		}
+		if len(bytes.TrimSpace(data)) == 0 {
+			return serviceFileValidation{Type: kind, Valid: false, Detail: "file is empty"}
+		}
+		return serviceFileValidation{Type: kind, Valid: true, Detail: "readable UTF-8 text"}
+	case "png":
+		return validateServiceMagic(kind, data, []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a})
+	case "jpeg":
+		return validateServiceMagic(kind, data, []byte{0xff, 0xd8, 0xff})
+	case "gif":
+		return validateServiceMagic(kind, data, []byte("GIF8"))
+	case "pdf":
+		return validateServiceMagic(kind, data, []byte("%PDF-"))
+	case "zip":
+		return validateServiceMagic(kind, data, []byte{'P', 'K', 0x03, 0x04})
+	}
+	return serviceFileValidation{Type: kind, Valid: false, Detail: "no validator for this type"}
+}
+
+func validateServiceMagic(kind string, data, magic []byte) serviceFileValidation {
+	if len(data) < len(magic) || !bytes.Equal(data[:len(magic)], magic) {
+		return serviceFileValidation{Type: kind, Valid: false, Detail: "missing " + kind + " magic header"}
+	}
+	return serviceFileValidation{Type: kind, Valid: true, Detail: "valid " + kind + " header"}
+}
+
+// validateServiceSeparatedValues enforces the contract a downstream
+// spreadsheet user actually depends on: every row parses and carries the same
+// column count as the header. Row and column counts ride in the detail string
+// because "valid CSV" alone does not distinguish a one-line stub from the
+// promised weekly report.
+func validateServiceSeparatedValues(kind string, data []byte) serviceFileValidation {
+	if !utf8.Valid(data) {
+		return serviceFileValidation{Type: kind, Valid: false, Detail: "not valid UTF-8 text"}
+	}
+	reader := csv.NewReader(bytes.NewReader(data))
+	if kind == "tsv" {
+		reader.Comma = '\t'
+	}
+	reader.FieldsPerRecord = -1
+	rows, err := reader.ReadAll()
+	if err != nil {
+		return serviceFileValidation{Type: kind, Valid: false, Detail: "parse error: " + err.Error()}
+	}
+	if len(rows) == 0 {
+		return serviceFileValidation{Type: kind, Valid: false, Detail: "no rows"}
+	}
+	width := len(rows[0])
+	for i, row := range rows {
+		if len(row) != width {
+			return serviceFileValidation{Type: kind, Valid: false, Detail: "row " + strconv.Itoa(i+1) + " has " + strconv.Itoa(len(row)) + " columns, expected " + strconv.Itoa(width)}
+		}
+	}
+	return serviceFileValidation{Type: kind, Valid: true, Detail: strconv.Itoa(len(rows)) + " rows × " + strconv.Itoa(width) + " columns, consistent"}
+}
+
+// serviceWorkspaceFileSizes stats the delivered files inside the task
+// worktree. Confinement matches the file-serving endpoint exactly: os.Root
+// resolves within the worktree, so a malicious or corrupt patch metadata
+// entry (../, absolute spelling, .git) simply yields no size rather than
+// reading outside the workspace. Missing or unreadable files are absent from
+// the map — the console renders those rows without a byte count instead of
+// inventing one.
+func serviceWorkspaceFileSizes(item workspace.Workspace, names []string) map[string]int64 {
+	if len(names) == 0 || item.Path == "" {
+		return nil
+	}
+	root, err := os.OpenRoot(item.Path)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	out := map[string]int64{}
+	for _, name := range names {
+		rel := path.Clean("/" + name)
+		rel = strings.TrimPrefix(rel, "/")
+		if rel == "" || rel == "." || rel == ".git" || strings.HasPrefix(rel, ".git/") {
+			continue
+		}
+		info, err := root.Stat(rel)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		out[name] = info.Size()
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func readServiceArtifactSummary(state, id string) serviceArtifactsSummary {
 	var out serviceArtifactsSummary
 	task, err := workspace.TaskDir(state, id)
@@ -846,6 +1180,82 @@ func serviceArtifactContentType(name string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// taskWorkspaceFile serves one regular file from inside the task workspace so
+// the operator can take away the actual deliverable — the CSV, document or
+// script — rather than reconstructing it from a patch (C08). It is deliberately
+// narrower than a filesystem API: the path is confined by os.Root (which
+// refuses traversal and symlink escapes enforcement-locally), git metadata is
+// never deliverable content, and every response is served as an attachment
+// with nosniff so workspace HTML cannot execute in the console's origin.
+// Remote tasks have no local worktree; they fail honestly instead of guessing.
+func (c serviceControl) taskWorkspaceFile(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	taskWorkspace, err := workspace.Open(r.Context(), c.state, id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if _, ok, remoteErr := c.remoteWorkspace(r.Context(), id); remoteErr == nil && ok {
+				writeServiceError(w, http.StatusConflict, errors.New("workspace files of remotely executed tasks are not available from this service"))
+				return
+			}
+		}
+		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+		return
+	}
+	rel := path.Clean("/" + r.PathValue("path"))
+	rel = strings.TrimPrefix(rel, "/")
+	if rel == "" || rel == "." || rel == ".git" || strings.HasPrefix(rel, ".git/") {
+		writeServiceError(w, http.StatusNotFound, errors.New("no such workspace file"))
+		return
+	}
+	root, err := os.OpenRoot(taskWorkspace.Path)
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, err)
+		return
+	}
+	defer root.Close()
+	file, err := root.Open(rel)
+	if err != nil {
+		writeServiceError(w, http.StatusNotFound, fmt.Errorf("workspace file unavailable: %w", err))
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !info.Mode().IsRegular() {
+		writeServiceError(w, http.StatusForbidden, errors.New("workspace path is not a regular file"))
+		return
+	}
+	name := path.Base(rel)
+	contentType := mime.TypeByExtension(path.Ext(name))
+	if contentType == "" {
+		// Platform mime databases are inconsistent for source and data files
+		// (.py is unregistered on stock macOS), yet the preview surface only
+		// needs the text/binary distinction. Everything stays an attachment
+		// with nosniff either way, so a text type here cannot become script
+		// execution in the console origin.
+		switch strings.ToLower(path.Ext(name)) {
+		case ".py", ".js", ".ts", ".go", ".rs", ".java", ".c", ".h", ".cpp", ".rb", ".sh", ".txt", ".md", ".log", ".json", ".yaml", ".yml", ".toml", ".xml", ".sql", ".diff", ".patch":
+			contentType = "text/plain; charset=utf-8"
+		case ".csv":
+			contentType = "text/csv; charset=utf-8"
+		case ".html", ".htm":
+			contentType = "text/plain; charset=utf-8"
+		case ".svg":
+			contentType = "text/plain; charset=utf-8"
+		default:
+			contentType = "application/octet-stream"
+		}
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(name))
+	http.ServeContent(w, r, name, info.ModTime(), file)
 }
 
 // taskArtifact serves exactly the three review artifacts the console knows how

@@ -381,9 +381,13 @@ func (f *workspaceAgentFactory) workspaceConfig(ctx context.Context) (Config, er
 // input is ApprovalMode; Model is included because both are durable session
 // settings and rebuilding on either change keeps the comparison honest if a
 // future /model persistence path is added. Launch-time policy, budget and
-// workspace bindings are immutable by product design.
+// workspace bindings are immutable by product design. The model configuration
+// fingerprint rides along because rotating a key or editing an endpoint in
+// models.json must rebuild agents even when the provider:model spec itself is
+// unchanged; a missing or unreadable file fingerprints empty, matching the
+// resolution fallback exactly.
 func configRevision(cfg Config) string {
-	return cfg.Model + "\x00" + cfg.ApprovalMode
+	return cfg.Model + "\x00" + cfg.ApprovalMode + "\x00" + modelConfigFingerprint(cfg.ConfigDir)
 }
 
 func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) {
@@ -700,6 +704,14 @@ func (a lockedWorkspaceAgent) captureTurnSnapshot(ctx context.Context, thread st
 type ServiceTranscript struct {
 	Calls   []ToolCall
 	Cursors map[string]int64
+	// FinalText is the newest assistant answer text visible in the scanned
+	// root-thread portion. Evidence auditing needs it because the run-result
+	// text alone cannot represent operator-chat service runs: the answer that
+	// makes completion claims is a durable transcript fact, not a property of
+	// whichever invocation happened to terminate last (C07). Only root-thread
+	// messages qualify — delegated subtask narration is implementation
+	// detail, never the operator-facing completion claim.
+	FinalText string
 }
 
 // ServiceTranscriptOptions controls evidence projection over durable service
@@ -755,6 +767,7 @@ func ReadServiceTranscriptWithOptions(ctx context.Context, store log.Store, root
 	ids = append(ids, children...)
 
 	transcript := newTranscript()
+	finalText := ""
 	// Forks copy already committed entries with their immutable entry IDs. The
 	// artifact cursor for the source thread is sequence-based and therefore does
 	// not automatically apply to the fork's fresh sequence numbers. Reconstruct
@@ -846,12 +859,34 @@ func ReadServiceTranscriptWithOptions(ctx context.Context, store log.Store, root
 			if err != nil {
 				return ServiceTranscript{}, err
 			}
+			if id == rootThread && message.Role == schema.RoleAssistant {
+				if text := serviceAssistantText(message); text != "" {
+					finalText = text
+				}
+			}
 			cp := message
 			transcript.observe(agent.Event{Kind: agent.EventMessage, Task: task, Message: &cp})
 		}
 		next[id] = int64(len(entries))
 	}
-	return ServiceTranscript{Calls: append([]ToolCall(nil), transcript.calls...), Cursors: next}, nil
+	return ServiceTranscript{Calls: append([]ToolCall(nil), transcript.calls...), Cursors: next, FinalText: finalText}, nil
+}
+
+// serviceAssistantText concatenates the text blocks of one assistant message.
+// Thinking and tool blocks are not answer text: claims are audited against
+// what the operator was actually told.
+func serviceAssistantText(message schema.Message) string {
+	var out strings.Builder
+	for _, block := range message.Content {
+		if block.Type != schema.BlockText {
+			continue
+		}
+		if out.Len() != 0 {
+			out.WriteByte('\n')
+		}
+		out.WriteString(block.Text)
+	}
+	return strings.TrimSpace(out.String())
 }
 
 func delegatedServiceThread(rootThread, id string) bool {

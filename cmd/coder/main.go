@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -87,11 +88,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := t3.ValidateApprovalMode(*mode); err != nil {
 		return fail(err)
 	}
-	resolvedModel, err := t3.ResolveModel(*model)
+	state, err := workspace.StateDir()
 	if err != nil {
 		return fail(err)
 	}
-	budget, fallbackModels, err := governance.config()
+	budget, fallbackModels, err := governance.config(filepath.Join(state, "threads3"))
 	if err != nil {
 		return fail(err)
 	}
@@ -108,7 +109,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	state, err := workspace.StateDir()
+	modelSpec := *model
+	if modelSpec == "" {
+		// An operator-configured default model outranks environment-based
+		// provider auto-selection; the flag still wins over both.
+		if configured, err := t3.DefaultModel(filepath.Join(state, "threads3")); err != nil {
+			return fail(err)
+		} else if configured != "" {
+			modelSpec = configured
+		}
+	}
+	resolvedModel, err := t3.ResolveModelWithConfig(filepath.Join(state, "threads3"), modelSpec)
 	if err != nil {
 		return fail(err)
 	}

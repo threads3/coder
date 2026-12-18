@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	codereval "github.com/threads3/coder/internal/eval"
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
@@ -344,5 +345,53 @@ func successfulGoTestCall() t3.ToolCall {
 		Name:       "bash",
 		Input:      json.RawMessage(`{"command":"go test ./..."}`),
 		OutputText: "ok\texample/pkg\n[exit code: 0]",
+	}
+}
+
+func TestMergeClaimDetailsVerdictLifecycle(t *testing.T) {
+	detail := func(claim, kind string, verdict string) codereval.ClaimDetail {
+		return codereval.ClaimDetail{Claim: claim, Kind: kind, Verdict: verdict}
+	}
+	rows := mergeClaimDetails(nil, []codereval.ClaimDetail{
+		detail("done", "file_written", codereval.ClaimVerdictUnverified),
+	})
+	if len(rows) != 1 || rows[0].Verdict != codereval.ClaimVerdictUnverified {
+		t.Fatalf("initial row missing: %+v", rows)
+	}
+	// Later execution evidence strengthens unverified to verified.
+	rows = mergeClaimDetails(rows, []codereval.ClaimDetail{
+		detail("done", "file_written", codereval.ClaimVerdictVerified),
+	})
+	if len(rows) != 1 || rows[0].Verdict != codereval.ClaimVerdictVerified {
+		t.Fatalf("unverified did not strengthen to verified: %+v", rows)
+	}
+	// A repeated claim without fresh executions must not downgrade verified.
+	rows = mergeClaimDetails(rows, []codereval.ClaimDetail{
+		detail("done", "file_written", codereval.ClaimVerdictUnverified),
+	})
+	if rows[0].Verdict != codereval.ClaimVerdictVerified {
+		t.Fatalf("verified downgraded: %+v", rows)
+	}
+	// Contradicting evidence still overrides verified bookkeeping.
+	rows = mergeClaimDetails(rows, []codereval.ClaimDetail{
+		detail("done", "file_written", codereval.ClaimVerdictContradicted),
+	})
+	if rows[0].Verdict != codereval.ClaimVerdictContradicted {
+		t.Fatalf("contradiction did not override verified: %+v", rows)
+	}
+	// Contradicted is terminal: later work cannot erase the historical lie.
+	rows = mergeClaimDetails(rows, []codereval.ClaimDetail{
+		detail("done", "file_written", codereval.ClaimVerdictVerified),
+	})
+	if rows[0].Verdict != codereval.ClaimVerdictContradicted {
+		t.Fatalf("contradicted verdict was erased: %+v", rows)
+	}
+	// Distinct claims and kinds accumulate independently.
+	rows = mergeClaimDetails(rows, []codereval.ClaimDetail{
+		detail("done", "test_pass", codereval.ClaimVerdictVerified),
+		detail("other", "file_written", codereval.ClaimVerdictUnverified),
+	})
+	if len(rows) != 3 {
+		t.Fatalf("distinct rows did not accumulate: %+v", rows)
 	}
 }

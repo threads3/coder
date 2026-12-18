@@ -2672,7 +2672,7 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	if code != http.StatusBadRequest {
 		t.Fatalf("invalid desktop proof challenge %d: %s", code, body)
 	}
-	for _, fragment := range []string{"edit replacement input when offered", "respond without running when appropriate", `id="artifactView" class="output artifact-view"`, `id="restoreButton"`, `id="restoreHistory"`, "Rollback this task worktree", "safety checkpoint of the current worktree"} {
+	for _, fragment := range []string{"coder paused and is waiting for you", `id="artifactView" class="output artifact-view"`, `id="restoreButton"`, `id="restoreHistory"`, "Rollback this task worktree", "safety checkpoint of the current worktree", "artifact-switch", "Patch details", "Verification evidence"} {
 		if !bytes.Contains(consoleBody, []byte(fragment)) {
 			t.Fatalf("console page lost fragment %q", fragment)
 		}
@@ -2686,7 +2686,7 @@ func TestServiceConsoleAndTaskAPIs(t *testing.T) {
 	// recursively constructed approval answers plus background queue admission
 	// for both resume and reconcile. The executable halves of those contracts
 	// are covered by the service intake and reconcile integration tests.
-	for _, fragment := range []string{"function decisionAnswersRaw", "approvalResumeBody", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList", "function renderTranscript", "record.threadID", "function activeTranscriptBranch", "/entries?from=", "transcriptTimer", "tool_use", "tool_result", "pendingRenderKey", "detailRefreshInFlight", "approvalDrafts", "queueApprovalEdit", "queueApprovalRespond", "Replacement args JSON", "Respond without running", "function renderOutcomeUnknown", "function queueReconcileVerdict", "function reconcileRequestBody", "bodyText", "effect_id", "write_id", "reconcileDrafts", "Effect happened", "Effect did not happen", "function renderPatchArtifact", "function renderEvidenceArtifact", "function renderArtifact", "diff-file-header", "diff-add", "diff-del", "successful exact commands", "pending approval commands", "raw evidence JSON", "artifact-raw-details", "successful commands without exact input", "function restoreCheckpoint", "updateRestoreControls", "/restore", "checkpoint_id", "restoringCheckpoint", "openArtifact", "artifactSeq", "function renderRestoreHistory", "restore_history", "safety_checkpoint", "restore-safety-button", "Recover pre-restore state", "$('restoreButton').addEventListener('click', () => restoreCheckpoint())"} {
+	for _, fragment := range []string{"function decisionAnswersRaw", "approvalResumeBody", "background: true", "addDecision('approve'", "addDecision('reject'", "queueTurnLimitDecision", "/revise", "function cancelRun", "/runs", "method: 'DELETE'", "runList", "function renderTranscript", "record.threadID", "function activeTranscriptBranch", "/entries?from=", "transcriptTimer", "tool_use", "tool_result", "pendingRenderKey", "detailRefreshInFlight", "approvalDrafts", "queueApprovalEdit", "queueApprovalRespond", "Replacement args JSON", "Respond without running", "function renderOutcomeUnknown", "function queueReconcileVerdict", "function reconcileRequestBody", "bodyText", "effect_id", "write_id", "reconcileDrafts", "Effect happened", "Effect did not happen", "function renderPatchArtifact", "function renderEvidenceArtifact", "function renderArtifact", "diff-file-header", "diff-add", "diff-del", "successful exact commands", "pending approval commands", "raw evidence JSON", "artifact-raw-details", "successful commands without exact input", "function restoreCheckpoint", "updateRestoreControls", "/restore", "checkpoint_id", "restoringCheckpoint", "openArtifact", "artifactSeq", "function renderRestoreHistory", "restore_history", "safety_checkpoint", "restore-safety-button", "Recover pre-restore state", "$('restoreButton').addEventListener('click', () => restoreCheckpoint())", "function workspaceFileURL", "function downloadWorkspaceFile", "appendDeliveredFilesSection", "function parseRoute", "function syncRoute", "function applyRoute", "function toolOutcomeState", "deep.approval.respond", "approvalTargetSummary", "carryQuickDraftToAdvanced", "function resolveUnknownThreadStatus", "function updateArtifactSwitcher", "function appendEvidenceClaimScope", "artifact_files", "file_sizes", "delivered-file-size", "patch size {bytes} bytes", "approvalGrantKey", "shellCommandRisk", "approve-session", "inlineKind", "Auto-approved by this session", "Resend as a new input", "file_validations", "delivered-file-validation", "worker-alias", "sidebarCollapseToggle", "navOpsGroup", "issueWatchPreview", "poll_interval_seconds"} {
 		if !bytes.Contains(body, []byte(fragment)) {
 			t.Fatalf("console asset lost approval fragment %q", fragment)
 		}
@@ -3478,5 +3478,24 @@ func TestServiceIntakeEmptyWorkspace(t *testing.T) {
 	})
 	if code != http.StatusBadRequest {
 		t.Fatalf("issue empty-workspace intake %d: %s", code, body)
+	}
+}
+
+func TestServiceTaskSummaryOmitsZeroArchivedAt(t *testing.T) {
+	summary := summarizeServiceTask(workspace.Workspace{ID: "task-test"}, true)
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatalf("marshal summary: %v", err)
+	}
+	if strings.Contains(string(encoded), "archived_at") {
+		t.Fatalf("zero ArchivedAt must not serialize — it reads as truthy in JavaScript and files every session under the archived group: %s", encoded)
+	}
+	archived := summarizeServiceTask(workspace.Workspace{ID: "task-test", ArchivedAt: time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)}, true)
+	encodedArchived, err := json.Marshal(archived)
+	if err != nil {
+		t.Fatalf("marshal archived summary: %v", err)
+	}
+	if !strings.Contains(string(encodedArchived), "archived_at") {
+		t.Fatal("a genuinely archived session must carry archived_at so the console can group it")
 	}
 }

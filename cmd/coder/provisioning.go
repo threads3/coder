@@ -582,7 +582,7 @@ func executeServiceProvision(ctx context.Context, state string, service *t3.Serv
 	// workspace mutation. A missing worker credential or malformed approval mode
 	// is a clean provisioning failure, not a partially materialized checkout that
 	// could never have been admitted.
-	resolvedModel, err := t3.ResolveModel(spec.Model)
+	resolvedModel, err := t3.ResolveModelWithConfig(filepath.Join(state, "threads3"), spec.Model)
 	if err != nil {
 		return "", "", fmt.Errorf("resolve target worker model: %w", err)
 	}
