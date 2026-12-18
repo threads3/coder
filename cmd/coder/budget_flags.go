@@ -53,7 +53,10 @@ func addBudgetFlags(flags *flag.FlagSet) *budgetFlags {
 // part of canonicalization because aliases such as "openai" have a default
 // model; storing the resolved form in workspace.json makes resume behavior
 // explicit instead of depending on a future default-model change.
-func (b *budgetFlags) config() (t3.Budget, []string, error) {
+// configDir threads operator model configuration into fallback validation so
+// a key-requiring provider passes here with the same credentials execution
+// will actually use; entry points derive it from their state directory.
+func (b *budgetFlags) config(configDir string) (t3.Budget, []string, error) {
 	budget := t3.Budget{
 		MaxTurns:        b.maxTurns,
 		MaxInputTokens:  b.maxInputTokens,
@@ -66,7 +69,7 @@ func (b *budgetFlags) config() (t3.Budget, []string, error) {
 	}
 	fallbacks := make([]string, 0, len(b.fallbackModels))
 	for _, spec := range b.fallbackModels {
-		resolved, err := t3.ResolveModel(spec)
+		resolved, err := t3.ResolveModelWithConfig(configDir, spec)
 		if err != nil {
 			return t3.Budget{}, nil, fmt.Errorf("fallback model %q: %w", spec, err)
 		}

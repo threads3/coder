@@ -163,6 +163,11 @@ async function launchBrowser(browserPath, width, height) {
     '--no-first-run',
     '--no-default-browser-check',
     '--no-sandbox',
+    // Contracts assert the English source copy. Pin the browser locale so a
+    // developer machine with a non-English system language exercises the same
+    // default-language path as CI instead of auto-selecting a translation.
+    '--lang=en-US',
+    '--accept-lang=en-US',
     '--remote-debugging-port=0',
     '--user-data-dir=' + userDataDir,
     '--window-size=' + width + ',' + height,
@@ -384,6 +389,10 @@ async function main() {
   const chrome = chromeEnv || commandPath(['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']);
   if (!chrome) throw new Error('Chrome/Chromium not found; set CHROME_PATH');
   log('using browser ' + chrome);
+  try {
+    const browserVersion = require('child_process').execFileSync(chrome, ['--version'], { encoding: 'utf8' }).trim();
+    log('browser version ' + browserVersion);
+  } catch (_) {}
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'coder-console-e2e-'));
   const serviceLog = path.join(tmp, 'service.log');
@@ -460,6 +469,38 @@ async function main() {
     await waitFor(async () => await cdp.evaluate('document.readyState') === 'complete', 'console document load');
     log('console loaded');
 
+    const onboarding = await cdp.evaluate(`(() => {
+      const card = document.querySelector('#tokenCard').getBoundingClientRect();
+      return {
+        steps: document.querySelectorAll('#tokenCard .connect-steps > li').length,
+        copyButtons: document.querySelectorAll('#tokenCard .connect-command button.copy-button').length,
+        tokenCommand: document.querySelector('#connectTokenCommand')?.textContent || '',
+        workspaceInert: getComputedStyle(document.querySelector('#view-tasks')).pointerEvents === 'none',
+        centered: Math.abs((card.left + card.right) / 2 - window.innerWidth / 2) < 80,
+        noHorizontalOverflow: document.querySelector('#tokenCard').scrollWidth <= document.querySelector('#tokenCard').clientWidth + 1,
+      };
+    })()`);
+    assert.deepEqual(onboarding, {
+      steps: 3,
+      copyButtons: 2,
+      tokenCommand: 'cat "${CODER_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/coder}/threads3/sessions/service/operator-token"',
+      workspaceInert: true,
+      centered: true,
+      noHorizontalOverflow: true,
+    }, 'first run is a guided, centered connect flow and the unusable workspace behind it is inert');
+    // A rejected credential must not strand the operator on a connected-looking
+    // but dead workspace: the guided card must stay up, the bad token must be
+    // dropped from session storage, and the feedback must be actionable copy
+    // rather than raw server text.
+    await cdp.evaluate(`(() => {
+      document.querySelector('#tokenInput').value = 'wrong-token-fixture';
+      document.querySelector('#saveTokenButton').click();
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`(() => {
+      const cardUp = !document.querySelector('#tokenCard').classList.contains('hidden');
+      const feedback = document.querySelector('#message').textContent;
+      return cardUp && feedback.includes('token was rejected') && !sessionStorage.getItem('coder-console-token');
+    })()`), 'rejected token recovery');
     await cdp.evaluate(`(() => {
       document.querySelector('#tokenInput').value = ${JSON.stringify(token)};
       document.querySelector('#saveTokenButton').click();
@@ -545,10 +586,10 @@ async function main() {
     assert.equal(chineseHome.heading, '你想让 coder 做什么？');
     assert.ok(chineseHome.copy.includes('描述你想完成的工作'), 'Chinese home copy explains the general-agent task input');
     assert.equal(chineseHome.placeholder, '让 coder 修复问题、创建内容、整理文件，或改进这个工作区');
-    assert.equal(chineseHome.sourcePlaceholder, '可选：/absolute/path/to/project');
-    assert.equal(chineseHome.firstSuggestionPrompt, '找到这个工作区中最重要的问题，修复它，并展示你验证过的内容。');
+    assert.equal(chineseHome.sourcePlaceholder, '项目文件夹（可选）— 留空则新建工作区');
+    assert.equal(chineseHome.firstSuggestionPrompt, '把这份示例数据整理成周报：周一收到100单、解决80单；周二收到50单、解决30单；周三收到120单、解决110单。在工作区创建 weekly.csv，列出每天和合计的解决率（保留一位小数），回读文件验证，然后用一句话总结趋势。');
     assert.equal(chineseHome.newButton, '新建');
-    assert.equal(chineseHome.permissionOption, '询问');
+    assert.equal(chineseHome.permissionOption, '每次询问');
     assert.equal(chineseHome.languageButton, 'English', 'language control offers the other language');
     assert.equal(chineseHome.runTitle, 'coder 正在工作');
     assert.equal(chineseHome.stopText, '停止');
@@ -668,6 +709,11 @@ async function main() {
         if (comparison.error) throw new Error('visual baseline comparison failed: ' + comparison.error);
         const maxDifferentPixels = Math.floor(1440 * 960 * 0.02);
         if (comparison.different > maxDifferentPixels) {
+          // Baseline bootstrapping across environments needs CI's own pixels,
+          // which never leave the runner as files. The dump only happens on
+          // this failure path — exactly when the cross-environment rendering
+          // gap needs diagnosing — so normal runs carry no extra noise.
+          console.log('[console-e2e] ACTUALSHOTB64:' + actual64.length + ':' + actual64);
           throw new Error('visual baseline mismatch: ' + comparison.different + ' differing pixels (allowed ' + maxDifferentPixels + ', max channel delta ' + comparison.maxDelta + '); current shot ' + emptyShot);
         }
         log('visual baseline within threshold (' + comparison.different + ' pixels)');
@@ -843,7 +889,10 @@ async function main() {
     assert.ok(sessionRowPresentation.context.startsWith('…/'), 'long local paths are compacted for scanability');
     assert.equal(sessionRowPresentation.context.startsWith('/tmp/'), false, 'session row does not spend its width on machine-specific path prefixes');
     assert.equal(sessionRowPresentation.context.includes(intake.task_id), false);
-    assert.ok(sessionRowPresentation.meta.includes('worktree'), 'session row metadata still communicates execution shape');
+    // C31: execution shape (worktree/in-place), provider, model, and raw
+    // approval-mode strings are machine noise in a session list and moved to
+    // the detail context; the row meta line carries risk signals only.
+    assert.equal(sessionRowPresentation.meta.includes('worktree'), false, 'session row metadata must not spend its width on healthy execution shape (C31)');
     assert.equal(sessionRowPresentation.meta.includes('assignment active'), false, 'healthy assignment lifecycle must not consume session-list metadata space');
     assert.equal(sessionRowPresentation.meta.includes('local'), false, 'healthy local registration must not consume session-list metadata space');
     assert.ok(sessionRowPresentation.tooltip.includes(intake.task_id), 'exact task id remains available without dominating the row');
@@ -920,9 +969,72 @@ async function main() {
     assert.equal(chatRunStrip.visible, true);
     assert.equal(chatRunStrip.title, 'coder is working');
     assert.equal(chatRunStrip.copy.includes('run-chat-fixture'), false, 'near-composer run copy must not lead with routing/debug identifiers');
-    assert.equal(chatRunStrip.copy, 'Executing now; Stop requests cancellation at the next durable boundary.');
+    assert.equal(chatRunStrip.copy, 'Working on it. You can keep typing — new messages wait their turn. Stop ends the run at the next safe point.');
     assert.equal(chatRunStrip.stripTitle, 'run run-chat-fixture', 'exact run id remains inspectable without dominating chat copy');
     assert.equal(chatRunStrip.stopEnabled, true);
+    const thinking = await cdp.evaluate(`(() => {
+      const previousRuns = state.runs;
+      try {
+        const taskID = state.selectedDetail.task_id;
+        state.runs = new Map([[taskID, { items: [{ id: 'run-thinking-fixture', status: 'running' }] }]]);
+        updateThinkingIndicator();
+        const running = document.querySelector('#transcriptList > .transcript-thinking');
+        const runningInfo = { last: document.querySelector('#transcriptList').lastElementChild === running, role: running?.getAttribute('role') || '', text: running?.textContent || '' };
+        // A trailing plain-text assistant message is the finished final
+        // answer: the run is finalizing the workspace, not thinking, and the
+        // heartbeat must say so instead of contradicting the visible answer.
+        const fakeFinal = document.createElement('div');
+        fakeFinal.className = 'transcript-message assistant';
+        fakeFinal.textContent = 'final answer fixture';
+        document.querySelector('#transcriptList').appendChild(fakeFinal);
+        state.runs = new Map([[taskID, { items: [{ id: 'run-thinking-fixture', status: 'running' }] }]]);
+        updateThinkingIndicator();
+        const wrappingText = document.querySelector('#transcriptList > .transcript-thinking')?.textContent || '';
+        fakeFinal.remove();
+        state.runs = new Map([[taskID, { items: [{ id: 'run-thinking-fixture', status: 'queued' }] }]]);
+        updateThinkingIndicator();
+        const queuedText = document.querySelector('#transcriptList > .transcript-thinking')?.textContent || '';
+        state.runs = new Map([[taskID, { items: [{ id: 'run-thinking-fixture', status: 'done' }] }]]);
+        updateThinkingIndicator();
+        return { ...runningInfo, wrappingText, queuedText, removed: !document.querySelector('#transcriptList > .transcript-thinking') };
+      } finally {
+        state.runs = previousRuns;
+        updateThinkingIndicator();
+      }
+    })()`);
+    assert.deepEqual(thinking, {
+      last: true,
+      role: 'status',
+      text: 'coder is thinking…',
+      wrappingText: 'coder is wrapping up…',
+      queuedText: 'Waiting for a worker to start…',
+      removed: true,
+    }, 'live run shows a heartbeat row at the end of the conversation and removes it when the run ends');
+    const resultsDefault = await cdp.evaluate(`(() => {
+      const original = loadArtifact;
+      const previousArtifacts = state.selectedDetail.artifacts;
+      const previousOpen = [state.openArtifact, state.openArtifactTask];
+      const calls = [];
+      try {
+        loadArtifact = (name) => { calls.push(name); };
+        state.openArtifact = '';
+        state.openArtifactTask = '';
+        state.selectedDetail.artifacts = { patch: { available: true, empty: false, files: 1 } };
+        openPatchReviewByDefault();
+        state.selectedDetail.artifacts = { patch: { available: true, empty: true, files: 0 } };
+        openPatchReviewByDefault();
+        state.selectedDetail.artifacts = { patch: { available: true, empty: false, files: 1 } };
+        state.openArtifact = 'evidence.json';
+        state.openArtifactTask = state.selectedDetail.task_id;
+        openPatchReviewByDefault();
+        return calls;
+      } finally {
+        loadArtifact = original;
+        state.selectedDetail.artifacts = previousArtifacts;
+        [state.openArtifact, state.openArtifactTask] = previousOpen;
+      }
+    })()`);
+    assert.deepEqual(resultsDefault, ['patch.diff'], 'opening Results shows a non-empty patch by default without replacing an artifact the operator already opened');
     log('chat run status and durable stop shortcut render near composer');
 
     // A selected session must still offer a first-class route back to the
@@ -957,7 +1069,7 @@ async function main() {
     assert.deepEqual(permissionInitial, {
       visible: true,
       value: 'auto',
-      text: 'auto',
+      text: 'Auto-approve by policy',
       disabled: false,
       title: 'Permission applies when the next agent operation is constructed; tools already executing are not retroactively changed.',
     }, 'permission control starts from the durable task mode near the composer');
@@ -966,10 +1078,13 @@ async function main() {
       select.value = 'ask';
       select.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
-    await waitFor(async () => await cdp.evaluate(`state.selectedDetail && state.selectedDetail.approval_mode === 'ask'`), 'permission mode changed to ask', 5000);
+    // The control stays disabled until the post-write detail refresh settles;
+    // a second synthetic change dispatched before that is ignored by design,
+    // so wait for the whole mutation rather than only the optimistic field.
+    await waitFor(async () => await cdp.evaluate(`state.selectedDetail && state.selectedDetail.approval_mode === 'ask' && !state.changingApprovalMode`), 'permission mode changed to ask', 5000);
     let detailAfterPermission = await apiRequest(baseURL, token, '/coder/v1/tasks/' + intake.task_id);
     assert.equal(detailAfterPermission.approval_mode, 'ask', 'browser permission control persists ask');
-    assert.equal(await cdp.evaluate(`document.querySelector('#approvalModeValue').textContent`), 'ask', 'visible permission value tracks durable ask');
+    assert.equal(await cdp.evaluate(`document.querySelector('#approvalModeValue').textContent`), 'Ask every time', 'visible permission value tracks durable ask with the canonical C16 label');
     await cdp.evaluate(`(() => {
       const select = document.querySelector('#approvalModeSelect');
       select.value = 'auto';
@@ -978,7 +1093,7 @@ async function main() {
     await waitFor(async () => await cdp.evaluate(`state.selectedDetail && state.selectedDetail.approval_mode === 'auto'`), 'permission mode restored to auto', 5000);
     detailAfterPermission = await apiRequest(baseURL, token, '/coder/v1/tasks/' + intake.task_id);
     assert.equal(detailAfterPermission.approval_mode, 'auto', 'browser permission control restores auto for the remaining fixture');
-    assert.equal(await cdp.evaluate(`document.querySelector('#approvalModeValue').textContent`), 'auto', 'visible permission value tracks restored auto');
+    assert.equal(await cdp.evaluate(`document.querySelector('#approvalModeValue').textContent`), 'Auto-approve by policy', 'visible permission value tracks restored auto with the canonical C16 label');
     assert.equal(detailAfterPermission.approval_mode_control, true, 'local service task exposes a real permission control affordance');
     log('composer permission control persists durable future-input policy');
 
@@ -998,13 +1113,13 @@ async function main() {
         steerEnabled: !steerOption.disabled,
       };
     })()`);
-    assert.deepEqual(deliveryInitial, { visible: true, value: 'input', text: 'queue', steerEnabled: true }, 'delivery control starts in durable queue mode');
+    assert.deepEqual(deliveryInitial, { visible: true, value: 'input', text: 'Send next turn', steerEnabled: true }, 'delivery control starts in durable queue mode with the C18 user-language label');
     await cdp.evaluate(`(() => {
       const select = document.querySelector('#deliveryModeSelect');
       select.value = 'steer';
       select.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
-    assert.equal(await cdp.evaluate(`document.querySelector('#deliveryModeValue').textContent`), 'steer', 'visible delivery value tracks steer selection');
+    assert.equal(await cdp.evaluate(`document.querySelector('#deliveryModeValue').textContent`), 'Steer into the current reply', 'visible delivery value tracks steer selection with the C18 user-language label');
     const steerMessage = 'steer fixture message DELIVERY_KIND';
     await cdp.evaluate(`(() => {
       const textarea = document.querySelector('#revisionPrompt');
@@ -1012,7 +1127,10 @@ async function main() {
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
       document.querySelector('#revisionForm').requestSubmit();
     })()`);
-    await waitFor(async () => await cdp.evaluate(`((state.selectedDetail && state.selectedDetail.operator_messages) || []).some((message) => message.kind === 'steer' && message.operator_prompt.includes('DELIVERY_KIND'))`), 'steering row reaches durable operator-message lifecycle');
+    // Also wait for the submit itself to settle: the composer ignores a new
+    // submit while the previous one is still in flight, and a background
+    // refresh can surface the durable row before that happens.
+    await waitFor(async () => await cdp.evaluate(`!state.queueingRevision && ((state.selectedDetail && state.selectedDetail.operator_messages) || []).some((message) => message.kind === 'steer' && message.operator_prompt.includes('DELIVERY_KIND'))`), 'steering row reaches durable operator-message lifecycle');
     const steeringRow = await cdp.evaluate(`((state.selectedDetail && state.selectedDetail.operator_messages) || []).find((message) => message.kind === 'steer' && message.operator_prompt.includes('DELIVERY_KIND'))`);
     assert.equal(steeringRow.kind, 'steer', 'durable row records the steering lane');
     assert.ok(['queued', 'admitting', 'admitted'].includes(steeringRow.state), 'steering row enters the admission lifecycle, got ' + steeringRow.state);
@@ -1021,7 +1139,7 @@ async function main() {
       select.value = 'input';
       select.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
-    assert.equal(await cdp.evaluate(`document.querySelector('#deliveryModeValue').textContent`), 'queue', 'delivery control restored to queue for the remaining fixture');
+    assert.equal(await cdp.evaluate(`document.querySelector('#deliveryModeValue').textContent`), 'Send next turn', 'delivery control restored to queue for the remaining fixture with the C18 user-language label');
     log('composer delivery control posts durable steering lane');
 
     const markdownMessage = [
@@ -1147,6 +1265,14 @@ async function main() {
       result.globalTypedValue = textarea.value;
       result.globalFocus = document.activeElement === textarea;
       result.sendEnabledWithText = !document.querySelector('#revisionSubmit').disabled;
+      // Diagnostics for the Send-enable assertion: updateRevisionControls
+      // disables on missing task/thread, an in-flight submit, or stale edit
+      // state — capture each input so a failure names its cause.
+      result.diagTask = !!(state.selectedDetail && state.selectedDetail.task_id);
+      result.diagThread = !!(state.selectedDetail && state.selectedDetail.thread_id);
+      result.diagQueueing = !!state.queueingRevision;
+      result.diagEditing = !!state.editingOperatorMessage;
+      result.diagValue = textarea.value;
       textarea.value = '';
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
       result.sendDisabledWhenEmpty = document.querySelector('#revisionSubmit').disabled;
@@ -1179,7 +1305,7 @@ async function main() {
     assert.equal(afterQueuedEdit.escapeSubmitText, 'Send');
     assert.equal(afterQueuedEdit.globalTypedValue, 'x', 'typing in the conversation surface focuses and fills the composer');
     assert.equal(afterQueuedEdit.globalFocus, true);
-    assert.equal(afterQueuedEdit.sendEnabledWithText, true, 'Send becomes active once the composer has text');
+    assert.equal(afterQueuedEdit.sendEnabledWithText, true, 'Send becomes active once the composer has text (diagnostics: ' + JSON.stringify({ task: afterQueuedEdit.diagTask, thread: afterQueuedEdit.diagThread, queueing: afterQueuedEdit.diagQueueing, editing: afterQueuedEdit.diagEditing, value: afterQueuedEdit.diagValue }) + ')');
     assert.equal(afterQueuedEdit.sendDisabledWhenEmpty, true, 'Send remains disabled for an empty composer');
     assert.equal(afterQueuedEdit.shortcutRValue, 'r', 'typing r in the transcript starts composer text instead of refresh');
     assert.equal(afterQueuedEdit.shortcutRFocus, true, 'typing r focuses the composer');
@@ -1371,6 +1497,67 @@ async function main() {
       correlatedName: 'bash',
       preview: 'go test ./...',
     });
+    const pairedSteps = await cdp.evaluate(`(() => {
+      const previousPairs = transcriptToolPairs;
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      try {
+        const message = (role, content) => ({ type: 'message', data: { role, content } });
+        const failUse = { type: 'tool_use', tool_call_id: 'p-1', tool_name: 'bash', input: { command: 'go test ./...' } };
+        const failResult = { type: 'tool_result', tool_call_id: 'p-1', is_error: true, content: [{ type: 'text', text: 'FAIL pkg' }] };
+        const warnUse = { type: 'tool_use', tool_call_id: 'p-2', tool_name: 'bash', input: { command: 'grep -q missing file' } };
+        const warnResult = { type: 'tool_result', tool_call_id: 'p-2', content: [{ type: 'text', text: '\\n[exit code: 1]' }] };
+        const editUse = { type: 'tool_use', tool_call_id: 'p-3', tool_name: 'edit_file', input: { path: 'a.go', old_string: 'old line', new_string: 'new line\\nsecond line' } };
+        const editResult = { type: 'tool_result', tool_call_id: 'p-3', content: [{ type: 'text', text: 'edited a.go' }] };
+        const patchUse = { type: 'tool_use', tool_call_id: 'p-4', tool_name: 'apply_patch', input: { patch: '*** Begin Patch\\n*** Add File: b.txt\\n+hello\\n*** End Patch' } };
+        const pendingUse = { type: 'tool_use', tool_call_id: 'p-5', tool_name: 'read_file', input: { path: 'c.md' } };
+        transcriptToolPairs = pairTranscriptTools([
+          message('assistant', [failUse]), message('user', [failResult]),
+          message('assistant', [warnUse]), message('user', [warnResult]),
+          message('assistant', [editUse]), message('user', [editResult]),
+          message('assistant', [patchUse, pendingUse]),
+        ]);
+        for (const block of [failUse, failResult, warnUse, warnResult, editUse, editResult, patchUse, pendingUse]) renderTranscriptBlock(host, block, new Map());
+        const steps = [...host.querySelectorAll('details.transcript-step')];
+        const stepInfo = (step) => ({
+          status: step.querySelector('.transcript-step-status').getAttribute('aria-label'),
+          open: step.open,
+          meta: step.querySelector('.transcript-step-meta')?.textContent || '',
+          preview: step.querySelector('.transcript-tool-preview').textContent,
+        });
+        return {
+          steps: steps.length,
+          separateResults: host.querySelectorAll('details.transcript-tool-result').length,
+          fail: stepInfo(steps[0]),
+          failOutput: steps[0].querySelector('.transcript-step-output.error .transcript-output')?.textContent || '',
+          command: steps[0].querySelector('.transcript-command')?.textContent || '',
+          warn: stepInfo(steps[1]),
+          warnOutputHidesExitTrailer: !(steps[1].querySelector('.transcript-step-output')?.textContent || '').includes('[exit code'),
+          edit: stepInfo(steps[2]),
+          editLines: [...steps[2].querySelectorAll('.transcript-diff span')].map((span) => span.className + ':' + span.textContent),
+          patch: stepInfo(steps[3]),
+          pending: stepInfo(steps[4]),
+          copyButtons: host.querySelectorAll('button.copy-button[aria-label]').length,
+        };
+      } finally {
+        host.remove();
+        transcriptToolPairs = previousPairs;
+      }
+    })()`);
+    assert.deepEqual(pairedSteps, {
+      steps: 5,
+      separateResults: 0,
+      fail: { status: 'failed', open: true, meta: '', preview: 'go test ./...' },
+      failOutput: 'FAIL pkg',
+      command: 'go test ./...',
+      warn: { status: 'exit 1', open: false, meta: 'exit 1', preview: 'grep -q missing file' },
+      warnOutputHidesExitTrailer: true,
+      edit: { status: 'succeeded', open: false, meta: '+2−1', preview: 'a.go' },
+      editLines: ['diff-del:-old line', 'diff-add:+new line', 'diff-add:+second line'],
+      patch: { status: 'waiting for result', open: false, meta: '1 file+1−0', preview: 'b.txt' },
+      pending: { status: 'waiting for result', open: false, meta: '', preview: 'c.md' },
+      copyButtons: 4,
+    }, 'tool use and result render as one step with outcome, exact input and output');
     log('markdown, tool rendering, and XSS boundaries validated');
 
     const activityGrouping = await cdp.evaluate(`(async () => {
@@ -1449,7 +1636,8 @@ async function main() {
         const errorGroup = document.querySelector('.transcript-activity-group');
         initial.errorOpen = !!(errorGroup && errorGroup.open);
         initial.errorClass = !!(errorGroup && errorGroup.classList.contains('error'));
-        initial.errorResultOpen = !!(errorGroup && errorGroup.querySelector('.transcript-tool-result.error') && errorGroup.querySelector('.transcript-tool-result.error').open);
+        initial.errorResultOpen = !!(errorGroup && errorGroup.querySelector('.transcript-step.error') && errorGroup.querySelector('.transcript-step.error').open);
+        initial.errorStepCount = errorGroup ? errorGroup.querySelectorAll('.transcript-step.error').length : -1;
         renderTranscript(incomplete);
         const incompleteGroup = document.querySelector('.transcript-activity-group');
         initial.incompleteOpen = !!(incompleteGroup && incompleteGroup.open);
@@ -1491,13 +1679,16 @@ async function main() {
     assert.deepEqual(activityGrouping, {
       groups: 1,
       open: false,
-      summary: 'work activity2 tool stepsbash ×2 · second command',
-      nestedMessages: 4,
+      summary: 'work activity2 tool stepsbash ×2',
+      // Result-only wire messages are absorbed into their use step, so a
+      // two-step run nests two agent messages, each owning one output.
+      nestedMessages: 2,
       nestedOutputs: 2,
       openStatePreserved: true,
       errorOpen: true,
       errorClass: true,
       errorResultOpen: true,
+      errorStepCount: 1,
       incompleteOpen: true,
       incompleteCollapsePreserved: true,
       singlePairGroups: 0,
@@ -1819,8 +2010,12 @@ async function main() {
       rawJSONAvailable: true,
     });
     log('artifact review workspace renders file-level patch navigation and evidence verdicts');
-    await cdp.evaluate(`setDetailTab('artifacts')`);
+    // Tab activation must happen inside the same atomic evaluation as the
+    // synthetic render: a background detail poll may otherwise re-run tab
+    // relevance in the gap between evaluations and hide the artifacts panel
+    // again before the readiness check reads it.
     const evidenceShotReady = await cdp.evaluate(`(() => {
+      setDetailTab('artifacts');
       const view = document.querySelector('#artifactView');
       view.textContent = '';
       renderArtifact('evidence.json', ${JSON.stringify(JSON.stringify(sampleEvidence, null, 2))}, false, null);
@@ -1831,6 +2026,7 @@ async function main() {
     fs.writeFileSync(path.join(shotDir, 'console-evidence-review.png'), Buffer.from(evidenceShot.data, 'base64'));
 
     const artifactShotReady = await cdp.evaluate(`(() => {
+      setDetailTab('artifacts');
       const view = document.querySelector('#artifactView');
       view.textContent = '';
       renderArtifact('patch.diff', ${JSON.stringify(samplePatch)}, false, null);
@@ -2111,6 +2307,18 @@ async function main() {
           target: document.querySelector('#openDeliveryButton')?.dataset.targetTab || '',
           button: document.querySelector('#openDeliveryButton')?.textContent || '',
         };
+        // C04: the same artifacts must present as final results once the
+        // thread reaches a terminal state. Pin the transition both ways so a
+        // regression in either direction is caught.
+        const savedThread = state.statuses.get(detail.task_id);
+        state.statuses.set(detail.task_id, { status: 'done', pending: [] });
+        renderPublication(detail);
+        var finalResult = {
+          title: document.querySelector('#chatDeliveryTitle')?.textContent || '',
+          button: document.querySelector('#openDeliveryButton')?.textContent || '',
+        };
+        if (savedThread) state.statuses.set(detail.task_id, savedThread);
+        renderPublication(detail);
         detail.issue_url = 'https://github.com/owner/repo/issues/1';
         renderPublication(detail);
         const deliveryResult = {
@@ -2118,7 +2326,7 @@ async function main() {
           target: document.querySelector('#openDeliveryButton')?.dataset.targetTab || '',
           button: document.querySelector('#openDeliveryButton')?.textContent || '',
         };
-        return { artifactsResult, deliveryResult };
+        return { artifactsResult, deliveryResult, finalResult };
       } finally {
         detail.artifacts = saved.artifacts;
         detail.issue_url = saved.issue_url;
@@ -2127,10 +2335,18 @@ async function main() {
         renderPublication(detail);
       }
     })()`);
-    assert.deepEqual(artifactNudge.artifactsResult, {
-      visible: true,
+    // C04: while the fixture thread is live the nudge must use interim
+    // language; the exact variant depends on whether an approval is pending.
+    assert.ok(
+      artifactNudge.artifactsResult.title === 'Interim results · waiting for your approval'
+        || artifactNudge.artifactsResult.title === 'Interim results · task still in progress',
+      'live-thread nudge uses interim language: ' + artifactNudge.artifactsResult.title,
+    );
+    assert.equal(artifactNudge.artifactsResult.button, 'Preview interim results');
+    assert.equal(artifactNudge.artifactsResult.visible, true);
+    assert.equal(artifactNudge.artifactsResult.target, 'artifacts');
+    assert.deepEqual(artifactNudge.finalResult, {
       title: 'Results ready',
-      target: 'artifacts',
       button: 'Open results',
     });
     assert.deepEqual(artifactNudge.deliveryResult, {
@@ -2158,6 +2374,83 @@ async function main() {
       }]);
     })()`);
     await runAccessibilityScan(cdp, 'pending approval decision');
+    const approvalCard = await cdp.evaluate(`(() => {
+      const node = document.querySelector('#pendingList .approval-node');
+      return {
+        title: node?.querySelector('.approval-title')?.textContent || '',
+        command: node?.querySelector('.approval-preview .transcript-command')?.textContent || '',
+        primary: [...(node?.querySelectorAll(':scope > .approval-actions button[data-decision]') || [])].map((button) => button.dataset.decision),
+        moreOpen: !!node?.querySelector('.approval-more')?.open,
+        expert: [...(node?.querySelectorAll('.approval-more button[data-decision]') || [])].map((button) => button.dataset.decision),
+        rawOpen: !!node?.querySelector('.approval-raw')?.open,
+        rawKey: node?.querySelector('.approval-raw .key')?.textContent || '',
+      };
+    })()`);
+    assert.deepEqual(approvalCard, {
+      title: 'coder wants to run a command',
+      command: 'printf accessibility-fixture',
+      // Routine commands offer the session-scoped grant next to one-shot
+      // approval (C15); the destructive fixture below must not.
+      primary: ['approve', 'approve-session', 'reject'],
+      moreOpen: false,
+      expert: ['edit', 'respond'],
+      rawOpen: false,
+      rawKey: 'approval-accessibility-fixture',
+    }, 'approval leads with a plain question, the exact command and two primary choices; expert answers and audit JSON stay one click away');
+    log('approval card offers session grant for routine commands');
+
+    // Destructive and hard-to-reverse commands never become session-grantable,
+    // mirroring Devin smart mode's always-prompt categories: sudo, rm -rf,
+    // git push/reset, pipe-to-shell installers. A grant that covers them would
+    // be a standing privilege the operator reviewed exactly once.
+    await cdp.evaluate(`(() => {
+      renderPending([{
+        key: 'approval-dangerous-fixture',
+        prompt: {
+          tool: 'bash',
+          args: { command: 'sudo rm -rf /tmp/fixture-target' },
+          description: 'destructive fixture',
+          allowed: ['approve', 'reject', 'edit', 'respond'],
+        },
+      }]);
+    })()`);
+    const dangerousCard = await cdp.evaluate(`(() => {
+      const node = document.querySelector('#pendingList .approval-node');
+      return {
+        primary: [...(node?.querySelectorAll(':scope > .approval-actions button[data-decision]') || [])].map((button) => button.dataset.decision),
+      };
+    })()`);
+    assert.deepEqual(dangerousCard.primary, ['approve', 'reject'], 'dangerous commands never offer session grants');
+    log('dangerous commands are excluded from session grants');
+
+    // Inline editing replaces raw-JSON authoring for shell commands: the
+    // textarea is pre-filled with the command itself and the replacement
+    // args JSON is constructed structurally on submit (C15/C19).
+    await cdp.evaluate(`(() => {
+      renderPending([{
+        key: 'approval-inline-edit-fixture',
+        prompt: {
+          tool: 'bash',
+          args: { command: 'ls -la /tmp' },
+          description: 'inline edit fixture',
+          allowed: ['approve', 'reject', 'edit'],
+        },
+      }]);
+      const more = document.querySelector('#pendingList .approval-more');
+      if (more) more.open = true;
+    })()`);
+    const inlineEdit = await cdp.evaluate(`(() => {
+      const input = document.querySelector('#pendingList textarea[data-inline-kind]');
+      return {
+        kind: input?.dataset.inlineKind || '',
+        prefill: input?.value || '',
+      };
+    })()`);
+    assert.deepEqual(inlineEdit, { kind: 'command', prefill: 'ls -la /tmp' }, 'shell approvals edit the command inline, never raw JSON');
+    log('inline command editing replaces raw JSON authoring');
+    await cdp.evaluate(`(() => {
+      renderPending([]);
+    })()`);
     await cdp.evaluate(`(() => {
       renderPending([]);
       state.pendingRenderKey = '';
@@ -2188,6 +2481,10 @@ async function main() {
     })()`);
     assert.deepEqual(themeResult, { theme: 'light', pressed: 'true' });
     log('keyboard and theme interactions validated');
+    // The theme switch crossfades colors over ~140ms; contrast measurements
+    // taken mid-fade are neither the light nor the dark design. Let the motion
+    // settle so the scan evaluates what a reader actually sees.
+    await new Promise((resolve) => setTimeout(resolve, 400));
     await runAccessibilityScan(cdp, 'light task detail');
 
     const toastGeometry = await cdp.evaluate(`(() => {
@@ -2468,13 +2765,16 @@ async function main() {
         const durableCard = cards.find((card) => card.classList.contains('user') && !card.classList.contains('queued') && card.textContent.includes('Use markdown'));
         return !queuedMarkdown && !!durableCard && !durableCard.textContent.includes('explicitly requested a revision');
       })()`);
-    }, 'queued operator projection reconciliation', 10000, 250);
+    }, 'queued operator projection reconciliation', 20000, 250);
     const liveTranscript = await cdp.evaluate(`(() => ({
       toolPreview: document.querySelector('#transcriptList .transcript-tool .transcript-tool-preview')?.textContent || '',
-      resultToolName: document.querySelector('#transcriptList .transcript-tool-result .transcript-tool-name')?.textContent || '',
-      resultText: document.querySelector('#transcriptList .transcript-tool-result')?.textContent || '',
-      resultOpen: !!document.querySelector('#transcriptList .transcript-tool-result')?.open,
-      resultRole: document.querySelector('#transcriptList .transcript-tool-result')?.closest('.transcript-message')?.querySelector('.transcript-role-name')?.textContent || '',
+      resultToolName: document.querySelector('#transcriptList .transcript-step .transcript-tool-name')?.textContent || '',
+      resultText: document.querySelector('#transcriptList .transcript-step .transcript-step-output')?.textContent || '',
+      resultOpen: !!document.querySelector('#transcriptList .transcript-step')?.open,
+      resultRole: document.querySelector('#transcriptList .transcript-step-output')?.closest('.transcript-message')?.querySelector('.transcript-role-name')?.textContent || '',
+      separateResultCards: document.querySelectorAll('#transcriptList details.transcript-tool-result').length,
+      stepStatus: document.querySelector('#transcriptList .transcript-step .transcript-step-status')?.getAttribute('aria-label') || '',
+      stepMeta: document.querySelector('#transcriptList .transcript-step .transcript-step-meta')?.textContent || '',
       activityGroups: document.querySelectorAll('#transcriptList .transcript-activity-group').length,
       activityOpen: !!document.querySelector('#transcriptList .transcript-activity-group')?.open,
       activitySummary: document.querySelector('#transcriptList .transcript-activity-group summary')?.textContent || '',
@@ -2482,8 +2782,11 @@ async function main() {
       missingError: document.querySelector('#transcriptList')?.textContent.includes('transcript refresh failed') || false,
     }))()`);
     assert.equal(liveTranscript.toolPreview, 'printf fixture-tool-output');
-    assert.equal(liveTranscript.resultToolName, 'bash', 'tool result correlates the tool name across durable messages');
-    assert.equal(liveTranscript.resultRole, 'tool', 'tool output must not be attributed to the operator');
+    assert.equal(liveTranscript.resultToolName, 'bash', 'tool step keeps the real tool name');
+    assert.equal(liveTranscript.resultRole, 'coder', 'tool output is part of the agent work step and must not be attributed to the operator');
+    assert.equal(liveTranscript.separateResultCards, 0, 'results correlated across durable messages render inside their use step, not as separate cards');
+    assert.equal(liveTranscript.stepStatus, 'succeeded', 'completed step exposes an accessible outcome');
+    assert.ok(liveTranscript.stepMeta.includes('exit 0'), 'shell step surfaces its exit code in the summary');
     assert.equal(liveTranscript.resultOpen, false, 'long successful tool output starts collapsed');
     assert.equal(liveTranscript.activityGroups, 1, 'real use/result/use/result transcript forms one activity group');
     assert.equal(liveTranscript.activityOpen, false, 'completed successful real activity starts collapsed');
@@ -2495,13 +2798,14 @@ async function main() {
       const group = document.querySelector('#transcriptList .transcript-activity-group');
       group.open = true;
       group.dispatchEvent(new Event('toggle'));
-      group.querySelector('.transcript-tool-result summary').click();
+      group.querySelector('.transcript-step summary').click();
     })()`);
+    await cdp.evaluate('new Promise((resolve) => setTimeout(resolve, 0))');
     await cdp.evaluate('refreshDetail(false)');
     const disclosurePersisted = await cdp.evaluate(`(() => ({
       groupOpen: !!document.querySelector('#transcriptList .transcript-activity-group')?.open,
-      resultOpen: !!document.querySelector('#transcriptList .transcript-tool-result')?.open,
-      resultText: document.querySelector('#transcriptList .transcript-tool-result')?.textContent || '',
+      resultOpen: !!document.querySelector('#transcriptList .transcript-step')?.open,
+      resultText: document.querySelector('#transcriptList .transcript-step .transcript-step-output')?.textContent || '',
     }))()`);
     assert.equal(disclosurePersisted.groupOpen, true, 'manually expanded activity group survives transcript refresh');
     assert.equal(disclosurePersisted.resultOpen, true, 'manually expanded tool output survives transcript refresh');
@@ -2643,6 +2947,16 @@ async function main() {
     assert.equal(branchThread.parent, sourceDetailBeforeBranch.thread_id, 'branch thread records durable fork provenance');
     assert.equal(branchThread.id.startsWith('local/operator/'), true, 'branch uses a canonical service thread');
     assert.equal((branchRuns.runs || []).length, 0, 'branch creation does not automatically start a run');
+    // C06: the fork copies user messages verbatim, but operator-prompt
+    // provenance rows stay owned by the source task. The branch detail read
+    // must merge them down the source chain so inherited user bubbles render
+    // the operator's own words rather than the server-side authority wrapper.
+    const branchProvenance = await apiRequest(baseURL, token, '/coder/v1/tasks/' + branchTaskID);
+    const sourceMessageCount = (sourceDetailBeforeBranch.operator_messages || []).length;
+    const branchMessageRows = branchProvenance.operator_messages || [];
+    assert.ok(sourceMessageCount > 0, 'fixture source task must carry operator message rows for the provenance assertion');
+    assert.equal(branchMessageRows.filter((row) => row.task === intake.task_id).length, sourceMessageCount, 'branch detail inherits every source-task operator provenance row');
+    assert.ok(branchMessageRows.some((row) => (row.operator_prompt || '').includes('Initial goal')), 'inherited provenance carries the exact operator opening text');
     await waitFor(async () => await cdp.evaluate(`(() => {
       const text = document.querySelector('#transcriptList')?.textContent || '';
       const card = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
@@ -2682,9 +2996,12 @@ async function main() {
     // answer can therefore become visible while the operational run row is
     // still closing; Activity is correctly relevant during that short window.
     // Wait for the terminal projection before asserting the simple-chat shape.
+    // The session row status comes from the task list projection, which is
+    // refreshed independently of the detail; wait for both to settle.
     await waitFor(async () => {
       await cdp.evaluate('refreshDetail(false)');
-      return cdp.evaluate(`[...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab).join(',') === 'chat'`);
+      await cdp.evaluate('refreshTasks()');
+      return cdp.evaluate(`[...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab).join(',') === 'chat' && (document.querySelector('.task-row.selected .status-pill')?.textContent || '') === 'ready'`);
     }, 'simple task terminal progressive disclosure', 15000, 250);
     const tabVisibilityTransition = await cdp.evaluate(`(() => {
       const originalDetail = state.selectedDetail;

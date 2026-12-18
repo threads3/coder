@@ -235,6 +235,58 @@ func TestServiceControlBranchFromReply(t *testing.T) {
 		gitTest(t, branch.Path, "rev-parse", "--verify", ref+"^{commit}")
 	}
 
+	// C06: a forked thread copies user messages verbatim, including their
+	// operator-message/<id> identities, but the provenance rows stay owned by
+	// the source task. The branch detail read must merge them down the
+	// branch-source chain or the console can only render the server-side
+	// authority wrapper as if the operator had typed it.
+	if _, err := service.QueueOperatorMessage(t.Context(), item.ID, item.Thread, "wrapper probe", "exact operator words"); err != nil {
+		t.Fatalf("queue provenance probe: %v", err)
+	}
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+response.TaskID, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("branch detail %d: %s", code, body)
+	}
+	var branchDetail struct {
+		OperatorMessages []struct {
+			ID             string `json:"id"`
+			Task           string `json:"task"`
+			OperatorPrompt string `json:"operator_prompt"`
+		} `json:"operator_messages"`
+	}
+	if err := json.Unmarshal(body, &branchDetail); err != nil {
+		t.Fatal(err)
+	}
+	inheritedProvenance := false
+	for _, message := range branchDetail.OperatorMessages {
+		if message.Task == item.ID && message.OperatorPrompt == "exact operator words" {
+			inheritedProvenance = true
+		}
+	}
+	if !inheritedProvenance {
+		t.Fatalf("branch detail missing inherited operator provenance: %s", body)
+	}
+	// The source task's own projection must not gain or lose rows through the
+	// merge: provenance stays single-owned and the join is strictly additive
+	// for the branch.
+	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+item.ID, "control-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("source detail %d: %s", code, body)
+	}
+	var sourceDetail struct {
+		OperatorMessages []struct {
+			Task string `json:"task"`
+		} `json:"operator_messages"`
+	}
+	if err := json.Unmarshal(body, &sourceDetail); err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range sourceDetail.OperatorMessages {
+		if message.Task != item.ID {
+			t.Fatalf("source detail projected foreign operator message task=%s: %s", message.Task, body)
+		}
+	}
+
 	// A cancelled deterministic branch operation is terminal for its logical
 	// idempotency key. Once shared-SQL control evidence exists, the synchronous
 	// local path must not bypass it merely because this service is now the

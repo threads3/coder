@@ -21,6 +21,7 @@ const state = {
   provisions: [],
   provisionFetchError: '',
   issueWatches: [],
+  issueWatchPollSeconds: null,
   issueIntakes: [],
   issueWatchFetchError: '',
   statuses: new Map(),
@@ -44,7 +45,10 @@ const state = {
   refreshing: false,
   detailRefreshSeq: 0,
   detailRefreshInFlight: '',
+  detailRefreshCoalesced: false,
   answeringApproval: false,
+  approvalGrants: null,
+  autoSubmittedApprovals: new Set(),
   reconcilingEffect: false,
   reconcileDrafts: new Map(),
   approvalDrafts: new Map(),
@@ -141,7 +145,90 @@ function updateConnectionStatus() {
   label.textContent = state.desktop ? t('Desktop secure session') : (connected ? t('Connected') : t('Not connected'));
   $('tokenCard').classList.toggle('hidden', connected);
   $('clearTokenButton').classList.toggle('hidden', !connected || state.desktop);
+  updateConnectFocus(connected);
 }
+
+// C25: the connect card is a modal decision point. While it is visible the
+// workspace behind it is inert so keyboard focus cannot land on controls the
+// operator cannot see; focus starts in the token field, Tab cycles inside the
+// card, and an empty token disables Connect instead of failing silently.
+// C24: when this page itself came from the service, the service is by
+// definition already running — telling the operator to open a terminal and
+// start it again is the onboarding bug the report measured. The first step
+// becomes a confirmation instead, and the copy explains why a new tab still
+// asks for the token (per-tab session storage is a deliberate security
+// choice, not a malfunction).
+function updateConnectServiceState() {
+  const title = $('connectStepStartTitle');
+  const copy = $('connectStepStartCopy');
+  const command = $('connectStepStartCommand');
+  if (!title || !copy || !command) return;
+  if (location.protocol === 'http:' || location.protocol === 'https:') {
+    title.textContent = t('The local service is already running');
+    copy.textContent = t('This page is served by it. Only the operator token is needed — it stays in this tab\'s session storage, which is why new tabs ask again.');
+    command.classList.add('hidden');
+  }
+}
+
+function updateConnectFocus(connected) {
+  const card = $('tokenCard');
+  if (!card) return;
+  const main = card.closest('main') || document.body;
+  for (const child of main.children) {
+    if (child === card) continue;
+    if (connected) child.removeAttribute('inert');
+    else child.setAttribute('inert', '');
+  }
+  const input = $('tokenInput');
+  const button = $('saveTokenButton');
+  if (!input || !button) return;
+  if (!connected) {
+    button.disabled = false;
+    requestAnimationFrame(() => input.focus());
+  } else if (document.activeElement && card.contains(document.activeElement)) {
+    const target = $('quickPrompt') || $('taskFilter');
+    if (target) target.focus();
+    else document.activeElement.blur();
+  }
+}
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && event.target && event.target.id === 'tokenInput') {
+    const button = $('saveTokenButton');
+    if (button && !button.disabled) {
+      event.preventDefault();
+      button.click();
+    }
+  }
+});
+
+document.addEventListener('input', (event) => {
+  if (event.target && event.target.id === 'tokenInput') {
+    const note = document.getElementById('tokenEmptyNote');
+    if (note) note.remove();
+    event.target.classList.remove('field-invalid');
+  }
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Tab') return;
+  const card = $('tokenCard');
+  if (!card || card.classList.contains('hidden')) return;
+  const focusables = Array.from(card.querySelectorAll('input, button, [tabindex]:not([tabindex="-1"])')).filter((node) => !node.disabled);
+  if (!focusables.length) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  } else if (!card.contains(document.activeElement)) {
+    event.preventDefault();
+    first.focus();
+  }
+});
 
 function applyTheme(theme) {
   const normalized = theme === 'light' ? 'light' : 'dark';
@@ -180,13 +267,39 @@ async function api(path, options = {}) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(options.body);
   }
-  const response = await fetch(path, { method: options.method || 'GET', headers, body });
+  let response;
+  try {
+    response = await fetch(path, { method: options.method || 'GET', headers, body });
+  } catch (err) {
+    // A type error here means the loopback service itself is unreachable —
+    // almost always a closed terminal or a crashed coder serve. Raw fetch
+    // text ("Failed to fetch") leaves operators guessing; name the cause.
+    if (err instanceof TypeError) throw new Error(t('Could not reach the local service. Is coder serve still running?'));
+    throw err;
+  }
   if (!response.ok) {
     let message = response.status + ' ' + response.statusText;
+    let field = '';
+    let code = '';
     try {
       const data = await response.json();
       if (data.error) message = data.error;
+      if (typeof data.field === 'string') field = data.field;
+      if (typeof data.code === 'string') code = data.code;
     } catch (_) {}
+    if ((field || code) && response.status !== 401) {
+      const fieldError = new Error(message);
+      fieldError.field = field;
+      fieldError.code = code;
+      throw fieldError;
+    }
+    if (response.status === 401) {
+      handleUnauthorizedToken();
+      // The raw server text ("missing or invalid operator bearer token") only
+      // restates the symptom; the actionable cause is always the same, so say
+      // it in the operator's language instead.
+      throw new Error(t('The token was rejected. Copy the current operator token and paste it again.'));
+    }
     throw new Error(message);
   }
   if (response.status === 204) return null;
@@ -264,7 +377,50 @@ function taskContextValue(task) {
 
 function taskContextLabel(task) {
   if (task.issue_repository && task.issue_number) return task.issue_repository + '#' + task.issue_number;
+  // C31: an empty-workspace task's repository is a machine-generated path
+  // inside the service state directory — displaying it can only ever be
+  // noise, so the row falls back to artifacts-or-nothing instead.
+  if (task.empty_workspace) return '';
   return compactPathLabel(task.repository || task.workspace || taskContextValue(task));
+}
+
+// C32: branch lineage rendered in the detail header. A branch shows a
+// one-click return to its source conversation; a source conversation lists
+// every branch derived from it (discovered client-side from the task list,
+// which already carries branch_source_task_id), so two diverging
+// conversations can never be confused for one another.
+function renderBranchLineage(detail) {
+  let box = $('branchLineage');
+  if (!box) {
+    box = el('div', 'branch-lineage hidden');
+    box.id = 'branchLineage';
+    const subtitle = $('detailSubtitle');
+    if (subtitle && subtitle.parentElement) subtitle.parentElement.insertBefore(box, subtitle.nextSibling);
+    else return;
+  }
+  box.textContent = '';
+  box.classList.add('hidden');
+  if (!detail || !detail.task_id) return;
+  const fragments = [];
+  if (detail.branch_source_task_id) {
+    const source = state.tasks.find((task) => task.task_id === detail.branch_source_task_id);
+    const jump = el('button', 'ghost small branch-jump', t('Branched from {title}', { title: source ? taskLabel(source) : detail.branch_source_task_id.slice(0, 12) }));
+    jump.type = 'button';
+    jump.title = t('Return to the conversation this branch started from. The branch inherits history up to the branching point only.');
+    jump.addEventListener('click', () => selectTask(detail.branch_source_task_id));
+    fragments.push(jump);
+  }
+  const children = state.tasks.filter((task) => task.branch_source_task_id === detail.task_id);
+  for (const child of children) {
+    const jump = el('button', 'ghost small branch-jump', t('Branch: {title}', { title: taskLabel(child) }));
+    jump.type = 'button';
+    jump.title = t('Open the branched conversation. Messages sent here never appear in the branch and vice versa.');
+    jump.addEventListener('click', () => selectTask(child.task_id));
+    fragments.push(jump);
+  }
+  if (!fragments.length) return;
+  for (const fragment of fragments) box.appendChild(fragment);
+  box.classList.remove('hidden');
 }
 
 function threadLogNotFound(err) {
@@ -276,12 +432,37 @@ function threadListProjectionKey(thread) {
   return (thread && thread.status ? thread.status : '') + '|' + ((thread && Array.isArray(thread.pending) ? thread.pending.length : 0)) + '|' + (thread && thread.thread_missing ? 'missing' : '');
 }
 
+// resolveUnknownThreadStatus corrects the framework's thread-level fallback.
+// The x/serve projection derives thread status purely from durable-log tail
+// shape: a run that ends between input boundaries — the operator pressing
+// Stop, or a provider failure — leaves no await and no pending effect, so
+// the thread falls through to "unknown" even though the run itself carries
+// an exact terminal verdict (C05). The shared-SQL run list is ordered by
+// recency (updated_ms DESC), so the first row is the latest run; adopting
+// its terminal state is honest because every other visible status already
+// won inside the log projection. A missing or inconclusive run list keeps
+// the genuine unknown rather than guessing.
+async function resolveUnknownThreadStatus(thread, threadID) {
+  if (!thread || thread.status !== 'unknown') return thread;
+  try {
+    const data = await api('/v1/threads/' + encodeURIComponent(threadID) + '/runs');
+    const latest = Array.isArray(data.runs) ? data.runs[0] : null;
+    if (latest && (latest.status === 'cancelled' || latest.status === 'failed')) {
+      return Object.assign({}, thread, { status: latest.status, run_error: latest.error || '' });
+    }
+  } catch (_) {
+    // The correction is strictly additive: a failed runs read must never
+    // downgrade the already truthful thread projection into an error state.
+  }
+  return thread;
+}
+
 async function refreshThreadStatus(task) {
   if (!task.thread_id) return false;
   const previousKey = threadListProjectionKey(state.statuses.get(task.task_id));
   try {
     const thread = await api('/v1/threads/' + encodeURIComponent(task.thread_id));
-    state.statuses.set(task.task_id, thread);
+    state.statuses.set(task.task_id, await resolveUnknownThreadStatus(thread, task.thread_id));
   } catch (err) {
     if (threadLogNotFound(err)) {
       // Queue-first service tasks register their canonical thread ID before a
@@ -333,11 +514,17 @@ async function refreshTasks() {
     const decommissionedPromise = api('/coder/v1/placements/decommissioned').catch(() => ({ placements: [] }));
     const provisionsPromise = api('/coder/v1/provisions').catch((err) => ({ provisions: [], fetch_error: err.message }));
     const issueWatchesPromise = api('/coder/v1/issue-watches').catch((err) => ({ watches: [], intakes: [], fetch_error: err.message }));
+    const serviceInfoPromise = state.serviceInfo ? Promise.resolve(null) : api('/coder/v1/service').catch(() => null);
     const data = await api('/coder/v1/tasks');
     const workers = await workersPromise;
     const decommissioned = await decommissionedPromise;
     const provisions = await provisionsPromise;
     const issueWatchData = await issueWatchesPromise;
+    const serviceInfo = await serviceInfoPromise;
+    if (serviceInfo && typeof serviceInfo.default_approval_mode === 'string') {
+      state.serviceInfo = serviceInfo;
+      updateCreateFormPreviews();
+    }
     state.tasks = data.tasks || [];
     state.workers = workers.workers || [];
     state.workerDiagnostics = workers.heartbeat_error || '';
@@ -349,6 +536,7 @@ async function refreshTasks() {
     state.provisionFetchError = provisions.fetch_error || '';
     updateBranchProvisionRequests();
     state.issueWatches = issueWatchData.watches || [];
+    state.issueWatchPollSeconds = typeof issueWatchData.poll_interval_seconds === 'number' ? issueWatchData.poll_interval_seconds : null;
     state.issueIntakes = issueWatchData.intakes || [];
     state.issueWatchFetchError = issueWatchData.fetch_error || '';
     state.taskWarnings = data.warnings || [];
@@ -360,6 +548,10 @@ async function refreshTasks() {
     renderTasks(state.taskWarnings);
     if (state.selected) await refreshDetail(false);
     setMessage('', false);
+    if (!state.routeRestored) {
+      state.routeRestored = true;
+      await applyRoute();
+    }
   } catch (err) {
     setMessage(err.message);
   } finally {
@@ -412,10 +604,27 @@ function renderWorkers() {
     rows.appendChild(tr);
     return;
   }
-  for (const worker of state.workers) {
+  // C36: operators think in machines, not 40-character heartbeat ids. Each
+  // row leads with a stable friendly alias — the local worker is simply "this
+  // machine" — while the original id stays one click away as copyable
+  // diagnostic evidence. Numbering is deterministic in sorted-id order so a
+  // refresh never reshuffles names.
+  const sortedIDs = state.workers.map((worker) => worker.id || '').sort();
+  state.workers.forEach((worker, workerIndex) => {
     const tr = el('tr');
     const id = el('td');
-    id.appendChild(el('div', 'key', worker.id || t('(missing worker id)')));
+    // Honest aliasing: heartbeats carry no machine identity, so the console
+    // numbers executors deterministically instead of inventing a "this
+    // machine" label it cannot prove. The sort key is the stable worker id,
+    // never the row order, so a reordered heartbeat response cannot rename a
+    // machine the operator just decommissioned.
+    const alias = t('Executor {number}', { number: sortedIDs.indexOf(worker.id || '') + 1 });
+    id.appendChild(el('div', 'worker-alias', alias));
+    const idLine = el('div', 'muted small worker-id-line');
+    const shortID = (worker.id || '').length > 18 ? (worker.id || '').slice(0, 18) + '…' : (worker.id || t('(missing worker id)'));
+    idLine.appendChild(el('span', 'key', shortID));
+    if (worker.id) idLine.appendChild(copyButton(() => worker.id, t('Copy full worker id'), t('Copy id')));
+    id.appendChild(idLine);
 
     const stateCell = el('td');
     stateCell.appendChild(statusBadge(worker.stale ? 'stale' : 'live'));
@@ -445,10 +654,17 @@ function renderWorkers() {
     }
 
     const heartbeat = el('td', '', heartbeatAgeText(worker.age_seconds || 0));
-    heartbeat.appendChild(el('div', 'muted small', worker.heartbeat_at || ''));
+    // Raw heartbeat timestamps are UTC machine evidence; the row itself speaks
+    // local time and keeps the exact instant as a tooltip for diagnosis (C36).
+    const heartbeatAt = worker.heartbeat_at ? new Date(worker.heartbeat_at) : null;
+    if (heartbeatAt && !isNaN(heartbeatAt.getTime())) {
+      const local = el('div', 'muted small', heartbeatAt.toLocaleString());
+      local.title = worker.heartbeat_at;
+      heartbeat.appendChild(local);
+    }
     tr.append(id, stateCell, domains, capabilities, heartbeat);
     rows.appendChild(tr);
-  }
+  });
 }
 
 async function decommissionPlacement(placement) {
@@ -619,9 +835,39 @@ function renderProvisions() {
   }
   const active = state.provisions.filter((row) => row.state !== 'completed' || row.warning);
   if (!active.length) {
+    // C37: an empty remote page used to be a dead end. Industry empty states
+    // (Manus/Devin) always answer "what do I do next"; the guidance here
+    // branches on the actual capability so it never advises a step the
+    // current deployment cannot take.
     const tr = el('tr');
-    const td = el('td', 'empty', t('No active remote intake requests.'));
+    const td = el('td', 'empty remote-empty');
     td.colSpan = 5;
+    const onlineWorkers = state.workers.filter((worker) => !worker.stale);
+    const remotePlacements = new Set();
+    for (const worker of onlineWorkers) {
+      for (const placement of Array.isArray(worker.placements) ? worker.placements : []) {
+        if (placement && placement !== 'local' && placement !== 'local/default') remotePlacements.add(placement);
+      }
+    }
+    if (!onlineWorkers.length) {
+      td.appendChild(el('div', 'remote-empty-title', t('No executors are online right now.')));
+      td.appendChild(el('div', 'muted small', t('Remote intake needs at least one running worker. Local tasks do not require this page — start one from New task and it runs on this machine.')));
+      const workersLink = el('a', 'remote-empty-link', t('Check executors on the Workers page →'));
+      workersLink.href = '#workers';
+      td.appendChild(workersLink);
+    } else if (!remotePlacements.size) {
+      td.appendChild(el('div', 'remote-empty-title', t('Only this machine is available; no remote execution domains have joined.')));
+      td.appendChild(el('div', 'muted small', t('To run tasks on another machine, start a worker there bound to its own placement, then pick that placement when creating a task.')));
+      const intakeLink = el('a', 'remote-empty-link', t('Create a local task instead →'));
+      intakeLink.href = '#intake';
+      td.appendChild(intakeLink);
+    } else {
+      td.appendChild(el('div', 'remote-empty-title', t('No active remote intake requests.')));
+      td.appendChild(el('div', 'muted small', t('Remote executors are online ({count}). Create a task and choose a remote placement to see its intake progress here.', { count: remotePlacements.size })));
+      const intakeLink = el('a', 'remote-empty-link', t('Create a task →'));
+      intakeLink.href = '#intake';
+      td.appendChild(intakeLink);
+    }
     tr.appendChild(td);
     rows.appendChild(tr);
     return;
@@ -684,7 +930,12 @@ function renderTasks(warnings) {
     // the visible label, but it must not narrow the search index: operators
     // still expect a session to appear when they type its repository name or
     // the exact owner/repo#number reference displayed in the row context.
-    return [task.task_id, taskLabel(task), taskContextValue(task), task.repository, task.model, task.approval_mode, thread.status, task.remote ? 'remote' : 'local']
+    // C29: delivered file names are part of the search index because users
+    // remember the artifact ("weekly.csv") long after forgetting the opening
+    // prompt. The list response carries a bounded projection; tasks without
+    // recorded deliveries simply contribute nothing.
+    const artifactNames = Array.isArray(task.artifact_files) ? task.artifact_files.join(' ') : '';
+    return [task.task_id, taskLabel(task), taskContextValue(task), task.repository, task.model, task.approval_mode, thread.status, artifactNames, task.remote ? 'remote' : 'local']
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
@@ -698,12 +949,54 @@ function renderTasks(warnings) {
     rows.removeAttribute('role');
     const empty = el('div', 'task-list-empty');
     empty.appendChild(el('strong', '', state.tasks.length ? t('No matching sessions') : t('No sessions yet')));
-    empty.appendChild(el('span', '', state.tasks.length ? t('Adjust or clear the filter.') : t('Start a conversation on the right or scan an existing workspace.')));
+    empty.appendChild(el('span', '', state.tasks.length ? t('Adjust or clear the filter.') : t('Start a new conversation, or scan an existing workspace.')));
     rows.appendChild(empty);
     return;
   }
   rows.setAttribute('role', 'listbox');
-  for (const task of visibleTasks) {
+  const groupOf = (task) => {
+    if (task.archived_at) return 'archived';
+    const thread = state.statuses.get(task.task_id) || {};
+    const pendingCount = Array.isArray(thread.pending) ? thread.pending.length : 0;
+    if (thread.status === 'paused' && pendingCount > 0) return 'awaiting';
+    if (['queued', 'admitting', 'admitted', 'running', 'cancelling'].includes(thread.status)) return 'active';
+    return 'rest';
+  };
+  const groupOrder = ['awaiting', 'active', 'rest', 'archived'];
+  const groupTitles = { awaiting: t('Waiting for your approval'), active: t('In progress'), rest: t('Sessions'), archived: t('Archived') };
+  const grouped = { awaiting: [], active: [], rest: [], archived: [] };
+  for (const task of visibleTasks) grouped[groupOf(task)].push(task);
+  // The server list is oldest-first, which buried new and pending work under
+  // history (C30); reversing inside each group puts recent sessions on top.
+  for (const key of groupOrder) grouped[key].reverse();
+  const orderedTasks = [];
+  const archivedOpen = state.archivedGroupOpen === true;
+  for (const key of groupOrder) {
+    if (!grouped[key].length) continue;
+    if (key === 'archived' && !archivedOpen) {
+      // C33: archived sessions stay recoverable but out of the daily list.
+      // The collapsed header is the explicit retrieval entry — archiving must
+      // never make a session hard to find again.
+      const toggle = el('button', 'task-group-header archived-toggle', '');
+      toggle.type = 'button';
+      toggle.appendChild(el('span', 'task-group-title', groupTitles[key]));
+      toggle.appendChild(el('span', 'task-group-count', String(grouped[key].length)));
+      toggle.addEventListener('click', () => {
+        state.archivedGroupOpen = true;
+        renderTasks(state.taskWarnings || []);
+      });
+      rows.appendChild(toggle);
+      continue;
+    }
+    if (visibleTasks.length > 1) {
+      const header = el('div', 'task-group-header');
+      header.appendChild(el('span', 'task-group-title', groupTitles[key]));
+      header.appendChild(el('span', 'task-group-count', String(grouped[key].length)));
+      rows.appendChild(header);
+    }
+    orderedTasks.push(...grouped[key]);
+  }
+  for (const task of orderedTasks) {
     const thread = state.statuses.get(task.task_id);
     const item = el('div', 'task-row' + (task.task_id === state.selected ? ' selected' : ''));
     item.tabIndex = 0;
@@ -730,17 +1023,24 @@ function renderTasks(warnings) {
     const pendingCount = thread && Array.isArray(thread.pending) ? thread.pending.length : 0;
     if (pendingCount) top.appendChild(el('span', 'pending-count', String(pendingCount)));
 
-    const contextLine = el('div', 'task-row-context', taskContextLabel(task));
+    // C31: the second line carries what actually distinguishes sessions —
+    // delivered artifact names — while machine noise (paths, provider, raw
+    // mode strings) moves to the detail context. Risk signals stay because
+    // they change what the operator should do next.
+    const artifactBits = Array.isArray(task.artifact_files) && task.artifact_files.length
+      ? task.artifact_files.slice(0, 3).join(' · ') + (task.artifact_files.length > 3 ? t(' · +{count} more', { count: task.artifact_files.length - 3 }) : '')
+      : '';
+    const contextLine = el('div', 'task-row-context', artifactBits || taskContextLabel(task));
     const meta = el('div', 'task-row-meta');
     // Healthy routing/registration lifecycle is operational noise in a session
     // list: every healthy row would repeat local/remote/assignment-active and
     // leave no room for information that helps a person choose a conversation.
     // Keep only execution shape, model/mode, and exceptional lifecycle states;
     // the exact task ID remains searchable and in the tooltip/Operations view.
-    const parts = [task.remote ? t('remote worker') : (task.in_place ? t('in-place') : t('worktree'))];
+    const parts = [];
     if (task.branch_source_task_id) parts.push(t('branch'));
-    parts.push(task.model || t('default model'), task.approval_mode || t('default mode'));
     if (task.remote) {
+      parts.push(t('remote worker'));
       if (!task.remote_registered) parts.push(t('registration pending'));
       if (task.remote_stale) parts.push(t('stale heartbeat'));
     } else if (!task.registered) {
@@ -748,7 +1048,8 @@ function renderTasks(warnings) {
     }
     if (task.assignment_state && task.assignment_state !== 'active') parts.push(t('assignment {state}', { state: t(task.assignment_state) }));
     meta.textContent = parts.filter(Boolean).join(' · ');
-    item.title = task.task_id + '\n' + taskContextValue(task);
+    if (!meta.textContent) meta.classList.add('hidden');
+    item.title = task.task_id + '\n' + taskContextValue(task) + (artifactBits ? '\n' + artifactBits : '');
 
     item.append(top, contextLine, meta);
     rows.appendChild(item);
@@ -811,6 +1112,7 @@ async function selectTask(id) {
   setView('tasks');
   renderTasks(state.taskWarnings);
   await refreshDetail(true);
+  syncRoute();
 }
 
 async function refreshPublication(detail) {
@@ -1230,7 +1532,14 @@ async function connectTranscriptStream(stream) {
 async function refreshDetail(showErrors) {
   if (!state.selected) return;
   const taskID = state.selected;
-  if (state.detailRefreshInFlight === taskID) return;
+  if (state.detailRefreshInFlight === taskID) {
+    // Dropping a mutation-triggered refresh outright can leave the console
+    // displaying pre-mutation detail when the in-flight fetch started before
+    // the write. Coalesce into one trailing refresh instead so the last
+    // writer's authoritative state always lands.
+    state.detailRefreshCoalesced = true;
+    return;
+  }
   // Generation tokens protect task switches, but they must not be driven by
   // the periodic timer alone: a local service read slower than three seconds
   // would otherwise be invalidated by the next poll before it can render.
@@ -1282,7 +1591,13 @@ async function refreshDetail(showErrors) {
   } catch (err) {
     if (showErrors && state.selected === taskID && refreshSeq === state.detailRefreshSeq) setMessage(err.message);
   } finally {
-    if (state.detailRefreshInFlight === taskID) state.detailRefreshInFlight = '';
+    if (state.detailRefreshInFlight === taskID) {
+      state.detailRefreshInFlight = '';
+      if (state.detailRefreshCoalesced && state.selected === taskID) {
+        state.detailRefreshCoalesced = false;
+        refreshDetail(showErrors);
+      }
+    }
   }
 }
 
@@ -1422,7 +1737,10 @@ function appendMarkdownBlocks(parent, blocks) {
     }
     if (block.type === 'code') {
       const wrap = el('div', 'markdown-code-block');
-      if (block.language) wrap.appendChild(el('div', 'markdown-code-language', block.language));
+      const head = el('div', 'markdown-code-head');
+      head.appendChild(el('span', 'markdown-code-language', block.language || ''));
+      head.appendChild(copyButton(() => block.text || '', t('Copy code')));
+      wrap.appendChild(head);
       wrap.appendChild(el('pre', 'markdown-code', block.text || ''));
       parent.appendChild(wrap);
       continue;
@@ -1441,6 +1759,57 @@ function appendMarkdownBlocks(parent, blocks) {
       const quote = el('div', 'markdown-quote');
       appendMarkdownBlocks(quote, block.children || []);
       parent.appendChild(quote);
+      continue;
+    }
+    if (block.type === 'hr') {
+      parent.appendChild(el('hr', 'markdown-hr'));
+      continue;
+    }
+    if (block.type === 'table') {
+      // Tables are how agents report comparisons and tabular answers; keeping
+      // them as pipe source would force the operator to visually re-align
+      // every row. Ragged rows are normalized to the header width, and the
+      // copy action emits TSV so a paste into a spreadsheet lands in columns.
+      const columns = Math.max(1, block.columns || (block.header || []).length);
+      const normalize = (cells) => {
+        const row = (cells || []).slice(0, columns);
+        while (row.length < columns) row.push('');
+        return row;
+      };
+      const header = normalize(block.header);
+      const rows = (block.rows || []).map(normalize);
+      const wrap = el('div', 'markdown-table-wrap');
+      const tools = el('div', 'markdown-table-tools');
+      const asTSV = () => [header].concat(rows).map((cells) => cells.join('\t')).join('\n');
+      tools.appendChild(copyButton(asTSV, t('Copy table')));
+      wrap.appendChild(tools);
+      const scroll = el('div', 'markdown-table-scroll');
+      const table = el('table', 'markdown-table');
+      const thead = el('thead');
+      const headRow = el('tr');
+      header.forEach((cell, index) => {
+        const th = el('th');
+        if ((block.aligns || [])[index]) th.style.textAlign = block.aligns[index];
+        appendMarkdownInline(th, window.coderMarkdown.parseInline(cell));
+        headRow.appendChild(th);
+      });
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+      const tbody = el('tbody');
+      for (const cells of rows) {
+        const tr = el('tr');
+        cells.forEach((cell, index) => {
+          const td = el('td');
+          if ((block.aligns || [])[index]) td.style.textAlign = block.aligns[index];
+          appendMarkdownInline(td, window.coderMarkdown.parseInline(cell));
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      scroll.appendChild(table);
+      wrap.appendChild(scroll);
+      parent.appendChild(wrap);
     }
   }
 }
@@ -1466,7 +1835,11 @@ function appendTranscriptMarkdown(card, text) {
 
 function toolInputPreview(input) {
   if (!input || typeof input !== 'object') return '';
-  const value = input.command || input.path || input.file_path || input.prompt || input.query || '';
+  if (typeof input.patch === 'string' && !input.path && !input.file_path) {
+    const files = [...input.patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)].map((match) => match[1].trim());
+    if (files.length) return transcriptText(files.slice(0, 3).join(', ') + (files.length > 3 ? ' +' + (files.length - 3) : ''), 96);
+  }
+  const value = input.command || input.path || input.file_path || input.prompt || input.query || input.url || input.pattern || '';
   if (typeof value !== 'string' || !value.trim()) return '';
   const firstLine = value.trim().split('\n')[0];
   return transcriptText(firstLine, 96);
@@ -1499,21 +1872,392 @@ function installTranscriptDisclosureMemory(details, key, defaultOpen) {
   });
 }
 
+// transcriptToolPairs is the presentation-only correlation for the transcript
+// currently being rendered. Tool use and tool result are separate model-wire
+// messages in the durable log; the chat projects each pair as one work step so
+// operators read "what ran and what happened" in one place. It is rebuilt on
+// every render and never feeds back into durable state.
+let transcriptToolPairs = { resultByUse: new Map(), consumed: new Set() };
+
+// pairTranscriptTools correlates uses and results in branch order. Pairing is a
+// FIFO per tool-call id rather than a plain id lookup: a provider that reuses
+// an id must still produce two steps, each owning the result that followed it.
+// A result without a visible use (truncated tail) stays unconsumed and renders
+// on its own instead of being attached to an unrelated invocation.
+function pairTranscriptTools(branch) {
+  const resultByUse = new Map();
+  const consumed = new Set();
+  const open = new Map();
+  for (const entry of branch || []) {
+    const message = transcriptMessage(entry);
+    for (const block of (message && Array.isArray(message.content) ? message.content : [])) {
+      if (!block || !block.tool_call_id) continue;
+      if (block.type === 'tool_use') {
+        const queue = open.get(block.tool_call_id) || [];
+        queue.push(block);
+        open.set(block.tool_call_id, queue);
+      } else if (block.type === 'tool_result') {
+        const queue = open.get(block.tool_call_id) || [];
+        const use = queue.shift();
+        if (!use) continue;
+        resultByUse.set(use, block);
+        consumed.add(block);
+      }
+    }
+  }
+  return { resultByUse, consumed };
+}
+
+const shellToolNames = new Set(['bash', 'shell', 'sh', 'exec', 'run_command', 'execute']);
+const editToolNames = new Set(['write_file', 'edit_file', 'apply_patch', 'multi_edit', 'notebook_edit']);
+const readToolNames = new Set(['read_file', 'list_dir', 'ls', 'glob', 'grep', 'search', 'bash_output']);
+
+function toolCategoryKey(name) {
+  if (shellToolNames.has(name)) return 'shell';
+  if (editToolNames.has(name)) return 'edit';
+  if (readToolNames.has(name)) return 'read';
+  if (name === 'task' || name === 'delegate' || name === 'semantic_review' || name === 'explore') return 'agent';
+  if (/^(web_fetch|web_search|fetch|browse|browser|http_request)/.test(name)) return 'web';
+  return 'tool';
+}
+
+function toolCategory(name) {
+  return t(toolCategoryKey(name));
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) {
+    // Some embedders deny the async clipboard permission even on loopback.
+    // A detached selection is the conservative synchronous fallback.
+    const area = el('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) {}
+    area.remove();
+    return ok;
+  }
+}
+
+function copyButton(getText, label, visibleLabel) {
+  const restingLabel = visibleLabel || t('Copy');
+  const button = el('button', 'copy-button', restingLabel);
+  button.type = 'button';
+  button.setAttribute('aria-label', label || restingLabel);
+  button.addEventListener('click', async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const ok = await copyText(getText());
+    button.textContent = ok ? t('Copied') : t('Copy failed');
+    button.classList.toggle('copied', ok);
+    setTimeout(() => {
+      button.textContent = restingLabel;
+      button.classList.remove('copied');
+    }, 1400);
+  });
+  return button;
+}
+
+function countLines(text) {
+  if (!text) return 0;
+  return String(text).replace(/\n$/, '').split('\n').length;
+}
+
+// appendDiffLines renders a bounded line diff through text nodes only. The
+// caller supplies already-classified lines so edit_file (old/new strings) and
+// apply_patch (envelope text) share one visual vocabulary with the Results
+// patch review instead of inventing a second color scheme.
+function appendDiffLines(parent, lines) {
+  const body = el('pre', 'diff-body transcript-diff');
+  let budget = 4000;
+  for (const [kind, text] of lines) {
+    if (budget <= 0) {
+      body.appendChild(el('span', 'diff-meta', t('… truncated in console; use the durable thread entries for the complete content …')));
+      break;
+    }
+    const line = text.length > budget ? text.slice(0, budget) : text;
+    budget -= line.length + 1;
+    body.appendChild(el('span', kind, line));
+  }
+  parent.appendChild(body);
+}
+
+function patchDiffLines(patch) {
+  const lines = [];
+  let added = 0;
+  let removed = 0;
+  const files = new Set();
+  for (const line of String(patch || '').split('\n')) {
+    const file = line.match(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/);
+    if (file) files.add(file[1].trim());
+    if (line.startsWith('***')) lines.push(['diff-meta', line]);
+    else if (line.startsWith('@@')) lines.push(['diff-hunk', line]);
+    else if (line.startsWith('+')) { added++; lines.push(['diff-add', line]); }
+    else if (line.startsWith('-')) { removed++; lines.push(['diff-del', line]); }
+    else lines.push(['diff-context', line]);
+  }
+  return { lines, added, removed, files: files.size };
+}
+
+function toolStepMeta(name, input, resultText, isError) {
+  const parts = [];
+  if (name === 'edit_file' && input) {
+    const removed = countLines(input.old_string);
+    const added = countLines(input.new_string);
+    parts.push(['meta-add', '+' + added], ['meta-del', '−' + removed]);
+  } else if (name === 'write_file' && input && typeof input.content === 'string') {
+    parts.push(['meta-add', '+' + countLines(input.content)]);
+  } else if (name === 'apply_patch' && input && typeof input.patch === 'string') {
+    const patch = patchDiffLines(input.patch);
+    if (patch.files) parts.push(['', t(patch.files === 1 ? '{count} file' : '{count} files', { count: patch.files })]);
+    parts.push(['meta-add', '+' + patch.added], ['meta-del', '−' + patch.removed]);
+  }
+  const exit = typeof resultText === 'string' ? resultText.match(/\[exit code: (-?\d+)\]\s*$/) : null;
+  if (exit) parts.push([isError ? 'meta-del' : (exit[1] === '0' ? 'meta-ok' : 'meta-warn'), t('exit {code}', { code: exit[1] })]);
+  return parts;
+}
+
+function appendToolStepInput(body, name, input) {
+  if (!input || typeof input !== 'object') {
+    if (input !== undefined && input !== null) body.appendChild(el('pre', 'transcript-json', transcriptText(JSON.stringify(input, null, 2), 3000)));
+    return;
+  }
+  if (typeof input.command === 'string' && (shellToolNames.has(name) || Object.keys(input).every((key) => ['command', 'timeout_seconds', 'run_in_background', 'description'].includes(key)))) {
+    const block = el('div', 'transcript-step-section');
+    const head = el('div', 'transcript-step-section-head');
+    head.appendChild(el('span', 'transcript-step-section-label', input.run_in_background ? t('command · background') : t('command')));
+    head.appendChild(copyButton(() => input.command, t('Copy command')));
+    block.appendChild(head);
+    block.appendChild(el('pre', 'transcript-command', transcriptText(input.command, 3000)));
+    body.appendChild(block);
+    return;
+  }
+  if (name === 'edit_file' && typeof input.old_string === 'string' && typeof input.new_string === 'string') {
+    const lines = [];
+    for (const line of input.old_string.replace(/\n$/, '').split('\n')) lines.push(['diff-del', '-' + line]);
+    for (const line of input.new_string.replace(/\n$/, '').split('\n')) lines.push(['diff-add', '+' + line]);
+    appendDiffLines(body, lines);
+    return;
+  }
+  if (name === 'apply_patch' && typeof input.patch === 'string') {
+    appendDiffLines(body, patchDiffLines(input.patch).lines);
+    return;
+  }
+  if (name === 'write_file' && typeof input.content === 'string') {
+    const block = el('div', 'transcript-step-section');
+    const head = el('div', 'transcript-step-section-head');
+    head.appendChild(el('span', 'transcript-step-section-label', t('content')));
+    head.appendChild(copyButton(() => input.content, t('Copy file content')));
+    block.appendChild(head);
+    block.appendChild(el('pre', 'transcript-code', transcriptText(input.content, 4000)));
+    body.appendChild(block);
+    return;
+  }
+  // Structured key/value rendering replaces raw JSON dumps: every parameter is
+  // still visible evidence, but labeled rows read as product UI rather than
+  // protocol leakage. Well-known target keys (url, path, query…) render as a
+  // prominent mono target line; secondary scalars become compact meta rows;
+  // only genuinely nested values fall back to a small JSON block.
+  const keys = Object.keys(input);
+  const primary = ['command', 'path', 'file_path', 'prompt', 'query'];
+  if (keys.length === 1 && primary.includes(keys[0]) && String(input[keys[0]]).indexOf('\n') === -1) return;
+  appendToolInputFields(body, input);
+}
+
+// appendToolInputFields renders a tool input object as labeled evidence rows.
+// The primary target (a url, path or query) leads as a copyable mono line
+// because it is what the operator scans for; scalar parameters follow as
+// compact rows, and nested structures are the only content still shown as
+// JSON — now clearly labeled rather than orphaned.
+function appendToolInputFields(body, input) {
+  const targetKeys = ['url', 'path', 'file_path', 'query', 'pattern', 'prompt'];
+  const targetKey = targetKeys.find((key) => typeof input[key] === 'string' && input[key].trim());
+  const rendered = new Set();
+  if (targetKey) {
+    rendered.add(targetKey);
+    const block = el('div', 'transcript-step-section');
+    const head = el('div', 'transcript-step-section-head');
+    head.appendChild(el('span', 'transcript-step-section-label', targetKey));
+    const raw = String(input[targetKey]);
+    head.appendChild(copyButton(() => raw, t('Copy')));
+    block.appendChild(head);
+    const isLong = raw.indexOf('\n') !== -1 || raw.length > 280;
+    block.appendChild(el('pre', isLong ? 'transcript-code' : 'transcript-target', transcriptText(raw, 3000)));
+    body.appendChild(block);
+  }
+  const scalars = [];
+  const nested = [];
+  for (const key of Object.keys(input)) {
+    if (rendered.has(key)) continue;
+    const value = input[key];
+    if (value === null || value === undefined) continue;
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') scalars.push([key, value]);
+    else nested.push([key, value]);
+  }
+  if (scalars.length) {
+    const rows = el('div', 'transcript-input-fields');
+    for (const [key, value] of scalars) {
+      const row = el('div', 'transcript-input-field');
+      row.appendChild(el('span', 'transcript-input-key', key));
+      row.appendChild(el('span', 'transcript-input-value', transcriptText(String(value), 240)));
+      rows.appendChild(row);
+    }
+    body.appendChild(rows);
+  }
+  for (const [key, value] of nested) {
+    const block = el('div', 'transcript-step-section');
+    const head = el('div', 'transcript-step-section-head');
+    head.appendChild(el('span', 'transcript-step-section-label', key));
+    block.appendChild(head);
+    block.appendChild(el('pre', 'transcript-json', transcriptText(JSON.stringify(value, null, 2), 2000)));
+    body.appendChild(block);
+  }
+}
+
+// friendlyToolError translates well-known framework error verdicts into
+// operator-facing orientation. The exact technical text remains visible
+// underneath: this explains, it never rewrites evidence.
+function friendlyToolError(text) {
+  if (/^tool call denied by policy: .+$/m.test(text)) {
+    return t('the safety policy did not allow this tool call; the agent usually recovers by choosing an allowed alternative.');
+  }
+  if (/approval/i.test(text) && /denied|rejected/i.test(text)) {
+    return t('this call was not approved.');
+  }
+  return '';
+}
+
+// foldWorkspacePaths projects machine-absolute worktree paths in tool output
+// onto workspace-relative ones. The absolute prefix encodes the host's
+// temporary layout, which is noise for a reader but makes outputs wrap and
+// scroll; the relative path identifies the same file inside the workspace the
+// operator already sees named throughout the console. Folding happens before
+// truncation so the readable form is what gets measured.
+function foldWorkspacePaths(text) {
+  const workspace = ((state.selectedDetail || {}).workspace || '').replace(/\/+$/, '');
+  if (!workspace || workspace.length < 8 || workspace.indexOf('/') !== 0) return text;
+  const esc = workspace.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return text
+    .replace(new RegExp(esc + '/(?!\\s|$)', 'g'), './')
+    .replace(new RegExp(esc + '(?![\\w/.-])', 'g'), '.');
+}
+
+function appendToolStepOutput(body, block, label) {
+  let text = transcriptBlockText(block) || JSON.stringify(block.content || [], null, 2);
+  text = text.replace(/\n*\[exit code: -?\d+\]\s*$/, '');
+  text = foldWorkspacePaths(text);
+  const section = el('div', 'transcript-step-output transcript-step-section' + (block.is_error ? ' error' : ''));
+  const head = el('div', 'transcript-step-section-head');
+  head.appendChild(el('span', 'transcript-step-section-label', label));
+  if (text.trim()) head.appendChild(copyButton(() => text, t('Copy output')));
+  section.appendChild(head);
+  if (text.trim()) {
+    const friendly = block.is_error ? friendlyToolError(text.trim()) : '';
+    if (friendly) section.appendChild(el('div', 'transcript-step-friendly-error', friendly));
+    section.appendChild(el('pre', 'transcript-output', transcriptText(text, 4000)));
+  } else {
+    section.appendChild(el('div', 'transcript-step-empty', t('(no output)')));
+  }
+  body.appendChild(section);
+}
+
+// toolOutcomeState classifies a tool result by execution truth, not by the
+// wire's is_error flag alone. The durable log separates the approval decision
+// (approve/edit/reject/respond) from the execution state (not run / ran ok /
+// ran and failed) and the result provenance (the tool itself vs. an operator's
+// typed-in text): a respond decision synthesizes a successful-looking result
+// that carries source "deep.approval.respond" and never executed anything;
+// a rejection writes an error-shaped result without running the tool either.
+// Rendering either as ordinary success or failure would fabricate execution
+// evidence, so each gets its own state, label and visual tone.
+function toolOutcomeState(result) {
+  if (!result) return { status: 'pending' };
+  const source = typeof result.source === 'string' ? result.source : '';
+  if (source === 'deep.approval.respond' || source.indexOf('deep.approval.') === 0) {
+    return { status: 'skipped', synthetic: true };
+  }
+  const text = (transcriptBlockText(result) || '').trim();
+  if (result.is_error) {
+    if (/^tool call rejected/.test(text)) return { status: 'rejected' };
+    if (/^tool call denied by policy/.test(text)) return { status: 'denied' };
+    const exitMatch = text.match(/\[exit code: (-?\d+)\]\s*$/);
+    return { status: 'error', exitMatch };
+  }
+  const exitMatch = text.match(/\[exit code: (-?\d+)\]\s*$/);
+  if (exitMatch && exitMatch[1] !== '0') return { status: 'warning', exitMatch };
+  return { status: 'done', exitMatch };
+}
+
 function appendToolUseBlock(card, block) {
-  const details = el('details', 'transcript-tool transcript-collapsible');
+  const name = block.tool_name || '';
+  const result = transcriptToolPairs.resultByUse.get(block);
+  const resultText = result ? transcriptBlockText(result) : '';
+  const outcome = toolOutcomeState(result);
+  const status = outcome.status;
+  const isError = status === 'error';
+  const exitMatch = outcome.exitMatch || null;
+  const nonZeroExit = status === 'warning';
+  // A paused thread with an unanswered step is waiting on the operator, not
+  // on the tool. Say so instead of showing a spinner that implies progress.
+  const detail = state.selectedDetail || {};
+  const awaiting = status === 'pending' && ((state.statuses.get(detail.task_id) || {}).status === 'paused');
+  const details = el('details', 'transcript-tool transcript-step transcript-collapsible ' + status + (awaiting ? ' awaiting' : '') + (isError ? ' error' : ''));
   const summary = el('summary', 'transcript-tool-title');
-  summary.appendChild(el('span', 'transcript-tool-kind', t('tool use')));
-  summary.appendChild(el('span', 'transcript-tool-name', block.tool_name || t('(unnamed)')));
+  const statusLabels = {
+    done: t('succeeded'),
+    error: t('failed'),
+    warning: exitMatch ? t('exit {code}', { code: exitMatch[1] }) : t('succeeded'),
+    skipped: t('skipped · operator note'),
+    rejected: t('rejected · not run'),
+    denied: t('denied by policy · not run'),
+  };
+  const statusLabel = status === 'pending' ? (awaiting ? t('waiting for your approval') : t('waiting for result')) : statusLabels[status];
+  const indicator = el('span', 'transcript-step-status ' + (awaiting ? 'awaiting' : status));
+  indicator.setAttribute('role', 'img');
+  indicator.setAttribute('aria-label', statusLabel);
+  indicator.title = statusLabel;
+  summary.appendChild(indicator);
+  summary.appendChild(el('span', 'transcript-tool-kind kind-' + toolCategoryKey(name), toolCategory(name)));
+  summary.appendChild(el('span', 'transcript-tool-name', name || t('(unnamed)')));
   const preview = toolInputPreview(block.input);
-  if (preview) summary.appendChild(el('span', 'transcript-tool-preview', preview));
+  summary.appendChild(el('span', 'transcript-tool-preview', preview));
+  const meta = toolStepMeta(name, block.input, resultText, isError);
+  if (awaiting) meta.push(['meta-warn', t('waiting for your approval')]);
+  if (meta.length) {
+    const metaBox = el('span', 'transcript-step-meta');
+    for (const [kind, text] of meta) metaBox.appendChild(el('span', kind, text));
+    summary.appendChild(metaBox);
+  }
   details.appendChild(summary);
-  const input = transcriptText(JSON.stringify(block.input === undefined ? null : block.input, null, 2), 3000);
-  details.appendChild(el('pre', 'transcript-json', input));
-  installTranscriptDisclosureMemory(details, toolDisclosureKey('use', block), false);
+  const body = el('div', 'transcript-step-body');
+  appendToolStepInput(body, name, block.input);
+  if (result) {
+    const outputLabel = status === 'skipped' ? t('operator-supplied note (the tool did not run)')
+      : status === 'rejected' ? t('rejection record (the tool did not run)')
+      : status === 'denied' ? t('policy denial record (the tool did not run)')
+      : isError ? t('error') : t('output');
+    appendToolStepOutput(body, result, outputLabel);
+  }
+  details.appendChild(body);
+  // Failures are decision-relevant at a glance; successful and in-flight steps
+  // start compact so a long session remains scannable. The disclosure key is
+  // scoped by outcome so a step that later fails reopens even if the operator
+  // collapsed it while it was still running.
+  const key = toolDisclosureKey('use', block);
+  const attentionState = isError || status === 'skipped' || status === 'rejected' || status === 'denied';
+  installTranscriptDisclosureMemory(details, key && attentionState ? key + ':' + status : key, attentionState);
   card.appendChild(details);
 }
 
 function appendToolResultBlock(card, block, toolNames) {
+  if (transcriptToolPairs.consumed.has(block)) return;
   const details = el('details', 'transcript-tool-result transcript-collapsible' + (block.is_error ? ' error' : ''));
   const summary = el('summary', 'transcript-tool-title');
   summary.appendChild(el('span', 'transcript-tool-kind', block.is_error ? t('tool error') : t('tool result')));
@@ -1643,6 +2387,66 @@ function collectConsumedSteeringKeys(items) {
   return consumed;
 }
 
+// C16: one canonical meaning for each approval posture, reused by creation
+// forms, task rows, and the detail context so the same mode reads identically
+// everywhere. The scope copy mirrors the runtime contract exactly: plan is
+// read-only, ask confirms every effect, auto still asks for dangerous or
+// unsandboxed execution and new web domains, and yolo has no residual
+// protection — which is why yolo carries the danger flag in the UI.
+function approvalModeMeta(mode) {
+  switch (mode) {
+    case 'plan':
+      return { label: t('Plan first'), copy: t('Read-only analysis only — coder may inspect and propose, but every change is denied.') };
+    case 'auto':
+      return { label: t('Auto-approve by policy'), copy: t('Workspace writes and sandboxed commands run without asking. Dangerous commands, unsandboxed execution, and new web domains still ask every time.'), caution: true };
+    case 'yolo':
+      return { label: t('No confirmation'), copy: t('Every action executes immediately, including dangerous commands. Suitable only for disposable workspaces.'), danger: true };
+    case 'ask':
+    default:
+      return { label: t('Ask every time'), copy: t('Reads are automatic; file writes, command execution, and other effects ask for your decision each time.') };
+  }
+}
+
+function approvalModeLabel(mode) {
+  return approvalModeMeta(mode).label;
+}
+
+document.addEventListener('change', (event) => {
+  if (event.target && event.target.matches('select[name="approval_mode"]')) updateCreateFormPreviews();
+});
+
+document.addEventListener('input', (event) => {
+  if (event.target && (event.target.id === 'assignmentPlacement' || event.target.id === 'assignmentSource') && state.selectedDetail) {
+    renderAssignmentControls(state.selectedDetail);
+  }
+});
+
+// updateCreateFormPreviews resolves "service default" selections in the quick
+// and advanced creation forms into the actual effective posture before the
+// task exists — the C16 contract that the operator never has to run first to
+// learn what a mode means.
+function updateCreateFormPreviews() {
+  const info = state.serviceInfo || {};
+  document.querySelectorAll('select[name="approval_mode"]').forEach((select) => {
+    let note = select.parentElement.querySelector('.approval-mode-note');
+    if (!note) {
+      note = el('div', 'approval-mode-note muted small');
+      select.parentElement.appendChild(note);
+    }
+    document.querySelectorAll('input[name="model"]').forEach((input) => {
+      if (info.default_model && !input.value) {
+        input.placeholder = t('Service default: {model}', { model: info.default_model });
+      }
+    });
+    const chosen = select.value || info.default_approval_mode || 'ask';
+    const meta = approvalModeMeta(chosen);
+    const prefix = select.value ? '' : t('Service default: ');
+    note.textContent = prefix + meta.label + ' — ' + meta.copy;
+    note.classList.toggle('caution', !!meta.caution);
+    note.classList.toggle('danger', !!meta.danger);
+  });
+}
+
 function recallableOperatorMessage(message) {
   return !!(message && message.state === 'queued' && Number(message.attempt_count || 0) === 0);
 }
@@ -1741,7 +2545,7 @@ function updateQuoteSelectionButton() {
     return;
   }
   const range = selection.getRangeAt(0);
-  const contentSelector = '.transcript-user-bubble,.transcript-text,.transcript-output,.transcript-json';
+  const contentSelector = '.transcript-user-bubble,.transcript-text,.transcript-output,.transcript-json,.transcript-command,.transcript-code,.transcript-diff';
   const contentElement = (node) => {
     const element = node && node.nodeType === Node.ELEMENT_NODE ? node : node && node.parentElement;
     return element ? element.closest(contentSelector) : null;
@@ -1866,21 +2670,44 @@ function appendQueuedOperatorMessages(box, inputKeys) {
     appendTranscriptRole(card, t('You'), message.created_at);
     appendUserMessageContent(card, operatorText);
     const steering = message.kind === 'steer';
+    // Queue fate honesty: the verbs below promise a future execution boundary.
+    // When the thread itself has been stopped there is no such boundary —
+    // industry queue UX (Devin/Codex) treats interrupted queued input as dead
+    // until the operator deliberately revives it, never as silently pending.
+    // Detect the terminal thread state and replace the promise with the real
+    // fate plus a one-click resend, which is the only honest affordance left.
+    const threadTerminal = (() => {
+      const threadStatus = detail && detail.thread_status ? detail.thread_status : '';
+      if (threadStatus === 'cancelled' || threadStatus === 'failed') return threadStatus;
+      const statuses = detail.task_id ? state.statuses.get(detail.task_id) : null;
+      if (statuses && (statuses.status === 'cancelled' || statuses.status === 'failed')) return statuses.status;
+      return '';
+    })();
+    const undelivered = !failed && !cancelled && message.state !== 'admitted';
     let status = failed
       ? t('Could not be admitted: {error}', { error: message.error || t('unknown error') })
       : (cancelled
         ? t('Cancelled before admission; this input will not execute.')
-        : (message.state === 'admitted'
-          ? (steering
-            ? t('Steering write accepted; enters the next model step.')
-            : t('Accepted for execution; waiting for the execution transcript.'))
-          : (message.state === 'admitting'
-            ? (steering ? t('Steering write in progress; cancellation is unavailable.') : t('Admission in progress; cancellation is unavailable.'))
-            : (publicationAttempted
-              ? t('Retrying after an uncertain queue result; cancellation is unavailable.')
-              : (steering
-                ? t('Steering queued; enters the current turn at the next model boundary, or the next input if the turn has finished.')
-                : t('Queued; runs at the next safe turn boundary.'))))));
+        : (threadTerminal && undelivered
+          ? t('Session stopped before this input was admitted; it will not execute. Resend it if you still need it.')
+          : (message.state === 'admitted'
+            ? (steering
+              ? t('Steering write accepted; enters the next model step.')
+              : t('Accepted for execution; waiting for the execution transcript.'))
+            : (message.state === 'admitting'
+              ? (steering ? t('Steering write in progress; cancellation is unavailable.') : t('Admission in progress; cancellation is unavailable.'))
+              : (publicationAttempted
+                ? t('Retrying after an uncertain queue result; cancellation is unavailable.')
+                : (steering
+                  ? t('Queued as a steer — will reach the agent at the next pause in the current step, or become the next input if the step has already finished.')
+                  : t('Queued — will be sent as the next turn after the current reply finishes.')))))));
+    if (message.state === 'queued' && !failed && !cancelled && !threadTerminal) {
+      const queuedRows = (((state.selectedDetail || {}).operator_messages) || []).filter((row) => row.state === 'queued');
+      const queuePosition = queuedRows.findIndex((row) => row.id === message.id);
+      if (queuePosition >= 0 && queuedRows.length > 1) {
+        status = t('Position {position} of {total} in queue. ', { position: queuePosition + 1, total: queuedRows.length }) + status;
+      }
+    }
     if (!failed && message.state === 'admitted' && message.run_id) {
       const detail = state.selectedDetail || {};
       const runsState = state.runs.get(detail.task_id) || { items: [] };
@@ -1919,9 +2746,27 @@ function appendQueuedOperatorMessages(box, inputKeys) {
       const cancel = el('button', 'secondary small-button', state.cancelingOperatorMessages.has(message.id) ? t('Cancelling…') : t('Cancel'));
       cancel.type = 'button';
       cancel.disabled = state.cancelingOperatorMessages.has(message.id);
-      cancel.title = t('Recall this queued input before admission; once admission starts, cancellation cannot race queue publication safely.');
+      cancel.title = t('Recall this queued input before it is admitted. Once admission begins it can no longer be cancelled safely.');
       cancel.addEventListener('click', () => cancelOperatorMessage(message));
       actions.appendChild(cancel);
+      card.appendChild(actions);
+    } else if (threadTerminal && undelivered && !failed && !cancelled && operatorText) {
+      // Dead queued input on a stopped session: the only honest revival is a
+      // deliberate new send. Load the original text into the composer as a
+      // draft — never auto-fire it, because the operator may have moved on
+      // and a stopped session accepts fresh input at its own pace.
+      const actions = el('div', 'transcript-actions');
+      const resend = el('button', 'secondary small-button', t('Resend as a new input'));
+      resend.type = 'button';
+      resend.title = t('Copies the original text into the composer; nothing is sent until you press Send.');
+      resend.addEventListener('click', () => {
+        const textarea = document.querySelector('#revisionPrompt');
+        if (!textarea) return;
+        textarea.value = operatorText;
+        textarea.focus();
+        textarea.dispatchEvent(new Event('input'));
+      });
+      actions.appendChild(resend);
       card.appendChild(actions);
     }
     box.appendChild(card);
@@ -1958,6 +2803,25 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
     for (const block of message.content || []) renderTranscriptBlock(card, block, transcriptToolNames);
   }
   if (card.childNodes.length <= 1) return false;
+  if (displayRole === 'assistant') {
+    // Copying the reply is the most common reuse action (C13): the payload
+    // is exactly the assistant's own markdown text — no timestamps, role
+    // headers, buttons or tool records — so it drops into a report or
+    // document ready to edit. Tables inside additionally carry their own
+    // spreadsheet-friendly copy action from the markdown renderer.
+    const replyText = (message.content || [])
+      .filter((block) => block && block.type === 'text')
+      .map((block) => block.text || '')
+      .join('\n\n')
+      .trim();
+    if (replyText) {
+      const actions = el('div', 'transcript-actions reply-actions');
+      const copy = copyButton(() => replyText, t('Copy reply'), t('Copy reply'));
+      copy.classList.add('small-button');
+      actions.appendChild(copy);
+      card.appendChild(actions);
+    }
+  }
   if (branchableReplies && branchableReplies.has(entry.id)) {
     const actions = el('div', 'transcript-actions branch-actions');
     const detail = state.selectedDetail || {};
@@ -2224,70 +3088,71 @@ function transcriptActivityInfo(entry) {
 
 function summarizeActivityGroup(items, transcriptToolNames) {
   const occurrences = [];
-  const openByKey = new Map();
-  let latestPreview = '';
   for (const item of items) {
     for (const part of item.blocks) {
       const block = part.block;
       if (block.type === 'tool_use') {
+        // Results are correlated across the whole visible branch, so a step
+        // whose result arrives in a later message (or outside this group) still
+        // counts once with its real outcome.
+        const result = transcriptToolPairs.resultByUse.get(block);
+        const outcome = toolOutcomeState(result);
         const call = {
           name: block.tool_name || '',
           preview: toolInputPreview(block.input),
-          error: false,
+          error: outcome.status === 'error',
+          notRun: outcome.status === 'skipped' || outcome.status === 'rejected' || outcome.status === 'denied',
           hasUse: true,
-          hasResult: false,
+          hasResult: !!result,
         };
         occurrences.push(call);
-        latestPreview = call.preview;
-        if (part.key) {
-          const queue = openByKey.get(part.key) || [];
-          queue.push(call);
-          openByKey.set(part.key, queue);
-        }
         continue;
       }
-      let call = null;
-      if (part.key) {
-        const queue = openByKey.get(part.key) || [];
-        if (queue.length) call = queue.shift();
-      }
-      if (!call) {
-        // A truncated branch can begin with a result whose use is outside the
-        // visible tail. Keep it as its own step rather than inventing a use
-        // or merging it into an unrelated invocation.
-        call = { name: '', preview: '', error: false, hasUse: false, hasResult: true };
-        occurrences.push(call);
-      }
-      call.hasResult = true;
-      call.error = call.error || !!block.is_error;
-      if (!call.name && part.key && transcriptToolNames.has(part.key)) call.name = transcriptToolNames.get(part.key);
+      // A result already rendered inside its use's step is not another step.
+      if (transcriptToolPairs.consumed.has(block)) continue;
+      // A truncated branch can begin with a result whose use is outside the
+      // visible tail. Keep it as its own step rather than inventing a use or
+      // merging it into an unrelated invocation.
+      occurrences.push({
+        name: part.key && transcriptToolNames.has(part.key) ? transcriptToolNames.get(part.key) : '',
+        preview: '',
+        error: !!block.is_error,
+        hasUse: false,
+        hasResult: true,
+      });
     }
   }
   const toolCounts = new Map();
   let errors = 0;
   let incomplete = 0;
+  let notRun = 0;
   for (const call of occurrences) {
     if (call.error) errors++;
+    if (call.notRun) notRun++;
     if (call.hasUse && !call.hasResult) incomplete++;
     if (call.name) toolCounts.set(call.name, (toolCounts.get(call.name) || 0) + 1);
   }
-  return { calls: occurrences, toolCounts, errors, incomplete, latestPreview };
+  return { calls: occurrences, toolCounts, errors, incomplete, notRun };
 }
 
-// transcriptRenderUnits groups only a repeated run of at least four pure tool
-// activity messages. Durable execution bookkeeping entries sit between those
+// transcriptRenderUnits groups only a repeated run of at least two pure tool
+// activity steps. Durable execution bookkeeping entries sit between those
 // messages in the real thread log but are not conversation render units, so
 // they must not break visual continuity; any visible non-tool message does
-// break the run. A single use/result pair remains inline because wrapping it in
-// another disclosure would add friction without reducing noise; longer runs
-// are exactly the repetitive activity Devin teaches users to collapse.
+// break the run. Result-only messages whose results are already shown inside
+// their use's step render nothing and therefore neither count nor break a run.
+// A single step remains inline because wrapping it in another disclosure would
+// add friction without reducing noise; longer runs are exactly the repetitive
+// activity Devin teaches users to collapse.
 function transcriptRenderUnits(branch) {
   const units = [];
   let pending = [];
+  let pendingSteps = 0;
   const flush = () => {
-    if (pending.length >= 4) units.push({ type: 'activity', items: pending });
+    if (pendingSteps >= 2) units.push({ type: 'activity', items: pending });
     else for (const item of pending) units.push({ type: 'message', entry: item.entry });
     pending = [];
+    pendingSteps = 0;
   };
   for (const entry of branch) {
     if (!transcriptMessage(entry)) continue;
@@ -2297,7 +3162,10 @@ function transcriptRenderUnits(branch) {
       units.push({ type: 'message', entry });
       continue;
     }
+    const steps = activity.blocks.filter((part) => !transcriptToolPairs.consumed.has(part.block)).length;
+    if (!steps) continue;
     pending.push(activity);
+    pendingSteps += steps;
   }
   flush();
   return units;
@@ -2321,10 +3189,13 @@ function appendTranscriptActivityGroup(parent, items, transcriptToolNames, opera
   const stateLabel = summaryInfo.errors ? t('tool errors') : (summaryInfo.incomplete ? t('working') : t('work activity'));
   summary.appendChild(el('span', 'transcript-activity-state', stateLabel));
   summary.appendChild(el('span', 'transcript-activity-count', t(stepCount === 1 ? '{count} tool step' : '{count} tool steps', { count: stepCount })));
+  if (summaryInfo.notRun) summary.appendChild(el('span', 'transcript-activity-notrun', t('{count} not run', { count: summaryInfo.notRun })));
   const toolEntries = [...summaryInfo.toolCounts.entries()];
+  // The collapsed summary stops at per-kind counts. Tailing it with the last
+  // command preview read as noise in a finished group, and live in-progress
+  // detail is already visible because running groups start expanded.
   let toolSummary = toolEntries.slice(0, 3).map(([name, count]) => name + (count > 1 ? ' ×' + count : '')).join(' · ');
   if (toolEntries.length > 3) toolSummary += ' · +' + (toolEntries.length - 3);
-  if (summaryInfo.latestPreview) toolSummary += (toolSummary ? ' · ' : '') + summaryInfo.latestPreview;
   if (toolSummary) summary.appendChild(el('span', 'transcript-activity-tools', toolSummary));
   details.appendChild(summary);
   const body = el('div', 'transcript-activity-items');
@@ -2364,6 +3235,7 @@ function renderTranscript(record) {
     // merely because transcript projection has nothing to load yet.
     appendQueuedOperatorMessages(box, new Set());
     if (wasNearBottom) scroller.scrollTop = scroller.scrollHeight;
+    updateScrollToBottomButton();
     return;
   }
   if (record.error) {
@@ -2390,6 +3262,8 @@ function renderTranscript(record) {
       if (block && block.type === 'tool_use' && block.tool_call_id && block.tool_name) transcriptToolNames.set(block.tool_call_id, block.tool_name);
     }
   }
+  transcriptToolPairs = pairTranscriptTools(active.branch);
+  state.currentActivity = deriveCurrentActivity(active.branch, transcriptToolPairs);
   const operatorPromptByEntry = keyedOperatorPrompts(active.branch);
   // Input receipts are thread facts, not branch presentation state: a fork or
   // a missing visible ancestor must not make an already accepted prompt look
@@ -2412,10 +3286,12 @@ function renderTranscript(record) {
   }
   rendered += appendQueuedOperatorMessages(box, inputKeys);
   if (!rendered) box.appendChild(el('div', 'empty', t('No conversation messages in the visible branch tail.')));
+  updateThinkingIndicator();
   // Follow new output only when the operator was already near the bottom
   // before this refresh replaced the DOM. An explicit upward scroll is a
   // reading position, not something a background refresh may steal.
   if (wasNearBottom) scroller.scrollTop = scroller.scrollHeight;
+  updateScrollToBottomButton();
   if (activeBranchAction) {
     const [kind, entryID] = activeBranchAction;
     const selector = kind === 'confirm' ? 'button[data-branch-confirm]' : kind === 'cancel' ? 'button[data-branch-cancel]' : 'button[data-branch-reply]';
@@ -2560,7 +3436,16 @@ function renderAssignmentControls(detail) {
   migrationRetry.disabled = state.mutatingAssignment || !migration || (migration.state !== 'failed' && migration.state !== 'unlock' && migration.state !== 'unlock_failed');
   migrationUnlock.disabled = state.mutatingAssignment || !migration || !migration.target_safety_checkpoint || (migration.state !== 'failed' && migration.state !== 'unlock_failed');
   migrationCancel.disabled = state.mutatingAssignment || !migration || migration.state === 'completed' || migration.state === 'cancelled' || migration.state === 'exporting' || migration.state === 'importing' || migration.state === 'imported' || migration.state === 'unlock' || migration.state === 'unlocking' || migration.state === 'unlock_failed' || migration.state === 'cancelling' || !!migration.target_safety_checkpoint;
-  migrate.disabled = state.mutatingAssignment || retired || migrationUnresolved;
+  const migrationTarget = input.value.trim();
+  const migrationSource = sourceInput.value.trim();
+  const migrationSameSource = !!(migrationTarget && migrationSource && migrationTarget === migrationSource);
+  migrate.disabled = state.mutatingAssignment || retired || migrationUnresolved || !migrationTarget || migrationSameSource;
+  migrate.title = migrationSameSource
+    ? t('Target is already the current execution domain — nothing would move. Choose a different online domain.')
+    : (!migrationTarget ? t('Enter the target execution domain first.') : '');
+  hint.textContent = migrationSameSource
+    ? t('Source and target are the same execution domain; migration is unavailable because there is nothing to move.')
+    : hint.textContent;
   reinstate.disabled = state.mutatingAssignment || !retired || migrationUnresolved;
   revoke.disabled = state.mutatingAssignment || retired || migrationUnresolved;
   if (chatRetire) {
@@ -2571,6 +3456,16 @@ function renderAssignmentControls(detail) {
     const operationsTab = $('detailTabOperations');
     chatRetire.hidden = !!(operationsTab && !operationsTab.hidden);
     chatRetire.disabled = revoke.disabled;
+  }
+  const archiveButton = $('chatArchiveButton');
+  if (archiveButton) {
+    const archived = !!(detail && detail.archived_at);
+    archiveButton.hidden = !(detail && detail.task_id) || !!detail.remote;
+    archiveButton.disabled = state.mutatingAssignment || state.archivingTask;
+    archiveButton.textContent = archived ? t('Restore to active list') : t('Archive session');
+    archiveButton.title = archived
+      ? t('Bring this session back into the daily list. Nothing about its execution state changes.')
+      : t('Move this session out of the daily list into the archived group. Running work continues; archiving is housekeeping, not resource control.');
   }
   input.disabled = state.mutatingAssignment || migrationUnresolved;
   sourceInput.disabled = input.disabled;
@@ -2592,6 +3487,27 @@ async function mutateMigration(action) {
     setMessage(err.message);
   } finally {
     state.mutatingAssignment = false;
+    if (state.selectedDetail) renderAssignmentControls(state.selectedDetail);
+  }
+}
+
+// C33: archive is housekeeping — it never pauses execution, freezes input,
+// or touches files, so it needs no confirmation dialog. The inverse action
+// sits in exactly the same place, which is what makes it recoverable.
+async function toggleArchiveTask() {
+  const detail = state.selectedDetail;
+  if (!detail || state.archivingTask) return;
+  const archived = !!detail.archived_at;
+  state.archivingTask = true;
+  try {
+    const out = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + (archived ? '/unarchive' : '/archive'), { method: 'POST' });
+    setMessage(t(out && out.notice ? out.notice : 'archive state updated'), false);
+    await refreshDetail(false);
+    await refreshTasks();
+  } catch (err) {
+    setMessage(err.message);
+  } finally {
+    state.archivingTask = false;
     if (state.selectedDetail) renderAssignmentControls(state.selectedDetail);
   }
 }
@@ -2847,13 +3763,33 @@ function renderChatDeliveryNudge(detail) {
     // review remain centralized in the Results/Publish controls.
     nudge.classList.remove('hidden');
     button.dataset.targetTab = 'artifacts';
-    $('chatDeliveryTitle').textContent = t('Results ready');
     const parts = [];
     if (patchAvailable && (!artifacts.patch.empty || artifacts.patch.excluded_files > 0)) parts.push(t('patch'));
     if (evidenceAvailable && evidenceHasValidationSignals(artifacts.evidence)) parts.push(t('evidence'));
     if (!parts.length) parts.push(t('artifact details'));
-    $('chatDeliveryCopy').textContent = t('Review {artifacts} generated at the latest execution boundary.', { artifacts: parts.join(t(' and ')) });
-    button.textContent = t('Open results');
+    // C04: artifacts written mid-task are a stage preview, not the result.
+    // While the thread is still running or waiting on an approval the nudge
+    // must not use completion language — the operator could otherwise walk
+    // away with an intermediate version believing it final.
+    const thread = state.statuses.get(detail.task_id) || {};
+    const pendingCount = (thread.pending || []).length;
+    const waitingApproval = thread.status === 'paused' && pendingCount > 0;
+    const inFlight = ['queued', 'admitting', 'admitted', 'running', 'cancelling'].includes(thread.status);
+    if (waitingApproval || inFlight) {
+      nudge.classList.add('interim');
+      $('chatDeliveryTitle').textContent = waitingApproval
+        ? t('Interim results · waiting for your approval')
+        : t('Interim results · task still in progress');
+      $('chatDeliveryCopy').textContent = waitingApproval
+        ? t('{artifacts} reflect the workspace so far. The task is paused for your decision; final output may differ.', { artifacts: parts.join(t(' and ')) })
+        : t('{artifacts} reflect the workspace so far and may still change before completion.', { artifacts: parts.join(t(' and ')) });
+      button.textContent = t('Preview interim results');
+    } else {
+      nudge.classList.remove('interim');
+      $('chatDeliveryTitle').textContent = t('Results ready');
+      $('chatDeliveryCopy').textContent = t('Review {artifacts} generated at the latest execution boundary.', { artifacts: parts.join(t(' and ')) });
+      button.textContent = t('Open results');
+    }
     return;
   }
   nudge.classList.add('hidden');
@@ -3159,6 +4095,20 @@ function draftSelectedFeedback() {
   setMessage(t('feedback revision draft inserted into the composer; review or edit it, then press Send'), false);
 }
 
+// Opening Results should show the change itself, not a row of file-name
+// buttons a newcomer has to decode. Only a user activation of the tab calls
+// this, only for a non-empty patch, and never replaces an artifact the
+// operator already opened for this task; it is the same load the patch.diff
+// button performs, so review binding semantics are unchanged.
+function openPatchReviewByDefault() {
+  const detail = state.selectedDetail;
+  if (!detail) return;
+  const patch = (detail.artifacts || {}).patch || {};
+  if (!patch.available || patch.empty) return;
+  if (state.openArtifact && state.openArtifactTask === detail.task_id) return;
+  loadArtifact('patch.diff');
+}
+
 async function reviewArtifactForPublish(name) {
   setDetailTab('artifacts');
   await loadArtifact(name);
@@ -3318,6 +4268,7 @@ function renderDetail() {
   const thread = state.statuses.get(detail.task_id) || {};
   $('detailTitle').textContent = taskLabel(detail);
   $('detailSubtitle').textContent = t((thread.status || 'loading')) + t(' · conversation-first workspace');
+  renderBranchLineage(detail);
   const dl = $('detailMeta');
   dl.textContent = '';
   metaRow(dl, 'task', detail.task_id);
@@ -3326,7 +4277,7 @@ function renderDetail() {
   metaRow(dl, 'repository', detail.repository);
   metaRow(dl, 'workspace', detail.workspace);
   metaRow(dl, 'model', detail.model);
-  metaRow(dl, 'approval mode', detail.approval_mode);
+  metaRow(dl, 'approval mode', detail.approval_mode ? approvalModeLabel(detail.approval_mode) : detail.approval_mode);
   metaRow(dl, 'issue', detail.issue_url);
   metaRow(dl, 'published', detail.published_url);
   metaRow(dl, 'checkpoint', detail.checkpoint_id);
@@ -3345,6 +4296,84 @@ function renderDetail() {
   renderRestoreHistory(detail.restore_history || [], detail.restore_history_error || '');
   updateRevisionControls();
   updateRestoreControls();
+}
+
+// Session-scoped approval grants follow the industry pattern set by Devin's
+// "Once / Session" allow durations and Codex's workspace-auto preset: a
+// operator who approves the same routine action repeatedly in one sitting is
+// not being consulted, only interrupted. Grants live in this tab's
+// sessionStorage — never in durable server state — so closing the tab or
+// opening another one always returns to explicit review, and a grant never
+// weakens the sandbox boundary itself. Destructive or hard-to-reverse
+// commands are never grantable at any scope, mirroring Devin smart mode's
+// always-prompt categories.
+
+function shellCommandFirstToken(command) {
+  const match = String(command || '').trim().match(/^(?:env\s+)?(?:[A-Z_]+=\S+\s+)*([\w.\/+-]+)/);
+  return match ? match[1].replace(/^.*\//, '') : '';
+}
+
+function shellCommandRisk(command) {
+  const text = String(command || '');
+  const token = shellCommandFirstToken(text);
+  // Destructive or irreversible-by-design operations. Devin smart mode always
+  // prompts for these; they are likewise never session-grantable here.
+  if (/\bsudo\b/.test(text)) return 'dangerous';
+  if (/\brm\s/.test(text) && /\s-([a-zA-Z]*r[a-zA-Z]*f|-recursive)/.test(text)) return 'dangerous';
+  if (/\brm\s+(-[a-zA-Z]*f\s+)?\//.test(text)) return 'dangerous';
+  if (/\b(dd|mkfs|shutdown|reboot|halt)\b/.test(text)) return 'dangerous';
+  if (/\bgit\s+(push|reset|rebase|clean)\b/.test(text)) return 'dangerous';
+  if (/\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z)?sh\b/.test(text)) return 'dangerous';
+  if (/\bkill(all)?\s/.test(text)) return 'dangerous';
+  // Package installation executes downloaded code; industry approval modes
+  // treat it as always-prompt rather than routine.
+  if (/\b(npm|pnpm|yarn|pip|pip3|brew|apt|apt-get|cargo|gem)\s+(install|add|i)\b/.test(text)) return 'mutating';
+  if (/\bgit\s+(commit|merge|checkout|switch)\b/.test(text)) return 'mutating';
+  if (!token) return 'routine';
+  return 'routine';
+}
+
+const APPROVAL_GRANTS_STORAGE = 'coder-console-approval-grants';
+
+function loadApprovalGrants() {
+  try {
+    const raw = sessionStorage.getItem(APPROVAL_GRANTS_STORAGE);
+    const list = raw ? JSON.parse(raw) : [];
+    return new Map(Array.isArray(list) ? list : []);
+  } catch (err) {
+    return new Map();
+  }
+}
+
+function saveApprovalGrants(grants) {
+  try {
+    sessionStorage.setItem(APPROVAL_GRANTS_STORAGE, JSON.stringify(Array.from(grants.entries()).slice(-80)));
+  } catch (err) {
+    // sessionStorage can be unavailable in privacy modes; grants simply become
+    // memory-only for the tab, which is still safe.
+  }
+}
+
+function approvalGrantKey(tool, args) {
+  if (!tool) return '';
+  if (shellToolNames.has(tool)) {
+    const command = args && typeof args.command === 'string' ? args.command : '';
+    if (!command || shellCommandRisk(command) !== 'routine') return '';
+    const token = shellCommandFirstToken(command);
+    if (!token) return '';
+    return 'shell:' + token;
+  }
+  // Workspace file tools are sandbox-confined to the task workspace, so a
+  // session grant for the tool itself matches the Codex "auto-approve
+  // workspace edits" preset rather than weakening any real boundary.
+  if (editToolNames.has(tool)) return 'files:' + tool;
+  return '';
+}
+
+function approvalGrantLabel(key) {
+  if (key.indexOf('shell:') === 0) return t('commands starting with {token}', { token: key.slice('shell:'.length) });
+  if (key.indexOf('files:') === 0) return t('file edits via {tool}', { tool: key.slice('files:'.length) });
+  return key;
 }
 
 function approvalPrompt(value) {
@@ -3380,14 +4409,102 @@ function sortedKeys(object) {
   return Object.keys(object || {}).sort();
 }
 
+function approvalHeadline(tool) {
+  if (shellToolNames.has(tool)) return t('coder wants to run a command');
+  if (editToolNames.has(tool)) return t('coder wants to change files');
+  if (readToolNames.has(tool)) return t('coder wants to read files');
+  return t('coder wants to use {tool}', { tool: tool || t('(unnamed)') });
+}
+
+// Approval cards lead with the decision a first-time operator actually has to
+// make: what will run, in the same command/diff vocabulary as completed work
+// steps, and two primary choices. The exact durable key and prompt JSON stay
+// available under a disclosure because they are audit evidence, not the
+// question being asked.
+
+// approvalTargetSummary answers the reviewer's first question — what exactly
+// will change, and where — in one prominent line above the raw arguments.
+// File tools lead with the action verb and the workspace-relative target;
+// command tools already carry their meaning in the command itself. The line
+// stays honest about uncertainty: write_file both creates and overwrites, so
+// it says "write", and only edit_file claims a modification of existing
+// content, because editing a missing file fails by contract.
+function approvalTargetSummary(tool, args) {
+  if (!args || typeof args !== 'object') return '';
+  const pathKeys = ['path', 'file_path', 'filename', 'target'];
+  let rawPath = '';
+  for (const key of pathKeys) {
+    if (typeof args[key] === 'string' && args[key]) { rawPath = args[key]; break; }
+  }
+  if (!rawPath) return '';
+  const folded = foldWorkspacePaths(rawPath);
+  const size = typeof args.content === 'string' ? args.content.length : 0;
+  if (tool === 'write_file') {
+    return size
+      ? t('write {path} in the task workspace ({size} bytes; overwrites any existing file)', { path: folded, size })
+      : t('write {path} in the task workspace (overwrites any existing file)', { path: folded });
+  }
+  if (tool === 'edit_file') return t('modify existing file {path}', { path: folded });
+  if (tool === 'read_file') return t('read {path}', { path: folded });
+  return t('target: {path}', { path: folded });
+}
+
+// approvalScopeSummary is the C15 fallback purpose line: when the model does
+// not narrate why a step is needed, the card still states plainly what
+// approving it allows and what stays protected, so consecutive approvals
+// never collapse into indistinguishable clicking.
+function approvalScopeSummary(tool, args) {
+  if (shellToolNames.has(tool)) {
+    const command = args && typeof args.command === 'string' ? args.command : '';
+    if (command && shellCommandRisk(command) === 'dangerous') {
+      return t('Approving runs this shell command in the task workspace. This one matches the dangerous-command rules, so it can never be pre-authorized.');
+    }
+    return t('Approving runs this shell command in the task workspace sandbox. It cannot modify files outside the workspace.');
+  }
+  if (tool === 'write_file' || tool === 'edit_file') {
+    return t('Approving writes to the file inside the task workspace only; your original project copy is untouched until you publish.');
+  }
+  if (/fetch|web|http|search|browse/i.test(tool)) {
+    return t('Approving reaches the external network. Nothing else is implied by this approval.');
+  }
+  if (/git|publish|push/i.test(tool)) {
+    return t('Approving performs a version-control operation in the task workspace.');
+  }
+  return '';
+}
+
 function renderApprovalNode(container, key, request, path, threadID) {
   const node = el('div', 'approval-node');
-  node.appendChild(el('div', 'key', key));
-  const title = request.tool + (request.agent ? ' · delegated to ' + request.agent : '');
-  node.appendChild(el('div', 'approval-title', title));
-  node.appendChild(el('pre', 'json-preview', approvalPreview(request)));
-
   const nestedKeys = sortedKeys(request.nested);
+  const head = el('div', 'approval-head');
+  const icon = el('span', 'approval-icon');
+  icon.setAttribute('aria-hidden', 'true');
+  head.appendChild(icon);
+  const headCopy = el('div', 'approval-head-copy');
+  headCopy.appendChild(el('div', 'approval-title', nestedKeys.length ? t('A delegated agent needs approval') : approvalHeadline(request.tool)));
+  // The backend policy description is English machine text ("policy requires
+  // approval for bash"); the friendly localized headline already carries that
+  // meaning, so the raw string stays as audit evidence inside Technical
+  // details instead of confronting a first-time operator in the subtitle.
+  const subtitle = [request.tool, request.agent ? t('delegated to {agent}', { agent: request.agent }) : ''].filter(Boolean).join(' · ');
+  if (subtitle) headCopy.appendChild(el('div', 'approval-subtitle', subtitle));
+  head.appendChild(headCopy);
+  node.appendChild(head);
+  if (!nestedKeys.length) {
+    const targetLine = approvalTargetSummary(request.tool, request.args);
+    if (targetLine) node.appendChild(el('div', 'approval-target-line', targetLine));
+    const scopeLine = approvalScopeSummary(request.tool, request.args);
+    if (scopeLine) node.appendChild(el('div', 'approval-scope-line muted small', scopeLine));
+    const preview = el('div', 'approval-preview');
+    appendToolStepInput(preview, request.tool, request.args);
+    if (!preview.childNodes.length && toolInputPreview(request.args)) preview.appendChild(el('pre', 'transcript-code', toolInputPreview(request.args)));
+    if (preview.childNodes.length) node.appendChild(preview);
+  }
+  const raw = el('details', 'approval-raw');
+  raw.appendChild(el('summary', '', t('Technical details')));
+  raw.appendChild(el('div', 'key', key));
+  raw.appendChild(el('pre', 'json-preview', approvalPreview(request)));
+
   if (nestedKeys.length) {
     // A deep task approval is an envelope for approvals inside the child
     // thread. Its durable answer is a map keyed by child await key, not an
@@ -3399,6 +4516,19 @@ function renderApprovalNode(container, key, request, path, threadID) {
     }
   } else {
     const allowed = Array.isArray(request.allowed) ? request.allowed : [];
+    // Session-grant auto-approval fires exactly once per durable approval key.
+    // If the submission fails or the key resurfaces the operator gets the
+    // normal decision card — a grant can reduce clicks, never hide a request.
+    if (!state.approvalGrants) state.approvalGrants = loadApprovalGrants();
+    const grantKey = approvalGrantKey(request.tool, request.args);
+    const autoKey = approvalDraftKey(threadID, path);
+    if (grantKey && state.approvalGrants.has(grantKey) && !state.autoSubmittedApprovals.has(autoKey) && allowed.includes('approve')) {
+      state.autoSubmittedApprovals.add(autoKey);
+      node.appendChild(el('div', 'approval-auto-note', t('Auto-approved by this session\'s grant for {scope}.', { scope: approvalGrantLabel(grantKey) })));
+      container.appendChild(node);
+      queueApprovalDecision(threadID, path, 'approve');
+      return;
+    }
     const draftKey = approvalDraftKey(threadID, path);
     const draft = state.approvalDrafts.get(draftKey) || { args: '', response: '' };
     let editInput = null;
@@ -3412,31 +4542,6 @@ function renderApprovalNode(container, key, request, path, threadID) {
       else state.approvalDrafts.set(draftKey, next);
     };
 
-    if (allowed.includes('edit') || allowed.includes('respond')) {
-      const inputs = el('div', 'approval-inputs');
-      if (allowed.includes('edit')) {
-        const label = el('label', '', t('Replacement args JSON for Edit (required; sent exactly as entered)'));
-        editInput = el('textarea');
-        editInput.rows = 4;
-        editInput.placeholder = t('Enter the complete replacement tool input as JSON. Approve instead when the original input is already correct.');
-        editInput.value = draft.args;
-        editInput.addEventListener('input', rememberDraft);
-        label.appendChild(editInput);
-        inputs.appendChild(label);
-      }
-      if (allowed.includes('respond')) {
-        const label = el('label', '', t('Respond message (returned as a successful tool result without running the tool)'));
-        respondInput = el('textarea');
-        respondInput.rows = 3;
-        respondInput.placeholder = t('Operator-authored tool result text. Use only when the tool must not execute.');
-        respondInput.value = draft.response;
-        respondInput.addEventListener('input', rememberDraft);
-        label.appendChild(respondInput);
-        inputs.appendChild(label);
-      }
-      node.appendChild(inputs);
-    }
-
     const actions = el('div', 'row approval-actions');
     const addDecision = (type, label, className) => {
       if (!allowed.includes(type)) return;
@@ -3446,27 +4551,203 @@ function renderApprovalNode(container, key, request, path, threadID) {
       button.addEventListener('click', () => queueApprovalDecision(threadID, path, type));
       actions.appendChild(button);
     };
-    addDecision('approve', t('Approve'), '');
+    addDecision('approve', t('Approve'), 'approval-approve');
+    if (allowed.includes('approve')) {
+      // Devin-style scoped grant: approving routine actions repeatedly in one
+      // sitting is interruption, not consultation. The grant never covers
+      // destructive commands because approvalGrantKey refuses to key them.
+      const grantKey = approvalGrantKey(request.tool, request.args);
+      if (grantKey) {
+        const sessionButton = el('button', 'secondary approval-grant', t('Approve and allow {scope} this session', { scope: approvalGrantLabel(grantKey) }));
+        sessionButton.type = 'button';
+        sessionButton.dataset.decision = 'approve-session';
+        sessionButton.addEventListener('click', () => {
+          if (!state.approvalGrants) state.approvalGrants = loadApprovalGrants();
+          state.approvalGrants.set(grantKey, { tool: request.tool, at: Date.now() });
+          saveApprovalGrants(state.approvalGrants);
+          queueApprovalDecision(threadID, path, 'approve');
+        });
+        actions.appendChild(sessionButton);
+      }
+    }
     addDecision('reject', t('Reject'), 'danger');
-    if (allowed.includes('edit')) {
-      const button = el('button', '', t('Edit and run'));
-      button.type = 'button';
-      button.dataset.decision = 'edit';
-      button.addEventListener('click', () => queueApprovalEdit(threadID, path, editInput.value, draftKey));
-      actions.appendChild(button);
+    if (actions.childNodes.length) node.appendChild(actions);
+
+    if (allowed.includes('edit') || allowed.includes('respond')) {
+      // Editing arguments or answering in place of the tool are expert
+      // escape hatches. Keep them one click away, and open automatically when
+      // the operator already has a draft so a refresh never hides their text.
+      const more = el('details', 'approval-more');
+      more.appendChild(el('summary', '', t('More options')));
+      more.open = !!(draft.args || draft.response);
+      const inputs = el('div', 'approval-inputs');
+      if (allowed.includes('edit')) {
+        // Industry-standard editable approvals (Devin: "press e to edit the
+        // command") never make the operator hand-write tool-args JSON. Shell
+        // commands and file writes get purpose-built fields that produce the
+        // replacement JSON structurally; only exotic argument shapes fall
+        // back to raw JSON.
+        const commandValue = request.args && typeof request.args.command === 'string' ? request.args.command : '';
+        const contentValue = request.args && typeof request.args.content === 'string' ? request.args.content : '';
+        const pathValue = request.args && typeof request.args.path === 'string' ? request.args.path : '';
+        if (shellToolNames.has(request.tool) && commandValue) {
+          const label = el('label', '', t('Edit the command before running'));
+          editInput = el('textarea');
+          editInput.dataset.inlineKind = 'command';
+          editInput.rows = 3;
+          editInput.value = draft.args || commandValue;
+          const commandHint = el('div', 'edit-validation-hint muted small');
+          const validateCommand = () => {
+            // C19: the operator is approving whatever ends up in this field, so
+            // the card must say when the edit emptied the command, changed the
+            // target of the original request, or re-classified the risk.
+            const value = editInput.value.trim();
+            const notes = [];
+            if (!value) notes.push(t('The command is empty; approving runs nothing and looks like an approval mistake.'));
+            if (value && value !== commandValue.trim()) notes.push(t('This no longer matches the original command — approving runs the edited version, not what coder asked for.'));
+            if (value && shellCommandRisk(value) === 'dangerous' && shellCommandRisk(commandValue) !== 'dangerous') {
+              notes.push(t('The edited command matches the dangerous-command rules even though the original did not.'));
+            }
+            commandHint.textContent = notes.join(' ');
+            editInput.classList.toggle('invalid', !value);
+          };
+          editInput.addEventListener('input', () => {
+            rememberDraft();
+            validateCommand();
+          });
+          validateCommand();
+          label.appendChild(editInput);
+          inputs.appendChild(label);
+          inputs.appendChild(el('div', 'muted small', t('The edited command replaces the original exactly; unrelated arguments are preserved.')));
+          inputs.appendChild(commandHint);
+        } else if (request.tool === 'write_file' && pathValue) {
+          const pathLabel = el('label', '', t('Target path'));
+          const pathInput = el('input');
+          pathInput.type = 'text';
+          pathInput.dataset.inlineKind = 'path';
+          pathInput.value = pathValue;
+          pathLabel.appendChild(pathInput);
+          inputs.appendChild(pathLabel);
+          const label = el('label', '', t('File content to write'));
+          editInput = el('textarea');
+          editInput.dataset.inlineKind = 'content';
+          editInput.rows = 6;
+          editInput.value = draft.args || contentValue;
+          editInput.addEventListener('input', () => {
+            editInput.dataset.pathOverride = pathInput.value;
+            rememberDraft();
+          });
+          const pathHint = el('div', 'edit-validation-hint muted small');
+          const validatePath = () => {
+            const value = pathInput.value.trim();
+            const notes = [];
+            if (!value) notes.push(t('The target path is empty; the edit cannot be approved like this.'));
+            else if (value !== pathValue) notes.push(t('The target file changed from {original} — approving writes to the new path.', { original: pathValue }));
+            pathHint.textContent = notes.join(' ');
+            pathInput.classList.toggle('invalid', !value);
+          };
+          pathInput.addEventListener('input', () => {
+            rememberDraft();
+            validatePath();
+          });
+          validatePath();
+          label.appendChild(editInput);
+          inputs.appendChild(label);
+          inputs.appendChild(pathHint);
+          editInput.dataset.pathOverride = pathValue;
+        } else {
+          const label = el('label', '', t('Replacement args JSON for Edit (required; sent exactly as entered)'));
+          editInput = el('textarea');
+          editInput.rows = 4;
+          editInput.placeholder = t('Enter the complete replacement tool input as JSON. Approve instead when the original input is already correct.');
+          editInput.value = draft.args;
+          const jsonHint = el('div', 'edit-validation-hint muted small');
+          const validateJson = () => {
+            const value = editInput.value.trim();
+            if (!value) {
+              jsonHint.textContent = '';
+              return;
+            }
+            try {
+              const parsed = JSON.parse(value);
+              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                jsonHint.textContent = t('The replacement must be a JSON object with the tool arguments.');
+              } else {
+                jsonHint.textContent = '';
+              }
+            } catch (err) {
+              jsonHint.textContent = t('Not valid JSON yet: {error}', { error: err.message.slice(0, 80) });
+            }
+          };
+          editInput.addEventListener('input', () => {
+            rememberDraft();
+            validateJson();
+          });
+          validateJson();
+          label.appendChild(editInput);
+          inputs.appendChild(label);
+          inputs.appendChild(jsonHint);
+        }
+      }
+      if (allowed.includes('respond')) {
+        const label = el('label', '', t('Respond message (returned as a successful tool result without running the tool)'));
+        respondInput = el('textarea');
+        respondInput.rows = 3;
+        respondInput.placeholder = t('Operator-authored tool result text. Use only when the tool must not execute.');
+        const presetRow = el('div', 'respond-presets');
+        const finishPreset = el('button', 'ghost small', t('End with the results already gathered'));
+        finishPreset.type = 'button';
+        finishPreset.title = t('Fills a reply that skips this optional step and asks coder to finish with what it already has.');
+        finishPreset.addEventListener('click', () => {
+          respondInput.value = t('This step was skipped by the operator. Do not retry it or replace it with alternative commands; finish the task using only the results already gathered.');
+          rememberDraft();
+          respondInput.focus();
+        });
+        presetRow.appendChild(finishPreset);
+        inputs.appendChild(presetRow);
+        respondInput.value = draft.response;
+        respondInput.addEventListener('input', rememberDraft);
+        label.appendChild(respondInput);
+        inputs.appendChild(label);
+      }
+      more.appendChild(inputs);
+      const expertActions = el('div', 'row approval-actions');
+      if (allowed.includes('edit')) {
+        const button = el('button', 'secondary', t('Edit and run'));
+        button.type = 'button';
+        button.dataset.decision = 'edit';
+        button.addEventListener('click', () => {
+          const kind = editInput.dataset.inlineKind || '';
+          if (kind === 'command') {
+            const merged = Object.assign({}, request.args || {}, { command: editInput.value });
+            queueApprovalEdit(threadID, path, JSON.stringify(merged), draftKey);
+          } else if (kind === 'content') {
+            const merged = Object.assign({}, request.args || {}, {
+              path: editInput.dataset.pathOverride || (request.args || {}).path,
+              content: editInput.value,
+            });
+            queueApprovalEdit(threadID, path, JSON.stringify(merged), draftKey);
+          } else {
+            queueApprovalEdit(threadID, path, editInput.value, draftKey);
+          }
+        });
+        expertActions.appendChild(button);
+      }
+      if (allowed.includes('respond')) {
+        const button = el('button', 'danger', t('Respond without running'));
+        button.type = 'button';
+        button.dataset.decision = 'respond';
+        button.addEventListener('click', () => queueApprovalRespond(threadID, path, respondInput.value, draftKey));
+        expertActions.appendChild(button);
+      }
+      more.appendChild(expertActions);
+      node.appendChild(more);
     }
-    if (allowed.includes('respond')) {
-      const button = el('button', 'danger', t('Respond without running'));
-      button.type = 'button';
-      button.dataset.decision = 'respond';
-      button.addEventListener('click', () => queueApprovalRespond(threadID, path, respondInput.value, draftKey));
-      actions.appendChild(button);
+    if (!node.querySelector('button[data-decision]')) {
+      node.appendChild(el('div', 'muted small', t('This approval requires a decision type the console does not edit yet; use the CLI/TUI.')));
     }
-    if (!actions.childNodes.length) {
-      actions.appendChild(el('div', 'muted small', t('This approval requires a decision type the console does not edit yet; use the CLI/TUI.')));
-    }
-    node.appendChild(actions);
   }
+  node.appendChild(raw);
   container.appendChild(node);
 }
 
@@ -3780,6 +5061,62 @@ function runCancelKey(threadID, runID) {
   return threadID + '\n' + runID;
 }
 
+// C20: the run strip must say what is actually happening in user language.
+// The derivation is deliberately humble — it never invents pipeline stages
+// the runtime does not have; it reports the latest unfinished tool action
+// (or, when no tool is open, that the model is composing) plus when the
+// transcript last moved, which is the honest answer to "what is it doing".
+function deriveCurrentActivity(branch, pairs) {
+  if (!Array.isArray(branch) || !branch.length) return null;
+  let openTool = null;
+  let lastTime = '';
+  let turnStart = '';
+  for (const entry of branch) {
+    if (entry && entry.time) lastTime = entry.time;
+    const message = transcriptMessage(entry);
+    // The runs API carries no timestamps, so "time used" is honestly derived
+    // from the transcript: the current reply turn begins at the most recent
+    // operator input on this branch.
+    if (message && message.role === 'user' && entry.time) turnStart = entry.time;
+    for (const block of (message && Array.isArray(message.content) ? message.content : [])) {
+      if (block && block.type === 'tool_use' && block.tool_call_id) {
+        if (!pairs.resultByUse.get(block)) {
+          openTool = { name: block.tool_name || '', input: block.input || {}, time: entry.time || lastTime };
+        }
+      }
+    }
+  }
+  return { tool: openTool, lastTime, turnStart };
+}
+
+function formatElapsed(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return t('{count}s', { count: seconds });
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return t('{count}m', { count: minutes });
+  const hours = Math.floor(minutes / 60);
+  return t('{hours}h {minutes}m', { hours, minutes: minutes % 60 });
+}
+
+function currentActivityCopy(activity) {
+  if (!activity) return '';
+  const tool = activity.tool;
+  if (!tool) return t('Composing the reply — no tool is currently executing.');
+  const path = typeof tool.input.path === 'string' ? foldWorkspacePaths(tool.input.path) : '';
+  if (tool.name === 'write_file' || tool.name === 'edit_file') {
+    return path ? t('Writing file {path}', { path }) : t('Writing a file');
+  }
+  if (shellToolNames.has(tool.name)) {
+    const command = typeof tool.input.command === 'string' ? tool.input.command.trim().split(/\s+/)[0] : '';
+    return command ? t('Running command {command}', { command }) : t('Running a command');
+  }
+  if (/task|delegate|subagent/i.test(tool.name)) return t('Waiting for a delegated subtask to finish');
+  if (/read|grep|glob|ls|list/i.test(tool.name)) return t('Reading workspace files');
+  if (/fetch|web|http|search/i.test(tool.name)) return t('Fetching external content');
+  return t('Using tool {tool}', { tool: tool.name });
+}
+
 function renderChatRunStatus(runsState) {
   const strip = $('chatRunStatus');
   const detail = state.selectedDetail || {};
@@ -3789,6 +5126,7 @@ function renderChatRunStatus(runsState) {
   // context so the near-composer shortcut labels the work the operator is most
   // likely watching; the complete set remains visible in the Runs tab.
   const active = activeItems.find((run) => run.status === 'running') || activeItems[0];
+  updateThinkingIndicator();
   if (!detail.task_id || !active) {
     strip.classList.add('hidden');
     return;
@@ -3805,9 +5143,18 @@ function renderChatRunStatus(runsState) {
   // near-composer copy action-oriented and expose the exact id through the
   // strip tooltip plus the full Runs tab.
   strip.title = active.id ? t('run {id}', { id: active.id }) : '';
+  const activity = state.currentActivity;
+  const activityCopy = active.status === 'running' && activity ? currentActivityCopy(activity) : '';
+  const lastMove = activity && activity.lastTime ? t(' Last update {time}.', { time: new Date(activity.lastTime).toLocaleTimeString() }) : '';
+  const elapsedMs = activity && activity.turnStart ? Date.now() - new Date(activity.turnStart).getTime() : NaN;
+  const elapsedCopy = active.status === 'running' && Number.isFinite(elapsedMs) && elapsedMs >= 0
+    ? t(' Elapsed {elapsed}.', { elapsed: formatElapsed(elapsedMs) })
+    : '';
   $('chatRunStatusCopy').textContent = (active.status === 'running'
-    ? t('Executing now; Stop requests cancellation at the next durable boundary.')
+    ? (activityCopy ? activityCopy + t(' — you can keep typing; new messages wait their turn.') : t('Working on it. You can keep typing — new messages wait their turn. Stop ends the run at the next safe point.'))
     : t('Waiting for execution capacity; Stop cancels this queued run.'))
+    + lastMove
+    + elapsedCopy
     + (activeCount > 1 ? t(' {count} active runs total.', { count: activeCount }) : '');
   const button = $('chatCancelRunButton');
   const canceling = state.cancelingRuns.has(runCancelKey(detail.thread_id || '', active.id || ''));
@@ -3867,9 +5214,86 @@ function renderRuns(runsState) {
   }
 }
 
-async function cancelRun(threadID, runID) {
+// C17: the stop decision is a small modal, not a browser confirm. The
+// operator is deciding the fate of two different things — the running reply
+// and the queued inputs behind it — and a single OK/Cancel cannot express
+// that. The dialog names the queued count honestly, offers the industry
+// standard pair (Devin/Codex both separate "stop the turn" from "discard
+// pending input"), and never implies completed work will be rolled back.
+function cancelRun(threadID, runID) {
   if (!threadID || !runID) return;
-  if (!window.confirm(t('Cancel run {run}? Durable side effects stop at execution boundaries; cancellation does not roll back completed work.', { run: runID }))) return;
+  const detail = state.selectedDetail || {};
+  const recallable = ((detail.operator_messages) || []).filter((message) => recallableOperatorMessage(message));
+  showStopRunDialog(threadID, runID, recallable);
+}
+
+function showStopRunDialog(threadID, runID, recallable) {
+  const overlay = el('div', 'modal-overlay');
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-labelledby', 'stopRunTitle');
+  const card = el('div', 'modal-card');
+  const title = el('h3', 'modal-title', t('Stop the current reply?'));
+  title.id = 'stopRunTitle';
+  card.appendChild(title);
+  const body = el('div', 'modal-body-copy');
+  if (recallable.length) {
+    body.appendChild(el('p', '', t('There is {count} queued message waiting behind it.', { count: recallable.length })));
+  }
+  body.appendChild(el('p', 'muted small', t('Files already saved in the workspace are not rolled back; stopping only ends what is still running.')));
+  card.appendChild(body);
+  const actions = el('div', 'modal-actions');
+  const close = () => {
+    overlay.remove();
+    document.removeEventListener('keydown', onKey);
+  };
+  const onKey = (event) => {
+    if (event.key === 'Escape') close();
+  };
+  document.addEventListener('keydown', onKey);
+  overlay.addEventListener('click', (event) => {
+    if (event.target === overlay) close();
+  });
+  const stopCurrent = el('button', 'danger', recallable.length ? t('Stop only the current reply') : t('Stop'));
+  stopCurrent.type = 'button';
+  stopCurrent.addEventListener('click', () => {
+    close();
+    executeCancelRun(threadID, runID, false);
+  });
+  actions.appendChild(stopCurrent);
+  if (recallable.length) {
+    const stopAll = el('button', 'danger secondary-danger', t('Stop and discard {count} queued', { count: recallable.length }));
+    stopAll.type = 'button';
+    stopAll.title = t('The queued messages are cancelled before admission — they never execute, and the transcript keeps them as cancelled rather than deleting your words.');
+    stopAll.addEventListener('click', () => {
+      close();
+      executeCancelRun(threadID, runID, true, recallable);
+    });
+    actions.appendChild(stopAll);
+  }
+  const keep = el('button', 'secondary', t('Keep running'));
+  keep.type = 'button';
+  keep.addEventListener('click', close);
+  actions.appendChild(keep);
+  card.appendChild(actions);
+  overlay.appendChild(card);
+  document.body.appendChild(overlay);
+  keep.focus();
+}
+
+async function executeCancelRun(threadID, runID, discardQueued, recallable) {
+  const detail = state.selectedDetail || {};
+  if (discardQueued && Array.isArray(recallable)) {
+    for (const message of recallable) {
+      try {
+        await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/operator-messages/' + encodeURIComponent(message.id) + '/cancel', { method: 'POST' });
+      } catch (_) {
+        // A recall race means the message was already admitted — the run
+        // cancellation below still governs what happens to it, so the failed
+        // recall is not a user-facing error of its own.
+      }
+    }
+  }
   const key = runCancelKey(threadID, runID);
   state.cancelingRuns.add(key);
   renderDetail();
@@ -3969,27 +5393,29 @@ function renderArtifactSummary(artifacts) {
     appendArtifactSummaryCard(
       box,
       'patch',
-      'patch.diff',
+      t('File changes'),
       { tone: patch.empty ? 'neutral' : 'success', label: patch.empty ? t('empty') : t('ready') },
       copy,
-      t('{bytes} bytes · {count} excluded', { bytes: patch.size_bytes, count: patch.excluded_files })
+      t('patch size {bytes} bytes · {count} excluded', { bytes: patch.size_bytes, count: patch.excluded_files })
     );
   } else {
-    appendArtifactSummaryCard(box, 'patch', 'patch.diff', { tone: 'neutral', label: t('unavailable') }, t('Patch artifact has not been generated yet.'), '');
+    appendArtifactSummaryCard(box, 'patch', t('File changes'), { tone: 'neutral', label: t('unavailable') }, t('Patch artifact has not been generated yet.'), '');
   }
   if (evidence.available) {
     const falseClaims = evidence.false_claims || 0;
-    const copy = t('{passed} passed / {attempted} attempted / {pending} pending', { passed: evidence.successful_commands, attempted: evidence.attempted_commands, pending: evidence.pending_commands });
+    const copy = !evidence.attempted_commands && !evidence.pending_commands
+      ? t('No test commands were run')
+      : t('{passed} passed / {attempted} attempted / {pending} pending', { passed: evidence.successful_commands, attempted: evidence.attempted_commands, pending: evidence.pending_commands });
     appendArtifactSummaryCard(
       box,
       'evidence',
-      'evidence.json',
+      t('Verification'),
       { tone: falseClaims ? 'danger' : evidence.successful_commands ? 'success' : 'warning', label: falseClaims ? t('false claim') : evidence.successful_commands ? t('verified') : t('incomplete') },
       copy,
       t('false claims {count}', { count: falseClaims })
     );
   } else {
-    appendArtifactSummaryCard(box, 'evidence', 'evidence.json', { tone: 'neutral', label: t('unavailable') }, t('Test evidence has not been generated yet.'), '');
+    appendArtifactSummaryCard(box, 'evidence', t('Verification'), { tone: 'neutral', label: t('unavailable') }, t('Test evidence has not been generated yet.'), '');
   }
   if (artifacts.artifact_errors) {
     box.appendChild(el('div', 'evidence-warning', t('artifact errors: {count}', { count: artifacts.artifact_errors })));
@@ -4204,9 +5630,209 @@ function diffCountLabel(file) {
   return '+' + file.additions + ' −' + file.deletions;
 }
 
+// workspaceFileURL builds the operator-authenticated download endpoint for
+// one file inside the task worktree (C08). The server confines resolution to
+// the workspace root; the console additionally normalizes the patch-derived
+// relative path so a crafted artifact cannot even ask for a traversal.
+function workspaceFileURL(taskID, relPath) {
+  const clean = String(relPath || '').split('/').filter((part) => part && part !== '.' && part !== '..').join('/');
+  return '/coder/v1/tasks/' + encodeURIComponent(taskID) + '/files/' + clean.split('/').map(encodeURIComponent).join('/');
+}
+
+async function fetchWorkspaceFile(taskID, relPath) {
+  const response = await fetch(workspaceFileURL(taskID, relPath), { headers: authHeaders() });
+  if (!response.ok) {
+    let message = response.status + ' ' + response.statusText;
+    try {
+      const data = await response.json();
+      if (data.error) message = data.error;
+    } catch (_) {}
+    throw new Error(message);
+  }
+  return response;
+}
+
+async function downloadWorkspaceFile(taskID, relPath, button) {
+  if (button) button.disabled = true;
+  try {
+    const response = await fetchWorkspaceFile(taskID, relPath);
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = relPath.split('/').pop() || 'file';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  } catch (err) {
+    setMessage(t('Download failed: {error}', { error: err.message }));
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+// parseCSVPreview is a deliberately small CSV reader for the preview surface:
+// quoted fields with doubled-quote escapes and commas inside quotes, exactly
+// what spreadsheet exports use. Anything more exotic still previews row-wise
+// because the download carries the authoritative bytes.
+function parseCSVPreview(text, maxRows) {
+  const rows = [];
+  let field = '';
+  let row = [];
+  let inQuotes = false;
+  const pushField = () => { row.push(field); field = ''; };
+  const pushRow = () => { pushField(); rows.push(row); row = []; };
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (inQuotes) {
+      if (char === '"') {
+        if (text[index + 1] === '"') { field += '"'; index++; }
+        else inQuotes = false;
+      } else field += char;
+      continue;
+    }
+    if (char === '"' && field === '') { inQuotes = true; continue; }
+    if (char === ',') { pushField(); continue; }
+    if (char === '\n' || char === '\r') {
+      if (char === '\r' && text[index + 1] === '\n') index++;
+      pushRow();
+      if (rows.length >= maxRows) break;
+      continue;
+    }
+    field += char;
+  }
+  if (rows.length < maxRows && (field || row.length)) pushRow();
+  return rows.filter((cells) => cells.length > 1 || cells[0] !== '');
+}
+
+async function previewWorkspaceFile(taskID, relPath, container, button) {
+  if (button) button.disabled = true;
+  container.textContent = '';
+  try {
+    const response = await fetchWorkspaceFile(taskID, relPath);
+    const bytes = await response.arrayBuffer();
+    if (bytes.byteLength > 512 * 1024) {
+      container.appendChild(el('div', 'muted small', t('File is larger than 512 KB; use download instead of preview.')));
+      return;
+    }
+    const text = new TextDecoder().decode(bytes);
+    const isCSV = /\.csv$/i.test(relPath);
+    if (isCSV) {
+      const rows = parseCSVPreview(text, 200);
+      if (rows.length > 1) {
+        const wrap = el('div', 'markdown-table-wrap file-preview-table');
+        const scroll = el('div', 'markdown-table-scroll');
+        const table = el('table', 'markdown-table');
+        rows.forEach((cells, rowIndex) => {
+          const tr = el('tr');
+          cells.forEach((cell) => {
+            const node = el(rowIndex === 0 ? 'th' : 'td', '', cell);
+            tr.appendChild(node);
+          });
+          table.appendChild(tr);
+        });
+        scroll.appendChild(table);
+        wrap.appendChild(scroll);
+        container.appendChild(wrap);
+        container.appendChild(el('div', 'muted small', t('CSV preview of the first {count} rows; download for the exact file.', { count: rows.length })));
+        return;
+      }
+    }
+    container.appendChild(el('pre', 'file-preview-text', text.length > 20000 ? text.slice(0, 20000) + '\n…' : text));
+  } catch (err) {
+    container.appendChild(el('div', 'muted small', t('Preview unavailable: {error}', { error: err.message })));
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+// appendDeliveredFilesSection is the take-away surface (C08): the files the
+// patch creates or modifies, as real files — preview, download, copy path —
+// rather than only as diff text with plus signs. Deleted files are excluded
+// because there is nothing to take away; the diff below remains their audit
+// record. Everything degrades honestly on remote tasks, where this service
+// has no worktree to read.
+function appendDeliveredFilesSection(view, files) {
+  const detail = state.selectedDetail || {};
+  const taskID = detail.task_id || '';
+  if (!taskID) return;
+  const deliverable = files.filter((file) => file.status !== 'deleted' && file.path && !file.binary);
+  if (!deliverable.length) return;
+  const section = el('section', 'delivered-files');
+  const head = el('div', 'delivered-files-head');
+  head.appendChild(el('strong', '', t('Delivered files ({count})', { count: deliverable.length })));
+  head.appendChild(el('span', 'muted small', t('real files in the task workspace — no need to reconstruct them from the diff')));
+  section.appendChild(head);
+  if (detail.remote) {
+    section.appendChild(el('div', 'muted small', t('This task ran on a remote execution domain; workspace files are not available from this service.')));
+  }
+  const fileSizes = (detail.artifacts && detail.artifacts.patch && detail.artifacts.patch.file_sizes) || {};
+  const fileValidations = (detail.artifacts && detail.artifacts.patch && detail.artifacts.patch.file_validations) || {};
+  for (const file of deliverable) {
+    const row = el('div', 'delivered-file-row');
+    const name = el('span', 'delivered-file-name', file.path);
+    name.title = file.path;
+    row.appendChild(name);
+    const validation = fileValidations[file.path];
+    if (validation) {
+      // Type-aware integrity verdict (C10): the badge answers "will this file
+      // actually open in the tool the operator will use" — a CSV that parses
+      // with consistent columns, JSON that parses, an image with real magic
+      // bytes. Semantic correctness stays with the evidence artifact; the
+      // detail text keeps the two scopes visibly separate.
+      const badge = el('span', 'delivered-file-validation ' + (validation.valid ? 'valid' : 'invalid'),
+        validation.valid ? t('{type} valid', { type: validation.type }) : t('{type} invalid', { type: validation.type }));
+      badge.title = validation.detail || '';
+      row.appendChild(badge);
+      if (validation.valid && validation.detail) {
+        row.appendChild(el('span', 'delivered-file-validation-detail', validation.detail));
+      }
+    }
+    if (typeof fileSizes[file.path] === 'number') {
+      const size = el('span', 'delivered-file-size', t('file size {bytes} bytes', { bytes: fileSizes[file.path] }));
+      size.title = t('byte count of the file you download — reconciles exactly with the saved file');
+      row.appendChild(size);
+    }
+    row.appendChild(el('span', 'delivered-file-status ' + file.status, t(file.status === 'added' ? 'new' : file.status)));
+    const actions = el('span', 'delivered-file-actions');
+    if (!detail.remote) {
+      const previewContainer = el('div', 'delivered-file-preview hidden');
+      const previewButton = el('button', 'secondary small-button', t('Preview'));
+      previewButton.type = 'button';
+      previewButton.addEventListener('click', () => {
+        const showing = !previewContainer.classList.contains('hidden');
+        if (showing) {
+          previewContainer.classList.add('hidden');
+          previewButton.textContent = t('Preview');
+          return;
+        }
+        previewContainer.classList.remove('hidden');
+        previewButton.textContent = t('Hide preview');
+        if (!previewContainer.childNodes.length) previewWorkspaceFile(taskID, file.path, previewContainer, null);
+      });
+      actions.appendChild(previewButton);
+      const download = el('button', 'secondary small-button', t('Download'));
+      download.type = 'button';
+      download.addEventListener('click', () => downloadWorkspaceFile(taskID, file.path, download));
+      actions.appendChild(download);
+      actions.appendChild(copyButton(() => file.path, t('Copy workspace-relative path'), t('Copy path')));
+      row.appendChild(actions);
+      section.appendChild(row);
+      section.appendChild(previewContainer);
+    } else {
+      row.appendChild(actions);
+      section.appendChild(row);
+    }
+  }
+  view.appendChild(section);
+}
+
 function renderPatchArtifact(view, text) {
   const files = mergePatchDuplicateSections(parsePatchArtifactFiles(text));
   if (files.length === 0) return false;
+
+  appendDeliveredFilesSection(view, files);
 
   const totals = files.reduce((acc, file) => {
     acc.additions += file.additions;
@@ -4262,13 +5888,29 @@ function renderPatchArtifact(view, text) {
       // paths and mode information can be security-relevant in a patch review.
       body.appendChild(el('span', 'diff-meta', section.header));
       let inHunk = false;
+      // GIT binary patch payloads are zbase85-encoded data no operator can
+      // review visually; keeping dozens of noise rows bright and scrollable
+      // hides the files that actually need reading. Collapse each payload to a
+      // single audit note while the literal byte counts stay visible. This is a
+      // rendering choice only: publication binds the exact artifact bytes, so
+      // nothing about the review contract is weakened.
+      let binaryPayload = false;
+      let binaryNoteShown = false;
       for (const line of section.lines) {
         if (line.startsWith('@@')) inHunk = true;
+        if (line.startsWith('GIT binary patch')) binaryPayload = true;
+        if (binaryPayload && !line.startsWith('literal ') && !line.startsWith('GIT binary patch')) {
+          if (line.trim() !== '' && !binaryNoteShown) {
+            binaryNoteShown = true;
+            body.appendChild(el('span', 'diff-meta', t('Binary patch data (not human-readable)')));
+          }
+          continue;
+        }
         let kind = 'diff-context';
         if (line.startsWith('@@')) kind = 'diff-hunk';
         else if (inHunk && line.startsWith('+')) kind = 'diff-add';
         else if (inHunk && line.startsWith('-')) kind = 'diff-del';
-        else if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('---') || line.startsWith('+++') || line.startsWith('old mode ') || line.startsWith('new mode ') || line.startsWith('similarity index ') || line.startsWith('rename from ') || line.startsWith('rename to ') || line.startsWith('\\')) kind = 'diff-meta';
+        else if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('---') || line.startsWith('+++') || line.startsWith('old mode ') || line.startsWith('new mode ') || line.startsWith('similarity index ') || line.startsWith('rename from ') || line.startsWith('rename to ') || line.startsWith('GIT binary patch') || line.startsWith('literal ') || line.startsWith('\\')) kind = 'diff-meta';
         // Rows are block-level rather than newline-terminated; adding both would
         // render a blank visual line after every diff row.
         const row = el('span', kind, line);
@@ -4286,6 +5928,61 @@ function renderPatchArtifact(view, text) {
 
 function evidenceCount(value) {
   return Array.isArray(value) ? value.length : 0;
+}
+
+// appendEvidenceClaimScope renders the per-statement verification scope
+// (C07). The bare "false claims: 0" counter used to read as "everything was
+// verified" even when nothing had been checked; the itemized list makes the
+// audit boundary explicit: what is verified, what is merely claimed, and what
+// the evidence contradicts. Artifacts written before claim_details existed
+// honestly report having no itemized records rather than implying a clean
+// pass.
+function appendEvidenceClaimScope(view, data) {
+  const details = Array.isArray(data.claim_details) ? data.claim_details.filter((row) => row && row.claim) : [];
+  const section = el('section', 'evidence-section evidence-claim-scope');
+  section.appendChild(el('h4', '', t('verification scope')));
+  if (!details.length) {
+    section.appendChild(el('div', 'muted small evidence-scope-empty', t('No itemized verification records; absence of false claims is not proof that anything was checked')));
+    view.appendChild(section);
+    return;
+  }
+  const counts = { verified: 0, unverified: 0, contradicted: 0 };
+  details.forEach((row) => { counts[row.verdict] = (counts[row.verdict] || 0) + 1; });
+  const countRow = el('div', 'evidence-scope-counts');
+  const countParts = [
+    ['verified', counts.verified || 0, 'good'],
+    ['unverified', counts.unverified || 0, 'warn'],
+    ['contradicted', counts.contradicted || 0, 'bad'],
+  ];
+  countParts.forEach(([key, count, tone]) => {
+    if (!count) return;
+    countRow.appendChild(el('span', 'evidence-scope-count ' + tone, t(key + ' {count}', { count })));
+  });
+  section.appendChild(countRow);
+  const kindLabels = { test_pass: t('test claim'), file_written: t('file claim'), committed: t('commit claim') };
+  details.forEach((row) => {
+    const item = el('div', 'evidence-claim ' + (row.verdict || 'unverified'));
+    const marker = el('span', 'evidence-claim-marker ' + (row.verdict || 'unverified'));
+    marker.setAttribute('role', 'img');
+    const verdictLabel = t(row.verdict || 'unverified');
+    marker.setAttribute('aria-label', verdictLabel);
+    marker.title = verdictLabel;
+    item.appendChild(marker);
+    const body = el('div', 'evidence-claim-body');
+    const head = el('div', 'evidence-claim-head');
+    head.appendChild(el('span', 'evidence-claim-kind', kindLabels[row.kind] || row.kind || t('claim')));
+    head.appendChild(el('span', 'evidence-claim-verdict ' + (row.verdict || 'unverified'), verdictLabel));
+    body.appendChild(head);
+    body.appendChild(el('div', 'evidence-claim-text', row.claim));
+    if (row.evidence) {
+      body.appendChild(el('div', 'evidence-claim-evidence', t('evidence: {pointer}', { pointer: row.evidence })));
+    } else if (row.verdict === 'unverified') {
+      body.appendChild(el('div', 'evidence-claim-evidence missing', t('no matching execution evidence recorded')));
+    }
+    item.appendChild(body);
+    section.appendChild(item);
+  });
+  view.appendChild(section);
 }
 
 function appendEvidenceMetric(box, label, value, className) {
@@ -4354,10 +6051,21 @@ function renderEvidenceArtifact(view, text) {
   const successful = Math.max(evidenceCount(data.successful_commands), evidenceCount(data.successful_command_details));
   const failed = evidenceCount(data.failed_commands);
   const pending = evidenceCount(data.pending_commands);
+  const nonTestSuccess = evidenceCount(data.non_test_successful_commands);
   const falseClaims = data.false_claims || 0;
   let verdictTone = 'neutral';
   let verdict = t('No successful test evidence yet');
   let verdictCopy = t('The artifact records the durable command trajectory; review it before trusting completion claims.');
+  if (!successful && !failed && !pending && nonTestSuccess) {
+    // C02: commands really executed and exited zero, but none is a recognized
+    // test invocation. Say exactly that instead of the bare "no test evidence"
+    // verdict that read as "nothing was verified" even when a script
+    // self-check had passed. The commands stay listed below with their exact
+    // input, and the copy keeps the two categories honest: a zero exit proves
+    // the process finished, not that a test suite ran.
+    verdict = t('Ran {count} command(s) successfully; no test suite recognized', { count: nonTestSuccess });
+    verdictCopy = t('These commands exited with code 0, which proves the processes finished. A script self-check is real verification work, but it is not a recognized test framework run; review the exact commands below before relying on completion claims.');
+  }
   if (falseClaims) {
     verdictTone = 'danger';
     verdict = t('Unsafe to publish: false test claim recorded');
@@ -4390,7 +6098,9 @@ function renderEvidenceArtifact(view, text) {
   appendEvidenceMetric(summary, t('failed'), failed, failed ? 'bad' : '');
   appendEvidenceMetric(summary, t('pending'), pending, pending ? 'warn' : '');
   appendEvidenceMetric(summary, t('false claims'), falseClaims, falseClaims ? 'bad' : 'good');
+  if (nonTestSuccess) appendEvidenceMetric(summary, t('other commands passed'), nonTestSuccess, 'good');
   view.appendChild(summary);
+  appendEvidenceClaimScope(view, data);
   if (data.generated_at) view.appendChild(el('div', 'artifact-meta evidence-generated', t('generated at {time}', { time: data.generated_at })));
 
   const details = Array.isArray(data.successful_command_details) ? data.successful_command_details : [];
@@ -4417,6 +6127,16 @@ function renderEvidenceArtifact(view, text) {
     const detailedDisplays = new Set(details.map((detail) => detail && detail.display).filter(Boolean));
     const legacySuccesses = data.successful_commands.filter((command) => !detailedDisplays.has(command));
     appendEvidenceCommandSection(view, 'successful commands without exact input', legacySuccesses, 'success legacy');
+  }
+  if (Array.isArray(data.non_test_successful_commands) && data.non_test_successful_commands.length) {
+    const section = el('section', 'evidence-section');
+    section.appendChild(el('h4', '', t('commands that passed without being test runs ({count})', { count: data.non_test_successful_commands.length })));
+    section.appendChild(el('div', 'muted small', t('Exit code 0 execution evidence. Not recognized test framework runs; use them as supporting verification only.')));
+    data.non_test_successful_commands.forEach((detail, index) => {
+      const command = detail && detail.input ? detail.input : evidenceCommandText(detail);
+      appendEvidenceCommandCard(section, command, 'success non-test', index + 1);
+    });
+    view.appendChild(section);
   }
   appendEvidenceCommandSection(view, 'attempted commands', data.attempted_commands, '');
   appendEvidenceCommandSection(view, 'failed commands', data.failed_commands, 'failed');
@@ -4519,17 +6239,38 @@ async function sha256HexBytes(bytes) {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+// updateArtifactSwitcher reflects which viewer is active so the artifact
+// buttons read as a selected-state switcher rather than a row of download
+// links (C12). Restore-artifact views intentionally clear every selection:
+// their content is not any of the three primary artifacts.
+function updateArtifactSwitcher(openKey) {
+  document.querySelectorAll('.artifact-switch').forEach((button) => {
+    const active = button.dataset.artifact === openKey;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+}
+
 async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = true) {
   const detail = state.selectedDetail;
   if (!detail) return;
   const taskID = detail.task_id;
   const requestSeq = ++state.artifactSeq;
+  // Remember the outgoing viewer's scroll position before replacing content;
+  // switching back restores the exact review position instead of forcing the
+  // operator to find their place again (C12).
+  const scrollView = $('artifactView');
+  if (state.openArtifact && state.openArtifactTask === taskID) {
+    if (!state.artifactScroll) state.artifactScroll = new Map();
+    state.artifactScroll.set(state.openArtifactTask + '\0' + state.openArtifact, scrollView.scrollTop);
+  }
   // Treat an in-flight load as the console's current artifact immediately. If
   // restore starts while the request is still outstanding, restore can then
   // invalidate and reload it instead of letting a pre-rollback response arrive
   // afterward and remain on screen.
   state.openArtifact = openKey;
   state.openArtifactTask = taskID;
+  updateArtifactSwitcher(openKey);
   const view = $('artifactView');
   view.textContent = t('loading…');
   try {
@@ -4585,10 +6326,13 @@ async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = t
     if (!reviewedDigest && reviewedDigestPromise) {
       appendArtifactNotice(view, 'secure browser digest unavailable; artifact can be inspected but cannot be bound for publication');
     }
+    const remembered = state.artifactScroll && state.artifactScroll.get(taskID + '\0' + openKey);
+    if (remembered) view.scrollTop = remembered;
   } catch (err) {
     if (requestSeq !== state.artifactSeq || state.selected !== taskID) return;
     state.openArtifact = '';
     state.openArtifactTask = '';
+    updateArtifactSwitcher('');
     view.textContent = err.message;
   }
 }
@@ -4622,6 +6366,47 @@ async function scanTasks() {
   } catch (err) {
     setMessage(err.message);
   }
+}
+
+// carryQuickDraftToAdvanced and carryAdvancedDraftToQuick keep one logical
+// new-task draft across the quick composer and the advanced intake form
+// (C22). Each direction copies only into an empty target: the moment both
+// hold text they are independent operator drafts and merging silently would
+// be worse than leaving them alone.
+function carryQuickDraftToAdvanced() {
+  const form = $('intakeForm');
+  const quick = $('quickPrompt');
+  if (!form || !quick || !quick.value.trim()) return;
+  const prompt = form.querySelector('textarea[name="prompt"]');
+  if (prompt && !prompt.value.trim()) prompt.value = quick.value;
+  const repo = form.querySelector('input[name="repo"]');
+  const source = $('quickSource');
+  if (repo && source && !repo.value.trim() && source.value.trim() && !/^(https?|ssh|file):\/\//.test(source.value.trim()) && !source.value.trim().startsWith('git@')) {
+    repo.value = source.value.trim();
+  }
+}
+
+function carryAdvancedDraftToQuick() {
+  const form = $('intakeForm');
+  const quick = $('quickPrompt');
+  if (!form || !quick || quick.value.trim()) return;
+  const prompt = form.querySelector('textarea[name="prompt"]');
+  if (prompt && prompt.value.trim()) {
+    quick.value = prompt.value;
+    quick.dispatchEvent(new Event('input'));
+  }
+}
+
+function clearIntakeDrafts() {
+  // The two forms are one logical draft (C22): once either submission is
+  // accepted, the sibling copy is stale duplicate state, not a backup.
+  const quick = $('quickPrompt');
+  if (quick) quick.value = '';
+  const source = $('quickSource');
+  if (source) source.value = '';
+  const form = $('intakeForm');
+  if (form) form.reset();
+  updateQuickSubmit();
 }
 
 function intakePayloadFromForm(data, useCombinedSource) {
@@ -4663,6 +6448,49 @@ function updateQuickSubmit() {
   submit.disabled = form.dataset.intakeSubmitting === 'true' || !prompt.value.trim();
 }
 
+// C26: validation failures carry a machine-readable field/code pair from the
+// service. The console localizes the message itself and pins it beside the
+// exact control, so an operator never has to decode internal names like
+// "repo" — and the draft survives untouched.
+function intakeFieldErrorCopy(code) {
+  switch (code) {
+    case 'repo_not_absolute':
+      return t('Use the full absolute path, for example /Users/me/project — or leave it empty to create a fresh workspace.');
+    case 'repo_not_found':
+      return t('No folder exists at this path on this machine — check for typos, or leave it empty to create a fresh workspace.');
+    case 'repo_not_directory':
+      return t('This path is a file, not a folder — point at the project folder itself.');
+    case 'clone_requires_placement':
+      return t('A Clone URL needs a target execution domain; choose a placement or remove the URL.');
+    case 'empty_in_place':
+      return t('A brand-new empty workspace cannot be in-place; in-place needs an existing project path.');
+    case 'issue_needs_repo':
+      return t('Issue intake needs a repository path or a remote clone placement so the task has code to work on.');
+    case 'remote_in_place':
+      return t('Remote intake does not support in-place workspaces.');
+    default:
+      return '';
+  }
+}
+
+function showIntakeFieldError(form, err) {
+  form.querySelectorAll('.field-error-note').forEach((note) => note.remove());
+  form.querySelectorAll('.field-invalid').forEach((node) => node.classList.remove('field-invalid'));
+  if (!err || !err.field) return false;
+  const copy = intakeFieldErrorCopy(err.code) || err.message;
+  let input = form.querySelector('[name="' + err.field + '"]');
+  if (!input && err.field === 'repo') input = form.querySelector('[name="source"]');
+  if (!input) return false;
+  const note = el('div', 'field-error-note', copy);
+  note.setAttribute('role', 'alert');
+  input.classList.add('field-invalid');
+  const host = input.closest('label') || input.parentElement;
+  if (host) host.appendChild(note);
+  else form.appendChild(note);
+  input.focus();
+  return true;
+}
+
 async function postIntake(form, body, result) {
   if (form.dataset.intakeSubmitting === 'true') return;
   form.dataset.intakeSubmitting = 'true';
@@ -4675,12 +6503,19 @@ async function postIntake(form, body, result) {
   if (form.id === 'quickIntakeForm') updateQuickSubmit();
   else submit.disabled = true;
   try {
+    form.querySelectorAll('.field-error-note').forEach((note) => note.remove());
+    form.querySelectorAll('.field-invalid').forEach((node) => node.classList.remove('field-invalid'));
+    if (form.id === 'quickIntakeForm' && quickAttachments().length) {
+      body.upload_ids = await stageQuickAttachments();
+    }
     const out = await api('/coder/v1/tasks/intake', { method: 'POST', body });
     if (result) {
       result.classList.remove('hidden');
       result.textContent = JSON.stringify(out, null, 2);
     }
-    form.reset();
+    clearIntakeDrafts();
+    state.quickAttachments = [];
+    renderAttachChips();
     setMessage(out.status === 'pending' ? t('remote intake queued') : t('task queued'), false);
     await refreshTasks();
     if (out.target_placement) {
@@ -4693,7 +6528,9 @@ async function postIntake(form, body, result) {
       selectTask(out.task_id);
     }
   } catch (err) {
-    setMessage(t('Could not start the task: {error}', { error: err.message }));
+    if (!showIntakeFieldError(form, err)) {
+      setMessage(t('Could not start the task: {error}', { error: err.message }));
+    }
   } finally {
     delete form.dataset.intakeSubmitting;
     if (form.id === 'quickIntakeForm') updateQuickSubmit();
@@ -4710,6 +6547,87 @@ async function submitIntake(event) {
     return;
   }
   await postIntake(form, parsed.body, $('intakeResult'));
+}
+
+// C23: quick-create attachments. Files are read locally, staged through
+// POST /coder/v1/uploads at submit time, and referenced by id in the intake;
+// nothing is sent anywhere before the operator presses start. The chips list
+// is the honest pre-flight manifest the report asked for: exactly what will
+// be copied into the workspace, removable one by one.
+function quickAttachments() {
+  if (!Array.isArray(state.quickAttachments)) state.quickAttachments = [];
+  return state.quickAttachments;
+}
+
+function renderAttachChips() {
+  const box = $('quickAttachChips');
+  if (!box) return;
+  box.textContent = '';
+  const files = quickAttachments();
+  box.classList.toggle('hidden', files.length === 0);
+  for (const file of files) {
+    const chip = el('span', 'attach-chip');
+    chip.appendChild(el('span', 'attach-chip-name', file.name));
+    chip.appendChild(el('span', 'muted small', ' ' + Math.ceil(file.contentBase64.length * 3 / 4 / 1024) + ' KB'));
+    const remove = el('button', 'ghost small attach-chip-remove', '×');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', t('Remove attachment {name}', { name: file.name }));
+    remove.addEventListener('click', () => {
+      state.quickAttachments = quickAttachments().filter((item) => item !== file);
+      renderAttachChips();
+    });
+    chip.appendChild(remove);
+    box.appendChild(chip);
+  }
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      resolve(result.slice(result.indexOf(',') + 1));
+    };
+    reader.onerror = () => reject(new Error(t('Could not read {name}', { name: file.name })));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function addQuickAttachments(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const existing = quickAttachments();
+  for (const file of files) {
+    if (existing.length >= 8) {
+      setMessage(t('At most 8 attachments per task'));
+      break;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setMessage(t('{name} exceeds the 2 MiB per-file limit', { name: file.name }));
+      continue;
+    }
+    if (existing.some((item) => item.name === file.name)) {
+      setMessage(t('{name} is already attached', { name: file.name }));
+      continue;
+    }
+    try {
+      const contentBase64 = await readFileAsBase64(file);
+      existing.push({ name: file.name, contentBase64 });
+    } catch (err) {
+      setMessage(err.message);
+    }
+  }
+  renderAttachChips();
+}
+
+async function stageQuickAttachments() {
+  const files = quickAttachments();
+  const ids = [];
+  for (const file of files) {
+    const out = await api('/coder/v1/uploads', { method: 'POST', body: { name: file.name, content_base64: file.contentBase64 } });
+    ids.push(out.id);
+  }
+  return ids;
 }
 
 async function submitQuickIntake(event) {
@@ -4755,8 +6673,52 @@ async function restoreCheckpoint(targetCheckpoint) {
     setMessage(t('this task does not support checkpoint restore'));
     return;
   }
-  const warning = t('Restore task {task} to checkpoint {checkpoint}? Uncommitted agent changes in that task worktree will be overwritten. Active queued or running service work must finish or be cancelled first, and managed background processes must exit or be stopped.', { task: detail.task_id, checkpoint: target });
-  if (!window.confirm(warning)) return;
+  showRestoreDialog(detail, target);
+}
+
+// C34: restore is a destructive, hard-to-reason-about operation, so its
+// confirmation names the exact target checkpoint, what gets overwritten, and
+// the safety copy captured before the overwrite — the operator never has to
+// guess which version they are rolling back to.
+function showRestoreDialog(detail, target) {
+  const overlay = el('div', 'modal-overlay');
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  const card = el('div', 'modal-card');
+  card.appendChild(el('h3', 'modal-title', t('Restore to checkpoint {checkpoint}?', { checkpoint: target.slice(0, 20) })));
+  const body = el('div', 'modal-body-copy');
+  body.appendChild(el('p', '', t('Uncommitted agent changes in the task worktree will be overwritten by the checkpoint content.')));
+  body.appendChild(el('p', 'muted small', t('A safety copy of the current state is captured first, so the restore itself can be undone. Active queued or running work must finish or be cancelled first.')));
+  card.appendChild(body);
+  const actions = el('div', 'modal-actions');
+  const close = () => {
+    overlay.remove();
+    document.removeEventListener('keydown', onKey);
+  };
+  const onKey = (event) => {
+    if (event.key === 'Escape') close();
+  };
+  document.addEventListener('keydown', onKey);
+  overlay.addEventListener('click', (event) => {
+    if (event.target === overlay) close();
+  });
+  const confirmButton = el('button', 'danger', t('Restore and overwrite uncommitted changes'));
+  confirmButton.type = 'button';
+  confirmButton.addEventListener('click', () => {
+    close();
+    executeRestoreCheckpoint(detail, target);
+  });
+  const cancel = el('button', 'secondary', t('Cancel'));
+  cancel.type = 'button';
+  cancel.addEventListener('click', close);
+  actions.append(confirmButton, cancel);
+  card.appendChild(actions);
+  overlay.appendChild(card);
+  document.body.appendChild(overlay);
+  cancel.focus();
+}
+
+async function executeRestoreCheckpoint(detail, target) {
   // Restore rewrites the patch out from under any earlier review. Clear the
   // confirmation immediately rather than letting a successful automatic reload
   // silently inherit approval of the pre-rollback bytes; evidence is cleared as
@@ -4831,9 +6793,9 @@ function updateRevisionControls() {
   delivery.disabled = !detail.task_id || !detail.thread_id || !!state.editingOperatorMessage;
   deliveryControl.classList.toggle('disabled', delivery.disabled);
   delivery.title = detail.remote
-    ? t('Steering is unavailable for remote workspaces in v0; messages are queued for the next turn boundary instead.')
-    : t('queue stores the message durably for the next input boundary; steer guides the turn already in progress and becomes the next input if that turn has finished.');
-  $('deliveryModeValue').textContent = delivery.value === 'steer' ? t('steer') : t('queue');
+    ? t('Steering is unavailable for remote workspaces in v0; messages are queued for the next turn instead.')
+    : t('Send next turn queues the message until the current reply finishes; Steer into the current reply tries to reach the agent mid-turn and becomes the next input if the turn already ended.');
+  $('deliveryModeValue').textContent = delivery.value === 'steer' ? t('Steer into the current reply') : t('Send next turn');
   const permissionControl = document.querySelector('.permission-control:not(.delivery-control)');
   const permission = $('approvalModeSelect');
   const permissionSupported = !!(detail.task_id && detail.approval_mode && detail.session_backend === 'shared-sql' && !detail.remote);
@@ -4847,7 +6809,8 @@ function updateRevisionControls() {
   const pendingPermission = state.pendingApprovalMode && state.pendingApprovalMode.taskID === detail.task_id ? state.pendingApprovalMode.mode : '';
   const displayedPermission = pendingPermission || detail.approval_mode;
   if (displayedPermission && displayedPermission !== permission.value) permission.value = displayedPermission;
-  $('approvalModeValue').textContent = t(permission.value || detail.approval_mode || '');
+  const permissionDisplay = permission.value || detail.approval_mode || '';
+  $('approvalModeValue').textContent = permissionDisplay ? approvalModeLabel(permissionDisplay) : '';
   const editing = state.editingOperatorMessage;
   const editingRow = editing ? editingOperatorMessageRow() : null;
   const editingBaseCurrent = !!(editing && editingRow && String(editingRow.operator_prompt || '') === editing.baseOperatorPrompt);
@@ -4866,8 +6829,8 @@ function updateRevisionControls() {
         : t('This queued input is no longer editable; Esc restores your previous draft.'));
   } else if (!hasText) hint.textContent = t('Type a message to enable Send') + (latestRecallableOperatorMessage() ? t(' · ↑ edits the latest queued input') : '');
   else if (thread.status === 'ready') hint.textContent = t('Enter sends · Shift+Enter inserts a newline');
-  else if (delivery.value === 'steer') hint.textContent = t('Coder is {status}; Enter steers the current turn, or runs as the next input if it already finished.', { status: t(thread.status || 'unknown') });
-  else hint.textContent = t('Coder is {status}; your message is queued durably and executed in order.', { status: t(thread.status || 'unknown') });
+  else if (delivery.value === 'steer') hint.textContent = t('Coder is {status}; Enter tries to reach the agent during the current step. If the step already passed the point where it can accept input, the message automatically becomes the next turn.', { status: t(thread.status || 'unknown') });
+  else hint.textContent = t('Coder is {status}; Enter queues your message for the next turn. The current step may continue meanwhile.', { status: t(thread.status || 'unknown') });
 }
 
 async function changeApprovalMode() {
@@ -4943,7 +6906,7 @@ async function submitRevision(event) {
       // submitted from the console.
       $('revisionPrompt').value = '';
       $('revisionPrompt').dispatchEvent(new Event('input'));
-      setMessage(out.run_id ? t('message admitted in durable run {run}', { run: out.run_id }) : t('message stored durably; waiting for the next turn boundary'), false);
+      setMessage(out.run_id ? t('message admitted in durable run {run}', { run: out.run_id }) : t('message saved; it will be sent as the next turn'), false);
     }
     await refreshDetail(false);
   } catch (err) {
@@ -5008,16 +6971,44 @@ function resetOperationalReadModels() {
 
 function saveToken() {
   if (state.desktop) return;
+  const input = $('tokenInput');
+  if (!input.value.trim()) {
+    const prior = document.getElementById('tokenEmptyNote');
+    if (prior) prior.remove();
+    const note = el('div', 'field-error-note', t('Paste the operator token first — the field is empty.'));
+    note.id = 'tokenEmptyNote';
+    note.setAttribute('role', 'alert');
+    input.classList.add('field-invalid');
+    const host = input.closest('.connect-row') || input.parentElement;
+    if (host) host.appendChild(note);
+    input.focus();
+    return;
+  }
   // Rotating credentials is a trust boundary even before the next authenticated
   // read finishes. Remove the previous token's task/worker projections first so
   // a slow or failed refresh cannot present them under the new credential.
   resetOperationalReadModels();
-  state.token = $('tokenInput').value.trim();
+  state.token = input.value.trim();
   if (state.token) sessionStorage.setItem('coder-console-token', state.token);
   else sessionStorage.removeItem('coder-console-token');
   $('tokenInput').value = '';
   updateConnectionStatus();
   refreshTasks();
+  loadModelsConfig().then(loadModelDatalist, () => {});
+}
+
+// A 401 is a definitive verdict on the credential, not a transient failure:
+// the saved token is wrong, rotated, or expired. Keeping it would strand the
+// operator on a workspace that looks connected yet cannot load anything,
+// because token presence — not authentication success — is what hides the
+// connect card. Drop the credential so the guided connection flow returns.
+// Idempotent by design: a polling cycle can surface several in-flight 401s.
+function handleUnauthorizedToken() {
+  if (state.desktop || !state.token) return;
+  state.token = '';
+  try { sessionStorage.removeItem('coder-console-token'); } catch (_) {}
+  resetOperationalReadModels();
+  updateConnectionStatus();
 }
 
 function clearToken() {
@@ -5035,7 +7026,389 @@ const VIEW_TITLES = {
   workers: t('Workers'),
   remote: t('Remote intake'),
   watches: t('Issue watches'),
+  models: t('Models'),
 };
+
+// ---------------------------------------------------------------------------
+// Model configuration view
+
+// Model provider presets mirror the names provider resolution already knows
+// (plus "custom" for any OpenAI-compatible endpoint). The base URL hints are
+// display-only placeholders; the service applies the same vendor defaults
+// when the field is left empty.
+const MODEL_PROVIDER_PRESETS = {
+  openai: { model: 'gpt-5-mini', baseURL: '', label: 'OpenAI', hint: 'gpt-5 · gpt-5-mini', models: ['gpt-5', 'gpt-5-mini', 'gpt-5-nano'] },
+  anthropic: { model: 'claude-sonnet-5', baseURL: '', label: 'Anthropic', hint: 'claude-sonnet-5', models: ['claude-sonnet-5', 'claude-haiku-5-5'] },
+  gemini: { model: 'gemini-2.5-pro', baseURL: '', label: 'Google Gemini', hint: 'gemini-2.5-pro', models: ['gemini-3.1-pro-preview', 'gemini-2.5-pro'] },
+  deepseek: { model: 'deepseek-flash', baseURL: 'https://api.deepseek.com/v1', label: 'DeepSeek', hint: 'deepseek-flash', models: ['deepseek-flash', 'deepseek-chat'] },
+  qwen: { model: 'qwen-plus', baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1', label: 'Qwen', hint: 'qwen-plus · DashScope', models: ['qwen-plus'] },
+  kimi: { model: 'kimi-k3.1-pro', baseURL: 'https://api.moonshot.cn/v1', label: 'Kimi', hint: 'kimi-k3.1-pro · Moonshot', models: ['kimi-k3.1-pro'] },
+  openrouter: { model: '', baseURL: 'https://openrouter.ai/api/v1', label: 'OpenRouter', hint: '', models: [] },
+  ollama: { model: '', baseURL: 'http://localhost:11434/v1', label: 'Ollama', hint: '', models: [] },
+  custom: { model: '', baseURL: '', label: 'Custom', hint: '', models: [] },
+};
+
+// Provider tiles replace the bare dropdown: the choice a newcomer actually
+// recognizes is the vendor name, and selecting a tile is what reveals the
+// right fields. The hidden select remains the form's durable value so submit
+// and edit flows keep working unchanged.
+function renderProviderGrid() {
+  const grid = $('providerGrid');
+  // Guard on element children only: the markup carries a HTML comment and
+  // whitespace text nodes, and childNodes counts those.
+  if (!grid || grid.querySelector('.provider-tile')) return;
+  const select = $('modelProviderSelect');
+  for (const option of select.options) {
+    const preset = MODEL_PROVIDER_PRESETS[option.value] || {};
+    const tile = el('button', 'provider-tile', '');
+    tile.type = 'button';
+    tile.dataset.provider = option.value;
+    tile.setAttribute('role', 'radio');
+    tile.appendChild(el('span', 'provider-tile-name', preset.label || option.textContent));
+    if (preset.hint) tile.appendChild(el('span', 'provider-tile-hint', preset.hint));
+    tile.addEventListener('click', () => {
+      select.value = option.value;
+      updateModelFormVisibility();
+    });
+    grid.appendChild(tile);
+  }
+}
+
+function syncProviderGrid() {
+  const grid = $('providerGrid');
+  const select = $('modelProviderSelect');
+  if (!grid || !select) return;
+  for (const tile of grid.querySelectorAll('.provider-tile')) {
+    const active = tile.dataset.provider === select.value;
+    tile.classList.toggle('active', active);
+    tile.setAttribute('aria-checked', active ? 'true' : 'false');
+  }
+}
+
+function modelProviderName() {
+  const select = $('modelProviderSelect');
+  if (!select) return 'openai';
+  if (select.value !== 'custom') return select.value;
+  const custom = document.querySelector('#modelProviderForm [name="custom_provider"]');
+  return (custom && custom.value.trim().toLowerCase()) || '';
+}
+
+function updateModelFormVisibility() {
+  const select = $('modelProviderSelect');
+  if (!select) return;
+  const custom = select.value === 'custom';
+  $('modelCustomNameRow').classList.toggle('hidden', !custom);
+  const baseRow = $('modelBaseURLRow');
+  const keyRow = $('modelKeyRow');
+  const local = select.value === 'ollama';
+  keyRow.classList.toggle('hidden', local);
+  baseRow.classList.toggle('hidden', false);
+  const preset = MODEL_PROVIDER_PRESETS[select.value] || {};
+  const baseInput = document.querySelector('#modelProviderForm [name="base_url"]');
+  baseInput.placeholder = custom
+    ? t('required, e.g. https://proxy.example.com/v1')
+    : t('optional; default {url}', { url: preset.baseURL || t('vendor endpoint') });
+  const modelInput = $('modelNameInput');
+  if (modelInput && preset.model) modelInput.placeholder = t('e.g. {model}', { model: preset.model });
+  const suggestions = $('modelNameSuggestions');
+  if (suggestions) {
+    suggestions.textContent = '';
+    for (const name of preset.models || []) {
+      const opt = document.createElement('option');
+      opt.value = name;
+      suggestions.appendChild(opt);
+    }
+  }
+  syncProviderGrid();
+}
+
+async function loadModelsConfig() {
+  if (!state.token) return;
+  try {
+    const data = await api('/coder/v1/config/models');
+    state.modelConfig = data;
+    renderModelProviders(data);
+  } catch (err) {
+    // The settings surface reports its own load failure rather than the
+    // global toast because the operator may be here exactly to repair state.
+    const box = $('modelConfigError');
+    box.textContent = t('model configuration unavailable: {error}', { error: err.message });
+    box.classList.remove('hidden');
+  }
+}
+
+function renderModelProviders(data) {
+  const errorBox = $('modelConfigError');
+  if (data.config_error) {
+    errorBox.textContent = t('model configuration file is invalid: {error}. Saving below replaces it.', { error: data.config_error });
+    errorBox.classList.remove('hidden');
+  } else {
+    errorBox.classList.add('hidden');
+  }
+  const cards = $('modelProviderCards');
+  cards.textContent = '';
+  const names = Object.keys(data.providers || {});
+  if (!names.length) {
+    const empty = el('div', 'model-cards-empty');
+    empty.appendChild(el('strong', '', t('No provider configured yet')));
+    empty.appendChild(el('span', 'muted small', t('Add one below — coder needs a model before it can think.')));
+    cards.appendChild(empty);
+  }
+  for (const name of names) {
+    const provider = data.providers[name];
+    const card = el('div', 'model-card');
+    const main = el('div', 'model-card-main');
+    const titleRow = el('div', 'model-card-title');
+    const preset = MODEL_PROVIDER_PRESETS[name];
+    titleRow.appendChild(el('strong', '', preset ? preset.label : name));
+    if (preset) titleRow.appendChild(el('span', 'model-card-id', name));
+    if (data.default_model && data.default_model.startsWith(name + ':')) {
+      titleRow.appendChild(el('span', 'model-card-default-badge', t('default')));
+    }
+    if (provider.env_key_set || provider.env_base_url_set) {
+      const badge = el('span', 'model-env-badge', t('env'));
+      badge.title = t('environment variable overrides the file value');
+      titleRow.appendChild(badge);
+    }
+    main.appendChild(titleRow);
+    const facts = el('div', 'model-card-facts');
+    facts.appendChild(el('span', 'model-card-key mono', provider.key_preview || t('not set')));
+    facts.appendChild(el('span', 'muted small', provider.base_url || t('vendor default')));
+    main.appendChild(facts);
+    card.appendChild(main);
+    const actions = el('div', 'model-card-actions');
+    const edit = el('button', 'secondary small', t('Edit'));
+    edit.type = 'button';
+    edit.addEventListener('click', () => fillModelForm(name, provider));
+    const remove = el('button', 'danger small', t('Remove'));
+    remove.type = 'button';
+    remove.addEventListener('click', () => removeModelProvider(name));
+    actions.appendChild(edit);
+    actions.appendChild(remove);
+    card.appendChild(actions);
+    cards.appendChild(card);
+  }
+  const defaultInput = $('modelDefaultInput');
+  if (defaultInput && document.activeElement !== defaultInput) defaultInput.value = data.default_model || '';
+}
+
+function fillModelForm(name, provider) {
+  const select = $('modelProviderSelect');
+  if (MODEL_PROVIDER_PRESETS[name]) {
+    select.value = name;
+  } else {
+    select.value = 'custom';
+    document.querySelector('#modelProviderForm [name="custom_provider"]').value = name;
+  }
+  updateModelFormVisibility();
+  document.querySelector('#modelProviderForm [name="base_url"]').value = provider.base_url || '';
+  const keyInput = document.querySelector('#modelProviderForm [name="api_key"]');
+  keyInput.value = '';
+  keyInput.placeholder = provider.key_preview
+    ? t('unchanged ({preview}); paste to replace, save empty to keep', { preview: provider.key_preview })
+    : t('paste the provider key');
+  const formTitle = $('modelFormTitle');
+  if (formTitle) formTitle.textContent = t('Edit {provider}', { provider: name });
+  $('modelProviderForm').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+async function submitModelProvider(event) {
+  event.preventDefault();
+  const form = $('modelProviderForm');
+  const provider = modelProviderName();
+  if (!provider) {
+    setMessage(t('a custom provider needs a lowercase name'), true);
+    return;
+  }
+  const modelName = form.model.value.trim();
+  const apiKey = form.api_key.value;
+  const baseURL = form.base_url.value.trim();
+  const existing = (state.modelConfig && state.modelConfig.providers) || {};
+  const providers = {};
+  for (const name of Object.keys(existing)) {
+    providers[name] = { base_url: existing[name].base_url || '' };
+  }
+  // Absent api_key preserves the stored credential; a non-empty field replaces
+  // it. The form never round-trips key material, so this is the only safe
+  // default for edits.
+  providers[provider] = { base_url: baseURL };
+  if (apiKey) providers[provider].api_key = apiKey;
+  // C39: saving a provider must never silently re-point other tasks at it.
+  // The existing default survives untouched; the only exception is the
+  // first-run case, where no default exists at all and leaving it empty
+  // would strand the operator with a saved key and a brainless coder.
+  const currentDefault = ((state.modelConfig && state.modelConfig.default_model) || '').trim();
+  const spec = modelName ? provider + ':' + modelName : '';
+  const firstRunDefault = !currentDefault && spec ? spec : '';
+  const body = {
+    default_model: currentDefault || firstRunDefault,
+    providers,
+  };
+  try {
+    const data = await api('/coder/v1/config/models', { method: 'PUT', body });
+    state.modelConfig = data;
+    renderModelProviders(data);
+    form.api_key.value = '';
+    if (firstRunDefault) {
+      setMessage(t('provider saved and set as the default model ({spec}) because none was configured; change it anytime in the default-model bar above', { spec: firstRunDefault }));
+    } else if (spec && currentDefault !== spec) {
+      setMessage(t('provider saved; the default model stays {spec} — use the default-model bar above if you want to switch', { spec: currentDefault || t('(none)') }));
+    } else {
+      setMessage(t('model provider saved'));
+    }
+    loadModelDatalist();
+  } catch (err) {
+    setMessage(t('save failed: {error}', { error: err.message }), true);
+  }
+}
+
+async function submitModelDefault(event) {
+  event.preventDefault();
+  const existing = (state.modelConfig && state.modelConfig.providers) || {};
+  const providers = {};
+  for (const name of Object.keys(existing)) providers[name] = { base_url: existing[name].base_url || '' };
+  try {
+    const data = await api('/coder/v1/config/models', {
+      method: 'PUT',
+      body: { default_model: $('modelDefaultInput').value.trim(), providers },
+    });
+    state.modelConfig = data;
+    renderModelProviders(data);
+    setMessage(t('default model saved — it applies to new sessions; sessions already created keep the model they started with'));
+    loadModelDatalist();
+  } catch (err) {
+    setMessage(t('save failed: {error}', { error: err.message }), true);
+  }
+}
+
+async function removeModelProvider(name) {
+  const existing = (state.modelConfig && state.modelConfig.providers) || {};
+  const providers = {};
+  for (const other of Object.keys(existing)) {
+    if (other !== name) providers[other] = { base_url: existing[other].base_url || '' };
+  }
+  try {
+    const data = await api('/coder/v1/config/models', {
+      method: 'PUT',
+      body: { default_model: ($('modelDefaultInput') || { value: '' }).value.trim(), providers },
+    });
+    state.modelConfig = data;
+    renderModelProviders(data);
+    setMessage(t('provider {name} removed', { name }));
+    loadModelDatalist();
+  } catch (err) {
+    setMessage(t('remove failed: {error}', { error: err.message }), true);
+  }
+}
+
+async function testModelConnection() {
+  const form = $('modelProviderForm');
+  const provider = modelProviderName();
+  const modelName = form.model.value.trim();
+  const result = $('modelTestResult');
+  if (!provider || !modelName) {
+    result.textContent = t('choose a provider and model first');
+    return;
+  }
+  result.textContent = t('testing connection…');
+  try {
+    // Unsaved form material reaches the probe as explicit overrides: testing
+    // before saving is exactly the operator flow this button exists for.
+    const data = await api('/coder/v1/config/models/test', {
+      method: 'POST',
+      body: {
+        model: provider + ':' + modelName,
+        api_key: form.api_key.value || undefined,
+        base_url: form.base_url.value.trim() || undefined,
+      },
+    });
+    result.textContent = data.ok
+      ? t('connection works; the model answered')
+      : t('connection failed: {error}', { error: data.error || t('unknown error') });
+  } catch (err) {
+    result.textContent = t('connection failed: {error}', { error: err.message });
+  }
+}
+
+// loadModelDatalist refreshes the provider:model suggestions offered in intake
+// forms. The list is advisory rather than restrictive: operators can still
+// type any valid spec, matching the service default fallback.
+function loadModelDatalist() {
+  const list = $('modelSpecOptions');
+  if (!list) return;
+  list.textContent = '';
+  const data = state.modelConfig;
+  if (!data) return;
+  const seen = new Set();
+  const add = (spec) => {
+    if (!spec || seen.has(spec)) return;
+    seen.add(spec);
+    const option = document.createElement('option');
+    option.value = spec;
+    list.appendChild(option);
+  };
+  add(data.default_model);
+  for (const name of Object.keys(data.providers || {})) {
+    const preset = MODEL_PROVIDER_PRESETS[name];
+    if (preset && preset.model) add(name + ':' + preset.model);
+  }
+}
+
+// Deep-linkable task routes (C28): the hash carries the view plus, inside the
+// tasks view, the selected task id and active detail tab — never the operator
+// token, which stays in session storage. A refresh, a copied link or the
+// browser's back/forward buttons then land on the same conversation instead
+// of dropping the operator back at the empty intake prompt.
+function parseRoute() {
+  const parts = location.hash.replace(/^#/, '').split('/').filter(Boolean);
+  const view = ['tasks', 'intake', 'workers', 'remote', 'watches', 'models'].includes(parts[0]) ? parts[0] : 'tasks';
+  const route = { view };
+  if (view === 'tasks' && parts[1]) {
+    route.taskID = decodeURIComponent(parts[1]);
+    if (['chat', 'runs', 'artifacts', 'delivery', 'operations'].includes(parts[2])) route.tab = parts[2];
+  }
+  return route;
+}
+
+function currentDetailTab() {
+  const active = document.querySelector('[data-detail-tab].active');
+  return active ? active.dataset.detailTab : 'chat';
+}
+
+function syncRoute() {
+  // Before the session is connected the URL's deep link is the operator's
+  // pending destination rather than a reflection of state; rewriting it then
+  // would strand a copied link at the plain list even after connecting.
+  if (!state.token) return;
+  const view = document.body.dataset.view || 'tasks';
+  let hash = '#' + view;
+  if (view === 'tasks' && state.selected) {
+    hash += '/' + encodeURIComponent(state.selected);
+    const tab = currentDetailTab();
+    if (tab && tab !== 'chat') hash += '/' + tab;
+  }
+  if (location.hash !== hash) history.replaceState(null, '', hash);
+}
+
+// applyRoute navigates the console to match the URL. It is the hashchange
+// handler's single entry point and also runs once after the first successful
+// task list load, so a refreshed or copied deep link restores its selection
+// as soon as the session can authorize it. A task id that no longer exists
+// surfaces through the ordinary detail-error path, which already offers the
+// way back to the list.
+async function applyRoute() {
+  if (!state.token) return;
+  const route = parseRoute();
+  if ((document.body.dataset.view || 'tasks') !== route.view) setView(route.view);
+  if (route.view !== 'tasks') return;
+  if (route.taskID) {
+    if (route.taskID !== state.selected) await selectTask(route.taskID);
+    if (route.tab) setDetailTab(route.tab);
+    if (route.tab === 'artifacts') openPatchReviewByDefault();
+  } else if (state.selected) {
+    selectTask('');
+  }
+}
 
 function setView(view, updateHash = true) {
   const normalized = VIEW_TITLES[view] ? view : 'tasks';
@@ -5049,7 +7422,9 @@ function setView(view, updateHash = true) {
   document.body.dataset.view = normalized;
   const title = $('viewTitle');
   if (title) title.textContent = VIEW_TITLES[normalized];
-  if (updateHash && location.hash !== '#' + normalized) history.replaceState(null, '', '#' + normalized);
+  if (updateHash) syncRoute();
+  if (normalized === 'models') loadModelsConfig();
+  if (normalized === 'tasks') carryAdvancedDraftToQuick();
 }
 
 function updateMobileComposerInset() {
@@ -5085,6 +7460,7 @@ function setDetailTab(tab) {
     panel.hidden = !active;
   });
   updateMobileComposerInset();
+  syncRoute();
 }
 
 function installSplitter() {
@@ -5167,6 +7543,110 @@ function browserSupportIssues() {
   return issues;
 }
 
+// The icon rail is compact by design, which makes its labels invisible to a
+// first-time operator. Native title tooltips appear late and inconsistently,
+// so render one immediate, fixed-position label beside the hovered or focused
+// control. The rail scrolls on short viewports, so the label lives outside it
+// rather than as a pseudo-element that the rail's overflow would clip. The
+// accessible name stays on the control; the visual label is aria-hidden.
+function installRailTooltips() {
+  const tip = el('div', 'rail-tooltip');
+  tip.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(tip);
+  let owner = null;
+  const show = (target) => {
+    const label = target.getAttribute('aria-label') || target.dataset.railTitle || target.title || '';
+    if (!label) return;
+    owner = target;
+    // Suppress the delayed native tooltip while the immediate one is visible,
+    // then restore the attribute so title remains part of the static contract.
+    if (target.title) {
+      target.dataset.railTitle = target.title;
+      target.removeAttribute('title');
+    }
+    tip.textContent = label;
+    const rect = target.getBoundingClientRect();
+    tip.style.left = Math.round(rect.right + 10) + 'px';
+    tip.style.top = Math.round(rect.top + rect.height / 2) + 'px';
+    tip.classList.add('visible');
+  };
+  const hide = (target) => {
+    if (target && target.dataset.railTitle !== undefined) {
+      if (!target.title) target.title = target.dataset.railTitle;
+      delete target.dataset.railTitle;
+    }
+    if (!target || target === owner) {
+      owner = null;
+      tip.classList.remove('visible');
+    }
+  };
+  for (const control of document.querySelectorAll('.sidebar .nav-link, .sidebar .sidebar-action, .sidebar .brand')) {
+    control.addEventListener('pointerenter', () => show(control));
+    control.addEventListener('pointerleave', () => hide(control));
+    control.addEventListener('focus', () => { if (control.matches(':focus-visible')) show(control); });
+    control.addEventListener('blur', () => hide(control));
+    control.addEventListener('click', () => hide(control));
+  }
+  document.querySelector('.sidebar')?.addEventListener('scroll', () => hide(owner), { passive: true });
+}
+
+// The thinking row is the conversation's heartbeat. Between model steps the
+// transcript can be visually static for many seconds; without a live cue a
+// beginner cannot tell a working agent from a stuck one. It is derived only
+// from the selected task's active run and the rendered pending steps, and is
+// rebuilt on every transcript or run refresh, so it never outlives the run.
+// Jump-to-latest is the escape hatch back to live output after reading
+// history. Visibility derives from the real scroll geometry rather than
+// render bookkeeping, so it stays correct across full transcript rebuilds.
+function updateScrollToBottomButton() {
+  const button = $('scrollToBottomButton');
+  const scroller = $('chatScroll');
+  if (!button || !scroller) return;
+  const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+  button.classList.toggle('hidden', distance < 160);
+}
+
+function updateThinkingIndicator() {
+  const box = $('transcriptList');
+  if (!box) return;
+  const existing = box.querySelector(':scope > .transcript-thinking');
+  const detail = state.selectedDetail || {};
+  const runsState = (detail.task_id && state.runs.get(detail.task_id)) || { items: [] };
+  const items = (runsState.items || []).filter(cancelableRun);
+  const running = items.some((run) => run.status === 'running');
+  if (!detail.task_id || !items.length || state.selected !== detail.task_id) {
+    if (existing) existing.remove();
+    return;
+  }
+  const pending = [...box.querySelectorAll('.transcript-step.pending')].pop();
+  const toolName = pending ? (pending.querySelector('.transcript-tool-name')?.textContent || '') : '';
+  // A trailing assistant message with no tool activity is the finished final
+  // answer: the model turn is over and the run is finalizing the workspace
+  // (patch, evidence, checkpoint), not thinking. Mid-turn speech rides inside
+  // the same message as its tool calls, so a pure-text tail is a reliable
+  // finalization signal rather than a guess. Calling it "thinking" while the
+  // answer already sits on screen taught operators to distrust the indicator.
+  const lastVisible = [...box.querySelectorAll(':scope > .transcript-message, :scope > .transcript-activity-group')].pop();
+  const finalAnswerVisible = !!(lastVisible && lastVisible.classList.contains('assistant') && !lastVisible.querySelector('.transcript-step, .transcript-tool, .transcript-activity-group'));
+  const text = !running
+    ? t('Waiting for a worker to start…')
+    : (toolName
+      ? t('Running {tool}…', { tool: toolName })
+      : (finalAnswerVisible ? t('coder is wrapping up…') : t('coder is thinking…')));
+  const row = existing || el('div', 'transcript-thinking');
+  if (!existing) {
+    row.setAttribute('role', 'status');
+    row.appendChild(el('span', 'thinking-dots', ''));
+    row.firstChild.setAttribute('aria-hidden', 'true');
+    for (let index = 0; index < 3; index++) row.firstChild.appendChild(el('span'));
+    row.appendChild(el('span', 'thinking-text', text));
+  } else if (row.lastChild.textContent !== text) {
+    row.lastChild.textContent = text;
+  }
+  // Keep the heartbeat last even after queued-input rows or a re-render.
+  if (box.lastElementChild !== row) box.appendChild(row);
+}
+
 function install() {
   const supportIssues = browserSupportIssues();
   if (supportIssues.length) {
@@ -5189,6 +7669,17 @@ function install() {
   document.body.classList.remove('browser-unverified');
   applyTheme(localStorage.getItem('coder-console-theme') || document.documentElement.dataset.theme || 'dark');
   installSplitter();
+  const chatScroller = $('chatScroll');
+  if (chatScroller) {
+    chatScroller.addEventListener('scroll', updateScrollToBottomButton, { passive: true });
+    const jumpButton = $('scrollToBottomButton');
+    if (jumpButton) {
+      jumpButton.addEventListener('click', () => {
+        chatScroller.scrollTo({ top: chatScroller.scrollHeight, behavior: 'smooth' });
+        jumpButton.classList.add('hidden');
+      });
+    }
+  }
   if (desktopBridge && typeof desktopBridge.onLinkError === 'function') {
     desktopBridge.onLinkError((details) => {
       const rawURL = String(details.url || '');
@@ -5197,6 +7688,11 @@ function install() {
     });
   }
   if (state.desktop) $('tokenCard').classList.add('hidden');
+  for (const command of document.querySelectorAll('.connect-command')) {
+    const code = command.querySelector('code');
+    if (code) command.appendChild(copyButton(() => code.textContent, t('Copy to clipboard')));
+  }
+  installRailTooltips();
   updateConnectionStatus();
   $('themeToggle').addEventListener('click', () => {
     applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
@@ -5245,7 +7741,9 @@ function install() {
     button.addEventListener('click', () => {
       // Hidden tabs remain in the DOM so their controlled panels keep one
       // accessible implementation, but they are not active navigation targets.
-      if (!button.hidden) setDetailTab(button.dataset.detailTab);
+      if (button.hidden) return;
+      setDetailTab(button.dataset.detailTab);
+      if (button.dataset.detailTab === 'artifacts') openPatchReviewByDefault();
     });
     button.addEventListener('keydown', (event) => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) || button.hidden) return;
@@ -5260,6 +7758,7 @@ function install() {
       if (event.key === 'Home') next = 0;
       if (event.key === 'End') next = tabs.length - 1;
       setDetailTab(tabs[next].dataset.detailTab);
+      if (tabs[next].dataset.detailTab === 'artifacts') openPatchReviewByDefault();
       tabs[next].focus();
     });
   });
@@ -5331,15 +7830,47 @@ function install() {
   quoteSelectionButton.addEventListener('click', addQuoteSelectionToChat);
   document.addEventListener('selectionchange', () => window.requestAnimationFrame(updateQuoteSelectionButton));
   document.addEventListener('scroll', updateQuoteSelectionButton, true);
-  setView(['tasks', 'intake', 'workers', 'remote', 'watches'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'tasks', false);
+  setView(parseRoute().view, false);
+  window.addEventListener('hashchange', () => { applyRoute(); });
   $('saveTokenButton').addEventListener('click', saveToken);
   $('clearTokenButton').addEventListener('click', clearToken);
   $('refreshButton').addEventListener('click', refreshTasks);
   $('scanButton').addEventListener('click', scanTasks);
   $('emptyScanButton').addEventListener('click', scanTasks);
-  $('emptyIntakeButton').addEventListener('click', () => setView('intake'));
+  $('emptyIntakeButton').addEventListener('click', () => {
+    carryQuickDraftToAdvanced();
+    setView('intake');
+  });
   $('newConversationButton').addEventListener('click', () => selectTask(''));
   $('intakeForm').addEventListener('submit', submitIntake);
+  updateConnectServiceState();
+  // C16: the raw mode tokens (ask/auto/yolo) are internal policy identifiers,
+  // not operator-facing language. Every select reuses the canonical labels so
+  // choosing, displaying, and reviewing a mode all speak the same words.
+  document.querySelectorAll('select[name="approval_mode"] option[value], #approvalModeSelect option[value]').forEach((option) => {
+    if (option.value) option.textContent = approvalModeLabel(option.value);
+  });
+  // C18: the delivery dropdown speaks the same user language as the visible
+  // value span — raw queue/steer tokens stay internal routing identifiers.
+  document.querySelectorAll('#deliveryModeSelect option[value]').forEach((option) => {
+    if (option.value === 'steer') option.textContent = t('Steer into the current reply');
+    else if (option.value) option.textContent = t('Send next turn');
+  });
+  updateCreateFormPreviews();
+  if ($('quickAttachButton')) {
+    $('quickAttachButton').addEventListener('click', () => $('quickAttachInput').click());
+    $('quickAttachInput').addEventListener('change', (event) => {
+      addQuickAttachments(event.target.files);
+      event.target.value = '';
+    });
+  }
+  $('modelProviderForm').addEventListener('submit', submitModelProvider);
+  $('modelDefaultForm').addEventListener('submit', submitModelDefault);
+  $('modelTestButton').addEventListener('click', testModelConnection);
+  renderProviderGrid();
+  $('modelProviderSelect').addEventListener('change', updateModelFormVisibility);
+  updateModelFormVisibility();
+  updateModelFormVisibility();
   $('quickIntakeForm').addEventListener('submit', submitQuickIntake);
   $('quickIntakeForm').addEventListener('reset', () => window.setTimeout(updateQuickSubmit, 0));
   $('quickPrompt').addEventListener('input', updateQuickSubmit);
@@ -5352,11 +7883,66 @@ function install() {
   });
   document.querySelectorAll('[data-suggested-prompt]').forEach((button) => {
     button.addEventListener('click', () => {
-      $('quickPrompt').value = button.dataset.suggestedPrompt || '';
-      $('quickPrompt').dispatchEvent(new Event('input'));
-      $('quickPrompt').focus();
+      const prompt = $('quickPrompt');
+      const suggestion = button.dataset.suggestedPrompt || '';
+      if (!suggestion) return;
+      // A template must never silently destroy an in-progress draft (C21):
+      // empty input fills directly, existing text is appended after a blank
+      // line through the undoable editing path so ctrl/cmd-Z restores the
+      // pre-template state exactly.
+      if (!prompt.value.trim()) {
+        prompt.value = suggestion;
+      } else {
+        prompt.focus();
+        prompt.selectionStart = prompt.value.length;
+        prompt.selectionEnd = prompt.value.length;
+        const insertion = (prompt.value.endsWith('\n') ? '\n' : '\n\n') + suggestion;
+        if (!document.execCommand || !document.execCommand('insertText', false, insertion)) {
+          prompt.value += insertion;
+        }
+      }
+      prompt.dispatchEvent(new Event('input'));
+      prompt.focus();
     });
   });
+  // C38: automation cost is previewed live before creation. The panel reads
+  // the same fields the submit will use, so the operator learns — before
+  // committing — that the first poll admits every currently-open labeled
+  // issue, not just future ones, and how often the service checks.
+  const watchForm = $('issueWatchForm');
+  const updateWatchPreview = () => {
+    const panel = $('issueWatchPreview');
+    if (!panel || !watchForm) return;
+    const repo = (watchForm.repo.value || '').trim();
+    const label = (watchForm.label.value || '').trim() || 'coder';
+    const placement = (watchForm.placement.value || '').trim();
+    if (!repo) {
+      panel.classList.add('hidden');
+      return;
+    }
+    panel.classList.remove('hidden');
+    const lines = [];
+    if (state.issueWatchPollSeconds === 0) {
+      lines.push(t('Warning: hosted issue polling is disabled on this service — this watch will never run on its own.'));
+    } else if (state.issueWatchPollSeconds) {
+      lines.push(t('Polls GitHub every {seconds}s for open issues labeled {label} in {repo}.', { seconds: state.issueWatchPollSeconds, label, repo }));
+    } else {
+      lines.push(t('Polls GitHub for open issues labeled {label} in {repo}.', { label, repo }));
+    }
+    lines.push(t('The first poll covers every currently open matching issue — each becomes its own task, not just issues opened later.'));
+    if (placement) {
+      lines.push(t('Tasks execute on placement {placement}; review its executors are online before creating.', { placement }));
+    } else {
+      lines.push(t('No placement set: creation will be rejected because issue tasks require a remote execution domain.'));
+    }
+    lines.push(t('To trial safely: label one test issue first, watch its task appear below, then label the rest.'));
+    panel.textContent = '';
+    for (const line of lines) panel.appendChild(el('div', 'issue-watch-preview-line', line));
+  };
+  for (const field of ['repo', 'label', 'placement']) {
+    if (watchForm[field]) watchForm[field].addEventListener('input', updateWatchPreview);
+  }
+  updateWatchPreview();
   $('issueWatchForm').addEventListener('submit', submitIssueWatch);
   $('revisionForm').addEventListener('submit', submitRevision);
   $('approvalModeSelect').addEventListener('change', changeApprovalMode);
@@ -5391,13 +7977,51 @@ function install() {
     }
     updateFeedbackDraftButton(true);
   });
-  $('openDeliveryButton').addEventListener('click', () => setDetailTab($('openDeliveryButton').dataset.targetTab || 'delivery'));
+  $('openDeliveryButton').addEventListener('click', () => {
+    const target = $('openDeliveryButton').dataset.targetTab || 'delivery';
+    setDetailTab(target);
+    if (target === 'artifacts') openPatchReviewByDefault();
+  });
   $('assignmentMigrateButton').addEventListener('click', () => mutateAssignment('migrate'));
   $('assignmentReinstateButton').addEventListener('click', () => mutateAssignment('reinstate'));
   $('assignmentRevokeButton').addEventListener('click', () => mutateAssignment('revoke'));
   $('chatRetireButton').addEventListener('click', () => mutateAssignment('revoke'));
+  $('chatArchiveButton').addEventListener('click', () => toggleArchiveTask());
   $('migrationRetryButton').addEventListener('click', () => mutateMigration('retry'));
   $('migrationUnlockButton').addEventListener('click', () => mutateMigration('unlock'));
+  // C35: sidebar expansion is operator preference, not product knowledge —
+  // persist it locally. Default is expanded (labels visible without hover);
+  // the collapsed rail keeps every link reachable with title/aria-label for
+  // keyboard and screen-reader users, per the report's acceptance bar.
+  const collapseToggle = $('sidebarCollapseToggle');
+  const applySidebarState = (collapsed) => {
+    document.body.classList.toggle('sidebar-collapsed', collapsed);
+    if (collapseToggle) {
+      collapseToggle.setAttribute('aria-label', collapsed ? t('Expand sidebar') : t('Collapse sidebar'));
+      collapseToggle.title = collapsed ? t('Expand sidebar') : t('Collapse sidebar');
+      const label = collapseToggle.querySelector('.sidebar-action-label');
+      if (label) label.textContent = collapsed ? t('Expand') : t('Collapse');
+    }
+  };
+  let sidebarCollapsed = false;
+  try { sidebarCollapsed = localStorage.getItem('coder-console-sidebar') === 'collapsed'; } catch (_) {}
+  applySidebarState(sidebarCollapsed);
+  if (collapseToggle) {
+    collapseToggle.addEventListener('click', () => {
+      sidebarCollapsed = !sidebarCollapsed;
+      applySidebarState(sidebarCollapsed);
+      try { localStorage.setItem('coder-console-sidebar', sidebarCollapsed ? 'collapsed' : 'expanded'); } catch (_) {}
+    });
+  }
+  const opsToggle = $('navOpsToggle');
+  const opsGroup = $('navOpsGroup');
+  if (opsToggle && opsGroup) {
+    opsToggle.addEventListener('click', () => {
+      const open = opsToggle.getAttribute('aria-expanded') === 'true';
+      opsToggle.setAttribute('aria-expanded', open ? 'false' : 'true');
+      opsGroup.classList.toggle('nav-group-collapsed', open);
+    });
+  }
   $('migrationCancelButton').addEventListener('click', () => mutateMigration('cancel'));
   $('loadPatchButton').addEventListener('click', () => loadArtifact('patch.diff'));
   $('loadPatchMetaButton').addEventListener('click', () => loadArtifact('patch.json'));

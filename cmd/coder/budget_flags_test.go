@@ -23,7 +23,7 @@ func TestBudgetFlagsConfigCanonicalizesGovernance(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	budget, fallbacks, err := governance.config()
+	budget, fallbacks, err := governance.config(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestBudgetFlagsRejectNegativeLimit(t *testing.T) {
 	if err := flags.Parse([]string{"--max-turns", "-1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := governance.config(); err == nil {
+	if _, _, err := governance.config(t.TempDir()); err == nil {
 		t.Fatal("negative budget limit accepted")
 	}
 }

@@ -358,7 +358,10 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 // same construction so shell policy, fallback models, read-only delegation and
 // budget middleware cannot diverge between CLI and REST execution.
 func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Agent, error) {
-	m, err := provider.Open(spec)
+	// Operator model configuration (models.json below the protected sessions
+	// subtree) fills credential gaps the real environment does not provide;
+	// environment variables still win when both exist.
+	m, err := openModel(cfg, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +379,7 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 		chain := make([]model.Model, 0, len(cfg.FallbackModels)+1)
 		chain = append(chain, m)
 		for _, spec := range cfg.FallbackModels {
-			fallbackModel, err := provider.Open(spec)
+			fallbackModel, err := openModel(cfg, spec)
 			if err != nil {
 				return nil, fmt.Errorf("open fallback model %q: %w", spec, err)
 			}
