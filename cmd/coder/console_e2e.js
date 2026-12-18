@@ -389,6 +389,10 @@ async function main() {
   const chrome = chromeEnv || commandPath(['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']);
   if (!chrome) throw new Error('Chrome/Chromium not found; set CHROME_PATH');
   log('using browser ' + chrome);
+  try {
+    const browserVersion = require('child_process').execFileSync(chrome, ['--version'], { encoding: 'utf8' }).trim();
+    log('browser version ' + browserVersion);
+  } catch (_) {}
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'coder-console-e2e-'));
   const serviceLog = path.join(tmp, 'service.log');
@@ -705,6 +709,11 @@ async function main() {
         if (comparison.error) throw new Error('visual baseline comparison failed: ' + comparison.error);
         const maxDifferentPixels = Math.floor(1440 * 960 * 0.02);
         if (comparison.different > maxDifferentPixels) {
+          // Baseline bootstrapping across environments needs CI's own pixels,
+          // which never leave the runner as files. The dump only happens on
+          // this failure path — exactly when the cross-environment rendering
+          // gap needs diagnosing — so normal runs carry no extra noise.
+          console.log('[console-e2e] ACTUALSHOTB64:' + actual64.length + ':' + actual64);
           throw new Error('visual baseline mismatch: ' + comparison.different + ' differing pixels (allowed ' + maxDifferentPixels + ', max channel delta ' + comparison.maxDelta + '); current shot ' + emptyShot);
         }
         log('visual baseline within threshold (' + comparison.different + ' pixels)');
