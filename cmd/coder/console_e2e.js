@@ -574,6 +574,22 @@ async function main() {
     assert.deepEqual(starter, { startsHere: true, example: true, focused: true, busy: true, attached: true, removed: true, emptyHistoryHidden: true });
     await cdp.evaluate(`document.querySelector('#quickPrompt').value = ''; updateQuickSubmit()`);
 
+    const launcherContract = await cdp.evaluate(`(() => {
+      const field = document.querySelector('#launcherSearch');
+      const prompt = document.querySelector('#quickPrompt');
+      prompt.value = 'existing draft';
+      document.querySelector('#browseTemplates').click();
+      const opened = field === document.activeElement && document.querySelector('#launcher').open;
+      field.value = 'focus timer';
+      field.dispatchEvent(new Event('input'));
+      const count = document.querySelectorAll('#launcherResults button').length;
+      field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      const kept = prompt.value.startsWith('existing draft') && prompt.value.includes('index.html');
+      prompt.value = '';
+      prompt.dispatchEvent(new Event('input'));
+      return [opened, count, kept, !document.querySelector('#launcher').open, document.activeElement === prompt];
+    })()`);
+    assert.deepEqual(launcherContract, [true, 1, true, true, true], 'template search appends an editable draft without sending');
     // Browser-language detection is the default onboarding path: without any
     // stored preference, a primary zh-CN locale must open the Chinese product
     // surface. The explicit switch below then proves operator choice persists.
@@ -2743,7 +2759,18 @@ async function main() {
     assert.equal(mobileLayout.toastVisible, true, 'mobile toast geometry test must use a visible toast rather than a vacuous empty element');
     assert.equal(mobileLayout.toastIntersectsSend, false, 'transient feedback must not cover the mobile send control');
     assert.ok(mobileLayout.detailTop < 360, 'mobile task detail must start near the top after a compact task list');
-    assert.ok(mobileLayout.taskListMaxHeight <= 320, 'mobile task list is bounded');
+    assert.ok(mobileLayout.taskListMaxHeight <= 900 * 0.55, 'mobile drawer has a bounded, scrollable history');
+    const mobileDrawer = await cdp.evaluate(`(() => {
+      const nav = document.querySelector('#navigation');
+      const open = document.querySelector('#openNavigation');
+      const hidden = !nav.getClientRects().length;
+      open.click();
+      const available = nav.contains(document.activeElement) && document.querySelector('.main-shell').inert &&
+        document.querySelector('.task-row')?.getBoundingClientRect().width > 0;
+      document.querySelector('#closeNavigation').click();
+      return [hidden, available, document.activeElement === open, !document.querySelector('.main-shell').inert];
+    })()`);
+    assert.deepEqual(mobileDrawer, [true, true, true, true], 'drawer frees the viewport, isolates focus, and returns to chat');
     assert.ok(!mobileLayout.columns.includes(' '), 'mobile workspace collapses to one column');
     const mobileComposerGrowth = await cdp.evaluate(`(() => {
       const input = document.querySelector('#revisionPrompt');

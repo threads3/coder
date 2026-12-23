@@ -174,6 +174,12 @@ function updateConnectFocus(connected) {
   const card = $('tokenCard');
   if (!card) return;
   const main = card.closest('main') || document.body;
+  if (!connected) {
+    showNavigation(false);
+    if ($('launcher').open) $('launcher').close();
+  }
+  document.querySelector('.topbar').inert = !connected;
+  $('taskSplitter').inert = !connected;
   document.querySelector('.sidebar').toggleAttribute('inert', !connected);
   for (const child of main.children) {
     if (child === card) continue;
@@ -919,8 +925,9 @@ function renderTasks(warnings) {
   const warningBox = $('taskWarnings');
   warningBox.textContent = warnings.length ? warnings.join('\n') : '';
   // Keep history accessible even when a filter hides every match.
-  $('tasksWorkspace').classList.toggle('first-task', !state.tasks.length && !warnings.length && !state.taskFilter);
+  document.querySelector('.tasks-card').classList.toggle('hidden', !state.tasks.length && !warnings.length && !state.taskFilter);
   const rows = $('taskRows');
+  const focusID = rows.contains(document.activeElement) ? document.activeElement.dataset.session : null;
   rows.textContent = '';
   const filter = state.taskFilter.trim().toLowerCase();
   const visibleTasks = !filter ? state.tasks : state.tasks.filter((task) => {
@@ -968,8 +975,10 @@ function renderTasks(warnings) {
   // The server list is oldest-first, which buried new and pending work under
   // history (C30); reversing inside each group puts recent sessions on top.
   for (const key of groupOrder) grouped[key].reverse();
+  const headers = new Map();
   const orderedTasks = [];
-  const archivedOpen = state.archivedGroupOpen === true;
+  const archivedOpen = state.archivedGroupOpen === true || !!filter;
+  let archivedToggle;
   for (const key of groupOrder) {
     if (!grouped[key].length) continue;
     if (key === 'archived' && !archivedOpen) {
@@ -984,21 +993,23 @@ function renderTasks(warnings) {
         state.archivedGroupOpen = true;
         renderTasks(state.taskWarnings || []);
       });
-      rows.appendChild(toggle);
+      archivedToggle = toggle;
       continue;
     }
-    if (visibleTasks.length > 1) {
+    if (key !== 'rest' || orderedTasks.length > 0) {
       const header = el('div', 'task-group-header');
       header.appendChild(el('span', 'task-group-title', groupTitles[key]));
       header.appendChild(el('span', 'task-group-count', String(grouped[key].length)));
-      rows.appendChild(header);
+      headers.set(grouped[key][0], header);
     }
     orderedTasks.push(...grouped[key]);
   }
   for (const task of orderedTasks) {
+    if (headers.has(task)) rows.appendChild(headers.get(task));
     const thread = state.statuses.get(task.task_id);
     const item = el('div', 'task-row' + (task.task_id === state.selected ? ' selected' : ''));
     item.tabIndex = 0;
+    item.dataset.session = task.task_id;
     item.setAttribute('role', 'option');
     item.setAttribute('aria-selected', task.task_id === state.selected ? 'true' : 'false');
     item.addEventListener('click', () => selectTask(task.task_id));
@@ -1052,7 +1063,9 @@ function renderTasks(warnings) {
 
     item.append(top, contextLine, meta);
     rows.appendChild(item);
+    if (task.task_id === focusID) item.focus({ preventScroll: true });
   }
+  if (archivedToggle) rows.appendChild(archivedToggle);
   // Periodic task refreshes may be the first place a ready/running transition
   // is observed while the detail pane is already open. Keep the revision
   // submit state tied to that fresh projection instead of waiting for a
@@ -1118,7 +1131,10 @@ async function selectTask(id) {
   // refresh of the same detail view and must not erase the draft.
   state.selectedDetail = null;
   hideQuoteSelectionButton();
-  if (selectionChanged) abortTranscriptStream();
+  if (selectionChanged) {
+    abortTranscriptStream();
+    if (phoneLayout.matches) window.scrollTo(0, 0);
+  }
   state.artifactSeq++;
   state.openArtifact = '';
   state.openArtifactTask = '';
@@ -2505,6 +2521,7 @@ async function refreshServiceInfo() {
 function updateCreateFormPreviews() {
   const info = state.serviceInfo || {};
   $('setupNotice').classList.toggle('hidden', !info.model_setup_required);
+  updateQuickModel();
   $('serviceModelPin').classList.toggle('hidden', !info.model_pinned);
   $('serviceModelPin').textContent = info.model_pinned
     ? t('This service uses --model. It takes priority over the saved default.') : '';
@@ -6631,6 +6648,7 @@ function clearIntakeDrafts() {
   const source = $('quickSource');
   if (source) source.value = '';
   $('quickIntakeForm').reset();
+  updateQuickModel();
   setProjectOpen(false);
   document.querySelector('.home-advanced').open = false;
   const form = $('intakeForm');
@@ -6673,6 +6691,15 @@ function setProjectOpen(open) {
   $('projectToggle').disabled = !!$('quickSource').value.trim();
   $('projectFields').classList.toggle('hidden', !open);
   $('projectToggle').setAttribute('aria-expanded', String(open));
+}
+
+function updateQuickModel() {
+  const button = $('quickModel');
+  const model = $('quickIntakeForm').elements.model.value.trim() || state.serviceInfo?.default_model || '';
+  button.hidden = !model;
+  button.textContent = model.split(':').slice(1).join(':') || model;
+  button.title = t('Choose task model') + ' · ' + model;
+  button.setAttribute('aria-label', button.textContent + ' · ' + t('Choose task model'));
 }
 
 function updateQuickSubmit() {
@@ -7763,6 +7790,7 @@ async function applyRoute() {
 }
 
 function setView(view, updateHash = true) {
+  showNavigation(false);
   const normalized = VIEW_TITLES[view] ? view : 'tasks';
   hideQuoteSelectionButton();
   document.querySelectorAll('[data-view-section]').forEach((section) => {
@@ -7802,6 +7830,7 @@ function updateMobileComposerInset() {
 }
 
 function setDetailTab(tab) {
+  if (phoneLayout.matches && !document.querySelector('[data-detail-tab="' + CSS.escape(tab) + '"]')?.classList.contains('active')) window.scrollTo(0, 0);
   const normalized = ['chat', 'runs', 'artifacts', 'delivery', 'operations'].includes(tab) ? tab : 'chat';
   if (normalized !== 'chat') hideQuoteSelectionButton();
   document.querySelectorAll('[data-detail-tab]').forEach((button) => {
@@ -7819,13 +7848,195 @@ function setDetailTab(tab) {
   syncRoute();
 }
 
+// Keep one session list across wide layouts and the mobile drawer.
+const phoneLayout = matchMedia('(max-width: 760px)');
+function showNavigation(open) {
+  open = open && !!state.token && phoneLayout.matches;
+  const sidebar = $('navigation');
+  $('openNavigation').setAttribute('aria-expanded', String(open));
+  $('navBackdrop').hidden = !open;
+  document.body.classList.toggle('navigation-open', open);
+  document.querySelector('.main-shell').inert = open;
+  if (open) {
+    sidebar.setAttribute('role', 'dialog');
+    sidebar.setAttribute('aria-modal', 'true');
+    $('closeNavigation').focus();
+  } else {
+    sidebar.removeAttribute('role');
+    sidebar.removeAttribute('aria-modal');
+    if (phoneLayout.matches && sidebar.contains(document.activeElement)) $('openNavigation').focus();
+  }
+}
+
+function filterSessions(open) {
+  const field = $('taskFilter');
+  field.classList.toggle('hidden', !open);
+  $('filterToggle').setAttribute('aria-expanded', String(open));
+  if (open) field.focus();
+  else {
+    field.value = state.taskFilter = '';
+    renderTasks(state.taskWarnings || []);
+    $('filterToggle').focus();
+  }
+}
+
+function insertTemplate(text) {
+  if (!text || $('quickPrompt').disabled) return;
+  if (state.selected || document.body.dataset.view !== 'tasks') selectTask('');
+  const prompt = $('quickPrompt');
+  prompt.focus();
+  const prefix = prompt.value.trim() ? (prompt.value.endsWith('\n') ? '\n' : '\n\n') : '';
+  const start = prefix ? prompt.value.length : 0;
+  prompt.setSelectionRange(start, prompt.value.length);
+  if (!document.execCommand || !document.execCommand('insertText', false, prefix + text)) {
+    prompt.setRangeText(prefix + text, start, prompt.value.length, 'end');
+  }
+  prompt.dispatchEvent(new Event('input'));
+  prompt.scrollTop = prompt.scrollHeight;
+}
+
+function taskTemplates() {
+  const examples = Array.from(document.querySelectorAll('[data-suggested-prompt]'), (button) => [
+    button.querySelector('.suggestion-title').textContent, button.dataset.suggestedPrompt,
+  ]);
+  return examples.concat([
+    [t('Compare two options'), t('Compare a monthly plan at $12 per month and an annual plan at $108. Calculate the break-even month, show the assumptions and save a comparison table to plans.md.')],
+    [t('Prepare a launch checklist'), t('Draft a checklist for releasing an open-source project. Include documentation, clean installation, smoke testing and rollback. Save it to checklist.md. Do not publish anything.')],
+    [t('Build a small web page'), t('Make a standalone index.html with an accessible focus timer. Include start, pause and reset controls, keyboard support and a mobile layout. Use no external dependencies.')],
+  ]);
+}
+
+// A static set of curves shares a single gradient. No animation loop or
+// external assets are needed on the initial route.
+function drawHomeMark() {
+  const ribbons = $('ribbons');
+  for (let i = 0; i < 24; i++) {
+    const curve = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    const y = i * 2;
+    curve.setAttribute('d', 'M0 ' + (46+y) +
+      ' C153 ' + (170-y*2.2) + ' 200 ' + (-53+y*4) + ' 410 66' +
+      ' S634 ' + (-45+y*4.2) + ' 820 ' + (85-y));
+    curve.setAttribute('opacity', String(0.28 + 0.18 * Math.cos(i / 4)));
+    ribbons.appendChild(curve);
+  }
+}
+
+function installWorkspaceNavigation() {
+  drawHomeMark();
+  const dialog = $('launcher');
+  const field = $('launcherSearch');
+  const results = $('launcherResults');
+  const tabs = dialog.querySelectorAll('[data-scope]');
+  let scope;
+  let active;
+  const highlight = (index) => {
+    const items = results.querySelectorAll('button');
+    if (!items.length) return;
+    active = (index + items.length) % items.length;
+    items.forEach((item, i) => {
+      item.classList.toggle('highlight', i === active);
+      item.setAttribute('aria-selected', String(i === active));
+    });
+    field.setAttribute('aria-activedescendant', items[active].id);
+    items[active].scrollIntoView({block: 'nearest'});
+  };
+  const render = () => {
+    const query = field.value.trim().toLowerCase();
+    results.replaceChildren();
+    field.removeAttribute('aria-activedescendant');
+    let count = 0;
+    const add = (kind, name, detail, action, keywords = '') => {
+      if (scope !== 'all' && scope !== kind) return;
+      if (query && ![name, detail, keywords].join(' ').toLowerCase().includes(query)) return;
+      const button = el('button', 'launcher-item');
+      button.id = 'match-' + count++;
+      button.type = 'button';
+      button.tabIndex = -1;
+      button.setAttribute('role', 'option');
+      const icon = $(kind === 'templates' ? 'openTemplates' : kind === 'sessions' ? 'openSearch' : 'navCompose').querySelector('svg');
+      const copy = el('span', 'match-copy');
+      copy.append(el('strong', '', name), el('span', '', detail));
+      button.append(icon.cloneNode(true), copy, el('span', 'match-type', kind === 'sessions' ? t('Sessions') : kind === 'templates' ? t('Template') : t('Action')));
+      button.onclick = () => { dialog.close(); action(); };
+      results.appendChild(button);
+    };
+    for (const tab of tabs) tab.setAttribute('aria-pressed', String(tab.dataset.scope === scope));
+    add('actions', t('New task'), t('Describe the task'), () => $('navCompose').click());
+    for (const task of [...state.tasks].reverse()) {
+      add('sessions', taskLabel(task), task.artifact_files?.join(' · ') || taskContextLabel(task), () => selectTask(task.task_id),
+        [task.task_id, task.repository, task.model, taskContextValue(task)].join(' '));
+    }
+    for (const [name, text] of taskTemplates()) add('templates', name, text, () => insertTemplate(text));
+    add('actions', t('Models'), t('Model settings'), () => setView('models'));
+    add('actions', t('Scan tasks'), t('Find existing tasks'), scanTasks);
+    if (!$('emptyIntakeButton').disabled) add('actions', t('More task options'), t('New task'), () => $('emptyIntakeButton').click());
+    add('actions', $('themeToggle').title, t('Switch theme'), () => $('themeToggle').click());
+    $('matchCount').textContent = count ? t('{count} results', { count }) : t('No matches. Try a different search.');
+    if (count) highlight(0);
+  };
+  const open = (kind) => {
+    if (!state.token || document.querySelector('[aria-modal=true]:not(.hidden):not(#navigation)')) return;
+    showNavigation(false);
+    scope = kind;
+    field.value = '';
+    if (!dialog.open) dialog.showModal();
+    render();
+    field.focus();
+  };
+  field.addEventListener('input', render);
+  for (const tab of tabs) tab.onclick = () => { scope = tab.dataset.scope; render(); field.focus(); };
+  field.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      results.querySelector('.highlight')?.click();
+    } else if (['ArrowUp', 'ArrowDown'].includes(event.key)) {
+      event.preventDefault();
+      highlight(active + (event.key === 'ArrowUp' ? -1 : 1));
+    }
+  });
+  dialog.onclick = (event) => {
+    const r = dialog.getBoundingClientRect();
+    if (event.target === dialog && (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom)) dialog.close();
+  };
+  $('openNavigation').onclick = () => showNavigation(true);
+  $('closeNavigation').onclick = $('navBackdrop').onclick = () => showNavigation(false);
+  phoneLayout.addEventListener('change', () => showNavigation(false));
+  $('closeLauncher').onclick = () => dialog.close();
+  $('openSearch').onclick = () => open('all');
+  $('openTemplates').onclick = $('browseTemplates').onclick = () => open('templates');
+  $('searchKey').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
+  $('openSearch').setAttribute('aria-label', t('Quick search') + ' ' + $('searchKey').textContent);
+  $('filterToggle').onclick = () => filterSessions($('taskFilter').classList.contains('hidden'));
+  document.addEventListener('keydown', (event) => {
+    if (event.isComposing || !state.token || dialog.open || event.defaultPrevented) return;
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      open('all');
+      return;
+    }
+    if (!document.body.classList.contains('navigation-open')) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      showNavigation(false);
+    }
+    if (event.key === 'Tab') {
+      const items = [...$('navigation').querySelectorAll('a,button,input,[tabindex="0"]')].filter((node) => !node.disabled && node.getClientRects().length);
+      if (document.activeElement === items[event.shiftKey ? 0 : items.length - 1]) {
+        event.preventDefault();
+        items[event.shiftKey ? items.length - 1 : 0].focus();
+      }
+    }
+  });
+}
+
 function installSplitter() {
   const splitter = $('taskSplitter');
-  const grid = $('tasksWorkspace');
+  const grid = document.querySelector('.app-shell');
   if (!splitter || !grid) return;
   const minWidth = 270;
   const maxWidth = 620;
-  const defaultWidth = 360;
+  const defaultWidth = 278;
   const applyWidth = (width, persist) => {
     const bounded = Math.max(minWidth, Math.min(maxWidth, Math.round(width)));
     grid.style.setProperty('--tasks-pane-width', bounded + 'px');
@@ -8048,6 +8259,7 @@ function install() {
     const code = command.querySelector('code');
     if (code) command.appendChild(copyButton(() => code.textContent, t('Copy to clipboard')));
   }
+  installWorkspaceNavigation();
   installRailTooltips();
   updateConnectionStatus();
   $('themeToggle').addEventListener('click', () => {
@@ -8064,9 +8276,8 @@ function install() {
       if (first) first.focus();
     }
     if (event.key === 'Escape') {
-      event.target.value = '';
-      state.taskFilter = '';
-      renderTasks(state.taskWarnings);
+      event.preventDefault();
+      filterSessions(false);
     }
   });
   document.addEventListener('keydown', (event) => {
@@ -8076,11 +8287,11 @@ function install() {
     // legacy single-key operations shortcuts. Otherwise typing "Review" into
     // the composer would lose its first letter to refresh, and a slash would
     // jump to the session filter instead of becoming message text.
+    if (!state.token || $('launcher').open) return;
     const conversationTyping = composerCanCaptureConversationKey();
     if (event.key === '/' && !typing && !conversationTyping) {
       event.preventDefault();
-      setView('tasks');
-      $('taskFilter').focus();
+      $('openSearch').click();
     }
     if ((event.key === 'r' || event.key === 'R') && !typing && !conversationTyping && !event.metaKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault();
@@ -8209,8 +8420,15 @@ function install() {
     if (!state.selected) $('quickPrompt').focus();
   });
   const options = document.querySelector('.home-advanced');
+  const modelField = $('quickIntakeForm').elements.model;
+  modelField.addEventListener('input', updateQuickModel);
+  $('quickModel').onclick = () => {
+    options.open = true;
+    modelField.focus();
+    modelField.select();
+  };
   document.addEventListener('click', (event) => {
-    if (options.open && !options.contains(event.target)) options.open = false;
+    if (options.open && !options.contains(event.target) && !$('quickModel').contains(event.target)) options.open = false;
   });
   options.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
@@ -8298,28 +8516,7 @@ function install() {
     }
   });
   document.querySelectorAll('[data-suggested-prompt]').forEach((button) => {
-    button.addEventListener('click', () => {
-      const prompt = $('quickPrompt');
-      const suggestion = button.dataset.suggestedPrompt || '';
-      if (!suggestion) return;
-      // A template must never silently destroy an in-progress draft (C21):
-      // empty input fills directly, existing text is appended after a blank
-      // line through the undoable editing path so ctrl/cmd-Z restores the
-      // pre-template state exactly.
-      if (!prompt.value.trim()) {
-        prompt.value = suggestion;
-      } else {
-        prompt.focus();
-        prompt.selectionStart = prompt.value.length;
-        prompt.selectionEnd = prompt.value.length;
-        const insertion = (prompt.value.endsWith('\n') ? '\n' : '\n\n') + suggestion;
-        if (!document.execCommand || !document.execCommand('insertText', false, insertion)) {
-          prompt.value += insertion;
-        }
-      }
-      prompt.dispatchEvent(new Event('input'));
-      prompt.focus();
-    });
+    button.addEventListener('click', () => insertTemplate(button.dataset.suggestedPrompt));
   });
   // C38: automation cost is previewed live before creation. The panel reads
   // the same fields the submit will use, so the operator learns — before
