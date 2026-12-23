@@ -7,6 +7,10 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Choose a provider below to add its settings.": "在下面选择服务商，补充连接设置。",
+    "Needs review": "待确认",
+    "Review request": "查看并决定",
+    "Back to chat": "返回对话",
     "Close navigation": "收起导航",
     "Open navigation": "打开导航",
     "Choose task model": "选择本次任务的模型",

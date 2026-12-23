@@ -124,6 +124,7 @@ function setMessage(text, isError = true) {
   el.textContent = text || '';
   el.classList.toggle('success', !!text && !isError);
   el.classList.toggle('error', !!text && isError);
+  if ($('decisionDialog').open) $('decisionError').textContent = isError ? text || '' : '';
   // Mobile feedback is fixed above the fixed composer. Its appearance changes
   // the amount of bottom scroll space the chat must reserve, otherwise the
   // banner itself becomes an unavoidable overlay over end-of-thread approvals.
@@ -175,6 +176,7 @@ function updateConnectFocus(connected) {
   if (!card) return;
   const main = card.closest('main') || document.body;
   if (!connected) {
+    $('decisionDialog').close();
     showNavigation(false);
     if ($('launcher').open) $('launcher').close();
   }
@@ -357,7 +359,17 @@ function taskLabel(task) {
   if (task.issue_number) return '#' + task.issue_number + ' ' + (task.issue_title || '');
   if (task.issue_title) return task.issue_title;
   const openingTitle = task.opening_title || openingTitleFromMessages(task.operator_messages);
-  if (openingTitle) return openingTitle;
+  if (openingTitle) {
+    // Only shorten recognizable examples. The original message and search
+    // index remain intact, even for a localized prompt.
+    for (const card of document.querySelectorAll('[data-suggested-prompt]')) {
+      const prefix = openingTitle.replace(/…$/, '');
+      if (prefix.length >= 32 && card.dataset.suggestedPrompt.startsWith(prefix)) {
+        return card.querySelector('.suggestion-title').textContent;
+      }
+    }
+    return openingTitle;
+  }
   const repository = String(task.repository || '').replace(/[\/]+$/, '');
   const name = repository ? repository.split(/[\/]/).pop() : '';
   return name ? name + ' · ' + task.task_id.replace(/^task-/, '').slice(0, 8) : task.task_id;
@@ -941,7 +953,7 @@ function renderTasks(warnings) {
     // prompt. The list response carries a bounded projection; tasks without
     // recorded deliveries simply contribute nothing.
     const artifactNames = Array.isArray(task.artifact_files) ? task.artifact_files.join(' ') : '';
-    return [task.task_id, taskLabel(task), taskContextValue(task), task.repository, task.model, task.approval_mode, thread.status, artifactNames, task.remote ? 'remote' : 'local']
+    return [task.task_id, taskLabel(task), task.opening_title, taskContextValue(task), task.repository, task.model, task.approval_mode, thread.status, artifactNames, task.remote ? 'remote' : 'local']
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
@@ -1028,9 +1040,10 @@ function renderTasks(warnings) {
     });
 
     const top = el('div', 'task-row-top');
-    top.appendChild(statusBadge(thread && thread.status ? thread.status : (task.thread_id ? 'loading' : 'queued')));
-    top.appendChild(el('div', 'task-row-title', taskLabel(task)));
     const pendingCount = thread && Array.isArray(thread.pending) ? thread.pending.length : 0;
+    top.appendChild(pendingCount ? statusBadge('paused', t('Needs review')) :
+      statusBadge(thread?.status || (task.thread_id ? 'loading' : 'queued')));
+    top.appendChild(el('div', 'task-row-title', taskLabel(task)));
     if (pendingCount) top.appendChild(el('span', 'pending-count', String(pendingCount)));
 
     // C31: the second line carries what actually distinguishes sessions —
@@ -1041,6 +1054,7 @@ function renderTasks(warnings) {
       ? task.artifact_files.slice(0, 3).join(' · ') + (task.artifact_files.length > 3 ? t(' · +{count} more', { count: task.artifact_files.length - 3 }) : '')
       : '';
     const contextLine = el('div', 'task-row-context', artifactBits || taskContextLabel(task));
+    if (!contextLine.textContent) contextLine.hidden = true;
     const meta = el('div', 'task-row-meta');
     // Healthy routing/registration lifecycle is operational noise in a session
     // list: every healthy row would repeat local/remote/assignment-active and
@@ -1132,6 +1146,7 @@ async function selectTask(id) {
   state.selectedDetail = null;
   hideQuoteSelectionButton();
   if (selectionChanged) {
+    $('decisionDialog').close();
     abortTranscriptStream();
     if (phoneLayout.matches) window.scrollTo(0, 0);
   }
@@ -1717,6 +1732,9 @@ function transcriptTimeLabel(value) {
 
 function appendTranscriptRole(card, label, timeValue) {
   const role = el('div', 'transcript-role');
+  if (card.classList.contains('assistant')) {
+    role.appendChild(document.querySelector('.brand-mark .coder-glyph').cloneNode(true));
+  }
   role.appendChild(el('span', 'transcript-role-name', label));
   const time = transcriptTimeLabel(timeValue);
   if (time) {
@@ -2970,7 +2988,9 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
       });
       actions.appendChild(branch);
     }
-    card.appendChild(actions);
+    const reply = card.querySelector('.reply-actions');
+    if (reply) reply.appendChild(actions);
+    else card.appendChild(actions);
   }
   parent.appendChild(card);
   return true;
@@ -4363,6 +4383,7 @@ async function refreshSelectedPublicationStatus(options = {}) {
 function renderDetail() {
   const detail = state.selectedDetail;
   $('detailEmpty').classList.toggle('hidden', !!detail);
+  $('detailPanelArtifacts').classList.toggle('standalone-result', !!detail?.empty_workspace);
   $('detailContent').classList.toggle('hidden', !detail);
   // Toast and mobile scroll spacing both depend on the composer's real height.
   // Toggling the detail panels above can make it visible for the first time,
@@ -4378,6 +4399,8 @@ function renderDetail() {
   }
   const thread = state.statuses.get(detail.task_id) || {};
   $('detailTitle').textContent = taskLabel(detail);
+  $('detailTitle').title = detail.opening_title || taskLabel(detail);
+  if (document.body.dataset.view === 'tasks') $('viewTitle').textContent = taskLabel(detail);
   $('detailSubtitle').textContent = t((thread.status || 'loading')) + t(' · conversation-first workspace');
   renderBranchLineage(detail);
   const dl = $('detailMeta');
@@ -5452,16 +5475,20 @@ async function executeCancelRun(threadID, runID, discardQueued, recallable) {
 
 function renderPending(pending) {
   const box = $('pendingList');
-  const dock = box.closest('.docked-decisions');
-  if (dock) dock.classList.toggle('hidden', pending.length === 0);
+  const dock = $('decisionDock');
+  const dialog = $('decisionDialog');
+  if (!pending.length && dialog.open) dialog.close();
+  dock.classList.toggle('hidden', pending.length === 0);
+  $('reviewPending').classList.toggle('hidden', pending.length === 0);
   const detail = state.selectedDetail || {};
   // Pending decisions are immutable until answered. Periodic transcript
   // refreshes therefore normally redraw byte-for-byte the same controls, and
   // replacing those textareas would steal focus from an operator in the middle
   // of an outcome-unknown audit note. Skip only a fully identical render; any
   // changed key/prompt/effect/thread still rebuilds the decision surface.
-  const heading = dock?.querySelector('.decision-heading h3');
-  if (heading) heading.textContent = pending.length > 1 ? t('Decisions needed ({count})', { count: pending.length }) : t('Needs your decision');
+  const title = pending.length > 1 ? t('Decisions needed ({count})', { count: pending.length }) : t('Needs your decision');
+  $('pendingTitle').textContent = $('dialogDecisionTitle').textContent = $('pendingNotice').textContent = title;
+  updateMobileComposerInset();
   const renderKey = JSON.stringify({
     task: detail.task_id || '',
     thread: detail.thread_id || '',
@@ -5931,6 +5958,9 @@ function appendDeliveredFilesSection(view, files) {
   const fileValidations = (detail.artifacts && detail.artifacts.patch && detail.artifacts.patch.file_validations) || {};
   for (const file of deliverable) {
     const row = el('div', 'delivered-file-row');
+    const extension = file.path.split('.').pop().toLowerCase();
+    const kind = ['csv', 'md', 'txt', 'json', 'py', 'js', 'ts', 'html'].includes(extension) ? extension : '';
+    if (kind) row.appendChild(el('span', 'file-kind kind-' + kind, kind.toUpperCase()));
     const name = el('span', 'delivered-file-name', file.path);
     name.title = file.path;
     row.appendChild(name);
@@ -6563,6 +6593,16 @@ async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = t
     state.openArtifact = openKey;
     state.openArtifactTask = taskID;
     renderArtifact(artifactName, text, truncated, markReviewed);
+    // Standalone reports should open directly on the deliverable. Leave
+    // explicit review flows, refreshes and multi-file patches untouched.
+    if (reviewIntent && openKey === 'patch.diff' && detail.empty_workspace && !detail.remote && !truncated) {
+      const rows = view.querySelectorAll('.delivered-file-row');
+      const path = rows[0]?.querySelector('.delivered-file-name')?.textContent;
+      const size = detail.artifacts?.patch?.file_sizes?.[path];
+      if (rows.length === 1 && size > 0 && size <= 512 * 1024 && /\.(csv|txt|md|markdown)$/i.test(path)) {
+        rows[0].querySelector('.delivered-file-actions button')?.click();
+      }
+    }
     if (!reviewedDigest && reviewedDigestPromise) {
       appendArtifactNotice(view, 'secure browser digest unavailable; artifact can be inspected but cannot be bound for publication');
     }
@@ -7423,6 +7463,16 @@ function renderProviderGrid() {
     });
     grid.appendChild(tile);
   }
+  grid.addEventListener('keydown', (event) => {
+    const delta = {ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1}[event.key];
+    if (!delta || !event.target.closest('.provider-tile')) return;
+    event.preventDefault();
+    const tiles = [...grid.querySelectorAll('.provider-tile')];
+    const current = tiles.indexOf(event.target.closest('.provider-tile'));
+    const next = tiles[(current + delta + tiles.length) % tiles.length];
+    next.focus();
+    next.click();
+  });
 }
 
 function syncProviderGrid() {
@@ -7433,6 +7483,7 @@ function syncProviderGrid() {
     const active = tile.dataset.provider === select.value;
     tile.classList.toggle('active', active);
     tile.setAttribute('aria-checked', active ? 'true' : 'false');
+    tile.tabIndex = active ? 0 : -1;
   }
 }
 
@@ -7502,10 +7553,13 @@ function renderModelProviders(data) {
   const cards = $('modelProviderCards');
   cards.textContent = '';
   const names = Object.keys(data.providers || {});
-  if (!names.length) {
+  const empty = !names.length && !data.default_model;
+  $('savedProviders').hidden = empty;
+  $('modelDefaultForm').classList.toggle('hidden', !!state.serviceInfo?.model_pinned);
+  if (!names.length && !empty) {
     const empty = el('div', 'model-cards-empty');
     empty.appendChild(el('strong', '', t('No provider configured yet')));
-    empty.appendChild(el('span', 'muted small', t('Add one below — coder needs a model before it can think.')));
+    empty.appendChild(el('span', 'muted small', t('Choose a provider below to add its settings.')));
     cards.appendChild(empty);
   }
   for (const name of names) {
@@ -7790,6 +7844,7 @@ async function applyRoute() {
 }
 
 function setView(view, updateHash = true) {
+  if (view !== 'tasks') $('decisionDialog').close();
   showNavigation(false);
   const normalized = VIEW_TITLES[view] ? view : 'tasks';
   hideQuoteSelectionButton();
@@ -7801,7 +7856,7 @@ function setView(view, updateHash = true) {
   });
   document.body.dataset.view = normalized;
   const title = $('viewTitle');
-  if (title) title.textContent = VIEW_TITLES[normalized];
+  if (title) title.textContent = normalized === 'tasks' ? (state.selectedDetail ? taskLabel(state.selectedDetail) : t('New task')) : VIEW_TITLES[normalized];
   if (updateHash) syncRoute();
   if ($('navOpsGroup').querySelector('.active')) {
     $('navOpsGroup').classList.remove('nav-group-collapsed');
@@ -7824,13 +7879,16 @@ function updateMobileComposerInset() {
   const height = composer.getBoundingClientRect().height;
   const feedback = $('message');
   const feedbackHeight = feedback && feedback.textContent ? Math.ceil(feedback.getBoundingClientRect().height + 8) : 0;
-  const inset = Math.max(132, Math.ceil(height + feedbackHeight + 18));
+  const pendingHeight = $('reviewPending').getBoundingClientRect().height;
+  const inset = Math.max(132, Math.ceil(height + feedbackHeight + (pendingHeight ? pendingHeight + 10 : 0) + 18));
+  document.documentElement.style.setProperty('--decision-inset', (pendingHeight ? pendingHeight + 10 : 0) + 'px');
   document.documentElement.style.setProperty('--mobile-composer-height', Math.ceil(height) + 'px');
   document.documentElement.style.setProperty('--mobile-composer-inset', inset + 'px');
 }
 
 function setDetailTab(tab) {
-  if (phoneLayout.matches && !document.querySelector('[data-detail-tab="' + CSS.escape(tab) + '"]')?.classList.contains('active')) window.scrollTo(0, 0);
+  if (tab !== 'chat') $('decisionDialog').close();
+  if (phoneLayout.matches && document.querySelector('.detail-tab.active')?.dataset.detailTab !== tab) window.scrollTo(0, 0);
   const normalized = ['chat', 'runs', 'artifacts', 'delivery', 'operations'].includes(tab) ? tab : 'chat';
   if (normalized !== 'chat') hideQuoteSelectionButton();
   document.querySelectorAll('[data-detail-tab]').forEach((button) => {
@@ -7964,7 +8022,7 @@ function installWorkspaceNavigation() {
     add('actions', t('New task'), t('Describe the task'), () => $('navCompose').click());
     for (const task of [...state.tasks].reverse()) {
       add('sessions', taskLabel(task), task.artifact_files?.join(' · ') || taskContextLabel(task), () => selectTask(task.task_id),
-        [task.task_id, task.repository, task.model, taskContextValue(task)].join(' '));
+        [task.task_id, task.opening_title, task.repository, task.model, taskContextValue(task)].join(' '));
     }
     for (const [name, text] of taskTemplates()) add('templates', name, text, () => insertTemplate(text));
     add('actions', t('Models'), t('Model settings'), () => setView('models'));
@@ -7975,7 +8033,7 @@ function installWorkspaceNavigation() {
     if (count) highlight(0);
   };
   const open = (kind) => {
-    if (!state.token || document.querySelector('[aria-modal=true]:not(.hidden):not(#navigation)')) return;
+    if (!state.token || document.querySelector('dialog[open], [aria-modal=true]:not(.hidden):not(#navigation)')) return;
     showNavigation(false);
     scope = kind;
     field.value = '';
@@ -8005,8 +8063,7 @@ function installWorkspaceNavigation() {
   $('closeLauncher').onclick = () => dialog.close();
   $('openSearch').onclick = () => open('all');
   $('openTemplates').onclick = $('browseTemplates').onclick = () => open('templates');
-  $('searchKey').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
-  $('openSearch').setAttribute('aria-label', t('Quick search') + ' ' + $('searchKey').textContent);
+  $('searchKey').dataset.key = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
   $('filterToggle').onclick = () => filterSessions($('taskFilter').classList.contains('hidden'));
   document.addEventListener('keydown', (event) => {
     if (event.isComposing || !state.token || dialog.open || event.defaultPrevented) return;
@@ -8122,6 +8179,7 @@ function installRailTooltips() {
   document.body.appendChild(tip);
   let owner = null;
   const show = (target) => {
+    if (target.matches('.nav-link, .brand') && target.querySelector('span:last-of-type')?.getClientRects().length) return;
     const label = target.getAttribute('aria-label') || target.dataset.railTitle || target.title || '';
     if (!label) return;
     owner = target;
@@ -8589,6 +8647,20 @@ function install() {
       if (longBody) longBody.open = true;
     }
     updateFeedbackDraftButton(true);
+  });
+  // Move the live form instead of cloning it. The same decision, draft and
+  // disabled state are used before, during and after the enlarged preview.
+  const review = $('decisionDialog');
+  $('expandDecision').onclick = $('reviewPending').onclick = () => {
+    if (review.open || $('reviewPending').classList.contains('hidden')) return;
+    $('decisionError').textContent = '';
+    review.appendChild($('pendingList'));
+    review.showModal();
+    review.scrollTop = 0;
+  };
+  $('closeDecision').onclick = () => review.close();
+  review.addEventListener('close', () => {
+    if (!review.open) $('decisionDock').appendChild($('pendingList'));
   });
   $('openDeliveryButton').addEventListener('click', () => {
     const target = $('openDeliveryButton').dataset.targetTab || 'delivery';

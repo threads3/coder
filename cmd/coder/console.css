@@ -209,6 +209,7 @@ h3 { color: var(--text-strong); font-size: 12px; font-weight: 620; margin: 16px 
   margin-bottom: 4px;
 }
 #navCompose:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+#searchKey::before { content: attr(data-key); }
 #searchKey { font: 12px var(--font); margin-left: auto; color: var(--muted); }
 .sidebar-tools { margin-top: auto; padding-top: 12px; }
 .nav-group-toggle svg { width: 16px; height: 16px; margin: 0 1px; transition: transform .16s; }
@@ -412,8 +413,8 @@ body.dragging-splitter { user-select: none; cursor: col-resize; }
 .detail-header {
   grid-column: 1;
   grid-row: 1;
-  min-height: 43px;
-  padding: 0 14px;
+  min-height: 58px;
+  padding: 0 22px;
   border-bottom: 1px solid color-mix(in srgb, var(--border) 62%, transparent);
 }
 .detail-header > div {
@@ -423,7 +424,7 @@ body.dragging-splitter { user-select: none; cursor: col-resize; }
 .detail-header h2 {
   max-width: 100%;
   overflow: hidden;
-  font-size: 13.5px;
+  font-size: 15px;
   font-weight: 620;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -990,16 +991,16 @@ td button { margin: 0 3px 3px 0; }
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-rows: 43px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
   overflow: hidden;
 }
 .detail-tabs {
   grid-column: 2;
   grid-row: 1;
   display: flex;
-  align-items: end;
-  align-self: end;
-  gap: 3px;
+  align-items: center;
+  align-self: stretch;
+  gap: 4px;
   max-width: 100%;
   padding: 0 10px 0 8px;
   overflow-x: auto;
@@ -1012,21 +1013,18 @@ td button { margin: 0 3px 3px 0; }
    a one-entry tab list. Keep it authoritative even though the list is flex. */
 .detail-tabs[hidden], .detail-tab[hidden] { display: none !important; }
 .detail-tab {
-  height: 30px;
-  padding: 0 10px;
+  height: 34px;
+  padding: 0 14px;
   border: 0;
-  border-radius: 999px 999px 0 0;
+  border-radius: 9px;
   background: transparent;
-  color: var(--faint);
-  font-size: 12px;
-  font-weight: 600;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 540;
+  white-space: nowrap;
 }
-.detail-tab:hover { background: color-mix(in srgb, var(--panel-muted) 70%, transparent); color: var(--text-strong); }
-.detail-tab.active {
-  color: var(--text-strong);
-  background: transparent;
-  box-shadow: inset 0 -2px 0 var(--accent);
-}
+.detail-tab:hover { background: var(--panel-muted); color: var(--text-strong); }
+.detail-tab.active { color: var(--accent); background: var(--accent-soft); font-weight: 650; }
 .task-context-actions {
   display: flex;
   justify-content: flex-end;
@@ -1076,7 +1074,7 @@ td button { margin: 0 3px 3px 0; }
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 22px 22px 34px;
+  padding: 26px 22px 34px;
 }
 /* Jump-to-latest floats over the transcript tail while the operator is
    reading history; it never covers content permanently because it only
@@ -1114,37 +1112,49 @@ td button { margin: 0 3px 3px 0; }
 .conversation-heading {
   display: none;
 }
-.conversation-decisions {
-  display: grid;
-  gap: 3px;
-  margin-bottom: 10px;
-}
-.conversation-decisions {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
 .docked-decisions {
-  flex: 0 0 auto;
-  max-height: 42%;
+  width: min(820px, 100%);
+  margin-inline: auto;
+  max-height: min(52%, 470px);
   overflow: auto;
-  margin: 0;
-  padding: 10px max(12px, calc((100% - 840px) / 2)) 12px;
-  border-top: 1px solid color-mix(in srgb, var(--warning) 22%, var(--border));
-  /* The decision dock is the one place the product asks for attention rather
-     than offering evidence: a warm cast over the whole surface reads as a
-     single attention zone instead of one more floating card. */
-  background: linear-gradient(
-    to bottom,
-    color-mix(in srgb, var(--warning) 6%, var(--panel-strong)),
-    color-mix(in srgb, var(--warning) 3%, var(--panel-strong))
-  );
-  box-shadow: 0 -8px 28px color-mix(in srgb, var(--warning) 5%, transparent);
+  flex: none;
+  padding: 5px 16px;
+  overscroll-behavior: contain;
 }
+#reviewPending { display: none; }
+#decisionDialog {
+  width: min(800px, 94vw);
+  max-width: none;
+  max-height: 90dvh;
+  border: 1px solid var(--border-strong);
+  border-radius: 20px;
+  padding: 0 18px 14px;
+  background: var(--bg-soft);
+  color: var(--text);
+  box-shadow: var(--shadow-3);
+  overscroll-behavior: contain;
+}
+#decisionDialog::backdrop { background: #0c112652; backdrop-filter: blur(4px); }
+body:has(dialog[open]) { overflow: hidden; }
+.review-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--bg-soft);
+  padding-block: 14px;
+}
+.review-header h3 { margin: 0; font-size: 16px; }
+#decisionError:not(:empty) { color: var(--danger); padding: 12px; overflow-wrap: anywhere; }
+#decisionDialog .approval-preview pre { max-height: none; }
+#decisionDock .approval-preview pre { max-height: clamp(75px, 12vh, 138px); }
 .docked-decisions:has(#pendingList:empty) { display: none; }
 .decision-heading {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 8px;
@@ -1174,7 +1184,9 @@ td button { margin: 0 3px 3px 0; }
   0%, 100% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 20%, transparent); }
   50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--warning) 10%, transparent); }
 }
-.decision-heading p { max-width: 70%; text-align: right; }
+.decision-heading p { flex: 1; font-size: 12px; }
+.decision-heading { flex-wrap: wrap; }
+#expandDecision { height: 30px; font-size: 12px; }
 .chat-delivery-nudge, .chat-run-status {
   flex: 0 0 auto;
   display: flex;
@@ -1187,8 +1199,9 @@ td button { margin: 0 3px 3px 0; }
   border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border));
   border-radius: 14px;
   background: color-mix(in srgb, var(--panel-strong) 92%, transparent);
-  box-shadow: var(--shadow-2);
+  box-shadow: var(--shadow-1);
 }
+.delivery-icon { width: 35px; height: 35px; padding: 7px; color: var(--accent); background: var(--accent-soft); border-radius: 10px; stroke: currentColor; fill: none; stroke-width: 1.65; stroke-linejoin: round; }
 .chat-run-status {
   /* Runtime state is part of the conversation, not another dashboard card. Keep
      it slim and quiet while still placing the durable Stop control next to the
@@ -1214,12 +1227,13 @@ td button { margin: 0 3px 3px 0; }
   display: grid;
   gap: 5px;
   width: min(780px, calc(100% - 28px));
-  margin: 9px auto 14px;
+  margin: 11px auto 20px;
   padding: 11px 12px 10px;
   border: 1px solid var(--border);
   border-radius: 20px;
   background: color-mix(in srgb, var(--panel-strong) 94%, transparent);
-  box-shadow: var(--shadow-float), inset 0 1px 0 color-mix(in srgb, var(--text-strong) 3%, transparent);
+  border-color: var(--border-strong);
+  box-shadow: 0 3px 18px #121b3912;
 }
 .chat-composer:focus-within {
   border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
@@ -1827,7 +1841,7 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
    left half the panel empty while the diff was clipped. */
 .output.artifact-view { max-height: none; }
 
-.transcript-list { display: grid; gap: 17px; }
+.transcript-list { display: grid; gap: 22px; }
 .transcript-entry {
   display: grid;
   gap: 3px;
@@ -1954,7 +1968,7 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
      separate "what I asked" from "what the agent did" when scanning a long
      transcript; saturation stays low enough that the bubble remains a
      background element rather than a banner. */
-  background: color-mix(in srgb, var(--accent) 7%, var(--panel-muted));
+  background: color-mix(in srgb, var(--accent) 7%, var(--panel));
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text-strong) 2%, transparent);
 }
 .transcript-message.user.queued .transcript-user-bubble {
@@ -1976,10 +1990,12 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   justify-self: start;
   width: 100%;
 }
+.transcript-role .coder-glyph { width: 20px; height: 20px; }
+.transcript-message.user .transcript-role { justify-content: flex-end; }
 .transcript-role {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
+  align-items: center;
+  justify-content: flex-start;
   gap: 9px;
   width: 100%;
   color: var(--faint);
@@ -1999,6 +2015,7 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   color: var(--faint);
   font-weight: 560;
   letter-spacing: .02em;
+  font-size: 11px;
   text-transform: none;
 }
 .transcript-lifecycle {
@@ -2561,9 +2578,27 @@ button.copy-button.copied { color: var(--success); border-color: color-mix(in sr
   overflow-wrap: anywhere;
 }
 .approval-preview { display: grid; gap: 6px; min-width: 0; }
-.approval-node > .approval-actions { gap: 8px; margin-top: 2px; }
+.approval-node { grid-template-columns: minmax(0,1fr); }
+.approval-node > .approval-actions {
+  gap: 8px;
+  padding-block: 9px;
+  background: var(--panel-strong);
+}
+.pending > .approval-node:not(:has(.approval-more[open])) > .approval-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  box-shadow: 0 -6px 10px var(--panel-strong);
+}
+.approval-node .approval-actions button { height: auto; min-height: 34px; border-radius: 10px; white-space: normal; }
+.approval-node .approval-actions .approval-approve { background: var(--accent); color: var(--bg); }
+.approval-node .approval-actions .approval-grant { order: 1; font-size: 12px; font-weight: 500; }
+.approval-node .approval-more summary, .approval-node .approval-raw summary { font-size: 12px; }
+.approval-node .approval-scope-line { font-size: 12px; }
+#pendingList .approval-preview pre { font-size: 12px; }
+
 .approval-node > .approval-actions button {
-  height: 34px;
+  height: auto;
   padding-inline: 20px;
   font-size: 12.5px;
   font-weight: 680;
@@ -3012,6 +3047,37 @@ body.browser-unverified .header-actions {
   .topbar-title h1 { font-size: 15px; color: var(--text-strong); }
   .topbar[inert] { visibility: hidden; }
   .detail-header { display: none; }
+  .detail-tabs { grid-column: 1 / -1; justify-content: center; padding: 6px; }
+  .detail-tab { height: 36px; padding-inline: clamp(6px, 3vw, 14px); }
+  .topbar-title h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .topbar > button { flex: none; }
+  .docked-decisions { display: none; }
+  #reviewPending {
+    position: fixed;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    height: auto;
+    min-height: 50px;
+    padding: 10px 14px;
+    border-radius: 15px;
+    background: var(--panel-strong);
+    color: var(--text-strong);
+    bottom: calc(var(--mobile-composer-height, 132px) + max(20px, env(safe-area-inset-bottom) + 10px));
+    inset-inline: 10px;
+    border-color: color-mix(in srgb, var(--warning) 58%, var(--border));
+    box-shadow: var(--shadow-2);
+    z-index: 25;
+  }
+  #reviewPending > span { color: var(--warning); }
+  #reviewPending strong::after { content: " ›"; }
+  #decisionDialog { padding-inline: 10px; }
+  #decisionDialog .approval-node .approval-actions button { min-height: 42px; }
+  #decisionDialog .approval-more summary, #decisionDialog .approval-raw summary { padding-block: 9px; }
+  .chat-scroll-wrap { flex: auto; }
+  .transcript-message.user { max-width: 96%; }
+  .chat-composer textarea { font-size: 16px; }
   .chat-panel { scroll-margin-top: 54px; }
   .detail-card, .detail-content, .detail-panel, .chat-panel, .scroll-panel { overflow: visible; }
   .detail-card, .detail-content, .detail-panel { min-height: 0; }
@@ -3021,6 +3087,7 @@ body.browser-unverified .header-actions {
     flex: 0 0 auto;
     overflow: visible;
     min-height: 180px;
+    padding: 14px 16px;
   }
 
   /* Keep the primary chat action available while the transcript uses normal
@@ -3030,7 +3097,7 @@ body.browser-unverified .header-actions {
      console.js publishes the measured height as --mobile-composer-inset so a
      multiline draft cannot cover docked approval buttons at the end of the
      page. */
-  .chat-panel { padding-bottom: var(--mobile-composer-inset, 132px); }
+  .chat-panel { padding-bottom: calc(var(--mobile-composer-inset, 132px) + env(safe-area-inset-bottom)); }
   /* Mobile uses ordinary document scrolling, so the desktop inline banner can
      be above the viewport exactly when send feedback matters. Keep feedback
      visible as a small fixed banner just above the fixed composer; the composer
@@ -3040,7 +3107,7 @@ body.browser-unverified .header-actions {
     left: 12px;
     right: 12px;
     top: auto;
-    bottom: calc(var(--mobile-composer-height, 132px) + 22px);
+    bottom: calc(var(--mobile-composer-height, 132px) + var(--decision-inset, 0px) + 22px);
     z-index: 100;
     width: auto;
     max-width: none;

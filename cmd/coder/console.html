@@ -22,7 +22,7 @@
       </div>
       <nav class="nav-list">
         <a href="#tasks" class="nav-link" id="navCompose" aria-label="New task" title="New task"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg><span>New task</span></a>
-        <button type="button" id="openSearch" class="nav-link" aria-keyshortcuts="Control+k Meta+k" title="Quick search" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 20.5 16 16M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0"/></svg><span>Quick search</span><kbd id="searchKey" aria-hidden="true"></kbd></button>
+        <button type="button" id="openSearch" class="nav-link" aria-label="Quick search" aria-keyshortcuts="Control+k Meta+k" title="Quick search" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 20.5 16 16M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0"/></svg><span>Quick search</span> <kbd id="searchKey" aria-hidden="true"></kbd></button>
         <button type="button" id="openTemplates" class="nav-link" aria-label="Task templates" title="Task templates" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 3.5H10V10H3.5zM14 3.5h6.5V10H14zM3.5 14H10v6.5H3.5zM14 14h6.5v6.5H14z"/></svg><span>Task templates</span></button>
       </nav>
       <section class="pane tasks-card" aria-labelledby="tasksTitle">
@@ -254,13 +254,24 @@
                     </div>
                     <button id="scrollToBottomButton" class="scroll-to-bottom hidden" type="button" aria-label="Scroll to the latest message" title="Scroll to the latest message"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M4.5 9 8 12.5 11.5 9"/></svg></button>
                   </div>
-                  <div class="conversation-decisions docked-decisions">
+                  <button id="reviewPending" type="button" class="hidden" aria-haspopup="dialog">
+                    <span id="pendingNotice"></span><strong>Review request</strong>
+                  </button>
+                  <div class="conversation-decisions docked-decisions" id="decisionDock">
                     <div class="decision-heading">
-                      <h3>Needs your decision</h3>
+                      <h3 id="pendingTitle">Needs your decision</h3>
                       <p class="muted small">coder paused and is waiting for you. Nothing runs until you choose.</p>
+                      <button id="expandDecision" class="secondary" type="button" aria-haspopup="dialog">Expand</button>
                     </div>
                     <div id="pendingList"></div>
                   </div>
+                  <dialog id="decisionDialog" aria-labelledby="dialogDecisionTitle">
+                    <div class="review-header">
+                      <h3 id="dialogDecisionTitle">Needs your decision</h3>
+                      <button type="button" class="secondary" id="closeDecision">Back to chat</button>
+                    </div>
+                    <div id="decisionError" role="alert"></div>
+                  </dialog>
                   <div id="chatRunStatus" class="chat-run-status hidden" aria-live="polite">
                     <span id="chatRunStatusBadge" class="status-pill running">running</span>
                     <div class="chat-run-copy">
@@ -277,6 +288,7 @@
                     <button id="prepareRecovery" type="button" class="secondary">Prepare a follow-up</button>
                   </div>
                   <div id="chatDeliveryNudge" class="chat-delivery-nudge hidden">
+                    <svg class="delivery-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6Zm0 0v6h6M8.5 14.5l2.5 2.4 5-5.4"/></svg>
                     <div class="chat-delivery-copy">
                       <strong id="chatDeliveryTitle">Patch ready for review</strong>
                       <span id="chatDeliveryCopy" class="muted small">Review the exact files and evidence before publishing.</span>
@@ -575,7 +587,7 @@
             </header>
             <div id="modelConfigError" class="evidence-warning hidden" role="alert"></div>
 
-            <section class="models-section" aria-label="Configured providers">
+            <section class="models-section" id="savedProviders" aria-label="Configured providers">
               <div class="models-section-head">
                 <h3>Configured providers</h3>
                 <p class="muted small">Environment variables win over file values; an env badge means edits here are overridden.</p>
