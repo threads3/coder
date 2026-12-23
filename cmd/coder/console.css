@@ -3157,7 +3157,17 @@ body.browser-unverified .header-actions {
 .delivered-file-actions { flex-wrap: wrap; }
 .delivered-file-actions button { font-size: 13px; min-height: 34px; }
 .delivered-file-actions button.download-file { background: var(--text-strong); color: var(--bg); }
-.delivered-file-preview .markdown-table :is(td, th) { font-size: 13px; padding: 9px 12px; }
+.delivered-file-preview .markdown-table { table-layout: auto; }
+.delivered-file-preview .markdown-table :is(td, th) {
+  font-size: 13px;
+  padding: 9px 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 4.25em;
+}
+@media (max-width: 600px) {
+  .delivered-file-preview .markdown-table :is(td, th) { padding: 8px 5px; font-size: 12px; }
+}
 @media (max-width: 760px) {
   .artifact-switch .artifact-switch-file { display: none; }
   .artifact-switcher .artifact-switch { padding: 6px 9px; }
@@ -3497,6 +3507,3 @@ body.sidebar-collapsed .sidebar-collapse-toggle svg { transform: rotate(180deg);
   .recovery-panel { flex-wrap: wrap; }
   .recovery-panel .chat-delivery-copy { min-width: min(180px,100%); }
 }
-
-.file-preview-table .markdown-table { table-layout: auto; }
-.file-preview-table .markdown-table th { white-space: normal; overflow-wrap: anywhere; }
