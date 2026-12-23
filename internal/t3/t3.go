@@ -373,7 +373,7 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 	// with no diff and then retrying with a model-invented schema. Keep this as
 	// ordinary middleware so CLI, service workers and recovered durable runs all
 	// enforce the same boundary.
-	middleware = append(middleware, semanticReviewDelegationMiddleware())
+	middleware = append(middleware, semanticReviewDelegationMiddleware(), approvalContext())
 	if budget, enabled := cfg.Budget.framework(); enabled {
 		middleware = append(middleware, deep.Budget(budget))
 	}

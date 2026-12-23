@@ -2555,6 +2555,16 @@ async function main() {
         approvalGrantKey('write_file', { path: 'report.csv', content: 'sample' }, 'local')];
     })()`);
     assert.deepEqual(grantScope, [true, true, true, '', '', ''], 'grants are bound to an exact simple command and thread');
+    const executedPath = await cdp.evaluate(`(() => {
+      const use = {tool_name: 'write_file', tool_call_id: 'edited-example', input: {path: 'requested.md', content: 'sample'}};
+      const result = {input: {path: 'approved.md', content: 'sample'}, content: [{type: 'text', text: 'ok'}]};
+      const card = document.createElement('div');
+      transcriptToolPairs.resultByUse.set(use, result);
+      appendToolUseBlock(card, use);
+      transcriptToolPairs.resultByUse.delete(use);
+      return [card.querySelector('.transcript-tool-preview').textContent, card.textContent.includes('requested.md')];
+    })()`);
+    assert.deepEqual(executedPath, ['approved.md', true], 'edited tool steps lead with the approved path and preserve the original');
     const pathEdit = await cdp.evaluate(`(() => {
       const pending = [{ key: 'path-only', prompt: { tool: 'write_file', args: { path: 'a.md', content: '你好' },
         allowed: ['approve', 'edit', 'reject'] } }];

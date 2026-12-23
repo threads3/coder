@@ -7,6 +7,8 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Edited before running": "已按修改执行",
+    "Original request (replaced)": "原请求（已替换）",
     "Send without the missing attachments?": "仍要在缺少这些附件的情况下发送吗？",
     "Enter the model name": "填写模型名称",
     "You can keep typing. Stop takes effect at the next safe point.": "可继续输入，点停止后会在下一处安全位置停下。",

@@ -2247,6 +2247,10 @@ function toolOutcomeState(result) {
   return { status: 'done', exitMatch };
 }
 
+function executedToolInput(block, result) {
+  return result && !result.source && result.input && typeof result.input === 'object' ? result.input : block.input;
+}
+
 function appendToolUseBlock(card, block) {
   const name = block.tool_name || '';
   const result = transcriptToolPairs.resultByUse.get(block);
@@ -2280,9 +2284,11 @@ function appendToolUseBlock(card, block) {
   summary.appendChild(indicator);
   summary.appendChild(el('span', 'transcript-tool-kind kind-' + toolCategoryKey(name), toolCategory(name)));
   summary.appendChild(el('span', 'transcript-tool-name', name || t('(unnamed)')));
-  const preview = toolInputPreview(block.input);
+  const input = executedToolInput(block, result);
+  const preview = toolInputPreview(input);
   summary.appendChild(el('span', 'transcript-tool-preview', preview));
-  const meta = toolStepMeta(name, block.input, resultText, isError);
+  const meta = toolStepMeta(name, input, resultText, isError);
+  if (input !== block.input) meta.push(['meta-warn', t('Edited before running')]);
   if (awaiting) meta.push(['meta-warn', t('waiting for your approval')]);
   if (meta.length) {
     const metaBox = el('span', 'transcript-step-meta');
@@ -2291,7 +2297,15 @@ function appendToolUseBlock(card, block) {
   }
   details.appendChild(summary);
   const body = el('div', 'transcript-step-body');
-  appendToolStepInput(body, name, block.input);
+  appendToolStepInput(body, name, input);
+  if (input !== block.input) {
+    const requested = el('details', 'muted small');
+    requested.appendChild(el('summary', '', t('Original request (replaced)')));
+    const originalTarget = block.input?.path || block.input?.file_path;
+    if (originalTarget) requested.appendChild(el('code', '', originalTarget));
+    appendToolStepInput(requested, name, block.input);
+    body.appendChild(requested);
+  }
   if (result) {
     const outputLabel = status === 'skipped' ? t('operator-supplied note (the tool did not run)')
       : status === 'rejected' ? t('rejection record (the tool did not run)')
@@ -3164,7 +3178,7 @@ function summarizeActivityGroup(items, transcriptToolNames) {
         const outcome = toolOutcomeState(result);
         const call = {
           name: block.tool_name || '',
-          preview: toolInputPreview(block.input),
+          preview: toolInputPreview(executedToolInput(block, result)),
           error: outcome.status === 'error',
           notRun: outcome.status === 'skipped' || outcome.status === 'rejected' || outcome.status === 'denied',
           hasUse: true,
@@ -5841,6 +5855,10 @@ async function previewWorkspaceFile(taskID, relPath, container, turn) {
     }
     const blob = new Blob([bytes]);
     const text = new TextDecoder().decode(bytes);
+    if (/\.(md|markdown)$/i.test(relPath) && text.length <= 20000) {
+      appendTranscriptMarkdown(container, text);
+      return blob;
+    }
     const isCSV = /\.csv$/i.test(relPath);
     if (isCSV) {
       const rows = parseCSVPreview(text, 200);
