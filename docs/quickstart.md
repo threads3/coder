@@ -1,0 +1,33 @@
+# Your first task in Coder
+
+Coder is an open-source agent built on [threads3](https://github.com/threads3/threads3). Use the same conversation to work with files, change code and inspect checks. Tasks run on your machine. A remote model provider may receive prompts, tool results and file contents.
+
+## Start the web console
+
+Install Go 1.26 and Git. Linux shell tools require bubblewrap. On macOS they use Seatbelt.
+
+```sh
+git clone https://github.com/threads3/coder.git
+cd coder
+go run ./cmd/coder serve
+```
+
+1. Keep the process running and open the [local console](http://127.0.0.1:7788/coder/console/). In a second terminal, run the command on the connection screen. Paste its output into the local token field. Keep the token out of prompts, screenshots and issues.
+2. Choose **Set up a model** if prompted. Pick a provider, supply a model name and the credentials it requires, then save and return to Tasks. **Test connection** sends a real request to your selected provider and may incur a charge. You can also use the service environment for credentials.
+3. Select **Make a weekly report** and review the example. Leave Project blank to use a fresh workspace. Click **Start task**. Read each approval request before accepting it.
+4. Open Results when files appear. Check that the report contains 270 tickets, 220 resolved and an overall rate of 81.5%. Ask Coder to change Wednesday's incoming volume to 130 and recalculate. The expected rate is now 78.6%. Inspect the updated file and check evidence before relying on either figure.
+
+For a local task, you can also attach up to eight nonempty files of up to 2 MiB each. Use disposable samples first. A preview during a running or interrupted task can be incomplete.
+
+## Work with an existing project
+
+Use **Project** and enter the absolute path to a local Git repository with a commit. The default task starts in a separate Git worktree. Uncommitted changes from your original checkout are excluded. You can also run the CLI from a checked-out project after configuring your provider.
+
+```sh
+go install ./cmd/coder
+coder -p "Read the README and identify missing installation steps" --approve-mode plan --output jsonl
+```
+
+The task-specific model overrides the service's explicit `--model` flag, followed by the saved default and environment-based selection. Saving a default affects future tasks. Existing sessions keep their recorded model.
+
+See [CONTRIBUTING.md](../CONTRIBUTING.md) for local testing and the [full guide in Chinese](../README.md) for desktop, workers and GitHub issue intake.
