@@ -1295,7 +1295,9 @@ async function main() {
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
       document.querySelector('#revisionForm').requestSubmit();
     })()`);
-    await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.transcript-message')].some((node) => node.textContent.includes('Edited before admission.'))`), 'edited queued message rendering');
+    // The transcript can show the new text before the submit handler releases
+    // the duplicate-send guard. Exercise the next draft only after both happen.
+    await waitFor(async () => await cdp.evaluate(`!state.queueingRevision && [...document.querySelectorAll('.transcript-message')].some((node) => node.textContent.includes('Edited before admission.'))`), 'queued edit completion and rendering');
     const afterQueuedEdit = await cdp.evaluate(`(() => {
       const textarea = document.querySelector('#revisionPrompt');
       const result = {
