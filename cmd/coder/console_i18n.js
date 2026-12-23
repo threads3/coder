@@ -7,6 +7,11 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Tests passed": "测试通过",
+    "No tests recorded": "暂无测试记录",
+    "Review the output before using it.": "使用前请核对文件内容。",
+    "Preview or download the current workspace copy.": "可以预览或下载工作区中的当前版本。",
+    "View line-by-line changes": "查看逐行改动",
     "Choose a model before starting your first local task. Your draft stays here.": "先设置模型，再开始本地任务。已填写的内容会保留。",
     "Set up a model": "设置模型",
     "Model settings": "模型设置",

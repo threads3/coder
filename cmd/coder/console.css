@@ -2594,8 +2594,8 @@ button.copy-button.copied { color: var(--success); border-color: color-mix(in sr
   background: linear-gradient(180deg, var(--panel) 0%, var(--bg-soft) 100%);
 }
 .artifact-summary-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.artifact-summary-head strong { color: var(--text-strong); font-family: var(--mono); font-size: 11px; }
-.artifact-summary-copy { color: var(--text); font-size: 11px; }
+.artifact-summary-head strong { color: var(--text-strong); font-size: 13px; }
+.artifact-summary-copy { color: var(--text); font-size: 13px; }
 .artifact-state.success, .evidence-status.success { color: var(--success); border-color: color-mix(in srgb, var(--success) 36%, var(--border)); }
 .artifact-state.warning, .evidence-status.warning { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 36%, var(--border)); }
 .artifact-state.danger, .evidence-status.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 36%, var(--border)); }
@@ -3139,7 +3139,30 @@ body.browser-unverified .header-actions {
 .delivered-file-size { font-size: 11px; color: var(--muted); white-space: nowrap; }
 
 .artifact-switcher { gap: 6px; }
-.artifact-switch { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 5px 10px; }
+.artifact-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  min-height: 36px;
+  height: auto;
+  flex-wrap: wrap;
+  border-radius: 10px;
+}
+.document-changes summary { cursor: pointer; padding: 8px 0; color: var(--muted); font: 13px var(--font); }
+.document-changes summary:hover { color: var(--text-strong); }
+.delivered-files { font: 14px/1.6 var(--font); white-space: normal; }
+.delivered-files-head strong { color: var(--text-strong); }
+.delivered-files .muted { font-size: 12px; }
+.delivered-file-actions { flex-wrap: wrap; }
+.delivered-file-actions button { font-size: 13px; min-height: 34px; }
+.delivered-file-actions button.download-file { background: var(--text-strong); color: var(--bg); }
+.delivered-file-preview .markdown-table :is(td, th) { font-size: 13px; padding: 9px 12px; }
+@media (max-width: 760px) {
+  .artifact-switch .artifact-switch-file { display: none; }
+  .artifact-switcher .artifact-switch { padding: 6px 9px; }
+  .delivered-file-actions { margin-left: 0; }
+}
 .artifact-switch-label { font-weight: 600; font-size: 12px; }
 .artifact-switch-file { font-size: 10.5px; color: var(--muted); font-family: var(--font-mono, monospace); }
 .artifact-switch.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); box-shadow: inset 0 0 0 1px var(--accent); }
@@ -3156,23 +3179,14 @@ body.browser-unverified .header-actions {
   white-space: nowrap;
 }
 .delivered-file-validation.valid {
-  color: var(--ok, #3fb950);
-  border: 1px solid color-mix(in srgb, var(--ok, #3fb950) 45%, transparent);
-  background: color-mix(in srgb, var(--ok, #3fb950) 10%, transparent);
+  color: var(--success);
+  border: 1px solid color-mix(in srgb, var(--success) 45%, transparent);
+  background: color-mix(in srgb, var(--success) 10%, transparent);
 }
 .delivered-file-validation.invalid {
   color: var(--danger, #f85149);
   border: 1px solid color-mix(in srgb, var(--danger, #f85149) 45%, transparent);
   background: color-mix(in srgb, var(--danger, #f85149) 10%, transparent);
-}
-.delivered-file-validation-detail {
-  font-size: 11px;
-  color: var(--muted);
-  margin-left: 6px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 260px;
 }
 
 /* C36 executor rows lead with the friendly machine alias; the raw heartbeat

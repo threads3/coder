@@ -5428,16 +5428,22 @@ function renderArtifactSummary(artifacts) {
   }
   if (evidence.available) {
     const falseClaims = evidence.false_claims || 0;
-    const copy = !evidence.attempted_commands && !evidence.pending_commands
-      ? t('No test commands were run')
+    const noTests = !evidence.attempted_commands && !evidence.pending_commands;
+    const allPassed = !noTests && !evidence.pending_commands && evidence.successful_commands === evidence.attempted_commands;
+    const status = falseClaims ? {tone: 'danger', label: t('false claim')}
+      : noTests ? {tone: 'neutral', label: t('No tests recorded')}
+      : allPassed ? {tone: 'success', label: t('Tests passed')}
+      : {tone: 'warning', label: t('incomplete')};
+    const copy = noTests
+      ? t('Review the output before using it.')
       : t('{passed} passed / {attempted} attempted / {pending} pending', { passed: evidence.successful_commands, attempted: evidence.attempted_commands, pending: evidence.pending_commands });
     appendArtifactSummaryCard(
       box,
       'evidence',
       t('Verification'),
-      { tone: falseClaims ? 'danger' : evidence.successful_commands ? 'success' : 'warning', label: falseClaims ? t('false claim') : evidence.successful_commands ? t('verified') : t('incomplete') },
+      status,
       copy,
-      t('false claims {count}', { count: falseClaims })
+      falseClaims ? t('false claims {count}', { count: falseClaims }) : ''
     );
   } else {
     appendArtifactSummaryCard(box, 'evidence', t('Verification'), { tone: 'neutral', label: t('unavailable') }, t('Test evidence has not been generated yet.'), '');
@@ -5787,7 +5793,7 @@ function appendDeliveredFilesSection(view, files) {
   const section = el('section', 'delivered-files');
   const head = el('div', 'delivered-files-head');
   head.appendChild(el('strong', '', t('Delivered files ({count})', { count: deliverable.length })));
-  head.appendChild(el('span', 'muted small', t('real files in the task workspace — no need to reconstruct them from the diff')));
+  if (!detail.remote) head.appendChild(el('span', 'muted small', t('Preview or download the current workspace copy.')));
   section.appendChild(head);
   if (detail.remote) {
     section.appendChild(el('div', 'muted small', t('This task ran on a remote execution domain; workspace files are not available from this service.')));
@@ -5810,9 +5816,6 @@ function appendDeliveredFilesSection(view, files) {
         validation.valid ? t('{type} valid', { type: validation.type }) : t('{type} invalid', { type: validation.type }));
       badge.title = validation.detail || '';
       row.appendChild(badge);
-      if (validation.valid && validation.detail) {
-        row.appendChild(el('span', 'delivered-file-validation-detail', validation.detail));
-      }
     }
     if (typeof fileSizes[file.path] === 'number') {
       const size = el('span', 'delivered-file-size', t('file size {bytes} bytes', { bytes: fileSizes[file.path] }));
@@ -5837,7 +5840,7 @@ function appendDeliveredFilesSection(view, files) {
         if (!previewContainer.childNodes.length) previewWorkspaceFile(taskID, file.path, previewContainer, null);
       });
       actions.appendChild(previewButton);
-      const download = el('button', 'secondary small-button', t('Download'));
+      const download = el('button', 'secondary small-button download-file', t('Download'));
       download.type = 'button';
       download.addEventListener('click', () => downloadWorkspaceFile(taskID, file.path, download));
       actions.appendChild(download);
@@ -5947,7 +5950,19 @@ function renderPatchArtifact(view, text) {
   });
   workspace.appendChild(nav);
   workspace.appendChild(panes);
-  view.appendChild(workspace);
+  // Keep code changes, deletions and any publishable patch open for review.
+  // For standalone new documents, foreground the files and retain the full
+  // diff as an expandable, keyboard-accessible audit trail.
+  const task = state.selectedDetail;
+  const documentsOnly = task && !task.issue_url && !task.remote && !task.in_place
+    && files.every((file) => file.status === 'added' && !file.binary && /\.(csv|tsv|md|txt)$/i.test(file.path));
+  if (documentsOnly) {
+    const changes = el('details', 'document-changes');
+    changes.append(el('summary', '', t('View line-by-line changes')), workspace);
+    view.appendChild(changes);
+  } else {
+    view.appendChild(workspace);
+  }
   return true;
 }
 

@@ -1896,6 +1896,30 @@ async function main() {
       '+',
       '',
     ].join('\n');
+    const summaries = await cdp.evaluate(`(() => {
+      const original = state.selectedDetail;
+      try {
+        state.selectedDetail = { task_id: 'doc-example', artifacts: {} };
+        const verdict = (attempted, successful, pending) => {
+          renderArtifactSummary({evidence: {available: true, attempted_commands: attempted, successful_commands: successful, pending_commands: pending}});
+          return document.querySelector('#artifactSummary .evidence .artifact-state').textContent;
+        };
+        const view = document.createElement('div');
+        const patch = ${JSON.stringify(samplePatch.slice(samplePatch.indexOf('diff --git a/docs/new.md')))};
+        renderPatchArtifact(view, patch);
+        const documents = !!view.querySelector('.delivered-file-name') && !!view.querySelector('.document-changes:not([open]) .diff-file');
+        state.selectedDetail.issue_url = 'https://github.com/owner/repo/issues/1';
+        view.replaceChildren();
+        renderPatchArtifact(view, patch);
+        const review = !!view.querySelector('.diff-file[open]') && !view.querySelector('.document-changes');
+        return {documents, review, labels: [verdict(0,0,0), verdict(2,1,0), verdict(2,2,1), verdict(2,2,0)]};
+      } finally {
+        state.selectedDetail = original;
+        renderArtifactSummary(original.artifacts || {});
+      }
+    })()`);
+    assert.deepEqual(summaries, {documents: true, review: true, labels: ['No tests recorded', 'incomplete', 'incomplete', 'Tests passed']});
+
     const reviewWorkspace = await cdp.evaluate(`(() => {
       const view = document.querySelector('#artifactView');
       let calls = 0;
