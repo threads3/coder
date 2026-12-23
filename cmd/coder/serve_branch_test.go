@@ -185,6 +185,31 @@ func TestServiceControlBranchFromReply(t *testing.T) {
 		t.Fatalf("source mutation changed branch contents=%q err=%v", raw, err)
 	}
 
+	// Select snapshots by task and completed turn, never by caller-supplied ref.
+	files := api.URL + "/coder/v1/tasks/" + item.ID + "/files/"
+	turn := "?turn=" + url.QueryEscape(response.BoundaryEntry)
+	for _, check := range []struct {
+		url, token string
+		status     int
+		want       string
+	}{
+		{files + "sample.txt", "control-token", 200, "later source state\n"},
+		{files + "sample.txt" + turn, "control-token", 200, "changed at branch point\n"},
+		{files + "untracked-branch-file.txt" + turn, "control-token", 200, "captured\n"},
+		{files + "sample.txt" + turn, "", 401, ""},
+		{files + "sample.txt?turn=", "control-token", 400, ""},
+		{files + "sample.txt?turn=HEAD", "control-token", 404, ""},
+		{files + "absent.csv" + turn, "control-token", 404, ""},
+		// A branch inherits its own copy of the fork boundary.
+		{api.URL + "/coder/v1/tasks/" + response.TaskID + "/files/sample.txt" + turn, "control-token", 200, "changed at branch point\n"},
+		{files + "sample.txt?turn=" + url.QueryEscape(response.Checkpoint), "control-token", 404, ""},
+	} {
+		status, data := serviceControlRequest(t, api.Client(), "GET", check.url, check.token, nil)
+		if status != check.status || (status == 200 && string(data) != check.want) {
+			t.Fatalf("snapshot read %s got %d %q, want %d %q", check.url, status, data, check.status, check.want)
+		}
+	}
+
 	sourceInfo, err := store.Threads.Stat(t.Context(), item.Thread)
 	if err != nil {
 		t.Fatal(err)

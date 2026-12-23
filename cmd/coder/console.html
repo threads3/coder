@@ -127,6 +127,7 @@
                   <form id="quickIntakeForm" class="home-composer">
                     <label class="sr-only" for="quickPrompt">Describe the task</label>
                     <textarea id="quickPrompt" name="prompt" rows="4" placeholder="What would you like to make, investigate or fix?"></textarea>
+                    <div id="attachmentReminder" class="muted small hidden" role="status"></div>
                     <div id="quickAttachChips" class="attach-chips hidden" aria-live="polite"></div>
                     <div id="projectFields" class="hidden">
                       <label for="quickSource">Project folder (optional)</label>
@@ -220,6 +221,13 @@
                       <span id="chatRunStatusCopy" class="muted small">coder is working; cancellation stops at durable execution boundaries.</span>
                     </div>
                     <button id="chatCancelRunButton" type="button" class="danger">Stop</button>
+                  </div>
+                  <div id="recoveryPanel" class="chat-delivery-nudge recovery-panel hidden" role="status">
+                    <div class="chat-delivery-copy">
+                      <strong id="recoveryTitle"></strong>
+                      <span id="recoveryCopy" class="muted small"></span>
+                    </div>
+                    <button id="prepareRecovery" type="button" class="secondary">Prepare a follow-up</button>
                   </div>
                   <div id="chatDeliveryNudge" class="chat-delivery-nudge hidden">
                     <div class="chat-delivery-copy">

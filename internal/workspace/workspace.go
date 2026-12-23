@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -675,4 +676,29 @@ func runGitEnvInput(ctx context.Context, dir string, offline bool, extraEnv []st
 		return "", fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return string(out), nil
+}
+
+// SnapshotFile reads a regular file from a host-selected checkpoint ref without
+// checking it out. Use the exact object id from the tree for the second read,
+// so a concurrent ref update cannot change the bytes after the size check.
+func SnapshotFile(ctx context.Context, dir, ref, name string) (string, error) {
+	if !filepath.IsLocal(name) || filepath.Clean(name) != name || name == "." || !strings.HasPrefix(ref, "refs/") {
+		return "", os.ErrNotExist
+	}
+	for _, part := range strings.Split(name, "/") {
+		if strings.EqualFold(part, ".git") {
+			return "", os.ErrNotExist
+		}
+	}
+	out, err := runGit(ctx, dir, true, "--no-replace-objects", "--literal-pathspecs", "ls-tree", "-zl", ref, "--", name)
+	header, path, found := strings.Cut(out, "\t")
+	fields := strings.Fields(header)
+	if err != nil || !found || path != name+"\x00" || len(fields) != 4 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
+		return "", os.ErrNotExist
+	}
+	size, err := strconv.ParseInt(fields[3], 10, 64)
+	if err != nil || size < 0 || size > 8<<20 {
+		return "", errors.New("file exceeds the 8 MiB history limit")
+	}
+	return runGit(ctx, dir, true, "--no-replace-objects", "cat-file", "blob", fields[2])
 }

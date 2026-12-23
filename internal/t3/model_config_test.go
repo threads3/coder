@@ -181,6 +181,20 @@ func TestProbeModelConfigAgainstFakeOpenAI(t *testing.T) {
 	}
 }
 
+func TestProbeModelBeforeFirstSaveWithEndpointOnly(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "fixture")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("THREADS3_OPENAI_API", "chat")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"x\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer server.Close()
+	if err := ProbeModelConfig(t.Context(), t.TempDir(), "openai:gpt-5-mini", "", server.URL+"/v1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestProbeModelConfigOverrideKeyWins(t *testing.T) {
 	var sawAuth string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

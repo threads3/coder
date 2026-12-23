@@ -19,6 +19,12 @@ go run ./cmd/coder serve
 
 For a local task, you can also attach up to eight nonempty files of up to 2 MiB each. Use disposable samples first. A preview during a running or interrupted task can be incomplete.
 
+## Continue a task and compare versions
+
+- The current tab keeps up to 20 unsent text drafts across refreshes. Reattach files after refreshing. Disconnecting clears drafts.
+- After a stop or failure, inspect any files already created. **Prepare a follow-up** fills an empty composer and leaves existing text alone. Review the draft before sending. To change a pending write, edit the path or content under **More options** and choose **Edit and run**.
+- Add 20 incoming and 10 resolved tickets for Thursday. Check for 300 received, 230 resolved and 76.7% overall. Under Results, choose the second turn for `weekly.csv` to see the earlier 78.6% without restoring the workspace. Local isolated tasks support historical downloads of regular files up to 8 MiB when a snapshot exists and contains that file.
+
 ## Work with an existing project
 
 Use **Project** and enter the absolute path to a local Git repository with a commit. The default task starts in a separate Git worktree. Uncommitted changes from your original checkout are excluded. You can also run the CLI from a checked-out project after configuring your provider.

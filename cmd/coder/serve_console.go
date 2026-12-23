@@ -167,6 +167,7 @@ type serviceArtifactsSummary struct {
 }
 
 type serviceTaskDetailResponse struct {
+	LatestRunID string `json:"latest_run_id,omitempty"`
 	serviceTaskSummary
 	// RemoteLimitation is explicit product evidence rather than a hidden empty
 	// artifact view: transcript/approval/revision control works through the
@@ -753,6 +754,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 			Migration:          migration,
 			OperatorMessages:   operatorMessages,
 			BranchSnapshots:    branchSnapshots,
+			LatestRunID:        c.service.LatestRunID(r.Context(), summary.Thread),
 		})
 		return
 	}
@@ -783,6 +785,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 		ApprovalModeControl:       approvalModeControl,
 		ApprovalModeControlReason: approvalModeReason,
 		BranchSnapshots:           branchSnapshots,
+		LatestRunID:               c.service.LatestRunID(r.Context(), summary.Thread),
 	})
 }
 
@@ -1207,6 +1210,37 @@ func (c serviceControl) taskWorkspaceFile(w http.ResponseWriter, r *http.Request
 	rel = strings.TrimPrefix(rel, "/")
 	if rel == "" || rel == "." || rel == ".git" || strings.HasPrefix(rel, ".git/") {
 		writeServiceError(w, http.StatusNotFound, errors.New("no such workspace file"))
+		return
+	}
+	// Only accept a boundary belonging to this exact task. Never accept a
+	// Git ref from the client or fall back to live bytes for a missing version.
+	if r.URL.Query().Has("turn") {
+		boundary := r.URL.Query().Get("turn")
+		if boundary == "" || len(boundary) > 512 || len(r.URL.Query()["turn"]) != 1 || rel != r.PathValue("path") || taskWorkspace.InPlace {
+			writeServiceError(w, http.StatusBadRequest, errors.New("invalid file version"))
+			return
+		}
+		snapshot, err := c.service.TurnSnapshot(r.Context(), id, boundary)
+		if err != nil || snapshot.Task != id || snapshot.Thread != taskWorkspace.Thread || snapshot.Error != "" {
+			writeServiceError(w, http.StatusNotFound, errors.New("no matching task snapshot"))
+			return
+		}
+		ref, _, _, err := t3.CheckpointRefs(snapshot.Checkpoint)
+		if err != nil {
+			writeServiceError(w, http.StatusNotFound, errors.New("no usable task snapshot"))
+			return
+		}
+		data, err := workspace.SnapshotFile(r.Context(), taskWorkspace.Path, ref, rel)
+		if err != nil {
+			writeServiceError(w, http.StatusNotFound, errors.New("file unavailable at this turn or larger than 8 MiB"))
+			return
+		}
+		name := path.Base(rel)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(name))
+		http.ServeContent(w, r, name, snapshot.CreatedAt, strings.NewReader(data))
 		return
 	}
 	root, err := os.OpenRoot(taskWorkspace.Path)

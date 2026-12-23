@@ -30,6 +30,12 @@ import (
 	"github.com/threads3/threads3/x/code"
 )
 
+func TestTaskWorkflowPromptWorkspaceContext(t *testing.T) {
+	if taskWorkflowPrompt(false) != workflowPrompt || !strings.Contains(taskWorkflowPrompt(true), "without a project") {
+		t.Fatal("only a task launched without a project should receive the managed workspace instructions")
+	}
+}
+
 func TestWorkflowPromptReachesModel(t *testing.T) {
 	s := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
 		var prompt string
@@ -42,7 +48,7 @@ func TestWorkflowPromptReachesModel(t *testing.T) {
 				prompt += text
 			}
 		}
-		for _, want := range []string{"general-purpose workspace agent", "coding, writing, file organization, analysis", "Respond in the language of the user", "1. Understand", "2. Locate", "3. Plan", "4. Modify", "5. Verify", "6. Review", "7. Report", "passed, failed, blocked, and not run", "unless you ran it and observed success"} {
+		for _, want := range []string{"general-purpose workspace agent", "coding, writing, file organization, analysis", "Respond in the language of the user", "1. Understand", "Keep the edited destination", "Skip Git history", "Do not retry a declined action", "Keep previous corrections", "2. Locate", "3. Plan", "4. Modify", "5. Verify", "6. Review", "7. Report", "passed, failed, blocked, and not run", "unless you ran it and observed success"} {
 			if !strings.Contains(prompt, want) {
 				t.Errorf("model system prompt missing %q", want)
 			}

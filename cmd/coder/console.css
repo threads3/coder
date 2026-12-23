@@ -3476,3 +3476,27 @@ body.sidebar-collapsed .sidebar-collapse-toggle svg { transform: rotate(180deg);
 }
 .home-hero .empty-actions button { font-size: 12px; font-weight: 470; }
 .chat-delivery-nudge strong, #chatDeliveryCopy { overflow-wrap: anywhere; }
+
+/* Keep file history beside the file it belongs to, including on phones. */
+.file-version {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 3px 8px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+.delivered-file-actions { max-width: 100%; flex-wrap: wrap; }
+.approval-actions [hidden] { display: none; }
+.recovery-panel { border-color: color-mix(in srgb, var(--warning) 38%, var(--border)); }
+#attachmentReminder { padding: 0 14px 10px; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .delivered-file-row { gap: 7px; }
+  .delivered-file-actions { margin-left: 0; }
+  .recovery-panel { flex-wrap: wrap; }
+  .recovery-panel .chat-delivery-copy { min-width: min(180px,100%); }
+}
+
+.file-preview-table .markdown-table { table-layout: auto; }
+.file-preview-table .markdown-table th { white-space: normal; overflow-wrap: anywhere; }

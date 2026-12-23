@@ -1023,7 +1023,7 @@ async function main() {
     assert.equal(chatRunStrip.visible, true);
     assert.equal(chatRunStrip.title, 'coder is working');
     assert.equal(chatRunStrip.copy.includes('run-chat-fixture'), false, 'near-composer run copy must not lead with routing/debug identifiers');
-    assert.equal(chatRunStrip.copy, 'Working on it. You can keep typing — new messages wait their turn. Stop ends the run at the next safe point.');
+    assert.equal(chatRunStrip.copy, 'You can keep typing. Stop takes effect at the next safe point.');
     assert.equal(chatRunStrip.stripTitle, 'run run-chat-fixture', 'exact run id remains inspectable without dominating chat copy');
     assert.equal(chatRunStrip.stopEnabled, true);
     const thinking = await cdp.evaluate(`(() => {
@@ -2406,19 +2406,41 @@ async function main() {
         // regression in either direction is caught.
         const savedThread = state.statuses.get(detail.task_id);
         const savedRuns = state.runs.get(detail.task_id);
+        const input = $('revisionPrompt');
+        const oldInput = input.value;
+        const oldMode = $('deliveryModeSelect').value;
+        state.statuses.set(detail.task_id, { pending: [{}] });
+        renderChatRunStatus({ items: [{ id: 'waiting', status: 'running' }] });
+        if (!$('chatRunStatus').classList.contains('hidden')) throw new Error('pending decisions take precedence over running');
+        const savedLatest = detail.latest_run_id;
+        detail.latest_run_id = 'current';
         state.statuses.set(detail.task_id, { status: 'ready', pending: [] });
+        renderChatRunStatus({items: [{id: 'current', status: 'cancelled'}]});
+        if ($('recoveryPanel').classList.contains('hidden')) throw new Error('missing recovery action');
+        input.value = 'user draft';
+        $('prepareRecovery').click();
+        if (input.value !== 'user draft') throw new Error('recovery replaced user input');
+        input.value = '';
+        $('prepareRecovery').click();
+        if (!input.value.includes('unfinished')) throw new Error('missing recovery draft');
+        input.value = oldInput;
+        input.dispatchEvent(new Event('input'));
+        $('deliveryModeSelect').value = oldMode;
+        state.recoveryDraftTask = '';
+        renderChatRunStatus({items: []});
         const incomplete = ['failed', 'cancelled', 'outcome_unknown'].map(status => {
-          state.runs.set(detail.task_id, {items: [{status}]});
+          state.runs.set(detail.task_id, {items: [{id: 'older', status: 'done'}, {id: 'current', status}]});
           renderPublication(detail);
           return document.querySelector('#chatDeliveryTitle').textContent;
         });
-        state.runs.set(detail.task_id, {items: [{status: 'done'}]});
+        state.runs.set(detail.task_id, {items: [{id: 'older', status: 'paused'}, {id: 'current', status: 'done'}]});
         renderPublication(detail);
         var finalResult = {
           title: document.querySelector('#chatDeliveryTitle')?.textContent || '',
           button: document.querySelector('#openDeliveryButton')?.textContent || '',
         };
         if (savedThread) state.statuses.set(detail.task_id, savedThread);
+        detail.latest_run_id = savedLatest;
         if (savedRuns) state.runs.set(detail.task_id, savedRuns);
         else state.runs.delete(detail.task_id);
         renderPublication(detail);
@@ -2526,6 +2548,28 @@ async function main() {
     })()`);
     assert.deepEqual(dangerousCard.primary, ['approve', 'reject'], 'dangerous commands never offer session grants');
     log('dangerous commands are excluded from session grants');
+    const grantScope = await cdp.evaluate(`(() => {
+      const key = (command, thread = 'local') => approvalGrantKey('bash', { command }, thread);
+      return [!!key('cat report.csv'), key('cat report.csv') !== key('cat other.csv'),
+        key('ls') !== key('ls', 'other'), key('cat report.csv; ls'), key('ls | head'),
+        approvalGrantKey('write_file', { path: 'report.csv', content: 'sample' }, 'local')];
+    })()`);
+    assert.deepEqual(grantScope, [true, true, true, '', '', ''], 'grants are bound to an exact simple command and thread');
+    const pathEdit = await cdp.evaluate(`(() => {
+      const pending = [{ key: 'path-only', prompt: { tool: 'write_file', args: { path: 'a.md', content: '你好' },
+        allowed: ['approve', 'edit', 'reject'] } }];
+      renderPending(pending);
+      const path = document.querySelector('#pendingList [data-inline-kind="path"]');
+      path.value = 'b.md';
+      path.dispatchEvent(new Event('input', { bubbles: true }));
+      state.pendingRenderKey = '';
+      renderPending(pending);
+      const value = (kind) => document.querySelector('#pendingList [data-inline-kind="' + kind + '"]').value;
+      return [value('path'), value('content'), document.querySelector('#pendingList [data-decision="approve"]').hidden,
+        document.querySelector('#pendingList [data-decision="edit"]').disabled];
+    })()`);
+    assert.deepEqual(pathEdit, ['b.md', '你好', true, false], 'a path-only edit survives polling and hides the original approval');
+
 
     // Inline editing replaces raw-JSON authoring for shell commands: the
     // textarea is pre-filled with the command itself and the replacement
