@@ -11,14 +11,31 @@
 </head>
 <body class="browser-unverified" data-view="tasks">
   <div class="app-shell">
-    <aside class="sidebar" aria-label="Console navigation">
-      <a class="brand" aria-label="coder" href="#tasks" data-view-link="tasks">
+    <aside id="navigation" class="sidebar" aria-label="Console navigation">
+      <div class="brand-row">
+        <a class="brand" aria-label="coder" href="#tasks" data-view-link="tasks">
         <span class="brand-mark"><svg class="coder-glyph" viewBox="0 0 48 48" aria-hidden="true"><path fill="currentColor" d="M24 2 44 13 34 19 24 13 13 19 13 30 24 36 34 30 44 36 24 47 3 35 3 14Z"/><path fill="currentColor" opacity=".66" d="m24 18 11 6-11 7-6-3.5 5.5-3.5-5.5-3z"/></svg></span>
         <span class="brand-copy"><strong>coder</strong></span>
       </a>
+        <button type="button" id="sidebarCollapseToggle" class="sidebar-collapse-toggle" aria-label="Collapse sidebar" title="Collapse sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM9 4v16"/></svg></button>
+        <button type="button" id="closeNavigation" class="icon-action" aria-label="Close navigation"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </div>
       <nav class="nav-list">
-        <a href="#tasks" class="nav-link active" data-view-link="tasks" aria-label="Tasks" title="Tasks"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10M3 8h10M3 12.5h6"/></svg><span>Tasks</span></a>
         <a href="#tasks" class="nav-link" id="navCompose" aria-label="New task" title="New task"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg><span>New task</span></a>
+        <button type="button" id="openSearch" class="nav-link" aria-label="Quick search" aria-keyshortcuts="Control+k Meta+k" title="Quick search" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 20.5 16 16M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0"/></svg><span>Quick search</span> <kbd id="searchKey" aria-hidden="true"></kbd></button>
+        <button type="button" id="openTemplates" class="nav-link" aria-label="Task templates" title="Task templates" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 3.5H10V10H3.5zM14 3.5h6.5V10H14zM3.5 14H10v6.5H3.5zM14 14h6.5v6.5H14z"/></svg><span>Task templates</span></button>
+      </nav>
+      <section class="pane tasks-card" aria-labelledby="tasksTitle">
+        <div class="sessions-toolbar">
+          <h2 id="tasksTitle">Sessions</h2>
+          <button type="button" id="filterToggle" class="icon-action" title="Filter sessions" aria-label="Filter sessions" aria-controls="taskFilter" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 20.5 16 16M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0"/></svg></button>
+        </div>
+        <input id="taskFilter" class="hidden" type="search" placeholder="Filter sessions" aria-label="Filter sessions">
+        <div id="taskWarnings"></div>
+        <div id="taskRows" class="task-list" aria-label="Sessions"></div>
+      </section>
+      <div class="sidebar-tools">
+        <a href="#models" class="nav-link" data-view-link="models" aria-label="Models" title="Models"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8L14 4.7v6.6L8 14.2 2 11.3V4.7z"/><path d="M8 5.4v5.2M5 6.7l6 3.5M11 6.7l-6 3.5"/></svg><span>Models</span></a>
         <button type="button" class="nav-group-toggle" id="navOpsToggle" aria-expanded="false" aria-controls="navOpsGroup" title="Administration">
           <svg viewBox="0 0 16 16" aria-hidden="true" class="nav-group-caret"><path d="M5 3l6 5-6 5"/></svg><span>Administration</span>
         </button>
@@ -26,12 +43,8 @@
           <a href="#workers" class="nav-link" data-view-link="workers" aria-label="Workers" title="Workers"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10v4H3zM3 8.5h10v4H3zM5.5 5.5h.01M5.5 10.5h.01"/></svg><span>Workers</span></a>
           <a href="#remote" class="nav-link" data-view-link="remote" aria-label="Remote intake" title="Remote intake"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 11.5h6a2.5 2.5 0 0 0 .5-4.95A3.7 3.7 0 0 0 3.9 8.1a2.1 2.1 0 0 0 .6 3.4z"/></svg><span>Remote intake</span></a>
           <a href="#watches" class="nav-link" data-view-link="watches" aria-label="Issue watches" title="Issue watches"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 8s2.3-4 6.2-4 6.2 4 6.2 4-2.3 4-6.2 4-6.2-4-6.2-4z"/><path d="M8 9.8a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6z"/></svg><span>Issue watches</span></a>
-          <a href="#models" class="nav-link" data-view-link="models" aria-label="Models" title="Models"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8L14 4.7v6.6L8 14.2 2 11.3V4.7z"/><path d="M8 5.4v5.2M5 6.7l6 3.5M11 6.7l-6 3.5"/></svg><span>Models</span></a>
         </div>
-      </nav>
-      <button type="button" class="sidebar-collapse-toggle" id="sidebarCollapseToggle" aria-label="Collapse sidebar" title="Collapse sidebar">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3L5 8l5 5"/></svg><span class="sidebar-action-label">Collapse</span>
-      </button>
+      </div>
       <div class="sidebar-actions" role="group" aria-label="Console actions">
         <button id="clearTokenButton" type="button" class="sidebar-action hidden" aria-label="Disconnect" title="Disconnect"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.8v4.7"/><path d="M11.1 4.7a4.2 4.2 0 1 1-6.2 0"/></svg><span class="sidebar-action-label">Disconnect</span></button>
         <button id="languageToggle" type="button" class="sidebar-action" aria-label="Switch language" title="Switch language"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2z"/><path d="M2.2 6h11.6M2.2 10h11.6M8 2c1.8 1.7 2.7 3.7 2.7 6S9.8 12.3 8 14c-1.8-1.7-2.7-3.7-2.7-6S6.2 3.7 8 2z"/></svg><span class="sidebar-action-label">中文</span></button>
@@ -44,16 +57,26 @@
         <span id="connectionStatus">Not connected</span>
       </div>
     </aside>
-
+    <div class="splitter" id="taskSplitter" role="separator" aria-orientation="vertical" aria-label="Resize task list" aria-valuemin="270" aria-valuemax="620" aria-valuenow="360" tabindex="0" title="Drag to resize; use arrow keys; double-click to reset"></div>
+    <div id="navBackdrop" hidden></div>
+    <dialog id="launcher" aria-label="Quick search">
+      <div class="launcher-bar">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 20.5 16 16M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0"/></svg><input id="launcherSearch" type="text" role="combobox" aria-expanded="true" aria-controls="launcherResults" autocomplete="off" aria-label="Quick search" placeholder="Search sessions, files and actions">
+        <button type="button" class="icon-action" id="closeLauncher" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div class="launcher-tabs">
+        <button type="button" data-scope="all" aria-pressed="true">All</button>
+        <button type="button" data-scope="sessions" aria-pressed="false">Sessions</button>
+        <button type="button" data-scope="templates" aria-pressed="false">Task templates</button>
+      </div>
+      <div id="launcherResults" role="listbox" aria-label="Quick search"></div>
+      <div class="launcher-footer"><span id="matchCount" role="status"></span><span>↑ ↓ Navigate · Enter Select · Esc Close</span></div>
+    </dialog>
     <div class="main-shell" id="top">
       <header class="topbar">
-        <div class="topbar-title">
-          <span class="crumb">coder</span>
-          <span class="crumb-separator">/</span>
-          <h1 id="viewTitle">Sessions</h1>
-        </div>
-        <!-- Low-frequency global actions live in the left rail; the top bar is
-             only a lightweight title surface for auxiliary operations views. -->
+        <button type="button" id="openNavigation" class="icon-action" aria-controls="navigation" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h13M3 18h18"/></svg></button>
+        <div class="topbar-title"><h1 id="viewTitle">Sessions</h1></div>
+        <button type="button" id="newConversationButton" class="icon-action" title="New task" aria-label="New task"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="sr-only">New</span></button>
       </header>
 
       <div id="message" class="toast" role="status" aria-live="polite"></div>
@@ -99,25 +122,19 @@
 
         <section class="view" id="view-tasks" data-view-section="tasks" aria-label="Sessions workspace">
           <div class="workspace-grid" id="tasksWorkspace">
-            <section class="pane tasks-card" aria-labelledby="tasksTitle">
-              <div class="pane-header">
-                <div>
-                  <h2 id="tasksTitle">Sessions</h2>
-                  <p class="muted small">Recent conversations and running work.</p>
-                </div>
-                <div class="sessions-toolbar">
-                  <input id="taskFilter" type="search" placeholder="Filter  /" aria-label="Filter sessions">
-                  <button id="newConversationButton" type="button" class="secondary">New</button>
-                </div>
-              </div>
-              <div id="taskWarnings"></div>
-              <div id="taskRows" class="task-list" role="listbox" aria-label="Sessions"></div>
-            </section>
-            <div class="splitter" id="taskSplitter" role="separator" aria-orientation="vertical" aria-label="Resize task list" aria-valuemin="270" aria-valuemax="620" aria-valuenow="360" tabindex="0" title="Drag to resize; use arrow keys; double-click to reset"></div>
             <section class="pane detail-card" id="detailCard" aria-labelledby="detailTitle">
               <div id="detailEmpty" class="empty-state home-empty">
                 <div class="home-hero">
-                  <div class="home-brand" aria-hidden="true"><svg class="coder-glyph" viewBox="0 0 48 48" aria-hidden="true"><path fill="currentColor" d="M24 2 44 13 34 19 24 13 13 19 13 30 24 36 34 30 44 36 24 47 3 35 3 14Z"/><path fill="currentColor" opacity=".66" d="m24 18 11 6-11 7-6-3.5 5.5-3.5-5.5-3z"/></svg></div>
+                  <div class="home-brand" aria-hidden="true">
+                    <svg id="landscape" viewBox="0 0 820 134" preserveAspectRatio="none">
+                      <defs>
+                        <linearGradient id="spectrum"><stop stop-color="#13b8bc"/><stop offset=".4" stop-color="#4b70ef"/><stop offset=".73" stop-color="#8464e6"/><stop offset="1" stop-color="#fa969f"/></linearGradient>
+                      </defs>
+                      <g id="ribbons" stroke="url(#spectrum)" fill="none" stroke-width=".9"></g>
+                      <path fill="url(#spectrum)" d="M268 22q1 8 8 8-7 1-8 9-1-8-8-9 7 0 8-8m284 53q1 9 9 9-8 1-9 10-1-9-9-10 8 0 9-9m41-56q0 6 6 6-6 0-6 6 0-6-6-6 6 0 6-6M207 87q0 5 5 5-5 0-5 5 0-5-5-5 5 0 5-5"/>
+                    </svg>
+                    <span class="hero-mark"><svg class="coder-glyph" viewBox="0 0 48 48" aria-hidden="true"><path fill="currentColor" d="M24 2 44 13 34 19 24 13 13 19 13 30 24 36 34 30 44 36 24 47 3 35 3 14Z"/><path fill="currentColor" opacity=".66" d="m24 18 11 6-11 7-6-3.5 5.5-3.5-5.5-3z"/></svg></span>
+                  </div>
                   <h2>What should coder work on?</h2>
                   <p>Describe a goal or drop in a file. You can start without a project.</p>
                   <div id="setupNotice" class="setup-notice hidden">
@@ -157,15 +174,45 @@
                           </label>
                         </div>
                       </details>
+                      <button type="button" class="ghost" id="quickModel" title="Choose task model" hidden></button>
                       <button id="quickSubmit" type="submit" aria-label="Start task"><span>Start task</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5v-9M4.5 7 8 3.5 11.5 7"/></svg></button>
                     </div>
                     <div id="quickFeedback" role="status"></div>
                   </form>
-                  <div class="starter-heading">Try an example</div>
+                  <div class="starter-heading">
+                    <span>Try an example</span>
+                    <button type="button" class="ghost" id="browseTemplates" aria-haspopup="dialog">Browse templates<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
+                  </div>
                   <div class="home-suggestions" aria-label="Task suggestions">
-                    <button type="button" class="ghost suggestion-card" data-suggested-prompt="Turn this sample data into a weekly report: Monday 100 tickets received, 80 resolved; Tuesday 50 received, 30 resolved; Wednesday 120 received, 110 resolved. Create weekly.csv in the workspace with per-day and overall resolution rates (one decimal), read the file back to verify it, then summarize the trend in one sentence."><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5l1.4 3.1 3.1 1.4-3.1 1.4L8 11.5 6.6 8.4 3.5 7l3.1-1.4zM12.5 11l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6z"/></svg><span class="suggestion-title">Make a weekly report</span><span class="suggestion-desc">Turn sample data into a CSV</span></button>
-                    <button type="button" class="ghost suggestion-card" data-suggested-prompt="Write a pure Python function rate(solved, total) in a new file rate.py that returns a one-decimal percentage string, or the text no-data when the denominator is zero. Include two asserts covering 1/3 and 0/0, run the script to check it, and do not use the network or install anything."><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 2.6a3.2 3.2 0 0 0-3.9 4.1L2.6 10a1.3 1.3 0 0 0 1.9 1.9l3.3-3.3a3.2 3.2 0 0 0 4.1-3.9L10 6.6 8.9 6.1 8.4 5z"/></svg><span class="suggestion-title">Write a script</span><span class="suggestion-desc">Run a small Python example</span></button>
-                    <button type="button" class="ghost suggestion-card" data-suggested-prompt="Turn these meeting notes into a concise action list in actions.md. Include owners, due dates and open questions. Notes: Kim will draft the launch email on Tuesday. Sam will review it by Friday. The launch date is still undecided. Verify the file against the notes."><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h4l1.2 1.5h5.8v6.5h-11z"/><path d="M5.5 9.5h5"/></svg><span class="suggestion-title">Summarize notes</span><span class="suggestion-desc">Extract next steps and owners</span></button>
+                    <button type="button" class="ghost suggestion-card" data-suggested-prompt="Turn this sample data into a weekly report: Monday 100 tickets received, 80 resolved; Tuesday 50 received, 30 resolved; Wednesday 120 received, 110 resolved. Create weekly.csv in the workspace with per-day and overall resolution rates (one decimal), read the file back to verify it, then summarize the trend in one sentence.">
+                      <svg viewBox="0 0 50 50" aria-hidden="true">
+                        <path fill="#45b88f" d="M8 12q0-4 4-4h28q4 0 4 4v30H8Z" transform="rotate(-10 26 25)"/>
+                        <rect x="10" y="9" width="34" height="34" rx="6" fill="#e7fcf4" stroke="#77ccaf"/>
+                        <path stroke="#6ec2aa" stroke-width="2.6" stroke-linecap="round" d="M17 16h10"/>
+                        <path stroke="#1da67c" stroke-width="4.6" stroke-linecap="round" d="M18 34v-5m9 5V23m9 11V19"/>
+                      </svg>
+                      <span class="suggestion-title">Make a weekly report</span><span class="suggestion-desc">Turn sample data into a CSV</span>
+                    </button>
+                    <button type="button" class="ghost suggestion-card" data-suggested-prompt="Write a pure Python function rate(solved, total) in a new file rate.py that returns a one-decimal percentage string, or the text no-data when the denominator is zero. Include two asserts covering 1/3 and 0/0, run the script to check it, and do not use the network or install anything.">
+                      <svg viewBox="0 0 50 50" aria-hidden="true">
+                        <rect x="5" y="8" width="37" height="30" rx="6" fill="#8793ff" transform="rotate(-10 23 23)"/>
+                        <rect x="6" y="10" width="39" height="32" rx="6" fill="#e5eaff" stroke="#9da9ff"/>
+                        <path d="M6 18h39v18q0 6-6 6H12q-6 0-6-6Z" fill="#5163d9"/>
+                        <path stroke="#606ee1" stroke-width="2.3" stroke-linecap="round" d="M12 14h.1m4 0h.1m4 0h.1"/>
+                        <path d="m19 26-5 4 5 4m13-8 5 4-5 4m-5-10-3 12" fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2"/>
+                      </svg>
+                      <span class="suggestion-title">Write a script</span><span class="suggestion-desc">Run a small Python example</span>
+                    </button>
+                    <button type="button" class="ghost suggestion-card" data-suggested-prompt="Turn these meeting notes into a concise action list in actions.md. Include owners, due dates and open questions. Notes: Kim will draft the launch email on Tuesday. Sam will review it by Friday. The launch date is still undecided. Verify the file against the notes.">
+                      <svg viewBox="0 0 50 50" aria-hidden="true">
+                        <rect x="8" y="6" height="35" width="30" rx="5" fill="#f3b36e" transform="rotate(-10 23 23)"/>
+                        <rect x="11" y="7" width="29" height="36" rx="5" fill="#ffefda" stroke="#f0b36a"/>
+                        <path fill="none" stroke="#d98a37" stroke-width="2.2" stroke-linecap="round" d="M17 15h11M17 21h17M17 27h10M17 33h6"/>
+                        <circle cx="36" cy="34" r="9" fill="#ec9347" stroke="#ffefda" stroke-width="1.5"/>
+                        <path d="m32.2 34 2.5 2.6 5-5.3" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                      </svg>
+                      <span class="suggestion-title">Summarize notes</span><span class="suggestion-desc">Extract next steps and owners</span>
+                    </button>
                   </div>
                   <div class="empty-actions">
                     <button id="emptyIntakeButton" type="button" class="ghost">More task options</button>
@@ -207,13 +254,24 @@
                     </div>
                     <button id="scrollToBottomButton" class="scroll-to-bottom hidden" type="button" aria-label="Scroll to the latest message" title="Scroll to the latest message"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M4.5 9 8 12.5 11.5 9"/></svg></button>
                   </div>
-                  <div class="conversation-decisions docked-decisions">
+                  <button id="reviewPending" type="button" class="hidden" aria-haspopup="dialog">
+                    <span id="pendingNotice"></span><strong>Review request</strong>
+                  </button>
+                  <div class="conversation-decisions docked-decisions" id="decisionDock">
                     <div class="decision-heading">
-                      <h3>Needs your decision</h3>
+                      <h3 id="pendingTitle">Needs your decision</h3>
                       <p class="muted small">coder paused and is waiting for you. Nothing runs until you choose.</p>
+                      <button id="expandDecision" class="secondary" type="button" aria-haspopup="dialog">Expand</button>
                     </div>
                     <div id="pendingList"></div>
                   </div>
+                  <dialog id="decisionDialog" aria-labelledby="dialogDecisionTitle">
+                    <div class="review-header">
+                      <h3 id="dialogDecisionTitle">Needs your decision</h3>
+                      <button type="button" class="secondary" id="closeDecision">Back to chat</button>
+                    </div>
+                    <div id="decisionError" role="alert"></div>
+                  </dialog>
                   <div id="chatRunStatus" class="chat-run-status hidden" aria-live="polite">
                     <span id="chatRunStatusBadge" class="status-pill running">running</span>
                     <div class="chat-run-copy">
@@ -230,6 +288,7 @@
                     <button id="prepareRecovery" type="button" class="secondary">Prepare a follow-up</button>
                   </div>
                   <div id="chatDeliveryNudge" class="chat-delivery-nudge hidden">
+                    <svg class="delivery-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6Zm0 0v6h6M8.5 14.5l2.5 2.4 5-5.4"/></svg>
                     <div class="chat-delivery-copy">
                       <strong id="chatDeliveryTitle">Patch ready for review</strong>
                       <span id="chatDeliveryCopy" class="muted small">Review the exact files and evidence before publishing.</span>
@@ -524,11 +583,11 @@
               <h2>Models</h2>
               <button id="returnToTask" type="button" class="secondary">Back to tasks</button>
               <p id="serviceModelPin" class="muted hidden"></p>
-              <p class="muted small">Connect a model provider so coder can think. Keys are stored owner-only on this machine, never sent anywhere except the provider they belong to.</p>
+              <p class="muted small">You can choose a different model for each task. API keys are saved on the machine running Coder.</p>
             </header>
             <div id="modelConfigError" class="evidence-warning hidden" role="alert"></div>
 
-            <section class="models-section" aria-label="Configured providers">
+            <section class="models-section" id="savedProviders" aria-label="Configured providers">
               <div class="models-section-head">
                 <h3>Configured providers</h3>
                 <p class="muted small">Environment variables win over file values; an env badge means edits here are overridden.</p>
@@ -544,7 +603,7 @@
             <section class="models-section" aria-label="Add or edit provider">
               <div class="models-section-head">
                 <h3 id="modelFormTitle">Add a provider</h3>
-                <p class="muted small" id="modelSetupHint">Pick a provider, paste its API key, and save. Saving never changes your current default model; the default-model bar above does that explicitly.</p>
+                <p class="muted small" id="modelSetupHint">The first model you save becomes the default. You can return to your draft afterwards.</p>
               </div>
               <form id="modelProviderForm" class="model-form">
                 <div class="provider-grid" id="providerGrid" role="radiogroup" aria-label="Provider">
@@ -570,8 +629,9 @@
                 <div class="model-form-footer">
                   <div class="form-actions">
                     <button type="submit">Save provider</button>
-                    <button type="button" id="modelTestButton" class="secondary">Test connection</button>
+                    <button type="button" id="modelTestButton" class="secondary" aria-describedby="modelTestNotice">Test connection</button>
                   </div>
+                  <p class="muted small" id="modelTestNotice">Testing sends a request to the selected provider and may incur charges.</p>
                   <p class="muted small" id="modelTestResult" role="status"></p>
                 </div>
               </form>

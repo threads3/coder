@@ -124,6 +124,7 @@ function setMessage(text, isError = true) {
   el.textContent = text || '';
   el.classList.toggle('success', !!text && !isError);
   el.classList.toggle('error', !!text && isError);
+  if ($('decisionDialog').open) $('decisionError').textContent = isError ? text || '' : '';
   // Mobile feedback is fixed above the fixed composer. Its appearance changes
   // the amount of bottom scroll space the chat must reserve, otherwise the
   // banner itself becomes an unavoidable overlay over end-of-thread approvals.
@@ -174,6 +175,13 @@ function updateConnectFocus(connected) {
   const card = $('tokenCard');
   if (!card) return;
   const main = card.closest('main') || document.body;
+  if (!connected) {
+    $('decisionDialog').close();
+    showNavigation(false);
+    if ($('launcher').open) $('launcher').close();
+  }
+  document.querySelector('.topbar').inert = !connected;
+  $('taskSplitter').inert = !connected;
   document.querySelector('.sidebar').toggleAttribute('inert', !connected);
   for (const child of main.children) {
     if (child === card) continue;
@@ -351,7 +359,17 @@ function taskLabel(task) {
   if (task.issue_number) return '#' + task.issue_number + ' ' + (task.issue_title || '');
   if (task.issue_title) return task.issue_title;
   const openingTitle = task.opening_title || openingTitleFromMessages(task.operator_messages);
-  if (openingTitle) return openingTitle;
+  if (openingTitle) {
+    // Only shorten recognizable examples. The original message and search
+    // index remain intact, even for a localized prompt.
+    for (const card of document.querySelectorAll('[data-suggested-prompt]')) {
+      const prefix = openingTitle.replace(/…$/, '');
+      if (prefix.length >= 32 && card.dataset.suggestedPrompt.startsWith(prefix)) {
+        return card.querySelector('.suggestion-title').textContent;
+      }
+    }
+    return openingTitle;
+  }
   const repository = String(task.repository || '').replace(/[\/]+$/, '');
   const name = repository ? repository.split(/[\/]/).pop() : '';
   return name ? name + ' · ' + task.task_id.replace(/^task-/, '').slice(0, 8) : task.task_id;
@@ -919,8 +937,9 @@ function renderTasks(warnings) {
   const warningBox = $('taskWarnings');
   warningBox.textContent = warnings.length ? warnings.join('\n') : '';
   // Keep history accessible even when a filter hides every match.
-  $('tasksWorkspace').classList.toggle('first-task', !state.tasks.length && !warnings.length && !state.taskFilter);
+  document.querySelector('.tasks-card').classList.toggle('hidden', !state.tasks.length && !warnings.length && !state.taskFilter);
   const rows = $('taskRows');
+  const focusID = rows.contains(document.activeElement) ? document.activeElement.dataset.session : null;
   rows.textContent = '';
   const filter = state.taskFilter.trim().toLowerCase();
   const visibleTasks = !filter ? state.tasks : state.tasks.filter((task) => {
@@ -934,7 +953,7 @@ function renderTasks(warnings) {
     // prompt. The list response carries a bounded projection; tasks without
     // recorded deliveries simply contribute nothing.
     const artifactNames = Array.isArray(task.artifact_files) ? task.artifact_files.join(' ') : '';
-    return [task.task_id, taskLabel(task), taskContextValue(task), task.repository, task.model, task.approval_mode, thread.status, artifactNames, task.remote ? 'remote' : 'local']
+    return [task.task_id, taskLabel(task), task.opening_title, taskContextValue(task), task.repository, task.model, task.approval_mode, thread.status, artifactNames, task.remote ? 'remote' : 'local']
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
@@ -962,14 +981,16 @@ function renderTasks(warnings) {
     return 'rest';
   };
   const groupOrder = ['awaiting', 'active', 'rest', 'archived'];
-  const groupTitles = { awaiting: t('Waiting for your approval'), active: t('In progress'), rest: t('Sessions'), archived: t('Archived') };
+  const groupTitles = { awaiting: t('Waiting for your approval'), active: t('In progress'), rest: t('Other sessions'), archived: t('Archived') };
   const grouped = { awaiting: [], active: [], rest: [], archived: [] };
   for (const task of visibleTasks) grouped[groupOf(task)].push(task);
   // The server list is oldest-first, which buried new and pending work under
   // history (C30); reversing inside each group puts recent sessions on top.
   for (const key of groupOrder) grouped[key].reverse();
+  const headers = new Map();
   const orderedTasks = [];
-  const archivedOpen = state.archivedGroupOpen === true;
+  const archivedOpen = state.archivedGroupOpen === true || !!filter;
+  let archivedToggle;
   for (const key of groupOrder) {
     if (!grouped[key].length) continue;
     if (key === 'archived' && !archivedOpen) {
@@ -984,21 +1005,23 @@ function renderTasks(warnings) {
         state.archivedGroupOpen = true;
         renderTasks(state.taskWarnings || []);
       });
-      rows.appendChild(toggle);
+      archivedToggle = toggle;
       continue;
     }
-    if (visibleTasks.length > 1) {
+    if (key !== 'rest' || orderedTasks.length > 0) {
       const header = el('div', 'task-group-header');
       header.appendChild(el('span', 'task-group-title', groupTitles[key]));
       header.appendChild(el('span', 'task-group-count', String(grouped[key].length)));
-      rows.appendChild(header);
+      headers.set(grouped[key][0], header);
     }
     orderedTasks.push(...grouped[key]);
   }
   for (const task of orderedTasks) {
+    if (headers.has(task)) rows.appendChild(headers.get(task));
     const thread = state.statuses.get(task.task_id);
     const item = el('div', 'task-row' + (task.task_id === state.selected ? ' selected' : ''));
     item.tabIndex = 0;
+    item.dataset.session = task.task_id;
     item.setAttribute('role', 'option');
     item.setAttribute('aria-selected', task.task_id === state.selected ? 'true' : 'false');
     item.addEventListener('click', () => selectTask(task.task_id));
@@ -1017,9 +1040,10 @@ function renderTasks(warnings) {
     });
 
     const top = el('div', 'task-row-top');
-    top.appendChild(statusBadge(thread && thread.status ? thread.status : (task.thread_id ? 'loading' : 'queued')));
-    top.appendChild(el('div', 'task-row-title', taskLabel(task)));
     const pendingCount = thread && Array.isArray(thread.pending) ? thread.pending.length : 0;
+    top.appendChild(pendingCount ? statusBadge('paused', t('Needs review')) :
+      statusBadge(thread?.status || (task.thread_id ? 'loading' : 'queued')));
+    top.appendChild(el('div', 'task-row-title', taskLabel(task)));
     if (pendingCount) top.appendChild(el('span', 'pending-count', String(pendingCount)));
 
     // C31: the second line carries what actually distinguishes sessions —
@@ -1030,6 +1054,7 @@ function renderTasks(warnings) {
       ? task.artifact_files.slice(0, 3).join(' · ') + (task.artifact_files.length > 3 ? t(' · +{count} more', { count: task.artifact_files.length - 3 }) : '')
       : '';
     const contextLine = el('div', 'task-row-context', artifactBits || taskContextLabel(task));
+    if (!contextLine.textContent) contextLine.hidden = true;
     const meta = el('div', 'task-row-meta');
     // Healthy routing/registration lifecycle is operational noise in a session
     // list: every healthy row would repeat local/remote/assignment-active and
@@ -1052,7 +1077,9 @@ function renderTasks(warnings) {
 
     item.append(top, contextLine, meta);
     rows.appendChild(item);
+    if (task.task_id === focusID) item.focus({ preventScroll: true });
   }
+  if (archivedToggle) rows.appendChild(archivedToggle);
   // Periodic task refreshes may be the first place a ready/running transition
   // is observed while the detail pane is already open. Keep the revision
   // submit state tied to that fresh projection instead of waiting for a
@@ -1118,7 +1145,11 @@ async function selectTask(id) {
   // refresh of the same detail view and must not erase the draft.
   state.selectedDetail = null;
   hideQuoteSelectionButton();
-  if (selectionChanged) abortTranscriptStream();
+  if (selectionChanged) {
+    $('decisionDialog').close();
+    abortTranscriptStream();
+    if (phoneLayout.matches) window.scrollTo(0, 0);
+  }
   state.artifactSeq++;
   state.openArtifact = '';
   state.openArtifactTask = '';
@@ -1701,6 +1732,9 @@ function transcriptTimeLabel(value) {
 
 function appendTranscriptRole(card, label, timeValue) {
   const role = el('div', 'transcript-role');
+  if (card.classList.contains('assistant')) {
+    role.appendChild(document.querySelector('.brand-mark .coder-glyph').cloneNode(true));
+  }
   role.appendChild(el('span', 'transcript-role-name', label));
   const time = transcriptTimeLabel(timeValue);
   if (time) {
@@ -2500,14 +2534,21 @@ async function refreshServiceInfo() {
   if (!state.token || request !== state.serviceInfoSeq || typeof info?.default_approval_mode !== 'string') return;
   state.serviceInfo = info;
   updateCreateFormPreviews();
+  updateModelGuidance();
 }
 
 function updateCreateFormPreviews() {
   const info = state.serviceInfo || {};
   $('setupNotice').classList.toggle('hidden', !info.model_setup_required);
-  $('serviceModelPin').classList.toggle('hidden', !info.model_pinned);
-  $('serviceModelPin').textContent = info.model_pinned
-    ? t('This service uses --model. It takes priority over the saved default.') : '';
+  updateQuickModel();
+  const summary = $('serviceModelPin');
+  summary.classList.toggle('hidden', !info.default_model || !!info.model_setup_required);
+  summary.replaceChildren();
+  if (info.default_model && !info.model_setup_required) {
+    const sources = { launch: t('Startup flag --model'), saved: t('Saved default'), auto: t('Automatic selection') };
+    summary.append(t('New tasks use'), el('strong', '', info.default_model));
+    if (sources[info.model_source]) summary.append(el('span', 'model-origin', sources[info.model_source]));
+  }
   document.querySelectorAll('input[name="model"][list="modelSpecOptions"]').forEach((input) => {
     input.placeholder = info.default_model ? t('Service default: {model}', { model: info.default_model }) : t('service default');
   });
@@ -2953,7 +2994,9 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
       });
       actions.appendChild(branch);
     }
-    card.appendChild(actions);
+    const reply = card.querySelector('.reply-actions');
+    if (reply) reply.appendChild(actions);
+    else card.appendChild(actions);
   }
   parent.appendChild(card);
   return true;
@@ -4346,6 +4389,7 @@ async function refreshSelectedPublicationStatus(options = {}) {
 function renderDetail() {
   const detail = state.selectedDetail;
   $('detailEmpty').classList.toggle('hidden', !!detail);
+  $('detailPanelArtifacts').classList.toggle('standalone-result', !!detail?.empty_workspace);
   $('detailContent').classList.toggle('hidden', !detail);
   // Toast and mobile scroll spacing both depend on the composer's real height.
   // Toggling the detail panels above can make it visible for the first time,
@@ -4361,6 +4405,8 @@ function renderDetail() {
   }
   const thread = state.statuses.get(detail.task_id) || {};
   $('detailTitle').textContent = taskLabel(detail);
+  $('detailTitle').title = detail.opening_title || taskLabel(detail);
+  if (document.body.dataset.view === 'tasks') $('viewTitle').textContent = taskLabel(detail);
   $('detailSubtitle').textContent = t((thread.status || 'loading')) + t(' · conversation-first workspace');
   renderBranchLineage(detail);
   const dl = $('detailMeta');
@@ -4552,12 +4598,16 @@ function renderApprovalNode(container, key, request, path, threadID) {
     const preview = el('div', 'approval-preview');
     appendToolStepInput(preview, request.tool, request.args);
     if (!preview.childNodes.length && toolInputPreview(request.args)) preview.appendChild(el('pre', 'transcript-code', toolInputPreview(request.args)));
+    // Long commands and file previews scroll independently inside the approval card.
+    for (const block of preview.querySelectorAll('pre')) block.tabIndex = 0;
     if (preview.childNodes.length) node.appendChild(preview);
   }
   const raw = el('details', 'approval-raw');
   raw.appendChild(el('summary', '', t('Technical details')));
   raw.appendChild(el('div', 'key', key));
-  raw.appendChild(el('pre', 'json-preview', approvalPreview(request)));
+  const rawRequest = el('pre', 'json-preview', approvalPreview(request));
+  rawRequest.tabIndex = 0;
+  raw.appendChild(rawRequest);
 
   if (nestedKeys.length) {
     // A deep task approval is an envelope for approvals inside the child
@@ -5435,16 +5485,20 @@ async function executeCancelRun(threadID, runID, discardQueued, recallable) {
 
 function renderPending(pending) {
   const box = $('pendingList');
-  const dock = box.closest('.docked-decisions');
-  if (dock) dock.classList.toggle('hidden', pending.length === 0);
+  const dock = $('decisionDock');
+  const dialog = $('decisionDialog');
+  if (!pending.length && dialog.open) dialog.close();
+  dock.classList.toggle('hidden', pending.length === 0);
+  $('reviewPending').classList.toggle('hidden', pending.length === 0);
   const detail = state.selectedDetail || {};
   // Pending decisions are immutable until answered. Periodic transcript
   // refreshes therefore normally redraw byte-for-byte the same controls, and
   // replacing those textareas would steal focus from an operator in the middle
   // of an outcome-unknown audit note. Skip only a fully identical render; any
   // changed key/prompt/effect/thread still rebuilds the decision surface.
-  const heading = dock?.querySelector('.decision-heading h3');
-  if (heading) heading.textContent = pending.length > 1 ? t('Decisions needed ({count})', { count: pending.length }) : t('Needs your decision');
+  const title = pending.length > 1 ? t('Decisions needed ({count})', { count: pending.length }) : t('Needs your decision');
+  $('pendingTitle').textContent = $('dialogDecisionTitle').textContent = $('pendingNotice').textContent = title;
+  updateMobileComposerInset();
   const renderKey = JSON.stringify({
     task: detail.task_id || '',
     thread: detail.thread_id || '',
@@ -5519,7 +5573,8 @@ function renderArtifactSummary(artifacts) {
       t('File changes'),
       { tone: patch.empty ? 'neutral' : 'success', label: patch.empty ? t('empty') : t('ready') },
       copy,
-      t('patch size {bytes} bytes · {count} excluded', { bytes: patch.size_bytes, count: patch.excluded_files })
+      state.selectedDetail?.empty_workspace && !patch.excluded_files ? ''
+        : t('patch size {bytes} bytes · {count} excluded', { bytes: patch.size_bytes, count: patch.excluded_files })
     );
   } else {
     appendArtifactSummaryCard(box, 'patch', t('File changes'), { tone: 'neutral', label: t('unavailable') }, t('Patch artifact has not been generated yet.'), '');
@@ -5914,6 +5969,9 @@ function appendDeliveredFilesSection(view, files) {
   const fileValidations = (detail.artifacts && detail.artifacts.patch && detail.artifacts.patch.file_validations) || {};
   for (const file of deliverable) {
     const row = el('div', 'delivered-file-row');
+    const extension = file.path.split('.').pop().toLowerCase();
+    const kind = ['csv', 'md', 'txt', 'json', 'py', 'js', 'ts', 'html'].includes(extension) ? extension : '';
+    if (kind) row.appendChild(el('span', 'file-kind kind-' + kind, kind.toUpperCase()));
     const name = el('span', 'delivered-file-name', file.path);
     name.title = file.path;
     row.appendChild(name);
@@ -5938,7 +5996,7 @@ function appendDeliveredFilesSection(view, files) {
     const actions = el('span', 'delivered-file-actions');
     if (!detail.remote) {
       const previewContainer = el('div', 'delivered-file-preview hidden');
-      const previewButton = el('button', 'secondary small-button', t('Preview'));
+      const previewButton = el('button', 'secondary small-button preview-file', t('Preview'));
       const download = el('button', 'secondary small-button download-file', t('Download'));
       previewButton.type = download.type = 'button';
       let generation = 0;
@@ -5993,7 +6051,8 @@ function appendDeliveredFilesSection(view, files) {
       actions.appendChild(previewButton);
       download.addEventListener('click', () => downloadWorkspaceFile(taskID, file.path, download, turn, preview));
       actions.appendChild(download);
-      const copyPath = copyButton(() => file.path, t('Copy workspace-relative path'), t('Copy path'));
+      const copyPath = copyButton(() => file.path, t('Copy path'), t('Copy path'));
+      copyPath.title = t('Copy workspace-relative path');
       copyPath.classList.add('copy-workspace-path');
       actions.appendChild(copyPath);
       row.appendChild(actions);
@@ -6468,7 +6527,7 @@ function refreshOpenArtifact(detail) {
       if (previous?.turn && versions && Array.from(versions.options).some((option) => option.value === previous.turn)) {
         versions.value = previous.turn;
         versions.dispatchEvent(new Event('change'));
-      } else if (previous?.open) row.querySelector('.delivered-file-actions button')?.click();
+      } else if (previous?.open) row.querySelector('.preview-file')?.click();
     }
   });
 }
@@ -6546,6 +6605,16 @@ async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = t
     state.openArtifact = openKey;
     state.openArtifactTask = taskID;
     renderArtifact(artifactName, text, truncated, markReviewed);
+    // Standalone reports should open directly on the deliverable. Leave
+    // explicit review flows, refreshes and multi-file patches untouched.
+    if (reviewIntent && openKey === 'patch.diff' && detail.empty_workspace && !detail.remote && !detail.issue_url && !truncated) {
+      const rows = view.querySelectorAll('.delivered-file-row');
+      const path = rows[0]?.querySelector('.delivered-file-name')?.textContent;
+      const size = detail.artifacts?.patch?.file_sizes?.[path];
+      if (rows.length === 1 && size > 0 && size <= 512 * 1024 && /\.(csv|txt|md|markdown)$/i.test(path)) {
+        rows[0].querySelector('.preview-file')?.click();
+      }
+    }
     if (!reviewedDigest && reviewedDigestPromise) {
       appendArtifactNotice(view, 'secure browser digest unavailable; artifact can be inspected but cannot be bound for publication');
     }
@@ -6631,6 +6700,7 @@ function clearIntakeDrafts() {
   const source = $('quickSource');
   if (source) source.value = '';
   $('quickIntakeForm').reset();
+  updateQuickModel();
   setProjectOpen(false);
   document.querySelector('.home-advanced').open = false;
   const form = $('intakeForm');
@@ -6673,6 +6743,15 @@ function setProjectOpen(open) {
   $('projectToggle').disabled = !!$('quickSource').value.trim();
   $('projectFields').classList.toggle('hidden', !open);
   $('projectToggle').setAttribute('aria-expanded', String(open));
+}
+
+function updateQuickModel() {
+  const button = $('quickModel');
+  const model = $('quickIntakeForm').elements.model.value.trim() || state.serviceInfo?.default_model || '';
+  button.hidden = !model;
+  button.textContent = model.split(':').slice(1).join(':') || model;
+  button.title = t('Choose task model') + ' · ' + model;
+  button.setAttribute('aria-label', button.textContent + ' · ' + t('Choose task model'));
 }
 
 function updateQuickSubmit() {
@@ -7135,6 +7214,13 @@ async function changeApprovalMode() {
       body: { approval_mode: mode, base_approval_mode: base },
     });
     detail.approval_mode = out.approval_mode || mode;
+    // A poll can replace the captured object while the write is in flight.
+    // Apply the receipt to the current task only, invalidate any older read
+    // and let refreshDetail coalesce the authoritative post-write refresh.
+    if (state.selectedDetail?.task_id === detail.task_id) {
+      state.selectedDetail.approval_mode = detail.approval_mode;
+      if (state.detailRefreshInFlight === detail.task_id) state.detailRefreshSeq++;
+    }
     const task = state.tasks.find((item) => item.task_id === detail.task_id);
     if (task) task.approval_mode = detail.approval_mode;
     setMessage(t('permission mode set to {mode}; it applies when the next agent operation is constructed; tools already executing are unchanged', { mode: t(detail.approval_mode) }), false);
@@ -7382,8 +7468,11 @@ function renderProviderGrid() {
     tile.appendChild(el('span', 'provider-tile-name', preset.label || option.textContent));
     if (preset.hint) tile.appendChild(el('span', 'provider-tile-hint', preset.hint));
     tile.addEventListener('click', () => {
-      if (select.value === option.value) return;
       const form = $('modelProviderForm');
+      if (select.value === option.value) {
+        if (!form.model.value) form.model.value = preset.model || '';
+        return;
+      }
       select.value = option.value;
       // A new provider never inherits another provider's pending credential
       // or endpoint. The saved key stays on the service.
@@ -7396,6 +7485,16 @@ function renderProviderGrid() {
     });
     grid.appendChild(tile);
   }
+  grid.addEventListener('keydown', (event) => {
+    const delta = {ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1}[event.key];
+    if (!delta || !event.target.closest('.provider-tile')) return;
+    event.preventDefault();
+    const tiles = [...grid.querySelectorAll('.provider-tile')];
+    const current = tiles.indexOf(event.target.closest('.provider-tile'));
+    const next = tiles[(current + delta + tiles.length) % tiles.length];
+    next.focus();
+    next.click();
+  });
 }
 
 function syncProviderGrid() {
@@ -7406,6 +7505,7 @@ function syncProviderGrid() {
     const active = tile.dataset.provider === select.value;
     tile.classList.toggle('active', active);
     tile.setAttribute('aria-checked', active ? 'true' : 'false');
+    tile.tabIndex = active ? 0 : -1;
   }
 }
 
@@ -7464,6 +7564,16 @@ async function loadModelsConfig() {
   }
 }
 
+function updateModelGuidance() {
+  const pinned = !!state.serviceInfo?.model_pinned;
+  $('modelDefaultForm').classList.toggle('hidden', pinned);
+  $('modelSetupHint').textContent = pinned
+    ? t('Saving a provider will not change the model selected at startup.')
+    : state.modelConfig?.default_model
+      ? t('Saving another provider keeps your current default model.')
+      : t('The first model you save becomes the default. You can return to your draft afterwards.');
+}
+
 function renderModelProviders(data) {
   const errorBox = $('modelConfigError');
   if (data.config_error) {
@@ -7475,10 +7585,13 @@ function renderModelProviders(data) {
   const cards = $('modelProviderCards');
   cards.textContent = '';
   const names = Object.keys(data.providers || {});
-  if (!names.length) {
+  const empty = !names.length && !data.default_model;
+  $('savedProviders').hidden = empty;
+  updateModelGuidance();
+  if (!names.length && !empty) {
     const empty = el('div', 'model-cards-empty');
     empty.appendChild(el('strong', '', t('No provider configured yet')));
-    empty.appendChild(el('span', 'muted small', t('Add one below — coder needs a model before it can think.')));
+    empty.appendChild(el('span', 'muted small', t('Choose a provider below to add its settings.')));
     cards.appendChild(empty);
   }
   for (const name of names) {
@@ -7515,9 +7628,6 @@ function renderModelProviders(data) {
     card.appendChild(actions);
     cards.appendChild(card);
   }
-  $('modelSetupHint').textContent = !data.default_model && !state.serviceInfo?.model_pinned
-    ? t('The first model you save becomes the default. Test the connection before saving. You can return to your draft afterwards.')
-    : t('Saving another provider keeps your current default model.');
   const defaultInput = $('modelDefaultInput');
   if (defaultInput && document.activeElement !== defaultInput) defaultInput.value = data.default_model || '';
 }
@@ -7763,6 +7873,8 @@ async function applyRoute() {
 }
 
 function setView(view, updateHash = true) {
+  if (view !== 'tasks') $('decisionDialog').close();
+  showNavigation(false);
   const normalized = VIEW_TITLES[view] ? view : 'tasks';
   hideQuoteSelectionButton();
   document.querySelectorAll('[data-view-section]').forEach((section) => {
@@ -7773,7 +7885,7 @@ function setView(view, updateHash = true) {
   });
   document.body.dataset.view = normalized;
   const title = $('viewTitle');
-  if (title) title.textContent = VIEW_TITLES[normalized];
+  if (title) title.textContent = normalized === 'tasks' ? (state.selectedDetail ? taskLabel(state.selectedDetail) : t('New task')) : VIEW_TITLES[normalized];
   if (updateHash) syncRoute();
   if ($('navOpsGroup').querySelector('.active')) {
     $('navOpsGroup').classList.remove('nav-group-collapsed');
@@ -7796,12 +7908,16 @@ function updateMobileComposerInset() {
   const height = composer.getBoundingClientRect().height;
   const feedback = $('message');
   const feedbackHeight = feedback && feedback.textContent ? Math.ceil(feedback.getBoundingClientRect().height + 8) : 0;
-  const inset = Math.max(132, Math.ceil(height + feedbackHeight + 18));
+  const pendingHeight = $('reviewPending').getBoundingClientRect().height;
+  const inset = Math.max(132, Math.ceil(height + feedbackHeight + (pendingHeight ? pendingHeight + 10 : 0) + 18));
+  document.documentElement.style.setProperty('--decision-inset', (pendingHeight ? pendingHeight + 10 : 0) + 'px');
   document.documentElement.style.setProperty('--mobile-composer-height', Math.ceil(height) + 'px');
   document.documentElement.style.setProperty('--mobile-composer-inset', inset + 'px');
 }
 
 function setDetailTab(tab) {
+  if (tab !== 'chat') $('decisionDialog').close();
+  if (phoneLayout.matches && document.querySelector('.detail-tab.active')?.dataset.detailTab !== tab) window.scrollTo(0, 0);
   const normalized = ['chat', 'runs', 'artifacts', 'delivery', 'operations'].includes(tab) ? tab : 'chat';
   if (normalized !== 'chat') hideQuoteSelectionButton();
   document.querySelectorAll('[data-detail-tab]').forEach((button) => {
@@ -7819,13 +7935,194 @@ function setDetailTab(tab) {
   syncRoute();
 }
 
+// Keep one session list across wide layouts and the mobile drawer.
+const phoneLayout = matchMedia('(max-width: 760px)');
+function showNavigation(open) {
+  open = open && !!state.token && phoneLayout.matches;
+  const sidebar = $('navigation');
+  $('openNavigation').setAttribute('aria-expanded', String(open));
+  $('navBackdrop').hidden = !open;
+  document.body.classList.toggle('navigation-open', open);
+  document.querySelector('.main-shell').inert = open;
+  if (open) {
+    sidebar.setAttribute('role', 'dialog');
+    sidebar.setAttribute('aria-modal', 'true');
+    $('closeNavigation').focus();
+  } else {
+    sidebar.removeAttribute('role');
+    sidebar.removeAttribute('aria-modal');
+    if (phoneLayout.matches && sidebar.contains(document.activeElement)) $('openNavigation').focus();
+  }
+}
+
+function filterSessions(open) {
+  const field = $('taskFilter');
+  field.classList.toggle('hidden', !open);
+  $('filterToggle').setAttribute('aria-expanded', String(open));
+  if (open) field.focus();
+  else {
+    field.value = state.taskFilter = '';
+    renderTasks(state.taskWarnings || []);
+    $('filterToggle').focus();
+  }
+}
+
+function insertTemplate(text) {
+  if (!text || $('quickPrompt').disabled) return;
+  if (state.selected || document.body.dataset.view !== 'tasks') selectTask('');
+  const prompt = $('quickPrompt');
+  prompt.focus();
+  const prefix = prompt.value.trim() ? (prompt.value.endsWith('\n') ? '\n' : '\n\n') : '';
+  const start = prefix ? prompt.value.length : 0;
+  prompt.setSelectionRange(start, prompt.value.length);
+  if (!document.execCommand || !document.execCommand('insertText', false, prefix + text)) {
+    prompt.setRangeText(prefix + text, start, prompt.value.length, 'end');
+  }
+  prompt.dispatchEvent(new Event('input'));
+  prompt.scrollTop = prompt.scrollHeight;
+}
+
+function taskTemplates() {
+  const examples = Array.from(document.querySelectorAll('[data-suggested-prompt]'), (button) => [
+    button.querySelector('.suggestion-title').textContent, button.dataset.suggestedPrompt,
+  ]);
+  return examples.concat([
+    [t('Compare two options'), t('Compare a monthly plan at $12 per month and an annual plan at $108. Calculate the break-even month, show the assumptions and save a comparison table to plans.md.')],
+    [t('Prepare a launch checklist'), t('Draft a checklist for releasing an open-source project. Include documentation, clean installation, smoke testing and rollback. Save it to checklist.md. Do not publish anything.')],
+    [t('Build a small web page'), t('Make a standalone index.html with an accessible focus timer. Include start, pause and reset controls, keyboard support and a mobile layout. Use no external dependencies.')],
+  ]);
+}
+
+// A static set of curves shares a single gradient. No animation loop or
+// external assets are needed on the initial route.
+function drawHomeMark() {
+  const ribbons = $('ribbons');
+  for (let i = 0; i < 24; i++) {
+    const curve = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    const y = i * 2;
+    curve.setAttribute('d', 'M0 ' + (46+y) +
+      ' C153 ' + (170-y*2.2) + ' 200 ' + (-53+y*4) + ' 410 66' +
+      ' S634 ' + (-45+y*4.2) + ' 820 ' + (85-y));
+    curve.setAttribute('opacity', String(0.28 + 0.18 * Math.cos(i / 4)));
+    ribbons.appendChild(curve);
+  }
+}
+
+function installWorkspaceNavigation() {
+  drawHomeMark();
+  const dialog = $('launcher');
+  const field = $('launcherSearch');
+  const results = $('launcherResults');
+  const tabs = dialog.querySelectorAll('[data-scope]');
+  let scope;
+  let active;
+  const highlight = (index) => {
+    const items = results.querySelectorAll('button');
+    if (!items.length) return;
+    active = (index + items.length) % items.length;
+    items.forEach((item, i) => {
+      item.classList.toggle('highlight', i === active);
+      item.setAttribute('aria-selected', String(i === active));
+    });
+    field.setAttribute('aria-activedescendant', items[active].id);
+    items[active].scrollIntoView({block: 'nearest'});
+  };
+  const render = () => {
+    const query = field.value.trim().toLowerCase();
+    results.replaceChildren();
+    field.removeAttribute('aria-activedescendant');
+    let count = 0;
+    const add = (kind, name, detail, action, keywords = '') => {
+      if (scope !== 'all' && scope !== kind) return;
+      if (query && ![name, detail, keywords].join(' ').toLowerCase().includes(query)) return;
+      const button = el('button', 'launcher-item');
+      button.id = 'match-' + count++;
+      button.type = 'button';
+      button.tabIndex = -1;
+      button.setAttribute('role', 'option');
+      const icon = $(kind === 'templates' ? 'openTemplates' : kind === 'sessions' ? 'openSearch' : 'navCompose').querySelector('svg');
+      const copy = el('span', 'match-copy');
+      copy.append(el('strong', '', name), el('span', '', detail));
+      button.append(icon.cloneNode(true), copy, el('span', 'match-type', kind === 'sessions' ? t('Sessions') : kind === 'templates' ? t('Template') : t('Action')));
+      button.onclick = () => { dialog.close(); action(); };
+      results.appendChild(button);
+    };
+    for (const tab of tabs) tab.setAttribute('aria-pressed', String(tab.dataset.scope === scope));
+    add('actions', t('New task'), t('Describe the task'), () => $('navCompose').click());
+    for (const task of [...state.tasks].reverse()) {
+      add('sessions', taskLabel(task), task.artifact_files?.join(' · ') || taskContextLabel(task), () => selectTask(task.task_id),
+        [task.task_id, task.opening_title, task.repository, task.model, taskContextValue(task)].join(' '));
+    }
+    for (const [name, text] of taskTemplates()) add('templates', name, text, () => insertTemplate(text));
+    add('actions', t('Models'), t('Model settings'), () => setView('models'));
+    add('actions', t('Scan tasks'), t('Find existing tasks'), scanTasks);
+    if (!$('emptyIntakeButton').disabled) add('actions', t('More task options'), t('New task'), () => $('emptyIntakeButton').click());
+    add('actions', $('themeToggle').title, t('Switch theme'), () => $('themeToggle').click());
+    $('matchCount').textContent = count ? t('{count} results', { count }) : t('No matches. Try a different search.');
+    if (count) highlight(0);
+  };
+  const open = (kind) => {
+    if (!state.token || document.querySelector('dialog[open], [aria-modal=true]:not(.hidden):not(#navigation)')) return;
+    showNavigation(false);
+    scope = kind;
+    field.value = '';
+    if (!dialog.open) dialog.showModal();
+    render();
+    field.focus();
+  };
+  field.addEventListener('input', render);
+  for (const tab of tabs) tab.onclick = () => { scope = tab.dataset.scope; render(); field.focus(); };
+  field.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      results.querySelector('.highlight')?.click();
+    } else if (['ArrowUp', 'ArrowDown'].includes(event.key)) {
+      event.preventDefault();
+      highlight(active + (event.key === 'ArrowUp' ? -1 : 1));
+    }
+  });
+  dialog.onclick = (event) => {
+    const r = dialog.getBoundingClientRect();
+    if (event.target === dialog && (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom)) dialog.close();
+  };
+  $('openNavigation').onclick = () => showNavigation(true);
+  $('closeNavigation').onclick = $('navBackdrop').onclick = () => showNavigation(false);
+  phoneLayout.addEventListener('change', () => showNavigation(false));
+  $('closeLauncher').onclick = () => dialog.close();
+  $('openSearch').onclick = () => open('all');
+  $('openTemplates').onclick = $('browseTemplates').onclick = () => open('templates');
+  $('searchKey').dataset.key = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
+  $('filterToggle').onclick = () => filterSessions($('taskFilter').classList.contains('hidden'));
+  document.addEventListener('keydown', (event) => {
+    if (event.isComposing || !state.token || dialog.open || event.defaultPrevented) return;
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      open('all');
+      return;
+    }
+    if (!document.body.classList.contains('navigation-open')) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      showNavigation(false);
+    }
+    if (event.key === 'Tab') {
+      const items = [...$('navigation').querySelectorAll('a,button,input,[tabindex="0"]')].filter((node) => !node.disabled && node.getClientRects().length);
+      if (document.activeElement === items[event.shiftKey ? 0 : items.length - 1]) {
+        event.preventDefault();
+        items[event.shiftKey ? items.length - 1 : 0].focus();
+      }
+    }
+  });
+}
+
 function installSplitter() {
   const splitter = $('taskSplitter');
-  const grid = $('tasksWorkspace');
+  const grid = document.querySelector('.app-shell');
   if (!splitter || !grid) return;
   const minWidth = 270;
   const maxWidth = 620;
-  const defaultWidth = 360;
+  const defaultWidth = 278;
   const applyWidth = (width, persist) => {
     const bounded = Math.max(minWidth, Math.min(maxWidth, Math.round(width)));
     grid.style.setProperty('--tasks-pane-width', bounded + 'px');
@@ -7911,6 +8208,7 @@ function installRailTooltips() {
   document.body.appendChild(tip);
   let owner = null;
   const show = (target) => {
+    if (target.matches('.nav-link, .brand') && target.querySelector('span:last-of-type')?.getClientRects().length) return;
     const label = target.getAttribute('aria-label') || target.dataset.railTitle || target.title || '';
     if (!label) return;
     owner = target;
@@ -8048,6 +8346,7 @@ function install() {
     const code = command.querySelector('code');
     if (code) command.appendChild(copyButton(() => code.textContent, t('Copy to clipboard')));
   }
+  installWorkspaceNavigation();
   installRailTooltips();
   updateConnectionStatus();
   $('themeToggle').addEventListener('click', () => {
@@ -8064,9 +8363,8 @@ function install() {
       if (first) first.focus();
     }
     if (event.key === 'Escape') {
-      event.target.value = '';
-      state.taskFilter = '';
-      renderTasks(state.taskWarnings);
+      event.preventDefault();
+      filterSessions(false);
     }
   });
   document.addEventListener('keydown', (event) => {
@@ -8076,11 +8374,11 @@ function install() {
     // legacy single-key operations shortcuts. Otherwise typing "Review" into
     // the composer would lose its first letter to refresh, and a slash would
     // jump to the session filter instead of becoming message text.
+    if (!state.token || $('launcher').open) return;
     const conversationTyping = composerCanCaptureConversationKey();
     if (event.key === '/' && !typing && !conversationTyping) {
       event.preventDefault();
-      setView('tasks');
-      $('taskFilter').focus();
+      $('openSearch').click();
     }
     if ((event.key === 'r' || event.key === 'R') && !typing && !conversationTyping && !event.metaKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault();
@@ -8209,8 +8507,15 @@ function install() {
     if (!state.selected) $('quickPrompt').focus();
   });
   const options = document.querySelector('.home-advanced');
+  const modelField = $('quickIntakeForm').elements.model;
+  modelField.addEventListener('input', updateQuickModel);
+  $('quickModel').onclick = () => {
+    options.open = true;
+    modelField.focus();
+    modelField.select();
+  };
   document.addEventListener('click', (event) => {
-    if (options.open && !options.contains(event.target)) options.open = false;
+    if (options.open && !options.contains(event.target) && !$('quickModel').contains(event.target)) options.open = false;
   });
   options.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
@@ -8298,28 +8603,7 @@ function install() {
     }
   });
   document.querySelectorAll('[data-suggested-prompt]').forEach((button) => {
-    button.addEventListener('click', () => {
-      const prompt = $('quickPrompt');
-      const suggestion = button.dataset.suggestedPrompt || '';
-      if (!suggestion) return;
-      // A template must never silently destroy an in-progress draft (C21):
-      // empty input fills directly, existing text is appended after a blank
-      // line through the undoable editing path so ctrl/cmd-Z restores the
-      // pre-template state exactly.
-      if (!prompt.value.trim()) {
-        prompt.value = suggestion;
-      } else {
-        prompt.focus();
-        prompt.selectionStart = prompt.value.length;
-        prompt.selectionEnd = prompt.value.length;
-        const insertion = (prompt.value.endsWith('\n') ? '\n' : '\n\n') + suggestion;
-        if (!document.execCommand || !document.execCommand('insertText', false, insertion)) {
-          prompt.value += insertion;
-        }
-      }
-      prompt.dispatchEvent(new Event('input'));
-      prompt.focus();
-    });
+    button.addEventListener('click', () => insertTemplate(button.dataset.suggestedPrompt));
   });
   // C38: automation cost is previewed live before creation. The panel reads
   // the same fields the submit will use, so the operator learns — before
@@ -8392,6 +8676,20 @@ function install() {
       if (longBody) longBody.open = true;
     }
     updateFeedbackDraftButton(true);
+  });
+  // Move the live form instead of cloning it. The same decision, draft and
+  // disabled state are used before, during and after the enlarged preview.
+  const review = $('decisionDialog');
+  $('expandDecision').onclick = $('reviewPending').onclick = () => {
+    if (review.open || $('reviewPending').classList.contains('hidden')) return;
+    $('decisionError').textContent = '';
+    review.appendChild($('pendingList'));
+    review.showModal();
+    review.scrollTop = 0;
+  };
+  $('closeDecision').onclick = () => review.close();
+  review.addEventListener('close', () => {
+    if (!review.open) $('decisionDock').appendChild($('pendingList'));
   });
   $('openDeliveryButton').addEventListener('click', () => {
     const target = $('openDeliveryButton').dataset.targetTab || 'delivery';

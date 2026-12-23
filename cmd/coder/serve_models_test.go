@@ -15,17 +15,10 @@ import (
 func newModelsTestAPI(t *testing.T) (*httptest.Server, string) {
 	t.Helper()
 	state := t.TempDir()
-	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
-	if err != nil {
-		t.Fatal(err)
-	}
-	service, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: "control-token"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = service.Close() })
-	control := serviceControl{state: state, service: service}
-	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	// Model routes use the real operator middleware and configuration files.
+	// They do not need a worker or a background queue writing into TempDir.
+	control := serviceControl{state: state}
+	api := httptest.NewServer(control.handler("control-token", http.NotFoundHandler()))
 	t.Cleanup(api.Close)
 	return api, state
 }
@@ -191,18 +184,19 @@ func TestLiveModelDefaults(t *testing.T) {
 		t.Setenv(name, "")
 	}
 	api, state := newModelsTestAPI(t)
-	check := func(want string, needsSetup bool) {
+	check := func(want, source string, needsSetup bool) {
 		t.Helper()
 		code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/service", "control-token", nil)
 		var info struct {
-			Model string `json:"default_model"`
-			Setup bool   `json:"model_setup_required"`
+			Source string `json:"model_source"`
+			Model  string `json:"default_model"`
+			Setup  bool   `json:"model_setup_required"`
 		}
-		if code != http.StatusOK || json.Unmarshal(body, &info) != nil || info.Model != want || info.Setup != needsSetup {
+		if code != http.StatusOK || json.Unmarshal(body, &info) != nil || info.Model != want || info.Source != source || info.Setup != needsSetup {
 			t.Fatalf("service defaults %d: %s", code, body)
 		}
 	}
-	check("", true)
+	check("", "auto", true)
 	c := serviceControl{state: state}
 	for _, model := range []string{"openai:first", "openai:second"} {
 		code, body := serviceControlRequest(t, api.Client(), "PUT", api.URL+"/coder/v1/config/models", "control-token", map[string]any{
@@ -211,12 +205,18 @@ func TestLiveModelDefaults(t *testing.T) {
 		if code != http.StatusOK {
 			t.Fatalf("saving config %d: %s", code, body)
 		}
-		check(model, false)
+		check(model, "saved", false)
 		if got, err := c.modelForNewTask(""); err != nil || got != model {
 			t.Fatalf("new session model %q: %v", got, err)
 		}
 	}
 	c.launch.Model = "openai:pinned"
+	rec := httptest.NewRecorder()
+	c.serviceInfo(rec, httptest.NewRequest(http.MethodGet, "/coder/v1/service", nil))
+	var info map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil || info["model_source"] != "launch" || info["default_model"] != c.launch.Model {
+		t.Fatalf("pinned model source: %s", rec.Body)
+	}
 	if got, err := c.modelForNewTask(""); err != nil || got != c.launch.Model {
 		t.Fatalf("service model %q: %v", got, err)
 	}

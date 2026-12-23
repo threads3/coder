@@ -514,6 +514,8 @@ async function main() {
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#tokenCard').classList.contains('hidden') && document.querySelector('#connectionStatus').textContent === 'Connected'`), 'operator connection');
     await waitFor(async () => await cdp.evaluate(`!!document.querySelector('.empty-state') || !!document.querySelector('.task-list-empty')`), 'empty task shell');
     await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#setupNotice').getClientRects().length`), 'first-run model guidance');
+    assert.equal(await cdp.evaluate(`document.querySelector('#quickModel').getClientRects().length`), 0,
+      'an unconfigured model leaves no empty picker in the composer');
     await cdp.evaluate(`(() => {
       const prompt = document.querySelector('#quickPrompt');
       prompt.value = 'Keep this draft';
@@ -521,6 +523,16 @@ async function main() {
       document.querySelector('#setupNotice button').click();
     })()`);
     await waitFor(async () => await cdp.evaluate(`document.body.dataset.view === 'models' && !!state.modelConfig`), 'model editor');
+    await runAccessibilityScan(cdp, 'first model setup');
+    assert.equal(await cdp.evaluate(`(() => {
+      const tile = document.querySelector('.provider-tile[aria-checked=true]');
+      const form = document.querySelector('#modelProviderForm');
+      form.elements.api_key.value = 'offline-placeholder';
+      tile.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      const changed = document.activeElement !== tile && !form.elements.api_key.value;
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      return changed && document.activeElement === tile && tile.getAttribute('aria-checked') === 'true';
+    })()`), true, 'provider arrows update the selection without carrying a pending key across providers');
     await cdp.evaluate(`(() => {
       const form = document.querySelector('#modelProviderForm');
       form.elements.model.value = 'gpt-5-mini';
@@ -528,6 +540,7 @@ async function main() {
       form.requestSubmit();
     })()`);
     await waitFor(async () => await cdp.evaluate(`state.serviceInfo?.default_model === 'openai:gpt-5-mini' && !state.serviceInfo.model_setup_required`), 'saved default applied to live service');
+    assert.equal(await cdp.evaluate(`document.querySelector('#serviceModelPin .model-origin')?.textContent`), 'Saved default');
     await cdp.evaluate(`document.querySelector('#returnToTask').click()`);
     assert.equal(await cdp.evaluate(`document.querySelector('#quickPrompt').value`), 'Keep this draft');
     await cdp.evaluate(`document.querySelector('#quickPrompt').value = ''; updateQuickSubmit()`);
@@ -574,6 +587,25 @@ async function main() {
     assert.deepEqual(starter, { startsHere: true, example: true, focused: true, busy: true, attached: true, removed: true, emptyHistoryHidden: true });
     await cdp.evaluate(`document.querySelector('#quickPrompt').value = ''; updateQuickSubmit()`);
 
+    const launcherContract = await cdp.evaluate(`(() => {
+      const field = document.querySelector('#launcherSearch');
+      const prompt = document.querySelector('#quickPrompt');
+      prompt.value = 'existing draft';
+      document.querySelector('#browseTemplates').click();
+      const opened = field === document.activeElement && document.querySelector('#launcher').open;
+      field.value = 'focus timer';
+      field.dispatchEvent(new Event('input'));
+      const count = document.querySelectorAll('#launcherResults button').length;
+      field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      const kept = prompt.value.startsWith('existing draft') && prompt.value.includes('index.html');
+      prompt.value = '';
+      prompt.dispatchEvent(new Event('input'));
+      return [opened, count, kept, !document.querySelector('#launcher').open, document.activeElement === prompt];
+    })()`);
+    assert.deepEqual(launcherContract, [true, 1, true, true, true], 'template search appends an editable draft without sending');
+    await cdp.evaluate(`document.querySelector('#openSearch').click()`);
+    await runAccessibilityScan(cdp, 'quick search dialog');
+    await cdp.evaluate(`document.querySelector('#closeLauncher').click()`);
     // Browser-language detection is the default onboarding path: without any
     // stored preference, a primary zh-CN locale must open the Chinese product
     // surface. The explicit switch below then proves operator choice persists.
@@ -1139,12 +1171,34 @@ async function main() {
     let detailAfterPermission = await apiRequest(baseURL, token, '/coder/v1/tasks/' + intake.task_id);
     assert.equal(detailAfterPermission.approval_mode, 'ask', 'browser permission control persists ask');
     assert.equal(await cdp.evaluate(`document.querySelector('#approvalModeValue').textContent`), 'Ask every time', 'visible permission value tracks durable ask with the canonical C16 label');
-    await cdp.evaluate(`(() => {
-      const select = document.querySelector('#approvalModeSelect');
-      select.value = 'auto';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
+    // Reproduce a pre-write read returning after a successful permission change.
+    // Hold only that read. Both permission changes still use the real service.
+    const restoredPermission = await cdp.evaluate(`(async () => {
+      while (state.detailRefreshInFlight) await new Promise(resolve => setTimeout(resolve, 25));
+      const snapshot = JSON.stringify(state.selectedDetail);
+      const originalFetch = window.fetch;
+      const label = () => document.querySelector('#approvalModeValue').textContent;
+      let release;
+      window.fetch = () => new Promise(resolve => { release = () => resolve(new Response(snapshot)); });
+      let staleRead;
+      try {
+        staleRead = refreshDetail(false);
+      } finally {
+        window.fetch = originalFetch;
+      }
+      document.querySelector('#approvalModeSelect').value = 'auto';
+      const write = changeApprovalMode();
+      // A separate refresh can replace the object captured by the change handler.
+      state.selectedDetail = JSON.parse(snapshot);
+      await write;
+      const afterWrite = label();
+      release();
+      await staleRead;
+      return [afterWrite, label()];
     })()`);
-    await waitFor(async () => await cdp.evaluate(`state.selectedDetail && state.selectedDetail.approval_mode === 'auto'`), 'permission mode restored to auto', 5000);
+    assert.deepEqual(restoredPermission, ['Auto-approve by policy', 'Auto-approve by policy'],
+      'a stale read must not roll back the confirmed permission in the composer');
+    await waitFor(async () => await cdp.evaluate(`state.selectedDetail?.approval_mode === 'auto' && !state.changingApprovalMode`), 'permission mode restored to auto', 5000);
     detailAfterPermission = await apiRequest(baseURL, token, '/coder/v1/tasks/' + intake.task_id);
     assert.equal(detailAfterPermission.approval_mode, 'auto', 'browser permission control restores auto for the remaining fixture');
     assert.equal(await cdp.evaluate(`document.querySelector('#approvalModeValue').textContent`), 'Auto-approve by policy', 'visible permission value tracks restored auto with the canonical C16 label');
@@ -2489,6 +2543,7 @@ async function main() {
     // visible; then scan every detail tab in its active state because hidden
     // tab panels are outside axe's meaningful visibility tree.
     await cdp.evaluate(`(() => {
+      setDetailTab('chat');
       renderPending([{
         key: 'approval-accessibility-fixture',
         prompt: {
@@ -2524,6 +2579,36 @@ async function main() {
       rawKey: 'approval-accessibility-fixture',
     }, 'approval leads with a plain question, the exact command and two primary choices; expert answers and audit JSON stay one click away');
     log('approval card offers session grant for routine commands');
+
+    await cdp.evaluate(`document.querySelector('#expandDecision').click()`);
+    await runAccessibilityScan(cdp, 'expanded approval dialog');
+    assert.equal(await cdp.evaluate(`(() => {
+      const dialog = document.querySelector('#decisionDialog');
+      if (!dialog.open || !dialog.querySelector('button[data-decision=approve]')) return false;
+      dialog.querySelector('.approval-more').open = true;
+      const editor = dialog.querySelector('[data-inline-kind=command]');
+      editor.value = 'printf revised-command';
+      editor.dispatchEvent(new Event('input'));
+      dialog.querySelector('#closeDecision').click();
+      return !dialog.open;
+    })()`), true, 'review can be closed without a decision');
+    await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#decisionDock #pendingList')`), 'return approval card to chat');
+    assert.equal(await cdp.evaluate(`document.querySelector('#decisionDock [data-inline-kind=command]').value`),
+      'printf revised-command', 'the same editable approval survives the return to chat');
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('#reviewPending').offsetHeight > 0`), 'phone approval shortcut');
+    assert.equal(await cdp.evaluate(`(() => {
+      const button = document.querySelector('#reviewPending');
+      const reachable = button.getBoundingClientRect().bottom <= innerHeight && !document.querySelector('#decisionDock').offsetHeight;
+      button.click();
+      const editor = document.querySelector('#decisionDialog[open] [data-inline-kind=command]');
+      return reachable && editor?.value === 'printf revised-command';
+    })()`), true, 'phone review opens the existing draft without taking over chat');
+    await runAccessibilityScan(cdp, 'phone approval dialog');
+    await cdp.evaluate(`document.querySelector('#closeDecision').click()`);
+    await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#decisionDock #pendingList')`), 'return approval after mobile review');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
 
     // Destructive and hard-to-reverse commands never become session-grantable,
     // mirroring Devin smart mode's always-prompt categories: sudo, rm -rf,
@@ -2743,7 +2828,18 @@ async function main() {
     assert.equal(mobileLayout.toastVisible, true, 'mobile toast geometry test must use a visible toast rather than a vacuous empty element');
     assert.equal(mobileLayout.toastIntersectsSend, false, 'transient feedback must not cover the mobile send control');
     assert.ok(mobileLayout.detailTop < 360, 'mobile task detail must start near the top after a compact task list');
-    assert.ok(mobileLayout.taskListMaxHeight <= 320, 'mobile task list is bounded');
+    assert.ok(mobileLayout.taskListMaxHeight <= 900 * 0.55, 'mobile drawer has a bounded, scrollable history');
+    const mobileDrawer = await cdp.evaluate(`(() => {
+      const nav = document.querySelector('#navigation');
+      const open = document.querySelector('#openNavigation');
+      const hidden = !nav.getClientRects().length;
+      open.click();
+      const available = nav.contains(document.activeElement) && document.querySelector('.main-shell').inert &&
+        document.querySelector('.task-row')?.getBoundingClientRect().width > 0;
+      document.querySelector('#closeNavigation').click();
+      return [hidden, available, document.activeElement === open, !document.querySelector('.main-shell').inert];
+    })()`);
+    assert.deepEqual(mobileDrawer, [true, true, true, true], 'drawer frees the viewport, isolates focus, and returns to chat');
     assert.ok(!mobileLayout.columns.includes(' '), 'mobile workspace collapses to one column');
     const mobileComposerGrowth = await cdp.evaluate(`(() => {
       const input = document.querySelector('#revisionPrompt');
