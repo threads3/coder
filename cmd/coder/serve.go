@@ -96,16 +96,8 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return fail(err)
 	}
-	if *model == "" {
-		// Console intake treats the service launch model as its default. An
-		// operator-configured default fills the same gap when the flag is
-		// absent; environment auto-selection remains the final fallback.
-		if configured, err := t3.DefaultModel(filepath.Join(state, "threads3")); err != nil {
-			return fail(err)
-		} else if configured != "" {
-			*model = configured
-		}
-	}
+	// Keep only the explicit flag in launch settings. New requests read the
+	// current operator default without changing any running session.
 	budget, fallbackModels, err := governance.config(filepath.Join(state, "threads3"))
 	if err != nil {
 		return fail(err)

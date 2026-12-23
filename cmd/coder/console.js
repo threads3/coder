@@ -515,17 +515,13 @@ async function refreshTasks() {
     const decommissionedPromise = api('/coder/v1/placements/decommissioned').catch(() => ({ placements: [] }));
     const provisionsPromise = api('/coder/v1/provisions').catch((err) => ({ provisions: [], fetch_error: err.message }));
     const issueWatchesPromise = api('/coder/v1/issue-watches').catch((err) => ({ watches: [], intakes: [], fetch_error: err.message }));
-    const serviceInfoPromise = state.serviceInfo ? Promise.resolve(null) : api('/coder/v1/service').catch(() => null);
+    const serviceInfoPromise = refreshServiceInfo();
     const data = await api('/coder/v1/tasks');
     const workers = await workersPromise;
     const decommissioned = await decommissionedPromise;
     const provisions = await provisionsPromise;
     const issueWatchData = await issueWatchesPromise;
-    const serviceInfo = await serviceInfoPromise;
-    if (serviceInfo && typeof serviceInfo.default_approval_mode === 'string') {
-      state.serviceInfo = serviceInfo;
-      updateCreateFormPreviews();
-    }
+    await serviceInfoPromise;
     state.tasks = data.tasks || [];
     state.workers = workers.workers || [];
     state.workerDiagnostics = workers.heartbeat_error || '';
@@ -2428,19 +2424,30 @@ document.addEventListener('input', (event) => {
 // and advanced creation forms into the actual effective posture before the
 // task exists — the C16 contract that the operator never has to run first to
 // learn what a mode means.
+async function refreshServiceInfo() {
+  const request = (state.serviceInfoSeq || 0) + 1;
+  state.serviceInfoSeq = request;
+  const info = await api('/coder/v1/service').catch(() => null);
+  if (!state.token || request !== state.serviceInfoSeq || typeof info?.default_approval_mode !== 'string') return;
+  state.serviceInfo = info;
+  updateCreateFormPreviews();
+}
+
 function updateCreateFormPreviews() {
   const info = state.serviceInfo || {};
+  $('setupNotice').classList.toggle('hidden', !info.model_setup_required);
+  $('serviceModelPin').classList.toggle('hidden', !info.model_pinned);
+  $('serviceModelPin').textContent = info.model_pinned
+    ? t('This service uses --model. It takes priority over the saved default.') : '';
+  document.querySelectorAll('input[name="model"][list="modelSpecOptions"]').forEach((input) => {
+    input.placeholder = info.default_model ? t('Service default: {model}', { model: info.default_model }) : t('service default');
+  });
   document.querySelectorAll('select[name="approval_mode"]').forEach((select) => {
     let note = select.parentElement.querySelector('.approval-mode-note');
     if (!note) {
       note = el('div', 'approval-mode-note muted small');
       select.parentElement.appendChild(note);
     }
-    document.querySelectorAll('input[name="model"]').forEach((input) => {
-      if (info.default_model && !input.value) {
-        input.placeholder = t('Service default: {model}', { model: info.default_model });
-      }
-    });
     const chosen = select.value || info.default_approval_mode || 'ask';
     const meta = approvalModeMeta(chosen);
     const prefix = select.value ? '' : t('Service default: ');
@@ -6656,6 +6663,10 @@ async function readQuickAttachments(files) {
       setMessage(t('At most 8 attachments per task'));
       break;
     }
+    if (!file.size) {
+      setMessage(t('{name} is empty. Choose a file with content.', { name: file.name }));
+      continue;
+    }
     if (file.size > 2 * 1024 * 1024) {
       setMessage(t('{name} exceeds the 2 MiB per-file limit', { name: file.name }));
       continue;
@@ -6696,6 +6707,16 @@ async function submitQuickIntake(event) {
       document.querySelector('.home-advanced').open = true;
       $('quickSource').focus();
     }
+    return;
+  }
+  if (parsed.body.placement && quickAttachments().length) {
+    setMessage(t('Attachments need a local task. Clear the placement in Options or remove the files.'));
+    document.querySelector('.home-advanced').open = true;
+    form.elements.placement.focus();
+    return;
+  }
+  if (state.serviceInfo?.model_setup_required && !parsed.body.placement && !parsed.body.model) {
+    $('setupNotice').querySelector('button').focus();
     return;
   }
   await postIntake(form, parsed.body, null);
@@ -6999,6 +7020,8 @@ function resetOperationalReadModels() {
   state.issueIntakes = [];
   state.issueWatchFetchError = '';
   state.taskWarnings = [];
+  state.serviceInfo = null;
+  state.modelConfig = null;
   state.statuses.clear();
   state.runs.clear();
   state.transcripts.clear();
@@ -7297,6 +7320,11 @@ async function submitModelProvider(event) {
   // would strand the operator with a saved key and a brainless coder.
   const currentDefault = ((state.modelConfig && state.modelConfig.default_model) || '').trim();
   const spec = modelName ? provider + ':' + modelName : '';
+  if (!currentDefault && !spec && !state.serviceInfo?.default_model) {
+    setMessage(t('choose a provider and model first'));
+    $('modelNameInput').focus();
+    return;
+  }
   const firstRunDefault = !currentDefault && spec ? spec : '';
   const body = {
     default_model: currentDefault || firstRunDefault,
@@ -7307,12 +7335,15 @@ async function submitModelProvider(event) {
     state.modelConfig = data;
     renderModelProviders(data);
     form.api_key.value = '';
-    if (firstRunDefault) {
-      setMessage(t('provider saved and set as the default model ({spec}) because none was configured; change it anytime in the default-model bar above', { spec: firstRunDefault }));
+    await refreshServiceInfo();
+    if (state.serviceInfo?.model_pinned) {
+      setMessage(t('This service uses --model. It takes priority over the saved default.'), false);
+    } else if (firstRunDefault) {
+      setMessage(t('provider saved and set as the default model ({spec}) because none was configured; change it anytime in the default-model bar above', { spec: firstRunDefault }), false);
     } else if (spec && currentDefault !== spec) {
-      setMessage(t('provider saved; the default model stays {spec} — use the default-model bar above if you want to switch', { spec: currentDefault || t('(none)') }));
+      setMessage(t('provider saved; the default model stays {spec} — use the default-model bar above if you want to switch', { spec: currentDefault || t('(none)') }), false);
     } else {
-      setMessage(t('model provider saved'));
+      setMessage(t('model provider saved'), false);
     }
     loadModelDatalist();
   } catch (err) {
@@ -7332,7 +7363,10 @@ async function submitModelDefault(event) {
     });
     state.modelConfig = data;
     renderModelProviders(data);
-    setMessage(t('default model saved — it applies to new sessions; sessions already created keep the model they started with'));
+    await refreshServiceInfo();
+    setMessage(state.serviceInfo?.model_pinned
+      ? t('This service uses --model. It takes priority over the saved default.')
+      : t('default model saved — it applies to new sessions; sessions already created keep the model they started with'), false);
     loadModelDatalist();
   } catch (err) {
     setMessage(t('save failed: {error}', { error: err.message }), true);
@@ -7352,7 +7386,8 @@ async function removeModelProvider(name) {
     });
     state.modelConfig = data;
     renderModelProviders(data);
-    setMessage(t('provider {name} removed', { name }));
+    await refreshServiceInfo();
+    setMessage(t('provider {name} removed', { name }), false);
     loadModelDatalist();
   } catch (err) {
     setMessage(t('remove failed: {error}', { error: err.message }), true);
@@ -7909,6 +7944,20 @@ function install() {
     $('quickPrompt').focus();
   };
   $('navCompose').addEventListener('click', compose);
+  $('returnToTask').addEventListener('click', () => {
+    setView('tasks');
+    if (!state.selected) $('quickPrompt').focus();
+  });
+  const options = document.querySelector('.home-advanced');
+  document.addEventListener('click', (event) => {
+    if (options.open && !options.contains(event.target)) options.open = false;
+  });
+  options.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      options.open = false;
+      options.querySelector('summary').focus();
+    }
+  });
   $('newConversationButton').addEventListener('click', compose);
   $('projectToggle').addEventListener('click', () => {
     const open = $('projectToggle').getAttribute('aria-expanded') !== 'true';

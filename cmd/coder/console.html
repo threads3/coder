@@ -120,6 +120,10 @@
                   <div class="home-brand" aria-hidden="true"><svg class="coder-glyph" viewBox="0 0 48 48" aria-hidden="true"><path fill="currentColor" d="M24 2 44 13 34 19 24 13 13 19 13 30 24 36 34 30 44 36 24 47 3 35 3 14Z"/><path fill="currentColor" opacity=".66" d="m24 18 11 6-11 7-6-3.5 5.5-3.5-5.5-3z"/></svg></div>
                   <h2>What should coder work on?</h2>
                   <p>Describe a goal or drop in a file. You can start without a project.</p>
+                  <div id="setupNotice" class="setup-notice hidden">
+                    <span>Choose a model before starting your first local task. Your draft stays here.</span>
+                    <button type="button" data-view-link="models">Set up a model</button>
+                  </div>
                   <form id="quickIntakeForm" class="home-composer">
                     <label class="sr-only" for="quickPrompt">Describe the task</label>
                     <textarea id="quickPrompt" name="prompt" rows="4" placeholder="What would you like to make, investigate or fix?"></textarea>
@@ -134,12 +138,13 @@
                     <div class="home-composer-controls">
                       <button id="quickAttachButton" type="button" class="ghost attach-button" aria-label="Attach files" title="Attach files — they are copied into the new workspace and named in the opening message"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 4.5v6a2.5 2.5 0 0 1-5 0v-7a1.5 1.5 0 0 1 3 0v6.5a.5.5 0 0 1-1 0v-5.5"/></svg><span>Attach files</span></button>
                       <input id="quickAttachInput" type="file" multiple hidden>
-                      <button type="button" class="ghost" id="projectToggle" aria-expanded="false" aria-controls="projectFields"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4a1 1 0 0 1 1-1h4l2 2h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span>Project</span></button>
+                      <button type="button" class="ghost" id="projectToggle" title="Project folder (optional)" aria-expanded="false" aria-controls="projectFields"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4a1 1 0 0 1 1-1h4l2 2h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span>Project</span></button>
                       <details class="home-advanced">
                         <summary><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5h3m3 0h6M2 11h6m3 0h3"/><circle cx="6.5" cy="5" r="1.5"/><circle cx="9.5" cy="11" r="1.5"/></svg><span>Options</span></summary>
                         <div class="home-advanced-grid">
                           <label>Placement <input name="placement" list="placementOptions" placeholder="local or remote domain"></label>
                           <label>Model <input name="model" list="modelSpecOptions" placeholder="service default"></label>
+                          <button type="button" class="secondary" data-view-link="models">Model settings</button>
                           <label>Approval
                             <select name="approval_mode">
                               <option value="">service default</option>
@@ -509,6 +514,8 @@
           <div class="models-page">
             <header class="models-page-head">
               <h2>Models</h2>
+              <button id="returnToTask" type="button" class="secondary">Back to tasks</button>
+              <p id="serviceModelPin" class="muted hidden"></p>
               <p class="muted small">Connect a model provider so coder can think. Keys are stored owner-only on this machine, never sent anywhere except the provider they belong to.</p>
             </header>
             <div id="modelConfigError" class="evidence-warning hidden" role="alert"></div>

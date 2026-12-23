@@ -1255,22 +1255,41 @@ func (c serviceControl) provisions(w http.ResponseWriter, r *http.Request) {
 	writeServiceJSON(w, http.StatusOK, map[string]any{"provisions": rows})
 }
 
-// issueWatches exposes automation configuration plus the recent dedupe/audit
-// mapping in one console read. The intake list is bounded; it is operational
-// evidence for dedupe and task correlation, not a replacement for the durable
-// provisioning/thread history of any individual task.
+// modelForNewTask deliberately leaves an empty spec for environment-based
+// selection on the executing worker. Explicit task and service choices win.
+func (c serviceControl) modelForNewTask(requested string) (string, error) {
+	if model := strings.TrimSpace(requested); model != "" {
+		return model, nil
+	}
+	if c.launch.Model != "" {
+		return c.launch.Model, nil
+	}
+	return t3.DefaultModel(c.modelConfigDir())
+}
+
 // serviceInfo exposes the non-secret launch defaults so task-creation forms
 // can resolve "service default" into the actual effective model and approval
 // posture before anything is submitted. It intentionally carries no secrets,
 // tokens, or provider credentials — only the same operational settings the
 // models and approval UI surfaces after authentication.
 func (c serviceControl) serviceInfo(w http.ResponseWriter, r *http.Request) {
+	model, err := c.modelForNewTask("")
+	// Validate configuration locally. Never probe a provider from this GET.
+	if err == nil {
+		model, err = t3.ResolveModelWithConfig(c.modelConfigDir(), model)
+	}
 	writeServiceJSON(w, http.StatusOK, map[string]any{
-		"default_model":         c.launch.Model,
+		"default_model":         model,
+		"model_setup_required":  err != nil,
+		"model_pinned":          c.launch.Model != "",
 		"default_approval_mode": c.launch.ApprovalMode,
 	})
 }
 
+// issueWatches exposes automation configuration plus the recent dedupe/audit
+// mapping in one console read. The intake list is bounded; it is operational
+// evidence for dedupe and task correlation, not a replacement for the durable
+// provisioning/thread history of any individual task.
 func (c serviceControl) issueWatches(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("issue watches requires GET"))
@@ -1303,7 +1322,14 @@ func (c serviceControl) createIssueWatch(w http.ResponseWriter, r *http.Request)
 	if !decodeServiceJSON(w, r, &request) {
 		return
 	}
-	watch, err := validateServiceIssueWatchRequest(request, c.launch)
+	launch := c.launch
+	model, err := c.modelForNewTask(request.Model)
+	if err != nil {
+		writeServiceFieldError(w, http.StatusBadRequest, "model", "model_configuration", err.Error())
+		return
+	}
+	launch.Model = model
+	watch, err := validateServiceIssueWatchRequest(request, launch)
 	if err != nil {
 		writeServiceError(w, http.StatusBadRequest, err)
 		return
@@ -1469,18 +1495,18 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	}
 
 	launch := c.launch
-	modelSpec := strings.TrimSpace(request.Model)
-	if modelSpec == "" {
-		modelSpec = launch.Model
+	modelSpec, err := c.modelForNewTask(request.Model)
+	if err != nil {
+		writeServiceFieldError(w, http.StatusBadRequest, "model", "model_configuration", err.Error())
+		return
 	}
-	var err error
 	if placement == "" {
 		// Local intake executes in this service's own environment, so resolving
 		// here preserves the historical fail-fast behavior and stores the exact
 		// canonical provider:model spelling in workspace.json.
 		resolvedModel, err := t3.ResolveModelWithConfig(filepath.Join(c.state, "threads3"), modelSpec)
 		if err != nil {
-			writeServiceError(w, http.StatusBadRequest, fmt.Errorf("model: %w", err))
+			writeServiceFieldError(w, http.StatusBadRequest, "model", "model_configuration", fmt.Sprintf("model: %v", err))
 			return
 		}
 		launch.Model = resolvedModel

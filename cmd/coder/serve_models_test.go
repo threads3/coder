@@ -185,3 +185,42 @@ func TestModelsTestEndpointValidation(t *testing.T) {
 		t.Fatalf("empty model %d: %s", code, body)
 	}
 }
+
+func TestLiveModelDefaults(t *testing.T) {
+	for _, name := range []string{"THREADS3_PROVIDER", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY"} {
+		t.Setenv(name, "")
+	}
+	api, state := newModelsTestAPI(t)
+	check := func(want string, needsSetup bool) {
+		t.Helper()
+		code, body := serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/service", "control-token", nil)
+		var info struct {
+			Model string `json:"default_model"`
+			Setup bool   `json:"model_setup_required"`
+		}
+		if code != http.StatusOK || json.Unmarshal(body, &info) != nil || info.Model != want || info.Setup != needsSetup {
+			t.Fatalf("service defaults %d: %s", code, body)
+		}
+	}
+	check("", true)
+	c := serviceControl{state: state}
+	for _, model := range []string{"openai:first", "openai:second"} {
+		code, body := serviceControlRequest(t, api.Client(), "PUT", api.URL+"/coder/v1/config/models", "control-token", map[string]any{
+			"default_model": model, "providers": map[string]any{"openai": map[string]any{"api_key": "local-fixture"}},
+		})
+		if code != http.StatusOK {
+			t.Fatalf("saving config %d: %s", code, body)
+		}
+		check(model, false)
+		if got, err := c.modelForNewTask(""); err != nil || got != model {
+			t.Fatalf("new session model %q: %v", got, err)
+		}
+	}
+	c.launch.Model = "openai:pinned"
+	if got, err := c.modelForNewTask(""); err != nil || got != c.launch.Model {
+		t.Fatalf("service model %q: %v", got, err)
+	}
+	if got, err := c.modelForNewTask("openai:task"); err != nil || got != "openai:task" {
+		t.Fatalf("task model %q: %v", got, err)
+	}
+}

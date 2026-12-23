@@ -7,6 +7,13 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Choose a model before starting your first local task. Your draft stays here.": "先设置模型，再开始本地任务。已填写的内容会保留。",
+    "Set up a model": "设置模型",
+    "Model settings": "模型设置",
+    "Back to tasks": "返回任务",
+    "This service uses --model. It takes priority over the saved default.": "当前服务启动时指定了 --model，优先使用该模型。",
+    "{name} is empty. Choose a file with content.": "{name} 是空文件，请选择有内容的文件。",
+    "Attachments need a local task. Clear the placement in Options or remove the files.": "附件仅支持本地任务。请在选项中清空执行位置，或移除附件。",
     "Describe a goal or drop in a file. You can start without a project.": "直接说说你想完成的事，也可以拖入文件。无需提前创建项目。",
     "What would you like to make, investigate or fix?": "例如，帮我分析这份表格，找出变化最大的三项",
     "Project": "项目",
@@ -25,7 +32,6 @@
     "Starting task\u2026": "正在创建任务…",
     "Drop files to attach": "松开鼠标添加文件",
     "Remove attachments before switching to advanced options.": "附件只能在这里提交。要使用更多任务选项，请先移除附件。",
-    "Settings": "设置",
     "Service connected. Paste your token below to continue.": "服务已启动，粘贴令牌后即可开始。",
     "Review available files": "查看已有文件",
     "The task has not finished successfully. These files may be incomplete.": "任务尚未确认成功，已有文件可能不完整。",

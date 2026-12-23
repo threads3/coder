@@ -520,7 +520,7 @@ body.dragging-splitter { user-select: none; cursor: col-resize; }
   flex: 1;
   min-width: 0;
   color: var(--text-strong);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 590;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -667,6 +667,22 @@ td button { margin: 0 3px 3px 0; }
   font-size: 15px;
   line-height: 1.55;
 }
+.setup-notice {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  background: var(--accent-soft);
+  border-radius: 12px;
+  padding: 12px 14px;
+  text-align: left;
+  width: 100%;
+  color: var(--text-strong);
+  font-size: 14px;
+}
+.setup-notice span { flex: 1 1 230px; }
+.setup-notice button { height: 36px; }
 .home-composer {
   container-type: inline-size;
   position: relative;
@@ -956,7 +972,7 @@ td button { margin: 0 3px 3px 0; }
   border-radius: 999px 999px 0 0;
   background: transparent;
   color: var(--faint);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 .detail-tab:hover { background: color-mix(in srgb, var(--panel-muted) 70%, transparent); color: var(--text-strong); }
@@ -1905,6 +1921,7 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 .transcript-message.user.failed .transcript-user-bubble {
   border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
 }
+.transcript-message.assistant .transcript-role-name { color: var(--accent); font-size: 13px; }
 .transcript-message.assistant {
   justify-self: start;
   width: 100%;
@@ -1946,8 +1963,8 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   text-align: right;
 }
 .transcript-text {
-  color: var(--text);
-  font-size: 13.5px;
+  color: var(--text-strong);
+  font-size: 15px;
   line-height: 1.66;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -3226,7 +3243,6 @@ body.browser-unverified .header-actions {
   /* The rail is already compact here, so a collapse toggle would be a control
      that changes nothing — hide it rather than teach operators it is broken. */
   .sidebar-collapse-toggle { display: none; }
-  .nav-group.nav-group-collapsed { display: grid; }
   .sidebar .nav-group-toggle { display: none; }
   .nav-group-toggle span { display: none; }
   .nav-group-toggle { justify-content: center; padding: 4px 0; }
@@ -3257,7 +3273,7 @@ body.browser-unverified .header-actions {
 }
 .nav-group-toggle[aria-expanded="true"] .nav-group-caret { transform: rotate(90deg); }
 .nav-group { display: grid; gap: 4px; }
-.nav-group.nav-group-collapsed { display: none; }
+@media (min-width: 1061px) { .nav-group.nav-group-collapsed { display: none; } }
 body.sidebar-collapsed .nav-group-toggle span { display: none; }
 body.sidebar-collapsed .nav-group-toggle { justify-content: center; padding: 4px 0; }
 body.sidebar-collapsed .nav-group.nav-group-collapsed { display: grid; }

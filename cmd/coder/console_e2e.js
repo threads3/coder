@@ -422,13 +422,19 @@ async function main() {
     modelFixture = await startModelFixture();
     const serviceOut = fs.openSync(serviceLog, 'w');
     service = spawn(path.join(tmp, 'coder'), [
-      'serve', '--addr', '127.0.0.1:' + port, '--workers', '0', '--issue-poll-interval', '0', '--model', 'openai:gpt-5-mini',
+      'serve', '--addr', '127.0.0.1:' + port, '--workers', '0', '--issue-poll-interval', '0',
     ], {
       env: {
         ...process.env,
         THREADS3_CONFIG_DIR: path.join(home, 'config'),
         CODER_HOME: path.join(home, 'coder'),
-        OPENAI_API_KEY: 'offline-e2e',
+        // Exercise a genuinely unconfigured first start, regardless of the
+        // developer's provider environment. All completions use loopback.
+        THREADS3_PROVIDER: '',
+        OPENAI_API_KEY: '',
+        ANTHROPIC_API_KEY: '',
+        GEMINI_API_KEY: '',
+        GOOGLE_API_KEY: '',
         OPENAI_BASE_URL: modelFixture.baseURL,
         THREADS3_OPENAI_API: 'chat',
       },
@@ -507,6 +513,25 @@ async function main() {
     })()`);
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#tokenCard').classList.contains('hidden') && document.querySelector('#connectionStatus').textContent === 'Connected'`), 'operator connection');
     await waitFor(async () => await cdp.evaluate(`!!document.querySelector('.empty-state') || !!document.querySelector('.task-list-empty')`), 'empty task shell');
+    await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#setupNotice').getClientRects().length`), 'first-run model guidance');
+    await cdp.evaluate(`(() => {
+      const prompt = document.querySelector('#quickPrompt');
+      prompt.value = 'Keep this draft';
+      prompt.dispatchEvent(new Event('input'));
+      document.querySelector('#setupNotice button').click();
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`document.body.dataset.view === 'models' && !!state.modelConfig`), 'model editor');
+    await cdp.evaluate(`(() => {
+      const form = document.querySelector('#modelProviderForm');
+      form.elements.model.value = 'gpt-5-mini';
+      form.elements.api_key.value = 'offline-e2e';
+      form.requestSubmit();
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`state.serviceInfo?.default_model === 'openai:gpt-5-mini' && !state.serviceInfo.model_setup_required`), 'saved default applied to live service');
+    await cdp.evaluate(`document.querySelector('#returnToTask').click()`);
+    assert.equal(await cdp.evaluate(`document.querySelector('#quickPrompt').value`), 'Keep this draft');
+    await cdp.evaluate(`document.querySelector('#quickPrompt').value = ''; updateQuickSubmit()`);
+    log('model setup retained the draft and took effect without restarting');
     const homeContracts = await cdp.evaluate(`(() => ({
       quickForm: !!document.querySelector('#quickIntakeForm'),
       promptLabel: !!document.querySelector('label[for="quickPrompt"]'),
