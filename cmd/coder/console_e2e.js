@@ -2946,12 +2946,18 @@ async function main() {
     // drives the real control-plane mutation, then verifies that the selected
     // task is a new independent thread which inherited the conversation but did
     // not start work merely because it was created.
+    // The worker can persist the checkpoint after the reply's final stream
+    // event. Refresh its metadata as in the transcript checks above so this
+    // assertion does not race the console's ten-second task polling interval.
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`(() => {
+        const card = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
+        const button = card && [...card.querySelectorAll('.branch-actions button')].find((node) => node.textContent === 'Branch');
+        return !!(button && !button.disabled);
+      })()`);
+    }, 'branch action on completed assistant reply', 10000, 250);
     const sourceDetailBeforeBranch = await apiRequest(baseURL, token, '/coder/v1/tasks/' + intake.task_id);
-    await waitFor(async () => await cdp.evaluate(`(() => {
-      const card = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
-      const button = card && [...card.querySelectorAll('.branch-actions button')].find((node) => node.textContent === 'Branch');
-      return !!(button && !button.disabled);
-    })()`), 'branch action on completed assistant reply', 10000, 250);
     const remoteBranchProbe = await cdp.evaluate(`(() => {
       const detail = state.selectedDetail;
       const record = state.transcripts.get(state.selected);
