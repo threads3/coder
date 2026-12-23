@@ -1274,12 +1274,21 @@ func (c serviceControl) modelForNewTask(requested string) (string, error) {
 // models and approval UI surfaces after authentication.
 func (c serviceControl) serviceInfo(w http.ResponseWriter, r *http.Request) {
 	model, err := c.modelForNewTask("")
+	// Capture the selection before resolution fills in provider defaults.
+	// This describes the choice of model, never the source of its credentials.
+	source := "auto"
+	if c.launch.Model != "" {
+		source = "launch"
+	} else if model != "" {
+		source = "saved"
+	}
 	// Validate configuration locally. Never probe a provider from this GET.
 	if err == nil {
 		model, err = t3.ResolveModelWithConfig(c.modelConfigDir(), model)
 	}
 	writeServiceJSON(w, http.StatusOK, map[string]any{
 		"default_model":         model,
+		"model_source":          source,
 		"model_setup_required":  err != nil,
 		"model_pinned":          c.launch.Model != "",
 		"default_approval_mode": c.launch.ApprovalMode,

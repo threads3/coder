@@ -583,7 +583,7 @@
               <h2>Models</h2>
               <button id="returnToTask" type="button" class="secondary">Back to tasks</button>
               <p id="serviceModelPin" class="muted hidden"></p>
-              <p class="muted small">Connect a model provider so coder can think. Keys are stored owner-only on this machine, never sent anywhere except the provider they belong to.</p>
+              <p class="muted small">You can choose a different model for each task. API keys are saved on the machine running Coder.</p>
             </header>
             <div id="modelConfigError" class="evidence-warning hidden" role="alert"></div>
 
@@ -603,7 +603,7 @@
             <section class="models-section" aria-label="Add or edit provider">
               <div class="models-section-head">
                 <h3 id="modelFormTitle">Add a provider</h3>
-                <p class="muted small" id="modelSetupHint">Pick a provider, paste its API key, and save. Saving never changes your current default model; the default-model bar above does that explicitly.</p>
+                <p class="muted small" id="modelSetupHint">The first model you save becomes the default. You can return to your draft afterwards.</p>
               </div>
               <form id="modelProviderForm" class="model-form">
                 <div class="provider-grid" id="providerGrid" role="radiogroup" aria-label="Provider">
@@ -629,8 +629,9 @@
                 <div class="model-form-footer">
                   <div class="form-actions">
                     <button type="submit">Save provider</button>
-                    <button type="button" id="modelTestButton" class="secondary">Test connection</button>
+                    <button type="button" id="modelTestButton" class="secondary" aria-describedby="modelTestNotice">Test connection</button>
                   </div>
+                  <p class="muted small" id="modelTestNotice">Testing sends a request to the selected provider and may incur charges.</p>
                   <p class="muted small" id="modelTestResult" role="status"></p>
                 </div>
               </form>

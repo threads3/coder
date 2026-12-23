@@ -981,7 +981,7 @@ function renderTasks(warnings) {
     return 'rest';
   };
   const groupOrder = ['awaiting', 'active', 'rest', 'archived'];
-  const groupTitles = { awaiting: t('Waiting for your approval'), active: t('In progress'), rest: t('Sessions'), archived: t('Archived') };
+  const groupTitles = { awaiting: t('Waiting for your approval'), active: t('In progress'), rest: t('Other sessions'), archived: t('Archived') };
   const grouped = { awaiting: [], active: [], rest: [], archived: [] };
   for (const task of visibleTasks) grouped[groupOf(task)].push(task);
   // The server list is oldest-first, which buried new and pending work under
@@ -2534,15 +2534,21 @@ async function refreshServiceInfo() {
   if (!state.token || request !== state.serviceInfoSeq || typeof info?.default_approval_mode !== 'string') return;
   state.serviceInfo = info;
   updateCreateFormPreviews();
+  updateModelGuidance();
 }
 
 function updateCreateFormPreviews() {
   const info = state.serviceInfo || {};
   $('setupNotice').classList.toggle('hidden', !info.model_setup_required);
   updateQuickModel();
-  $('serviceModelPin').classList.toggle('hidden', !info.model_pinned);
-  $('serviceModelPin').textContent = info.model_pinned
-    ? t('This service uses --model. It takes priority over the saved default.') : '';
+  const summary = $('serviceModelPin');
+  summary.classList.toggle('hidden', !info.default_model || !!info.model_setup_required);
+  summary.replaceChildren();
+  if (info.default_model && !info.model_setup_required) {
+    const sources = { launch: t('Startup flag --model'), saved: t('Saved default'), auto: t('Automatic selection') };
+    summary.append(t('New tasks use'), el('strong', '', info.default_model));
+    if (sources[info.model_source]) summary.append(el('span', 'model-origin', sources[info.model_source]));
+  }
   document.querySelectorAll('input[name="model"][list="modelSpecOptions"]').forEach((input) => {
     input.placeholder = info.default_model ? t('Service default: {model}', { model: info.default_model }) : t('service default');
   });
@@ -4592,12 +4598,16 @@ function renderApprovalNode(container, key, request, path, threadID) {
     const preview = el('div', 'approval-preview');
     appendToolStepInput(preview, request.tool, request.args);
     if (!preview.childNodes.length && toolInputPreview(request.args)) preview.appendChild(el('pre', 'transcript-code', toolInputPreview(request.args)));
+    // Long commands and file previews scroll independently inside the approval card.
+    for (const block of preview.querySelectorAll('pre')) block.tabIndex = 0;
     if (preview.childNodes.length) node.appendChild(preview);
   }
   const raw = el('details', 'approval-raw');
   raw.appendChild(el('summary', '', t('Technical details')));
   raw.appendChild(el('div', 'key', key));
-  raw.appendChild(el('pre', 'json-preview', approvalPreview(request)));
+  const rawRequest = el('pre', 'json-preview', approvalPreview(request));
+  rawRequest.tabIndex = 0;
+  raw.appendChild(rawRequest);
 
   if (nestedKeys.length) {
     // A deep task approval is an envelope for approvals inside the child
@@ -5563,7 +5573,8 @@ function renderArtifactSummary(artifacts) {
       t('File changes'),
       { tone: patch.empty ? 'neutral' : 'success', label: patch.empty ? t('empty') : t('ready') },
       copy,
-      t('patch size {bytes} bytes · {count} excluded', { bytes: patch.size_bytes, count: patch.excluded_files })
+      state.selectedDetail?.empty_workspace && !patch.excluded_files ? ''
+        : t('patch size {bytes} bytes · {count} excluded', { bytes: patch.size_bytes, count: patch.excluded_files })
     );
   } else {
     appendArtifactSummaryCard(box, 'patch', t('File changes'), { tone: 'neutral', label: t('unavailable') }, t('Patch artifact has not been generated yet.'), '');
@@ -5985,7 +5996,7 @@ function appendDeliveredFilesSection(view, files) {
     const actions = el('span', 'delivered-file-actions');
     if (!detail.remote) {
       const previewContainer = el('div', 'delivered-file-preview hidden');
-      const previewButton = el('button', 'secondary small-button', t('Preview'));
+      const previewButton = el('button', 'secondary small-button preview-file', t('Preview'));
       const download = el('button', 'secondary small-button download-file', t('Download'));
       previewButton.type = download.type = 'button';
       let generation = 0;
@@ -6040,7 +6051,8 @@ function appendDeliveredFilesSection(view, files) {
       actions.appendChild(previewButton);
       download.addEventListener('click', () => downloadWorkspaceFile(taskID, file.path, download, turn, preview));
       actions.appendChild(download);
-      const copyPath = copyButton(() => file.path, t('Copy workspace-relative path'), t('Copy path'));
+      const copyPath = copyButton(() => file.path, t('Copy path'), t('Copy path'));
+      copyPath.title = t('Copy workspace-relative path');
       copyPath.classList.add('copy-workspace-path');
       actions.appendChild(copyPath);
       row.appendChild(actions);
@@ -6515,7 +6527,7 @@ function refreshOpenArtifact(detail) {
       if (previous?.turn && versions && Array.from(versions.options).some((option) => option.value === previous.turn)) {
         versions.value = previous.turn;
         versions.dispatchEvent(new Event('change'));
-      } else if (previous?.open) row.querySelector('.delivered-file-actions button')?.click();
+      } else if (previous?.open) row.querySelector('.preview-file')?.click();
     }
   });
 }
@@ -6595,12 +6607,12 @@ async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = t
     renderArtifact(artifactName, text, truncated, markReviewed);
     // Standalone reports should open directly on the deliverable. Leave
     // explicit review flows, refreshes and multi-file patches untouched.
-    if (reviewIntent && openKey === 'patch.diff' && detail.empty_workspace && !detail.remote && !truncated) {
+    if (reviewIntent && openKey === 'patch.diff' && detail.empty_workspace && !detail.remote && !detail.issue_url && !truncated) {
       const rows = view.querySelectorAll('.delivered-file-row');
       const path = rows[0]?.querySelector('.delivered-file-name')?.textContent;
       const size = detail.artifacts?.patch?.file_sizes?.[path];
       if (rows.length === 1 && size > 0 && size <= 512 * 1024 && /\.(csv|txt|md|markdown)$/i.test(path)) {
-        rows[0].querySelector('.delivered-file-actions button')?.click();
+        rows[0].querySelector('.preview-file')?.click();
       }
     }
     if (!reviewedDigest && reviewedDigestPromise) {
@@ -7449,8 +7461,11 @@ function renderProviderGrid() {
     tile.appendChild(el('span', 'provider-tile-name', preset.label || option.textContent));
     if (preset.hint) tile.appendChild(el('span', 'provider-tile-hint', preset.hint));
     tile.addEventListener('click', () => {
-      if (select.value === option.value) return;
       const form = $('modelProviderForm');
+      if (select.value === option.value) {
+        if (!form.model.value) form.model.value = preset.model || '';
+        return;
+      }
       select.value = option.value;
       // A new provider never inherits another provider's pending credential
       // or endpoint. The saved key stays on the service.
@@ -7542,6 +7557,16 @@ async function loadModelsConfig() {
   }
 }
 
+function updateModelGuidance() {
+  const pinned = !!state.serviceInfo?.model_pinned;
+  $('modelDefaultForm').classList.toggle('hidden', pinned);
+  $('modelSetupHint').textContent = pinned
+    ? t('Saving a provider will not change the model selected at startup.')
+    : state.modelConfig?.default_model
+      ? t('Saving another provider keeps your current default model.')
+      : t('The first model you save becomes the default. You can return to your draft afterwards.');
+}
+
 function renderModelProviders(data) {
   const errorBox = $('modelConfigError');
   if (data.config_error) {
@@ -7555,7 +7580,7 @@ function renderModelProviders(data) {
   const names = Object.keys(data.providers || {});
   const empty = !names.length && !data.default_model;
   $('savedProviders').hidden = empty;
-  $('modelDefaultForm').classList.toggle('hidden', !!state.serviceInfo?.model_pinned);
+  updateModelGuidance();
   if (!names.length && !empty) {
     const empty = el('div', 'model-cards-empty');
     empty.appendChild(el('strong', '', t('No provider configured yet')));
@@ -7596,9 +7621,6 @@ function renderModelProviders(data) {
     card.appendChild(actions);
     cards.appendChild(card);
   }
-  $('modelSetupHint').textContent = !data.default_model && !state.serviceInfo?.model_pinned
-    ? t('The first model you save becomes the default. Test the connection before saving. You can return to your draft afterwards.')
-    : t('Saving another provider keeps your current default model.');
   const defaultInput = $('modelDefaultInput');
   if (defaultInput && document.activeElement !== defaultInput) defaultInput.value = data.default_model || '';
 }

@@ -19,8 +19,13 @@ go run ./cmd/coder serve
 
 For a local task, you can also attach up to eight nonempty files of up to 2 MiB each. Use disposable samples first. A preview during a running or interrupted task can be incomplete.
 
+Use **⌘ K** on macOS or **Ctrl K** on Windows and Linux to search sessions, filenames and templates. Use the arrow keys and Enter to choose a result. A template adds editable text to your draft and waits for you to send it. On a phone, open the top-left menu to switch sessions. Tap **Review request** to inspect a pending action before deciding.
+
+The Models page identifies the default for new tasks and whether it came from the startup flag, a saved setting or automatic selection. A model chosen for an individual task takes priority.
+
 ## Continue a task and compare versions
 
+- If a fresh local workspace delivers a single CSV, Markdown or plain text file up to 512 KiB, **Open results** previews it automatically. For multiple files, choose **Preview** or **Download** on each row.
 - The current tab keeps up to 20 unsent text drafts across refreshes. Reattach files after refreshing. Disconnecting clears drafts.
 - After a stop or failure, inspect any files already created. **Prepare a follow-up** fills an empty composer and leaves existing text alone. Review the draft before sending. To change a pending write, edit the path or content under **More options** and choose **Edit and run**.
 - Add 20 incoming and 10 resolved tickets for Thursday. Check for 300 received, 230 resolved and 76.7% overall. Under Results, choose the second turn for `weekly.csv` to see the earlier 78.6% without restoring the workspace. Local isolated tasks support historical downloads of regular files up to 8 MiB when a snapshot exists and contains that file.

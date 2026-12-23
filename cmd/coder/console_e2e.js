@@ -521,6 +521,16 @@ async function main() {
       document.querySelector('#setupNotice button').click();
     })()`);
     await waitFor(async () => await cdp.evaluate(`document.body.dataset.view === 'models' && !!state.modelConfig`), 'model editor');
+    await runAccessibilityScan(cdp, 'first model setup');
+    assert.equal(await cdp.evaluate(`(() => {
+      const tile = document.querySelector('.provider-tile[aria-checked=true]');
+      const form = document.querySelector('#modelProviderForm');
+      form.elements.api_key.value = 'offline-placeholder';
+      tile.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      const changed = document.activeElement !== tile && !form.elements.api_key.value;
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      return changed && document.activeElement === tile && tile.getAttribute('aria-checked') === 'true';
+    })()`), true, 'provider arrows update the selection without carrying a pending key across providers');
     await cdp.evaluate(`(() => {
       const form = document.querySelector('#modelProviderForm');
       form.elements.model.value = 'gpt-5-mini';
@@ -528,6 +538,7 @@ async function main() {
       form.requestSubmit();
     })()`);
     await waitFor(async () => await cdp.evaluate(`state.serviceInfo?.default_model === 'openai:gpt-5-mini' && !state.serviceInfo.model_setup_required`), 'saved default applied to live service');
+    assert.equal(await cdp.evaluate(`document.querySelector('#serviceModelPin .model-origin')?.textContent`), 'Saved default');
     await cdp.evaluate(`document.querySelector('#returnToTask').click()`);
     assert.equal(await cdp.evaluate(`document.querySelector('#quickPrompt').value`), 'Keep this draft');
     await cdp.evaluate(`document.querySelector('#quickPrompt').value = ''; updateQuickSubmit()`);
@@ -590,6 +601,9 @@ async function main() {
       return [opened, count, kept, !document.querySelector('#launcher').open, document.activeElement === prompt];
     })()`);
     assert.deepEqual(launcherContract, [true, 1, true, true, true], 'template search appends an editable draft without sending');
+    await cdp.evaluate(`document.querySelector('#openSearch').click()`);
+    await runAccessibilityScan(cdp, 'quick search dialog');
+    await cdp.evaluate(`document.querySelector('#closeLauncher').click()`);
     // Browser-language detection is the default onboarding path: without any
     // stored preference, a primary zh-CN locale must open the Chinese product
     // surface. The explicit switch below then proves operator choice persists.
@@ -2505,6 +2519,7 @@ async function main() {
     // visible; then scan every detail tab in its active state because hidden
     // tab panels are outside axe's meaningful visibility tree.
     await cdp.evaluate(`(() => {
+      setDetailTab('chat');
       renderPending([{
         key: 'approval-accessibility-fixture',
         prompt: {
@@ -2540,6 +2555,36 @@ async function main() {
       rawKey: 'approval-accessibility-fixture',
     }, 'approval leads with a plain question, the exact command and two primary choices; expert answers and audit JSON stay one click away');
     log('approval card offers session grant for routine commands');
+
+    await cdp.evaluate(`document.querySelector('#expandDecision').click()`);
+    await runAccessibilityScan(cdp, 'expanded approval dialog');
+    assert.equal(await cdp.evaluate(`(() => {
+      const dialog = document.querySelector('#decisionDialog');
+      if (!dialog.open || !dialog.querySelector('button[data-decision=approve]')) return false;
+      dialog.querySelector('.approval-more').open = true;
+      const editor = dialog.querySelector('[data-inline-kind=command]');
+      editor.value = 'printf revised-command';
+      editor.dispatchEvent(new Event('input'));
+      dialog.querySelector('#closeDecision').click();
+      return !dialog.open;
+    })()`), true, 'review can be closed without a decision');
+    await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#decisionDock #pendingList')`), 'return approval card to chat');
+    assert.equal(await cdp.evaluate(`document.querySelector('#decisionDock [data-inline-kind=command]').value`),
+      'printf revised-command', 'the same editable approval survives the return to chat');
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('#reviewPending').offsetHeight > 0`), 'phone approval shortcut');
+    assert.equal(await cdp.evaluate(`(() => {
+      const button = document.querySelector('#reviewPending');
+      const reachable = button.getBoundingClientRect().bottom <= innerHeight && !document.querySelector('#decisionDock').offsetHeight;
+      button.click();
+      const editor = document.querySelector('#decisionDialog[open] [data-inline-kind=command]');
+      return reachable && editor?.value === 'printf revised-command';
+    })()`), true, 'phone review opens the existing draft without taking over chat');
+    await runAccessibilityScan(cdp, 'phone approval dialog');
+    await cdp.evaluate(`document.querySelector('#closeDecision').click()`);
+    await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#decisionDock #pendingList')`), 'return approval after mobile review');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
 
     // Destructive and hard-to-reverse commands never become session-grantable,
     // mirroring Devin smart mode's always-prompt categories: sudo, rm -rf,
