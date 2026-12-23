@@ -1791,6 +1791,19 @@ async function main() {
     }
     log('activity grouping interactions validated');
 
+    // The following panels use synthetic artifacts, publication state and
+    // pending approvals. A live refresh of the actual task (which has no PR
+    // or pending approval) would replace those panels during an axe scan.
+    // Pause both refresh timers when idle and disconnect the independent
+    // transcript stream, which can also trigger a full detail render.
+    await waitFor(async () => cdp.evaluate(`(() => {
+      if (!state.selected || state.refreshing || state.detailRefreshInFlight) return false;
+      abortTranscriptStream();
+      state.refreshing = true;
+      state.detailRefreshInFlight = state.selected;
+      return true;
+    })()`), 'idle task detail before synthetic panel checks');
+
     const accessibilityContracts = await cdp.evaluate(`(() => ({
       tabsLinked: [...document.querySelectorAll('[data-detail-tab]')].every((tab) => document.getElementById(tab.getAttribute('aria-controls'))),
       panelsLinked: [...document.querySelectorAll('[data-detail-panel]')].every((panel) => document.getElementById(panel.getAttribute('aria-labelledby'))),
@@ -2553,6 +2566,14 @@ async function main() {
 
     const deliveryShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-delivery.png'), Buffer.from(deliveryShot.data, 'base64'));
+
+    // Resume real task data before testing responsive layouts and the worker.
+    await cdp.evaluate(`(async () => {
+      state.refreshing = false;
+      state.detailRefreshInFlight = '';
+      state.detailRefreshCoalesced = false;
+      await refreshDetail(true);
+    })()`);
 
     const splitterResult = await cdp.evaluate(`(() => {
       const splitter = document.querySelector('#taskSplitter');
