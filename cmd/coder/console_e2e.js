@@ -514,6 +514,8 @@ async function main() {
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#tokenCard').classList.contains('hidden') && document.querySelector('#connectionStatus').textContent === 'Connected'`), 'operator connection');
     await waitFor(async () => await cdp.evaluate(`!!document.querySelector('.empty-state') || !!document.querySelector('.task-list-empty')`), 'empty task shell');
     await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#setupNotice').getClientRects().length`), 'first-run model guidance');
+    assert.equal(await cdp.evaluate(`document.querySelector('#quickModel').getClientRects().length`), 0,
+      'an unconfigured model leaves no empty picker in the composer');
     await cdp.evaluate(`(() => {
       const prompt = document.querySelector('#quickPrompt');
       prompt.value = 'Keep this draft';
