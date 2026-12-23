@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,7 +19,7 @@ func TestSanitizeUploadName(t *testing.T) {
 			t.Errorf("sanitizeUploadName(%q) = %q, %v; want passthrough", name, got, err)
 		}
 	}
-	invalid := []string{"", "  ", "../escape.csv", "a/b.csv", "a\\b.csv", ".hidden", string(make([]byte, 200))}
+	invalid := []string{"", "  ", "../escape.csv", "a/b.csv", "a\\b.csv", ".hidden", "bad\nname", string(make([]byte, 200))}
 	for _, name := range invalid {
 		if _, err := sanitizeUploadName(name); err == nil {
 			t.Errorf("sanitizeUploadName(%q) unexpectedly accepted", name)
@@ -28,7 +32,7 @@ func TestCopyStagedUploadsIntoWorkspace(t *testing.T) {
 	workspace := t.TempDir()
 
 	// Stage one upload the way the handler does.
-	id := "abc12345"
+	id := "abc12345abc12345"
 	dir := filepath.Join(serviceUploadsDir(state), id)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -70,7 +74,7 @@ func TestCopyStagedUploadsRefusesCollision(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(workspace, "existing.csv"), []byte("original"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	id := "deadbeef"
+	id := "deadbeefdeadbeef"
 	dir := filepath.Join(serviceUploadsDir(state), id)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -88,11 +92,59 @@ func TestCopyStagedUploadsRefusesCollision(t *testing.T) {
 	}
 }
 
-func TestUploadBase64RoundTrip(t *testing.T) {
-	raw := []byte{0x00, 0xff, 0x42, 'c', 's', 'v'}
-	encoded := base64.StdEncoding.EncodeToString(raw)
-	decoded, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || strings.Compare(string(decoded), string(raw)) != 0 {
-		t.Fatalf("round trip mismatch: %v", err)
+func TestUploadRequestLimits(t *testing.T) {
+	c := serviceControl{state: t.TempDir()}
+	for _, size := range []int{0, serviceUploadMaxBytes, serviceUploadMaxBytes + 1} {
+		raw := bytes.Repeat([]byte{0x42}, size)
+		data, err := json.Marshal(serviceUploadRequest{Name: "数据.csv", ContentBase64: base64.StdEncoding.EncodeToString(raw)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		c.uploadIntakeFile(rec, httptest.NewRequest(http.MethodPost, "/coder/v1/uploads", bytes.NewReader(data)))
+		if size != serviceUploadMaxBytes {
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("size %d: status %d", size, rec.Code)
+			}
+			continue
+		}
+		var got serviceUploadResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || got.Size != size {
+			t.Fatalf("upload at limit: %d %s", rec.Code, rec.Body.String())
+		}
+		path, _, err := stagedUpload(c.state, got.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if content, err := os.ReadFile(path); err != nil || !bytes.Equal(content, raw) {
+			t.Fatalf("staged bytes differ: %v", err)
+		}
+		if decodeServiceJSON(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(data)), &serviceUploadRequest{}) {
+			t.Fatal("unrelated endpoints must keep their smaller limit")
+		}
+	}
+}
+
+func TestAttachmentBatchRollsBackOnFailure(t *testing.T) {
+	state, workspace := t.TempDir(), t.TempDir()
+	id := "0123456789abcdef"
+	dir := filepath.Join(serviceUploadsDir(state), id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(dir, "report.csv")
+	if err := os.WriteFile(source, []byte("value"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"", ".", "..", strings.Repeat("x", 16), id} {
+		if _, err := copyStagedUploadsIntoWorkspace(state, workspace, []string{id, invalid}); err == nil {
+			t.Fatalf("accepted invalid or duplicate attachment %q", invalid)
+		}
+		if _, err := os.Stat(filepath.Join(workspace, "report.csv")); !os.IsNotExist(err) {
+			t.Fatalf("partial copy after failure: %v", err)
+		}
+		if _, err := os.Stat(source); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

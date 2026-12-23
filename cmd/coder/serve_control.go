@@ -432,7 +432,11 @@ func writeServiceJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func decodeServiceJSON(w http.ResponseWriter, r *http.Request, value any) bool {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	return decodeServiceJSONLimit(w, r, value, 1<<20)
+}
+
+func decodeServiceJSONLimit(w http.ResponseWriter, r *http.Request, value any, limit int64) bool {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("read JSON request: %w", err))
 		return false

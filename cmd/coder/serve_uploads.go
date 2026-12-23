@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -45,7 +46,7 @@ func sanitizeUploadName(name string) (string, error) {
 	if trimmed == "" || len(trimmed) > serviceUploadNameLimit {
 		return "", errors.New("file name is empty or too long")
 	}
-	if trimmed != filepath.Base(trimmed) || strings.ContainsAny(trimmed, "\\/\x00") || strings.HasPrefix(trimmed, ".") {
+	if strings.IndexFunc(trimmed, unicode.IsControl) >= 0 || trimmed != filepath.Base(trimmed) || strings.ContainsAny(trimmed, "\\/\x00") || strings.HasPrefix(trimmed, ".") {
 		return "", fmt.Errorf("file name %q must be a plain name without path separators", trimmed)
 	}
 	return trimmed, nil
@@ -61,7 +62,10 @@ func (c serviceControl) uploadIntakeFile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var request serviceUploadRequest
-	if !decodeServiceJSON(w, r, &request) {
+	// Base64 expands the file by roughly a third. Allow bounded space for
+	// the JSON envelope and escaped filename without raising other API limits.
+	limit := base64.StdEncoding.EncodedLen(serviceUploadMaxBytes) + 2048
+	if !decodeServiceJSONLimit(w, r, &request, int64(limit)) {
 		return
 	}
 	name, err := sanitizeUploadName(request.Name)
@@ -104,15 +108,18 @@ func (c serviceControl) uploadIntakeFile(w http.ResponseWriter, r *http.Request)
 // stagedUpload resolves an upload id back to its staged file, verifying the
 // directory layout rather than trusting the id as a path fragment.
 func stagedUpload(state, id string) (string, string, error) {
-	if id == "" || strings.ContainsAny(id, "/\\") {
-		return "", "", fmt.Errorf("invalid upload id %q", id)
+	if len(id) != 16 {
+		return "", "", errors.New("invalid upload id")
+	}
+	if _, err := hex.DecodeString(id); err != nil {
+		return "", "", errors.New("invalid upload id")
 	}
 	dir := filepath.Join(serviceUploadsDir(state), id)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return "", "", fmt.Errorf("staged upload %s is unavailable: %w", id, err)
 	}
-	if len(entries) != 1 {
+	if len(entries) != 1 || !entries[0].Type().IsRegular() {
 		return "", "", fmt.Errorf("staged upload %s is corrupt (expected exactly one file)", id)
 	}
 	return filepath.Join(dir, entries[0].Name()), entries[0].Name(), nil
@@ -122,11 +129,19 @@ func stagedUpload(state, id string) (string, string, error) {
 // the workspace root. Copy-then-clean keeps staging idempotent for retries
 // while ensuring consumed single-use materials do not linger in the state
 // directory beyond the intake that referenced them.
-func copyStagedUploadsIntoWorkspace(state, workspacePath string, uploadIDs []string) ([]string, error) {
+func copyStagedUploadsIntoWorkspace(state, workspacePath string, uploadIDs []string) (names []string, err error) {
 	if len(uploadIDs) > serviceUploadMaxCount {
 		return nil, fmt.Errorf("at most %d attachments per task", serviceUploadMaxCount)
 	}
-	names := make([]string, 0, len(uploadIDs))
+	names = make([]string, 0, len(uploadIDs))
+	created := make([]string, 0, len(uploadIDs))
+	defer func() {
+		if err != nil {
+			for _, target := range created {
+				_ = os.Remove(target)
+			}
+		}
+	}()
 	for _, id := range uploadIDs {
 		source, name, err := stagedUpload(state, id)
 		if err != nil {
@@ -137,10 +152,16 @@ func copyStagedUploadsIntoWorkspace(state, workspacePath string, uploadIDs []str
 			return nil, fmt.Errorf("read staged upload %s: %w", name, err)
 		}
 		target := filepath.Join(workspacePath, name)
-		if _, err := os.Lstat(target); err == nil {
+		file, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if errors.Is(err, os.ErrExist) {
 			return nil, fmt.Errorf("workspace already contains a file named %s; rename the attachment", name)
 		}
-		if err := os.WriteFile(target, content, 0o644); err != nil {
+		if err != nil {
+			return nil, fmt.Errorf("create attachment %s: %w", name, err)
+		}
+		created = append(created, target)
+		_, writeErr := file.Write(content)
+		if err := errors.Join(writeErr, file.Close()); err != nil {
 			return nil, fmt.Errorf("copy attachment %s into workspace: %w", name, err)
 		}
 		names = append(names, name)
