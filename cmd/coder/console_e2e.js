@@ -1215,7 +1215,8 @@ async function main() {
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
       document.querySelector('#revisionForm').requestSubmit();
     })()`);
-    await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.markdown-text .markdown-heading')].some((node) => node.textContent === 'Goal')`), 'queued markdown rendering');
+    // Wait for submission as well as rendering before editing the same row.
+    await waitFor(async () => await cdp.evaluate(`!state.queueingRevision && [...document.querySelectorAll('.markdown-text .markdown-heading')].some((node) => node.textContent === 'Goal')`), 'queued markdown submission and rendering');
     const markdownAssertions = await cdp.evaluate(`(() => {
       const card = [...document.querySelectorAll('.transcript-message')].find((node) => node.textContent.includes('Use markdown'));
       return {
