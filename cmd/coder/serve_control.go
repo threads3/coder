@@ -46,6 +46,12 @@ type serviceControl struct {
 	// construct the control plane directly may leave it nil because they never
 	// simulate process shutdown.
 	restoreOps *serviceRestoreTracker
+	// issuePollInterval rides the watches response because the creation form
+	// cannot honestly preview automation cost without it: "every N seconds"
+	// is a fact of the running service, not copy the console may invent (C38).
+	// Zero means hosted polling is disabled, which the preview must say out
+	// loud rather than letting the operator wait for a run that never comes.
+	issuePollInterval time.Duration
 }
 
 // serviceRestoreTracker separates the destructive rollback lifecycle from the
@@ -135,6 +141,11 @@ type serviceIntakeRequest struct {
 	Model        string `json:"model,omitempty"`
 	ApprovalMode string `json:"approval_mode,omitempty"`
 	InPlace      bool   `json:"in_place,omitempty"`
+	// UploadIDs references staged operator attachments (POST /coder/v1/uploads)
+	// copied into the fresh workspace before the first turn. Local intake only:
+	// remote provisioning has no honest byte-transport story in v0 and rejects
+	// them explicitly rather than silently dropping the operator's materials.
+	UploadIDs []string `json:"upload_ids,omitempty"`
 }
 
 type serviceIntakeResponse struct {
@@ -306,6 +317,8 @@ type servicePlacementDecommissionResponse struct {
 func (c serviceControl) handler(token string, framework http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	c.installConsole(mux, token)
+	mux.Handle("POST /coder/v1/uploads", operatorAuth(token, http.HandlerFunc(c.uploadIntakeFile)))
+	mux.Handle("GET /coder/v1/service", operatorAuth(token, http.HandlerFunc(c.serviceInfo)))
 	mux.Handle("POST /coder/v1/tasks/intake", operatorAuth(token, http.HandlerFunc(c.intake)))
 	mux.Handle("POST /coder/v1/tasks/scan", operatorAuth(token, http.HandlerFunc(c.scan)))
 	mux.Handle("GET /coder/v1/provisions", operatorAuth(token, http.HandlerFunc(c.provisions)))
@@ -317,6 +330,8 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("POST /coder/v1/issue-watches/{id}/pause", operatorAuth(token, http.HandlerFunc(c.pauseIssueWatch)))
 	mux.Handle("POST /coder/v1/issue-watches/{id}/resume", operatorAuth(token, http.HandlerFunc(c.resumeIssueWatch)))
 	mux.Handle("DELETE /coder/v1/issue-watches/{id}", operatorAuth(token, http.HandlerFunc(c.deleteIssueWatch)))
+	mux.Handle("POST /coder/v1/tasks/{id}/archive", operatorAuth(token, http.HandlerFunc(c.archiveTask)))
+	mux.Handle("POST /coder/v1/tasks/{id}/unarchive", operatorAuth(token, http.HandlerFunc(c.unarchiveTask)))
 	mux.Handle("POST /coder/v1/tasks/{id}/revise", operatorAuth(token, http.HandlerFunc(c.revise)))
 	mux.Handle("POST /coder/v1/tasks/{id}/branch", operatorAuth(token, http.HandlerFunc(c.branch)))
 	mux.Handle("POST /coder/v1/tasks/{id}/approval-mode", operatorAuth(token, http.HandlerFunc(c.approvalMode)))
@@ -395,6 +410,13 @@ func operatorAuth(token string, next http.Handler) http.Handler {
 	})
 }
 
+// writeServiceFieldError attaches a machine-readable field/code pair so
+// clients can localize the message and point at the exact form control,
+// instead of exposing raw internal names like "repo" to end users (C26).
+func writeServiceFieldError(w http.ResponseWriter, status int, field, code, message string) {
+	writeServiceJSON(w, status, map[string]string{"error": message, "field": field, "code": code})
+}
+
 func writeServiceError(w http.ResponseWriter, status int, err error) {
 	writeServiceJSON(w, status, map[string]string{"error": err.Error()})
 }
@@ -410,7 +432,11 @@ func writeServiceJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func decodeServiceJSON(w http.ResponseWriter, r *http.Request, value any) bool {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	return decodeServiceJSONLimit(w, r, value, 1<<20)
+}
+
+func decodeServiceJSONLimit(w http.ResponseWriter, r *http.Request, value any, limit int64) bool {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		writeServiceError(w, http.StatusBadRequest, fmt.Errorf("read JSON request: %w", err))
 		return false
@@ -1048,6 +1074,40 @@ func (c serviceControl) approvalMode(w http.ResponseWriter, r *http.Request) {
 // controller observes a real input boundary. Routing/rotation failures that
 // are knowable before storage stay synchronous; x/serve remains authoritative
 // for races after admission.
+// archiveTask/unarchiveTask implement C33's separation of housekeeping from
+// execution control: archiving only flips an organizational flag on the
+// workspace record. It never stops running work, revokes routing, or touches
+// files — which is exactly why it is safe to offer beside every session while
+// retirement stays behind the operations page with its own warnings.
+func (c serviceControl) archiveTask(w http.ResponseWriter, r *http.Request) {
+	c.setTaskArchived(w, r, true)
+}
+
+func (c serviceControl) unarchiveTask(w http.ResponseWriter, r *http.Request) {
+	c.setTaskArchived(w, r, false)
+}
+
+func (c serviceControl) setTaskArchived(w http.ResponseWriter, r *http.Request, archived bool) {
+	id := r.PathValue("id")
+	_, err := workspace.Update(r.Context(), c.state, id, func(next *workspace.Workspace) error {
+		if archived {
+			next.ArchivedAt = time.Now().UTC()
+		} else {
+			next.ArchivedAt = time.Time{}
+		}
+		return nil
+	})
+	if err != nil {
+		writeServiceError(w, http.StatusNotFound, fmt.Errorf("update archive state for task %s: %w", id, err))
+		return
+	}
+	if archived {
+		writeServiceJSON(w, http.StatusOK, map[string]string{"notice": "session archived; running work continues — unarchive from the archived group anytime"})
+	} else {
+		writeServiceJSON(w, http.StatusOK, map[string]string{"notice": "session restored to the active list"})
+	}
+}
+
 func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("revise requires POST"))
@@ -1195,6 +1255,37 @@ func (c serviceControl) provisions(w http.ResponseWriter, r *http.Request) {
 	writeServiceJSON(w, http.StatusOK, map[string]any{"provisions": rows})
 }
 
+// modelForNewTask deliberately leaves an empty spec for environment-based
+// selection on the executing worker. Explicit task and service choices win.
+func (c serviceControl) modelForNewTask(requested string) (string, error) {
+	if model := strings.TrimSpace(requested); model != "" {
+		return model, nil
+	}
+	if c.launch.Model != "" {
+		return c.launch.Model, nil
+	}
+	return t3.DefaultModel(c.modelConfigDir())
+}
+
+// serviceInfo exposes the non-secret launch defaults so task-creation forms
+// can resolve "service default" into the actual effective model and approval
+// posture before anything is submitted. It intentionally carries no secrets,
+// tokens, or provider credentials — only the same operational settings the
+// models and approval UI surfaces after authentication.
+func (c serviceControl) serviceInfo(w http.ResponseWriter, r *http.Request) {
+	model, err := c.modelForNewTask("")
+	// Validate configuration locally. Never probe a provider from this GET.
+	if err == nil {
+		model, err = t3.ResolveModelWithConfig(c.modelConfigDir(), model)
+	}
+	writeServiceJSON(w, http.StatusOK, map[string]any{
+		"default_model":         model,
+		"model_setup_required":  err != nil,
+		"model_pinned":          c.launch.Model != "",
+		"default_approval_mode": c.launch.ApprovalMode,
+	})
+}
+
 // issueWatches exposes automation configuration plus the recent dedupe/audit
 // mapping in one console read. The intake list is bounded; it is operational
 // evidence for dedupe and task correlation, not a replacement for the durable
@@ -1214,7 +1305,7 @@ func (c serviceControl) issueWatches(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("list service issue intakes: %w", err))
 		return
 	}
-	writeServiceJSON(w, http.StatusOK, map[string]any{"watches": watches, "intakes": intakes})
+	writeServiceJSON(w, http.StatusOK, map[string]any{"watches": watches, "intakes": intakes, "poll_interval_seconds": int64(c.issuePollInterval / time.Second)})
 }
 
 // createIssueWatch enables hosted polling only after the operator names a
@@ -1231,7 +1322,14 @@ func (c serviceControl) createIssueWatch(w http.ResponseWriter, r *http.Request)
 	if !decodeServiceJSON(w, r, &request) {
 		return
 	}
-	watch, err := validateServiceIssueWatchRequest(request, c.launch)
+	launch := c.launch
+	model, err := c.modelForNewTask(request.Model)
+	if err != nil {
+		writeServiceFieldError(w, http.StatusBadRequest, "model", "model_configuration", err.Error())
+		return
+	}
+	launch.Model = model
+	watch, err := validateServiceIssueWatchRequest(request, launch)
 	if err != nil {
 		writeServiceError(w, http.StatusBadRequest, err)
 		return
@@ -1355,19 +1453,19 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	issueURL := strings.TrimSpace(request.IssueURL)
 	switch {
 	case placement == "" && cloneURL != "":
-		writeServiceError(w, http.StatusBadRequest, errors.New("clone_url requires a target placement"))
+		writeServiceFieldError(w, http.StatusBadRequest, "placement", "clone_requires_placement", "clone_url requires a target placement")
 		return
 	case placement == "" && repo != "" && !filepath.IsAbs(repo):
-		writeServiceError(w, http.StatusBadRequest, errors.New("repo must be an absolute path"))
+		writeServiceFieldError(w, http.StatusBadRequest, "repo", "repo_not_absolute", "repo must be an absolute path")
 		return
 	case placement == "" && repo == "" && request.InPlace:
-		writeServiceError(w, http.StatusBadRequest, errors.New("a new empty workspace cannot be in-place"))
+		writeServiceFieldError(w, http.StatusBadRequest, "in_place", "empty_in_place", "a new empty workspace cannot be in-place")
 		return
 	case placement == "" && repo == "" && issueURL != "":
-		writeServiceError(w, http.StatusBadRequest, errors.New("issue intake requires a repository path or remote clone placement"))
+		writeServiceFieldError(w, http.StatusBadRequest, "issue_url", "issue_needs_repo", "issue intake requires a repository path or remote clone placement")
 		return
 	case placement != "" && request.InPlace:
-		writeServiceError(w, http.StatusBadRequest, errors.New("remote intake does not support in-place workspaces"))
+		writeServiceFieldError(w, http.StatusBadRequest, "in_place", "remote_in_place", "remote intake does not support in-place workspaces")
 		return
 	case placement != "" && (repo == "") == (cloneURL == ""):
 		writeServiceError(w, http.StatusBadRequest, errors.New("remote intake requires exactly one of repo or clone_url"))
@@ -1382,20 +1480,33 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, http.StatusBadRequest, errors.New("pass either prompt or issue_url, not both"))
 		return
 	}
+	// C26 follow-through: a well-formed absolute path that does not exist (or
+	// is not a directory) is still operator input error, not a workspace
+	// preparation failure — surface it with the same field/code shape as the
+	// other intake validation so the console can attach it inline.
+	if placement == "" && repo != "" && filepath.IsAbs(repo) {
+		if info, statErr := os.Stat(repo); statErr != nil {
+			writeServiceFieldError(w, http.StatusBadRequest, "repo", "repo_not_found", "repo path does not exist on this machine")
+			return
+		} else if !info.IsDir() {
+			writeServiceFieldError(w, http.StatusBadRequest, "repo", "repo_not_directory", "repo path is not a directory")
+			return
+		}
+	}
 
 	launch := c.launch
-	modelSpec := strings.TrimSpace(request.Model)
-	if modelSpec == "" {
-		modelSpec = launch.Model
+	modelSpec, err := c.modelForNewTask(request.Model)
+	if err != nil {
+		writeServiceFieldError(w, http.StatusBadRequest, "model", "model_configuration", err.Error())
+		return
 	}
-	var err error
 	if placement == "" {
 		// Local intake executes in this service's own environment, so resolving
 		// here preserves the historical fail-fast behavior and stores the exact
 		// canonical provider:model spelling in workspace.json.
-		resolvedModel, err := t3.ResolveModel(modelSpec)
+		resolvedModel, err := t3.ResolveModelWithConfig(filepath.Join(c.state, "threads3"), modelSpec)
 		if err != nil {
-			writeServiceError(w, http.StatusBadRequest, fmt.Errorf("model: %w", err))
+			writeServiceFieldError(w, http.StatusBadRequest, "model", "model_configuration", fmt.Sprintf("model: %v", err))
 			return
 		}
 		launch.Model = resolvedModel
@@ -1435,6 +1546,10 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if placement != "" && len(request.UploadIDs) > 0 {
+		writeServiceFieldError(w, http.StatusBadRequest, "file", "remote_uploads_unsupported", "attachments are supported for local tasks only in v0; remote provisioning has no byte transport yet")
+		return
+	}
 	if placement != "" {
 		sourceKind := t3.ServiceProvisionSourcePath
 		source := repo
@@ -1544,6 +1659,17 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 			writeServiceError(w, http.StatusBadRequest, fmt.Errorf("prepare workspace: %w", err))
 			return
 		}
+	}
+	if len(request.UploadIDs) > 0 {
+		attachmentNames, copyErr := copyStagedUploadsIntoWorkspace(c.state, taskWorkspace.Path, request.UploadIDs)
+		if copyErr != nil {
+			writeServiceFieldError(w, http.StatusBadRequest, "file", "upload_copy_failed", copyErr.Error())
+			return
+		}
+		// The manifest is appended to the operator-visible opening prompt rather
+		// than hidden in a system channel: what the model knows about the
+		// materials must be exactly what the operator can read back (C23).
+		prompt += "\n\nAttached files copied into the workspace: " + strings.Join(attachmentNames, ", ") + "."
 	}
 	taskWorkspace.SessionBackend = workspace.SessionBackendSharedSQL
 	storeCfg, err := t3.LoadServiceStoreConfig(c.state)
@@ -1792,6 +1918,13 @@ func writeServiceReviewArtifacts(ctx context.Context, state, id, thread string, 
 	// passes from masquerading as evidence produced by the resume while still
 	// recovering messages whose original process crashed before artifact write.
 	result.ToolCalls = transcript.Calls
+	// The run result text belongs to whichever invocation the framework last
+	// observed; operator-chat answers that make completion claims live in the
+	// durable transcript instead. Prefer the transcript's newest root-thread
+	// answer and keep the run text only as the legacy CLI fallback.
+	if transcript.FinalText != "" {
+		result.Text = transcript.FinalText
+	}
 	if _, err := writeTaskEvidenceArtifactWithCursors(state, w, result, transcript.Cursors); err != nil {
 		recordServiceArtifactError(state, id, "evidence", err)
 	}

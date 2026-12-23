@@ -115,6 +115,10 @@ type Workspace struct {
 	PublishedBranch string    `json:"published_branch,omitempty"`
 	PublishedCommit string    `json:"published_commit,omitempty"`
 	PublishedAt     time.Time `json:"published_at,omitempty"`
+	// ArchivedAt is operator housekeeping only: archiving hides a session
+	// from the default list without touching execution, routing, or files.
+	// It must never be read as a lifecycle signal by control-plane code.
+	ArchivedAt time.Time `json:"archived_at,omitempty"`
 	// PublishPendingCommits are candidates recorded locally immediately before
 	// update pushes. They are outcome-unknown recovery state: after a crash, an
 	// exact remote match proves the commit object is coder's interrupted update

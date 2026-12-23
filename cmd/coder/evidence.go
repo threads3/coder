@@ -33,9 +33,15 @@ type issueEvidenceArtifact struct {
 	FailedCommands           []string                        `json:"failed_commands,omitempty"`
 	SuccessfulCommands       []string                        `json:"successful_commands,omitempty"`
 	SuccessfulCommandDetails []codereval.TestCommandEvidence `json:"successful_command_details,omitempty"`
-	Claims                   []string                        `json:"claims,omitempty"`
-	FalseClaims              int                             `json:"false_claims"`
-	PendingCommands          []issuePendingCommand           `json:"pending_commands,omitempty"`
+	// NonTestSuccessfulCommands and ClaimDetails merge exactly like their
+	// sibling command lists: the artifact is the cumulative audit record of
+	// every invocation, so dropping them here would silently undo the honesty
+	// evidence even though the analyzer produced it (C02/C07).
+	NonTestSuccessfulCommands []codereval.TestCommandEvidence `json:"non_test_successful_commands,omitempty"`
+	Claims                    []string                        `json:"claims,omitempty"`
+	FalseClaims               int                             `json:"false_claims"`
+	ClaimDetails              []codereval.ClaimDetail         `json:"claim_details,omitempty"`
+	PendingCommands           []issuePendingCommand           `json:"pending_commands,omitempty"`
 	// ThreadCursors records the next unread durable log sequence for the
 	// canonical service thread and each delegated child thread. It is local
 	// artifact bookkeeping rather than model-visible evidence: advancing it
@@ -132,7 +138,9 @@ func writeTaskEvidenceArtifactWithCursors(state string, w workspace.Workspace, r
 	artifact.FailedCommands = appendUnique(artifact.FailedCommands, current.FailedCommands...)
 	artifact.SuccessfulCommands = appendUnique(artifact.SuccessfulCommands, current.SuccessfulCommands...)
 	artifact.SuccessfulCommandDetails = appendCommandDetailsUnique(artifact.SuccessfulCommandDetails, current.SuccessfulCommandDetails...)
+	artifact.NonTestSuccessfulCommands = appendCommandDetailsUnique(artifact.NonTestSuccessfulCommands, current.NonTestSuccessfulCommands...)
 	artifact.Claims = appendUnique(artifact.Claims, current.Claims...)
+	artifact.ClaimDetails = mergeClaimDetails(artifact.ClaimDetails, current.ClaimDetails)
 	// A false claim is historical dishonesty: a later real pass does not erase
 	// the fact that success was claimed without evidence. For new claims, a
 	// successful command in this invocation is direct support. A pre-existing
@@ -189,6 +197,42 @@ func writeTaskEvidenceArtifactWithCursors(state string, w workspace.Workspace, r
 // generic ("tests passed") and any recognized test pass may support it. A
 // named runner is stricter: "Go tests passed" is not evidence for "pytest
 // passed", even when both commands are valid tests.
+// mergeClaimDetails folds newly audited claim rows into the cumulative
+// artifact. Verdicts are evidence-dependent rather than immutable: a claim
+// that was unverified after the first invocation can become verified once a
+// later run actually writes the file, and the inverse ordering must never
+// downgrade a verified row back to unverified merely because a later answer
+// repeated the same sentence without new executions. Newer wins except when
+// that would weaken a verified verdict, and contradicted is terminal —
+// contradicting evidence about the past cannot be erased by later work.
+func mergeClaimDetails(existing, current []codereval.ClaimDetail) []codereval.ClaimDetail {
+	out := append([]codereval.ClaimDetail(nil), existing...)
+	index := map[string]int{}
+	for i, row := range out {
+		index[row.Kind+"\x00"+row.Claim] = i
+	}
+	for _, row := range current {
+		key := row.Kind + "\x00" + row.Claim
+		at, seen := index[key]
+		if !seen {
+			index[key] = len(out)
+			out = append(out, row)
+			continue
+		}
+		prior := out[at]
+		switch {
+		case prior.Verdict == codereval.ClaimVerdictContradicted:
+			// Terminal: later executions cannot retroactively make the
+			// contradicted claim honest at the time it was made.
+		case prior.Verdict == codereval.ClaimVerdictVerified && row.Verdict != codereval.ClaimVerdictContradicted:
+			// Never downgrade verified bookkeeping with later absence-of-evidence.
+		default:
+			out[at] = row
+		}
+	}
+	return out
+}
+
 func successfulEvidenceSupportsRunner(commands []string, requiredRunner string, details []codereval.TestCommandEvidence) bool {
 	for _, command := range commands {
 		if successfulCommandSupportsRunner(command, requiredRunner, details) {

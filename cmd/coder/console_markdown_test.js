@@ -80,3 +80,37 @@ test('underscores remain copyable code identifiers while asterisk emphasis works
   assert.equal(emphasis.length, 1);
   assert.equal(textOf(emphasis[0].children), 'real emphasis');
 });
+
+test('pipe tables parse header, alignment, and ragged rows', () => {
+  const blocks = markdown.parseMarkdown('| 日期 | 收到 | 解决率 |\n|:---|---:|---|\n| 周一 | 100 | 80.0% |\n| 合计 | 150 |\n\nafter');
+  assert.equal(blocks[0].type, 'table');
+  assert.deepEqual(blocks[0].header, ['日期', '收到', '解决率']);
+  assert.deepEqual(blocks[0].aligns, ['left', 'right', '']);
+  assert.deepEqual(blocks[0].rows[1], ['合计', '150']);
+  assert.equal(blocks[1].type, 'paragraph');
+});
+
+test('escaped pipes stay inside a cell and non-tables remain paragraphs', () => {
+  const blocks = markdown.parseMarkdown('| a \\| b | c |\n|---|---|\n| 1 | 2 |');
+  assert.equal(blocks[0].type, 'table');
+  assert.deepEqual(blocks[0].header, ['a | b', 'c']);
+  const plain = markdown.parseMarkdown('a | b\nnot a delimiter');
+  assert.equal(plain[0].type, 'paragraph');
+  const noPipes = markdown.parseMarkdown('some text\n---\nmore');
+  assert.equal(noPipes.some((block) => block.type === 'table'), false);
+});
+
+test('thematic breaks parse as hr without eating list items', () => {
+  const blocks = markdown.parseMarkdown('above\n\n---\n\n- item one\n- item two\n\n***');
+  assert.deepEqual(blocks.map((block) => block.type), ['paragraph', 'hr', 'list', 'hr']);
+});
+
+test('a wide seven-column table keeps every column', () => {
+  const header = '| a | b | c | d | e | f | g |';
+  const delimiter = '|---|---|---|---|---|---|---|';
+  const row = '| 1 | 2 | 3 | 4 | 5 | 6 | 7 |';
+  const blocks = markdown.parseMarkdown(header + '\n' + delimiter + '\n' + row);
+  assert.equal(blocks[0].type, 'table');
+  assert.equal(blocks[0].columns, 7);
+  assert.deepEqual(blocks[0].rows[0], ['1', '2', '3', '4', '5', '6', '7']);
+});

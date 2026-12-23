@@ -1,11 +1,13 @@
 package workspace
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -159,15 +161,24 @@ func TestExtractPatchIgnoresDisplayConfiguration(t *testing.T) {
 	}
 }
 
-func TestExtractPatchAllowsNonUTF8UnchangedFilename(t *testing.T) {
+func nonUTF8PatchFixture(t *testing.T) (string, string) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows cannot round-trip arbitrary non-UTF-8 byte filenames")
 	}
 	source, _ := createPatchSourceRepo(t)
 	name := string(append([]byte{'r', 'a', 'w', 0xff}, ".txt"...))
 	if err := os.WriteFile(filepath.Join(source, name), []byte("unchanged\n"), 0o644); err != nil {
+		if runtime.GOOS == "darwin" && errors.Is(err, syscall.EILSEQ) {
+			t.Skip("the temporary filesystem cannot create the non-UTF-8 test filename")
+		}
 		t.Fatal(err)
 	}
+	return source, name
+}
+
+func TestExtractPatchAllowsNonUTF8UnchangedFilename(t *testing.T) {
+	source, name := nonUTF8PatchFixture(t)
 	runPatchGitTest(t, source, "add", "--", name)
 	runPatchGitTest(t, source, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "add non-UTF8 filename")
 	base := strings.TrimSpace(runPatchGitTest(t, source, "rev-parse", "HEAD"))
@@ -187,14 +198,7 @@ func TestExtractPatchAllowsNonUTF8UnchangedFilename(t *testing.T) {
 }
 
 func TestWritePatchArtifactRejectsEditedNonUTF8Filename(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows cannot round-trip arbitrary non-UTF-8 byte filenames")
-	}
-	source, _ := createPatchSourceRepo(t)
-	name := string(append([]byte{'r', 'a', 'w', 0xff}, ".txt"...))
-	if err := os.WriteFile(filepath.Join(source, name), []byte("unchanged\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	source, name := nonUTF8PatchFixture(t)
 	runPatchGitTest(t, source, "add", "--", name)
 	runPatchGitTest(t, source, "-c", "user.name=coder-test", "-c", "user.email=coder-test@example.invalid", "commit", "-qm", "add non-UTF8 filename")
 	base := strings.TrimSpace(runPatchGitTest(t, source, "rev-parse", "HEAD"))
