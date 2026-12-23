@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -812,6 +813,12 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 			FallbackModels: []string{"openai:fallback-fixture"},
 			SandboxNetwork: true,
 		},
+	}
+	// On macOS a downloaded Go toolchain can live under the user's home,
+	// outside the networked sandbox's default read roots. The fixture runs
+	// go test and needs the standard library, not the entire module cache.
+	if runtime.GOOS == "darwin" {
+		control.launch.SandboxReadRoots = []string{runtime.GOROOT()}
 	}
 	api := httptest.NewServer(control.handler("control-token", service.Handler()))
 	defer api.Close()
