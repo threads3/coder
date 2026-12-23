@@ -7214,6 +7214,13 @@ async function changeApprovalMode() {
       body: { approval_mode: mode, base_approval_mode: base },
     });
     detail.approval_mode = out.approval_mode || mode;
+    // A poll can replace the captured object while the write is in flight.
+    // Apply the receipt to the current task only, invalidate any older read
+    // and let refreshDetail coalesce the authoritative post-write refresh.
+    if (state.selectedDetail?.task_id === detail.task_id) {
+      state.selectedDetail.approval_mode = detail.approval_mode;
+      if (state.detailRefreshInFlight === detail.task_id) state.detailRefreshSeq++;
+    }
     const task = state.tasks.find((item) => item.task_id === detail.task_id);
     if (task) task.approval_mode = detail.approval_mode;
     setMessage(t('permission mode set to {mode}; it applies when the next agent operation is constructed; tools already executing are unchanged', { mode: t(detail.approval_mode) }), false);

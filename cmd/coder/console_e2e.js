@@ -1171,12 +1171,34 @@ async function main() {
     let detailAfterPermission = await apiRequest(baseURL, token, '/coder/v1/tasks/' + intake.task_id);
     assert.equal(detailAfterPermission.approval_mode, 'ask', 'browser permission control persists ask');
     assert.equal(await cdp.evaluate(`document.querySelector('#approvalModeValue').textContent`), 'Ask every time', 'visible permission value tracks durable ask with the canonical C16 label');
-    await cdp.evaluate(`(() => {
-      const select = document.querySelector('#approvalModeSelect');
-      select.value = 'auto';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
+    // Reproduce a pre-write read returning after a successful permission change.
+    // Hold only that read. Both permission changes still use the real service.
+    const restoredPermission = await cdp.evaluate(`(async () => {
+      while (state.detailRefreshInFlight) await new Promise(resolve => setTimeout(resolve, 25));
+      const snapshot = JSON.stringify(state.selectedDetail);
+      const originalFetch = window.fetch;
+      const label = () => document.querySelector('#approvalModeValue').textContent;
+      let release;
+      window.fetch = () => new Promise(resolve => { release = () => resolve(new Response(snapshot)); });
+      let staleRead;
+      try {
+        staleRead = refreshDetail(false);
+      } finally {
+        window.fetch = originalFetch;
+      }
+      document.querySelector('#approvalModeSelect').value = 'auto';
+      const write = changeApprovalMode();
+      // A separate refresh can replace the object captured by the change handler.
+      state.selectedDetail = JSON.parse(snapshot);
+      await write;
+      const afterWrite = label();
+      release();
+      await staleRead;
+      return [afterWrite, label()];
     })()`);
-    await waitFor(async () => await cdp.evaluate(`state.selectedDetail && state.selectedDetail.approval_mode === 'auto'`), 'permission mode restored to auto', 5000);
+    assert.deepEqual(restoredPermission, ['Auto-approve by policy', 'Auto-approve by policy'],
+      'a stale read must not roll back the confirmed permission in the composer');
+    await waitFor(async () => await cdp.evaluate(`state.selectedDetail?.approval_mode === 'auto' && !state.changingApprovalMode`), 'permission mode restored to auto', 5000);
     detailAfterPermission = await apiRequest(baseURL, token, '/coder/v1/tasks/' + intake.task_id);
     assert.equal(detailAfterPermission.approval_mode, 'auto', 'browser permission control restores auto for the remaining fixture');
     assert.equal(await cdp.evaluate(`document.querySelector('#approvalModeValue').textContent`), 'Auto-approve by policy', 'visible permission value tracks restored auto with the canonical C16 label');
