@@ -1215,7 +1215,8 @@ async function main() {
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
       document.querySelector('#revisionForm').requestSubmit();
     })()`);
-    await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.markdown-text .markdown-heading')].some((node) => node.textContent === 'Goal')`), 'queued markdown rendering');
+    // Wait for submission as well as rendering before editing the same row.
+    await waitFor(async () => await cdp.evaluate(`!state.queueingRevision && [...document.querySelectorAll('.markdown-text .markdown-heading')].some((node) => node.textContent === 'Goal')`), 'queued markdown submission and rendering');
     const markdownAssertions = await cdp.evaluate(`(() => {
       const card = [...document.querySelectorAll('.transcript-message')].find((node) => node.textContent.includes('Use markdown'));
       return {
@@ -1295,7 +1296,9 @@ async function main() {
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
       document.querySelector('#revisionForm').requestSubmit();
     })()`);
-    await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.transcript-message')].some((node) => node.textContent.includes('Edited before admission.'))`), 'edited queued message rendering');
+    // The transcript can show the new text before the submit handler releases
+    // the duplicate-send guard. Exercise the next draft only after both happen.
+    await waitFor(async () => await cdp.evaluate(`!state.queueingRevision && [...document.querySelectorAll('.transcript-message')].some((node) => node.textContent.includes('Edited before admission.'))`), 'queued edit completion and rendering');
     const afterQueuedEdit = await cdp.evaluate(`(() => {
       const textarea = document.querySelector('#revisionPrompt');
       const result = {
@@ -1787,6 +1790,19 @@ async function main() {
       })()`);
     }
     log('activity grouping interactions validated');
+
+    // The following panels use synthetic artifacts, publication state and
+    // pending approvals. A live refresh of the actual task (which has no PR
+    // or pending approval) would replace those panels during an axe scan.
+    // Pause both refresh timers when idle and disconnect the independent
+    // transcript stream, which can also trigger a full detail render.
+    await waitFor(async () => cdp.evaluate(`(() => {
+      if (!state.selected || state.refreshing || state.detailRefreshInFlight) return false;
+      abortTranscriptStream();
+      state.refreshing = true;
+      state.detailRefreshInFlight = state.selected;
+      return true;
+    })()`), 'idle task detail before synthetic panel checks');
 
     const accessibilityContracts = await cdp.evaluate(`(() => ({
       tabsLinked: [...document.querySelectorAll('[data-detail-tab]')].every((tab) => document.getElementById(tab.getAttribute('aria-controls'))),
@@ -2551,6 +2567,14 @@ async function main() {
     const deliveryShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-delivery.png'), Buffer.from(deliveryShot.data, 'base64'));
 
+    // Resume real task data before testing responsive layouts and the worker.
+    await cdp.evaluate(`(async () => {
+      state.refreshing = false;
+      state.detailRefreshInFlight = '';
+      state.detailRefreshCoalesced = false;
+      await refreshDetail(true);
+    })()`);
+
     const splitterResult = await cdp.evaluate(`(() => {
       const splitter = document.querySelector('#taskSplitter');
       splitter.focus();
@@ -2946,12 +2970,18 @@ async function main() {
     // drives the real control-plane mutation, then verifies that the selected
     // task is a new independent thread which inherited the conversation but did
     // not start work merely because it was created.
+    // The worker can persist the checkpoint after the reply's final stream
+    // event. Refresh its metadata as in the transcript checks above so this
+    // assertion does not race the console's ten-second task polling interval.
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`(() => {
+        const card = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
+        const button = card && [...card.querySelectorAll('.branch-actions button')].find((node) => node.textContent === 'Branch');
+        return !!(button && !button.disabled);
+      })()`);
+    }, 'branch action on completed assistant reply', 10000, 250);
     const sourceDetailBeforeBranch = await apiRequest(baseURL, token, '/coder/v1/tasks/' + intake.task_id);
-    await waitFor(async () => await cdp.evaluate(`(() => {
-      const card = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
-      const button = card && [...card.querySelectorAll('.branch-actions button')].find((node) => node.textContent === 'Branch');
-      return !!(button && !button.disabled);
-    })()`), 'branch action on completed assistant reply', 10000, 250);
     const remoteBranchProbe = await cdp.evaluate(`(() => {
       const detail = state.selectedDetail;
       const record = state.transcripts.get(state.selected);
