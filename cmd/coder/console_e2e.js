@@ -524,6 +524,31 @@ async function main() {
       quickSubmitDisabled: true,
     });
 
+    const starter = await cdp.evaluate(`(async () => {
+      const q = (id) => document.getElementById(id);
+      const prompt = q('quickPrompt');
+      q('navCompose').click();
+      const startsHere = document.activeElement === prompt && document.body.dataset.view === 'tasks';
+      document.querySelector('[data-suggested-prompt]').click();
+      const example = prompt.value.includes('weekly.csv') && !q('quickSubmit').disabled;
+      q('projectToggle').click();
+      const focused = document.activeElement === q('quickSource');
+      q('projectToggle').click();
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File(['hello'], 'sample.txt', {type: 'text/plain'}));
+      const form = q('quickIntakeForm');
+      form.dispatchEvent(new DragEvent('drop', {dataTransfer, cancelable: true}));
+      const busy = q('quickSubmit').disabled;
+      while (state.readingAttachments) await new Promise(resolve => setTimeout(resolve, 10));
+      const attached = q('quickAttachChips').textContent.includes('sample.txt') && q('emptyIntakeButton').disabled;
+      form.querySelector('.attach-chip-remove').click();
+      const removed = !quickAttachments().length && !q('emptyIntakeButton').disabled;
+      const emptyHistoryHidden = !document.querySelector('.tasks-card').getClientRects().length;
+      return {startsHere, example, focused, busy, attached, removed, emptyHistoryHidden};
+    })()`);
+    assert.deepEqual(starter, { startsHere: true, example: true, focused: true, busy: true, attached: true, removed: true, emptyHistoryHidden: true });
+    await cdp.evaluate(`document.querySelector('#quickPrompt').value = ''; updateQuickSubmit()`);
+
     // Browser-language detection is the default onboarding path: without any
     // stored preference, a primary zh-CN locale must open the Chinese product
     // surface. The explicit switch below then proves operator choice persists.
@@ -584,8 +609,8 @@ async function main() {
     assert.equal(chineseHome.lang, 'zh-CN');
     assert.equal(chineseHome.title, 'coder 控制台');
     assert.equal(chineseHome.heading, '你想让 coder 做什么？');
-    assert.ok(chineseHome.copy.includes('描述你想完成的工作'), 'Chinese home copy explains the general-agent task input');
-    assert.equal(chineseHome.placeholder, '让 coder 修复问题、创建内容、整理文件，或改进这个工作区');
+    assert.ok(chineseHome.copy.includes('直接说说你想完成的事'), 'Chinese home copy explains the general-agent task input');
+    assert.equal(chineseHome.placeholder, '例如，帮我分析这份表格，找出变化最大的三项');
     assert.equal(chineseHome.sourcePlaceholder, '项目文件夹（可选）— 留空则新建工作区');
     assert.equal(chineseHome.firstSuggestionPrompt, '把这份示例数据整理成周报：周一收到100单、解决80单；周二收到50单、解决30单；周三收到120单、解决110单。在工作区创建 weekly.csv，列出每天和合计的解决率（保留一位小数），回读文件验证，然后用一句话总结趋势。');
     assert.equal(chineseHome.newButton, '新建');
@@ -722,9 +747,13 @@ async function main() {
       }
     }
 
-    // At this width the default splitter leaves only a narrow home pane. The
-    // advanced intake popover must shrink inside the composer instead of
+    // Both tablet and phone controls must fit inside the composer without
     // clipping its labels beyond the pane boundary.
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await cdp.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+    assert.equal(await cdp.evaluate(`document.documentElement.scrollWidth <= innerWidth && document.querySelector('#quickSubmit').getBoundingClientRect().right <= innerWidth`), true, 'phone home fits the viewport');
+    const mobileHome = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    fs.writeFileSync(path.join(shotDir, 'console-home-phone.png'), Buffer.from(mobileHome.data, 'base64'));
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 768, height: 900, deviceScaleFactor: 1, mobile: false });
     await cdp.evaluate(`(() => {
       document.querySelector('.home-advanced').open = true;
@@ -2311,13 +2340,22 @@ async function main() {
         // thread reaches a terminal state. Pin the transition both ways so a
         // regression in either direction is caught.
         const savedThread = state.statuses.get(detail.task_id);
-        state.statuses.set(detail.task_id, { status: 'done', pending: [] });
+        const savedRuns = state.runs.get(detail.task_id);
+        state.statuses.set(detail.task_id, { status: 'ready', pending: [] });
+        const incomplete = ['failed', 'cancelled', 'outcome_unknown'].map(status => {
+          state.runs.set(detail.task_id, {items: [{status}]});
+          renderPublication(detail);
+          return document.querySelector('#chatDeliveryTitle').textContent;
+        });
+        state.runs.set(detail.task_id, {items: [{status: 'done'}]});
         renderPublication(detail);
         var finalResult = {
           title: document.querySelector('#chatDeliveryTitle')?.textContent || '',
           button: document.querySelector('#openDeliveryButton')?.textContent || '',
         };
         if (savedThread) state.statuses.set(detail.task_id, savedThread);
+        if (savedRuns) state.runs.set(detail.task_id, savedRuns);
+        else state.runs.delete(detail.task_id);
         renderPublication(detail);
         detail.issue_url = 'https://github.com/owner/repo/issues/1';
         renderPublication(detail);
@@ -2326,7 +2364,7 @@ async function main() {
           target: document.querySelector('#openDeliveryButton')?.dataset.targetTab || '',
           button: document.querySelector('#openDeliveryButton')?.textContent || '',
         };
-        return { artifactsResult, deliveryResult, finalResult };
+        return { artifactsResult, deliveryResult, finalResult, incomplete };
       } finally {
         detail.artifacts = saved.artifacts;
         detail.issue_url = saved.issue_url;
@@ -2345,6 +2383,7 @@ async function main() {
     assert.equal(artifactNudge.artifactsResult.button, 'Preview interim results');
     assert.equal(artifactNudge.artifactsResult.visible, true);
     assert.equal(artifactNudge.artifactsResult.target, 'artifacts');
+    assert.deepEqual(artifactNudge.incomplete, Array(3).fill('Review available files'));
     assert.deepEqual(artifactNudge.finalResult, {
       title: 'Results ready',
       button: 'Open results',

@@ -12,17 +12,17 @@
 <body class="browser-unverified" data-view="tasks">
   <div class="app-shell">
     <aside class="sidebar" aria-label="Console navigation">
-      <a class="brand" href="#tasks" data-view-link="tasks">
-        <span class="brand-mark">&gt;_</span>
-        <span class="brand-copy"><strong>coder</strong><small>console</small></span>
+      <a class="brand" aria-label="coder" href="#tasks" data-view-link="tasks">
+        <span class="brand-mark"><svg class="coder-glyph" viewBox="0 0 48 48" aria-hidden="true"><path fill="currentColor" d="M24 2 44 13 34 19 24 13 13 19 13 30 24 36 34 30 44 36 24 47 3 35 3 14Z"/><path fill="currentColor" opacity=".66" d="m24 18 11 6-11 7-6-3.5 5.5-3.5-5.5-3z"/></svg></span>
+        <span class="brand-copy"><strong>coder</strong></span>
       </a>
       <nav class="nav-list">
         <a href="#tasks" class="nav-link active" data-view-link="tasks" aria-label="Tasks" title="Tasks"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10M3 8h10M3 12.5h6"/></svg><span>Tasks</span></a>
-        <a href="#intake" class="nav-link" data-view-link="intake" aria-label="New task" title="New task"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg><span>New task</span></a>
-        <button type="button" class="nav-group-toggle" id="navOpsToggle" aria-expanded="true" aria-controls="navOpsGroup" title="Administration">
+        <a href="#tasks" class="nav-link" id="navCompose" aria-label="New task" title="New task"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg><span>New task</span></a>
+        <button type="button" class="nav-group-toggle" id="navOpsToggle" aria-expanded="false" aria-controls="navOpsGroup" title="Administration">
           <svg viewBox="0 0 16 16" aria-hidden="true" class="nav-group-caret"><path d="M5 3l6 5-6 5"/></svg><span>Administration</span>
         </button>
-        <div class="nav-group" id="navOpsGroup">
+        <div class="nav-group nav-group-collapsed" id="navOpsGroup">
           <a href="#workers" class="nav-link" data-view-link="workers" aria-label="Workers" title="Workers"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10v4H3zM3 8.5h10v4H3zM5.5 5.5h.01M5.5 10.5h.01"/></svg><span>Workers</span></a>
           <a href="#remote" class="nav-link" data-view-link="remote" aria-label="Remote intake" title="Remote intake"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 11.5h6a2.5 2.5 0 0 0 .5-4.95A3.7 3.7 0 0 0 3.9 8.1a2.1 2.1 0 0 0 .6 3.4z"/></svg><span>Remote intake</span></a>
           <a href="#watches" class="nav-link" data-view-link="watches" aria-label="Issue watches" title="Issue watches"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 8s2.3-4 6.2-4 6.2 4 6.2 4-2.3 4-6.2 4-6.2-4-6.2-4z"/><path d="M8 9.8a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6z"/></svg><span>Issue watches</span></a>
@@ -62,10 +62,10 @@
       <main class="content">
       <datalist id="modelSpecOptions"></datalist>
         <section class="card connection-card" id="tokenCard" aria-labelledby="connectTitle" role="dialog" aria-modal="true">
-          <div class="connect-brand" aria-hidden="true"><span class="home-brand-mark">&gt;_</span><span class="home-brand-name">coder</span></div>
+          <div class="connect-brand" aria-hidden="true"><span class="home-brand-mark"><svg class="coder-glyph" viewBox="0 0 48 48" aria-hidden="true"><path fill="currentColor" d="M24 2 44 13 34 19 24 13 13 19 13 30 24 36 34 30 44 36 24 47 3 35 3 14Z"/><path fill="currentColor" opacity=".66" d="m24 18 11 6-11 7-6-3.5 5.5-3.5-5.5-3z"/></svg></span><span class="home-brand-name">coder</span></div>
           <div class="connect-copy">
             <h2 id="connectTitle">Connect operator</h2>
-            <p class="muted small">Paste the token from the service token file. It stays in this tab's session storage and is sent only to this loopback service.</p>
+            <p class="muted small">Use the access token from your coder service. This tab remembers it until you close the tab.</p>
           </div>
           <ol class="connect-steps">
             <li>
@@ -80,7 +80,7 @@
               <span class="connect-step-index" aria-hidden="true">2</span>
               <div class="connect-step-body">
                 <strong>Copy the operator token</strong>
-                <span class="muted small">The service prints its token file path on startup; this prints the default one.</span>
+                <span class="muted small">Run this command in your terminal to show the token. If you changed the location, use the path printed at startup.</span>
                 <div class="connect-command"><code id="connectTokenCommand">cat "${CODER_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/coder}/threads3/sessions/service/operator-token"</code></div>
               </div>
             </li>
@@ -117,20 +117,26 @@
             <section class="pane detail-card" id="detailCard" aria-labelledby="detailTitle">
               <div id="detailEmpty" class="empty-state home-empty">
                 <div class="home-hero">
-                  <div class="home-brand" aria-hidden="true"><span class="home-brand-mark">&gt;_</span><span class="home-brand-name">coder</span></div>
+                  <div class="home-brand" aria-hidden="true"><svg class="coder-glyph" viewBox="0 0 48 48" aria-hidden="true"><path fill="currentColor" d="M24 2 44 13 34 19 24 13 13 19 13 30 24 36 34 30 44 36 24 47 3 35 3 14Z"/><path fill="currentColor" opacity=".66" d="m24 18 11 6-11 7-6-3.5 5.5-3.5-5.5-3z"/></svg></div>
                   <h2>What should coder work on?</h2>
-                  <p>Describe what you want done. Coder can start in a new isolated workspace or use a project folder you provide, validate the result, and continue the conversation here.</p>
+                  <p>Describe a goal or drop in a file. You can start without a project.</p>
                   <form id="quickIntakeForm" class="home-composer">
                     <label class="sr-only" for="quickPrompt">Describe the task</label>
-                    <textarea id="quickPrompt" name="prompt" rows="4" placeholder="Ask coder to fix a problem, create something, organize files, or improve this workspace"></textarea>
-                    <div class="home-composer-controls">
-                      <label class="sr-only" for="quickSource">Project folder (optional)</label>
+                    <textarea id="quickPrompt" name="prompt" rows="4" placeholder="What would you like to make, investigate or fix?"></textarea>
+                    <div id="quickAttachChips" class="attach-chips hidden" aria-live="polite"></div>
+                    <div id="projectFields" class="hidden">
+                      <label for="quickSource">Project folder (optional)</label>
                       <span class="home-source">
-                        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h4l1.2 1.5h5.8v6.5h-11z"/></svg>
-                        <input id="quickSource" name="source" autocomplete="off" placeholder="Project folder (optional) — leave empty to start fresh" title="Absolute path to an existing Git project, for example /Users/me/my-app. Leave empty and coder creates a new empty workspace.">
+                        <input id="quickSource" aria-describedby="projectHint" name="source" autocomplete="off" placeholder="Project folder (optional) — leave empty to start fresh" title="Absolute path to an existing Git project, for example /Users/me/my-app. Leave empty and coder creates a new empty workspace.">
                       </span>
+                      <span class="muted" id="projectHint">Enter a local Git folder, such as /Users/me/app. Leave blank for a new workspace.</span>
+                    </div>
+                    <div class="home-composer-controls">
+                      <button id="quickAttachButton" type="button" class="ghost attach-button" aria-label="Attach files" title="Attach files — they are copied into the new workspace and named in the opening message"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 4.5v6a2.5 2.5 0 0 1-5 0v-7a1.5 1.5 0 0 1 3 0v6.5a.5.5 0 0 1-1 0v-5.5"/></svg><span>Attach files</span></button>
+                      <input id="quickAttachInput" type="file" multiple hidden>
+                      <button type="button" class="ghost" id="projectToggle" aria-expanded="false" aria-controls="projectFields"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4a1 1 0 0 1 1-1h4l2 2h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span>Project</span></button>
                       <details class="home-advanced">
-                        <summary>Options</summary>
+                        <summary><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5h3m3 0h6M2 11h6m3 0h3"/><circle cx="6.5" cy="5" r="1.5"/><circle cx="9.5" cy="11" r="1.5"/></svg><span>Options</span></summary>
                         <div class="home-advanced-grid">
                           <label>Placement <input name="placement" list="placementOptions" placeholder="local or remote domain"></label>
                           <label>Model <input name="model" list="modelSpecOptions" placeholder="service default"></label>
@@ -145,25 +151,19 @@
                           </label>
                         </div>
                       </details>
-                      <button id="quickAttachButton" type="button" class="ghost attach-button" aria-label="Attach files" title="Attach files — they are copied into the new workspace and named in the opening message"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 4.5v6a2.5 2.5 0 0 1-5 0v-7a1.5 1.5 0 0 1 3 0v6.5a.5.5 0 0 1-1 0v-5.5"/></svg></button>
-                      <input id="quickAttachInput" type="file" multiple hidden>
-                      <button id="quickSubmit" type="submit" aria-label="Start task"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5v-9M4.5 7 8 3.5 11.5 7"/></svg></button>
+                      <button id="quickSubmit" type="submit" aria-label="Start task"><span>Start task</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5v-9M4.5 7 8 3.5 11.5 7"/></svg></button>
                     </div>
-                    <div id="quickAttachChips" class="attach-chips hidden" aria-live="polite"></div>
+                    <div id="quickFeedback" role="status"></div>
                   </form>
+                  <div class="starter-heading">Try an example</div>
                   <div class="home-suggestions" aria-label="Task suggestions">
-                    <button type="button" class="ghost suggestion-card" data-suggested-prompt="Turn this sample data into a weekly report: Monday 100 tickets received, 80 resolved; Tuesday 50 received, 30 resolved; Wednesday 120 received, 110 resolved. Create weekly.csv in the workspace with per-day and overall resolution rates (one decimal), read the file back to verify it, then summarize the trend in one sentence."><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5l1.4 3.1 3.1 1.4-3.1 1.4L8 11.5 6.6 8.4 3.5 7l3.1-1.4zM12.5 11l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6z"/></svg><span class="suggestion-title">Make a weekly report</span><span class="suggestion-desc">Sample data included — produces a real CSV you can download</span></button>
-                    <button type="button" class="ghost suggestion-card" data-suggested-prompt="Write a pure Python function rate(solved, total) in a new file rate.py that returns a one-decimal percentage string, or the text no-data when the denominator is zero. Include two asserts covering 1/3 and 0/0, run the script to check it, and do not use the network or install anything."><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 2.6a3.2 3.2 0 0 0-3.9 4.1L2.6 10a1.3 1.3 0 0 0 1.9 1.9l3.3-3.3a3.2 3.2 0 0 0 4.1-3.9L10 6.6 8.9 6.1 8.4 5z"/></svg><span class="suggestion-title">Write a checked script</span><span class="suggestion-desc">A small Python file with built-in assertions, no setup needed</span></button>
-                    <button type="button" class="ghost suggestion-card" data-suggested-prompt="Organize this workspace, explain the changes you recommend, and improve the most valuable item."><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h4l1.2 1.5h5.8v6.5h-11z"/><path d="M5.5 9.5h5"/></svg><span class="suggestion-title">Organize files</span><span class="suggestion-desc">Needs a project folder — pick one in the field above first</span></button>
+                    <button type="button" class="ghost suggestion-card" data-suggested-prompt="Turn this sample data into a weekly report: Monday 100 tickets received, 80 resolved; Tuesday 50 received, 30 resolved; Wednesday 120 received, 110 resolved. Create weekly.csv in the workspace with per-day and overall resolution rates (one decimal), read the file back to verify it, then summarize the trend in one sentence."><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5l1.4 3.1 3.1 1.4-3.1 1.4L8 11.5 6.6 8.4 3.5 7l3.1-1.4zM12.5 11l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6z"/></svg><span class="suggestion-title">Make a weekly report</span><span class="suggestion-desc">Turn sample data into a CSV</span></button>
+                    <button type="button" class="ghost suggestion-card" data-suggested-prompt="Write a pure Python function rate(solved, total) in a new file rate.py that returns a one-decimal percentage string, or the text no-data when the denominator is zero. Include two asserts covering 1/3 and 0/0, run the script to check it, and do not use the network or install anything."><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 2.6a3.2 3.2 0 0 0-3.9 4.1L2.6 10a1.3 1.3 0 0 0 1.9 1.9l3.3-3.3a3.2 3.2 0 0 0 4.1-3.9L10 6.6 8.9 6.1 8.4 5z"/></svg><span class="suggestion-title">Write a script</span><span class="suggestion-desc">Run a small Python example</span></button>
+                    <button type="button" class="ghost suggestion-card" data-suggested-prompt="Turn these meeting notes into a concise action list in actions.md. Include owners, due dates and open questions. Notes: Kim will draft the launch email on Tuesday. Sam will review it by Friday. The launch date is still undecided. Verify the file against the notes."><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h4l1.2 1.5h5.8v6.5h-11z"/><path d="M5.5 9.5h5"/></svg><span class="suggestion-title">Summarize notes</span><span class="suggestion-desc">Extract next steps and owners</span></button>
                   </div>
-                  <ol class="home-steps" aria-label="How coder works">
-                    <li><span class="home-step-index" aria-hidden="true">1</span>Describe the goal in plain words</li>
-                    <li><span class="home-step-index" aria-hidden="true">2</span>coder works in an isolated copy and checks its work</li>
-                    <li><span class="home-step-index" aria-hidden="true">3</span>Review the result, then keep chatting</li>
-                  </ol>
                   <div class="empty-actions">
-                    <button id="emptyIntakeButton" type="button" class="ghost">Advanced intake</button>
-                    <button id="emptyScanButton" type="button" class="ghost">Scan workspace</button>
+                    <button id="emptyIntakeButton" type="button" class="ghost">More task options</button>
+                    <button id="emptyScanButton" type="button" class="ghost">Find existing tasks</button>
                   </div>
                 </div>
               </div>

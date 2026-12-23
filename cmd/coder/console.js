@@ -165,7 +165,7 @@ function updateConnectServiceState() {
   if (!title || !copy || !command) return;
   if (location.protocol === 'http:' || location.protocol === 'https:') {
     title.textContent = t('The local service is already running');
-    copy.textContent = t('This page is served by it. Only the operator token is needed — it stays in this tab\'s session storage, which is why new tabs ask again.');
+    copy.textContent = t('Service connected. Paste your token below to continue.');
     command.classList.add('hidden');
   }
 }
@@ -174,6 +174,7 @@ function updateConnectFocus(connected) {
   const card = $('tokenCard');
   if (!card) return;
   const main = card.closest('main') || document.body;
+  document.querySelector('.sidebar').toggleAttribute('inert', !connected);
   for (const child of main.children) {
     if (child === card) continue;
     if (connected) child.removeAttribute('inert');
@@ -214,7 +215,7 @@ document.addEventListener('keydown', (event) => {
   if (event.key !== 'Tab') return;
   const card = $('tokenCard');
   if (!card || card.classList.contains('hidden')) return;
-  const focusables = Array.from(card.querySelectorAll('input, button, [tabindex]:not([tabindex="-1"])')).filter((node) => !node.disabled);
+  const focusables = Array.from(card.querySelectorAll('input, button, [tabindex]:not([tabindex="-1"])')).filter((node) => !node.disabled && node.getClientRects().length);
   if (!focusables.length) return;
   const first = focusables[0];
   const last = focusables[focusables.length - 1];
@@ -921,6 +922,8 @@ async function mutateProvision(taskID, action) {
 function renderTasks(warnings) {
   const warningBox = $('taskWarnings');
   warningBox.textContent = warnings.length ? warnings.join('\n') : '';
+  // Keep history accessible even when a filter hides every match.
+  $('tasksWorkspace').classList.toggle('first-task', !state.tasks.length && !warnings.length && !state.taskFilter);
   const rows = $('taskRows');
   rows.textContent = '';
   const filter = state.taskFilter.trim().toLowerCase();
@@ -3733,6 +3736,7 @@ function renderDetailTabs(detail) {
 
 function renderChatDeliveryNudge(detail) {
   const nudge = $('chatDeliveryNudge');
+  nudge.classList.remove('interim');
   const button = $('openDeliveryButton');
   if (!detail) {
     nudge.classList.add('hidden');
@@ -3774,7 +3778,13 @@ function renderChatDeliveryNudge(detail) {
     const thread = state.statuses.get(detail.task_id) || {};
     const pendingCount = (thread.pending || []).length;
     const waitingApproval = thread.status === 'paused' && pendingCount > 0;
-    const inFlight = ['queued', 'admitting', 'admitted', 'running', 'cancelling'].includes(thread.status);
+    const runs = state.runs.get(detail.task_id) || {};
+    const latest = (runs.items || [])[0];
+    const busy = ['queued', 'admitting', 'admitted', 'running', 'cancelling'];
+    const inFlight = busy.includes(thread.status) || (latest && busy.includes(latest.status));
+    // The service reports a thread waiting for the next message as ready.
+    // Only a successful run confirms the previous turn actually finished.
+    const completed = !runs.error && latest?.status === 'done' && thread.status === 'ready';
     if (waitingApproval || inFlight) {
       nudge.classList.add('interim');
       $('chatDeliveryTitle').textContent = waitingApproval
@@ -3784,10 +3794,18 @@ function renderChatDeliveryNudge(detail) {
         ? t('{artifacts} reflect the workspace so far. The task is paused for your decision; final output may differ.', { artifacts: parts.join(t(' and ')) })
         : t('{artifacts} reflect the workspace so far and may still change before completion.', { artifacts: parts.join(t(' and ')) });
       button.textContent = t('Preview interim results');
+    } else if (!completed) {
+      nudge.classList.add('interim');
+      $('chatDeliveryTitle').textContent = t('Review available files');
+      $('chatDeliveryCopy').textContent = t('The task has not finished successfully. These files may be incomplete.');
+      button.textContent = t('Open results');
     } else {
-      nudge.classList.remove('interim');
       $('chatDeliveryTitle').textContent = t('Results ready');
-      $('chatDeliveryCopy').textContent = t('Review {artifacts} generated at the latest execution boundary.', { artifacts: parts.join(t(' and ')) });
+      const task = state.tasks.find((item) => item.task_id === detail.task_id);
+      const files = task && task.artifact_files;
+      $('chatDeliveryCopy').textContent = Array.isArray(files) && files.length
+        ? files.slice(0, 3).join(' · ') + (files.length > 3 ? t(' · +{count} more', { count: files.length - 3 }) : '')
+        : t('Review the files and checks for this task.');
       button.textContent = t('Open results');
     }
     return;
@@ -6404,6 +6422,9 @@ function clearIntakeDrafts() {
   if (quick) quick.value = '';
   const source = $('quickSource');
   if (source) source.value = '';
+  $('quickIntakeForm').reset();
+  setProjectOpen(false);
+  document.querySelector('.home-advanced').open = false;
   const form = $('intakeForm');
   if (form) form.reset();
   updateQuickSubmit();
@@ -6440,12 +6461,29 @@ function intakePayloadFromForm(data, useCombinedSource) {
   return { body };
 }
 
+function setProjectOpen(open) {
+  $('projectToggle').disabled = !!$('quickSource').value.trim();
+  $('projectFields').classList.toggle('hidden', !open);
+  $('projectToggle').setAttribute('aria-expanded', String(open));
+}
+
 function updateQuickSubmit() {
   const form = $('quickIntakeForm');
   const prompt = $('quickPrompt');
   const submit = $('quickSubmit');
   if (!form || !prompt || !submit) return;
-  submit.disabled = form.dataset.intakeSubmitting === 'true' || !prompt.value.trim();
+  const sending = form.dataset.intakeSubmitting === 'true';
+  const reading = !!state.readingAttachments;
+  submit.disabled = sending || reading || !prompt.value.trim();
+  form.setAttribute('aria-busy', String(sending || reading));
+  $('quickFeedback').textContent = sending ? t('Starting task…') : reading ? t('Reading attachments…') : '';
+  $('quickAttachButton').disabled = sending || reading;
+  $('emptyIntakeButton').disabled = sending || reading || !!quickAttachments().length;
+  $('emptyIntakeButton').title = quickAttachments().length ? t('Remove attachments before switching to advanced options.') : '';
+  for (const control of form.querySelectorAll('textarea, input:not([type=file]), select, .attach-chip-remove')) {
+    control.disabled = sending;
+  }
+  for (const button of document.querySelectorAll('[data-suggested-prompt]')) button.disabled = sending;
 }
 
 // C26: validation failures carry a machine-readable field/code pair from the
@@ -6479,20 +6517,23 @@ function showIntakeFieldError(form, err) {
   if (!err || !err.field) return false;
   const copy = intakeFieldErrorCopy(err.code) || err.message;
   let input = form.querySelector('[name="' + err.field + '"]');
-  if (!input && err.field === 'repo') input = form.querySelector('[name="source"]');
+  if (!input && (err.field === 'repo' || err.field === 'clone_url')) input = form.querySelector('[name="source"]');
   if (!input) return false;
+  if (input.id === 'quickSource') setProjectOpen(true);
+  const disclosure = input.closest('details');
+  if (disclosure) disclosure.open = true;
   const note = el('div', 'field-error-note', copy);
   note.setAttribute('role', 'alert');
   input.classList.add('field-invalid');
   const host = input.closest('label') || input.parentElement;
   if (host) host.appendChild(note);
   else form.appendChild(note);
-  input.focus();
+  requestAnimationFrame(() => input.focus());
   return true;
 }
 
 async function postIntake(form, body, result) {
-  if (form.dataset.intakeSubmitting === 'true') return;
+  if (form.dataset.intakeSubmitting === 'true' || state.readingAttachments) return;
   form.dataset.intakeSubmitting = 'true';
   const submit = form.querySelector('button[type="submit"]');
   // Intake creates durable workspace state before it returns, so there is no
@@ -6564,6 +6605,7 @@ function renderAttachChips() {
   if (!box) return;
   box.textContent = '';
   const files = quickAttachments();
+  updateQuickSubmit();
   box.classList.toggle('hidden', files.length === 0);
   for (const file of files) {
     const chip = el('span', 'attach-chip');
@@ -6573,7 +6615,8 @@ function renderAttachChips() {
     remove.type = 'button';
     remove.setAttribute('aria-label', t('Remove attachment {name}', { name: file.name }));
     remove.addEventListener('click', () => {
-      state.quickAttachments = quickAttachments().filter((item) => item !== file);
+      const files = quickAttachments();
+      files.splice(files.indexOf(file), 1);
       renderAttachChips();
     });
     chip.appendChild(remove);
@@ -6595,7 +6638,18 @@ function readFileAsBase64(file) {
 
 async function addQuickAttachments(fileList) {
   const files = Array.from(fileList || []);
-  if (!files.length) return;
+  if (!files.length || state.readingAttachments || $('quickIntakeForm').dataset.intakeSubmitting === 'true') return;
+  state.readingAttachments = true;
+  updateQuickSubmit();
+  try {
+    await readQuickAttachments(files);
+  } finally {
+    state.readingAttachments = false;
+    renderAttachChips();
+  }
+}
+
+async function readQuickAttachments(files) {
   const existing = quickAttachments();
   for (const file of files) {
     if (existing.length >= 8) {
@@ -6617,7 +6671,6 @@ async function addQuickAttachments(fileList) {
       setMessage(err.message);
     }
   }
-  renderAttachChips();
 }
 
 async function stageQuickAttachments() {
@@ -6633,11 +6686,16 @@ async function stageQuickAttachments() {
 async function submitQuickIntake(event) {
   event.preventDefault();
   const form = event.currentTarget;
+  if (form.dataset.intakeSubmitting === 'true' || state.readingAttachments) return;
   const parsed = intakePayloadFromForm(new FormData(form), true);
   if (parsed.error) {
     setMessage(parsed.error);
     if (!String(new FormData(form).get('prompt') || '').trim()) $('quickPrompt').focus();
-    else $('quickSource').focus();
+    else {
+      setProjectOpen(true);
+      document.querySelector('.home-advanced').open = true;
+      $('quickSource').focus();
+    }
     return;
   }
   await postIntake(form, parsed.body, null);
@@ -7423,6 +7481,10 @@ function setView(view, updateHash = true) {
   const title = $('viewTitle');
   if (title) title.textContent = VIEW_TITLES[normalized];
   if (updateHash) syncRoute();
+  if ($('navOpsGroup').querySelector('.active')) {
+    $('navOpsGroup').classList.remove('nav-group-collapsed');
+    $('navOpsToggle').setAttribute('aria-expanded', 'true');
+  }
   if (normalized === 'models') loadModelsConfig();
   if (normalized === 'tasks') carryAdvancedDraftToQuick();
 }
@@ -7841,7 +7903,47 @@ function install() {
     carryQuickDraftToAdvanced();
     setView('intake');
   });
-  $('newConversationButton').addEventListener('click', () => selectTask(''));
+  const compose = (event) => {
+    event.preventDefault();
+    selectTask('');
+    $('quickPrompt').focus();
+  };
+  $('navCompose').addEventListener('click', compose);
+  $('newConversationButton').addEventListener('click', compose);
+  $('projectToggle').addEventListener('click', () => {
+    const open = $('projectToggle').getAttribute('aria-expanded') !== 'true';
+    setProjectOpen(open);
+    if (open) $('quickSource').focus();
+  });
+  $('quickSource').addEventListener('input', () => {
+    // A configured project must never become an invisible submission target.
+    $('projectToggle').disabled = !!$('quickSource').value.trim();
+  });
+  const composer = $('quickIntakeForm');
+  composer.addEventListener('dragover', (event) => {
+    if (!event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    composer.classList.add('dropping');
+    if (!state.readingAttachments && !composer.dataset.intakeSubmitting) $('quickFeedback').textContent = t('Drop files to attach');
+  });
+  composer.addEventListener('dragleave', (event) => {
+    if (!composer.contains(event.relatedTarget)) {
+      composer.classList.remove('dropping');
+      updateQuickSubmit();
+    }
+  });
+  composer.addEventListener('drop', (event) => {
+    composer.classList.remove('dropping');
+    updateQuickSubmit();
+    if (!event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    addQuickAttachments(event.dataTransfer.files);
+  });
+  $('quickPrompt').addEventListener('paste', (event) => {
+    if (!event.clipboardData?.files.length) return;
+    event.preventDefault();
+    addQuickAttachments(event.clipboardData.files);
+  });
   $('intakeForm').addEventListener('submit', submitIntake);
   updateConnectServiceState();
   // C16: the raw mode tokens (ask/auto/yolo) are internal policy identifiers,
@@ -7869,7 +7971,6 @@ function install() {
   $('modelTestButton').addEventListener('click', testModelConnection);
   renderProviderGrid();
   $('modelProviderSelect').addEventListener('change', updateModelFormVisibility);
-  updateModelFormVisibility();
   updateModelFormVisibility();
   $('quickIntakeForm').addEventListener('submit', submitQuickIntake);
   $('quickIntakeForm').addEventListener('reset', () => window.setTimeout(updateQuickSubmit, 0));

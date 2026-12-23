@@ -347,7 +347,7 @@ body[data-view="tasks"] .topbar { display: none; }
 .connection-card > * { min-width: 0; }
 .connect-steps { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; margin: 0; padding: 0; list-style: none; }
 .connect-steps li { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 12px; align-items: start; }
-.connect-step-index, .home-step-index {
+.connect-step-index {
   width: 22px;
   height: 22px;
   display: grid;
@@ -395,6 +395,8 @@ body[data-view="tasks"] .topbar { display: none; }
   grid-template-columns: minmax(270px, var(--tasks-pane-width, 360px)) 9px minmax(0, 1fr);
 }
 
+.workspace-grid.first-task { grid-template-columns: minmax(0, 1fr); }
+.first-task .tasks-card, .first-task .splitter { display: none; }
 .splitter {
   position: relative;
   z-index: 4;
@@ -605,14 +607,14 @@ td button { margin: 0 3px 3px 0; }
   color: var(--muted);
   text-align: center;
 }
-/* One quiet accent bloom behind the hero gives the front door a focal center
-   without turning the workbench into a marketing page. */
 .home-empty {
-  background: radial-gradient(680px 320px at 50% 33%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 72%);
+  align-items: safe center;
+  background: radial-gradient(ellipse 70% 65% at 50% 0%, color-mix(in srgb, var(--accent) 9%, transparent), transparent);
 }
-:root[data-theme="light"] .home-empty {
-  background: radial-gradient(680px 320px at 50% 33%, color-mix(in srgb, var(--accent) 6%, transparent), transparent 72%);
-}
+.coder-glyph { color: var(--accent); width: 100%; height: 100%; }
+.brand-mark, .connect-brand .home-brand-mark { background: transparent; box-shadow: none; }
+.home-brand .coder-glyph { width: 48px; height: 48px; }
+.home-hero { min-width: 0; grid-template-columns: minmax(0, 1fr); }
 .sr-only {
   position: absolute;
   width: 1px;
@@ -655,25 +657,27 @@ td button { margin: 0 3px 3px 0; }
 }
 .home-hero h2 {
   color: var(--text-strong);
-  font-size: 25px;
-  font-weight: 560;
+  font-size: clamp(26px, 3vw, 36px);
+  font-weight: 630;
   letter-spacing: -.035em;
 }
 .home-hero > p {
   max-width: 620px;
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: 15px;
   line-height: 1.55;
 }
 .home-composer {
   container-type: inline-size;
+  position: relative;
+  grid-template-columns: minmax(0, 1fr);
   width: 100%;
   display: grid;
   gap: 4px;
-  margin-top: 10px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: 20px;
+  margin-top: 16px;
+  padding: 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 22px;
   background: color-mix(in srgb, var(--panel-strong) 88%, transparent);
   box-shadow: var(--shadow-float), inset 0 1px 0 color-mix(in srgb, var(--text-strong) 3%, transparent);
   text-align: left;
@@ -683,7 +687,7 @@ td button { margin: 0 3px 3px 0; }
   padding: 6px 7px 2px;
   border: 0;
   background: transparent;
-  font-size: 14.5px;
+  font-size: 16px;
   line-height: 1.55;
   resize: none;
 }
@@ -702,104 +706,90 @@ td button { margin: 0 3px 3px 0; }
   padding-top: 4px;
   border-top: 0;
 }
-/* The project-folder picker is an optional attachment to the prompt, not a
-   second message field. As a compact icon-led pill it stays discoverable
-   without competing with the textarea for the first input a beginner types. */
-.home-source {
-  flex: 0 1 340px;
-  min-width: 0;
+#projectFields {
+  display: grid;
+  gap: 6px;
+  margin: 4px 6px 10px;
+  font-size: 12px;
+}
+#projectFields label { font-size: 13px; }
+.home-source { display: grid; min-width: 0; }
+#quickSource { height: 38px; font-size: 14px; }
+#quickFeedback:empty { display: none; }
+#quickFeedback { padding: 4px 6px; font-size: 13px; }
+.home-composer.dropping { outline: 2px dashed var(--accent); background: var(--panel-muted); }
+.home-composer-controls { flex-wrap: wrap; gap: 4px; }
+.home-composer-controls button.ghost, .home-advanced summary {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 31px;
-  padding-inline: 10px 7px;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  color: var(--faint);
-}
-.home-source svg {
-  width: 13px;
-  height: 13px;
-  flex: 0 0 13px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.4;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  opacity: .8;
-}
-.home-source:hover { background: color-mix(in srgb, var(--panel-muted) 55%, transparent); }
-.home-source:focus-within {
-  flex-basis: 420px;
-  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
-  background: color-mix(in srgb, var(--panel-muted) 45%, transparent);
-  color: var(--muted);
-}
-#quickSource {
-  flex: 1;
-  min-width: 0;
-  height: 29px;
-  padding-inline: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: 11.5px;
-}
-#quickSource:focus {
-  color: var(--text-strong);
-  box-shadow: none;
-}
-.home-advanced {
-  position: relative;
-  flex: 0 0 auto;
-}
-.home-advanced summary {
-  min-height: 28px;
-  display: flex;
-  align-items: center;
-  padding: 0 8px;
-  border-radius: 7px;
-  color: var(--muted);
+  gap: 7px;
+  border-radius: 10px;
+  height: 36px;
+  font-size: 13px;
+  padding: 0 10px;
+  font-weight: 510;
+  color: var(--text);
   cursor: pointer;
-  font-size: 11px;
-  font-weight: 620;
-  list-style: none;
 }
 .home-advanced summary::-webkit-details-marker { display: none; }
-.home-advanced summary:hover { background: var(--panel-muted); color: var(--text-strong); }
+.home-advanced summary:hover, .home-advanced[open] summary, #projectToggle[aria-expanded=true] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  opacity: 1;
+}
+.home-composer-controls svg {
+  width: 17px;
+  height: 17px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.45;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 .home-advanced-grid {
   position: absolute;
-  /* The Options summary sits one send-button width plus one flex gap before
-     the composer's content edge. Align the popover to that content edge, then
-     cap it by the composer's own inline size so narrow split panes shrink the
-     form instead of clipping the labels outside the card. */
-  right: -42px;
-  bottom: calc(100% + 8px);
+  left: 14px;
+  bottom: 58px;
   z-index: 15;
-  width: 300px;
-  width: min(300px, calc(100cqw - 30px));
+  width: min(296px, 100cqw);
+  max-height: min(46vh, 390px);
+  overflow: auto;
   display: grid;
-  gap: 9px;
-  padding: 11px;
+  gap: 12px;
+  padding: 16px;
   border: 1px solid var(--border-strong);
-  border-radius: 12px;
+  border-radius: 16px;
   background: var(--panel-strong);
-  box-shadow: 0 18px 60px rgba(0, 0, 0, .34);
+  box-shadow: var(--shadow-3);
 }
+.home-advanced-grid label { font-size: 13px; min-width: 0; }
 #quickSubmit {
-  width: 34px;
-  height: 34px;
-  flex: 0 0 34px;
-  display: grid;
-  place-items: center;
-  padding: 0;
+  height: 38px;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
   border: 0;
-  border-radius: 50%;
-  font-size: 16px;
-  line-height: 1;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, .18);
-  transition: transform .12s ease, box-shadow .12s ease;
+  border-radius: 12px;
+  font-size: 13px;
+  background: var(--accent);
+  color: var(--bg);
+}
+:root[data-theme="light"] #quickSubmit:not(:disabled) { color: #fff; }
+@container (max-width: 490px) {
+  .home-composer-controls button.ghost, .home-advanced summary { padding: 0 8px; }
+  .home-composer-controls button.ghost span, .home-advanced summary span {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  #quickSubmit { padding: 0 11px; }
+}
+@container (max-width: 235px) {
+  #quickSubmit span { display: none; }
 }
 #quickSubmit svg {
   width: 15px;
@@ -826,7 +816,7 @@ td button { margin: 0 3px 3px 0; }
 .home-suggestions {
   width: 100%;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
   gap: 10px;
   margin-top: 6px;
 }
@@ -838,8 +828,8 @@ td button { margin: 0 3px 3px 0; }
   column-gap: 9px;
   row-gap: 3px;
   align-items: center;
-  padding: 11px 12px;
-  border: 1px solid color-mix(in srgb, var(--border) 86%, transparent);
+  padding: 16px;
+  border: 1px solid var(--border);
   border-radius: 14px;
   background: color-mix(in srgb, var(--panel) 72%, transparent);
   color: var(--muted);
@@ -852,32 +842,30 @@ td button { margin: 0 3px 3px 0; }
   color: var(--text-strong);
   transform: translateY(-1px);
 }
+.starter-heading {
+  justify-self: start;
+  font-size: 13px;
+  font-weight: 550;
+  margin: 18px 0 -7px 2px;
+}
 .suggestion-card svg {
-  grid-row: 1;
-  width: 15px;
-  height: 15px;
+  grid-row: 1 / 3;
+  width: 34px;
+  height: 34px;
+  padding: 7px;
+  border-radius: 10px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
   fill: none;
-  stroke: var(--accent);
+  color: var(--accent);
+  stroke: currentColor;
   stroke-width: 1.4;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-.suggestion-title { color: var(--text-strong); font-size: 12px; font-weight: 620; }
-.suggestion-desc { grid-column: 1 / -1; color: var(--muted); font-size: 11px; font-weight: 450; line-height: 1.45; }
-.home-steps {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px 18px;
-  margin: 8px 0 0;
-  padding: 0;
-  list-style: none;
-  color: var(--muted);
-  font-size: 11px;
-}
-.home-steps li { display: inline-flex; align-items: center; gap: 7px; }
-.home-steps .home-step-index { width: 18px; height: 18px; font-size: 10px; }
-
+.suggestion-card:first-child svg { color: var(--success); }
+.suggestion-card:last-child svg { color: var(--warning); }
+.suggestion-title { color: var(--text-strong); font-size: 14px; font-weight: 600; }
+.suggestion-desc { grid-column: 2; color: var(--muted); font-size: 12px; font-weight: 420; line-height: 1.5; }
 
 .rail-tooltip {
   position: fixed;
@@ -3009,8 +2997,13 @@ body.browser-unverified .header-actions {
   .composer-footer { flex-wrap: wrap; row-gap: 6px; }
   .home-hero h2 { font-size: 21px; }
   .home-composer-controls { flex-wrap: wrap; row-gap: 6px; }
-  .home-source { flex: 1 1 100%; }
-  .home-source:focus-within { flex-basis: 100%; }
+  .home-empty { padding: 32px 12px; }
+  .home-hero > p { font-size: 14px; }
+  .home-composer { margin-top: 4px; padding: 10px; }
+  .home-brand .coder-glyph { width: 36px; height: 36px; }
+  .home-advanced-grid { left: 10px; }
+  .home-suggestions button.suggestion-card { padding: 12px; }
+  .home-hero .empty-actions { flex-wrap: wrap; }
   .composer-footer #revisionHint { order: 10; flex: 1 0 100%; }
   .composer-footer #revisionSubmit { margin-left: auto; }
 
@@ -3188,9 +3181,25 @@ body.browser-unverified .header-actions {
    breakpoint the compact rail rules further below already govern, and this
    block must not override them merely by appearing later in the file. */
 @media (min-width: 1061px) {
+  body:not(.sidebar-collapsed) .sidebar { padding: 20px 12px 14px; background: var(--bg-soft); }
+  body:not(.sidebar-collapsed) .brand { justify-content: start; padding-left: 10px; }
+  .brand-copy strong { font-size: 20px; letter-spacing: -.6px; }
+  body:not(.sidebar-collapsed) .sidebar-action {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    padding-inline: 10px;
+    gap: 10px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 470;
+    color: var(--text);
+  }
+  body:not(.sidebar-collapsed) .sidebar-action-label { display: block; }
+  body:not(.sidebar-collapsed) .sidebar-footer { justify-content: start; padding-left: 15px; }
   .sidebar {
-    width: 176px;
-    flex: 0 0 176px;
+    width: 196px;
+    flex: 0 0 196px;
     align-items: stretch;
     transition: width 0.15s ease, flex-basis 0.15s ease;
   }
@@ -3217,6 +3226,8 @@ body.browser-unverified .header-actions {
   /* The rail is already compact here, so a collapse toggle would be a control
      that changes nothing — hide it rather than teach operators it is broken. */
   .sidebar-collapse-toggle { display: none; }
+  .nav-group.nav-group-collapsed { display: grid; }
+  .sidebar .nav-group-toggle { display: none; }
   .nav-group-toggle span { display: none; }
   .nav-group-toggle { justify-content: center; padding: 4px 0; }
 }
@@ -3432,6 +3443,5 @@ body.sidebar-collapsed .sidebar-collapse-toggle svg { transform: rotate(180deg);
   line-height: 1;
   font-size: 14px;
 }
-.attach-button {
-  align-self: flex-end;
-}
+.home-hero .empty-actions button { font-size: 12px; font-weight: 470; }
+.chat-delivery-nudge strong, #chatDeliveryCopy { overflow-wrap: anywhere; }
