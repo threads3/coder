@@ -6617,13 +6617,14 @@ function renderAttachChips() {
   for (const file of files) {
     const chip = el('span', 'attach-chip');
     chip.appendChild(el('span', 'attach-chip-name', file.name));
-    chip.appendChild(el('span', 'muted small', ' ' + Math.ceil(file.contentBase64.length * 3 / 4 / 1024) + ' KB'));
+    chip.appendChild(el('span', 'muted small', ' ' + Math.ceil(file.size / 1024) + ' KiB'));
     const remove = el('button', 'ghost small attach-chip-remove', '×');
     remove.type = 'button';
     remove.setAttribute('aria-label', t('Remove attachment {name}', { name: file.name }));
     remove.addEventListener('click', () => {
       const files = quickAttachments();
-      files.splice(files.indexOf(file), 1);
+      const index = files.indexOf(file);
+      if (index >= 0) files.splice(index, 1);
       renderAttachChips();
     });
     chip.appendChild(remove);
@@ -6677,7 +6678,7 @@ async function readQuickAttachments(files) {
     }
     try {
       const contentBase64 = await readFileAsBase64(file);
-      existing.push({ name: file.name, contentBase64 });
+      existing.push({ name: file.name, size: file.size, contentBase64 });
     } catch (err) {
       setMessage(err.message);
     }
@@ -7967,6 +7968,8 @@ function install() {
   $('quickSource').addEventListener('input', () => {
     // A configured project must never become an invisible submission target.
     $('projectToggle').disabled = !!$('quickSource').value.trim();
+    $('quickSource').classList.remove('field-invalid');
+    $('projectFields').querySelector('.field-error-note')?.remove();
   });
   const composer = $('quickIntakeForm');
   composer.addEventListener('dragover', (event) => {

@@ -560,12 +560,12 @@ async function main() {
       const focused = document.activeElement === q('quickSource');
       q('projectToggle').click();
       const dataTransfer = new DataTransfer();
-      dataTransfer.items.add(new File(['hello'], 'sample.txt', {type: 'text/plain'}));
+      dataTransfer.items.add(new File(['x'.repeat(1024)], 'sample.txt', {type: 'text/plain'}));
       const form = q('quickIntakeForm');
       form.dispatchEvent(new DragEvent('drop', {dataTransfer, cancelable: true}));
       const busy = q('quickSubmit').disabled;
-      while (state.readingAttachments) await new Promise(resolve => setTimeout(resolve, 10));
-      const attached = q('quickAttachChips').textContent.includes('sample.txt') && q('emptyIntakeButton').disabled;
+      for (let i = 0; state.readingAttachments && i < 300; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      const attached = q('quickAttachChips').textContent.includes('sample.txt 1 KiB') && q('emptyIntakeButton').disabled;
       form.querySelector('.attach-chip-remove').click();
       const removed = !quickAttachments().length && !q('emptyIntakeButton').disabled;
       const emptyHistoryHidden = !document.querySelector('.tasks-card').getClientRects().length;

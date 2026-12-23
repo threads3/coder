@@ -730,6 +730,7 @@ td button { margin: 0 3px 3px 0; }
 }
 #projectFields label { font-size: 13px; }
 .home-source { display: grid; min-width: 0; }
+.home-source:has(.field-error-note) + #projectHint { display: none; }
 #quickSource { height: 38px; font-size: 14px; }
 #quickFeedback:empty { display: none; }
 #quickFeedback { padding: 4px 6px; font-size: 13px; }
