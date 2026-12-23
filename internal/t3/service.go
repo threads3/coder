@@ -3091,3 +3091,18 @@ func (s *ServiceStore) ExecutionPlacement() string {
 	}
 	return s.placementKey
 }
+
+// LatestRunID uses the shared SQL projection ordered by update time. The
+// framework HTTP listing merges local and shared rows in operational order.
+// The client still checks the status of this id and all active runs.
+func (s *Service) LatestRunID(ctx context.Context, thread string) string {
+	queue, ok := s.store.Queue.(*serve.SQLQueue)
+	if !ok || thread == "" {
+		return ""
+	}
+	runs, err := queue.Runs(ctx, thread)
+	if err != nil || len(runs) == 0 {
+		return ""
+	}
+	return runs[0].ID
+}

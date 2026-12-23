@@ -3157,7 +3157,17 @@ body.browser-unverified .header-actions {
 .delivered-file-actions { flex-wrap: wrap; }
 .delivered-file-actions button { font-size: 13px; min-height: 34px; }
 .delivered-file-actions button.download-file { background: var(--text-strong); color: var(--bg); }
-.delivered-file-preview .markdown-table :is(td, th) { font-size: 13px; padding: 9px 12px; }
+.delivered-file-preview .markdown-table { table-layout: auto; }
+.delivered-file-preview .markdown-table :is(td, th) {
+  font-size: 13px;
+  padding: 9px 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 4.25em;
+}
+@media (max-width: 600px) {
+  .delivered-file-preview .markdown-table :is(td, th) { padding: 8px 5px; font-size: 12px; }
+}
 @media (max-width: 760px) {
   .artifact-switch .artifact-switch-file { display: none; }
   .artifact-switcher .artifact-switch { padding: 6px 9px; }
@@ -3476,3 +3486,24 @@ body.sidebar-collapsed .sidebar-collapse-toggle svg { transform: rotate(180deg);
 }
 .home-hero .empty-actions button { font-size: 12px; font-weight: 470; }
 .chat-delivery-nudge strong, #chatDeliveryCopy { overflow-wrap: anywhere; }
+
+/* Keep file history beside the file it belongs to, including on phones. */
+.file-version {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 3px 8px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+.delivered-file-actions { max-width: 100%; flex-wrap: wrap; }
+.approval-actions [hidden] { display: none; }
+.recovery-panel { border-color: color-mix(in srgb, var(--warning) 38%, var(--border)); }
+#attachmentReminder { padding: 0 14px 10px; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .delivered-file-row { gap: 7px; }
+  .delivered-file-actions { margin-left: 0; }
+  .recovery-panel { flex-wrap: wrap; }
+  .recovery-panel .chat-delivery-copy { min-width: min(180px,100%); }
+}

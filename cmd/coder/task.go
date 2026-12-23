@@ -245,7 +245,7 @@ func taskConfigWithStoreValidation(state string, w workspace.Workspace, validate
 		// checkout; managed background commands may still overlap a later turn by
 		// design, so this key deliberately shares only rebuildable cache state and
 		// never correctness or user-data authority.
-		StableScratchKey: w.ID,
+		StableScratchKey: w.ID, EmptyWorkspace: w.EmptyWorkspace,
 		Budget: t3.Budget{
 			MaxTurns:        w.BudgetMaxTurns,
 			MaxInputTokens:  w.BudgetMaxInputTokens,

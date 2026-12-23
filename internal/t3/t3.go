@@ -68,6 +68,8 @@ func (b Budget) framework() (deep.BudgetConfig, bool) {
 }
 
 type Config struct {
+	// EmptyWorkspace is launch provenance. The workspace may now contain files.
+	EmptyWorkspace                                        bool
 	Workdir, ConfigDir, Model, ApprovalMode, GitCommonDir string
 	// StableScratchKey opts this session into the framework's host-managed
 	// scratch lifecycle. Empty keeps the safer default: every constructed agent
@@ -371,7 +373,7 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 	// with no diff and then retrying with a model-invented schema. Keep this as
 	// ordinary middleware so CLI, service workers and recovered durable runs all
 	// enforce the same boundary.
-	middleware = append(middleware, semanticReviewDelegationMiddleware())
+	middleware = append(middleware, semanticReviewDelegationMiddleware(), approvalContext())
 	if budget, enabled := cfg.Budget.framework(); enabled {
 		middleware = append(middleware, deep.Budget(budget))
 	}
@@ -474,7 +476,7 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 		SandboxNetwork:   cfg.SandboxNetwork,
 		SandboxReadRoots: append([]string(nil), cfg.SandboxReadRoots...),
 		WritableRoots:    append([]string(nil), cfg.SandboxWritableRoots...),
-		SystemPrompt:     workflowPrompt,
+		SystemPrompt:     taskWorkflowPrompt(cfg.EmptyWorkspace),
 		Middleware:       middleware,
 		DeepOptions:      deepOptions,
 	}

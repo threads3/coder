@@ -309,13 +309,13 @@ func ProbeModelConfig(ctx context.Context, configDir, spec, overrideKey, overrid
 		return err
 	}
 	providerName, _, _ := strings.Cut(strings.TrimSpace(spec), ":")
+	if (overrideBaseURL != "" || overrideKey != "") && loaded.Providers == nil {
+		loaded.Providers = make(map[string]ModelProviderConfig)
+	}
 	if overrideKey != "" {
 		// A key typed into the settings form but not yet saved must still reach
 		// the probe: testing before saving is exactly the operator flow the
 		// console's test button exists for.
-		if loaded.Providers == nil {
-			loaded.Providers = map[string]ModelProviderConfig{}
-		}
 		entry := loaded.Providers[strings.ToLower(providerName)]
 		entry.APIKey = overrideKey
 		loaded.Providers[strings.ToLower(providerName)] = entry

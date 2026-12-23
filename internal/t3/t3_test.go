@@ -30,6 +30,12 @@ import (
 	"github.com/threads3/threads3/x/code"
 )
 
+func TestTaskWorkflowPromptWorkspaceContext(t *testing.T) {
+	if taskWorkflowPrompt(false) != workflowPrompt || !strings.Contains(taskWorkflowPrompt(true), "without a project") {
+		t.Fatal("only a task launched without a project should receive the managed workspace instructions")
+	}
+}
+
 func TestWorkflowPromptReachesModel(t *testing.T) {
 	s := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
 		var prompt string
@@ -42,7 +48,7 @@ func TestWorkflowPromptReachesModel(t *testing.T) {
 				prompt += text
 			}
 		}
-		for _, want := range []string{"general-purpose workspace agent", "coding, writing, file organization, analysis", "Respond in the language of the user", "1. Understand", "2. Locate", "3. Plan", "4. Modify", "5. Verify", "6. Review", "7. Report", "passed, failed, blocked, and not run", "unless you ran it and observed success"} {
+		for _, want := range []string{"general-purpose workspace agent", "coding, writing, file organization, analysis", "Respond in the language of the user", "1. Understand", "Keep the edited destination", "Skip Git history", "Do not retry a declined action", "Keep previous corrections", "2. Locate", "3. Plan", "4. Modify", "5. Verify", "6. Review", "7. Report", "passed, failed, blocked, and not run", "unless you ran it and observed success"} {
 			if !strings.Contains(prompt, want) {
 				t.Errorf("model system prompt missing %q", want)
 			}
@@ -1695,5 +1701,31 @@ func TestFallbackModelReceivesContextFittedRequest(t *testing.T) {
 	}
 	if !bytes.Contains(encodedBackup, []byte("truncated: the file has the full content")) {
 		t.Fatalf("backup request does not show the fitted write_file argument: %s", encodedBackup)
+	}
+}
+
+func TestApprovedDestinationOnlyChangesModelView(t *testing.T) {
+	result := schema.Block{Type: schema.BlockToolResult, ToolName: "write_file",
+		Input:   json.RawMessage(`{"path":"approved.md","content":"private content"}`),
+		Content: []schema.Block{{Type: schema.BlockText, Text: "ok"}}}
+	failed, synthetic, original := result, result, result
+	failed.IsError = true
+	synthetic.Source = "deep.approval.respond"
+	original.Input = nil
+	req := &agent.ModelRequest{Messages: []schema.Message{{Content: []schema.Block{failed, synthetic, original, result}}}}
+	for range 2 {
+		got := withApprovedDestinations(req).Messages[0].Content
+		for _, b := range got[:3] {
+			if schema.Text(b.Content) != "ok" {
+				t.Fatalf("annotated unrelated result: %v", b)
+			}
+		}
+		text := schema.Text(got[3].Content)
+		if !strings.Contains(text, "approved.md") || strings.Contains(text, "private content") || !strings.Contains(text, "ok") {
+			t.Fatalf("wrong model context: %q", text)
+		}
+		if len(req.Messages[0].Content[3].Content) != 1 {
+			t.Fatal("mutated durable input")
+		}
 	}
 }

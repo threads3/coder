@@ -47,7 +47,7 @@ const state = {
   detailRefreshInFlight: '',
   detailRefreshCoalesced: false,
   answeringApproval: false,
-  approvalGrants: null,
+  approvalGrants: new Set(),
   autoSubmittedApprovals: new Set(),
   reconcilingEffect: false,
   reconcileDrafts: new Map(),
@@ -433,21 +433,21 @@ function threadListProjectionKey(thread) {
   return (thread && thread.status ? thread.status : '') + '|' + ((thread && Array.isArray(thread.pending) ? thread.pending.length : 0)) + '|' + (thread && thread.thread_missing ? 'missing' : '');
 }
 
-// resolveUnknownThreadStatus corrects the framework's thread-level fallback.
-// The x/serve projection derives thread status purely from durable-log tail
-// shape: a run that ends between input boundaries — the operator pressing
-// Stop, or a provider failure — leaves no await and no pending effect, so
-// the thread falls through to "unknown" even though the run itself carries
-// an exact terminal verdict (C05). The shared-SQL run list is ordered by
-// recency (updated_ms DESC), so the first row is the latest run; adopting
-// its terminal state is honest because every other visible status already
-// won inside the log projection. A missing or inconclusive run list keeps
-// the genuine unknown rather than guessing.
+// The merged HTTP run list has no chronological order. Select the row
+// identified by the shared SQL queue, or the sole row on older servers.
+function latestTaskRun(detail, items) {
+  if (!Array.isArray(items)) return null;
+  if (detail?.latest_run_id) return items.find((row) => row.id === detail.latest_run_id) || null;
+  return items.length === 1 ? items[0] : null;
+}
+
 async function resolveUnknownThreadStatus(thread, threadID) {
   if (!thread || thread.status !== 'unknown') return thread;
   try {
     const data = await api('/v1/threads/' + encodeURIComponent(threadID) + '/runs');
-    const latest = Array.isArray(data.runs) ? data.runs[0] : null;
+    const detail = state.selectedDetail?.thread_id === threadID ? state.selectedDetail : null;
+    const latest = latestTaskRun(detail, data.runs);
+    if (data.runs?.some(cancelableRun)) return thread;
     if (latest && (latest.status === 'cancelled' || latest.status === 'failed')) {
       return Object.assign({}, thread, { status: latest.status, run_error: latest.error || '' });
     }
@@ -957,7 +957,7 @@ function renderTasks(warnings) {
     if (task.archived_at) return 'archived';
     const thread = state.statuses.get(task.task_id) || {};
     const pendingCount = Array.isArray(thread.pending) ? thread.pending.length : 0;
-    if (thread.status === 'paused' && pendingCount > 0) return 'awaiting';
+    if (pendingCount > 0) return 'awaiting';
     if (['queued', 'admitting', 'admitted', 'running', 'cancelling'].includes(thread.status)) return 'active';
     return 'rest';
   };
@@ -1060,6 +1060,52 @@ function renderTasks(warnings) {
   updateRevisionControls();
 }
 
+// Drafts stay in this tab, with separate slots for each conversation.
+// Never serialize attachments, provider fields or edited approval payloads.
+const draftsKey = 'coder-console-drafts-v1';
+const drafts = new Map();
+function rememberDraft(id, text, project = '', files = []) {
+  if (!state.token) return;
+  drafts.delete(id);
+  if (text || project || files.length) drafts.set(id, { text, project, files });
+  while (drafts.size > 20) drafts.delete(drafts.keys().next().value);
+  try {
+    sessionStorage.setItem(draftsKey, JSON.stringify([...drafts]));
+  } catch (_) {
+    // Never restore an older copy after a storage quota failure.
+    try { sessionStorage.removeItem(draftsKey); } catch (_) {}
+  }
+}
+
+function rememberQuickDraft() {
+  const files = quickAttachments().map((file) => file.name);
+  const missing = (state.missingAttachments || []).filter((name) => !files.includes(name));
+  const warning = $('attachmentReminder');
+  warning.classList.toggle('hidden', !missing.length);
+  warning.textContent = missing.length ? t('Reattach files after refreshing: {files}', { files: missing.join(', ') }) : '';
+  rememberDraft('', $('quickPrompt').value, $('quickSource').value, [...missing, ...files]);
+}
+
+function restoreTabDrafts() {
+  if (!state.token) return;
+  try {
+    for (const [id, item] of JSON.parse(sessionStorage.getItem(draftsKey) || '[]')) {
+      if (typeof id === 'string' && typeof item?.text === 'string') drafts.set(id, item);
+    }
+  } catch (_) {}
+  const home = drafts.get('');
+  if (!home) return;
+  $('quickPrompt').value = home.text;
+  $('quickSource').value = home.project || '';
+  if (home.project) {
+    setProjectOpen(true);
+    $('projectToggle').disabled = true;
+  }
+  state.missingAttachments = Array.isArray(home.files) ? home.files : [];
+  rememberQuickDraft();
+  updateQuickSubmit();
+}
+
 async function selectTask(id) {
   const selectionChanged = state.selected !== id;
   state.selected = id;
@@ -1068,7 +1114,7 @@ async function selectTask(id) {
   // failed detail request would leave artifact controls bound to the prior
   // task visibly underneath the new selection. The unsubmitted revision draft
   // is different: it is operator input rather than stale task data, so only a
-  // real task switch may discard it. Reopening the already selected task is a
+  // real task switch may replace it. Reopening the already selected task is a
   // refresh of the same detail view and must not erase the draft.
   state.selectedDetail = null;
   hideQuoteSelectionButton();
@@ -1078,14 +1124,18 @@ async function selectTask(id) {
   state.openArtifactTask = '';
   $('artifactView').textContent = '';
   if (selectionChanged) {
+    if (state.recoveryDraftTask) {
+      state.recoveryDraftTask = '';
+      $('deliveryModeSelect').value = 'input';
+    }
     setDetailTab('chat');
     const reviewed = $('publishReviewed');
     if (reviewed) reviewed.checked = false;
     state.publicationStatuses.clear();
-    $('revisionPrompt').value = '';
+    $('revisionPrompt').value = id ? drafts.get(id)?.text || '' : '';
     // Operator-authored verdict notes can contain sensitive observations. Keep
     // them only while the operator is still looking at the same task, exactly
-    // like the revision draft, rather than accumulating hidden form state as
+    // unlike ordinary message drafts. Avoid accumulating form state as
     // they move through the console.
     state.reconcileDrafts.clear();
     state.approvalDrafts.clear();
@@ -1562,6 +1612,9 @@ async function refreshDetail(showErrors) {
     const listedTask = state.tasks.find((task) => task.task_id === detail.task_id);
     if (listedTask && listedTask.opening_title && !detail.opening_title) detail.opening_title = listedTask.opening_title;
     state.selectedDetail = detail;
+    // Reflect durable permission changes immediately, even while the other
+    // projections and transcript pages are still loading.
+    updateRevisionControls();
     // Workspace metadata can move the task to a fork before the entries
     // request below finishes. Close the old thread's stream at this metadata
     // boundary so a late frame cannot recreate the old transcript record and
@@ -2194,6 +2247,10 @@ function toolOutcomeState(result) {
   return { status: 'done', exitMatch };
 }
 
+function executedToolInput(block, result) {
+  return result && !result.source && result.input && typeof result.input === 'object' ? result.input : block.input;
+}
+
 function appendToolUseBlock(card, block) {
   const name = block.tool_name || '';
   const result = transcriptToolPairs.resultByUse.get(block);
@@ -2206,7 +2263,9 @@ function appendToolUseBlock(card, block) {
   // A paused thread with an unanswered step is waiting on the operator, not
   // on the tool. Say so instead of showing a spinner that implies progress.
   const detail = state.selectedDetail || {};
-  const awaiting = status === 'pending' && ((state.statuses.get(detail.task_id) || {}).status === 'paused');
+  const pending = state.statuses.get(detail.task_id)?.pending || [];
+  const awaiting = status === 'pending' && pending.some((item) => item.prompt?.call_id
+    ? item.prompt.call_id === block.tool_call_id : item.prompt?.tool === name);
   const details = el('details', 'transcript-tool transcript-step transcript-collapsible ' + status + (awaiting ? ' awaiting' : '') + (isError ? ' error' : ''));
   const summary = el('summary', 'transcript-tool-title');
   const statusLabels = {
@@ -2225,9 +2284,11 @@ function appendToolUseBlock(card, block) {
   summary.appendChild(indicator);
   summary.appendChild(el('span', 'transcript-tool-kind kind-' + toolCategoryKey(name), toolCategory(name)));
   summary.appendChild(el('span', 'transcript-tool-name', name || t('(unnamed)')));
-  const preview = toolInputPreview(block.input);
+  const input = executedToolInput(block, result);
+  const preview = toolInputPreview(input);
   summary.appendChild(el('span', 'transcript-tool-preview', preview));
-  const meta = toolStepMeta(name, block.input, resultText, isError);
+  const meta = toolStepMeta(name, input, resultText, isError);
+  if (input !== block.input) meta.push(['meta-warn', t('Edited before running')]);
   if (awaiting) meta.push(['meta-warn', t('waiting for your approval')]);
   if (meta.length) {
     const metaBox = el('span', 'transcript-step-meta');
@@ -2236,7 +2297,15 @@ function appendToolUseBlock(card, block) {
   }
   details.appendChild(summary);
   const body = el('div', 'transcript-step-body');
-  appendToolStepInput(body, name, block.input);
+  appendToolStepInput(body, name, input);
+  if (input !== block.input) {
+    const requested = el('details', 'muted small');
+    requested.appendChild(el('summary', '', t('Original request (replaced)')));
+    const originalTarget = block.input?.path || block.input?.file_path;
+    if (originalTarget) requested.appendChild(el('code', '', originalTarget));
+    appendToolStepInput(requested, name, block.input);
+    body.appendChild(requested);
+  }
   if (result) {
     const outputLabel = status === 'skipped' ? t('operator-supplied note (the tool did not run)')
       : status === 'rejected' ? t('rejection record (the tool did not run)')
@@ -3109,7 +3178,7 @@ function summarizeActivityGroup(items, transcriptToolNames) {
         const outcome = toolOutcomeState(result);
         const call = {
           name: block.tool_name || '',
-          preview: toolInputPreview(block.input),
+          preview: toolInputPreview(executedToolInput(block, result)),
           error: outcome.status === 'error',
           notRun: outcome.status === 'skipped' || outcome.status === 'rejected' || outcome.status === 'denied',
           hasUse: true,
@@ -3784,11 +3853,11 @@ function renderChatDeliveryNudge(detail) {
     // away with an intermediate version believing it final.
     const thread = state.statuses.get(detail.task_id) || {};
     const pendingCount = (thread.pending || []).length;
-    const waitingApproval = thread.status === 'paused' && pendingCount > 0;
+    const waitingApproval = pendingCount > 0;
     const runs = state.runs.get(detail.task_id) || {};
-    const latest = (runs.items || [])[0];
+    const latest = latestTaskRun(detail, runs.items);
     const busy = ['queued', 'admitting', 'admitted', 'running', 'cancelling'];
-    const inFlight = busy.includes(thread.status) || (latest && busy.includes(latest.status));
+    const inFlight = busy.includes(thread.status) || runs.items?.some((run) => busy.includes(run.status));
     // The service reports a thread waiting for the next message as ready.
     // Only a successful run confirms the previous turn actually finished.
     const completed = !runs.error && latest?.status === 'done' && thread.status === 'ready';
@@ -4318,21 +4387,14 @@ function renderDetail() {
   renderRuns(state.runs.get(detail.task_id) || { items: [] });
   renderPending(thread.pending || []);
   renderArtifactSummary(detail.artifacts || {});
+  refreshOpenArtifact(detail);
   renderRestoreHistory(detail.restore_history || [], detail.restore_history_error || '');
   updateRevisionControls();
   updateRestoreControls();
 }
 
-// Session-scoped approval grants follow the industry pattern set by Devin's
-// "Once / Session" allow durations and Codex's workspace-auto preset: a
-// operator who approves the same routine action repeatedly in one sitting is
-// not being consulted, only interrupted. Grants live in this tab's
-// sessionStorage — never in durable server state — so closing the tab or
-// opening another one always returns to explicit review, and a grant never
-// weakens the sandbox boundary itself. Destructive or hard-to-reverse
-// commands are never grantable at any scope, mirroring Devin smart mode's
-// always-prompt categories.
-
+// Grants apply only to an exact, simple read command in the selected thread.
+// They expire on reload or disconnect. Never persist command text in storage.
 function shellCommandFirstToken(command) {
   const match = String(command || '').trim().match(/^(?:env\s+)?(?:[A-Z_]+=\S+\s+)*([\w.\/+-]+)/);
   return match ? match[1].replace(/^.*\//, '') : '';
@@ -4358,47 +4420,14 @@ function shellCommandRisk(command) {
   return 'routine';
 }
 
-const APPROVAL_GRANTS_STORAGE = 'coder-console-approval-grants';
-
-function loadApprovalGrants() {
-  try {
-    const raw = sessionStorage.getItem(APPROVAL_GRANTS_STORAGE);
-    const list = raw ? JSON.parse(raw) : [];
-    return new Map(Array.isArray(list) ? list : []);
-  } catch (err) {
-    return new Map();
-  }
-}
-
-function saveApprovalGrants(grants) {
-  try {
-    sessionStorage.setItem(APPROVAL_GRANTS_STORAGE, JSON.stringify(Array.from(grants.entries()).slice(-80)));
-  } catch (err) {
-    // sessionStorage can be unavailable in privacy modes; grants simply become
-    // memory-only for the tab, which is still safe.
-  }
-}
-
-function approvalGrantKey(tool, args) {
-  if (!tool) return '';
-  if (shellToolNames.has(tool)) {
-    const command = args && typeof args.command === 'string' ? args.command : '';
-    if (!command || shellCommandRisk(command) !== 'routine') return '';
-    const token = shellCommandFirstToken(command);
-    if (!token) return '';
-    return 'shell:' + token;
-  }
-  // Workspace file tools are sandbox-confined to the task workspace, so a
-  // session grant for the tool itself matches the Codex "auto-approve
-  // workspace edits" preset rather than weakening any real boundary.
-  if (editToolNames.has(tool)) return 'files:' + tool;
-  return '';
-}
-
-function approvalGrantLabel(key) {
-  if (key.indexOf('shell:') === 0) return t('commands starting with {token}', { token: key.slice('shell:'.length) });
-  if (key.indexOf('files:') === 0) return t('file edits via {tool}', { tool: key.slice('files:'.length) });
-  return key;
+function approvalGrantKey(tool, args, threadID) {
+  if (!threadID || !shellToolNames.has(tool) || typeof args?.command !== 'string') return '';
+  const command = args.command;
+  // Do not infer the scope of an interpreter, a pipeline or a compound
+  // command from its first word. Do not grant writes to future files.
+  if (command.length > 512 || !/^(?:ls|pwd|cat|wc|head|tail|printf)(?: +[a-zA-Z0-9_.\/-]+)*$/.test(command)
+      || /[\r\n]/.test(command) || shellCommandRisk(command) !== 'routine') return '';
+  return JSON.stringify([threadID, tool, args]);
 }
 
 function approvalPrompt(value) {
@@ -4463,7 +4492,7 @@ function approvalTargetSummary(tool, args) {
   }
   if (!rawPath) return '';
   const folded = foldWorkspacePaths(rawPath);
-  const size = typeof args.content === 'string' ? args.content.length : 0;
+  const size = typeof args.content === 'string' ? new TextEncoder().encode(args.content).byteLength : 0;
   if (tool === 'write_file') {
     return size
       ? t('write {path} in the task workspace ({size} bytes; overwrites any existing file)', { path: folded, size })
@@ -4544,26 +4573,34 @@ function renderApprovalNode(container, key, request, path, threadID) {
     // Session-grant auto-approval fires exactly once per durable approval key.
     // If the submission fails or the key resurfaces the operator gets the
     // normal decision card — a grant can reduce clicks, never hide a request.
-    if (!state.approvalGrants) state.approvalGrants = loadApprovalGrants();
-    const grantKey = approvalGrantKey(request.tool, request.args);
+    const grantKey = approvalGrantKey(request.tool, request.args, threadID);
     const autoKey = approvalDraftKey(threadID, path);
-    if (grantKey && state.approvalGrants.has(grantKey) && !state.autoSubmittedApprovals.has(autoKey) && allowed.includes('approve')) {
+    if (grantKey && state.approvalGrants.has(grantKey) && !state.autoSubmittedApprovals.has(autoKey)
+        && allowed.includes('approve') && !state.answeringApproval && path.length === 1) {
       state.autoSubmittedApprovals.add(autoKey);
-      node.appendChild(el('div', 'approval-auto-note', t('Auto-approved by this session\'s grant for {scope}.', { scope: approvalGrantLabel(grantKey) })));
+      // Submission is not execution evidence.
+      node.appendChild(el('div', 'approval-auto-note', t('Submitting your previous decision for this exact command…')));
       container.appendChild(node);
-      queueApprovalDecision(threadID, path, 'approve');
+      queueApprovalDecision(threadID, path, 'approve').then((accepted) => {
+        if (accepted || state.selectedDetail?.thread_id !== threadID) return;
+        state.approvalGrants.delete(grantKey);
+        state.pendingRenderKey = '';
+        renderDetail();
+      });
       return;
     }
     const draftKey = approvalDraftKey(threadID, path);
     const draft = state.approvalDrafts.get(draftKey) || { args: '', response: '' };
     let editInput = null;
     let respondInput = null;
+    let pathInput = null;
     const rememberDraft = () => {
       const next = {
         args: editInput ? editInput.value : '',
         response: respondInput ? respondInput.value : '',
+        path: pathInput?.value,
       };
-      if (!next.args && !next.response) state.approvalDrafts.delete(draftKey);
+      if (!next.args && !next.response && !editInput?.dataset.inlineKind) state.approvalDrafts.delete(draftKey);
       else state.approvalDrafts.set(draftKey, next);
     };
 
@@ -4577,23 +4614,16 @@ function renderApprovalNode(container, key, request, path, threadID) {
       actions.appendChild(button);
     };
     addDecision('approve', t('Approve'), 'approval-approve');
-    if (allowed.includes('approve')) {
-      // Devin-style scoped grant: approving routine actions repeatedly in one
-      // sitting is interruption, not consultation. The grant never covers
-      // destructive commands because approvalGrantKey refuses to key them.
-      const grantKey = approvalGrantKey(request.tool, request.args);
-      if (grantKey) {
-        const sessionButton = el('button', 'secondary approval-grant', t('Approve and allow {scope} this session', { scope: approvalGrantLabel(grantKey) }));
-        sessionButton.type = 'button';
-        sessionButton.dataset.decision = 'approve-session';
-        sessionButton.addEventListener('click', () => {
-          if (!state.approvalGrants) state.approvalGrants = loadApprovalGrants();
-          state.approvalGrants.set(grantKey, { tool: request.tool, at: Date.now() });
-          saveApprovalGrants(state.approvalGrants);
-          queueApprovalDecision(threadID, path, 'approve');
-        });
-        actions.appendChild(sessionButton);
-      }
+    if (allowed.includes('approve') && grantKey && path.length === 1) {
+      const sessionButton = el('button', 'secondary approval-grant', t('Allow repeats of this exact command in this task'));
+      sessionButton.type = 'button';
+      sessionButton.dataset.decision = 'approve-session';
+      sessionButton.addEventListener('click', async () => {
+        state.autoSubmittedApprovals.add(autoKey);
+        const accepted = await queueApprovalDecision(threadID, path, 'approve');
+        if (accepted && state.selectedDetail?.thread_id === threadID) state.approvalGrants.add(grantKey);
+      });
+      actions.appendChild(sessionButton);
     }
     addDecision('reject', t('Reject'), 'danger');
     if (actions.childNodes.length) node.appendChild(actions);
@@ -4604,7 +4634,7 @@ function renderApprovalNode(container, key, request, path, threadID) {
       // the operator already has a draft so a refresh never hides their text.
       const more = el('details', 'approval-more');
       more.appendChild(el('summary', '', t('More options')));
-      more.open = !!(draft.args || draft.response);
+      more.open = state.approvalDrafts.has(draftKey);
       const inputs = el('div', 'approval-inputs');
       if (allowed.includes('edit')) {
         // Industry-standard editable approvals (Devin: "press e to edit the
@@ -4620,7 +4650,7 @@ function renderApprovalNode(container, key, request, path, threadID) {
           editInput = el('textarea');
           editInput.dataset.inlineKind = 'command';
           editInput.rows = 3;
-          editInput.value = draft.args || commandValue;
+          editInput.value = state.approvalDrafts.has(draftKey) ? draft.args : commandValue;
           const commandHint = el('div', 'edit-validation-hint muted small');
           const validateCommand = () => {
             // C19: the operator is approving whatever ends up in this field, so
@@ -4647,21 +4677,18 @@ function renderApprovalNode(container, key, request, path, threadID) {
           inputs.appendChild(commandHint);
         } else if (request.tool === 'write_file' && pathValue) {
           const pathLabel = el('label', '', t('Target path'));
-          const pathInput = el('input');
+          pathInput = el('input');
           pathInput.type = 'text';
           pathInput.dataset.inlineKind = 'path';
-          pathInput.value = pathValue;
+          pathInput.value = draft.path ?? pathValue;
           pathLabel.appendChild(pathInput);
           inputs.appendChild(pathLabel);
           const label = el('label', '', t('File content to write'));
           editInput = el('textarea');
           editInput.dataset.inlineKind = 'content';
           editInput.rows = 6;
-          editInput.value = draft.args || contentValue;
-          editInput.addEventListener('input', () => {
-            editInput.dataset.pathOverride = pathInput.value;
-            rememberDraft();
-          });
+          editInput.value = state.approvalDrafts.has(draftKey) ? draft.args : contentValue;
+          editInput.addEventListener('input', rememberDraft);
           const pathHint = el('div', 'edit-validation-hint muted small');
           const validatePath = () => {
             const value = pathInput.value.trim();
@@ -4679,7 +4706,6 @@ function renderApprovalNode(container, key, request, path, threadID) {
           label.appendChild(editInput);
           inputs.appendChild(label);
           inputs.appendChild(pathHint);
-          editInput.dataset.pathOverride = pathValue;
         } else {
           const label = el('label', '', t('Replacement args JSON for Edit (required; sent exactly as entered)'));
           editInput = el('textarea');
@@ -4720,11 +4746,11 @@ function renderApprovalNode(container, key, request, path, threadID) {
         respondInput.rows = 3;
         respondInput.placeholder = t('Operator-authored tool result text. Use only when the tool must not execute.');
         const presetRow = el('div', 'respond-presets');
-        const finishPreset = el('button', 'ghost small', t('End with the results already gathered'));
+        const finishPreset = el('button', 'ghost small', t('Ask coder to finish with current results'));
         finishPreset.type = 'button';
         finishPreset.title = t('Fills a reply that skips this optional step and asks coder to finish with what it already has.');
         finishPreset.addEventListener('click', () => {
-          respondInput.value = t('This step was skipped by the operator. Do not retry it or replace it with alternative commands; finish the task using only the results already gathered.');
+          respondInput.value = t('This step was skipped by the operator. Give the final answer now using existing results. Preserve operator edits. Do not request further tools.');
           rememberDraft();
           respondInput.focus();
         });
@@ -4744,11 +4770,13 @@ function renderApprovalNode(container, key, request, path, threadID) {
         button.addEventListener('click', () => {
           const kind = editInput.dataset.inlineKind || '';
           if (kind === 'command') {
+            if (!editInput.value.trim()) return editInput.focus();
             const merged = Object.assign({}, request.args || {}, { command: editInput.value });
             queueApprovalEdit(threadID, path, JSON.stringify(merged), draftKey);
           } else if (kind === 'content') {
+            if (!pathInput.value.trim()) return pathInput.focus();
             const merged = Object.assign({}, request.args || {}, {
-              path: editInput.dataset.pathOverride || (request.args || {}).path,
+              path: pathInput.value,
               content: editInput.value,
             });
             queueApprovalEdit(threadID, path, JSON.stringify(merged), draftKey);
@@ -4765,6 +4793,20 @@ function renderApprovalNode(container, key, request, path, threadID) {
         button.addEventListener('click', () => queueApprovalRespond(threadID, path, respondInput.value, draftKey));
         expertActions.appendChild(button);
       }
+      // Clicking the original Approve after typing an edit must not execute
+      // the unedited command. Keep the actual decision next to the draft.
+      const syncDecision = () => {
+        const kind = editInput?.dataset.inlineKind;
+        const original = request.args || {};
+        const changed = kind === 'command' ? editInput.value !== original.command
+          : kind === 'content' ? pathInput.value !== original.path || editInput.value !== original.content
+          : !!editInput?.value.trim();
+        for (const button of actions.querySelectorAll('[data-decision^="approve"]')) button.hidden = changed;
+        const edit = expertActions.querySelector('[data-decision="edit"]');
+        if (edit) edit.disabled = state.answeringApproval || (pathInput ? !pathInput.value.trim() : !editInput.value.trim());
+      };
+      inputs.addEventListener('input', syncDecision);
+      syncDecision();
       more.appendChild(expertActions);
       node.appendChild(more);
     }
@@ -4838,7 +4880,7 @@ function setApprovalButtonsDisabled(disabled) {
   // editable during admission would let the operator race themselves: the
   // queued decision would contain the old text while the visible draft and any
   // failure restoration no longer describe what was actually submitted.
-  for (const input of document.querySelectorAll('.approval-inputs textarea')) {
+  for (const input of document.querySelectorAll('.approval-inputs textarea, .approval-inputs input')) {
     input.disabled = disabled;
   }
 }
@@ -4881,7 +4923,7 @@ async function queueApprovalEdit(threadID, path, argsText, draftKey) {
     setMessage(err.message);
     return;
   }
-  if (!window.confirm(t('Run this tool with the replacement args JSON? The edited input is operator-approved executable input.'))) return;
+  if (!window.confirm(t('Run with your edits? Only the edited version will be executed.'))) return;
   const restoreDraft = discardApprovalDraftDuringQueue(draftKey);
   const rawDecision = '{' + jsonMember('type', 'edit') + ',"args":' + rawArgs + '}';
   restoreDraft(await queueResumeAnswers(threadID, null, 'edited approval', approvalResumeBody(path, rawDecision)));
@@ -5096,22 +5138,32 @@ function deriveCurrentActivity(branch, pairs) {
   let openTool = null;
   let lastTime = '';
   let turnStart = '';
+  let results = 0;
+  let problems = 0;
   for (const entry of branch) {
     if (entry && entry.time) lastTime = entry.time;
     const message = transcriptMessage(entry);
     // The runs API carries no timestamps, so "time used" is honestly derived
     // from the transcript: the current reply turn begins at the most recent
     // operator input on this branch.
-    if (message && message.role === 'user' && entry.time) turnStart = entry.time;
+    if (message?.role === 'user' && message.content?.some?.((block) => block.type === 'text')) {
+      turnStart = entry.time || '';
+      openTool = null;
+      results = problems = 0;
+    }
     for (const block of (message && Array.isArray(message.content) ? message.content : [])) {
       if (block && block.type === 'tool_use' && block.tool_call_id) {
-        if (!pairs.resultByUse.get(block)) {
+        const result = pairs.resultByUse.get(block);
+        if (result) {
+          results++;
+          if (toolOutcomeState(result).status !== 'done') problems++;
+        } else {
           openTool = { name: block.tool_name || '', input: block.input || {}, time: entry.time || lastTime };
         }
       }
     }
   }
-  return { tool: openTool, lastTime, turnStart };
+  return { tool: openTool, lastTime, turnStart, results, problems };
 }
 
 function formatElapsed(ms) {
@@ -5142,9 +5194,44 @@ function currentActivityCopy(activity) {
   return t('Using tool {tool}', { tool: tool.name });
 }
 
+function renderRecovery(detail, thread, runs) {
+  const panel = $('recoveryPanel');
+  const latest = latestTaskRun(detail, runs.items);
+  const recoverable = detail.task_id && !runs.error && !thread.pending?.length
+    && !runs.items?.some(cancelableRun) && ['failed', 'cancelled'].includes(latest?.status);
+  panel.classList.toggle('hidden', !recoverable);
+  if (!recoverable) return;
+  const stopped = latest.status === 'cancelled';
+  $('recoveryTitle').textContent = stopped ? t('Stopped before completion') : t('This attempt failed');
+  $('recoveryCopy').textContent = stopped
+    ? t('Previous changes may remain. Review the files before continuing.')
+    : t('See Progress for the error. Check existing changes before continuing.');
+  const button = $('prepareRecovery');
+  button.textContent = t('Prepare a follow-up');
+  button.disabled = !!state.editingOperatorMessage || state.queueingRevision;
+  button.onclick = () => {
+    const input = $('revisionPrompt');
+    if (state.selected !== detail.task_id || state.editingOperatorMessage || state.queueingRevision) return;
+    if (!input.value.trim()) {
+      if (!detail.remote) {
+        $('deliveryModeSelect').value = 'steer';
+        state.recoveryDraftTask = detail.task_id;
+      }
+      input.value = t('Check the existing files and last step first. Continue only the unfinished work. Ask me before repeating any action whose outcome is uncertain.');
+      input.dispatchEvent(new Event('input'));
+    }
+    input.focus();
+  };
+}
+
 function renderChatRunStatus(runsState) {
   const strip = $('chatRunStatus');
   const detail = state.selectedDetail || {};
+  const thread = state.statuses.get(detail.task_id) || {};
+  const dialog = state.stopDialog;
+  if (dialog && (dialog.threadID !== detail.thread_id || (!runsState.error &&
+      !runsState.items?.some((run) => run.id === dialog.runID && cancelableRun(run))))) dialog.close();
+  renderRecovery(detail, thread, runsState);
   const activeItems = (runsState.items || []).filter(cancelableRun);
   // The runs API does not promise workflow chronology. When several durable
   // rows are cancellable, prefer the one actually executing over queued retry
@@ -5152,7 +5239,7 @@ function renderChatRunStatus(runsState) {
   // likely watching; the complete set remains visible in the Runs tab.
   const active = activeItems.find((run) => run.status === 'running') || activeItems[0];
   updateThinkingIndicator();
-  if (!detail.task_id || !active) {
+  if (!detail.task_id || !active || thread.pending?.length) {
     strip.classList.add('hidden');
     return;
   }
@@ -5169,16 +5256,18 @@ function renderChatRunStatus(runsState) {
   // strip tooltip plus the full Runs tab.
   strip.title = active.id ? t('run {id}', { id: active.id }) : '';
   const activity = state.currentActivity;
-  const activityCopy = active.status === 'running' && activity ? currentActivityCopy(activity) : '';
+  const activityCopy = active.status === 'running' && activity?.tool ? currentActivityCopy(activity) : '';
+  const count = activity?.results ? t(' Steps with results: {count}.', { count: activity.results })
+    + (activity.problems ? t(' Review {count} exceptions.', { count: activity.problems }) : '') : '';
   const lastMove = activity && activity.lastTime ? t(' Last update {time}.', { time: new Date(activity.lastTime).toLocaleTimeString() }) : '';
   const elapsedMs = activity && activity.turnStart ? Date.now() - new Date(activity.turnStart).getTime() : NaN;
   const elapsedCopy = active.status === 'running' && Number.isFinite(elapsedMs) && elapsedMs >= 0
     ? t(' Elapsed {elapsed}.', { elapsed: formatElapsed(elapsedMs) })
     : '';
   $('chatRunStatusCopy').textContent = (active.status === 'running'
-    ? (activityCopy ? activityCopy + t(' — you can keep typing; new messages wait their turn.') : t('Working on it. You can keep typing — new messages wait their turn. Stop ends the run at the next safe point.'))
+    ? (activityCopy || t('You can keep typing. Stop takes effect at the next safe point.'))
     : t('Waiting for execution capacity; Stop cancels this queued run.'))
-    + lastMove
+    + (active.status === 'running' ? count + lastMove : '')
     + elapsedCopy
     + (activeCount > 1 ? t(' {count} active runs total.', { count: activeCount }) : '');
   const button = $('chatCancelRunButton');
@@ -5211,6 +5300,11 @@ function renderRuns(runsState) {
   // does not promise workflow chronology, so terminal rows are context only.
   const active = items.filter(cancelableRun);
   const terminal = items.filter((run) => !cancelableRun(run));
+  const latest = latestTaskRun(detail, items);
+  if (latest && terminal.indexOf(latest) > 0) {
+    terminal.splice(terminal.indexOf(latest), 1);
+    terminal.unshift(latest);
+  }
   const terminalLimit = Math.max(0, 20 - active.length);
   const visibleTerminal = terminal.slice(0, terminalLimit);
   const visible = active.concat(visibleTerminal);
@@ -5269,6 +5363,7 @@ function showStopRunDialog(threadID, runID, recallable) {
   card.appendChild(body);
   const actions = el('div', 'modal-actions');
   const close = () => {
+    state.stopDialog = null;
     overlay.remove();
     document.removeEventListener('keydown', onKey);
   };
@@ -5301,6 +5396,7 @@ function showStopRunDialog(threadID, runID, recallable) {
   keep.addEventListener('click', close);
   actions.appendChild(keep);
   card.appendChild(actions);
+  state.stopDialog = { threadID, runID, close };
   overlay.appendChild(card);
   document.body.appendChild(overlay);
   keep.focus();
@@ -5347,6 +5443,8 @@ function renderPending(pending) {
   // replacing those textareas would steal focus from an operator in the middle
   // of an outcome-unknown audit note. Skip only a fully identical render; any
   // changed key/prompt/effect/thread still rebuilds the decision surface.
+  const heading = dock?.querySelector('.decision-heading h3');
+  if (heading) heading.textContent = pending.length > 1 ? t('Decisions needed ({count})', { count: pending.length }) : t('Needs your decision');
   const renderKey = JSON.stringify({
     task: detail.task_id || '',
     thread: detail.thread_id || '',
@@ -5665,13 +5763,15 @@ function diffCountLabel(file) {
 // one file inside the task worktree (C08). The server confines resolution to
 // the workspace root; the console additionally normalizes the patch-derived
 // relative path so a crafted artifact cannot even ask for a traversal.
-function workspaceFileURL(taskID, relPath) {
+function workspaceFileURL(taskID, relPath, turn = '') {
   const clean = String(relPath || '').split('/').filter((part) => part && part !== '.' && part !== '..').join('/');
-  return '/coder/v1/tasks/' + encodeURIComponent(taskID) + '/files/' + clean.split('/').map(encodeURIComponent).join('/');
+  return '/coder/v1/tasks/' + encodeURIComponent(taskID) + '/files/' + clean.split('/').map(encodeURIComponent).join('/') +
+    (turn ? '?turn=' + encodeURIComponent(turn) : '');
 }
 
-async function fetchWorkspaceFile(taskID, relPath) {
-  const response = await fetch(workspaceFileURL(taskID, relPath), { headers: authHeaders() });
+async function fetchWorkspaceFile(taskID, relPath, turn) {
+  const response = await fetch(workspaceFileURL(taskID, relPath, turn), { headers: authHeaders(), cache: 'no-store' });
+  if (turn && response.status === 404) throw new Error(t('No copy at this point, or the file exceeds the 8 MiB history limit.'));
   if (!response.ok) {
     let message = response.status + ' ' + response.statusText;
     try {
@@ -5683,15 +5783,17 @@ async function fetchWorkspaceFile(taskID, relPath) {
   return response;
 }
 
-async function downloadWorkspaceFile(taskID, relPath, button) {
+async function downloadWorkspaceFile(taskID, relPath, button, turn, preview) {
   if (button) button.disabled = true;
   try {
-    const response = await fetchWorkspaceFile(taskID, relPath);
-    const blob = await response.blob();
+    // Always download the actual bytes used for the visible preview.
+    const blob = preview || await (await fetchWorkspaceFile(taskID, relPath, turn)).blob();
+    if (button && !button.isConnected) return;
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
-    anchor.download = relPath.split('/').pop() || 'file';
+    const filename = relPath.split('/').pop() || 'file';
+    anchor.download = turn ? filename.replace(/(\.[^.]+)?$/, '-v' + button.dataset.version + '$1') : filename;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
@@ -5737,17 +5839,26 @@ function parseCSVPreview(text, maxRows) {
   return rows.filter((cells) => cells.length > 1 || cells[0] !== '');
 }
 
-async function previewWorkspaceFile(taskID, relPath, container, button) {
-  if (button) button.disabled = true;
+async function previewWorkspaceFile(taskID, relPath, container, turn) {
   container.textContent = '';
   try {
-    const response = await fetchWorkspaceFile(taskID, relPath);
+    const response = await fetchWorkspaceFile(taskID, relPath, turn);
+    if (Number(response.headers.get('Content-Length')) > 512 * 1024) {
+      await response.body?.cancel();
+      container.appendChild(el('div', 'muted small', t('File is larger than 512 KB; use download instead of preview.')));
+      return;
+    }
     const bytes = await response.arrayBuffer();
     if (bytes.byteLength > 512 * 1024) {
       container.appendChild(el('div', 'muted small', t('File is larger than 512 KB; use download instead of preview.')));
       return;
     }
+    const blob = new Blob([bytes]);
     const text = new TextDecoder().decode(bytes);
+    if (/\.(md|markdown)$/i.test(relPath) && text.length <= 20000) {
+      appendTranscriptMarkdown(container, text);
+      return blob;
+    }
     const isCSV = /\.csv$/i.test(relPath);
     if (isCSV) {
       const rows = parseCSVPreview(text, 200);
@@ -5767,14 +5878,13 @@ async function previewWorkspaceFile(taskID, relPath, container, button) {
         wrap.appendChild(scroll);
         container.appendChild(wrap);
         container.appendChild(el('div', 'muted small', t('CSV preview of the first {count} rows; download for the exact file.', { count: rows.length })));
-        return;
+        return blob;
       }
     }
     container.appendChild(el('pre', 'file-preview-text', text.length > 20000 ? text.slice(0, 20000) + '\n…' : text));
+    return blob;
   } catch (err) {
     container.appendChild(el('div', 'muted small', t('Preview unavailable: {error}', { error: err.message })));
-  } finally {
-    if (button) button.disabled = false;
   }
 }
 
@@ -5793,7 +5903,9 @@ function appendDeliveredFilesSection(view, files) {
   const section = el('section', 'delivered-files');
   const head = el('div', 'delivered-files-head');
   head.appendChild(el('strong', '', t('Delivered files ({count})', { count: deliverable.length })));
-  if (!detail.remote) head.appendChild(el('span', 'muted small', t('Preview or download the current workspace copy.')));
+  if (!detail.remote) head.appendChild(el('span', 'muted small', detail.branch_snapshots?.length && !detail.in_place
+    ? t('Choose a version to preview or download. This does not change the workspace.')
+    : t('Preview or download the current workspace copy.')));
   section.appendChild(head);
   if (detail.remote) {
     section.appendChild(el('div', 'muted small', t('This task ran on a remote execution domain; workspace files are not available from this service.')));
@@ -5827,24 +5939,63 @@ function appendDeliveredFilesSection(view, files) {
     if (!detail.remote) {
       const previewContainer = el('div', 'delivered-file-preview hidden');
       const previewButton = el('button', 'secondary small-button', t('Preview'));
-      previewButton.type = 'button';
-      previewButton.addEventListener('click', () => {
-        const showing = !previewContainer.classList.contains('hidden');
-        if (showing) {
-          previewContainer.classList.add('hidden');
-          previewButton.textContent = t('Preview');
-          return;
-        }
+      const download = el('button', 'secondary small-button download-file', t('Download'));
+      previewButton.type = download.type = 'button';
+      let generation = 0;
+      let preview;
+      let turn = '';
+      const showPreview = async () => {
+        const request = ++generation;
+        const content = el('div');
+        previewContainer.replaceChildren(content);
         previewContainer.classList.remove('hidden');
         previewButton.textContent = t('Hide preview');
-        if (!previewContainer.childNodes.length) previewWorkspaceFile(taskID, file.path, previewContainer, null);
+        download.disabled = true;
+        const blob = await previewWorkspaceFile(taskID, file.path, content, turn);
+        if (generation !== request) return;
+        preview = blob;
+        download.disabled = false;
+      };
+      const snapshots = !detail.in_place && Array.isArray(detail.branch_snapshots)
+        ? detail.branch_snapshots.filter((snap) => snap.thread === detail.thread_id && snap.checkpoint && snap.boundary_entry && !snap.error)
+        : [];
+      if (snapshots.length) {
+        const versions = el('select', 'file-version');
+        versions.setAttribute('aria-label', t('Version of {file}', { file: file.path }));
+        versions.add(new Option(t('Current file'), ''));
+        for (const [i, snap] of snapshots.entries()) {
+          const version = snapshots.length - i;
+          const option = new Option(t('Turn {number} · {time}', { number: version, time: new Date(snap.created_at).toLocaleString() }), snap.boundary_entry);
+          option.dataset.version = version;
+          versions.add(option);
+        }
+        versions.addEventListener('change', () => {
+          turn = versions.value;
+          row.dataset.turn = turn;
+          download.dataset.version = versions.selectedOptions[0].dataset.version || '';
+          preview = null;
+          for (const node of row.querySelectorAll('.delivered-file-validation,.delivered-file-size,.delivered-file-status,.copy-workspace-path')) {
+            node.classList.toggle('hidden', !!turn);
+          }
+          showPreview();
+        });
+        row.appendChild(versions);
+      }
+      previewButton.addEventListener('click', () => {
+        if (previewContainer.classList.contains('hidden')) return showPreview();
+        generation++;
+        preview = null;
+        download.disabled = false;
+        previewContainer.replaceChildren();
+        previewContainer.classList.add('hidden');
+        previewButton.textContent = t('Preview');
       });
       actions.appendChild(previewButton);
-      const download = el('button', 'secondary small-button download-file', t('Download'));
-      download.type = 'button';
-      download.addEventListener('click', () => downloadWorkspaceFile(taskID, file.path, download));
+      download.addEventListener('click', () => downloadWorkspaceFile(taskID, file.path, download, turn, preview));
       actions.appendChild(download);
-      actions.appendChild(copyButton(() => file.path, t('Copy workspace-relative path'), t('Copy path')));
+      const copyPath = copyButton(() => file.path, t('Copy workspace-relative path'), t('Copy path'));
+      copyPath.classList.add('copy-workspace-path');
+      actions.appendChild(copyPath);
       row.appendChild(actions);
       section.appendChild(row);
       section.appendChild(previewContainer);
@@ -6291,10 +6442,42 @@ function updateArtifactSwitcher(openKey) {
   });
 }
 
+// Every patch is stamped when generated. Include the newest turn boundary:
+// a follow-up may replace a file with an equally long one.
+function artifactVersion(detail, name) {
+  if (name.startsWith('restore:')) return '';
+  const meta = name === 'evidence.json' ? detail.artifacts?.evidence : detail.artifacts?.patch;
+  return JSON.stringify([meta?.generated_at, meta?.available, detail.branch_snapshots?.[0]?.boundary_entry]);
+}
+
+function refreshOpenArtifact(detail) {
+  const name = state.openArtifact;
+  if (!name || detail.task_id !== state.openArtifactTask || artifactVersion(detail, name) === state.openArtifactVersion) return;
+  const expanded = new Map([...$('artifactView').querySelectorAll('.delivered-file-row')].map((row) => [
+    row.querySelector('.delivered-file-name').textContent,
+    { turn: row.dataset.turn, open: row.nextElementSibling?.matches('.delivered-file-preview:not(.hidden)') },
+  ]));
+  // An automatic refresh must never count as an explicit publication review.
+  const reload = loadArtifact(name, false);
+  const generation = state.artifactSeq;
+  reload.then(() => {
+    if (generation !== state.artifactSeq || !expanded.size) return;
+    for (const row of $('artifactView').querySelectorAll('.delivered-file-row')) {
+      const previous = expanded.get(row.querySelector('.delivered-file-name').textContent);
+      const versions = row.querySelector('.file-version');
+      if (previous?.turn && versions && Array.from(versions.options).some((option) => option.value === previous.turn)) {
+        versions.value = previous.turn;
+        versions.dispatchEvent(new Event('change'));
+      } else if (previous?.open) row.querySelector('.delivered-file-actions button')?.click();
+    }
+  });
+}
+
 async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = true) {
   const detail = state.selectedDetail;
   if (!detail) return;
   const taskID = detail.task_id;
+  state.openArtifactVersion = artifactVersion(detail, openKey);
   const requestSeq = ++state.artifactSeq;
   // Remember the outgoing viewer's scroll position before replacing content;
   // switching back restores the exact review position instead of forcing the
@@ -6438,6 +6621,9 @@ function carryAdvancedDraftToQuick() {
 }
 
 function clearIntakeDrafts() {
+  state.missingAttachments = [];
+  rememberDraft('', '');
+  $('attachmentReminder').classList.add('hidden');
   // The two forms are one logical draft (C22): once either submission is
   // accepted, the sibling copy is stale duplicate state, not a backup.
   const quick = $('quickPrompt');
@@ -6556,6 +6742,9 @@ function showIntakeFieldError(form, err) {
 
 async function postIntake(form, body, result) {
   if (form.dataset.intakeSubmitting === 'true' || state.readingAttachments) return;
+  const warning = $('attachmentReminder');
+  if (!warning.classList.contains('hidden') &&
+      !window.confirm(warning.textContent + '\n' + t('Send without the missing attachments?'))) return;
   form.dataset.intakeSubmitting = 'true';
   const submit = form.querySelector('button[type="submit"]');
   // Intake creates durable workspace state before it returns, so there is no
@@ -6627,6 +6816,7 @@ function renderAttachChips() {
   if (!box) return;
   box.textContent = '';
   const files = quickAttachments();
+  rememberQuickDraft();
   updateQuickSubmit();
   box.classList.toggle('hidden', files.length === 0);
   for (const file of files) {
@@ -6732,7 +6922,8 @@ async function submitQuickIntake(event) {
     return;
   }
   if (state.serviceInfo?.model_setup_required && !parsed.body.placement && !parsed.body.model) {
-    $('setupNotice').querySelector('button').focus();
+    $('setupNotice').querySelector('button').click();
+    $('modelNameInput').focus();
     return;
   }
   await postIntake(form, parsed.body, null);
@@ -6986,6 +7177,7 @@ async function submitRevision(event) {
       // so the row keeps its queue position rather than becoming a new user
       // turn. Restore the unrelated composer draft that was set aside when the
       // operator entered edit mode.
+      if (state.selected !== detail.task_id || state.editingOperatorMessage !== editing) return;
       state.editingOperatorMessage = null;
       $('revisionPrompt').value = editing.priorDraft || '';
       $('revisionPrompt').dispatchEvent(new Event('input'));
@@ -6999,8 +7191,17 @@ async function submitRevision(event) {
       // before queueing. Keeping that wrapping server-side prevents pasted PR or
       // issue feedback from gaining operator authority merely because it was
       // submitted from the console.
-      $('revisionPrompt').value = '';
-      $('revisionPrompt').dispatchEvent(new Event('input'));
+      // A slow acceptance must not erase a new draft typed in the meantime.
+      if (drafts.get(detail.task_id)?.text === prompt) rememberDraft(detail.task_id, '');
+      if (state.selected !== detail.task_id) return;
+      if (state.recoveryDraftTask === detail.task_id) {
+        $('deliveryModeSelect').value = 'input';
+        state.recoveryDraftTask = '';
+      }
+      if ($('revisionPrompt').value === prompt && !state.editingOperatorMessage) {
+        $('revisionPrompt').value = '';
+        $('revisionPrompt').dispatchEvent(new Event('input'));
+      }
       setMessage(out.run_id ? t('message admitted in durable run {run}', { run: out.run_id }) : t('message saved; it will be sent as the next turn'), false);
     }
     await refreshDetail(false);
@@ -7021,6 +7222,15 @@ async function submitRevision(event) {
 }
 
 function resetOperationalReadModels() {
+  drafts.clear();
+  try { sessionStorage.removeItem(draftsKey); } catch (_) {}
+  state.recoveryDraftTask = '';
+  state.quickAttachments = [];
+  clearIntakeDrafts();
+  renderAttachChips();
+  $('revisionPrompt').value = '';
+  $('artifactView').textContent = '';
+  state.artifactSeq++;
   abortTranscriptStream();
   hideQuoteSelectionButton();
   state.tasks = [];
@@ -7038,6 +7248,14 @@ function resetOperationalReadModels() {
   state.taskWarnings = [];
   state.serviceInfo = null;
   state.modelConfig = null;
+  $('modelProviderForm').reset();
+  $('modelTestResult').textContent = '';
+  $('modelProviderCards').replaceChildren();
+  $('modelDefaultInput').value = '';
+  updateModelFormVisibility();
+  state.approvalGrants.clear();
+  state.autoSubmittedApprovals.clear();
+  try { sessionStorage.removeItem('coder-console-approval-grants'); } catch (_) {}
   state.statuses.clear();
   state.runs.clear();
   state.transcripts.clear();
@@ -7164,7 +7382,16 @@ function renderProviderGrid() {
     tile.appendChild(el('span', 'provider-tile-name', preset.label || option.textContent));
     if (preset.hint) tile.appendChild(el('span', 'provider-tile-hint', preset.hint));
     tile.addEventListener('click', () => {
+      if (select.value === option.value) return;
+      const form = $('modelProviderForm');
       select.value = option.value;
+      // A new provider never inherits another provider's pending credential
+      // or endpoint. The saved key stays on the service.
+      form.api_key.value = '';
+      form.base_url.value = state.modelConfig?.providers?.[option.value]?.base_url || '';
+      form.model.value = preset.model || '';
+      form.custom_provider.value = '';
+      $('modelFormTitle').textContent = t('Add a provider');
       updateModelFormVisibility();
     });
     grid.appendChild(tile);
@@ -7191,6 +7418,7 @@ function modelProviderName() {
 }
 
 function updateModelFormVisibility() {
+  $('modelTestResult').textContent = '';
   const select = $('modelProviderSelect');
   if (!select) return;
   const custom = select.value === 'custom';
@@ -7198,6 +7426,8 @@ function updateModelFormVisibility() {
   const baseRow = $('modelBaseURLRow');
   const keyRow = $('modelKeyRow');
   const local = select.value === 'ollama';
+  document.querySelector('#modelProviderForm [name="api_key"]').placeholder =
+    state.modelConfig?.providers?.[select.value] ? t('leave unchanged when editing') : t('paste the provider key');
   keyRow.classList.toggle('hidden', local);
   baseRow.classList.toggle('hidden', false);
   const preset = MODEL_PROVIDER_PRESETS[select.value] || {};
@@ -7206,7 +7436,7 @@ function updateModelFormVisibility() {
     ? t('required, e.g. https://proxy.example.com/v1')
     : t('optional; default {url}', { url: preset.baseURL || t('vendor endpoint') });
   const modelInput = $('modelNameInput');
-  if (modelInput && preset.model) modelInput.placeholder = t('e.g. {model}', { model: preset.model });
+  if (modelInput) modelInput.placeholder = preset.model ? t('e.g. {model}', { model: preset.model }) : t('Enter the model name');
   const suggestions = $('modelNameSuggestions');
   if (suggestions) {
     suggestions.textContent = '';
@@ -7285,6 +7515,9 @@ function renderModelProviders(data) {
     card.appendChild(actions);
     cards.appendChild(card);
   }
+  $('modelSetupHint').textContent = !data.default_model && !state.serviceInfo?.model_pinned
+    ? t('The first model you save becomes the default. Test the connection before saving. You can return to your draft afterwards.')
+    : t('Saving another provider keeps your current default model.');
   const defaultInput = $('modelDefaultInput');
   if (defaultInput && document.activeElement !== defaultInput) defaultInput.value = data.default_model || '';
 }
@@ -7298,6 +7531,8 @@ function fillModelForm(name, provider) {
     document.querySelector('#modelProviderForm [name="custom_provider"]').value = name;
   }
   updateModelFormVisibility();
+  const spec = state.modelConfig?.default_model || '';
+  $('modelNameInput').value = spec.startsWith(name + ':') ? spec.slice(name.length + 1) : MODEL_PROVIDER_PRESETS[name]?.model || '';
   document.querySelector('#modelProviderForm [name="base_url"]').value = provider.base_url || '';
   const keyInput = document.querySelector('#modelProviderForm [name="api_key"]');
   keyInput.value = '';
@@ -7419,6 +7654,11 @@ async function testModelConnection() {
     result.textContent = t('choose a provider and model first');
     return;
   }
+  if ($('modelTestButton').disabled) return;
+  $('modelTestButton').disabled = true;
+  const inputs = [provider, modelName, form.api_key.value, form.base_url.value];
+  const current = () => state.token && inputs.every((value, index) =>
+    value === [modelProviderName(), form.model.value.trim(), form.api_key.value, form.base_url.value][index]);
   result.textContent = t('testing connection…');
   try {
     // Unsaved form material reaches the probe as explicit overrides: testing
@@ -7431,11 +7671,14 @@ async function testModelConnection() {
         base_url: form.base_url.value.trim() || undefined,
       },
     });
+    if (!current()) return;
     result.textContent = data.ok
       ? t('connection works; the model answered')
       : t('connection failed: {error}', { error: data.error || t('unknown error') });
   } catch (err) {
-    result.textContent = t('connection failed: {error}', { error: err.message });
+    if (current()) result.textContent = t('connection failed: {error}', { error: err.message });
+  } finally {
+    $('modelTestButton').disabled = false;
   }
 }
 
@@ -7727,7 +7970,7 @@ function updateThinkingIndicator() {
   const runsState = (detail.task_id && state.runs.get(detail.task_id)) || { items: [] };
   const items = (runsState.items || []).filter(cancelableRun);
   const running = items.some((run) => run.status === 'running');
-  if (!detail.task_id || !items.length || state.selected !== detail.task_id) {
+  if (!detail.task_id || !items.length || state.selected !== detail.task_id || state.statuses.get(detail.task_id)?.pending?.length) {
     if (existing) existing.remove();
     return;
   }
@@ -7882,6 +8125,7 @@ function install() {
     updateMobileComposerInset();
   };
   $('revisionPrompt').addEventListener('input', () => {
+    if (state.selected && !state.editingOperatorMessage) rememberDraft(state.selected, $('revisionPrompt').value);
     autosizeComposer();
     updateRevisionControls();
   });
@@ -8033,6 +8277,7 @@ function install() {
       event.target.value = '';
     });
   }
+  $('modelProviderForm').addEventListener('input', () => { $('modelTestResult').textContent = ''; });
   $('modelProviderForm').addEventListener('submit', submitModelProvider);
   $('modelDefaultForm').addEventListener('submit', submitModelDefault);
   $('modelTestButton').addEventListener('click', testModelConnection);
@@ -8042,6 +8287,9 @@ function install() {
   $('quickIntakeForm').addEventListener('submit', submitQuickIntake);
   $('quickIntakeForm').addEventListener('reset', () => window.setTimeout(updateQuickSubmit, 0));
   $('quickPrompt').addEventListener('input', updateQuickSubmit);
+  $('quickPrompt').addEventListener('input', rememberQuickDraft);
+  $('quickSource').addEventListener('input', rememberQuickDraft);
+  restoreTabDrafts();
   updateQuickSubmit();
   $('quickPrompt').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
@@ -8197,6 +8445,12 @@ function install() {
   renderIssueWatches();
   renderTasks([]);
   if (state.token) refreshTasks();
+  // Long commands can run without transcript events. Advance elapsed
+  // time without making an additional request or re-rendering the chat.
+  window.setInterval(() => {
+    if (document.hidden || !state.selectedDetail || $('chatRunStatus').classList.contains('hidden')) return;
+    renderChatRunStatus(state.runs.get(state.selected) || { items: [] });
+  }, 5000);
   state.refreshTimer = window.setInterval(() => { if (state.token) refreshTasks(); }, 10000);
   // The entries stream is the normal live notification path. Polling remains
   // only as a compatibility and failure fallback: when the stream is absent,
