@@ -83,6 +83,15 @@ API clients can include the current `thread_id` and a fresh `idempotency_key` (1
 - After a stop or failure, inspect any files already created. **Prepare a follow-up** fills an empty composer and leaves existing text alone. Review the draft before sending. To change a pending write, edit the path or content under **More options** and choose **Edit and run**.
 - Add 20 incoming and 10 resolved tickets for Thursday. Check for 300 received, 230 resolved and 76.7% overall. Under Results, choose the second turn for `weekly.csv` to see the earlier 78.6% without restoring the workspace. Local isolated tasks support historical downloads of regular files up to 8 MiB when a snapshot exists and contains that file.
 
+## Catch a stale percentage
+
+Try these two deliberately inconsistent samples. Attach a copy to a new task and ask Coder to leave it unchanged. Open the attachment in Studio. A green format check only describes the file structure.
+
+- In [weekly-stale.csv](../examples/review-tables/weekly-stale.csv), the console recognizes Received, Resolved and Resolution rate. Cell D5 says 81.5%. The detailed counts give 220 ÷ 280 = 78.6%. Select the cell address to locate the mismatch. **Quote difference** adds just that calculation to the draft for a current file. Review the draft and the source data before requesting a change.
+- In [campaign.tsv](../examples/review-tables/campaign.tsv), choose **Check sums or percentages**, then use D (Signup rate) = C (Signups) ÷ B (Visits). D3 should be 24.0%, C5 should be 135 and D5 should be 13.5%. To check only the signup total, choose **Change formula** and **Column sum** for C.
+
+The check runs on the complete preview of the selected version. For a percentage it compares each detail row at the number of decimal places shown, rounding ties away from zero. An overall rate uses the sums of the detail rows, even if the totals in the file agree with each other. A total requires a single labeled final row with no subtotals. Missing values, ambiguous numeric formats and zero denominators can leave individual checks unavailable. Spreadsheet expressions are never executed. Matching arithmetic cannot confirm that your source data or business rule is correct.
+
 ## Check proposed writes
 
 In a new task using **Ask**, review a proposed file creation, replacement or exact edit. Switch between **Changes**, **Before** and **After**. **Edit proposal** lets you change the target or the content. Check the scope line, especially for a task running directly in your original folder.

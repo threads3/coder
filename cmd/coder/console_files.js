@@ -168,6 +168,7 @@ const filePreview = (() => {
           if (!signal?.aborted && wrap.isConnected) revealDraft(text, detail);
         } : null;
         tableInspect.mount(wrap, table.rows, path, quote);
+        mountTableReview(wrap, table.rows, path, quote);
       }
       container.append(wrap);
       if (table.cropped) container.append(el('p', 'muted small', t('Showing up to 200 rows and 40 columns. Download for all values.')));

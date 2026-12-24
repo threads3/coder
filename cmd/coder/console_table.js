@@ -48,16 +48,97 @@ const tableInspect = (() => {
     return { sums, count: selected.length, excluded: data.length - selected.length };
   }
 
-  // One decimal place, ties away from zero. Work with the totals, never the
-  // unweighted mean of individual percentages.
-  function percent(a, b) {
-    if (a.raw === null || b.raw === null || b.raw === 0n) return null;
-    let n = a.raw * 1000n * 10n ** BigInt(b.scale);
+  // Round ties away from zero, without converting through a floating-point
+  // intermediate. A reported percentage supplies its own display precision.
+  function roundedRate(a, b, precision) {
+    if (a?.raw == null || b?.raw == null || b.raw === 0n) return null;
+    let n = a.raw * 10n ** BigInt(b.scale + 2 + precision);
     let d = b.raw * 10n ** BigInt(a.scale);
     const sign = (n < 0n) === (d < 0n) ? 1n : -1n;
     if (n < 0n) n = -n;
     if (d < 0n) d = -d;
-    return decimal(sign * ((2n * n + d) / (2n * d)), 1) + '%';
+    return sign * ((2n * n + d) / (2n * d));
+  }
+
+  function percent(a, b) {
+    const raw = roundedRate(a, b, 1);
+    return raw === null ? null : decimal(raw, 1) + '%';
+  }
+
+  // Offer an automatic check only for the explicit received/resolved
+  // schema used in the weekly report example. Column order is immaterial.
+  // Other business rules require the operator to choose the formula.
+  function reportFormula(headers) {
+    const find = pattern => {
+      const matching = headers.map((h, i) => pattern.test(h.trim()) ? i : -1).filter(i => i >= 0);
+      return matching.length === 1 ? matching[0] : -1;
+    };
+    const result = find(/^(?:解决率|工单解决率|resolution rate|resolved rate)$/i);
+    const numerator = find(/^(?:解决|已解决|解决量|解决单量|已解决量|已解决工单数|resolved|tickets resolved|resolved tickets|solved)$/i);
+    const denominator = find(/^(?:收到|收到量|收到单量|收到工单数|received|tickets received|received tickets)$/i);
+    return Math.min(result, numerator, denominator) < 0 ? null : { result, numerator, denominator };
+  }
+
+  function checkValues(rows, formula) {
+    if (rows.length < 2 || !formula) return null;
+    const { result, numerator, denominator } = formula;
+    const rate = numerator != null || denominator != null;
+    const fields = rate ? [result, numerator, denominator] : [result];
+    if (new Set(fields).size !== fields.length ||
+        fields.some(j => !Number.isInteger(j) || j < 0 || j >= rows[0].length)) return null;
+    const stats = totals(rows);
+    // Multiple subtotals, a subtotal alone, or totals above the details do
+    // not define a unique grand total. Still check individual detail rates.
+    const last = rows.length - 1;
+    const grand = stats.count > 0 && stats.excluded === 1 &&
+      /^(?:total|grand total|合计|总计|汇总)[：:]?$/i.test(rows[last][0].trim());
+    const report = { matched: 0, different: 0, unknown: 0, issues: [], grand, skipped: stats.excluded - Number(grand) };
+
+    function compare(i, j, reason, expected = '', expression = '') {
+      const cell = column(j) + (i + 1);
+      if (!reason) {
+        report.matched++;
+        return;
+      }
+      if (reason === 'different') report.different++;
+      else report.unknown++;
+      report.issues.push({ cell, i, j, reason, actual: short(rows[i][j]), expected, expression });
+    }
+
+    function checkRate(i, a, b) {
+      if (a?.raw == null || b?.raw == null) return compare(i, result, 'amount');
+      if (b.raw === 0n) return compare(i, result, 'zero');
+      const field = rows[i][result].trim();
+      const given = /[%％]$/.test(field) && number(field.slice(0, -1));
+      if (!given) return compare(i, result, 'percentage');
+      const expected = roundedRate(a, b, given.scale);
+      const expression = decimal(a.raw, a.scale) + ' ÷ ' + decimal(b.raw, b.scale);
+      compare(i, result, given.raw === expected ? '' : 'different', decimal(expected, given.scale) + '%', expression);
+    }
+
+    if (rate) {
+      for (let i = 1; i <= last; i++) {
+        if (!summary.test(rows[i][0].trim())) {
+          checkRate(i, number(rows[i][numerator]), number(rows[i][denominator]));
+        }
+      }
+    }
+    if (grand) {
+      for (const j of rate ? [numerator, denominator] : [result]) {
+        const expected = stats.sums[j];
+        const given = number(rows[last][j]);
+        if (!given || expected.raw == null) {
+          compare(last, j, 'amount');
+          continue;
+        }
+        const equal = given.raw * 10n ** BigInt(expected.scale) === expected.raw * 10n ** BigInt(given.scale);
+        compare(last, j, equal ? '' : 'different', expected.value, 'Σ ' + column(j) + '2:' + column(j) + last);
+      }
+      // Calculate the overall rate from the detail rows even when the
+      // totals written in the file happen to agree with each other.
+      if (rate) checkRate(last, stats.sums[numerator], stats.sums[denominator]);
+    }
+    return report;
   }
 
   function eligible(table, check) {
@@ -226,5 +307,5 @@ const tableInspect = (() => {
     });
   }
 
-  return { column, eligible, totals, percent, reference, mount };
+  return { column, eligible, totals, percent, reportFormula, checkValues, reference, mount };
 })();

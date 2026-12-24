@@ -187,3 +187,74 @@ test('branch navigation uses source version numbers and never guesses a missing 
     { id: 'copy-latest', turn: 2, title: 'latest' },
   ]);
 });
+
+test('the weekly example detects a stale percentage in a well-formed CSV', () => {
+  const sample = fs.readFileSync(__dirname + '/../../examples/review-tables/weekly-stale.csv', 'utf8');
+  const rows = preview.tableRows(sample, ',').rows;
+  const rule = inspect.reportFormula(rows[0]);
+  assert.deepEqual(plain(rule), {result: 3, numerator: 2, denominator: 1});
+  const rep = inspect.checkValues(rows, rule);
+  assert.deepEqual([rep.matched, rep.different, rep.unknown], [5, 1, 0]);
+  assert.deepEqual(plain(rep.issues), [{
+    cell: 'D5', i: 4, j: 3, reason: 'different', actual: '81.5%', expected: '78.6%', expression: '220 ÷ 280',
+  }]);
+  rows[4][1] = '270';
+  assert.deepEqual(Array.from(inspect.checkValues(rows, rule).issues, item => item.cell), ['B5', 'D5']);
+  rows[4][1] = '280.00';
+  rows[4][3] = '78.57%';
+  assert.equal(inspect.checkValues(rows, rule).matched, 6);
+  rows[3][1] = '120';
+  rows[3][3] = '91.7%';
+  rows[4][1] = '270';
+  rows[4][3] = '81.5%';
+  assert.equal(inspect.checkValues(rows, rule).matched, 6);
+});
+
+test('the campaign sample checks the chosen rule against the detail rows, including a misleading total', () => {
+  const sample = fs.readFileSync(__dirname + '/../../examples/review-tables/campaign.tsv', 'utf8');
+  const rows = preview.tableRows(sample, '\t').rows;
+  assert.equal(inspect.reportFormula(rows[0]), null);
+  const result = inspect.checkValues(rows, {result: 3, numerator: 2, denominator: 1});
+  assert.deepEqual(Array.from(result.issues, item => [item.cell, item.expected]), [
+    ['D3', '24.0%'], ['C5', '135'], ['D5', '13.5%'],
+  ]);
+});
+
+test('require explicit custom rules and decline duplicate or incomplete columns', () => {
+  assert.deepEqual(plain(inspect.reportFormula([' 日期 ', '解决率', '收到量', '已解决'])),
+    {result: 1, numerator: 3, denominator: 2});
+  assert.equal(inspect.reportFormula(['id', 'received', 'resolved', 'margin']), null);
+  assert.equal(inspect.reportFormula(['Day', 'Received', 'received', 'Resolved', 'Resolution rate']), null);
+  const rows = [['Units', 'Value', 'Share'], ['16', '-1', '-6.3%'], ['3', '1', '33.33％']];
+  for (const spec of [{result: 2, numerator: 1, denominator: 1}, {result: 5}, {result: 1, numerator: 0}]) {
+    assert.equal(inspect.checkValues(rows, spec), null);
+  }
+  const result = inspect.checkValues(rows, {result: 2, numerator: 1, denominator: 0});
+  assert.equal(result.matched, 2);
+  assert.equal(result.grand, false);
+});
+
+test('an unavailable calculation never becomes a match or a proposed correction', () => {
+  const rows = [
+    ['item', 'capacity', 'used', 'rate'], ['a', '0', '9', '0%'], ['b', '02', '1', '50%'],
+    ['c', '5', '1', '=1/5'], ['d', '6', '', '5%'], ['e', '6', '1', '0.167'],
+    ['f', '4', '2', '50%'], ['Subtotal', '19', '14', '74%'], ['Total', '19', '14', '74%'],
+  ];
+  const rep = inspect.checkValues(rows, {result: 3, numerator: 2, denominator: 1});
+  assert.deepEqual([rep.matched, rep.different, rep.unknown, rep.skipped], [1, 0, 5, 2]);
+  assert.deepEqual(Array.from(rep.issues, item => item.reason), ['zero', 'amount', 'percentage', 'amount', 'percentage']);
+  assert.ok(rep.issues.every(item => !item.expected));
+  assert.equal(inspect.checkValues(rows, {result: 1}).grand, false);
+  rows.pop();
+  assert.equal(inspect.checkValues(rows, {result: 1}).grand, false);
+});
+
+test('sum checks compare exact scaled amounts even beyond Number safe precision', () => {
+  const rows = [['id', 'amount'], ['a', '9007199254740993.1'], ['b', '0.01'], [' 合计：', '9007199254740993.110']];
+  const formula = {result: 1};
+  assert.equal(inspect.checkValues(rows, formula).matched, 1);
+  rows[3][1] = '9007199254740993.12';
+  assert.equal(inspect.checkValues(rows, formula).issues[0].expected, '9,007,199,254,740,993.11');
+  rows[1][1] = '€1';
+  assert.equal(inspect.checkValues(rows, formula).unknown, 1);
+});
