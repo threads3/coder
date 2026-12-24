@@ -33,7 +33,7 @@ import (
 // navigation. Every data endpoint behind the UI still requires the operator
 // token explicitly.
 //
-//go:embed console.html console.js console_table.js console_files.js console_bundle.js console_question.js console_review.js console_terminal.js console_preview.js console_cloud.js console_studio.js console_markdown.js console_i18n.js console.css
+//go:embed console.html console.js console_table.js console_files.js console_bundle.js console_question.js console_branches.js console_review.js console_terminal.js console_preview.js console_cloud.js console_studio.js console_markdown.js console_i18n.js console.css
 var consoleAssets embed.FS
 
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -173,12 +173,13 @@ type serviceTaskDetailResponse struct {
 	// artifact view: transcript/approval/revision control works through the
 	// shared thread log, but checkout files and generated artifacts remain on
 	// the remote worker machine in this milestone.
-	RemoteLimitation    string                        `json:"remote_limitation,omitempty"`
-	Artifacts           serviceArtifactsSummary       `json:"artifacts"`
-	RestoreHistory      []workspace.RestoreAuditEntry `json:"restore_history,omitempty"`
-	RestoreHistoryError string                        `json:"restore_history_error,omitempty"`
-	Migration           *t3.ServiceMigration          `json:"migration,omitempty"`
-	OperatorMessages    []t3.ServiceOperatorMessage   `json:"operator_messages,omitempty"`
+	RemoteLimitation            string                        `json:"remote_limitation,omitempty"`
+	Artifacts                   serviceArtifactsSummary       `json:"artifacts"`
+	RestoreHistory              []workspace.RestoreAuditEntry `json:"restore_history,omitempty"`
+	RestoreHistoryError         string                        `json:"restore_history_error,omitempty"`
+	Migration                   *t3.ServiceMigration          `json:"migration,omitempty"`
+	OperatorMessages            []t3.ServiceOperatorMessage   `json:"operator_messages,omitempty"`
+	InheritedPromptsUnavailable bool                          `json:"inherited_prompts_unavailable,omitempty"`
 	// ApprovalModeControl is a UI affordability hint only. The POST endpoint
 	// remains the authority and still re-checks migration/routing state inside
 	// the record mutation, because this detail snapshot can already be stale.
@@ -260,7 +261,7 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "console.html":
 		contentType = "text/html; charset=utf-8"
-	case "console.js", "console_table.js", "console_files.js", "console_bundle.js", "console_question.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_studio.js", "console_markdown.js", "console_i18n.js":
+	case "console.js", "console_table.js", "console_files.js", "console_bundle.js", "console_question.js", "console_branches.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_studio.js", "console_markdown.js", "console_i18n.js":
 		contentType = "text/javascript; charset=utf-8"
 	case "console.css":
 		contentType = "text/css; charset=utf-8"
@@ -685,34 +686,17 @@ func (c serviceControl) taskMigration(ctx context.Context, id string) (*t3.Servi
 	return &migration, nil
 }
 
-// inheritedOperatorMessages walks the branch-source chain collecting operator
-// message provenance rows. A forked thread copies user messages verbatim —
-// including the operator-message/<id> identity the console resolves through
-// these rows — but the rows themselves stay owned by the parent task, so
-// without this merge a branch renders the server-side authority wrapper as if
-// the operator had typed it (C06). Rows are read-only provenance here:
-// admission and lifecycle mutations always consult the owning task's queue
-// state, never this projection. The walk is depth-bounded because workspace
-// records are operator-visible data rather than a trusted acyclic graph.
-func (c serviceControl) inheritedOperatorMessages(ctx context.Context, item workspace.Workspace) []t3.ServiceOperatorMessage {
-	var out []t3.ServiceOperatorMessage
-	current := item
-	for depth := 0; depth < 8; depth++ {
-		source := current.BranchSourceTaskID
-		if source == "" {
-			break
-		}
-		rows, err := c.service.OperatorMessagesForTask(ctx, source)
-		if err == nil {
-			out = append(out, rows...)
-		}
-		next, openErr := workspace.Open(ctx, c.state, source)
-		if openErr != nil {
-			break
-		}
-		current = next
+// Preserve the display text of copied inputs without projecting the parent
+// task's live queue into the child. The same rule applies to remote workspaces.
+func (c serviceControl) branchMessages(ctx context.Context, summary serviceTaskSummary, own []t3.ServiceOperatorMessage) ([]t3.ServiceOperatorMessage, bool) {
+	if summary.BranchSourceTaskID == "" {
+		return own, false
 	}
-	return out
+	inherited, err := c.service.ForkOperatorMessages(ctx, summary.Thread, summary.BranchSourceTaskID, summary.BranchBoundaryEntry)
+	if err != nil {
+		return own, true
+	}
+	return append(own, inherited...), false
 }
 
 func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
@@ -762,14 +746,16 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		summary := withServiceAssignment(summarizeRemoteServiceTask(remote, c.service.RemoteWorkspaceRegistered(id), time.Now().UTC()), assignment, hasAssignment)
+		messages, unavailable := c.branchMessages(r.Context(), summary, operatorMessages)
 		writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
-			serviceTaskSummary: summary,
-			RemoteLimitation:   "remote workspace checkout files and checkpoint restore remain unavailable on this control plane; transcript, approvals, cancellation, revision and replicated review artifacts use the shared durable SQL state",
-			Artifacts:          c.readRemoteServiceArtifactSummary(r.Context(), id),
-			Migration:          migration,
-			OperatorMessages:   operatorMessages,
-			BranchSnapshots:    branchSnapshots,
-			LatestRunID:        c.service.LatestRunID(r.Context(), summary.Thread),
+			serviceTaskSummary:          summary,
+			RemoteLimitation:            "remote workspace checkout files and checkpoint restore remain unavailable on this control plane; transcript, approvals, cancellation, revision and replicated review artifacts use the shared durable SQL state",
+			Artifacts:                   c.readRemoteServiceArtifactSummary(r.Context(), id),
+			Migration:                   migration,
+			OperatorMessages:            messages,
+			InheritedPromptsUnavailable: unavailable,
+			BranchSnapshots:             branchSnapshots,
+			LatestRunID:                 c.service.LatestRunID(r.Context(), summary.Thread),
 		})
 		return
 	}
@@ -779,6 +765,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 		historyError = historyErr.Error()
 	}
 	summary := withServiceAssignment(c.summarizeLocalServiceTask(r.Context(), item, c.service.WorkspaceRegistered(id)), assignment, hasAssignment)
+	messages, unavailable := c.branchMessages(r.Context(), summary, operatorMessages)
 	approvalModeBlock := approvalModeControlBlock(item, assignment, hasAssignment, migration, c.service.ExecutionPlacement())
 	approvalModeControl := approvalModeBlock == nil && item.ApprovalMode != ""
 	approvalModeReason := ""
@@ -791,17 +778,18 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 	artifacts.Patch.FileSizes = serviceWorkspaceFileSizes(item, artifacts.Patch.FileNames)
 	artifacts.Patch.FileValidations = serviceWorkspaceFileValidations(item, artifacts.Patch.FileNames)
 	writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
-		serviceTaskSummary:        summary,
-		Artifacts:                 artifacts,
-		InputFiles:                item.InputFiles,
-		RestoreHistory:            history,
-		RestoreHistoryError:       historyError,
-		Migration:                 migration,
-		OperatorMessages:          append(operatorMessages, c.inheritedOperatorMessages(r.Context(), item)...),
-		ApprovalModeControl:       approvalModeControl,
-		ApprovalModeControlReason: approvalModeReason,
-		BranchSnapshots:           branchSnapshots,
-		LatestRunID:               c.service.LatestRunID(r.Context(), summary.Thread),
+		serviceTaskSummary:          summary,
+		Artifacts:                   artifacts,
+		InputFiles:                  item.InputFiles,
+		RestoreHistory:              history,
+		RestoreHistoryError:         historyError,
+		Migration:                   migration,
+		OperatorMessages:            messages,
+		InheritedPromptsUnavailable: unavailable,
+		ApprovalModeControl:         approvalModeControl,
+		ApprovalModeControlReason:   approvalModeReason,
+		BranchSnapshots:             branchSnapshots,
+		LatestRunID:                 c.service.LatestRunID(r.Context(), summary.Thread),
 	})
 }
 

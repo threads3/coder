@@ -7,6 +7,19 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Branch start · {time}": "分支起点 · {time}",
+    "This is the starting copy. Choose Current file to keep editing this branch.": "这是创建分支时的文件。选择「当前文件」即可在这个分支里继续修改。",
+    "Branch starting files": "分支起始文件",
+    "Copied from the selected turn. Send a message to continue in this branch.": "文件来自所选轮次。发消息即可在这个分支继续修改。",
+    "Related tasks": "关联任务",
+    "Source task": "返回原任务",
+    "Branch start": "分支起点",
+    "View the files inherited at the branch point.": "查看创建分支时继承的文件。",
+    "Open branch": "打开分支",
+    "Open branch · Turn {number}": "打开第 {number} 轮的分支",
+    "Branches ({count})": "查看分支（{count}）",
+    "From turn {number}": "源自第 {number} 轮",
+    "Some original messages could not be matched. Copied history may include system instructions.": "部分原始消息无法匹配，继承的对话中可能包含系统指令。",
     "Task files updated. You are still viewing the earlier copy.": "任务文件有更新，当前仍显示上次读取的内容。",
     "Ask only": "只提问",
     "Get an explanation without sending instructions to the task. No tools or files are available to this request.": "单独问模型，当前任务照常进行。这次提问不能调用工具或读取文件。",

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -209,6 +210,13 @@ func createServiceBranchWorkspaceWithCreationLock(ctx context.Context, state str
 		branchSnapshot.Thread = newThread
 		if err := service.RecordTurnSnapshot(ctx, branchSnapshot); err != nil {
 			return fmt.Errorf("record inherited branch snapshot: %w", err)
+		}
+		// Build the starting file list from the materialized checkout before
+		// publishing the workspace. The first preview should not require a
+		// paid model turn. Do not copy the parent's later patch or mark its
+		// checks as evidence of a run in this branch.
+		if _, warning := writeCurrentPatchArtifact(ctx, state, *draft, io.Discard); warning != "" {
+			recordServiceArtifactError(state, newID, "patch", errors.New(warning))
 		}
 		return nil
 	})

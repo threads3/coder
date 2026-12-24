@@ -3625,18 +3625,63 @@ button.launcher-item {
   margin: 4px 0 6px;
 }
 
-/* C32: branch lineage navigation. */
+/* Keep the fork point and the parent task reachable on narrow screens. */
 .branch-lineage {
   display: flex;
+  align-items: center;
+  max-width: 100%;
   flex-wrap: wrap;
-  gap: 6px;
-  margin: 4px 0 2px;
+  gap: 5px;
+  margin-top: 2px;
 }
-.branch-jump {
-  max-width: 320px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.branch-lineage button.ghost.small {
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-size: 12px;
+  padding: 3px 9px;
+  min-height: 25px;
+  flex: none;
   white-space: nowrap;
+  border-radius: 7px;
+}
+.branch-lineage button.ghost.small:hover { color: var(--text-strong); background: var(--bg-soft); }
+.branch-lineage button:focus-visible { outline-offset: -2px; }
+.branch-choices {
+  width: min(500px, 100% - 24px);
+  max-height: calc(100dvh - 34px);
+  overflow: auto;
+  padding: 16px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: var(--shadow-2);
+}
+.branch-choices::backdrop { background: #090b1957; backdrop-filter: blur(3px); }
+.branch-choices .branch-choice {
+  display: grid;
+  gap: 5px;
+  margin-top: 9px;
+  height: auto;
+  width: 100%;
+  padding: 12px;
+  border-radius: 10px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  justify-content: stretch;
+}
+@media (max-width: 760px) {
+  .studio-header .detail-header:has(.branch-lineage:not(.hidden)) {
+    display: flex;
+    order: 2;
+    flex: 1 0 100%;
+    padding: 0 12px 6px;
+    min-height: 0;
+  }
+  .detail-header h2 { display: none; }
+  .branch-lineage { margin: 0; }
+  .branch-lineage button.ghost.small, .branch-choices button { min-height: 44px; }
 }
 
 /* C26: inline field validation feedback. */
@@ -3721,6 +3766,19 @@ button.launcher-item {
 }
 .studio-header .detail-header { flex: 1; min-width: 0; border: 0; }
 .studio-header .detail-tabs { min-width: 0; border: 0; }
+.studio-header:has(.branch-lineage:not(.hidden)) {
+  container: branch-header / inline-size;
+  flex-wrap: wrap;
+}
+@container branch-header (max-width: 930px) {
+  .studio-header .detail-tabs { order: 3; flex: 1 0 100%; padding: 4px 10px; }
+}
+@container branch-header (max-width: 630px) {
+  .studio-header .detail-header { flex: 1 0 100%; padding-inline: 12px; }
+  .studio-header .studio-toolbar { padding-inline: 10px; width: 100%; justify-content: space-between; }
+  .studio-header #studioHost { flex: 0 1 auto; }
+}
+
 .studio-toolbar { display: flex; flex: none; align-items: center; gap: 6px; padding: 0 14px 0 0; }
 .studio-toolbar button, .cloud-link, .studio-switch button {
   display: inline-flex;

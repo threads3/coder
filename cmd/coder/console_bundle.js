@@ -20,7 +20,7 @@ function appendBundlePicker(host, detail) {
     const head = el('div', 'bundle-head');
     const close = action('ghost bundle-close', t('Close'), () => dialog.close());
     head.append(el('h2', '', t('Download as ZIP')), close);
-    const version = filePreview.picker(snapshots, t('Saved version for ZIP'), snapshots[0].boundary_entry);
+    const version = filePreview.picker(snapshots, t('Saved version for ZIP'), snapshots[0].boundary_entry, detail.branch_boundary_entry);
     version.remove(0); // No mutable workspace option.
     version.addEventListener('change', load);
     const label = el('label', 'bundle-version', t('Saved version for ZIP'));

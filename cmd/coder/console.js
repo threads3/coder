@@ -191,6 +191,7 @@ function updateConnectFocus(connected) {
   if (!connected) {
     $('decisionDialog').close();
     $('cloudDialog').close();
+    $('branchChoices')?.close();
     sideQuestion.clear();
     showNavigation(false);
     if ($('launcher').open) $('launcher').close();
@@ -417,45 +418,6 @@ function taskContextLabel(task) {
   // noise, so the row falls back to artifacts-or-nothing instead.
   if (task.empty_workspace) return '';
   return compactPathLabel(task.repository || task.workspace || taskContextValue(task));
-}
-
-// C32: branch lineage rendered in the detail header. A branch shows a
-// one-click return to its source conversation; a source conversation lists
-// every branch derived from it (discovered client-side from the task list,
-// which already carries branch_source_task_id), so two diverging
-// conversations can never be confused for one another.
-function renderBranchLineage(detail) {
-  let box = $('branchLineage');
-  if (!box) {
-    box = el('div', 'branch-lineage hidden');
-    box.id = 'branchLineage';
-    const subtitle = $('detailSubtitle');
-    if (subtitle && subtitle.parentElement) subtitle.parentElement.insertBefore(box, subtitle.nextSibling);
-    else return;
-  }
-  box.textContent = '';
-  box.classList.add('hidden');
-  if (!detail || !detail.task_id) return;
-  const fragments = [];
-  if (detail.branch_source_task_id) {
-    const source = state.tasks.find((task) => task.task_id === detail.branch_source_task_id);
-    const jump = el('button', 'ghost small branch-jump', t('Branched from {title}', { title: source ? taskLabel(source) : detail.branch_source_task_id.slice(0, 12) }));
-    jump.type = 'button';
-    jump.title = t('Return to the conversation this branch started from. The branch inherits history up to the branching point only.');
-    jump.addEventListener('click', () => selectTask(detail.branch_source_task_id));
-    fragments.push(jump);
-  }
-  const children = state.tasks.filter((task) => task.branch_source_task_id === detail.task_id);
-  for (const child of children) {
-    const jump = el('button', 'ghost small branch-jump', t('Branch: {title}', { title: taskLabel(child) }));
-    jump.type = 'button';
-    jump.title = t('Open the branched conversation. Messages sent here never appear in the branch and vice versa.');
-    jump.addEventListener('click', () => selectTask(child.task_id));
-    fragments.push(jump);
-  }
-  if (!fragments.length) return;
-  for (const fragment of fragments) box.appendChild(fragment);
-  box.classList.remove('hidden');
 }
 
 function threadLogNotFound(err) {
@@ -2420,8 +2382,7 @@ function renderTranscriptBlock(card, block, toolNames) {
 }
 
 function queuedOperatorMessages() {
-  const detail = state.selectedDetail || {};
-  return (detail.operator_messages || []).filter((message) => {
+  return taskOperatorMessages().filter((message) => {
     return message.state === 'queued' || message.state === 'admitting' || message.state === 'admitted' || message.state === 'failed' || message.state === 'cancelled';
   });
 }
@@ -2599,7 +2560,7 @@ function recallableOperatorMessage(message) {
 }
 
 function latestRecallableOperatorMessage() {
-  const rows = (state.selectedDetail && state.selectedDetail.operator_messages) || [];
+  const rows = taskOperatorMessages();
   for (let index = rows.length - 1; index >= 0; index--) {
     if (recallableOperatorMessage(rows[index])) return rows[index];
   }
@@ -2622,7 +2583,7 @@ function editingOperatorMessageRow() {
   const editing = state.editingOperatorMessage;
   const detail = state.selectedDetail || {};
   if (!editing || editing.taskID !== detail.task_id) return null;
-  return ((detail.operator_messages || []).find((message) => message.id === editing.id)) || null;
+  return taskOperatorMessages(detail).find(message => message.id === editing.id) || null;
 }
 
 function beginOperatorMessageEdit(message) {
@@ -2849,7 +2810,7 @@ function appendQueuedOperatorMessages(box, inputKeys) {
                   ? t('Queued as a steer — will reach the agent at the next pause in the current step, or become the next input if the step has already finished.')
                   : t('Queued — will be sent as the next turn after the current reply finishes.')))))));
     if (message.state === 'queued' && !failed && !cancelled && !threadTerminal) {
-      const queuedRows = (((state.selectedDetail || {}).operator_messages) || []).filter((row) => row.state === 'queued');
+      const queuedRows = taskOperatorMessages().filter(row => row.state === 'queued');
       const queuePosition = queuedRows.findIndex((row) => row.id === message.id);
       if (queuePosition >= 0 && queuedRows.length > 1) {
         status = t('Position {position} of {total} in queue. ', { position: queuePosition + 1, total: queuedRows.length }) + status;
@@ -3411,6 +3372,9 @@ function renderTranscript(record) {
   if (record.truncated) {
     box.appendChild(el('div', 'muted small', t('Showing the bounded recent tail of the durable thread; use CLI/API entries for earlier history.')));
   }
+  if (state.selectedDetail?.inherited_prompts_unavailable) {
+    box.appendChild(el('div', 'muted small', t('Some original messages could not be matched. Copied history may include system instructions.')));
+  }
   const active = activeTranscriptBranch(record.items || []);
   reconcileBranchIdempotencyKeys(active.branch).catch(() => {});
   if (active.missingAncestor) {
@@ -3914,6 +3878,18 @@ function renderChatDeliveryNudge(detail) {
   const publication = publicationEntry.data || {};
   const published = !!(publication.published_url || detail.published_url);
   const canDeliver = !detail.remote && !detail.in_place && !!detail.issue_url;
+  const thread = state.statuses.get(detail.task_id) || {};
+  const runs = state.runs.get(detail.task_id) || {};
+  if (!published && detail.branch_source_task_id && detail.branch_boundary_entry && !detail.latest_run_id &&
+      !runs.error && runs.items?.length === 0 && !taskOperatorMessages(detail).length &&
+      thread.status === 'ready' && !thread.pending?.length && patchAvailable && !artifacts.patch.empty) {
+    nudge.classList.remove('hidden');
+    button.dataset.targetTab = 'artifacts';
+    $('chatDeliveryTitle').textContent = t('Branch starting files');
+    $('chatDeliveryCopy').textContent = t('Copied from the selected turn. Send a message to continue in this branch.');
+    button.textContent = t('Open results');
+    return;
+  }
   if (canDeliver && (published || (patchAvailable && (!artifacts.patch.empty || artifacts.patch.excluded_files > 0)))) {
     nudge.classList.remove('hidden');
     button.dataset.targetTab = 'delivery';
@@ -3940,10 +3916,8 @@ function renderChatDeliveryNudge(detail) {
     // While the thread is still running or waiting on an approval the nudge
     // must not use completion language — the operator could otherwise walk
     // away with an intermediate version believing it final.
-    const thread = state.statuses.get(detail.task_id) || {};
     const pendingCount = (thread.pending || []).length;
     const waitingApproval = pendingCount > 0;
-    const runs = state.runs.get(detail.task_id) || {};
     const latest = latestTaskRun(detail, runs.items);
     const busy = ['queued', 'admitting', 'admitted', 'running', 'cancelling'];
     const inFlight = busy.includes(thread.status) || runs.items?.some((run) => busy.includes(run.status));
@@ -4448,6 +4422,7 @@ function renderDetail() {
   updateMobileComposerInset();
   renderDetailTabs(detail);
   sideQuestion.sync(detail);
+  renderBranchLineage(detail);
   studio.sync(detail);
   renderAssignmentControls(detail);
   renderPublication(detail);
@@ -4457,11 +4432,14 @@ function renderDetail() {
     return;
   }
   const thread = state.statuses.get(detail.task_id) || {};
-  $('detailTitle').textContent = taskLabel(detail);
-  $('detailTitle').title = detail.opening_title || taskLabel(detail);
-  if (document.body.dataset.view === 'tasks') $('viewTitle').textContent = taskLabel(detail);
+  // A fork's workspace keeps the inherited title. After its first message
+  // the Sessions list uses its own opening prompt. Match that visible label.
+  const heading = detail.branch_source_task_id && state.tasks.find(row => row.task_id === detail.task_id && row.opening_title) || detail;
+  const title = taskLabel(heading);
+  $('detailTitle').textContent = title;
+  $('detailTitle').title = heading.opening_title || title;
+  if (document.body.dataset.view === 'tasks') $('viewTitle').textContent = title;
   $('detailSubtitle').textContent = t((thread.status || 'loading')) + t(' · conversation-first workspace');
-  renderBranchLineage(detail);
   const dl = $('detailMeta');
   dl.textContent = '';
   metaRow(dl, 'task', detail.task_id);
@@ -5454,7 +5432,7 @@ function renderRuns(runsState) {
 function cancelRun(threadID, runID) {
   if (!threadID || !runID) return;
   const detail = state.selectedDetail || {};
-  const recallable = ((detail.operator_messages) || []).filter((message) => recallableOperatorMessage(message));
+  const recallable = taskOperatorMessages(detail).filter(recallableOperatorMessage);
   showStopRunDialog(threadID, runID, recallable);
 }
 
@@ -6011,7 +5989,7 @@ function appendDeliveredFilesSection(view, files) {
       };
       const snapshots = filePreview.versions(detail);
       if (snapshots.length) {
-        const versions = filePreview.picker(snapshots, t('Version of {file}', { file: file.path }));
+        const versions = filePreview.picker(snapshots, t('Version of {file}', { file: file.path }), '', detail.branch_boundary_entry);
         versions.addEventListener('change', () => {
           turn = versions.value;
           row.dataset.turn = turn;
@@ -7865,6 +7843,7 @@ async function applyRoute() {
 function setView(view, updateHash = true) {
   if (view !== 'tasks') {
     $('decisionDialog').close();
+    $('branchChoices')?.close();
     sideQuestion.clear();
   }
   showNavigation(false);
