@@ -7,6 +7,19 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Read full text": "查看全文",
+    "Full text": "消息全文",
+    "Find in this message": "在本条消息中搜索",
+    "Previous match": "上一个匹配项",
+    "Next match": "下一个匹配项",
+    "Copy full text": "复制全文",
+    "Download text": "下载原文",
+    "Quote selection": "引用所选文字",
+    "Quote this line": "引用这一行",
+    "{lines} lines · {size} bytes": "共 {lines} 行 · {size} 字节",
+    "No matches in this message.": "这条消息中没有匹配的内容。",
+    "Match {current} of {total} · line {line}": "第 {current} / {total} 处 · 第 {line} 行",
+    "… Only the beginning is shown.": "… 内容较长，仅展示开头。",
     "Current message": "本条消息",
     "Show more matches": "查看更多结果",
     "Task brief": "任务要求",

@@ -539,6 +539,38 @@ async function testTaskBrief(cdp, requests) {
       state.statuses.get(state.selected)?.status === 'ready'`);
   }, 'brief input ' + turns, 35000);
   await completed(1);
+  await waitFor(async () => cdp.evaluate(`document.querySelectorAll('#transcriptList .reader-open').length === 2`), 'user and assistant long messages');
+  const excerpt = await cdp.evaluate(`(() => {
+    const short = document.querySelector('#transcriptList .user .message-excerpt');
+    const range = document.createRange();
+    range.selectNodeContents(short);
+    window.getSelection().removeAllRanges();
+    window.getSelection().addRange(range);
+    updateQuoteSelectionButton();
+    if (!document.querySelector('#quoteSelectionButton').classList.contains('hidden')) throw new Error('quoted over an excerpt gap');
+    window.getSelection().removeAllRanges();
+    short.querySelector('.reader-open').click();
+    return short.textContent;
+  })()`);
+  assert.ok(excerpt.includes('PIN_TEST') && excerpt.includes(latest) && excerpt.length < 600);
+  const found = await cdp.evaluate(`(() => {
+    const search = document.querySelector('.reader-find');
+    search.value = 'THIRD DAY';
+    search.dispatchEvent(new Event('input'));
+    search.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', shiftKey: true, bubbles: true}));
+    return [document.querySelector('.reader-info').textContent, document.querySelector('.reader-body mark').textContent,
+      document.querySelector('.reader-body').textContent === state.selectedDetail.operator_messages.find(row => row.operator_prompt.includes('PIN_TEST')).operator_prompt];
+  })()`);
+  assert.deepEqual(found, ['Match 2 of 2 · line 503', 'third day', true]);
+  await runAccessibilityScan(cdp, 'full message with search result');
+  await cdp.evaluate(`document.querySelector('.reader-quote').click()`);
+  assert.equal(await cdp.evaluate(`document.querySelector('#revisionPrompt').value.trim()`), '> ' + latest);
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 1, mobile: true });
+  await cdp.evaluate(`document.querySelector('#transcriptList .assistant .reader-open').click()`);
+  assert.equal(await cdp.evaluate(`document.querySelector('.reader-body').textContent.includes('<img') && !document.querySelector('.reader-body img')`), true);
+  await runAccessibilityScan(cdp, 'full reply on phone');
+  await cdp.evaluate(`document.querySelector('.reader-close').click()`);
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
   await cdp.evaluate(`document.querySelector('#briefOpen').click()`);
   const original = await cdp.evaluate(`(() => {
     const history = document.querySelector('.brief-history');
@@ -763,7 +795,10 @@ async function startModelFixture() {
       const userText = userInputs.join('\n');
       if (userText.includes('PIN_TEST')) {
         briefRequests.push(userInputs.at(-1));
-        writeChatCompletion(response, { role: 'assistant', content: 'Brief fixture reply.' }, 'stop');
+        const content = briefRequests.length === 1
+          ? '<img src="https://example.invalid">\n' + 'Brief fixture reply.\n'.repeat(330) + 'End of the reply.'
+          : 'Brief fixture reply.';
+        writeChatCompletion(response, { role: 'assistant', content }, 'stop');
       } else if (userText.includes('SOURCE_REVIEW')) {
         writeChatCompletion(response, { role: 'assistant', content: 'Review the three sources.' }, 'stop');
       } else if (userText.includes('GUIDANCE_REPORT')) {
