@@ -3709,3 +3709,133 @@ button.launcher-item {
   .recovery-panel { flex-wrap: wrap; }
   .recovery-panel .chat-delivery-copy { min-width: min(180px,100%); }
 }
+
+/* The studio is a companion to chat. Other detail tabs retain the full width. */
+.studio-header {
+  grid-column: 1 / -1;
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+}
+.studio-header .detail-header { flex: 1; min-width: 0; border: 0; }
+.studio-header .detail-tabs { min-width: 0; border: 0; }
+.studio-toolbar { display: flex; flex: none; align-items: center; gap: 6px; padding: 0 14px 0 0; }
+.studio-toolbar button, .cloud-link, .studio-switch button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+.studio-toolbar svg, .cloud-link svg, .studio-switch svg {
+  width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
+  stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
+}
+#studioHost { padding-inline: 8px; color: var(--muted); font-size: 12px; }
+#studioLocation, #studioPath { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#studioLocation { max-width: 16ch; }
+#studioToggle[aria-expanded=true] { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+#studioToggle[hidden], #studioPane[hidden], #cloudDialog [hidden] { display: none; }
+.studio-open.studio-wide { grid-template-columns: minmax(0, 42fr) minmax(0, 58fr); }
+.studio-open.studio-wide #detailPanelChat { grid-column: 1; }
+.studio-open.studio-wide .composer-footer { flex-wrap: wrap; row-gap: 6px; }
+.studio-open.studio-wide #revisionHint:not(:empty) { order: 10; flex: 1 0 100%; }
+.studio-open.studio-wide #revisionSubmit { margin-left: auto; }
+.studio-open.studio-wide .permission-control { max-width: calc(50% - 44px); }
+.studio-open.studio-wide .permission-label { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden; }
+.studio-open.studio-wide .permission-value { max-width: 100%; }
+.studio-open.studio-wide .docked-decisions { max-width: 100%; }
+.studio-open.studio-wide .chat-composer { border-radius: 15px; }
+.studio-open:not(.studio-wide) #detailPanelChat { display: none; }
+.studio-open.studio-wide #studioPane { grid-column: 2; border-left: 1px solid var(--border); }
+#studioPane {
+  container: results / inline-size;
+  grid-column: 1 / -1;
+  grid-row: 2;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  background: var(--bg-soft);
+  min-width: 0;
+  min-height: 0;
+}
+.studio-switch, .studio-line, .studio-footer, .cloud-title {
+  display: flex; align-items: center; justify-content: space-between; gap: 9px;
+}
+.studio-switch, .studio-footer { padding: 0 16px; background: var(--bg); }
+.studio-switch { border-bottom: 1px solid var(--border); gap: 2px; justify-content: start; }
+.studio-switch button {
+  min-width: 0; height: 48px; padding: 0 12px; border: 0;
+  border-bottom: 2px solid transparent; border-radius: 0; background: transparent;
+  color: var(--muted); font-size: 13px; font-weight: 520; box-shadow: none;
+}
+.studio-switch button:hover { background: var(--bg-soft); }
+.studio-switch [aria-pressed=true] { color: var(--accent); border-color: var(--accent); font-weight: 660; }
+#studioBody { min-width: 0; min-height: 0; overflow: auto; padding: clamp(12px, 3.5cqw, 26px); overflow-wrap: anywhere; }
+.studio-footer { border-top: 1px solid var(--border); font: 12px var(--mono); color: var(--muted); }
+.studio-footer button { flex: none; }
+.studio-line { margin-bottom: 14px; font-size: 13px; min-width: 0; flex-wrap: wrap; }
+.studio-switch, .studio-footer { min-width: 0; }
+.studio-line select { min-width: 0; flex: 1 1 100px; font: 13px var(--mono); text-overflow: ellipsis; }
+.studio-line button { flex: none; }
+.studio-hint { margin: 14px 0; color: var(--muted); font-size: 13px; line-height: 1.65; }
+#studioBody .studio-preview { margin: 0; padding: 0; max-height: none; overflow: visible; }
+.studio-preview :is(.file-preview-table, .file-preview-text) { background: var(--panel); }
+#studioBody .patch-workspace { grid-template-columns: minmax(0, 1fr); }
+#studioBody .patch-file-list { max-height: 170px; position: static; }
+#studioBody .diff-body { overflow-x: auto; }
+#studioBody .delivered-files { margin-top: 0; }
+.studio-command {
+  margin: 0 0 13px; padding: 14px; background: var(--panel);
+  border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-1);
+}
+.studio-command .studio-line { margin: 0 0 8px; }
+.studio-command pre, #cloudCommand {
+  font: 12px/1.65 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 0;
+}
+.studio-input { color: var(--text-strong); font-weight: 600; }
+.studio-command pre + pre { border-top: 1px solid var(--border); padding-top: 10px; margin-top: 10px; }
+.studio-outcome { color: var(--muted); font-size: 12px; }
+.studio-outcome.done { color: var(--success); }
+.studio-outcome:is(.error, .warning, .pending) { color: var(--warning); }
+#cloudIndicator { background: var(--success); margin-left: auto; height: 7px; width: 7px; border-radius: 50%; }
+#cloudDialog {
+  width: min(466px, calc(100% - 24px)); max-height: calc(100dvh - 36px);
+  padding: 22px; border-radius: 18px; background: var(--panel); color: var(--text);
+  border: 1px solid var(--border); box-shadow: var(--shadow-3);
+}
+#cloudDialog::backdrop { background: #0b0e245c; backdrop-filter: blur(3px); }
+#cloudHeading { font-size: 18px; }
+#cloudClose { font-size: 22px; width: 36px; }
+#cloudDialog p, #cloudStatus { color: var(--muted); font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+#cloudStatus:not(:empty) { margin-top: 14px; padding: 10px 14px; background: var(--bg-soft); border-radius: 10px; }
+#cloudStatus.cloud-error { color: var(--warning); }
+.cloud-fields { display: grid; grid-template-columns: minmax(0, 1fr) 98px; gap: 14px; }
+.cloud-fields label { min-width: 0; font-size: 13px; color: var(--text-strong); }
+.cloud-fields input { height: 40px; width: 100%; min-width: 0; padding: 10px; background: var(--bg); font-size: 14px; }
+#cloudForm, #cloudGuide { display: grid; gap: 14px; margin: 18px 0 0; }
+#cloudSubmit { min-height: 40px; }
+#cloudActions { margin-top: 16px; }
+#cloudCommand { user-select: all; background: var(--bg-soft); padding: 12px; border-radius: 9px; }
+#cloudForwarded { color: var(--accent); font-size: 13px; text-decoration: underline; }
+@container results (max-width: 485px) {
+  .studio-switch { padding-inline: 6px; justify-content: space-around; }
+  .studio-switch button { padding: 0 6px; gap: 4px; font-size: 12px; }
+  .studio-switch svg { display: none; }
+}
+@media (max-width: 1120px) {
+  .studio-header { flex-wrap: wrap; }
+  .studio-header .detail-tabs { order: 3; flex: 1 0 100%; padding: 4px 10px; }
+}
+@media (max-width: 760px) {
+  .studio-toolbar { padding: 4px 10px; width: 100%; justify-content: space-between; }
+  .studio-header .detail-tabs { justify-content: flex-start; }
+  #studioPane { min-height: 60dvh; grid-template-rows: auto 1fr auto; }
+  #studioBody { overflow: visible; }
+  .studio-switch { position: sticky; top: 54px; z-index: 3; }
+  .studio-toolbar button, #cloudDialog button, #studioPane button, .empty-actions button.cloud-link { min-height: 44px; }
+  .cloud-fields { grid-template-columns: minmax(0, 1fr) 84px; gap: 10px; }
+  .cloud-fields input { font-size: 16px; }
+  #cloudDialog { padding: 15px; }
+}

@@ -9,6 +9,17 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('coderDesktop', Object.freeze({
   enabled: true,
   platform: process.platform,
+  cloud: ['darwin', 'linux'].includes(process.platform) ? Object.freeze({
+    connect: target => ipcRenderer.invoke('cloud:action', 'connect', target),
+    disconnect: () => ipcRenderer.invoke('cloud:action', 'disconnect'),
+    focus: () => ipcRenderer.invoke('cloud:action', 'focus'),
+    status: () => ipcRenderer.invoke('cloud:action', 'status'),
+    onChange(callback) {
+      const listener = (_event, status) => callback(status);
+      ipcRenderer.on('cloud:change', listener);
+      return () => ipcRenderer.removeListener('cloud:change', listener);
+    },
+  }) : null,
   // Main-process navigation failures need product UI feedback without giving
   // the renderer a generic IPC or shell capability. This narrow event listener
   // carries only the already-visible URL and the opener's error string.

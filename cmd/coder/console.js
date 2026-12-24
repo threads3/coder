@@ -144,6 +144,7 @@ function updateConnectionStatus() {
   const connected = !!state.token;
   footer.classList.toggle('connected', connected);
   label.textContent = state.desktop ? t('Desktop secure session') : (connected ? t('Connected') : t('Not connected'));
+  if (connected && forwardedConsole) label.textContent = t('Cloud console over SSH');
   $('tokenCard').classList.toggle('hidden', connected);
   $('clearTokenButton').classList.toggle('hidden', !connected || state.desktop);
   updateConnectFocus(connected);
@@ -159,12 +160,22 @@ function updateConnectionStatus() {
 // becomes a confirmation instead, and the copy explains why a new tab still
 // asks for the token (per-tab session storage is a deliberate security
 // choice, not a malfunction).
+// A display hint only. This never enables the desktop bridge or grants access.
+const forwardedConsole = !state.desktop && new URLSearchParams(location.search).get('via') === 'ssh';
+
 function updateConnectServiceState() {
   const title = $('connectStepStartTitle');
   const copy = $('connectStepStartCopy');
   const command = $('connectStepStartCommand');
   if (!title || !copy || !command) return;
   if (location.protocol === 'http:' || location.protocol === 'https:') {
+    if (forwardedConsole) {
+      title.textContent = t('Cloud console over SSH');
+      copy.textContent = t('Use the cloud service token, never your local token.');
+      $('connectTokenCommand').parentElement.previousElementSibling.textContent = t('Run this on the cloud host in a separate SSH session.');
+      command.classList.add('hidden');
+      return;
+    }
     title.textContent = t('The local service is already running');
     copy.textContent = t('Service connected. Paste your token below to continue.');
     command.classList.add('hidden');
@@ -177,6 +188,7 @@ function updateConnectFocus(connected) {
   const main = card.closest('main') || document.body;
   if (!connected) {
     $('decisionDialog').close();
+    $('cloudDialog').close();
     showNavigation(false);
     if ($('launcher').open) $('launcher').close();
   }
@@ -2285,23 +2297,14 @@ function executedToolInput(block, result) {
   return result && !result.source && result.input && typeof result.input === 'object' ? result.input : block.input;
 }
 
-function appendToolUseBlock(card, block) {
+function toolStepStatus(block, { status, exitMatch }) {
   const name = block.tool_name || '';
-  const result = transcriptToolPairs.resultByUse.get(block);
-  const resultText = result ? transcriptBlockText(result) : '';
-  const outcome = toolOutcomeState(result);
-  const status = outcome.status;
-  const isError = status === 'error';
-  const exitMatch = outcome.exitMatch || null;
-  const nonZeroExit = status === 'warning';
   // A paused thread with an unanswered step is waiting on the operator, not
   // on the tool. Say so instead of showing a spinner that implies progress.
   const detail = state.selectedDetail || {};
   const pending = state.statuses.get(detail.task_id)?.pending || [];
   const awaiting = status === 'pending' && pending.some((item) => item.prompt?.call_id
     ? item.prompt.call_id === block.tool_call_id : item.prompt?.tool === name);
-  const details = el('details', 'transcript-tool transcript-step transcript-collapsible ' + status + (awaiting ? ' awaiting' : '') + (isError ? ' error' : ''));
-  const summary = el('summary', 'transcript-tool-title');
   const statusLabels = {
     done: t('succeeded'),
     error: t('failed'),
@@ -2311,6 +2314,21 @@ function appendToolUseBlock(card, block) {
     denied: t('denied by policy · not run'),
   };
   const statusLabel = status === 'pending' ? (awaiting ? t('waiting for your approval') : t('waiting for result')) : statusLabels[status];
+  return { awaiting, statusLabel };
+}
+
+function appendToolUseBlock(card, block) {
+  const name = block.tool_name || '';
+  const result = transcriptToolPairs.resultByUse.get(block);
+  const resultText = result ? transcriptBlockText(result) : '';
+  const outcome = toolOutcomeState(result);
+  const status = outcome.status;
+  const isError = status === 'error';
+  const exitMatch = outcome.exitMatch || null;
+  const nonZeroExit = status === 'warning';
+  const { awaiting, statusLabel } = toolStepStatus(block, outcome);
+  const details = el('details', 'transcript-tool transcript-step transcript-collapsible ' + status + (awaiting ? ' awaiting' : '') + (isError ? ' error' : ''));
+  const summary = el('summary', 'transcript-tool-title');
   const indicator = el('span', 'transcript-step-status ' + (awaiting ? 'awaiting' : status));
   indicator.setAttribute('role', 'img');
   indicator.setAttribute('aria-label', statusLabel);
@@ -3351,6 +3369,7 @@ function renderTranscript(record) {
   const wasNearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   box.textContent = '';
   if (!record || !record.loaded) {
+    studio.transcript([], null, record);
     box.appendChild(el('div', 'empty', record && record.error ? t('Transcript unavailable: {error}', { error: record.error }) : t('Loading transcript…')));
     // Queue-first intake can legitimately have durable operator chat before the
     // first worker run creates the thread log. Those rows must not be hidden
@@ -3385,6 +3404,7 @@ function renderTranscript(record) {
     }
   }
   transcriptToolPairs = pairTranscriptTools(active.branch);
+  studio.transcript(active.branch, transcriptToolPairs, record);
   state.currentActivity = deriveCurrentActivity(active.branch, transcriptToolPairs);
   const operatorPromptByEntry = keyedOperatorPrompts(active.branch);
   // Input receipts are thread facts, not branch presentation state: a fork or
@@ -4396,6 +4416,7 @@ function renderDetail() {
   // so measure at this layout boundary as well as on input/tab changes.
   updateMobileComposerInset();
   renderDetailTabs(detail);
+  studio.sync(detail);
   renderAssignmentControls(detail);
   renderPublication(detail);
   if (!detail) {
@@ -6066,11 +6087,11 @@ function appendDeliveredFilesSection(view, files) {
   view.appendChild(section);
 }
 
-function renderPatchArtifact(view, text) {
+function renderPatchArtifact(view, text, studioView = false) {
   const files = mergePatchDuplicateSections(parsePatchArtifactFiles(text));
   if (files.length === 0) return false;
 
-  appendDeliveredFilesSection(view, files);
+  if (!studioView) appendDeliveredFilesSection(view, files);
 
   const totals = files.reduce((acc, file) => {
     acc.additions += file.additions;
@@ -6088,7 +6109,7 @@ function renderPatchArtifact(view, text) {
 
   const panes = el('div', 'patch-file-panes');
   files.forEach((file, index) => {
-    const targetID = 'patch-file-' + index;
+    const targetID = (studioView ? 'studio-file-' : 'patch-file-') + index;
     const navButton = el('button', 'patch-file-nav');
     navButton.type = 'button';
     const navPath = el('span', 'patch-file-nav-path', file.path);
@@ -6166,7 +6187,7 @@ function renderPatchArtifact(view, text) {
   const task = state.selectedDetail;
   const documentsOnly = task && !task.issue_url && !task.remote && !task.in_place
     && files.every((file) => file.status === 'added' && !file.binary && /\.(csv|tsv|md|txt)$/i.test(file.path));
-  if (documentsOnly) {
+  if (documentsOnly && !studioView) {
     const changes = el('details', 'document-changes');
     changes.append(el('summary', '', t('View line-by-line changes')), workspace);
     view.appendChild(changes);
@@ -7931,6 +7952,7 @@ function setDetailTab(tab) {
     panel.classList.toggle('hidden', !active);
     panel.hidden = !active;
   });
+  studio.sync(state.selectedDetail);
   updateMobileComposerInset();
   syncRoute();
 }
@@ -8319,6 +8341,7 @@ function install() {
   // The static markup starts unverified so a browser too old to parse this
   // file still shows the compatibility warning with mutation surfaces hidden.
   // Only a successful capability gate may remove that fail-closed state.
+  studio.install();
   $('browserSupportNotice').classList.add('hidden');
   document.body.classList.remove('browser-unverified');
   applyTheme(localStorage.getItem('coder-console-theme') || document.documentElement.dataset.theme || 'dark');
@@ -8771,4 +8794,5 @@ function install() {
   }, 3000);
 }
 
+const studio = createStudio();
 install();

@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="./console.css">
   <script src="./console_markdown.js" defer></script>
   <script src="./console_i18n.js" defer></script>
+  <script src="./console_studio.js" defer></script>
   <script src="./console.js" defer></script>
 </head>
 <body class="browser-unverified" data-view="tasks">
@@ -24,6 +25,7 @@
         <a href="#tasks" class="nav-link" id="navCompose" aria-label="New task" title="New task"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg><span>New task</span></a>
         <button type="button" id="openSearch" class="nav-link" aria-label="Quick search" aria-keyshortcuts="Control+k Meta+k" title="Quick search" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 20.5 16 16M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0"/></svg><span>Quick search</span> <kbd id="searchKey" aria-hidden="true"></kbd></button>
         <button type="button" id="openTemplates" class="nav-link" aria-label="Task templates" title="Task templates" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 3.5H10V10H3.5zM14 3.5h6.5V10H14zM3.5 14H10v6.5H3.5zM14 14h6.5v6.5H14z"/></svg><span>Task templates</span></button>
+        <button type="button" class="nav-link" data-cloud-open aria-label="Cloud hosts" title="Cloud hosts" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v6H4zM4 14h16v6H4zM7 7h1m-1 10h1"/></svg><span>Cloud hosts</span><i id="cloudIndicator" hidden></i></button>
       </nav>
       <section class="pane tasks-card" aria-labelledby="tasksTitle">
         <div class="sessions-toolbar">
@@ -59,6 +61,30 @@
     </aside>
     <div class="splitter" id="taskSplitter" role="separator" aria-orientation="vertical" aria-label="Resize task list" aria-valuemin="270" aria-valuemax="620" aria-valuenow="360" tabindex="0" title="Drag to resize; use arrow keys; double-click to reset"></div>
     <div id="navBackdrop" hidden></div>
+    <dialog id="cloudDialog" aria-labelledby="cloudHeading">
+      <div class="cloud-title"><h2 id="cloudHeading">Connect cloud host</h2><button id="cloudClose" type="button" class="ghost" aria-label="Close">×</button></div>
+      <p>Open a separate Coder console over SSH. Existing tasks stay on their original service.</p>
+      <div id="cloudStatus" role="status"></div>
+      <form id="cloudForm" autocomplete="off">
+        <div class="cloud-fields">
+          <label>Host name or IP<input name="host" required maxlength="253" autocapitalize="off" spellcheck="false" placeholder="dev.example.com"></label>
+          <label>SSH port<input name="port" type="number" required min="1" max="65535" value="22"></label>
+          <label>SSH user<input name="user" required maxlength="64" autocapitalize="off" spellcheck="false" placeholder="coder"></label>
+          <label>Coder port<input name="service" type="number" required min="1" max="65535" value="7788"></label>
+        </div>
+        <p id="cloudHelp">Start coder serve on the host first. Use a verified SSH host key and your local SSH identity. Never paste a private key here.</p>
+        <button id="cloudSubmit" type="submit">Connect with SSH</button>
+      </form>
+      <div id="cloudGuide" hidden>
+        <p>Run this in a local terminal and leave it open. After SSH connects, open the forwarded console and sign in with the remote operator token.</p>
+        <pre id="cloudCommand"></pre>
+        <div class="row"><button type="button" class="secondary" id="cloudCopy">Copy command</button><a id="cloudForwarded" target="_blank" rel="noopener noreferrer">Open forwarded console</a></div>
+      </div>
+      <div id="cloudActions" class="row" hidden>
+        <button type="button" id="cloudFocus">Open console</button>
+        <button type="button" class="secondary" id="cloudDisconnect">Disconnect SSH</button>
+      </div>
+    </dialog>
     <dialog id="launcher" aria-label="Quick search">
       <div class="launcher-bar">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 20.5 16 16M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0"/></svg><input id="launcherSearch" type="text" role="combobox" aria-expanded="true" aria-controls="launcherResults" autocomplete="off" aria-label="Quick search" placeholder="Search sessions, files and actions">
@@ -215,12 +241,14 @@
                     </button>
                   </div>
                   <div class="empty-actions">
+                    <button type="button" class="ghost cloud-link" data-cloud-open aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18H6a5 5 0 0 1-1-10 7 7 0 0 1 13 1 4.5 4.5 0 0 1 0 9h-1m-5 3V11m-4 4 4-4 4 4"/></svg>Connect cloud host</button>
                     <button id="emptyIntakeButton" type="button" class="ghost">More task options</button>
                     <button id="emptyScanButton" type="button" class="ghost">Find existing tasks</button>
                   </div>
                 </div>
               </div>
               <div id="detailContent" class="hidden detail-content">
+                <div class="studio-header">
                 <div class="pane-header detail-header">
                   <div>
                     <h2 id="detailTitle">New conversation</h2>
@@ -235,6 +263,11 @@
                   <button type="button" class="detail-tab" id="detailTabOperations" data-detail-tab="operations" role="tab" aria-selected="false" aria-controls="detailPanelOperations" tabindex="-1">Advanced</button>
                 </div>
 
+                <div class="studio-toolbar">
+                  <button id="studioHost" class="ghost" type="button" data-cloud-open aria-haspopup="dialog"><span id="studioLocation"></span></button>
+                  <button id="studioToggle" class="secondary" type="button" aria-expanded="false" aria-controls="studioPane"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM13 5v14"/></svg><span>Studio</span></button>
+                </div>
+                </div>
                 <section class="detail-panel chat-panel" id="detailPanelChat" data-detail-panel="chat" role="tabpanel" aria-labelledby="detailTabChat" tabindex="0">
                   <details class="detail-section meta-section">
                     <summary>Task context</summary>
@@ -324,6 +357,16 @@
                   </form>
                 </section>
 
+                <aside id="studioPane" aria-label="Studio" hidden>
+                  <div class="studio-switch" role="group" aria-label="Workspace tools">
+                    <button type="button" data-studio="preview"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3q-9 9 0 18 9-9 0-18"/></svg>Preview</button>
+                    <button type="button" data-studio="files"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h7l2 3h9v11H3zM3 11h18"/></svg>Files</button>
+                    <button type="button" data-studio="terminal"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM7 9l3 3-3 3m6 0h4"/></svg>Terminal</button>
+                    <button type="button" data-studio="changes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM12 5v14M6 12h3m6 0h3m-1.5-1.5v3"/></svg>Changes</button>
+                  </div>
+                  <div id="studioBody" tabindex="0" role="region" aria-label="Task workspace"></div>
+                  <div class="studio-footer"><span id="studioPath" dir="auto"></span><button type="button" class="ghost" id="studioRefresh">Refresh</button></div>
+                </aside>
                 <section class="detail-panel hidden scroll-panel" id="detailPanelRuns" data-detail-panel="runs" role="tabpanel" aria-labelledby="detailTabRuns" tabindex="0" hidden>
                   <div class="panel-copy">
                     <h3>Activity</h3>

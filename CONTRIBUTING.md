@@ -30,6 +30,7 @@ For console changes, use Node.js 22.12+ and Chrome or Chromium. Set CHROME_PATH 
 
 ```sh
 npm ci --prefix desktop --ignore-scripts
+npm test --prefix desktop
 node --test cmd/coder/console_i18n_test.js cmd/coder/console_markdown_test.js
 node cmd/coder/console_e2e.js --no-baseline
 ```

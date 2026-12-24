@@ -46,7 +46,7 @@ function templateVars(text) {
 }
 
 function consoleTKeys() {
-  const source = fs.readFileSync(__dirname + '/console.js', 'utf8');
+  const source = ['console.js', 'console_studio.js'].map(name => fs.readFileSync(__dirname + '/' + name, 'utf8')).join('\n');
   const keys = [];
   const call = /\bt\(/g;
   let match;

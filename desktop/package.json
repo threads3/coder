@@ -10,7 +10,8 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "check": "node --check main.js && node --check preload.js && node --check build-service.js && node --check dist.js && node --check smoke-dist.js && node --check smoke-packaged-launch.js",
+    "test": "node --test cloud_test.js",
+    "check": "node --check main.js && node --check cloud.js && node --check preload.js && node --check build-service.js && node --check dist.js && node --check smoke-dist.js && node --check smoke-packaged-launch.js",
     "build:service": "node build-service.js",
     "dist:dir": "node dist.js dir",
     "dist:smoke": "npm run dist:dir && node smoke-dist.js",
