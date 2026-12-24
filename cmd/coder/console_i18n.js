@@ -7,6 +7,7 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Near run limit · {resource} at {percent}% before the last call": "{resource}接近上限 · 上次调用前已用 {percent}%",
     "A section showed {width} px of {content} px. Check for hidden content or horizontal scrolling.": "某个区域的内容宽 {content} 像素，可见宽度 {width} 像素。请检查是否有内容被遮挡或需要横向滚动。",
     "Inspect": "查看",
     "Enter text": "输入文字",
