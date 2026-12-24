@@ -304,6 +304,10 @@ coder resume --task "$task_id" --output jsonl --answers '{"<approval_key>":{"typ
 | 1 | `failed`：调用或 CLI 失败；模型输出被截断时，`run.finished.reason` 为 `max_tokens` |
 | 130 | `cancelled`：已取消 |
 
+## 通用任务验收
+
+用[可复现的工作区样例](evals/workspace/README.md)测试三类任务，包括从原始流水核对离线报表、根据七份资料判断采购能否继续，以及修复退货台后在同一会话优化手机布局。样例和文件校验不需要模型密钥。运行真实任务时请另行记录模型、上限、人工干预和实际验收结果。
+
 ## 评测 v0
 
 仓库内置从 SWE-bench Lite test split 确定性抽出的 50 个真实 issue（见 [docs/eval-v0.md](docs/eval-v0.md)）。运行完整评测需要网络、模型提供商凭据、Docker，以及安装了 `swebench` 和 `docker` Python 包的环境：
