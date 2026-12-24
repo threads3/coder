@@ -292,7 +292,7 @@ async function api(path, options = {}) {
   }
   let response;
   try {
-    response = await fetch(path, { method: options.method || 'GET', headers, body });
+    response = await fetch(path, { method: options.method || 'GET', headers, body, signal: options.signal });
   } catch (err) {
     // A type error here means the loopback service itself is unreachable —
     // almost always a closed terminal or a crashed coder serve. Raw fetch
@@ -2342,7 +2342,10 @@ function appendToolUseBlock(card, block) {
   const preview = toolInputPreview(input);
   summary.appendChild(el('span', 'transcript-tool-preview', preview));
   const meta = toolStepMeta(name, input, resultText, isError);
-  if (input !== block.input) meta.push(['meta-warn', t('Edited before running')]);
+  const staleWrite = isError && (name === 'write_file' || name === 'edit_file') &&
+    resultText.includes('approval condition failed: file or proposed change no longer matches the review.');
+  if (staleWrite) meta.push(['meta-warn', t('File changed · not written')]);
+  else if (input !== block.input) meta.push(['meta-warn', t('Edited before running')]);
   if (awaiting) meta.push(['meta-warn', t('waiting for your approval')]);
   if (meta.length) {
     const metaBox = el('span', 'transcript-step-meta');
@@ -2360,6 +2363,7 @@ function appendToolUseBlock(card, block) {
     appendToolStepInput(requested, name, block.input);
     body.appendChild(requested);
   }
+  if (staleWrite) body.appendChild(el('div', 'write-warning', t('The file changed after approval. This write was skipped. Review the latest file before trying again.')));
   if (result) {
     const outputLabel = status === 'skipped' ? t('operator-supplied note (the tool did not run)')
       : status === 'rejected' ? t('rejection record (the tool did not run)')
@@ -4607,7 +4611,8 @@ function approvalScopeSummary(tool, args) {
     return t('Approving runs this shell command in the task workspace sandbox. It cannot modify files outside the workspace.');
   }
   if (tool === 'write_file' || tool === 'edit_file') {
-    return t('Approving writes to the file inside the task workspace only; your original project copy is untouched until you publish.');
+    if (state.selectedDetail?.in_place) return t('This task writes directly to your original folder.');
+    return t('This change applies in the task workspace.');
   }
   if (/fetch|web|http|search|browse/i.test(tool)) {
     return t('Approving reaches the external network. Nothing else is implied by this approval.');
@@ -4616,6 +4621,29 @@ function approvalScopeSummary(tool, args) {
     return t('Approving performs a version-control operation in the task workspace.');
   }
   return '';
+}
+
+function approvalResponseInput(inputs, previous, rememberDraft) {
+  const label = el('label', '', t('Respond message (returned as a successful tool result without running the tool)'));
+  const respondInput = el('textarea');
+  respondInput.rows = 3;
+  respondInput.placeholder = t('Operator-authored tool result text. Use only when the tool must not execute.');
+  const presetRow = el('div', 'respond-presets');
+  const finishPreset = el('button', 'ghost small', t('Ask coder to finish with current results'));
+  finishPreset.type = 'button';
+  finishPreset.title = t('Fills a reply that skips this optional step and asks coder to finish with what it already has.');
+  finishPreset.addEventListener('click', () => {
+    respondInput.value = t('This step was skipped by the operator. Give the final answer now using existing results. Preserve operator edits. Do not request further tools.');
+    rememberDraft();
+    respondInput.focus();
+  });
+  presetRow.appendChild(finishPreset);
+  inputs.appendChild(presetRow);
+  respondInput.value = previous || '';
+  respondInput.addEventListener('input', rememberDraft);
+  label.appendChild(respondInput);
+  inputs.appendChild(label);
+  return respondInput;
 }
 
 function renderApprovalNode(container, key, request, path, threadID) {
@@ -4635,7 +4663,8 @@ function renderApprovalNode(container, key, request, path, threadID) {
   if (subtitle) headCopy.appendChild(el('div', 'approval-subtitle', subtitle));
   head.appendChild(headCopy);
   node.appendChild(head);
-  if (!nestedKeys.length) {
+  const reviewed = !nestedKeys.length && writeReview.supports(request, state.selectedDetail);
+  if (!nestedKeys.length && !reviewed) {
     const targetLine = approvalTargetSummary(request.tool, request.args);
     if (targetLine) node.appendChild(el('div', 'approval-target-line', targetLine));
     const scopeLine = approvalScopeSummary(request.tool, request.args);
@@ -4663,6 +4692,8 @@ function renderApprovalNode(container, key, request, path, threadID) {
     for (const nestedKey of nestedKeys) {
       renderApprovalNode(node, nestedKey, request.nested[nestedKey], path.concat([nestedKey]), threadID);
     }
+  } else if (reviewed) {
+    writeReview.mount(node, request, path, threadID, state.selectedDetail);
   } else {
     const allowed = Array.isArray(request.allowed) ? request.allowed : [];
     // Session-grant auto-approval fires exactly once per durable approval key.
@@ -4836,25 +4867,7 @@ function renderApprovalNode(container, key, request, path, threadID) {
         }
       }
       if (allowed.includes('respond')) {
-        const label = el('label', '', t('Respond message (returned as a successful tool result without running the tool)'));
-        respondInput = el('textarea');
-        respondInput.rows = 3;
-        respondInput.placeholder = t('Operator-authored tool result text. Use only when the tool must not execute.');
-        const presetRow = el('div', 'respond-presets');
-        const finishPreset = el('button', 'ghost small', t('Ask coder to finish with current results'));
-        finishPreset.type = 'button';
-        finishPreset.title = t('Fills a reply that skips this optional step and asks coder to finish with what it already has.');
-        finishPreset.addEventListener('click', () => {
-          respondInput.value = t('This step was skipped by the operator. Give the final answer now using existing results. Preserve operator edits. Do not request further tools.');
-          rememberDraft();
-          respondInput.focus();
-        });
-        presetRow.appendChild(finishPreset);
-        inputs.appendChild(presetRow);
-        respondInput.value = draft.response;
-        respondInput.addEventListener('input', rememberDraft);
-        label.appendChild(respondInput);
-        inputs.appendChild(label);
+        respondInput = approvalResponseInput(inputs, draft.response, rememberDraft);
       }
       more.appendChild(inputs);
       const expertActions = el('div', 'row approval-actions');
@@ -4969,7 +4982,7 @@ function discardApprovalDraftDuringQueue(draftKey) {
 
 function setApprovalButtonsDisabled(disabled) {
   for (const button of document.querySelectorAll('button[data-decision]')) {
-    button.disabled = disabled;
+    button.disabled = disabled || button.dataset.reviewBlocked === 'true';
   }
   // Decision textareas are inputs to the same immutable answer. Leaving them
   // editable during admission would let the operator race themselves: the

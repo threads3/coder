@@ -77,3 +77,19 @@ test('image display requires a recognized extension and a matching signature', (
   assert.equal(visual.imageType('a.PNG', new TextEncoder().encode('<svg/>')), '');
   assert.equal(visual.imageType('a.PNG', null), '');
 });
+
+test('write review suggests a new draft only for independent line edits', () => {
+  const source = fs.readFileSync(__dirname + '/console_review.js', 'utf8');
+  const { combine } = vm.runInNewContext(source + '\nwriteReview;', Object.create(null));
+  assert.equal(combine('A\r\nB\r\n', 'A\r\n新\r\n', '提案\r\nB\r\n'), '提案\r\n新\r\n');
+  for (const [base, live, proposal] of [
+    ['A\nB', 'A\nC', 'A\nD'], // overlapping edits
+    ['A\nB', 'A\nC', 'A\nB'], // no proposal
+    ['A\nB', 'A\nB', 'C\nB'], // no new edits
+    ['A\nB', 'A\nC\nB', 'D\nB'], // insertion
+    ['A\nB', 'A', 'C\nB'], // deletion
+    ['A\nB\nC', 'B\nA\nC', 'A\nB\nD'], // reorder
+    ['A\nB\nB', 'A\nB\nC', 'D\nB\nB'], // duplicate
+    ['', 'B', 'A'], ['X'.repeat(80001), 'B', 'A'],
+  ]) assert.equal(combine(base, live, proposal), null);
+});
