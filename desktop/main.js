@@ -251,6 +251,9 @@ async function boot() {
     },
   });
   installNavigationGuard(window, serveURL);
+  if (process.platform === 'linux' || process.platform === 'darwin') {
+    require('./cloud').installCloud({ BrowserWindow, dialog, ipcMain: require('electron').ipcMain }, window, serveURL.origin);
+  }
   await window.loadURL(new URL('/coder/console/', serveURL).toString());
 }
 

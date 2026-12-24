@@ -15,6 +15,7 @@ directories:
 files:
   - main.js
   - preload.js
+  - cloud.js
   - package.json
   - icon.png
 

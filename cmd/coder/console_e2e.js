@@ -324,7 +324,7 @@ async function startModelFixture() {
             type: 'function',
             function: {
               name: 'bash',
-              arguments: JSON.stringify({ command: second ? 'printf fixture-second-output' : 'printf fixture-tool-output\ni=0; while [ "$i" -lt 500 ]; do printf x; i=$((i+1)); done' }),
+              arguments: JSON.stringify({ command: second ? 'printf fixture-second-output; printf "region,total\\nNorth,175\\nSouth,120\\n" > report.csv' : 'printf fixture-tool-output\ni=0; while [ "$i" -lt 500 ]; do printf x; i=$((i+1)); done' }),
             },
           }],
         }, 'tool_calls');
@@ -720,6 +720,27 @@ async function main() {
     log('Chinese/English language switching and user-evidence boundary validated');
 
     await runAccessibilityScan(cdp, 'empty chat-first home');
+    const cloud = await cdp.evaluate(`(() => {
+      document.querySelector('.cloud-link').click();
+      const form = document.querySelector('#cloudForm');
+      const guide = document.querySelector('#cloudGuide');
+      form.elements.host.value = '-invalid';
+      form.elements.user.value = 'coder';
+      form.requestSubmit();
+      const invalid = guide.hidden && !!document.querySelector('#cloudStatus').textContent;
+      form.elements.host.value = 'dev.example.com';
+      form.elements.host.dispatchEvent(new Event('input', { bubbles: true }));
+      form.requestSubmit();
+      return { invalid, open: !guide.hidden, command: document.querySelector('#cloudCommand').textContent,
+        origin: new URL(document.querySelector('#cloudForwarded').href).hostname };
+    })()`);
+    assert.equal(cloud.invalid, true);
+    assert.equal(cloud.open, true);
+    assert.equal(cloud.origin, '127.0.0.1');
+    assert.match(cloud.command, /StrictHostKeyChecking=yes .*127\.0\.0\.1:\d+:127\.0\.0\.1:7788 -p 22 -l coder dev\.example\.com$/);
+    await runAccessibilityScan(cdp, 'SSH connection guide');
+    fs.writeFileSync(path.join(shotDir, 'cloud.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+    await cdp.evaluate(`document.querySelector('#cloudClose').click()`);
 
     // The primary chat journey is necessary but not sufficient: the same shell
     // also exposes dense operational forms/tables. Scan every top-level view
@@ -2965,6 +2986,14 @@ async function main() {
           transcriptError: document.querySelector('#transcriptList')?.textContent.includes('transcript refresh failed') || false,
         }))()`);
         assert.equal(desktopState.bridge, true);
+        const desktopCloud = await desktopCDP.evaluate(`(async () => {
+          document.querySelector('#studioHost').click();
+          const visible = document.querySelector('#cloudDialog').open;
+          const phase = (await window.coderDesktop.cloud.status()).phase;
+          document.querySelector('#cloudClose').click();
+          return { visible, phase };
+        })()`);
+        assert.deepEqual(desktopCloud, { visible: true, phase: 'closed' });
         assert.equal(desktopState.storedToken, null, 'desktop renderer must not persist the operator token');
         assert.ok(desktopState.taskText.includes('Initial goal'), 'desktop sees the shared task title');
         assert.equal(desktopState.hasMarkdown, true, 'desktop sees the same durable queued markdown message');
@@ -3056,6 +3085,38 @@ async function main() {
     assert.ok(liveTranscript.activitySummary.includes('bash ×2'), 'real activity group summarizes repeated tool names');
     assert.ok(liveTranscript.resultText.includes('fixture-tool-output'), 'real tool result renders output');
     assert.equal(liveTranscript.assistantComplete, true, 'assistant completion renders after the real tool result');
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`state.selectedDetail.artifacts?.patch?.files > 0`);
+    }, 'worker saved a real CSV patch', 20000, 250);
+    await cdp.evaluate(`(() => {
+      setDetailTab('chat');
+      if (document.querySelector('#studioPane').hidden) document.querySelector('#studioToggle').click();
+      document.querySelector('[data-studio="preview"]').click();
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('#studioBody .file-preview-table')?.textContent.includes('North175')`), 'real CSV preview');
+    await runAccessibilityScan(cdp, 'studio preview');
+    assert.equal(await cdp.evaluate(`(() => {
+      const pane = document.querySelector('#studioPane');
+      const footer = pane.querySelector('.studio-footer button').getBoundingClientRect();
+      return pane.scrollWidth <= pane.clientWidth + 1 && footer.right <= innerWidth;
+    })()`), true, 'workspace paths cannot push file actions outside the pane');
+    fs.writeFileSync(path.join(shotDir, 'studio.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+    const studioState = await cdp.evaluate(`(() => {
+      const click = name => document.querySelector('[data-studio="' + name + '"]').click();
+      const body = document.querySelector('#studioBody');
+      const reviewed = state.reviewedPatchDigests.get(state.selected);
+      click('files');
+      const download = !!body.querySelector('.download-file');
+      click('changes');
+      const changes = body.textContent.includes('report.csv') && !!body.querySelector('.diff-add');
+      click('terminal');
+      const terminal = body.textContent.includes('fixture-second-output') && !!body.querySelector('.studio-outcome.done');
+      document.querySelector('#studioToggle').click();
+      return { download, changes, terminal, preserved: reviewed === state.reviewedPatchDigests.get(state.selected),
+        cleared: !body.children.length && document.querySelector('#studioPane').hidden };
+    })()`);
+    assert.deepEqual(studioState, { download: true, changes: true, terminal: true, preserved: true, cleared: true });
     await cdp.evaluate(`(() => {
       const group = document.querySelector('#transcriptList .transcript-activity-group');
       group.open = true;
