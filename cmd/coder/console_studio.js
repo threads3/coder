@@ -17,6 +17,8 @@ function createStudio() {
   let cached = null;
   let pending;
   let commands = [];
+  let filters = {};
+  let updateHistory;
   let transcriptNotice = '';
   let wide = false;
 
@@ -47,6 +49,8 @@ function createStudio() {
       turn = file = tab = version = transcriptNotice = '';
       cached = null;
       commands = [];
+      filters = {};
+      updateHistory = null;
       body.replaceChildren();
       $('studioPath').textContent = '';
       $('studioLocation').textContent = '';
@@ -80,27 +84,17 @@ function createStudio() {
     }
     if (!open) {
       cancelRead();
+      updateHistory = null;
       body.replaceChildren();
       return;
     }
     if (opening || force) paint(detail);
   }
 
-  function terminal() {
-    const heading = el('div', 'studio-line');
-    heading.append(el('strong', '', t('Command history')), el('span', 'muted', t('Read only')));
-    body.append(heading);
-    if (transcriptNotice) body.append(hint(transcriptNotice));
-    if (!commands.length) body.append(hint(t('Shell commands and their results will appear here. Ask Coder to run checks in chat.')));
-    for (const item of commands.slice().reverse()) {
-      const block = el('section', 'studio-command');
-      const head = el('div', 'studio-line');
-      head.append(el('span', 'studio-outcome ' + item.status, item.label),
-        copyButton(() => item.command, t('Copy command'), t('Copy command')));
-      block.append(head, el('pre', 'studio-input', '$ ' + item.command));
-      if (item.output) block.append(el('pre', '', item.output));
-      body.append(block);
-    }
+  function reviewPending() {
+    if (!wide && !pane.hidden) toggle.click();
+    if (!$('reviewPending').classList.contains('hidden')) $('expandDecision').click();
+    else setMessage(t('No pending decision is visible. Refresh to check the latest state.'), false);
   }
 
   function transcript(branch, pairs, record) {
@@ -116,10 +110,11 @@ function createStudio() {
         const result = pairs.resultByUse.get(use);
         const input = executedToolInput(use, result);
         const status = toolOutcomeState(result);
-        const { statusLabel } = toolStepStatus(use, status);
+        const { awaiting, statusLabel } = toolStepStatus(use, status);
         rows.push({
           command: typeof input?.command === 'string' ? input.command : toolInputPreview(input) || use.tool_name,
-          status: status.status, label: statusLabel, output: result ? transcriptBlockText(result) : '',
+          status: status.status, awaiting, label: statusLabel, exit: status.exitMatch?.[1],
+          output: result ? transcriptBlockText(result) : '',
         });
       }
     }
@@ -132,9 +127,13 @@ function createStudio() {
   }
 
   function revealDraft(text) {
+    if (state.editingOperatorMessage || state.queueingRevision) {
+      setMessage(t('Finish editing or sending your current message before adding a reference.'));
+      return;
+    }
     if (!wide && !pane.hidden) toggle.click();
     const prompt = $('revisionPrompt');
-    if (!state.editingOperatorMessage && !state.queueingRevision && !prompt.value.includes(text)) {
+    if (!prompt.value.includes(text)) {
       prompt.value = (prompt.value ? prompt.value + '\n' : '') + text + ' ';
       prompt.dispatchEvent(new Event('input', { bubbles: true }));
     }
@@ -300,13 +299,20 @@ function createStudio() {
 
   async function paint(detail) {
     cancelRead();
-    body.replaceChildren();
-    body.scrollTop = 0;
     const patch = detail.artifacts?.patch;
     const changed = patch?.available && !patch.empty;
     const selected = tab || (changed ? (detail.remote ? 'changes' : 'preview') : 'terminal');
     for (const button of switches) button.setAttribute('aria-pressed', String(selected === button.dataset.studio));
-    if (selected === 'terminal') return terminal();
+    // Reuse the controls when an execution update arrives. A new result
+    // should not take focus away from someone typing into the search box.
+    if (selected === 'terminal' && updateHistory) return updateHistory(commands, transcriptNotice);
+    updateHistory = null;
+    body.replaceChildren();
+    body.scrollTop = 0;
+    if (selected === 'terminal') {
+      updateHistory = commandHistory.mount(body, filters, revealDraft, reviewPending);
+      return updateHistory(commands, transcriptNotice);
+    }
     if (!changed) {
       body.append(hint(t('No changes to show yet. Saved task files will appear here.')));
       return;
