@@ -194,6 +194,7 @@ function updateConnectFocus(connected) {
     $('cloudDialog').close();
     $('branchChoices')?.close();
     sideQuestion.clear();
+    sourceReview.clear();
     showNavigation(false);
     if ($('launcher').open) $('launcher').close();
   }
@@ -1173,6 +1174,7 @@ async function selectTask(id) {
   hideQuoteSelectionButton();
   if (selectionChanged) {
     sideQuestion.clear();
+    sourceReview.clear();
     $('decisionDialog').close();
     abortTranscriptStream();
     if (phoneLayout.matches) window.scrollTo(0, 0);
@@ -2950,6 +2952,7 @@ function appendInputMessage(bubble, text) {
   const files = el('div', 'transcript-input-files');
   files.append(el('span', 'muted', t('Attached at start')));
   for (const name of inputs) files.append(el('span', '', name));
+  sourceReview.append(files, state.selectedDetail);
   bubble.append(files);
 }
 
@@ -4496,6 +4499,7 @@ function renderDetail() {
   updateMobileComposerInset();
   renderDetailTabs(detail);
   sideQuestion.sync(detail);
+  sourceReview.sync(detail);
   renderBranchLineage(detail);
   studio.sync(detail);
   renderAssignmentControls(detail);
@@ -6038,6 +6042,7 @@ function appendDeliveredFilesSection(view, files) {
   if (deliverable.filter(file => !detail.input_files?.includes(file.path)).length > 1) {
     appendBundlePicker(head, detail);
   }
+  sourceReview.append(head, detail);
   section.appendChild(head);
   if (detail.remote) {
     section.appendChild(el('div', 'muted small', t('This task ran on a remote execution domain; workspace files are not available from this service.')));
@@ -7375,6 +7380,7 @@ async function submitRevision(event, retry = null) {
 
 function resetOperationalReadModels() {
   sideQuestion.clear();
+  sourceReview.clear();
   revisionReceipts.clear();
   drafts.clear();
   try { sessionStorage.removeItem(draftsKey); } catch (_) {}
@@ -7946,6 +7952,7 @@ function setView(view, updateHash = true) {
     $('decisionDialog').close();
     $('branchChoices')?.close();
     sideQuestion.clear();
+    sourceReview.clear();
   }
   showNavigation(false);
   const normalized = VIEW_TITLES[view] ? view : 'tasks';

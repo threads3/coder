@@ -522,6 +522,69 @@ async function testUncertainAction(cdp) {
   log('unfinished tools, stale decisions and exact recovery verdicts validated');
 }
 
+async function testSourceSearch(cdp) {
+  await cdp.evaluate(`(async () => {
+    document.querySelector('#newConversationButton').click();
+    const prompt = document.querySelector('#quickPrompt');
+    prompt.value = 'Compare response time SOURCE_REVIEW';
+    prompt.dispatchEvent(new Event('input'));
+    document.querySelector('#quickSource').value = '';
+    await addQuickAttachments([
+      new File(['private header\\nresponse time = 8 min\\nprivate footer'], 'alpha.txt'),
+      new File(['response time last year\\nresponse time = 5 min'], 'beta.txt'),
+      new File(['<img src="https://example.invalid"> response time = undisclosed'], 'gamma.txt'),
+    ]);
+    document.querySelector('#quickIntakeForm').requestSubmit();
+  })()`);
+  await waitFor(async () => {
+    await cdp.evaluate('refreshDetail(false)');
+    return cdp.evaluate(`state.selectedDetail?.input_files?.length === 3 &&
+      !!state.selectedDetail.branch_snapshots?.length && !!document.querySelector('.transcript-input-files .sources-open')`);
+  }, 'three readable attachments and a saved turn', 35000);
+  const run = await cdp.evaluate(`(() => {
+    document.querySelector('#revisionPrompt').value = 'Unsaved question';
+    document.querySelector('.transcript-input-files .sources-open').click();
+    const field = document.querySelector('.sources-keyword');
+    field.value = 'response time';
+    field.dispatchEvent(new Event('input'));
+    document.querySelector('.sources-search').requestSubmit();
+    return state.selectedDetail.latest_run_id;
+  })()`);
+  await waitFor(async () => cdp.evaluate(`document.querySelectorAll('.source-pick:enabled').length === 3`), 'matching lines in each file');
+  const selection = await cdp.evaluate(`(() => {
+    const find = name => document.querySelector('.source-row[aria-label="' + name + '"]');
+    find('alpha.txt').querySelector('.source-pick').click();
+    find('beta.txt').querySelector('.source-next').click();
+    find('beta.txt').querySelector('.source-pick').click();
+    return [
+      document.querySelector('.sources-count').textContent,
+      document.querySelector('.sources-status').textContent,
+      !!document.querySelector('.source-row img'),
+      !!document.querySelector('.sources-version select').value,
+      find('gamma.txt').querySelector('.source-follow').textContent,
+    ];
+  })()`);
+  assert.deepEqual(selection, ['2 of 3 sources selected', 'Matched in 3 of 3 files', false, true, 'Follow up on this file']);
+  await runAccessibilityScan(cdp, 'search attachments and select evidence');
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: true });
+  await runAccessibilityScan(cdp, 'phone source search');
+  const draft = await cdp.evaluate(`(() => {
+    const dialog = document.querySelector('.sources-dialog');
+    const overflow = dialog.scrollWidth > dialog.clientWidth + 1;
+    document.querySelector('.sources-cite').click();
+    return [document.querySelector('#revisionPrompt').value, overflow, state.selectedDetail.latest_run_id];
+  })()`);
+  assert.equal(draft[1], false);
+  assert.equal(draft[2], run);
+  assert.match(draft[0], /^Unsaved question/);
+  assert.match(draft[0], /alpha\.txt" · line 2/);
+  assert.match(draft[0], /response time = 5 min/);
+  assert.match(draft[0], /gamma\.txt" · No excerpt selected/);
+  assert.doesNotMatch(draft[0], /private header|private footer|last year|undisclosed|<img/);
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+  log('saved source search, deliberate evidence selection and private unsent draft validated');
+}
+
 async function testLiveSteering(cdp, guidance) {
   await cdp.evaluate(`(() => {
     document.querySelector('#newConversationButton').click();
@@ -602,7 +665,9 @@ async function startModelFixture() {
           return '';
         })
         .join('\n');
-      if (userText.includes('GUIDANCE_REPORT')) {
+      if (userText.includes('SOURCE_REVIEW')) {
+        writeChatCompletion(response, { role: 'assistant', content: 'Review the three sources.' }, 'stop');
+      } else if (userText.includes('GUIDANCE_REPORT')) {
         guidance.calls.push([userText.split('GUIDANCE_LIVE').length - 1, userText.split('GUIDANCE_LATE').length - 1]);
         guidance.tools.push(payload.messages.flatMap(m => m.role === 'tool'
           ? ['result/' + m.tool_call_id] : (m.tool_calls || []).map(c => 'call/' + c.id)));
@@ -4112,6 +4177,7 @@ async function main() {
     log('empty-workspace browser intake and simple-task progressive disclosure validated');
 
     await testLiveSteering(cdp, modelFixture.guidance);
+    await testSourceSearch(cdp);
 
     // Browser compatibility is enforced as a fail-closed product boundary, not
     // as a best-effort user-agent sniff. Remove one required capability before
