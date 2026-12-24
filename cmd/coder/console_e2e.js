@@ -2434,7 +2434,41 @@ async function main() {
       pending: { status: 'waiting for result', open: false, meta: '', preview: 'c.md' },
       copyButtons: 4,
     }, 'tool use and result render as one step with outcome, exact input and output');
-    log('markdown, tool rendering, and XSS boundaries validated');
+    const tableReply = await cdp.evaluate(`(async () => {
+      const host = el('div','transcript-message assistant');
+      host.style.cssText = 'position:fixed;left:0;top:0;z-index:9000';
+      document.body.appendChild(host);
+      const oldCopy = copyText;
+      try {
+        let copied = '';
+        copyText = async text => { copied = text; return true; };
+        const header = ['Order', '**Store**', 'Expected', 'Received', 'Difference', 'Count'];
+        const row = ['00029','<img src=x>','27,395.76','26,669.18','-726.58','5'];
+        appendTranscriptMarkdown(host,[header,header.map(() => '---'),row].map(r=>r.join(' | ')).join('\\n'));
+        const wrap = host.querySelector('.answer-table');
+        const scroll = wrap.querySelector('.markdown-table-scroll');
+        const cells = Array.from(wrap.querySelectorAll('tbody td'));
+        const widths = [];
+        for (const w of [780,444,358,288,780]) {
+          host.style.width = w + 'px';
+          const labels = cells.filter(c => getComputedStyle(c,'::before').content.includes(c.dataset.label)).length;
+          const fits = cells.every(c => c.scrollWidth <= c.clientWidth + 1 && c.scrollHeight <= c.clientHeight + 1);
+          widths.push([labels,fits && scroll.scrollWidth===scroll.clientWidth]);
+        }
+        wrap.querySelector('.copy-button').click();
+        const same = copied === [header,row].map(r=>r.join('\\t')).join('\\n');
+        const alt = el('div');
+        appendTranscriptMarkdown(alt,'[Docs](https://example.com) | Name | Price\\n--- | --- | ---\\n1 | Test | 12');
+        return { widths, count:cells.length, markup:!!host.querySelector('img'), same,
+          safeLabel:cells[1].dataset.label === 'Store', linksKept:!!alt.querySelector('thead a') && !alt.querySelector('.answer-records') };
+      } finally {
+        copyText = oldCopy;
+        host.remove();
+      }
+    })()`);
+    assert.deepEqual(tableReply,{widths:[[0,true],[6,true],[6,true],[6,true],[0,true]],count:6,markup:false,
+      same:true,safeLabel:true,linksKept:true}, 'reply tables fit Studio and phones while keeping header links, safe labels and original TSV');
+    log('markdown, tool rendering, responsive reply tables and XSS boundaries validated');
 
     const activityGrouping = await cdp.evaluate(`(async () => {
       const previousRecord = state.transcripts.get(state.selected);

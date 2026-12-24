@@ -2007,23 +2007,35 @@ function appendMarkdownBlocks(parent, blocks) {
       };
       const header = normalize(block.header);
       const rows = (block.rows || []).map(normalize);
-      const wrap = el('div', 'markdown-table-wrap');
+      const wrap = el('div', 'markdown-table-wrap answer-table');
       const tools = el('div', 'markdown-table-tools');
       const asTSV = () => [header].concat(rows).map((cells) => cells.join('\t')).join('\n');
-      tools.appendChild(copyButton(asTSV, t('Copy table')));
+      const size = t('{rows} rows × {cols} columns', { rows: rows.length, cols: columns });
+      tools.appendChild(el('span', '', size));
+      tools.appendChild(copyButton(asTSV, t('Copy table'), t('Copy table')));
       wrap.appendChild(tools);
       const scroll = el('div', 'markdown-table-scroll');
+      scroll.setAttribute('role', 'region');
+      scroll.setAttribute('aria-label', size);
+      scroll.tabIndex = 0;
       const table = el('table', 'markdown-table');
       const thead = el('thead');
       const headRow = el('tr');
       header.forEach((cell, index) => {
         const th = el('th');
+        th.scope = 'col';
         if ((block.aligns || [])[index]) th.style.textAlign = block.aligns[index];
         appendMarkdownInline(th, window.coderMarkdown.parseInline(cell));
         headRow.appendChild(th);
       });
       thead.appendChild(headRow);
       table.appendChild(thead);
+      // Keep the real headers and the original TSV. Do not hide links or
+      // repeat arbitrary-length heading text in every cell on small screens.
+      const labels = Array.from(headRow.cells, th => th.textContent.trim());
+      const stackable = columns >= 3 && rows.length > 0 && !thead.querySelector('a') &&
+        labels.every(label => label && label.length <= 80) && labels.join('').length <= 512;
+      if (stackable) table.classList.add('answer-records');
       const tbody = el('tbody');
       for (const cells of rows) {
         const tr = el('tr');
@@ -2031,6 +2043,10 @@ function appendMarkdownBlocks(parent, blocks) {
           const td = el('td');
           if ((block.aligns || [])[index]) td.style.textAlign = block.aligns[index];
           appendMarkdownInline(td, window.coderMarkdown.parseInline(cell));
+          if (stackable) {
+            td.dataset.label = labels[index];
+            if (td.textContent.length > 20) td.classList.add('long-answer-cell');
+          }
           tr.appendChild(td);
         });
         tbody.appendChild(tr);
