@@ -31,6 +31,20 @@ func (t Table) Preview() [][]string {
 	return t.Rows[:min(len(t.Rows), 50, 1024/max(1, len(t.Columns)))]
 }
 
+// CardLabels repeat only short headers in the script-free preview. Keep
+// very large headings once in the table instead of multiplying their size
+// by every row, including when a large summary is rendered in the browser.
+func (t Table) CardLabels() []string {
+	remaining := 1024
+	for _, column := range t.Columns {
+		remaining -= len(column)
+		if remaining < 0 {
+			return nil
+		}
+	}
+	return t.Columns
+}
+
 type Metric struct {
 	Label string `json:"label"`
 	Value string `json:"value"`

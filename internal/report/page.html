@@ -52,9 +52,23 @@ footer{font-size:13px;color:var(--muted);margin:16px 4px}
 @media(max-width:580px){main{padding:26px 12px}header{padding-left:12px}.line,.tools{padding-left:14px;padding-right:14px}.line{gap:8px}
 dl{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}dl div{padding:12px}
 input,select,button{height:44px;font-size:16px}button{font-size:14px}.tools button{flex:1 1 auto}th,td{padding:10px 13px}}
+@media screen and (max-width:680px){
+.scroll:has(tbody.records){background:#f5f7fa;max-height:70vh}
+table:has(tbody.records){display:block;background:transparent;position:relative}
+table:has(tbody.records) thead{position:absolute;clip-path:inset(50%);width:1px;height:1px}
+table:has(tbody.records) th{font-size:0;line-height:0;position:static;padding:0;border:0}
+tbody.records{display:grid;gap:10px;padding:10px}
+tbody.records:empty{display:none}
+tbody.records tr{background:white;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border:1px solid var(--border);border-radius:12px;padding:13px 14px;gap:10px 14px}
+tbody.records td,tbody.records td.num{display:block;min-width:0;border:0;padding:0;font-weight:550;font-size:15px;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left}
+tbody.records td::before{content:attr(data-label);content:attr(data-label) / "";display:block;color:var(--muted);font-size:12px;font-weight:400;line-height:1.4;margin-bottom:3px}
+tbody.records td:first-child{color:var(--accent);font-weight:700}
+tbody.records td:first-child:nth-last-child(odd){grid-column:1/-1}
+tbody.records td.wide{grid-column:1/-1}
+}
 @media print{body{background:white}main{padding:0}.tools,#pager,#download{display:none}.scroll{max-height:none;overflow:visible}th,td{font-size:10px;white-space:pre-wrap;overflow-wrap:anywhere;padding:4px}}
 </style></head>
-{{define "snapshot"}}<thead><tr>{{range .Columns}}<th scope="col">{{.}}</th>{{end}}</tr></thead><tbody>{{range .Preview}}<tr>{{range .}}<td>{{.}}</td>{{end}}</tr>{{end}}</tbody>{{end}}
+{{define "snapshot"}}{{$labels := .CardLabels}}<thead><tr>{{range .Columns}}<th scope="col">{{.}}</th>{{end}}</tr></thead><tbody{{if $labels}} class="records"{{end}}>{{range .Preview}}<tr>{{range $i,$v := .}}<td{{if $labels}} data-label="{{index $labels $i}}"{{end}}{{if gt (len $v) 36}} class="wide"{{end}}>{{$v}}</td>{{end}}</tr>{{end}}</tbody>{{end}}
 <body><main>
 <header><h1>{{.Title}}</h1>{{if .Note}}<p>{{.Note}}</p>{{end}}</header>
 {{if .Metrics}}<dl>{{range .Metrics}}<div><dt>{{.Label}}</dt><dd>{{.Value}}</dd></div>{{end}}</dl>{{end}}
@@ -83,6 +97,7 @@ const byID = id => document.getElementById(id);
 const number = /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)$/;
 function setup(id, table) {
   const target = byID(id);
+  const cards = !!target.querySelector('tbody.records');
   target.replaceChildren();
   const numeric = table.Columns.map((_, i) => table.Rows.length > 0 && table.Rows.every(row => number.test(row[i])));
   const row = target.createTHead().insertRow();
@@ -94,6 +109,7 @@ function setup(id, table) {
     row.append(th);
   });
   const body = target.createTBody();
+  if (cards) body.className = 'records';
   return rows => {
     const fragment = document.createDocumentFragment();
     for (const values of rows) {
@@ -101,7 +117,11 @@ function setup(id, table) {
       values.forEach((text, i) => {
         const cell = tr.insertCell();
         cell.textContent = text;
-        if (numeric[i]) cell.className = 'num';
+        if (cards) {
+          cell.dataset.label = table.Columns[i];
+          if (text.length > 16) cell.classList.add('wide');
+        }
+        if (numeric[i]) cell.classList.add('num');
       });
       fragment.append(tr);
     }

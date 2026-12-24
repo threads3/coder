@@ -122,11 +122,20 @@ async function run() {
     const initialRegions = await regions();
     if (initialRegions.length) result.initial.horizontalOverflow = initialRegions;
     for (const [i, action] of (input.steps || []).entries()) {
-      const target = page.locator('css=' + action.selector);
+      const target = action.action === 'resize' ? null : page.locator('css=' + action.selector);
       failure = 'step ' + (i + 1) + ' (' + action.action + ')';
       const entry = { step: i + 1, action: action.action };
       const value = action.value || '';
       switch (action.action) {
+        case 'resize': {
+          // Keep the existing document, including the user's filter and any
+          // responsive event listeners. A resize is not a fresh page load.
+          await page.setViewportSize({ width: action.width, height: page.viewportSize().height });
+          await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+          const clipped = await regions();
+          if (clipped.length) entry.horizontalOverflow = clipped;
+          break;
+        }
         case 'select': {
           const option = await target.evaluate((el, text) =>
             [...el.options].find(opt => opt.value === text || opt.label === text)?.value, value);
@@ -141,6 +150,33 @@ async function run() {
         case 'inspect': {
           const found = await target.evaluateAll(els => ({
             matches: els.length,
+            // innerText on a select lists every option. Report the current
+            // public label separately, without exposing hidden option values.
+            selection: els[0] instanceof HTMLSelectElement ? {
+              index: els[0].selectedIndex, count: els[0].selectedOptions.length,
+              label: (els[0].selectedOptions[0]?.label || '').slice(0, 180),
+            } : undefined,
+            // A row can fit the window even if the rightmost cells are
+            // outside a scrollable parent. Measure the first matched row.
+            firstRow: els[0] instanceof HTMLTableRowElement ? (() => {
+              const row = els[0];
+              let left = 0, right = document.documentElement.clientWidth;
+              for (let p = row.parentElement; p; p = p.parentElement) {
+                if (getComputedStyle(p).overflowX === 'visible') continue;
+                const start = p.getBoundingClientRect().left + p.clientLeft;
+                left = Math.max(left, start);
+                right = Math.min(right, start + p.clientWidth);
+              }
+              const cells = [];
+              for (let i = 0; i < Math.min(12, row.cells.length); i++) {
+                const cell = row.cells[i];
+                const box = cell.getBoundingClientRect();
+                cells.push({ column: i + 1, x: Math.round(box.left), width: Math.round(box.width),
+                  fitsWidth: box.width > 0 && box.height > 0 && box.left >= left - 1 && box.right <= right + 1 &&
+                    cell.scrollWidth <= cell.clientWidth + 1 && getComputedStyle(cell).visibility !== 'hidden' });
+              }
+              return { totalCells: row.cells.length, cells };
+            })() : undefined,
             firstBounds: els.length ? (() => {
               const { x, y, width, height } = els[0].getBoundingClientRect();
               return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
@@ -148,6 +184,7 @@ async function run() {
             visible: els.filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden').length,
             text: els.slice(0, 30).map(el => (el.innerText || '').slice(0, 1100)).join('\n').slice(0, 1400),
           }));
+          if (found.selection) found.selection.label = clip(found.selection.label, 160);
           Object.assign(entry, found, { text: clip(found.text, 1200) });
           break;
         }
@@ -171,6 +208,7 @@ async function run() {
         }
         default: throw new Error('unknown action');
       }
+      entry.viewportWidth = page.viewportSize().width;
       entry.scrollWidth = await width();
       result.observations.push(entry);
     }

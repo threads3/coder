@@ -3508,6 +3508,57 @@ async function main() {
         !!unexpected.querySelector('.browser-actions'), unexpected.textContent.includes('unknown')];
     })()`);
     assert.deepEqual(browserActions,[3,3,true,true,false,false,true],'approval lists all files and browser actions in order and preserves unknown inputs');
+    const resizeProof = await cdp.evaluate(`(() => {
+      const requested = {path:'orders.html',width:1280,steps:[
+        {action:'resize',width:360}, {action:'download',selector:'#export'}, {action:'resize',width:1280}
+      ]};
+      const target = document.createElement('div');
+      appendToolStepInput(target,'check_page',requested);
+      const purpose = approvalTargetSummary('check_page', requested);
+      const data = {ok:true,width:1280,initial:{scrollWidth:1280},blocked:0,errors:[],observations:[
+        {step:1,action:'resize',viewportWidth:360,scrollWidth:360},
+        {step:2,action:'download',viewportWidth:360,scrollWidth:360,download:{count:1,bytes:250,name:'one.csv',sha256:'d'.repeat(64)}},
+        {step:3,action:'resize',viewportWidth:1280,scrollWidth:1280}
+      ]};
+      const observations = () => pageObservations(requested,{content:[{type:'text',text:JSON.stringify(data)}]});
+      const fitted = observations();
+      const example = document.createElement('div');
+      appendPageObservations(example,fitted);
+      data.observations[0].horizontalOverflow = [{width:335, contentWidth:713}];
+      data.observations[1].scrollWidth = 405;
+      const clipped = observations();
+      data.observations[2].viewportWidth = 360;
+      const wrongWidth = observations();
+      delete data.observations[2].viewportWidth;
+      const missingWidth = observations();
+      requested.steps[0].selector = '#unrelated';
+      const raw = document.createElement('div');
+      appendToolStepInput(raw, 'check_page', requested);
+      return [purpose.includes('1280 → 360 → 1280'),target.textContent.includes('1280 → 360 → 1280'),
+        target.querySelectorAll('li').length,!example.querySelector('.write-warning'),
+        example.querySelector('.transcript-input-key').textContent.includes('360'), fitted.downloads[0].width,
+        clipped.tooWide,clipped.overflow.contentWidth,clipped.views[1].widest,
+        wrongWidth===null,missingWidth===null,!raw.querySelector('.browser-actions')&&raw.textContent.includes('#unrelated')];
+    })()`);
+    assert.deepEqual(resizeProof,[true,true,3,true,true,360,true,713,405,true,true,true],
+      'approval and observations bind resizes, mobile overflows and downloads to their own viewport');
+    const rowProof = await cdp.evaluate(`(() => {
+      const plan = {path:'report.html',width:360,steps:[
+        {action:'inspect',selector:'select'}, {action:'inspect',selector:'table tbody tr'}
+      ]};
+      const data = {ok:true,width:360,initial:{scrollWidth:360},blocked:0,errors:[],observations:[
+        {step:1,action:'inspect',viewportWidth:360,scrollWidth:360,selection:{count:1,index:2,label:'<img src=x>'}},
+        {step:2,action:'inspect',viewportWidth:360,scrollWidth:360,firstRow:{totalCells:2,cells:[{column:1,fitsWidth:true},{column:2,fitsWidth:false}]}}
+      ]};
+      const observations = () => pageObservations(plan,{content:[{type:'text',text:JSON.stringify(data)}]});
+      const info=observations(), panel=document.createElement('div');
+      appendPageObservations(panel,info);
+      data.observations[0].selection.count = 2;
+      data.observations[1].firstRow.totalCells = 18;
+      return [info.tooWide, !!panel.querySelector('img'), panel.textContent.includes('<img src=x>'),
+        panel.querySelector('.write-warning').textContent.includes('1/2'), observations().views[0].notes.length];
+    })()`);
+    assert.deepEqual(rowProof,[true,false,true,true,0],'selected labels and cell widths require a single label and a consistent sample');
     const pathEdit = await cdp.evaluate(`(() => {
       const pending = [{ key: 'path-only', prompt: { tool: 'write_file', args: { path: 'a.md', content: '你好' },
         allowed: ['approve', 'edit', 'reject'] } }];
