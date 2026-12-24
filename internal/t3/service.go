@@ -176,9 +176,10 @@ type ServiceConfig struct {
 // internal/t3, preserving coder's rule that this package is the only x/*
 // boundary.
 type Service struct {
-	server   *serve.Server
-	registry *serve.Registry
-	store    *ServiceStore
+	server       *serve.Server
+	registry     *serve.Registry
+	store        *ServiceStore
+	forkReceipts forkReceiptCache
 	// controlPlaneOnly records the explicit zero-worker product mode. x/serve
 	// uses the same flag to stop queue consumers; coder additionally needs it
 	// at the HTTP edge to choose the split-plane rejection wording and worker

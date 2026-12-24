@@ -11,14 +11,16 @@ const filePreview = (() => {
     return detail.branch_snapshots.filter(s => s?.thread === detail.thread_id && s.checkpoint && s.boundary_entry && !s.error);
   }
 
-  function picker(snapshots, label, selected = '') {
+  function picker(snapshots, label, selected = '', origin = '') {
     const select = el('select', 'file-version');
     select.setAttribute('aria-label', label);
     select.add(new Option(t('Current file'), ''));
     for (const [i, snapshot] of snapshots.entries()) {
       const number = snapshots.length - i;
       const time = new Date(snapshot.created_at).toLocaleString();
-      const option = new Option(t('Turn {number} · {time}', { number, time }), snapshot.boundary_entry);
+      const caption = snapshot.boundary_entry === origin
+        ? t('Branch start · {time}', { time }) : t('Turn {number} · {time}', { number, time });
+      const option = new Option(caption, snapshot.boundary_entry);
       option.dataset.version = number;
       select.add(option);
     }

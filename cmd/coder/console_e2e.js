@@ -3670,17 +3670,43 @@ async function main() {
     // must merge them down the source chain so inherited user bubbles render
     // the operator's own words rather than the server-side authority wrapper.
     const branchProvenance = await apiRequest(baseURL, token, '/coder/v1/tasks/' + branchTaskID);
-    const sourceMessageCount = (sourceDetailBeforeBranch.operator_messages || []).length;
+    const sourceMessageRows = sourceDetailBeforeBranch.operator_messages || [];
     const branchMessageRows = branchProvenance.operator_messages || [];
-    assert.ok(sourceMessageCount > 0, 'fixture source task must carry operator message rows for the provenance assertion');
-    assert.equal(branchMessageRows.filter((row) => row.task === intake.task_id).length, sourceMessageCount, 'branch detail inherits every source-task operator provenance row');
+    assert.ok(sourceMessageRows.length > 0, 'fixture source task must carry operator messages');
+    assert.ok(!branchProvenance.inherited_prompts_unavailable);
+    assert.ok(branchProvenance.artifacts.patch.file_names.includes('report.csv'), 'the branch has a file list before its first model request');
     assert.ok(branchMessageRows.some((row) => (row.operator_prompt || '').includes('Initial goal')), 'inherited provenance carries the exact operator opening text');
     await waitFor(async () => await cdp.evaluate(`(() => {
       const text = document.querySelector('#transcriptList')?.textContent || '';
       const card = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
       return text.includes('Initial goal') && text.includes('Tool path complete.') && !!(card && [...card.querySelectorAll('.branch-actions button')].some((node) => node.textContent === 'Branch'));
     })()`), 'inherited branch conversation and repeatable branch affordance', 10000, 250);
-    log('branch-from-reply interaction validated');
+    await waitFor(async () => cdp.evaluate(`document.querySelector('#chatDeliveryTitle').textContent === 'Branch starting files'`), 'a new branch does not imply a failed run');
+    const copiedIDs = await cdp.evaluate(`(() => {
+      const branch = activeTranscriptBranch(state.transcripts.get(state.selected).items).branch;
+      return branch.flatMap(e => e.type === 'agent/input' ? [e.data?.key] :
+        ['message','agent.inbox'].includes(e.type) && e.data?.role === 'user' ? [e.data.id] : []);
+    })()`);
+    assert.deepEqual(branchMessageRows.map(row => row.id).sort(), sourceMessageRows.filter(row =>
+      copiedIDs.includes('operator-message/' + row.id)).map(row => row.id).sort(),
+      'only receipts present in the fork can resolve to inherited prompt text');
+    assert.deepEqual(await cdp.evaluate(`[taskOperatorMessages().length, queuedOperatorMessages().length,
+      !!latestRecallableOperatorMessage()]`), [0, 0, false], 'parent rows cannot become a child queue');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await waitFor(async () => cdp.evaluate(`document.querySelector('#branchLineage .branch-start')?.getBoundingClientRect().width > 0 &&
+      document.querySelector('#branchLineage .branch-jump')?.getBoundingClientRect().right <= innerWidth`), 'branch navigation visible on a phone');
+    await cdp.evaluate(`document.querySelector('.branch-start').click()`);
+    await waitFor(async () => cdp.evaluate(`document.querySelector('#studioBody .file-version')?.value === state.selectedDetail.branch_boundary_entry &&
+      document.querySelector('#studioBody .file-version option:checked')?.textContent.startsWith('Branch start') &&
+      document.querySelector('#studioBody table')?.innerText.includes('175')`), 'branch starting file read from the inherited checkpoint');
+    await runAccessibilityScan(cdp, 'mobile branch starting files');
+    await cdp.evaluate(`document.querySelector('.branch-jump').click()`);
+    await waitFor(async () => cdp.evaluate(`state.selectedDetail?.task_id === ${JSON.stringify(intake.task_id)} &&
+      document.querySelector('.branch-jump')?.getBoundingClientRect().width > 0`), 'one-click return to original task');
+    await cdp.evaluate(`document.querySelector('.branch-jump').click()`);
+    await waitFor(async () => cdp.evaluate(`state.selectedDetail?.task_id === ${JSON.stringify(branchTaskID)}`), 'return to independent branch');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+    log('branch-from-reply interaction and inherited file/queue isolation validated');
 
     // A beginner can start a general task without understanding Git or preparing
     // a repository. Drive the real home composer with the optional source left

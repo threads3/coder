@@ -290,55 +290,33 @@ func TestServiceControlBranchFromReply(t *testing.T) {
 		gitTest(t, branch.Path, "rev-parse", "--verify", ref+"^{commit}")
 	}
 
-	// C06: a forked thread copies user messages verbatim, including their
-	// operator-message/<id> identities, but the provenance rows stay owned by
-	// the source task. The branch detail read must merge them down the
-	// branch-source chain or the console can only render the server-side
-	// authority wrapper as if the operator had typed it.
-	if _, err := service.QueueOperatorMessage(t.Context(), item.ID, item.Thread, "wrapper probe", "exact operator words"); err != nil {
+	// A late source submission was never copied into this fork. In particular
+	// its queued/admitting state must not appear as executable work here.
+	late, err := service.QueueOperatorMessage(t.Context(), item.ID, item.Thread, "wrapper probe", "exact operator words")
+	if err != nil {
 		t.Fatalf("queue provenance probe: %v", err)
 	}
-	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+response.TaskID, "control-token", nil)
-	if code != http.StatusOK {
-		t.Fatalf("branch detail %d: %s", code, body)
-	}
-	var branchDetail struct {
-		OperatorMessages []struct {
-			ID             string `json:"id"`
-			Task           string `json:"task"`
-			OperatorPrompt string `json:"operator_prompt"`
-		} `json:"operator_messages"`
-	}
-	if err := json.Unmarshal(body, &branchDetail); err != nil {
-		t.Fatal(err)
-	}
-	inheritedProvenance := false
-	for _, message := range branchDetail.OperatorMessages {
-		if message.Task == item.ID && message.OperatorPrompt == "exact operator words" {
-			inheritedProvenance = true
+	for _, id := range []string{response.TaskID, item.ID} {
+		code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+id, "control-token", nil)
+		if code != http.StatusOK {
+			t.Fatalf("task detail %d: %s", code, body)
 		}
-	}
-	if !inheritedProvenance {
-		t.Fatalf("branch detail missing inherited operator provenance: %s", body)
-	}
-	// The source task's own projection must not gain or lose rows through the
-	// merge: provenance stays single-owned and the join is strictly additive
-	// for the branch.
-	code, body = serviceControlRequest(t, api.Client(), "GET", api.URL+"/coder/v1/tasks/"+item.ID, "control-token", nil)
-	if code != http.StatusOK {
-		t.Fatalf("source detail %d: %s", code, body)
-	}
-	var sourceDetail struct {
-		OperatorMessages []struct {
-			Task string `json:"task"`
-		} `json:"operator_messages"`
-	}
-	if err := json.Unmarshal(body, &sourceDetail); err != nil {
-		t.Fatal(err)
-	}
-	for _, message := range sourceDetail.OperatorMessages {
-		if message.Task != item.ID {
-			t.Fatalf("source detail projected foreign operator message task=%s: %s", message.Task, body)
+		var detail serviceTaskDetailResponse
+		if err := json.Unmarshal(body, &detail); err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, row := range detail.OperatorMessages {
+			if row.ID == late.ID {
+				found = true
+			}
+		}
+		if found != (id == item.ID) || detail.InheritedPromptsUnavailable {
+			t.Fatalf("incorrect operator message ownership: %s", body)
+		}
+		if id == response.TaskID && (!detail.Artifacts.Patch.Available || detail.Artifacts.Patch.Empty ||
+			detail.Artifacts.Patch.FileSizes["untracked-branch-file.txt"] != int64(len("captured\n"))) {
+			t.Fatalf("initial branch files missing before first input: %s", body)
 		}
 	}
 

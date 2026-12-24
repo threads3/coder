@@ -163,6 +163,22 @@ function createStudio() {
     prompt.setSelectionRange(prompt.value.length, prompt.value.length);
   }
 
+  function showBranchStart() {
+    const detail = state.selectedDetail;
+    if (!task || task !== detail?.task_id || task !== state.selected || !detail.branch_boundary_entry) return;
+    const boundary = detail.branch_boundary_entry;
+    if (!filePreview.versions(detail).some(s => s.boundary_entry === boundary)) {
+      setMessage(t('This saved version is no longer available. Choose a different version.'));
+      return;
+    }
+    tab = 'preview';
+    turn = boundary;
+    preference = true;
+    if (currentDetailTab() !== 'chat') setDetailTab('chat');
+    sync(detail, true);
+    (body.querySelector('.file-version') || body).focus();
+  }
+
   function branchAt(boundary) {
     // Use the same two-step reply action that owns idempotency and recovery.
     const items = state.transcripts.get(task)?.items || [];
@@ -191,7 +207,6 @@ function createStudio() {
     }
     if (!choices.some(f => f.path === file)) {
       file = choices[0].path;
-      turn = '';
     }
     const path = file;
     const header = el('div', 'studio-line file-head');
@@ -210,7 +225,7 @@ function createStudio() {
       body.querySelector('.file-picker')?.focus();
     });
     const snapshots = filePreview.versions(detail);
-    const versions = filePreview.picker(snapshots, t('Version of {file}', { file: path }), turn);
+    const versions = filePreview.picker(snapshots, t('Version of {file}', { file: path }), turn, detail.branch_boundary_entry);
     const selected = turn;
     const versionLine = el('div', 'studio-line file-time');
     versions.addEventListener('change', () => {
@@ -240,7 +255,9 @@ function createStudio() {
       body.append(hint(t('This saved version is no longer available. Choose a different version.')));
       return;
     }
-    if (selected) body.append(hint(t('Historical copy. Branch to edit independently, or select Current file to continue here.')));
+    if (selected) body.append(hint(selected === detail.branch_boundary_entry
+      ? t('This is the starting copy. Choose Current file to keep editing this branch.')
+      : t('Historical copy. Branch to edit independently, or select Current file to continue here.')));
     const compare = action(t('Compare'), () => {
       const open = comparison.hidden;
       comparison.hidden = !open;
@@ -279,7 +296,7 @@ function createStudio() {
       // The latest checkpoint normally corresponds to the live file. Start
       // one turn earlier when possible and always display the exact baseline.
       const before = selected ? '' : (snapshots[1] || snapshots[0]).boundary_entry;
-      const previous = filePreview.picker(snapshots, t('Compare with'), before);
+      const previous = filePreview.picker(snapshots, t('Compare with'), before, detail.branch_boundary_entry);
       previous.classList.add('compare-version');
       previous.options[versions.selectedIndex].disabled = true;
       controls.append(el('span', 'muted', t('Compare with')), previous);
@@ -411,5 +428,5 @@ function createStudio() {
       sync(state.selectedDetail);
     }).observe(content);
   }
-  return { sync, transcript, install, revealDraft };
+  return { sync, transcript, install, revealDraft, showBranchStart };
 }

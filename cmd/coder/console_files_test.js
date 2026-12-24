@@ -161,3 +161,29 @@ test('weekly file example can be recalculated independently before and after a c
     assert.equal(result.excluded, 1);
   }
 });
+
+const branches = vm.runInNewContext(fs.readFileSync(__dirname + '/console_branches.js', 'utf8') +
+  '\n({taskOperatorMessages, branchLinks});', { filePreview: preview, taskLabel: task => task.opening_title });
+
+test('inherited rows cannot enter queue, edit, cancel or retry controls', () => {
+  const rows = [{ id: 'parent', task: 'root' }, { id: 'mine', task: 'here' }, { id: 'legacy' }];
+  const detail = { task_id: 'here', branch_source_task_id: 'root', operator_messages: rows };
+  assert.deepEqual(branches.taskOperatorMessages(detail), [rows[1]]);
+  assert.deepEqual(branches.taskOperatorMessages({ ...detail, branch_source_task_id: '' }), [rows[1], rows[2]]);
+});
+
+test('branch navigation uses source version numbers and never guesses a missing turn', () => {
+  const snap = { thread: 'one', checkpoint: 'key' };
+  const detail = { task_id: 'parent', thread_id: 'one', branch_snapshots: [
+    { ...snap, boundary_entry: 'latest' }, { ...snap, boundary_entry: 'original' },
+  ] };
+  const tasks = ['original', 'not-here', 'latest'].map(key => ({
+    task_id: 'copy-' + key, branch_source_task_id: 'parent', branch_boundary_entry: key, opening_title: key,
+  }));
+  tasks.push({ task_id: 'unrelated', branch_source_task_id: 'other', branch_boundary_entry: 'original' });
+  assert.deepEqual(plain(branches.branchLinks(detail, tasks)), [
+    { id: 'copy-original', turn: 1, title: 'original' },
+    { id: 'copy-not-here', title: 'not-here' },
+    { id: 'copy-latest', turn: 2, title: 'latest' },
+  ]);
+});
