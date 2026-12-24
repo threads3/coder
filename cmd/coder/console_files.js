@@ -197,7 +197,7 @@ const filePreview = (() => {
     return { added, removed, rows };
   }
 
-  function compare(container, path, previous, selected) {
+  function compare(container, path, previous, selected, tooLarge) {
     container.replaceChildren();
     const notice = message => container.append(el('p', 'file-comparison-note', message));
     if (!previous.bytes || !selected.bytes) return notice(t('File too large to compare here. Download both versions.'));
@@ -222,7 +222,7 @@ const filePreview = (() => {
       }
     }
     const diff = changedLines(previous.text, selected.text);
-    if (!diff) return notice(t('File too large to compare here. Download both versions.'));
+    if (!diff) return notice(tooLarge || t('File too large to compare here. Download both versions.'));
     notice(t('{added} lines added · {removed} removed', diff));
     const lines = el('div', 'file-comparison-lines');
     for (const row of diff.rows) {

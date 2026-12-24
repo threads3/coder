@@ -33,6 +33,16 @@ The Models page identifies the default for new tasks and whether it came from th
 - After a stop or failure, inspect any files already created. **Prepare a follow-up** fills an empty composer and leaves existing text alone. Review the draft before sending. To change a pending write, edit the path or content under **More options** and choose **Edit and run**.
 - Add 20 incoming and 10 resolved tickets for Thursday. Check for 300 received, 230 resolved and 76.7% overall. Under Results, choose the second turn for `weekly.csv` to see the earlier 78.6% without restoring the workspace. Local isolated tasks support historical downloads of regular files up to 8 MiB when a snapshot exists and contains that file.
 
+## Check proposed writes
+
+In a new task using **Ask**, review a proposed file creation, replacement or exact edit. Switch between **Changes**, **Before** and **After**. **Edit proposal** lets you change the target or the content. Check the scope line, especially for a task running directly in your original folder.
+
+If a file changes while you read it, the console refreshes the comparison and asks you to review again. **Keep changes on other lines** can combine simple, separate line replacements into a draft. Check that draft before confirming. A change detected by the worker after queueing skips that write and records an error. Ask Coder to read the latest file before retrying.
+
+- This applies to conditional `write_file` and `edit_file` policy approvals on a service that owns the live workspace. The service reads regular UTF-8 text up to 512 KiB per side and skips symlinks, protected reads and common credential files.
+- Earlier threads, automatic operations, ordinary approvals, shell commands and patches retain their existing rules. The check runs immediately before execution. It does not lock the filesystem against another writer racing that operation.
+- API clients can request a preview using an authenticated `POST /coder/v1/tasks/{id}/write-preview` with `thread_id`, `tool` and `args`. Only send `approve_if` or `edit_if` when the pending request offers that decision. Include the returned `condition` unchanged, plus the exact reviewed `args` for `edit_if`. A queue receipt acknowledges submission. Check the tool outcome for execution.
+
 ## Connect a cloud host
 
 1. On a trusted host, start a separate service with `coder serve --addr 127.0.0.1:7788`. Check the host fingerprint with the provider before trusting it on your computer. The account must allow forwarding.

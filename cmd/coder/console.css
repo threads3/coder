@@ -79,7 +79,8 @@ button {
   cursor: pointer;
   font-weight: 620;
   letter-spacing: 0;
-  transition: background .14s ease, border-color .14s ease, color .14s ease, box-shadow .14s ease, transform .08s ease, opacity .14s ease;
+  /* Ready actions must immediately have full contrast when a read completes. */
+  transition: background .14s ease, border-color .14s ease, color .14s ease, box-shadow .14s ease, transform .08s ease;
 }
 button:hover { background: color-mix(in srgb, var(--text-strong) 88%, var(--accent)); border-color: transparent; box-shadow: var(--shadow-1); }
 button:active { transform: translateY(.5px); box-shadow: none; }
@@ -3996,3 +3997,46 @@ button.launcher-item {
   #cloudDialog button { min-height: 44px; }
   #cloudKeyName { flex-basis: 100%; }
 }
+
+/* A write review stays in the same node when moved into the full dialog. */
+.write-review, .write-editor { min-width: 0; }
+.write-review:empty, .write-warning:empty, .write-status:empty, .write-editor[hidden] { display: none; }
+.write-review-summary {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-block: 2px 8px;
+}
+.write-kind {
+  border-radius: 6px; background: var(--accent-soft); color: var(--accent);
+  font-size: 12px; font-weight: 600; padding: 3px 7px;
+}
+.write-target { min-width: 0; font: 600 12.5px/1.55 var(--mono); color: var(--text-strong); overflow-wrap: anywhere; }
+.write-review-tabs {
+  display: inline-flex; align-items: center; flex-wrap: wrap; min-width: 0;
+  gap: 2px; padding: 2px; border-radius: 8px; background: var(--panel-muted); margin-inline-start: auto;
+}
+.write-review-tabs button { min-height: 28px; font-size: 12px; padding: 4px 10px; border-radius: 6px; }
+.write-review-tabs button[aria-pressed=true] { background: var(--panel-strong); box-shadow: var(--shadow-1); color: var(--text-strong); }
+.write-warning, .write-direct { color: var(--warning); }
+.write-warning {
+  padding: 9px 12px; border-radius: 9px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--warning) 8%, var(--panel));
+}
+.write-status { color: var(--muted); font-size: 13px; }
+.write-review-body { max-height: clamp(85px, 16vh, 180px); overflow: auto; min-width: 0; overscroll-behavior: contain; }
+.write-review-body .file-comparison-note { font-size: 12px; margin: 0 0 6px; }
+.write-review-body .file-comparison-lines > div { grid-template-columns: 50px minmax(0,1fr); padding-block: 5px; }
+.write-review-body .file-comparison-lines code { unicode-bidi: plaintext; }
+.write-review-body .write-full-text {
+  margin: 0; padding: 12px; max-height: none; white-space: pre-wrap; overflow-wrap: anywhere;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--panel); font: 12px/1.65 var(--mono);
+}
+.write-editor { padding: 12px; border-radius: 10px; background: var(--panel); margin-bottom: 6px; }
+.write-editor textarea, .write-editor input:not([type=checkbox]) { width: 100%; font: 13px/1.5 var(--mono); min-width: 0; }
+.write-editor label.write-all { display: flex; align-items: center; gap: 8px; }
+.write-editor button { justify-self: start; }
+#decisionDialog .write-review-body { max-height: min(47dvh, 540px); }
+@media (max-width: 680px) {
+  .write-review-tabs { margin-inline-start: 0; }
+  .write-review-tabs button { min-height: 36px; }
+  .write-review-body .file-comparison-lines > div { grid-template-columns: 36px minmax(0, 1fr); padding-inline: 6px; }
+}
+.write-warning .keep-lines { display: block; margin-top: 7px; white-space: normal; height: auto; min-height: 32px; }

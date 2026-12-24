@@ -470,6 +470,7 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 	}
 	coding := code.Config{
 		Name: name, Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
+		ApprovalChecks:   writeApprovalChecks(cfg.Policy),
 		StableScratchKey: cfg.StableScratchKey,
 		SessionStore:     cfg.SessionStore,
 		Rules:            rules,

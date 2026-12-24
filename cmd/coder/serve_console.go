@@ -33,7 +33,7 @@ import (
 // navigation. Every data endpoint behind the UI still requires the operator
 // token explicitly.
 //
-//go:embed console.html console.js console_files.js console_preview.js console_cloud.js console_studio.js console_markdown.js console_i18n.js console.css
+//go:embed console.html console.js console_files.js console_review.js console_preview.js console_cloud.js console_studio.js console_markdown.js console_i18n.js console.css
 var consoleAssets embed.FS
 
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -205,6 +205,7 @@ func (c serviceControl) installConsole(mux *http.ServeMux, token string) {
 	mux.Handle("GET /coder/v1/workers", operatorAuth(token, http.HandlerFunc(c.workers)))
 	mux.Handle("GET /coder/v1/tasks/{id}", operatorAuth(token, http.HandlerFunc(c.taskDetail)))
 	mux.Handle("GET /coder/v1/tasks/{id}/artifacts/{name}", operatorAuth(token, http.HandlerFunc(c.taskArtifact)))
+	mux.Handle("POST /coder/v1/tasks/{id}/write-preview", operatorAuth(token, http.HandlerFunc(c.taskWritePreview)))
 	mux.Handle("GET /coder/v1/tasks/{id}/files/{path...}", operatorAuth(token, http.HandlerFunc(c.taskWorkspaceFile)))
 	mux.Handle("GET /coder/v1/tasks/{id}/restore-artifacts/{index}/{side}/{name}", operatorAuth(token, http.HandlerFunc(c.taskRestoreArtifact)))
 	mux.Handle("GET /coder/v1/config/models", operatorAuth(token, http.HandlerFunc(c.getModelsConfig)))
@@ -256,7 +257,7 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "console.html":
 		contentType = "text/html; charset=utf-8"
-	case "console.js", "console_files.js", "console_preview.js", "console_cloud.js", "console_studio.js", "console_markdown.js", "console_i18n.js":
+	case "console.js", "console_files.js", "console_review.js", "console_preview.js", "console_cloud.js", "console_studio.js", "console_markdown.js", "console_i18n.js":
 		contentType = "text/javascript; charset=utf-8"
 	case "console.css":
 		contentType = "text/css; charset=utf-8"
@@ -1540,4 +1541,36 @@ func (c serviceControl) taskRestoreArtifact(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeContent(w, r, artifactName, info.ModTime(), verified)
+}
+
+// taskWritePreview reads a bounded local file and computes the proposed result.
+// An exported checkout retained here may be stale. Only the service with the
+// active workspace can speak for the live file, including over an SSH tunnel.
+func (c serviceControl) taskWritePreview(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var req struct {
+		Thread string          `json:"thread_id"`
+		Tool   string          `json:"tool"`
+		Args   json.RawMessage `json:"args"`
+	}
+	if !decodeServiceJSON(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	item, err := workspace.Open(r.Context(), c.state, id)
+	if err != nil {
+		writeServiceError(w, http.StatusNotFound, errors.New("task workspace unavailable"))
+		return
+	}
+	_, remote, err := c.service.AssignedRemoteWorkspaceRoutingThread(r.Context(), id)
+	if err != nil || remote || req.Thread == "" || req.Thread != item.Thread {
+		writeServiceError(w, http.StatusConflict, errors.New("open the current task on its workspace service"))
+		return
+	}
+	preview, err := t3.PreviewWrite(item.Path, item.Policy, req.Tool, req.Args)
+	if err != nil {
+		writeServiceError(w, http.StatusUnprocessableEntity, err)
+		return
+	}
+	writeServiceJSON(w, http.StatusOK, preview)
 }

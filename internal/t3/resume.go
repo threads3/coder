@@ -200,13 +200,21 @@ func validateAnswers(raw json.RawMessage, requests map[string]deep.ApprovalReque
 		if !slices.Contains(req.Allowed, answer.Type) {
 			return nil, fmt.Errorf("decision %q is not allowed for approval %q", answer.Type, key)
 		}
-		if answer.Type == deep.Edit {
+		if answer.Type == deep.ApproveIf || answer.Type == deep.EditIf {
+			var condition WriteCondition
+			if json.Unmarshal(answer.Condition, &condition) != nil || condition.Path == "" || condition.Before == "" || condition.After == "" {
+				return nil, fmt.Errorf("a write review is required for approval %q", key)
+			}
+		} else if len(answer.Condition) != 0 {
+			return nil, fmt.Errorf("a condition requires approve_if or edit_if for approval %q", key)
+		}
+		if answer.Type == deep.Edit || answer.Type == deep.EditIf {
 			var args map[string]json.RawMessage
 			if err := json.Unmarshal(answer.Args, &args); err != nil || args == nil {
 				return nil, fmt.Errorf("edit for approval %q requires an args object", key)
 			}
 		} else if len(answer.Args) > 0 {
-			return nil, fmt.Errorf("args may only be sent with edit for approval %q", key)
+			return nil, fmt.Errorf("args may only be sent with edit or edit_if for approval %q", key)
 		}
 		answers[key] = answer
 	}

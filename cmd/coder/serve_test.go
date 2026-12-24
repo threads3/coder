@@ -1478,7 +1478,37 @@ func TestServiceControlScanAndIntake(t *testing.T) {
 		t.Fatalf("revision admission %s (%v)", body, err)
 	}
 	waitServiceRunStatus(t, api.Client(), api.URL, "control-token", approvalIntake.Thread, revision.RunID, "done")
+}
 
+func TestServiceWriteReview(t *testing.T) {
+	provider := simpleServiceProvider(t)
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	t.Setenv("THREADS3_OPENAI_API", "chat")
+	repo, state := coderTestRoot(t), coderTestRoot(t)
+	gitTest(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "sample.txt"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, repo, "add", "sample.txt")
+	gitTest(t, repo, "-c", "user.name=Coder Test", "-c", "user.email=coder@test.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: 1, Token: "control-token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	control := serviceControl{state: state, service: service, launch: taskLaunchSettings{Model: "openai:coder-fixture", ApprovalMode: "ask"}}
+	api := httptest.NewServer(control.handler("control-token", service.Handler()))
+	defer api.Close()
+	for _, scenario := range []string{"approve_if", "edit_if", "stale review"} {
+		t.Run(scenario, func(t *testing.T) {
+			checkWriteApproval(t, api, repo, scenario)
+		})
+	}
 }
 
 func intakeWriteSampleApproval(t *testing.T, client *http.Client, baseURL, token, repo string) serviceIntakeResponse {
@@ -3513,5 +3543,66 @@ func TestServiceTaskSummaryOmitsZeroArchivedAt(t *testing.T) {
 	}
 	if !strings.Contains(string(encodedArchived), "archived_at") {
 		t.Fatal("a genuinely archived session must carry archived_at so the console can group it")
+	}
+}
+
+// Send the same preview and background resume requests as the console. In
+// the stale case bypass the client-side refresh to exercise the worker gate.
+func checkWriteApproval(t *testing.T, api *httptest.Server, repo, scenario string) {
+	t.Helper()
+	const token = "control-token"
+	intake := intakeWriteSampleApproval(t, api.Client(), api.URL, token, repo)
+	thread, key := waitWriteSampleApproval(t, api.Client(), api.URL, token, intake)
+	endpoint := api.URL + "/coder/v1/tasks/" + url.PathEscape(intake.TaskID) + "/write-preview"
+	args := map[string]string{"path": "sample.txt", "content": "approved by console"}
+	if scenario == "edit_if" {
+		args["content"] = "edited with review"
+	}
+	req := map[string]any{"thread_id": intake.Thread, "tool": "write_file", "args": args}
+	if code, _ := serviceControlRequest(t, api.Client(), "POST", endpoint, "", req); code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized preview got %d", code)
+	}
+	req["thread_id"] = "stale"
+	if code, _ := serviceControlRequest(t, api.Client(), "POST", endpoint, token, req); code != http.StatusConflict {
+		t.Fatalf("wrong thread got %d", code)
+	}
+	req["thread_id"] = intake.Thread
+	code, raw := serviceControlRequest(t, api.Client(), "POST", endpoint, token, req)
+	var preview t3.WriteReview
+	if code != http.StatusOK || json.Unmarshal(raw, &preview) != nil || preview.Original != "fixture" || preview.Proposed != args["content"] || preview.Condition.Path != args["path"] {
+		t.Fatalf("bad preview %d %s", code, raw)
+	}
+	file := filepath.Join(intake.Workspace, args["path"])
+	want := args["content"]
+	decision := map[string]any{"type": "approve_if", "condition": preview.Condition}
+	switch scenario {
+	case "edit_if":
+		decision["type"] = "edit_if"
+		decision["args"] = args
+	case "stale review":
+		want = "changed after review"
+		if err := os.WriteFile(file, []byte(want), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, raw = serviceControlRequest(t, api.Client(), "POST", thread+"/resume", token, map[string]any{
+		"background": true, "answers": map[string]any{key: decision},
+	})
+	var admitted struct {
+		Run string `json:"run"`
+	}
+	if code != http.StatusAccepted || json.Unmarshal(raw, &admitted) != nil || admitted.Run == "" {
+		t.Fatalf("resume admission %d %s", code, raw)
+	}
+	waitServiceRun(t, api.Client(), api.URL, token, intake.Thread, admitted.Run)
+	actual, err := os.ReadFile(file)
+	if err != nil || string(actual) != want {
+		t.Fatalf("workspace got %q %v, want %q", actual, err, want)
+	}
+	if scenario == "stale review" {
+		code, raw = serviceControlRequest(t, api.Client(), "GET", thread+"/entries?from=0&limit=80", token, nil)
+		if code != http.StatusOK || !bytes.Contains(raw, []byte("No write was made")) {
+			t.Fatalf("missing worker conflict in thread %d %s", code, raw)
+		}
 	}
 }

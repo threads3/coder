@@ -350,6 +350,79 @@ async function verifyVisualPreview(cdp) {
   log('opaque, static preview with local CSS, SVG and image decoding validated');
 }
 
+// The model request is a fixture. Preview, path checks and concurrent file
+// changes use the real service and this test's disposable task worktree.
+async function verifyWriteReview(cdp, home) {
+  const root = fs.realpathSync(await cdp.evaluate('state.selectedDetail.workspace'));
+  assert.ok(root.startsWith(fs.realpathSync(home) + path.sep));
+  const file = path.join(root, 'reviewed.csv');
+  const before = 'id,total\r\na,689\r\nb,269\r\n';
+  const current = before.replace('269', '249');
+  fs.writeFileSync(file, before, { flag: 'wx' });
+  const enabled = `!!document.querySelector('#pendingList .approval-approve:enabled')`;
+  try {
+    await cdp.evaluate(`(() => {
+      window.reviewTest = { fetch: window.fetch, resumes: 0 };
+      window.fetch = (url, options) => {
+        if (String(url).endsWith('/resume')) {
+          reviewTest.resumes++;
+          throw new Error('unexpected resume during review');
+        }
+        return reviewTest.fetch.call(window, url, options);
+      };
+      renderPending([{ key: 'checked', prompt: {
+        tool: 'write_file', args: {path: 'reviewed.csv', content: ${JSON.stringify(before.replace('689', '589'))}},
+        allowed: ['approve', 'edit', 'reject', 'approve_if', 'edit_if', 'respond'],
+      }}]);
+    })()`);
+    await waitFor(() => cdp.evaluate(`!!document.querySelector('.write-warning:not(:empty)') || ${enabled}`), 'authenticated file review');
+    assert.equal(await cdp.evaluate(enabled), true, await cdp.evaluate(`document.querySelector('.write-warning').textContent`));
+    assert.equal(await cdp.evaluate(`document.querySelectorAll('.write-review .cell-change').length`), 1);
+    fs.writeFileSync(file, current);
+    await cdp.evaluate(`document.querySelector('#pendingList .approval-approve').click()`);
+    await waitFor(() => cdp.evaluate(`!!document.querySelector('.write-warning .keep-lines')`), 'changed file blocked before submission');
+    assert.equal(await cdp.evaluate(`document.querySelectorAll('.write-review .cell-change').length`), 2);
+    await runAccessibilityScan(cdp, 'file review after concurrent changes');
+    assert.equal(await cdp.evaluate(`(() => {
+      document.querySelector('.keep-lines').click();
+      return document.querySelector('#pendingList .approval-approve').disabled;
+    })()`), true, 'combining changes invalidates the old approval');
+    await waitFor(() => cdp.evaluate(enabled), 'combined preview');
+    assert.deepEqual(await cdp.evaluate(`[
+      document.querySelectorAll('.write-review .cell-change').length,
+      document.querySelector('.write-review .cell-change ins').textContent,
+      document.querySelector('.write-review').textContent.includes('249'),
+      reviewTest.resumes,
+    ]`), [1, '589', true, 0]);
+    assert.equal(fs.readFileSync(file, 'utf8'), current);
+    await cdp.evaluate(`(() => {
+      const input = document.querySelector('#pendingList [data-inline-kind=path]');
+      input.value = '../outside';
+      input.dispatchEvent(new Event('input', {bubbles:true}));
+      setApprovalButtonsDisabled(true);
+      setApprovalButtonsDisabled(false);
+    })()`);
+    assert.equal(await cdp.evaluate(enabled), false, 'an unrelated queue response cannot enable a stale approval');
+    await waitFor(() => cdp.evaluate(`!!document.querySelector('.write-warning:not(:empty)')`), 'unsafe path reported');
+    assert.equal(await cdp.evaluate(enabled), false);
+    await cdp.evaluate(`renderPending([{key: 'edit-file', prompt: {
+      tool: 'edit_file', args: {path:'reviewed.csv', old_string:'689', new_string:'499'},
+      allowed: ['approve', 'edit', 'reject', 'approve_if', 'edit_if'],
+    }}])`);
+    await waitFor(() => cdp.evaluate(enabled), 'edit_file uses the same review');
+    assert.deepEqual(await cdp.evaluate(`[document.querySelector('.write-review .cell-change ins').textContent,
+      document.querySelector('[data-inline-kind=old-string]').value, reviewTest.resumes]`), ['499', '689', 0]);
+  } finally {
+    await cdp.evaluate(`(() => {
+      if (window.reviewTest) { window.fetch = reviewTest.fetch; delete window.reviewTest; }
+      state.approvalDrafts.delete(approvalDraftKey(state.selectedDetail.thread_id, ['checked']));
+      renderPending([]);
+    })()`);
+    fs.unlinkSync(file);
+  }
+  log('reviewed writes detect stale proposals, preserve other lines and block unsafe paths');
+}
+
 async function startModelFixture() {
   // The fixture is intentionally small but real: coder's worker uses the
   // production OpenAI streaming adapter against it. Two sequential tool calls
@@ -2784,6 +2857,8 @@ async function main() {
     })()`);
     assert.deepEqual(pathEdit, ['b.md', '你好', true, false], 'a path-only edit survives polling and hides the original approval');
 
+
+    await verifyWriteReview(cdp, home);
 
     // Inline editing replaces raw-JSON authoring for shell commands: the
     // textarea is pre-filled with the command itself and the replacement
