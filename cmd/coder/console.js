@@ -191,6 +191,7 @@ function updateConnectFocus(connected) {
   if (!connected) {
     $('decisionDialog').close();
     $('cloudDialog').close();
+    sideQuestion.clear();
     showNavigation(false);
     if ($('launcher').open) $('launcher').close();
   }
@@ -1161,6 +1162,7 @@ async function selectTask(id) {
   state.selectedDetail = null;
   hideQuoteSelectionButton();
   if (selectionChanged) {
+    sideQuestion.clear();
     $('decisionDialog').close();
     abortTranscriptStream();
     if (phoneLayout.matches) window.scrollTo(0, 0);
@@ -4445,6 +4447,7 @@ function renderDetail() {
   // so measure at this layout boundary as well as on input/tab changes.
   updateMobileComposerInset();
   renderDetailTabs(detail);
+  sideQuestion.sync(detail);
   studio.sync(detail);
   renderAssignmentControls(detail);
   renderPublication(detail);
@@ -7294,6 +7297,7 @@ async function submitRevision(event) {
 }
 
 function resetOperationalReadModels() {
+  sideQuestion.clear();
   drafts.clear();
   try { sessionStorage.removeItem(draftsKey); } catch (_) {}
   state.recoveryDraftTask = '';
@@ -7859,7 +7863,10 @@ async function applyRoute() {
 }
 
 function setView(view, updateHash = true) {
-  if (view !== 'tasks') $('decisionDialog').close();
+  if (view !== 'tasks') {
+    $('decisionDialog').close();
+    sideQuestion.clear();
+  }
   showNavigation(false);
   const normalized = VIEW_TITLES[view] ? view : 'tasks';
   hideQuoteSelectionButton();
@@ -8760,4 +8767,5 @@ function install() {
 }
 
 const studio = createStudio();
+const sideQuestion = createSideQuestion();
 install();

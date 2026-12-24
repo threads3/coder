@@ -452,7 +452,12 @@ async function startModelFixture() {
           return '';
         })
         .join('\n');
-      if (userText.includes('Summarize the weather in one short sentence.')) {
+      if (userText.includes('Separate explanation for the UI test')) {
+        const input = JSON.parse(userText);
+        const minimal = !payload.tools?.length && !toolResultCount && input.quoted_context === 'Tool path complete.' &&
+          !raw.includes('keep this private draft') && !raw.includes('fixture-tool-output');
+        writeChatCompletion(response, { role: 'assistant', content: minimal ? 'Independent response.' : 'Unexpected context.' }, 'stop');
+      } else if (userText.includes('Summarize the weather in one short sentence.')) {
         // A beginner's simple question must be able to complete without shell
         // commands or file changes. That gives the console a real worker-run
         // empty artifact case instead of a DOM-only pretend state.
@@ -3262,6 +3267,39 @@ async function main() {
     assert.ok(liveTranscript.activitySummary.includes('bash ×2'), 'real activity group summarizes repeated tool names');
     assert.ok(liveTranscript.resultText.includes('fixture-tool-output'), 'real tool result renders output');
     assert.equal(liveTranscript.assistantComplete, true, 'assistant completion renders after the real tool result');
+    const beforeQuestion = await cdp.evaluate(`(() => {
+      setDetailTab('chat');
+      const prompt = document.querySelector('#revisionPrompt');
+      const prior = prompt.value;
+      prompt.value = 'keep this private draft';
+      prompt.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#askOnly').click();
+      const field = document.querySelector('.question-text');
+      field.value = 'Separate explanation for the UI test';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('.question-latest').click();
+      return [prior, state.selectedDetail.latest_run_id, document.querySelector('.question-quote').value];
+    })()`);
+    assert.equal(beforeQuestion[2], 'Tool path complete.');
+    await runAccessibilityScan(cdp, 'independent question');
+    await cdp.evaluate(`document.querySelector('.question-send').click()`);
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('.question-result')?.textContent.includes('Independent response.')`), 'separate answer with selected context');
+    await runAccessibilityScan(cdp, 'independent answer');
+    await cdp.evaluate(`document.querySelector('.question-close').click()`);
+    await cdp.evaluate('refreshDetail(false)');
+    const afterQuestion = await cdp.evaluate(`(() => {
+      const prompt = document.querySelector('#revisionPrompt');
+      const prior = prompt.value;
+      document.querySelector('#askOnly').click();
+      document.querySelector('.question-cite').click();
+      const result = [prior, state.selectedDetail.latest_run_id, prompt.value.includes('Independent response.'),
+        document.querySelector('#transcriptList').textContent.includes('Independent response.')];
+      prompt.value = ${JSON.stringify(beforeQuestion[0])};
+      prompt.dispatchEvent(new Event('input', { bubbles: true }));
+      return result;
+    })()`);
+    assert.deepEqual(afterQuestion, ['keep this private draft', beforeQuestion[1], true, false]);
+    log('separate model question, opt-in context and task draft preservation verified');
     await waitFor(async () => {
       await cdp.evaluate('refreshDetail(false)');
       return cdp.evaluate(`state.selectedDetail.artifacts?.patch?.files > 0`);
