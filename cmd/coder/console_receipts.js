@@ -24,7 +24,8 @@ function createRevisionReceipts() {
     try {
       if (!records.size) sessionStorage.removeItem(key);
       else sessionStorage.setItem(key, JSON.stringify([...records.values()].map(
-        ({ task, thread, delivery, request, digest }) => ({ task, thread, delivery, request, digest }))));
+        ({ task, thread, delivery, request, digest, briefRevision, briefLocale, editorDigest }) =>
+          ({ task, thread, delivery, request, digest, briefRevision, briefLocale, editorDigest }))));
       return true;
     } catch (_) {
       try { sessionStorage.removeItem(key); } catch (_) {}
@@ -38,11 +39,11 @@ function createRevisionReceipts() {
       const saved = JSON.parse(sessionStorage.getItem(key) || '[]');
       if (!Array.isArray(saved)) return;
       for (const info of saved) {
-        const { task, thread, delivery, request, digest } = info || {};
+        const { task, thread, delivery, request, digest, briefRevision, briefLocale, editorDigest } = info || {};
         if (typeof task === 'string' && task && typeof thread === 'string' && thread &&
             typeof request === 'string' && typeof digest === 'string' &&
             ['input', 'steer'].includes(delivery) && /^[0-9a-f]{32}$/.test(request) && /^[0-9a-f]{64}$/.test(digest)) {
-          records.set(task, { task, thread, delivery, request, digest, restored: true });
+          records.set(task, { task, thread, delivery, request, digest, briefRevision, briefLocale, editorDigest, restored: true });
         }
       }
     } catch (_) {}
@@ -76,6 +77,7 @@ function createRevisionReceipts() {
     box.hidden = !item || !!editing || !!item.sending;
     if (box.hidden) return false;
     const changed = item.thread !== detail.thread_id;
+    const briefChanged = item.briefRevision != null && item.briefRevision !== detail.brief?.revision;
     const busy = !!item.checking || state.queueingRevision;
     const title = item.confirm ? t('Stop checking this message?') :
       item.checking ? t('Checking whether your message was saved…') : t('Message delivery is uncertain');
@@ -83,6 +85,7 @@ function createRevisionReceipts() {
       t('Check the receipt before sending again. This does not run the task.');
     if (item.confirm) help = t('This does not cancel the original message. Sending it as new could repeat the work.');
     else if (changed) help = t('The task thread changed. You can check the old request, but cannot retry it in this thread.');
+    else if (briefChanged) help = t('The original brief has changed. Check the receipt before starting a new message.');
     else if (item.edited) help = t('The draft changed. Restore the original text to retry or check its receipt.');
     else if (!item.checking) help += ' ' + t('Retry uses the original text, delivery mode and request ID.');
     if (item.volatile) help += ' ' + t('Keep this tab open. The receipt could not be saved for reload.');
@@ -90,7 +93,7 @@ function createRevisionReceipts() {
     if ($('receiptHelp').textContent !== help) $('receiptHelp').textContent = help;
     checkButton.textContent = item.confirm ? t('Keep checking') : t('Check status');
     checkButton.disabled = busy;
-    retryButton.hidden = changed || !!item.confirm;
+    retryButton.hidden = changed || briefChanged || !!item.confirm;
     retryButton.disabled = busy || !$('revisionPrompt').value.trim();
     dismiss.textContent = item.confirm ? t('Forget receipt') : t('Stop checking');
     dismiss.disabled = busy;
@@ -122,6 +125,12 @@ function createRevisionReceipts() {
       throw new Error('Unexpected revision receipt');
     }
     const same = !recovered || (typeof prompt === 'string' && await fingerprint(prompt) === item.digest);
+    // The saved user message includes the reviewed brief. The editor contains
+    // only the user's own draft. Compare both before clearing a restored draft.
+    if (recovered && same && item.editorDigest) {
+      const typed = drafts.get(item.task)?.text;
+      prompt = typed && await fingerprint(typed) === item.editorDigest ? typed : null;
+    }
     if (!active(item)) return;
     const cancelled = receipt.status === 'cancelled';
     const failed = receipt.status === 'failed';
@@ -135,6 +144,9 @@ function createRevisionReceipts() {
       state.recoveryDraftTask = '';
     }
     const editor = $('revisionPrompt');
+    // Skip once applies to the accepted submission even if the operator
+    // already started typing the next message while waiting for a reply.
+    if (accepted) taskBrief.accepted();
     if (accepted && editor.value === prompt && !state.editingOperatorMessage) {
       editor.value = '';
       editor.dispatchEvent(new Event('input'));
@@ -170,7 +182,10 @@ function createRevisionReceipts() {
 
   async function send(detail, prompt, delivery, retry) {
     const version = epoch;
-    const digest = await fingerprint(prompt);
+    const prepared = taskBrief.prepare(detail, prompt, retry);
+    if (!prepared) return;
+    const digest = await fingerprint(prepared.text);
+    const editorDigest = prepared.revision == null ? undefined : await fingerprint(prompt);
     if (version !== epoch || !state.token || state.selected !== detail.task_id || pending(detail) !== retry ||
         state.selectedDetail?.thread_id !== detail.thread_id) return;
     if (retry && (retry.thread !== detail.thread_id || retry.checking || retry.confirm)) return;
@@ -179,7 +194,7 @@ function createRevisionReceipts() {
       return;
     }
     const item = retry || {
-      task: detail.task_id, thread: detail.thread_id, digest,
+      task: detail.task_id, thread: detail.thread_id, digest, editorDigest, briefRevision: prepared.revision, briefLocale: prepared.locale,
       delivery: delivery === 'steer' ? 'steer' : 'input',
       request: hex(crypto.getRandomValues(new Uint8Array(16))),
     };
@@ -189,14 +204,19 @@ function createRevisionReceipts() {
     item.volatile = !persist();
     updateRevisionControls();
     try {
-      const receipt = await post(item, '', { prompt, delivery: item.delivery }, 20000);
+      const receipt = await post(item, '', {
+        prompt: prepared.text, delivery: item.delivery, brief_revision: item.briefRevision,
+      }, 20000);
       await accept(item, receipt, prompt, false);
     } catch (err) {
       if (!active(item)) return;
       if (!retry && [400, 403, 404, 409, 413, 422].includes(err.status)) {
         // A rejected first submission cannot be mistaken for a lost reply.
         forget(item);
-        if (state.selected === item.task) setMessage(err.message);
+        if (state.selected === item.task && err.code === 'brief_changed') {
+          taskBrief.conflict();
+          await refreshDetail(false);
+        } else if (state.selected === item.task) setMessage(err.message);
         return;
       }
       item.sending = false;

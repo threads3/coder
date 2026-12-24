@@ -112,7 +112,7 @@ const $ = (id) => document.getElementById(id);
 // t() is only for product chrome written in this file. Never pass operator,
 // model, artifact, patch, or GitHub feedback content through it: user evidence
 // must remain byte-for-byte visible and must not be altered by a dictionary.
-const t = (text, vars) => window.coderI18n ? window.coderI18n.t(text, vars) : text;
+const t = (text, vars, locale) => window.coderI18n ? window.coderI18n.t(text, vars, locale) : text;
 // The worker notice is static explanatory copy until authenticated discovery
 // replaces it. Keep the initial value so clearing the operator token can
 // remove every piece of authenticated operational data without depending on
@@ -195,6 +195,7 @@ function updateConnectFocus(connected) {
     $('branchChoices')?.close();
     sideQuestion.clear();
     sourceReview.clear();
+    taskBrief.clear();
     showNavigation(false);
     if ($('launcher').open) $('launcher').close();
   }
@@ -1175,6 +1176,7 @@ async function selectTask(id) {
   if (selectionChanged) {
     sideQuestion.clear();
     sourceReview.clear();
+    taskBrief.clear();
     $('decisionDialog').close();
     abortTranscriptStream();
     if (phoneLayout.matches) window.scrollTo(0, 0);
@@ -7263,7 +7265,8 @@ function updateRevisionControls() {
   submit.textContent = editing ? t('Update') : receipt?.sending ? t('Sending…') : t('Send');
   form.classList.toggle('editing-queued-message', !!editing);
   const unresolved = revisionReceipts.sync(detail, editing);
-  submit.disabled = !detail.task_id || !detail.thread_id || state.queueingRevision || unresolved || !hasText || (!!editing && !editingStillSafe);
+  const briefChanged = taskBrief.sync(detail, receipt);
+  submit.disabled = briefChanged || !detail.task_id || !detail.thread_id || state.queueingRevision || unresolved || !hasText || (!!editing && !editingStillSafe);
   if (!detail.task_id) hint.textContent = '';
   else if (!detail.thread_id) hint.textContent = t('This task has no service thread, so chat input cannot be admitted.');
   else if (editing) {
@@ -7272,7 +7275,8 @@ function updateRevisionControls() {
       : (editingRow && recallableOperatorMessage(editingRow) && !editingBaseCurrent
         ? t('This queued input changed elsewhere; Esc restores your draft, then press Edit again for the latest text.')
         : t('This queued input is no longer editable; Esc restores your previous draft.'));
-  } else if (receipt?.sending) hint.textContent = t('Waiting for a receipt from the service…');
+  } else if (briefChanged) hint.textContent = t('Review the updated task brief before sending.');
+  else if (receipt?.sending) hint.textContent = t('Waiting for a receipt from the service…');
   else if (unresolved) hint.textContent = '';
   else if (!hasText) hint.textContent = t('Type a message to enable Send') + (latestRecallableOperatorMessage() ? t(' · ↑ edits the latest queued input') : '');
   else if (thread.status === 'ready') hint.textContent = t('Enter sends · Shift+Enter inserts a newline');
@@ -7339,6 +7343,11 @@ async function submitRevision(event, retry = null) {
   // Enter and requestSubmit can bypass disabled buttons. Only the explicit
   // retry action can reuse an unresolved submission, never an ordinary send.
   if (editing ? retry : revisionReceipts.pending(detail) !== retry) return;
+  if (!editing && !retry && taskBrief.sync(detail, null)) {
+    updateRevisionControls();
+    setMessage(t('Review the updated task brief before sending.'));
+    return;
+  }
   state.queueingRevision = true;
   updateRevisionControls();
   try {
@@ -7381,6 +7390,7 @@ async function submitRevision(event, retry = null) {
 function resetOperationalReadModels() {
   sideQuestion.clear();
   sourceReview.clear();
+  taskBrief.clear();
   revisionReceipts.clear();
   drafts.clear();
   try { sessionStorage.removeItem(draftsKey); } catch (_) {}
@@ -7953,6 +7963,7 @@ function setView(view, updateHash = true) {
     $('branchChoices')?.close();
     sideQuestion.clear();
     sourceReview.clear();
+    taskBrief.close();
   }
   showNavigation(false);
   const normalized = VIEW_TITLES[view] ? view : 'tasks';
@@ -8861,5 +8872,6 @@ function install() {
 
 const studio = createStudio();
 const sideQuestion = createSideQuestion();
+const taskBrief = createTaskBrief();
 const revisionReceipts = createRevisionReceipts();
 install();

@@ -44,10 +44,16 @@ func (s *Service) QueueOperatorMessageKind(ctx context.Context, task, thread, pr
 // QueueOperatorMessageWithKey accepts retries of one revision. A receipt
 // confirms storage only. It cannot report an external tool's outcome.
 func (s *Service) QueueOperatorMessageWithKey(ctx context.Context, task, thread, prompt, operatorPrompt, kind, key string) (ServiceOperatorMessage, error) {
+	return s.QueueCheckedRevision(ctx, task, thread, prompt, operatorPrompt, kind, key, nil)
+}
+
+// QueueCheckedRevision can condition a new message on the task brief version
+// the operator saw. Both prompts already contain the exact reviewed text.
+func (s *Service) QueueCheckedRevision(ctx context.Context, task, thread, prompt, operatorPrompt, kind, key string, brief *int64) (ServiceOperatorMessage, error) {
 	if s == nil || s.store == nil || s.store.messages == nil {
 		return ServiceOperatorMessage{}, errors.New("service operator message store is unavailable")
 	}
-	message, created, err := s.store.messages.createMessage(ctx, task, thread, prompt, operatorPrompt, kind, key)
+	message, created, err := s.store.messages.createCheckedMessage(ctx, task, thread, prompt, operatorPrompt, kind, key, brief)
 	if err != nil || !created {
 		return message, err
 	}

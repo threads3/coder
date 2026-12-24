@@ -158,6 +158,9 @@ func newServiceOperatorMessageStore(ctx context.Context, db *sql.DB, d log.SQLDi
 	if _, err := db.ExecContext(ctx, serviceOperatorMessageDDL(d)); err != nil {
 		return nil, fmt.Errorf("initialize service operator message schema: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, taskBriefDDL(d)); err != nil {
+		return nil, fmt.Errorf("initialize task brief schema: %w", err)
+	}
 	if err := ensureServiceOperatorMessageKindColumn(ctx, db, d); err != nil {
 		return nil, fmt.Errorf("migrate service operator message schema: %w", err)
 	}
@@ -351,6 +354,15 @@ func revisionMessageID(task, key string) string {
 }
 
 func (s *ServiceOperatorMessageStore) createMessage(ctx context.Context, task, thread, prompt, operatorPrompt, kind, key string) (ServiceOperatorMessage, bool, error) {
+	return s.createCheckedMessage(ctx, task, thread, prompt, operatorPrompt, kind, key, nil)
+}
+
+func (s *serviceOperatorMessageStore) lockMessages(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, s.query(`UPDATE coder_service_lifecycle_locks SET revision=revision+1 WHERE `+s.eq("scope")), s.eqArgs(s.scope)...)
+	return err
+}
+
+func (s *ServiceOperatorMessageStore) createCheckedMessage(ctx context.Context, task, thread, prompt, operatorPrompt, kind, key string, brief *int64) (ServiceOperatorMessage, bool, error) {
 	var id string
 	if key == "" {
 		generated, err := newServiceOperatorMessageID()
@@ -383,7 +395,7 @@ func (s *ServiceOperatorMessageStore) createMessage(ctx context.Context, task, t
 	// lock) makes sequence allocation monotonic without relying on machine
 	// clocks or database-specific autoincrement spellings in a composite-key
 	// table.
-	if _, err := tx.ExecContext(ctx, s.store.query(`UPDATE coder_service_lifecycle_locks SET revision=revision+1 WHERE `+s.store.eq("scope")), s.store.eqArgs(s.store.scope)...); err != nil {
+	if err := s.store.lockMessages(ctx, tx); err != nil {
 		return ServiceOperatorMessage{}, false, fmt.Errorf("lock service operator message sequence: %w", err)
 	}
 	if key != "" {
@@ -401,6 +413,17 @@ func (s *ServiceOperatorMessageStore) createMessage(ctx context.Context, task, t
 			return ServiceOperatorMessage{}, false, ErrRevisionKeyConflict
 		default:
 			return existing, false, nil
+		}
+	}
+	// A receipt for this exact prompt wins over changes made after admission.
+	// Only new messages need to be checked against today's task brief.
+	if brief != nil {
+		current, err := s.store.readBrief(ctx, tx, task, thread)
+		if err != nil {
+			return ServiceOperatorMessage{}, false, err
+		}
+		if current.Revision != *brief {
+			return ServiceOperatorMessage{}, false, ErrBriefChanged
 		}
 	}
 	if err := tx.QueryRowContext(ctx, s.store.query(`SELECT COALESCE(MAX(message_seq),0)+1 FROM coder_service_operator_messages WHERE `+s.store.eq("scope")), s.store.eqArgs(s.store.scope)...).Scan(&message.Sequence); err != nil {

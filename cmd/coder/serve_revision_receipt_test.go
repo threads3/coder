@@ -11,7 +11,8 @@ import (
 	"github.com/threads3/threads3/log"
 )
 
-func TestRevisionReceiptsAfterRestart(t *testing.T) {
+func newRevisionAPI(t *testing.T) (string, workspace.Workspace, *t3.Service, *httptest.Server) {
+	t.Helper()
 	ctx := t.Context()
 	state := coderTestRoot(t)
 	item, err := workspace.Prepare(ctx, provisionTestRepo(t, coderTestRoot(t), "project"), state, false)
@@ -48,6 +49,13 @@ func TestRevisionReceiptsAfterRestart(t *testing.T) {
 	}
 	control := serviceControl{state: state, service: service}
 	api := httptest.NewServer(control.handler(token, service.Handler()))
+	return state, item, service, api
+}
+
+func TestRevisionReceiptsAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	const token = "control-token"
+	state, item, service, api := newRevisionAPI(t)
 	closed := false
 	defer func() {
 		if !closed {
