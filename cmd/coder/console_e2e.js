@@ -3247,6 +3247,44 @@ async function main() {
         $('deliveryModeSelect').value = oldMode;
         state.recoveryDraftTask = '';
         renderChatRunStatus({items: []});
+        const savedRecord = state.transcripts.get(detail.task_id);
+        const record = { threadID: detail.thread_id, items: [
+          {seq: 1, id: 'input', type: 'agent/input', data: {key: 'operator-message/request'}},
+          {seq: 2, id: 'cap', parent: 'input', type: 'deep.budget_exhausted', data: {reason: 'output_tokens', used: 27, limit: 25}},
+          {seq: 3, id: 'reply', parent: 'cap', type: 'message', data: {role: 'assistant', content: [{type: 'text', text: 'Files are ready'}]}},
+        ]};
+        const blocked = {items: [{id: 'current', status: 'done'}]};
+        const messages = detail.operator_messages;
+        detail.operator_messages = [{run_id: 'current', id: 'request'}];
+        state.transcripts.set(detail.task_id, record);
+        state.runs.set(detail.task_id, blocked);
+        try {
+          detail.artifacts.patch.file_names = ['draft.csv'];
+          renderPublication(detail);
+          renderChatRunStatus(blocked);
+          if ($('chatDeliveryTitle').textContent !== 'Files saved so far' ||
+              $('recoveryPanel').classList.contains('hidden') ||
+              !$('recoveryCopy').textContent.includes('27 / 25')) throw new Error('budget wrap-up treated as success');
+          input.value = '';
+          $('prepareRecovery').click();
+          if (!input.value.includes('unfinished') || $('deliveryModeSelect').value !== 'input') throw new Error('budget recovery must open a new input');
+          input.value = oldInput;
+          input.dispatchEvent(new Event('input'));
+          $('deliveryModeSelect').value = oldMode;
+          state.recoveryDraftTask = '';
+          detail.operator_messages[0].id = 'newer';
+          renderChatRunStatus(blocked);
+          if (!$('recoveryPanel').classList.contains('hidden')) throw new Error('stale budget event from previous run');
+          detail.operator_messages[0].id = 'request';
+          record.items.push({seq: 4, id: 'later', parent: 'reply', type: 'message', data: {role: 'assistant', content: [{type: 'text', text: 'budget exhausted'}]}});
+          renderChatRunStatus(blocked);
+          if (!$('recoveryPanel').classList.contains('hidden')) throw new Error('model prose is not an exhaustion event');
+        } finally {
+          delete detail.artifacts.patch.file_names;
+          detail.operator_messages = messages;
+          if (savedRecord) state.transcripts.set(detail.task_id, savedRecord);
+          else state.transcripts.delete(detail.task_id);
+        }
         const incomplete = ['failed', 'cancelled', 'outcome_unknown'].map(status => {
           state.runs.set(detail.task_id, {items: [{id: 'older', status: 'done'}, {id: 'current', status}]});
           renderPublication(detail);

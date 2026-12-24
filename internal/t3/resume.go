@@ -142,7 +142,7 @@ func (s *session) Resume(ctx context.Context, thread, raw string, emit func(Even
 	if err != nil {
 		return Result{}, err
 	}
-	return consume(ctx, emit, func(ctx context.Context) iter.Seq2[agent.Event, error] {
+	return s.consume(ctx, emit, func(ctx context.Context) iter.Seq2[agent.Event, error] {
 		return s.a.ResumeStream(ctx, thread, answers)
 	})
 }

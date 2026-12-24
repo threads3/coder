@@ -2138,7 +2138,7 @@ function pairTranscriptTools(branch) {
 }
 
 const shellToolNames = new Set(['bash', 'shell', 'sh', 'exec', 'run_command', 'execute']);
-const editToolNames = new Set(['write_file', 'edit_file', 'apply_patch', 'multi_edit', 'notebook_edit']);
+const editToolNames = new Set(['create_table_report', 'write_file', 'edit_file', 'apply_patch', 'multi_edit', 'notebook_edit']);
 const readToolNames = new Set(['read_file', 'list_dir', 'ls', 'glob', 'grep', 'search', 'bash_output']);
 
 function toolCategoryKey(name) {
@@ -4091,6 +4091,20 @@ function renderChatDeliveryNudge(detail) {
     button.textContent = t('Open results');
     return;
   }
+  if (latestBudgetStop(detail, thread, runs)) {
+    nudge.classList.add('hidden');
+    delete button.dataset.targetTab;
+    if (!patchAvailable || artifacts.patch.empty) return;
+    const paths = (artifacts.patch.file_names || []).filter(name => !detail.input_files?.includes(name));
+    if (!paths.length && !artifacts.patch.excluded_files) return;
+    nudge.classList.remove('hidden');
+    nudge.classList.add('interim');
+    button.dataset.targetTab = 'artifacts';
+    $('chatDeliveryTitle').textContent = t('Files saved so far');
+    $('chatDeliveryCopy').textContent = paths.slice(0, 3).join(' · ') || t('Review the files and checks for this task.');
+    button.textContent = t('Open results');
+    return;
+  }
   if (canDeliver && (published || (patchAvailable && (!artifacts.patch.empty || artifacts.patch.excluded_files > 0)))) {
     nudge.classList.remove('hidden');
     button.dataset.targetTab = 'delivery';
@@ -4145,7 +4159,7 @@ function renderChatDeliveryNudge(detail) {
       const names = artifacts.patch?.file_names || task?.artifact_files || [];
       const files = names.filter(name => !detail.input_files?.includes(name));
       if (!files.length && names.length) {
-        $('chatDeliveryTitle').textContent = t('Review available files');
+        $('chatDeliveryTitle').textContent = t('Only attachment names are listed');
         files.push(...names);
       }
       $('chatDeliveryCopy').textContent = Array.isArray(files) && files.length
@@ -4614,6 +4628,11 @@ async function refreshSelectedPublicationStatus(options = {}) {
 
 function renderDetail() {
   const detail = state.selectedDetail;
+  // Measure before the studio, recovery and delivery rows resize the chat.
+  // A new row can otherwise make a reader who was at the end look scrolled up.
+  const scroller = $('chatScroll');
+  const following = scroller.clientHeight > 0 &&
+    scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   $('detailEmpty').classList.toggle('hidden', !!detail);
   $('detailPanelArtifacts').classList.toggle('standalone-result', !!detail?.empty_workspace);
   $('detailContent').classList.toggle('hidden', !detail);
@@ -4670,6 +4689,10 @@ function renderDetail() {
   renderRestoreHistory(detail.restore_history || [], detail.restore_history_error || '');
   updateRevisionControls();
   updateRestoreControls();
+  if (following) {
+    scroller.scrollTop = scroller.scrollHeight;
+    updateScrollToBottomButton();
+  }
 }
 
 // Grants apply only to an exact, simple read command in the selected thread.
@@ -4772,6 +4795,10 @@ function approvalTargetSummary(tool, args) {
   if (!rawPath) return '';
   const folded = foldWorkspacePaths(rawPath);
   const size = typeof args.content === 'string' ? new TextEncoder().encode(args.content).byteLength : 0;
+  if (tool === 'create_table_report') {
+    const files = [args.detail, args.summary].filter(name => typeof name === 'string' && name).join(' · ');
+    return t('create {path} from {files} without overwriting an existing file', { path: folded, files });
+  }
   if (tool === 'write_file') {
     return size
       ? t('write {path} in the task workspace ({size} bytes; overwrites any existing file)', { path: folded, size })
@@ -4794,7 +4821,7 @@ function approvalScopeSummary(tool, args) {
     }
     return t('Approving runs this shell command in the task workspace sandbox. It cannot modify files outside the workspace.');
   }
-  if (tool === 'write_file' || tool === 'edit_file') {
+  if (tool === 'write_file' || tool === 'edit_file' || tool === 'create_table_report') {
     if (state.selectedDetail?.in_place) return t('This task writes directly to your original folder.');
     return t('This change applies in the task workspace.');
   }
@@ -5503,6 +5530,7 @@ function currentActivityCopy(activity) {
   const tool = activity.tool;
   if (!tool) return t('Composing the reply — no tool is currently executing.');
   const path = typeof tool.input.path === 'string' ? foldWorkspacePaths(tool.input.path) : '';
+  if (tool.name === 'create_table_report') return t('Building offline report {path}', { path });
   if (tool.name === 'write_file' || tool.name === 'edit_file') {
     return path ? t('Writing file {path}', { path }) : t('Writing a file');
   }
@@ -5516,30 +5544,66 @@ function currentActivityCopy(activity) {
   return t('Using tool {tool}', { tool: tool.name });
 }
 
+// A provider can end a budget-forced answer normally. Bind the durable
+// middleware event to the last reply on this branch, never to answer text,
+// another worker's run, an older turn or a pending approval.
+function latestBudgetStop(detail, thread, runs) {
+  const current = latestTaskRun(detail, runs.items);
+  if (!detail.task_id || runs.error || current?.status !== 'done' || thread.status !== 'ready' ||
+      thread.pending?.length || runs.items?.some(cancelableRun)) return null;
+  const record = state.transcripts.get(detail.task_id);
+  if (record?.threadID !== detail.thread_id || !record?.items?.length || record.error) return null;
+  const { branch } = activeTranscriptBranch(record.items);
+  const last = branch.findLastIndex(entry => transcriptMessage(entry));
+  if (last < 1 || transcriptMessage(branch[last]).role !== 'assistant' ||
+      branch.slice(last + 1).some(e => e.type === 'agent/input' || e.type === 'agent.inbox')) return null;
+  const hit = branch[last - 1];
+  if (hit.type !== 'deep.budget_exhausted') return null;
+  const data = hit.data;
+  if (!data || !Number.isFinite(data.used) || !Number.isFinite(data.limit) || data.limit <= 0 || data.used < data.limit) return null;
+  const messages = (detail.operator_messages || []).filter(m => m.run_id === current.id);
+  // A refresh can observe the new run before its transcript arrives.
+  if (messages.length && !messages.some(m => record.headInputKeys?.has('operator-message/' + m.id) ||
+      branch.some(e => e.type === 'agent/input' && e.data?.key === 'operator-message/' + m.id ||
+        e.type === 'agent.inbox' && e.data?.id === 'operator-message/' + m.id))) return null;
+  const labels = {
+    turns: t('model calls'), input_tokens: t('input tokens'), output_tokens: t('output tokens'),
+    cost_usd: t('model cost (USD)'), duration_seconds: t('elapsed seconds'),
+  };
+  if (!Object.hasOwn(labels, data.reason)) return null;
+  const format = value => value.toLocaleString(undefined, { maximumSignificantDigits: 7 });
+  return t('Limit reached for {resource} ({used} / {limit}). Check what is still missing before continuing.', {
+    resource: labels[data.reason], used: format(data.used), limit: format(data.limit),
+  });
+}
+
 function renderRecovery(detail, thread, runs) {
   const panel = $('recoveryPanel');
   const latest = latestTaskRun(detail, runs.items);
-  const recoverable = detail.task_id && !runs.error && !thread.pending?.length
+  const budget = latestBudgetStop(detail, thread, runs);
+  const recoverable = !!budget || detail.task_id && !runs.error && !thread.pending?.length
     && !runs.items?.some(cancelableRun) && ['failed', 'cancelled'].includes(latest?.status);
   panel.classList.toggle('hidden', !recoverable);
   if (!recoverable) return;
   const stopped = latest.status === 'cancelled';
-  $('recoveryTitle').textContent = stopped ? t('Stopped before completion') : t('This attempt failed');
-  $('recoveryCopy').textContent = stopped
+  $('recoveryTitle').textContent = budget ? t('Run limit reached') : stopped ? t('Stopped before completion') : t('This attempt failed');
+  $('recoveryCopy').textContent = budget || (stopped
     ? t('Previous changes may remain. Review the files before continuing.')
-    : t('See Progress for the error. Check existing changes before continuing.');
+    : t('See Progress for the error. Check existing changes before continuing.'));
   const button = $('prepareRecovery');
-  button.textContent = t('Prepare a follow-up');
+  button.textContent = budget ? t('Draft a continuation') : t('Prepare a follow-up');
   button.disabled = !!state.editingOperatorMessage || state.queueingRevision;
   button.onclick = () => {
     const input = $('revisionPrompt');
     if (state.selected !== detail.task_id || state.editingOperatorMessage || state.queueingRevision) return;
     if (!input.value.trim()) {
       if (!detail.remote) {
-        $('deliveryModeSelect').value = 'steer';
+        $('deliveryModeSelect').value = budget ? 'input' : 'steer';
         state.recoveryDraftTask = detail.task_id;
       }
-      input.value = t('Check the existing files and last step first. Continue only the unfinished work. Ask me before repeating any action whose outcome is uncertain.');
+      input.value = budget
+        ? t('Continue the unfinished work using the results already gathered. Prioritize missing deliverables. Preserve existing work and ask before repeating any action with an uncertain outcome.')
+        : t('Check the existing files and last step first. Continue only the unfinished work. Ask me before repeating any action whose outcome is uncertain.');
       input.dispatchEvent(new Event('input'));
     }
     input.focus();

@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="{{if .Chinese}}zh-CN{{else}}en{{end}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>{{.Title}}</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#172841;--muted:#52627a;--border:#dbe3ed;--accent:#145e52;--soft:#ecf6f2}
+body{margin:0;background:#f5f7fa;color:var(--ink);font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1140px;padding:38px 28px 64px;margin:auto}
+h1,h2,p,dl,dd{margin:0;overflow-wrap:anywhere}
+header{border-left:4px solid var(--accent);padding-left:18px;margin-bottom:24px}
+h1{font-size:clamp(24px,3.6vw,35px);letter-spacing:-.025em;line-height:1.25}
+header p{max-width:86ch;color:var(--muted);margin-top:10px;white-space:pre-wrap}
+h2{font-size:18px;letter-spacing:-.01em}
+section{background:white;border:1px solid var(--border);border-radius:16px;margin-top:20px;overflow:hidden}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr));gap:12px}
+dl:has(>div:nth-child(6):last-child){grid-template-columns:repeat(3,minmax(0,1fr))}
+dl:has(>div:nth-child(7)){grid-template-columns:repeat(4,minmax(0,1fr))}
+dl div{background:#fff;border:1px solid var(--border);border-radius:14px;padding:15px 18px;min-width:0}
+dt{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+dd{font-size:clamp(19px,1.65vw,23px);font-weight:650;letter-spacing:-.03em;margin-top:5px}
+.line{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:18px 20px}
+.line h2{margin-right:auto}
+.tools{display:flex;gap:12px;align-items:end;flex-wrap:wrap;padding:0 20px 16px}
+label{display:grid;gap:5px;font-size:13px;color:var(--muted);flex:1 1 180px;min-width:0;overflow-wrap:anywhere}
+label.query{flex-grow:2}
+input,select,button{font:inherit;font-size:14px;height:42px;border-radius:9px;background:white;color:var(--ink);border:1px solid #becad9;padding:0 12px;max-width:100%;min-width:0}
+button{font-weight:600;cursor:pointer}
+button:hover:not(:disabled){background:var(--soft)}
+button:disabled{opacity:.5;cursor:default}
+button#download{background:var(--accent);color:white;border-color:var(--accent)}
+button#download:hover{background:#0b483f}
+:focus-visible{outline:3px solid #2577c5;outline-offset:2px}
+.scroll{overflow:auto;max-height:480px;border-top:1px solid var(--border)}
+table{width:100%;border-collapse:separate;border-spacing:0;text-align:left;font-size:14px}
+th,td{padding:11px 18px;white-space:pre;vertical-align:top;border-bottom:1px solid #edf0f4}
+tbody tr:last-child td{border-bottom:0}
+th{position:sticky;top:0;z-index:1;background:#f3f6fa;color:var(--muted);font-weight:600}
+td.num,th.num{text-align:right}
+tbody tr:hover{background:#f5fafa}
+#count{padding:3px 10px;border-radius:20px;background:var(--soft);color:var(--accent);font-weight:600;font-size:13px}
+#empty{padding:32px;text-align:center;color:var(--muted)}
+#pager{border-top:1px solid var(--border);color:var(--muted);font-size:14px}
+#pager[hidden]{display:none}
+footer{font-size:13px;color:var(--muted);margin:16px 4px}
+[hidden]{display:none!important}
+#snapshot{margin:0 20px 16px;color:var(--muted);font-size:14px}
+@media(max-width:780px){dl:has(>div:nth-child(6):last-child),dl:has(>div:nth-child(7)){grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:580px){main{padding:26px 12px}header{padding-left:12px}.line,.tools{padding-left:14px;padding-right:14px}.line{gap:8px}
+dl{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}dl div{padding:12px}
+input,select,button{height:44px;font-size:16px}button{font-size:14px}.tools button{flex:1 1 auto}th,td{padding:10px 13px}}
+@media print{body{background:white}main{padding:0}.tools,#pager,#download{display:none}.scroll{max-height:none;overflow:visible}th,td{font-size:10px;white-space:pre-wrap;overflow-wrap:anywhere;padding:4px}}
+</style></head>
+{{define "snapshot"}}<thead><tr>{{range .Columns}}<th scope="col">{{.}}</th>{{end}}</tr></thead><tbody>{{range .Preview}}<tr>{{range .}}<td>{{.}}</td>{{end}}</tr>{{end}}</tbody>{{end}}
+<body><main>
+<header><h1>{{.Title}}</h1>{{if .Note}}<p>{{.Note}}</p>{{end}}</header>
+{{if .Metrics}}<dl>{{range .Metrics}}<div><dt>{{.Label}}</dt><dd>{{.Value}}</dd></div>{{end}}</dl>{{end}}
+{{if .Summary}}<section aria-labelledby="overview"><div class="line"><h2 id="overview">{{if .Chinese}}整体汇总{{else}}Overall summary{{end}}</h2></div>
+<div class="scroll" tabindex="0" role="region" aria-labelledby="overview"><table id="summary" aria-labelledby="overview">{{template "snapshot" .Summary}}</table></div></section>{{end}}
+<section aria-labelledby="heading">
+<div class="line"><h2 id="heading">{{if .Chinese}}明细{{else}}Details{{end}}</h2><span id="count" role="status">{{len .Detail.Rows}} {{if .Chinese}}条记录{{else}}rows{{end}}</span></div>
+<p id="snapshot">{{if .Chinese}}静态预览最多显示每张表的前 50 行。下载报告并在浏览器中打开，即可筛选、搜索和导出。{{else}}This preview shows up to 50 rows per table. Open the downloaded report in a browser to filter, search and export.{{end}}</p>
+<div class="tools" id="controls" hidden>
+{{if .FilterBy}}<label>{{.FilterBy}}<select id="filter"></select></label>{{end}}
+<label class="query">{{if .Chinese}}搜索全部列{{else}}Search all columns{{end}}<input type="search" id="search" autocomplete="off" placeholder="{{if .Chinese}}输入关键词{{else}}Enter a keyword{{end}}"></label>
+<button id="reset" type="button">{{if .Chinese}}重置{{else}}Reset{{end}}</button>
+<button id="download" type="button">{{if .Chinese}}下载筛选结果 CSV{{else}}Download filtered CSV{{end}}</button>
+</div>
+<div class="scroll" tabindex="0" role="region" aria-labelledby="heading"><table id="detail" aria-labelledby="heading">{{template "snapshot" .Detail}}</table>
+<p id="empty" hidden>{{if .Chinese}}没有符合条件的记录，请调整筛选或搜索词。{{else}}No rows match. Try another filter or search.{{end}}</p></div>
+<div id="pager" class="line" hidden><button id="prev" type="button">{{if .Chinese}}上一页{{else}}Previous{{end}}</button><span id="position" aria-live="polite"></span><button id="next" type="button">{{if .Chinese}}下一页{{else}}Next{{end}}</button></div>
+</section>
+<footer>{{if .Chinese}}离线报告 · 筛选只影响明细。下载包含所有匹配行。{{else}}Offline report · Filters apply to details only. Downloads include every matching row.{{end}} <span id="protected"></span></footer>
+<noscript>{{if .Chinese}}请在支持 JavaScript 的浏览器中打开下载的报告。{{else}}Open the downloaded file in a browser with JavaScript enabled.{{end}}</noscript>
+</main>
+<script>
+'use strict';
+const data = {{.Detail}}, summary = {{.Summary}}, index = {{.Filter}}, zh = {{.Chinese}};
+const byID = id => document.getElementById(id);
+const number = /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)$/;
+function setup(id, table) {
+  const target = byID(id);
+  target.replaceChildren();
+  const numeric = table.Columns.map((_, i) => table.Rows.length > 0 && table.Rows.every(row => number.test(row[i])));
+  const row = target.createTHead().insertRow();
+  table.Columns.forEach((text, i) => {
+    const th = document.createElement('th');
+    th.scope = 'col';
+    th.textContent = text;
+    if (numeric[i]) th.className = 'num';
+    row.append(th);
+  });
+  const body = target.createTBody();
+  return rows => {
+    const fragment = document.createDocumentFragment();
+    for (const values of rows) {
+      const tr = document.createElement('tr');
+      values.forEach((text, i) => {
+        const cell = tr.insertCell();
+        cell.textContent = text;
+        if (numeric[i]) cell.className = 'num';
+      });
+      fragment.append(tr);
+    }
+    body.replaceChildren(fragment);
+    target.parentElement.scrollTop = 0;
+  };
+}
+if (summary) setup('summary', summary)(summary.Rows);
+const render = setup('detail', data);
+const filter = byID('filter');
+const query = byID('search');
+if (filter) {
+  filter.add(new Option(zh ? '全部' : 'All', ''));
+  for (const key of new Set(data.Rows.map(row => row[index]))) {
+    filter.add(new Option(key || (zh ? '空值' : 'Blank'), key));
+  }
+}
+let rows = data.Rows, page = 0;
+const size = 50;
+function show() {
+  render(rows.slice(page * size, (page + 1) * size));
+  byID('empty').hidden = rows.length !== 0;
+  byID('count').textContent = zh ? rows.length + ' 条记录' : rows.length + (rows.length === 1 ? ' row' : ' rows');
+  byID('pager').hidden = rows.length <= size;
+  byID('position').textContent = (page + 1) + ' / ' + Math.max(1, Math.ceil(rows.length / size));
+  byID('prev').disabled = !page;
+  byID('next').disabled = (page + 1) * size >= rows.length;
+}
+function apply() {
+  const term = query.value.trim().toLowerCase();
+  rows = data.Rows.filter(row =>
+    (!filter || !filter.selectedIndex || row[index] === filter.value) &&
+    (!term || row.some(text => text.toLowerCase().includes(term))));
+  page = 0;
+  show();
+}
+filter?.addEventListener('change', apply);
+query.addEventListener('input', apply);
+byID('reset').onclick = () => { if (filter) filter.selectedIndex = 0; query.value = ''; apply(); };
+byID('prev').onclick = () => { if (page) { page--; show(); } };
+byID('next').onclick = () => { if ((page + 1) * size < rows.length) { page++; show(); } };
+function formula(value) {
+  return /^[\s\u0000-\u001f]*[=+\-@＝＋－＠]/u.test(value) && !number.test(value.trim());
+}
+if ([data.Columns,...data.Rows].some(row => row.some(formula))) {
+  byID('protected').textContent = zh ? '下载时，疑似公式的文本将加上单引号前缀。' : 'Potential formulas get an apostrophe prefix in the CSV.';
+}
+function csvCell(text) {
+  if (formula(text)) text = "'" + text;
+  return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+}
+byID('download').onclick = () => {
+  const csv = [data.Columns, ...rows].map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n';
+  const url = URL.createObjectURL(new Blob(['\ufeff', csv], {type:'text/csv;charset=utf-8'}));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = zh ? '筛选明细.csv' : 'filtered-details.csv';
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+};
+window.addEventListener('beforeprint', () => render(rows));
+window.addEventListener('afterprint', show);
+show();
+byID('snapshot').remove();
+byID('controls').hidden = false;
+</script></body></html>

@@ -113,6 +113,20 @@ If a file changes while you read it, the console refreshes the comparison and as
 - Earlier threads, automatic operations, ordinary approvals, shell commands and patches retain their existing rules. The check runs immediately before execution. It does not lock the filesystem against another writer racing that operation.
 - API clients can request a preview using an authenticated `POST /coder/v1/tasks/{id}/write-preview` with `thread_id`, `tool` and `args`. Only send `approve_if` or `edit_if` when the pending request offers that decision. Include the returned `condition` unchanged, plus the exact reviewed `args` for `edit_if`. A queue receipt acknowledges submission. Check the tool outcome for execution.
 
+## Deliver a report you can use offline
+
+Attach the source data and explain what to count, what to exclude and who will use the result. For example, “Calculate refunds by store. Save a store summary and a detailed CSV. Give me an offline HTML report with a store filter and downloadable rows. Check the totals against the original.”
+
+Large CSV, TSV and JSON Lines reads show a sample by default. Coder can use a local parser on the complete input. To inspect a specific window, request an explicit offset or line limit. The built-in report takes one UTF-8 detail CSV or TSV and an optional summary file from the top of the workspace. It creates a new HTML file. Existing reports stay intact.
+
+The preview is static. Open the downloaded report to search and filter details. The download button includes all matching pages. The summary stays fixed. **Sharing the HTML shares all embedded rows**, even when a filter is selected. Check totals and identify any unverified figures before sending it on.
+
+## Continue after a run limit
+
+**Run limit reached** shows the resource and the amount used before Coder gave its closing answer. A single call and the final reply can take usage above the configured threshold. Review the files saved so far. **Draft a continuation** fills an empty composer without sending anything. Edit it and send when ready. An existing draft is preserved. A fresh input starts a new budget.
+
+For headless tasks, the closing text remains available and the command exits with 11. The JSONL result is `blocked` with a reason beginning with `budget_exhausted:`. Use `coder task revise <task-id> --prompt <text>` to send the next instruction.
+
 ## Check an interrupted step
 
 When a tool starts, its result may take a while to arrive. A queued or running task can still be stopped. If the task has stopped and the result is missing, open **Check the last step**. Read the exact command or target and inspect the affected file or external record.

@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -532,7 +533,7 @@ func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
 		shown[item.ID] = true
 		assignment, hasAssignment := assignments[item.ID]
 		summary := withServiceAssignment(c.summarizeLocalServiceTask(r.Context(), item, c.service.WorkspaceRegistered(item.ID)), assignment, hasAssignment)
-		summary.ArtifactFiles = serviceArtifactFileNames(c.state, item.ID, 30)
+		summary.ArtifactFiles = serviceArtifactFileNames(c.state, item.ID, 30, item.InputFiles)
 		out.Tasks = append(out.Tasks, summary)
 	}
 	for _, warning := range warnings {
@@ -870,7 +871,7 @@ func summarizeServiceArtifactParts(patchAvailable bool, patchSize int64, readArt
 // become a second path-resolution implementation with its own traversal
 // exposure. Missing or corrupt metadata simply yields no names — search
 // absence is the honest projection of "no recorded delivery".
-func serviceArtifactFileNames(state, id string, limit int) []string {
+func serviceArtifactFileNames(state, id string, limit int, inputs []string) []string {
 	task, err := workspace.TaskDir(state, id)
 	if err != nil {
 		return nil
@@ -893,7 +894,11 @@ func serviceArtifactFileNames(state, id string, limit int) []string {
 	if json.Unmarshal(raw, &patch) != nil {
 		return nil
 	}
-	names := patch.Files
+	// The patch includes staged attachments. Keep the session list focused
+	// on new paths without hiding same-name edits from the full patch view.
+	names := slices.DeleteFunc(patch.Files, func(name string) bool {
+		return slices.Contains(inputs, name)
+	})
 	if len(names) > limit {
 		names = names[:limit]
 	}

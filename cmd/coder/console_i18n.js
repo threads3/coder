@@ -7,6 +7,19 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Continue the unfinished work using the results already gathered. Prioritize missing deliverables. Preserve existing work and ask before repeating any action with an uncertain outcome.": "沿用已核实的结果，优先补齐缺少的交付物，只继续未完成的工作。保留已有成果，结果不确定的操作请先问我再重复执行。",
+    "model calls": "模型调用次数",
+    "input tokens": "输入 token 数",
+    "output tokens": "输出 token 数",
+    "model cost (USD)": "模型费用（美元）",
+    "elapsed seconds": "运行时长（秒）",
+    "Limit reached for {resource} ({used} / {limit}). Check what is still missing before continuing.": "{resource}已达上限（{used} / {limit}）。继续前，请先核对还有哪些工作没完成。",
+    "Run limit reached": "本轮已达运行上限",
+    "Draft a continuation": "起草继续指令",
+    "Files saved so far": "已保存的阶段文件",
+    "Only attachment names are listed": "文件列表中只有初始附件的名称",
+    "Building offline report {path}": "正在生成离线报告 {path}",
+    "create {path} from {files} without overwriting an existing file": "用 {files} 生成 {path}，不会覆盖已有文件",
     "Review attachment {name}": "检查附件 {name}",
     "Review edited copy of {name}": "检查 {name} 的已编辑副本",
     "Review attachment": "发送前检查附件",
