@@ -25,7 +25,9 @@ The Models page identifies the default for new tasks and whether it came from th
 
 ## Continue a task and compare versions
 
-- If a fresh local workspace delivers a single CSV, Markdown or plain text file up to 512 KiB, **Open results** previews it automatically. For multiple files, choose **Preview** or **Download** on each row.
+- In **Studio → Preview**, pick the current copy or a saved turn. **Compare** shows changes against the turn you choose. For complete CSV and TSV tables with matching headers and row labels, changed cells show both values. Other text uses a bounded line comparison. The format check covers structure only. Verify totals separately.
+- **Download** takes the exact bytes shown in a preview. Text previews are limited to 512 KiB. A larger file can be downloaded separately. The file list marks attachments supplied at intake and shows other files first. **Open results** automatically previews one standalone CSV, TSV, Markdown or plain text output.
+- **Continue editing** adds a file reference to your draft. To keep the current task intact, select an earlier turn and choose **Branch from this turn**. Confirm on the matching reply to start an independent task with that conversation and workspace.
 - The current tab keeps up to 20 unsent text drafts across refreshes. Reattach files after refreshing. Disconnecting clears drafts.
 - After a stop or failure, inspect any files already created. **Prepare a follow-up** fills an empty composer and leaves existing text alone. Review the draft before sending. To change a pending write, edit the path or content under **More options** and choose **Edit and run**.
 - Add 20 incoming and 10 resolved tickets for Thursday. Check for 300 received, 230 resolved and 76.7% overall. Under Results, choose the second turn for `weekly.csv` to see the earlier 78.6% without restoring the workspace. Local isolated tasks support historical downloads of regular files up to 8 MiB when a snapshot exists and contains that file.

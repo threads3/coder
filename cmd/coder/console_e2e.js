@@ -3102,6 +3102,57 @@ async function main() {
       return pane.scrollWidth <= pane.clientWidth + 1 && footer.right <= innerWidth;
     })()`), true, 'workspace paths cannot push file actions outside the pane');
     fs.writeFileSync(path.join(shotDir, 'studio.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+    // A second writer in this disposable worktree must not change an already
+    // displayed download. Reopen to inspect the new bytes and compare them
+    // to the real task checkpoint, without changing the active worktree.
+    const root = fs.realpathSync(await cdp.evaluate('state.selectedDetail.workspace'));
+    assert.ok(root.startsWith(fs.realpathSync(home) + path.sep));
+    const report = path.join(root, 'report.csv');
+    const original = fs.readFileSync(report, 'utf8');
+    const later = original.replace('North,175', 'North,195');
+    assert.notEqual(later, original);
+    const downloads = path.join(tmp, 'downloads');
+    fs.mkdirSync(downloads);
+    await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`!!document.querySelector('#studioBody .file-version option[data-version]') &&
+        document.querySelector('#studioBody .file-facts')?.textContent.includes('3 rows × 2 columns')`);
+    }, 'checkpoint and checked row count', 20000);
+    try {
+      fs.writeFileSync(report, later);
+      await cdp.evaluate(`document.querySelector('#studioBody .download-file').click()`);
+      await waitFor(async () => fs.existsSync(path.join(downloads, 'report.csv')), 'download from visible preview');
+      assert.equal(fs.readFileSync(path.join(downloads, 'report.csv'), 'utf8'), original);
+      await cdp.evaluate(`document.querySelector('[data-studio="preview"]').click()`);
+      await waitFor(async () => cdp.evaluate(`document.querySelector('#studioBody table')?.textContent.includes('North195')`), 'reopened live file');
+      await cdp.evaluate(`document.querySelector('#studioBody .compare-file').click()`);
+      await cdp.evaluate(`(() => {
+        const baseline = document.querySelector('#studioBody .compare-version');
+        baseline.selectedIndex = 1;
+        baseline.dispatchEvent(new Event('change'));
+      })()`);
+      await waitFor(async () => cdp.evaluate(`document.querySelector('#studioBody .cell-change del')?.textContent === '175' &&
+        document.querySelector('#studioBody .cell-change ins')?.textContent === '195'`), 'the changed cell is paired with its old value');
+      await runAccessibilityScan(cdp, 'studio comparison');
+      await cdp.evaluate(`(() => {
+        const choice = document.querySelector('#studioBody .file-version');
+        choice.selectedIndex = 1;
+        choice.dispatchEvent(new Event('change'));
+      })()`);
+      await waitFor(async () => cdp.evaluate(`document.querySelector('#studioBody table')?.textContent.includes('North175') &&
+        !!document.querySelector('#studioBody .file-facts .valid')`), 'checked historical preview');
+      const number = await cdp.evaluate(`document.querySelector('#studioBody .download-file').dataset.version`);
+      await cdp.evaluate(`document.querySelector('#studioBody .download-file').click()`);
+      const past = path.join(downloads, 'report-v' + number + '.csv');
+      await waitFor(async () => fs.existsSync(past), 'actual historical download');
+      assert.equal(fs.readFileSync(past, 'utf8'), original);
+      assert.equal(fs.readFileSync(report, 'utf8'), later);
+    } finally {
+      fs.writeFileSync(report, original);
+      await cdp.send('Browser.setDownloadBehavior', { behavior: 'default' });
+    }
+    log('preview bytes, historical download and cell comparison verified');
     const studioState = await cdp.evaluate(`(() => {
       const click = name => document.querySelector('[data-studio="' + name + '"]').click();
       const body = document.querySelector('#studioBody');
@@ -3109,14 +3160,20 @@ async function main() {
       click('files');
       const download = !!body.querySelector('.download-file');
       click('changes');
-      const changes = body.textContent.includes('report.csv') && !!body.querySelector('.diff-add');
-      click('terminal');
+      return { download, reviewed };
+    })()`);
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('#studioBody')?.textContent.includes('report.csv') &&
+      !!document.querySelector('#studioBody .diff-add')`), 'studio patch independent from file previews');
+    const terminalState = await cdp.evaluate(`(() => {
+      const body = document.querySelector('#studioBody');
+      document.querySelector('[data-studio="terminal"]').click();
       const terminal = body.textContent.includes('fixture-second-output') && !!body.querySelector('.studio-outcome.done');
       document.querySelector('#studioToggle').click();
-      return { download, changes, terminal, preserved: reviewed === state.reviewedPatchDigests.get(state.selected),
+      return { terminal, reviewed: state.reviewedPatchDigests.get(state.selected),
         cleared: !body.children.length && document.querySelector('#studioPane').hidden };
     })()`);
-    assert.deepEqual(studioState, { download: true, changes: true, terminal: true, preserved: true, cleared: true });
+    assert.equal(studioState.download, true);
+    assert.deepEqual(terminalState, { terminal: true, ...(studioState.reviewed ? { reviewed: studioState.reviewed } : {}), cleared: true });
     await cdp.evaluate(`(() => {
       const group = document.querySelector('#transcriptList .transcript-activity-group');
       group.open = true;

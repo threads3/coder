@@ -3839,3 +3839,48 @@ button.launcher-item {
   .cloud-fields input { font-size: 16px; }
   #cloudDialog { padding: 15px; }
 }
+
+/* Each read owns its version, structural check and download. */
+.file-head, .file-time { justify-content: flex-start; gap: 7px; margin-bottom: 10px; }
+.file-head select { min-height: 36px; font-weight: 600; }
+.file-head button.download-file { background: var(--text-strong); color: var(--bg); }
+.file-head button.download-file:hover { background: var(--accent); }
+.file-time .file-version { flex: 1 1 160px; min-height: 34px; font-family: var(--font); }
+.file-facts, .file-origin, .file-comparison-note {
+  display: flex;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  font: 12px/1.7 var(--font);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.file-facts, .file-comparison-note { margin: 0 0 12px; }
+.file-facts .delivered-file-validation { margin-left: 0; }
+.delivered-file-validation.unchecked { color: var(--muted); border: 1px solid var(--border); }
+.file-comparison-note { font-size: 13px; }
+.file-comparison-lines { overflow: auto; border-radius: 10px; border: 1px solid var(--border); }
+.file-comparison-lines > div { display: grid; grid-template-columns: 56px minmax(0,1fr); padding: 4px 10px; font: 12px/1.5 var(--mono); }
+.file-comparison-lines code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.file-comparison-lines span { user-select: none; }
+.file-preview-table .cell-change :is(ins,del) {
+  display: block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--danger) 13%, transparent);
+  color: var(--text-strong);
+}
+.file-preview-table .cell-change ins {
+  background: color-mix(in srgb, var(--success) 16%, transparent);
+  font-weight: 650;
+  text-decoration: none;
+  margin-top: 3px;
+}
+@container results (max-width: 510px) {
+  .file-head .file-picker { flex-basis: 100%; max-width: 100%; }
+  .file-head button { flex: 1 1 auto; }
+  .file-head select, .file-time .file-version { min-height: 40px; }
+}
+
+.transcript-input-files { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin-top: 9px; font-size: 12px; }
+.transcript-input-files span:not(.muted) { border-radius: 6px; background: var(--bg); padding: 2px 7px; overflow-wrap: anywhere; }

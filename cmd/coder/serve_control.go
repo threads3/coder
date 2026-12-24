@@ -1675,6 +1675,7 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 			writeServiceFieldError(w, http.StatusBadRequest, "file", "upload_copy_failed", copyErr.Error())
 			return
 		}
+		taskWorkspace.InputFiles = attachmentNames
 		// The manifest is appended to the operator-visible opening prompt rather
 		// than hidden in a system channel: what the model knows about the
 		// materials must be exactly what the operator can read back (C23).

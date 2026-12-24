@@ -1764,7 +1764,7 @@ function appendUserMessageContent(card, text) {
   // user speech; keeping it outside the bubble is what makes the transcript
   // read like a conversation instead of an operations log.
   const bubble = el('div', 'transcript-user-bubble');
-  appendTranscriptMarkdown(bubble, transcriptText(text, 6000));
+  appendInputMessage(bubble, text);
   card.appendChild(bubble);
   return bubble;
 }
@@ -2913,6 +2913,20 @@ function appendQueuedOperatorMessages(box, inputKeys) {
   return rendered;
 }
 
+function appendInputMessage(bubble, text) {
+  const inputs = state.selectedDetail?.input_files;
+  const suffix = inputs?.length && '\n\nAttached files copied into the workspace: ' + inputs.join(', ') + '.';
+  if (!suffix || typeof text !== 'string' || !text.endsWith(suffix)) {
+    appendTranscriptMarkdown(bubble, transcriptText(text, 6000));
+    return;
+  }
+  appendTranscriptMarkdown(bubble, transcriptText(text.slice(0, -suffix.length), 6000));
+  const files = el('div', 'transcript-input-files');
+  files.append(el('span', 'muted', t('Attached at start')));
+  for (const name of inputs) files.append(el('span', '', name));
+  bubble.append(files);
+}
+
 function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorPromptByEntry, branchableReplies) {
   const message = transcriptMessage(entry);
   if (!message) return false;
@@ -2932,9 +2946,12 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
   if (displayRole === 'user') {
     const bubble = el('div', 'transcript-user-bubble');
     if (operatorText !== undefined) {
-      appendTranscriptMarkdown(bubble, transcriptText(operatorText, 6000));
+      appendInputMessage(bubble, operatorText);
     } else {
-      for (const block of message.content || []) renderTranscriptBlock(bubble, block, transcriptToolNames);
+      for (const block of message.content || []) {
+        if (block?.type === 'text' && typeof block.text === 'string') appendInputMessage(bubble, block.text);
+        else renderTranscriptBlock(bubble, block, transcriptToolNames);
+      }
     }
     if (bubble.childNodes.length) card.appendChild(bubble);
   } else {
@@ -3941,7 +3958,12 @@ function renderChatDeliveryNudge(detail) {
     } else {
       $('chatDeliveryTitle').textContent = t('Results ready');
       const task = state.tasks.find((item) => item.task_id === detail.task_id);
-      const files = task && task.artifact_files;
+      const names = artifacts.patch?.file_names || task?.artifact_files || [];
+      const files = names.filter(name => !detail.input_files?.includes(name));
+      if (!files.length && names.length) {
+        $('chatDeliveryTitle').textContent = t('Review available files');
+        files.push(...names);
+      }
       $('chatDeliveryCopy').textContent = Array.isArray(files) && files.length
         ? files.slice(0, 3).join(' · ') + (files.length > 3 ? t(' · +{count} more', { count: files.length - 3 }) : '')
         : t('Review the files and checks for this task.');
@@ -5835,18 +5857,21 @@ function diffCountLabel(file) {
   return '+' + file.additions + ' −' + file.deletions;
 }
 
-// workspaceFileURL builds the operator-authenticated download endpoint for
-// one file inside the task worktree (C08). The server confines resolution to
-// the workspace root; the console additionally normalizes the patch-derived
-// relative path so a crafted artifact cannot even ask for a traversal.
-function workspaceFileURL(taskID, relPath, turn = '') {
-  const clean = String(relPath || '').split('/').filter((part) => part && part !== '.' && part !== '..').join('/');
-  return '/coder/v1/tasks/' + encodeURIComponent(taskID) + '/files/' + clean.split('/').map(encodeURIComponent).join('/') +
-    (turn ? '?turn=' + encodeURIComponent(turn) : '');
+// A patch name must resolve to exactly the displayed workspace-relative path.
+function workspaceFileURL(taskID, relPath, turn = '', inspect = false) {
+  const parts = String(relPath || '').split('/');
+  if (parts.some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) {
+    throw new Error(t('Invalid workspace path.'));
+  }
+  const params = new URLSearchParams();
+  if (turn) params.set('turn', turn);
+  if (inspect) params.set('inspect', '1');
+  return '/coder/v1/tasks/' + encodeURIComponent(taskID) + '/files/' + parts.map(encodeURIComponent).join('/') +
+    (params.size ? '?' + params.toString() : '');
 }
 
-async function fetchWorkspaceFile(taskID, relPath, turn) {
-  const response = await fetch(workspaceFileURL(taskID, relPath, turn), { headers: authHeaders(), cache: 'no-store' });
+async function fetchWorkspaceFile(taskID, relPath, turn, signal, inspect = false) {
+  const response = await fetch(workspaceFileURL(taskID, relPath, turn, inspect), { headers: authHeaders(), cache: 'no-store', signal });
   if (turn && response.status === 404) throw new Error(t('No copy at this point, or the file exceeds the 8 MiB history limit.'));
   if (!response.ok) {
     let message = response.status + ' ' + response.statusText;
@@ -5861,15 +5886,16 @@ async function fetchWorkspaceFile(taskID, relPath, turn) {
 
 async function downloadWorkspaceFile(taskID, relPath, button, turn, preview) {
   if (button) button.disabled = true;
+  const version = button?.dataset.version;
   try {
     // Always download the actual bytes used for the visible preview.
     const blob = preview || await (await fetchWorkspaceFile(taskID, relPath, turn)).blob();
-    if (button && !button.isConnected) return;
+    if (button && (!button.isConnected || version !== button.dataset.version)) return;
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
     const filename = relPath.split('/').pop() || 'file';
-    anchor.download = turn ? filename.replace(/(\.[^.]+)?$/, '-v' + button.dataset.version + '$1') : filename;
+    anchor.download = turn ? filename.replace(/(\.[^.]+)?$/, '-v' + version + '$1') : filename;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
@@ -5877,108 +5903,29 @@ async function downloadWorkspaceFile(taskID, relPath, button, turn, preview) {
   } catch (err) {
     setMessage(t('Download failed: {error}', { error: err.message }));
   } finally {
-    if (button) button.disabled = false;
+    if (button && !button.dataset.pendingRead && version === button.dataset.version) button.disabled = false;
   }
 }
 
-// parseCSVPreview is a deliberately small CSV reader for the preview surface:
-// quoted fields with doubled-quote escapes and commas inside quotes, exactly
-// what spreadsheet exports use. Anything more exotic still previews row-wise
-// because the download carries the authoritative bytes.
-function parseCSVPreview(text, maxRows) {
-  const rows = [];
-  let field = '';
-  let row = [];
-  let inQuotes = false;
-  const pushField = () => { row.push(field); field = ''; };
-  const pushRow = () => { pushField(); rows.push(row); row = []; };
-  for (let index = 0; index < text.length; index++) {
-    const char = text[index];
-    if (inQuotes) {
-      if (char === '"') {
-        if (text[index + 1] === '"') { field += '"'; index++; }
-        else inQuotes = false;
-      } else field += char;
-      continue;
-    }
-    if (char === '"' && field === '') { inQuotes = true; continue; }
-    if (char === ',') { pushField(); continue; }
-    if (char === '\n' || char === '\r') {
-      if (char === '\r' && text[index + 1] === '\n') index++;
-      pushRow();
-      if (rows.length >= maxRows) break;
-      continue;
-    }
-    field += char;
-  }
-  if (rows.length < maxRows && (field || row.length)) pushRow();
-  return rows.filter((cells) => cells.length > 1 || cells[0] !== '');
+// Attachment provenance is recorded at intake. Never infer it from the
+// operator's prompt or assume that an attached file remained unchanged.
+function orderedWorkspaceFiles(detail, files) {
+  const inputs = new Set(detail.input_files || []);
+  return files.filter(file => file.path && file.status !== 'deleted')
+    .sort((a, b) => Number(inputs.has(a.path)) - Number(inputs.has(b.path)));
 }
 
-async function previewWorkspaceFile(taskID, relPath, container, turn) {
-  container.textContent = '';
-  try {
-    const response = await fetchWorkspaceFile(taskID, relPath, turn);
-    if (Number(response.headers.get('Content-Length')) > 512 * 1024) {
-      await response.body?.cancel();
-      container.appendChild(el('div', 'muted small', t('File is larger than 512 KB; use download instead of preview.')));
-      return;
-    }
-    const bytes = await response.arrayBuffer();
-    if (bytes.byteLength > 512 * 1024) {
-      container.appendChild(el('div', 'muted small', t('File is larger than 512 KB; use download instead of preview.')));
-      return;
-    }
-    const blob = new Blob([bytes]);
-    const text = new TextDecoder().decode(bytes);
-    if (/\.(md|markdown)$/i.test(relPath) && text.length <= 20000) {
-      appendTranscriptMarkdown(container, text);
-      return blob;
-    }
-    const isCSV = /\.csv$/i.test(relPath);
-    if (isCSV) {
-      const rows = parseCSVPreview(text, 200);
-      if (rows.length > 1) {
-        const wrap = el('div', 'markdown-table-wrap file-preview-table');
-        const scroll = el('div', 'markdown-table-scroll');
-        const table = el('table', 'markdown-table');
-        rows.forEach((cells, rowIndex) => {
-          const tr = el('tr');
-          cells.forEach((cell) => {
-            const node = el(rowIndex === 0 ? 'th' : 'td', '', cell);
-            tr.appendChild(node);
-          });
-          table.appendChild(tr);
-        });
-        scroll.appendChild(table);
-        wrap.appendChild(scroll);
-        container.appendChild(wrap);
-        container.appendChild(el('div', 'muted small', t('CSV preview of the first {count} rows; download for the exact file.', { count: rows.length })));
-        return blob;
-      }
-    }
-    container.appendChild(el('pre', 'file-preview-text', text.length > 20000 ? text.slice(0, 20000) + '\n…' : text));
-    return blob;
-  } catch (err) {
-    container.appendChild(el('div', 'muted small', t('Preview unavailable: {error}', { error: err.message })));
-  }
-}
-
-// appendDeliveredFilesSection is the take-away surface (C08): the files the
-// patch creates or modifies, as real files — preview, download, copy path —
-// rather than only as diff text with plus signs. Deleted files are excluded
-// because there is nothing to take away; the diff below remains their audit
-// record. Everything degrades honestly on remote tasks, where this service
-// has no worktree to read.
 function appendDeliveredFilesSection(view, files) {
   const detail = state.selectedDetail || {};
   const taskID = detail.task_id || '';
   if (!taskID) return;
-  const deliverable = files.filter((file) => file.status !== 'deleted' && file.path && !file.binary);
+  const deliverable = orderedWorkspaceFiles(detail, files);
   if (!deliverable.length) return;
   const section = el('section', 'delivered-files');
   const head = el('div', 'delivered-files-head');
-  head.appendChild(el('strong', '', t('Delivered files ({count})', { count: deliverable.length })));
+  const hasInputs = deliverable.some(file => detail.input_files?.includes(file.path));
+  head.appendChild(el('strong', '', hasInputs ? t('Workspace files ({count})', { count: deliverable.length })
+    : t('Delivered files ({count})', { count: deliverable.length })));
   if (!detail.remote) head.appendChild(el('span', 'muted small', detail.branch_snapshots?.length && !detail.in_place
     ? t('Choose a version to preview or download. This does not change the workspace.')
     : t('Preview or download the current workspace copy.')));
@@ -5996,58 +5943,49 @@ function appendDeliveredFilesSection(view, files) {
     const name = el('span', 'delivered-file-name', file.path);
     name.title = file.path;
     row.appendChild(name);
+    if (detail.input_files?.includes(file.path)) row.appendChild(el('span', 'file-origin', t('Attached at start')));
     const validation = fileValidations[file.path];
-    if (validation) {
-      // Type-aware integrity verdict (C10): the badge answers "will this file
-      // actually open in the tool the operator will use" — a CSV that parses
-      // with consistent columns, JSON that parses, an image with real magic
-      // bytes. Semantic correctness stays with the evidence artifact; the
-      // detail text keeps the two scopes visibly separate.
-      const badge = el('span', 'delivered-file-validation ' + (validation.valid ? 'valid' : 'invalid'),
-        validation.valid ? t('{type} valid', { type: validation.type }) : t('{type} invalid', { type: validation.type }));
-      badge.title = validation.detail || '';
-      row.appendChild(badge);
-    }
+    if (validation?.type) row.appendChild(filePreview.badge(validation));
     if (typeof fileSizes[file.path] === 'number') {
       const size = el('span', 'delivered-file-size', t('file size {bytes} bytes', { bytes: fileSizes[file.path] }));
       size.title = t('byte count of the file you download — reconciles exactly with the saved file');
       row.appendChild(size);
     }
-    row.appendChild(el('span', 'delivered-file-status ' + file.status, t(file.status === 'added' ? 'new' : file.status)));
+    if (file.status) row.appendChild(el('span', 'delivered-file-status ' + file.status, t(file.status === 'added' ? 'new' : file.status)));
     const actions = el('span', 'delivered-file-actions');
     if (!detail.remote) {
       const previewContainer = el('div', 'delivered-file-preview hidden');
       const previewButton = el('button', 'secondary small-button preview-file', t('Preview'));
       const download = el('button', 'secondary small-button download-file', t('Download'));
       previewButton.type = download.type = 'button';
-      let generation = 0;
+      let controller;
       let preview;
       let turn = '';
       const showPreview = async () => {
-        const request = ++generation;
-        const content = el('div');
+        controller?.abort();
+        const request = controller = new AbortController();
+        const content = el('div', '', t('loading…'));
         previewContainer.replaceChildren(content);
         previewContainer.classList.remove('hidden');
         previewButton.textContent = t('Hide preview');
         download.disabled = true;
-        const blob = await previewWorkspaceFile(taskID, file.path, content, turn);
-        if (generation !== request) return;
-        preview = blob;
-        download.disabled = false;
-      };
-      const snapshots = !detail.in_place && Array.isArray(detail.branch_snapshots)
-        ? detail.branch_snapshots.filter((snap) => snap.thread === detail.thread_id && snap.checkpoint && snap.boundary_entry && !snap.error)
-        : [];
-      if (snapshots.length) {
-        const versions = el('select', 'file-version');
-        versions.setAttribute('aria-label', t('Version of {file}', { file: file.path }));
-        versions.add(new Option(t('Current file'), ''));
-        for (const [i, snap] of snapshots.entries()) {
-          const version = snapshots.length - i;
-          const option = new Option(t('Turn {number} · {time}', { number: version, time: new Date(snap.created_at).toLocaleString() }), snap.boundary_entry);
-          option.dataset.version = version;
-          versions.add(option);
+        download.dataset.pendingRead = '1';
+        preview = null;
+        try {
+          const data = await filePreview.read(taskID, file.path, turn, request.signal);
+          if (request.signal.aborted || !content.isConnected) return;
+          filePreview.render(content, file.path, data);
+          preview = data.blob;
+          delete download.dataset.pendingRead;
+          download.disabled = false;
+          row.querySelectorAll('.delivered-file-validation,.delivered-file-size').forEach(node => node.classList.add('hidden'));
+        } catch (err) {
+          if (!request.signal.aborted) content.textContent = t('Preview unavailable: {error}', { error: err.message });
         }
+      };
+      const snapshots = filePreview.versions(detail);
+      if (snapshots.length) {
+        const versions = filePreview.picker(snapshots, t('Version of {file}', { file: file.path }));
         versions.addEventListener('change', () => {
           turn = versions.value;
           row.dataset.turn = turn;
@@ -6062,8 +6000,10 @@ function appendDeliveredFilesSection(view, files) {
       }
       previewButton.addEventListener('click', () => {
         if (previewContainer.classList.contains('hidden')) return showPreview();
-        generation++;
+        controller?.abort();
+        row.querySelectorAll('.delivered-file-validation,.delivered-file-size').forEach(node => node.classList.toggle('hidden', !!turn));
         preview = null;
+        delete download.dataset.pendingRead;
         download.disabled = false;
         previewContainer.replaceChildren();
         previewContainer.classList.add('hidden');
@@ -6548,6 +6488,8 @@ function refreshOpenArtifact(detail) {
       if (previous?.turn && versions && Array.from(versions.options).some((option) => option.value === previous.turn)) {
         versions.value = previous.turn;
         versions.dispatchEvent(new Event('change'));
+      } else if (previous?.turn) {
+        row.append(el('span', 'muted small', t('This saved version is no longer available. Choose a different version.')));
       } else if (previous?.open) row.querySelector('.preview-file')?.click();
     }
   });
@@ -6626,13 +6568,13 @@ async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = t
     state.openArtifact = openKey;
     state.openArtifactTask = taskID;
     renderArtifact(artifactName, text, truncated, markReviewed);
-    // Standalone reports should open directly on the deliverable. Leave
-    // explicit review flows, refreshes and multi-file patches untouched.
+    // Auto-open one output in a standalone task. Do not count the
+    // materials supplied by the operator as additional outputs.
     if (reviewIntent && openKey === 'patch.diff' && detail.empty_workspace && !detail.remote && !detail.issue_url && !truncated) {
-      const rows = view.querySelectorAll('.delivered-file-row');
+      const rows = [...view.querySelectorAll('.delivered-file-row')].filter(row => !row.querySelector('.file-origin'));
       const path = rows[0]?.querySelector('.delivered-file-name')?.textContent;
       const size = detail.artifacts?.patch?.file_sizes?.[path];
-      if (rows.length === 1 && size > 0 && size <= 512 * 1024 && /\.(csv|txt|md|markdown)$/i.test(path)) {
+      if (rows.length === 1 && size > 0 && size <= 512 * 1024 && /\.(csv|tsv|txt|md|markdown)$/i.test(path)) {
         rows[0].querySelector('.preview-file')?.click();
       }
     }

@@ -13,6 +13,7 @@ function createStudio() {
   let tab = '';
   let version = '';
   let file = '';
+  let turn = '';
   let cached = null;
   let pending;
   let commands = [];
@@ -43,7 +44,7 @@ function createStudio() {
       cancelRead();
       task = id;
       preference = null;
-      file = tab = version = transcriptNotice = '';
+      turn = file = tab = version = transcriptNotice = '';
       cached = null;
       commands = [];
       body.replaceChildren();
@@ -71,7 +72,7 @@ function createStudio() {
     $('studioPath').textContent = detail.workspace || detail.repository || location;
     $('studioPath').title = $('studioPath').textContent;
     const next = JSON.stringify([artifactVersion(detail, 'patch.diff'), patch?.empty, patch?.files,
-      detail.thread_id, detail.remote, detail.checkpoint_id]);
+      detail.thread_id, detail.remote, detail.checkpoint_id, detail.input_files, patch?.file_names, patch?.file_sizes]);
     if (next !== version) {
       version = next;
       cached = null;
@@ -130,49 +131,154 @@ function createStudio() {
     sync(state.selectedDetail, tab === 'terminal' || (!tab && (!patch?.available || patch.empty)));
   }
 
+  function revealDraft(text) {
+    if (!wide && !pane.hidden) toggle.click();
+    const prompt = $('revisionPrompt');
+    if (!state.editingOperatorMessage && !state.queueingRevision && !prompt.value.includes(text)) {
+      prompt.value = (prompt.value ? prompt.value + '\n' : '') + text + ' ';
+      prompt.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    prompt.focus();
+    prompt.setSelectionRange(prompt.value.length, prompt.value.length);
+  }
+
+  function branchAt(boundary) {
+    // Use the same two-step reply action that owns idempotency and recovery.
+    const items = state.transcripts.get(task)?.items || [];
+    const entries = branchReplyBoundaryMap(activeTranscriptBranch(items).branch);
+    const reply = [...entries].find(([, id]) => id === boundary)?.[0];
+    const button = [...$('transcriptList').querySelectorAll('[data-branch-reply],[data-branch-confirm]')]
+      .find(node => reply && (node.dataset.branchReply || node.dataset.branchConfirm) === reply);
+    if (!button) {
+      setMessage(t('The matching reply is unavailable. Reload the conversation to branch from this version.'));
+      return;
+    }
+    if (!wide) toggle.click();
+    if (button.dataset.branchReply) button.click();
+    else button.focus();
+  }
+
   function preview(detail, files) {
     if (detail.remote) {
       body.append(hint(t('This task ran on a remote execution domain; workspace files are not available from this service.')));
       return;
     }
-    const choices = files.filter(f => f.status !== 'deleted' && !f.binary && f.path);
+    const choices = orderedWorkspaceFiles(detail, files);
     if (!choices.length) {
-      body.append(hint(t('No previewable files. Open Changes for deletions and binary files.')));
+      body.append(hint(t('No current files to show. Open Changes to review removed files.')));
       return;
     }
-    if (!choices.some(f => f.path === file)) file = choices[0].path;
-    const header = el('div', 'studio-line');
-    const picker = el('select');
+    if (!choices.some(f => f.path === file)) {
+      file = choices[0].path;
+      turn = '';
+    }
+    const path = file;
+    const header = el('div', 'studio-line file-head');
+    const picker = el('select', 'file-picker');
     picker.setAttribute('aria-label', t('Preview file'));
-    for (const entry of choices) picker.add(new Option(entry.path, entry.path));
-    picker.value = file;
+    for (const entry of choices) {
+      const input = detail.input_files?.includes(entry.path);
+      picker.add(new Option(input ? t('{file} · attached at start', { file: entry.path }) : entry.path, entry.path));
+    }
+    picker.value = path;
+    picker.title = path;
     picker.addEventListener('change', () => {
       file = picker.value;
+      turn = '';
       paint(state.selectedDetail);
-      body.querySelector('select')?.focus();
+      body.querySelector('.file-picker')?.focus();
     });
-    const selected = file;
+    const snapshots = filePreview.versions(detail);
+    const versions = filePreview.picker(snapshots, t('Version of {file}', { file: path }), turn);
+    const selected = turn;
+    const versionLine = el('div', 'studio-line file-time');
+    versions.addEventListener('change', () => {
+      turn = versions.value;
+      paint(state.selectedDetail);
+      body.querySelector('.file-version')?.focus();
+    });
+    const request = pending = new AbortController();
     const view = el('div', 'studio-preview delivered-file-preview');
-    let snapshot;
-    const download = action(t('Download'), () => downloadWorkspaceFile(detail.task_id, selected, download, '', snapshot));
+    const comparison = el('div', 'studio-preview delivered-file-preview');
+    let copy;
+    const download = action(t('Download'), () => downloadWorkspaceFile(detail.task_id, path, download, selected, copy?.blob));
+    download.classList.add('download-file');
+    download.dataset.version = versions.selectedOptions[0]?.dataset.version || '';
     download.disabled = true;
-    const revise = action(t('Continue editing'), () => {
-      const prompt = $('revisionPrompt');
-      if (!wide) toggle.click();
-      if (!prompt.value && !state.editingOperatorMessage) {
-        prompt.value = t('Please update {file}', { file: selected }) + ' ';
-        prompt.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-      prompt.focus();
-    });
+    const revise = selected ? action(t('Branch from this turn'), () => branchAt(selected))
+      : action(t('Continue editing'), () => revealDraft(t('Please update {file}', { file: JSON.stringify(path) })));
+    revise.classList.add('revise-file');
     header.append(picker, download, revise);
-    body.append(header, view);
-    // The existing renderer treats HTML and code as text, never executable
-    // documents. It uses the same bounded bytes for preview and download.
-    previewWorkspaceFile(detail.task_id, selected, view, '').then(blob => {
-      snapshot = blob;
-      download.disabled = false;
+    body.append(header);
+    if (snapshots.length || selected) {
+      versionLine.append(versions);
+      body.append(versionLine);
+    }
+    if (versions.selectedIndex < 0) {
+      revise.disabled = true;
+      body.append(hint(t('This saved version is no longer available. Choose a different version.')));
+      return;
+    }
+    if (selected) body.append(hint(t('Historical copy. Branch to edit independently, or select Current file to continue here.')));
+    const compare = action(t('Compare'), () => {
+      const open = comparison.hidden;
+      comparison.hidden = !open;
+      view.hidden = open;
+      compare.setAttribute('aria-pressed', String(open));
+      compare.textContent = open ? t('Back to preview') : t('Compare');
+      if (open) showComparison();
+      else {
+        baseline?.abort();
+        comparison.replaceChildren();
+      }
     });
+    compare.classList.add('compare-file');
+    compare.setAttribute('aria-pressed', 'false');
+    compare.disabled = true;
+    comparison.hidden = true;
+    if (snapshots.length) versionLine.append(compare);
+    body.append(view, comparison);
+    view.append(hint(t('loading…')));
+    filePreview.read(detail.task_id, path, selected, request.signal).then(data => {
+      if (request.signal.aborted || !view.isConnected) return;
+      filePreview.render(view, path, data);
+      copy = data;
+      download.disabled = false;
+      compare.disabled = !copy.bytes;
+    }).catch(err => {
+      if (request.signal.aborted) return;
+      view.replaceChildren(hint(t('Preview unavailable: {error}', { error: err.message })),
+        action(t('Retry'), () => paint(state.selectedDetail)));
+    });
+
+    let baseline;
+    function showComparison() {
+      const controls = el('div', 'studio-line file-time');
+      // The latest checkpoint normally corresponds to the live file. Start
+      // one turn earlier when possible and always display the exact baseline.
+      const before = selected ? '' : (snapshots[1] || snapshots[0]).boundary_entry;
+      const previous = filePreview.picker(snapshots, t('Compare with'), before);
+      previous.classList.add('compare-version');
+      previous.options[versions.selectedIndex].disabled = true;
+      controls.append(el('span', 'muted', t('Compare with')), previous);
+      const diff = el('div', 'file-comparison');
+      comparison.replaceChildren(controls, diff);
+      const load = async () => {
+        baseline?.abort();
+        const op = baseline = new AbortController();
+        const signal = AbortSignal.any([request.signal, op.signal]);
+        diff.replaceChildren(hint(t('loading…')));
+        try {
+          const data = await filePreview.read(detail.task_id, path, previous.value, signal);
+          if (signal.aborted) return;
+          filePreview.compare(diff, path, data, copy);
+        } catch (err) {
+          if (!signal.aborted) diff.replaceChildren(hint(t('Preview unavailable: {error}', { error: err.message })));
+        }
+      };
+      previous.addEventListener('change', load);
+      load();
+    }
   }
 
   function renderFiles(detail, data, selected) {
@@ -184,7 +290,7 @@ function createStudio() {
       if (!renderPatchArtifact(body, text, true)) body.append(el('pre', 'file-preview-text', text));
     } else if (selected === 'files') {
       appendDeliveredFilesSection(body, files);
-      if (!body.childElementCount) body.append(hint(t('No previewable files. Open Changes for deletions and binary files.')));
+      if (!body.querySelector('.delivered-files')) body.append(hint(t('No current files to show. Open Changes to review removed files.')));
     } else preview(detail, files);
   }
 
@@ -200,6 +306,17 @@ function createStudio() {
     if (!changed) {
       body.append(hint(t('No changes to show yet. Saved task files will appear here.')));
       return;
+    }
+    // A large patch (or a binary Git section) need not block a small
+    // delivered file. Read the manifest directly, including literal names
+    // that Git would otherwise quote or escape in the diff.
+    if (selected !== 'changes' && !detail.remote && patch.file_names?.length) {
+      const files = patch.file_names.filter(path => typeof patch.file_sizes?.[path] === 'number').map(path => ({ path }));
+      if (patch.files > patch.file_names.length) {
+        body.append(hint(t('Showing the first {count} paths. Open Results for the complete patch.', { count: patch.file_names.length })),
+          action(t('Open results'), () => $('detailTabArtifacts').click()));
+      }
+      return renderFiles(detail, { files }, selected);
     }
     if (cached) return renderFiles(detail, cached, selected);
     const request = new AbortController();

@@ -60,11 +60,11 @@ func TestServiceWorkspaceFileSizesConfinedAndExact(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(item.Path, "weekly.csv"), content, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sizes := serviceWorkspaceFileSizes(item, []string{"weekly.csv", "missing.txt", "../escape", ".git/config"})
+	sizes := serviceWorkspaceFileSizes(item, []string{"weekly.csv", "missing.txt", "../escape", "../weekly.csv", "/weekly.csv", "other/../weekly.csv", ".git/config"})
 	if sizes["weekly.csv"] != int64(len(content)) {
 		t.Fatalf("weekly.csv size %d, want %d (sizes %#v)", sizes["weekly.csv"], len(content), sizes)
 	}
-	for _, hostile := range []string{"missing.txt", "../escape", ".git/config"} {
+	for _, hostile := range []string{"missing.txt", "../escape", "../weekly.csv", "/weekly.csv", "other/../weekly.csv", ".git/config"} {
 		if _, ok := sizes[hostile]; ok {
 			t.Fatalf("hostile or missing entry %q produced a size: %#v", hostile, sizes)
 		}
@@ -92,6 +92,11 @@ func TestValidateServiceFileBytes(t *testing.T) {
 		{"tsv", "a\tb\n1\t2\n", true, "2 rows × 2 columns, consistent"},
 		{"json", `{"a": 1}`, true, "parses as JSON"},
 		{"json", `{"a":`, false, "invalid JSON"},
+		{"jsonl", "{\"name\":1}\n{\"name\":2}\n", true, "2 JSON records"},
+		{"jsonl", "{\"name\":1}\r\n3\n", true, "2 JSON records"},
+		{"jsonl", "{\"name\":1}\n\n", false, "invalid JSON at line 2"},
+		{"jsonl", "", false, "no rows"},
+		{"jsonl", "\"\xff\"\n", false, "not valid UTF-8"},
 		{"markdown", "# title\n", true, "readable UTF-8 text"},
 		{"markdown", "   \n", false, "file is empty"},
 		{"text", "plain words\n", true, "readable UTF-8 text"},
@@ -126,7 +131,7 @@ func TestServiceFileValidationTypeScope(t *testing.T) {
 			t.Errorf("%q validation type %q, want none", name, kind)
 		}
 	}
-	for name, want := range map[string]string{"weekly.csv": "csv", "data.TSV": "tsv", "out.json": "json", "README.md": "markdown", "chart.PNG": "png"} {
+	for name, want := range map[string]string{"weekly.csv": "csv", "data.TSV": "tsv", "out.json": "json", "many.jsonl": "jsonl", "many.ndjson": "jsonl", "README.md": "markdown", "chart.PNG": "png"} {
 		if kind := serviceFileValidationType(name); kind != want {
 			t.Errorf("%q validation type %q, want %q", name, kind, want)
 		}
@@ -152,16 +157,26 @@ func TestServiceWorkspaceFileValidationsConfined(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(item.Path, "broken.csv"), []byte("a,b\n1,2,3\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	validations := serviceWorkspaceFileValidations(item, []string{"weekly.csv", "broken.csv", "rate.py", "../escape.csv", ".git/config"})
+	validations := serviceWorkspaceFileValidations(item, []string{"weekly.csv", "broken.csv", "rate.py", "../escape.csv", "../weekly.csv", "other/../weekly.csv", "/weekly.csv", "nested/.GIT/config", ".git/config"})
 	if !validations["weekly.csv"].Valid {
 		t.Fatalf("weekly.csv should validate: %+v", validations["weekly.csv"])
 	}
 	if validations["broken.csv"].Valid {
 		t.Fatalf("broken.csv must not validate: %+v", validations["broken.csv"])
 	}
-	for _, absent := range []string{"rate.py", "../escape.csv", ".git/config"} {
+	for _, absent := range []string{"rate.py", "../escape.csv", "../weekly.csv", "other/../weekly.csv", "/weekly.csv", "nested/.GIT/config", ".git/config"} {
 		if _, ok := validations[absent]; ok {
 			t.Fatalf("%q must not produce a validation row: %#v", absent, validations)
 		}
+	}
+}
+
+func TestFileValidationLimitIsNotAnInvalidVerdict(t *testing.T) {
+	data := make([]byte, serviceFileValidationCap+1)
+	if verdict := validateServiceFileBytes("csv", data); !verdict.Unchecked || verdict.Valid {
+		t.Fatalf("unexpected oversized verdict %+v", verdict)
+	}
+	if !serviceFilePath("folder/a.b.csv") || serviceFilePath("folder/.Git/a.b.csv") || serviceFilePath("x//b.txt") {
+		t.Fatal("workspace paths must preserve their identity")
 	}
 }
