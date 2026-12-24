@@ -23,6 +23,12 @@ Use **⌘ K** on macOS or **Ctrl K** on Windows and Linux to search sessions, fi
 
 The Models page identifies the default for new tasks and whether it came from the startup flag, a saved setting or automatic selection. A model chosen for an individual task takes priority.
 
+## Check the original wording
+
+A long message shows its beginning and end together. Choose **Read full text** to search the original text already loaded for that block. Press Enter for the next match or Shift+Enter for the previous one. The counter includes the line number. **Quote this line** adds the line to your draft. Select a smaller passage to quote just those words. Check the draft before sending it.
+
+**Copy full text** and **Download text** use the original text, without the search highlight, chat controls or surrounding tool records. Attachments remain separate. This view cannot retrieve older messages that the service has not returned.
+
 ## Keep the latest requirements visible
 
 In an existing task, choose **Task brief** next to Send. Write the constraints you want to keep, such as “Use 130 for Wednesday, keep solved counts unchanged, deliver weekly.csv.” **Find an earlier instruction** searches admitted inputs from the last 200 messages in this task. For repeated matches it shows the last matching lines first. You can add one line or select a shorter passage. Check it against newer corrections before saving.

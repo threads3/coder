@@ -4414,3 +4414,49 @@ button.launcher-item {
   .composer-footer:has(#briefOpen:not([hidden])) .permission-control { max-width: calc(50% - 60px); }
 }
 .studio-open.studio-wide #briefOpen span { display: none; }
+
+/* Keep the last correction visible and isolate long original text from the chat layout. */
+.message-excerpt { max-width: 100%; min-width: 0; }
+.reader-open {
+  display: flex; width: 100%; align-items: center; gap: 12px; margin-block: 6px;
+  color: var(--accent); border: 0; background: transparent; padding: 4px 0; font-size: 13px;
+}
+.reader-open::before, .reader-open::after { content: ""; flex: 1; height: 1px; background: var(--border-strong); }
+.reader-dialog {
+  width: min(820px, 100% - 28px); height: min(780px, 100dvh - 38px); max-height: calc(100dvh - 24px);
+  padding: 22px; color: var(--text); background: var(--panel);
+  border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow-3);
+}
+.reader-dialog::backdrop { background: #090b1957; backdrop-filter: blur(3px); }
+.reader-dialog[open] {
+  display: grid; grid-template: auto auto auto minmax(94px, 1fr) auto / minmax(0,1fr); gap: 10px;
+}
+.reader-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 7px; }
+.reader-row h2 { font-size: 19px; }
+.reader-toolbar { display: grid; grid-template-columns: minmax(0,1fr) 42px 42px; gap: 8px; }
+.reader-dialog .reader-find { width: 100%; min-width: 0; min-height: 38px; font-size: 14px; }
+.reader-dialog button { padding: 6px 12px; min-height: 36px; height: auto; white-space: normal; font-size: 13px; }
+.reader-toolbar button { font-size: 18px; }
+.reader-info { font-size: 12px; line-height: 1.6; }
+.reader-body {
+  margin: 0; padding: 16px; min-height: 0; max-height: none; border-radius: 10px;
+  background: var(--bg-soft); color: var(--text-strong); overflow: auto; overscroll-behavior: contain;
+  font: 14px/1.7 var(--font); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4;
+}
+.reader-body mark { background: #ffe188; color: #2f2407; border-radius: 2px; }
+.reader-actions { justify-content: flex-start; }
+.reader-quote { margin-left: auto; }
+@media (max-width: 650px) {
+  .reader-dialog { width: calc(100% - 16px); max-width: none; height: calc(100dvh - 24px); padding: 13px; }
+  .reader-dialog[open] { gap: 8px; }
+  .reader-dialog button, .reader-open, .reader-dialog .reader-find { min-height: 44px; }
+  .reader-toolbar { grid-template-columns: minmax(0,1fr) 44px 44px; gap: 6px; }
+  .reader-dialog .reader-find { font-size: 16px; }
+  .reader-body { padding: 11px; }
+  .reader-actions { gap: 5px; }
+  .reader-actions button { padding-inline: 8px; }
+}
+@media (max-height: 445px) {
+  .reader-dialog { padding: 8px 12px; }
+  .reader-dialog[open] { gap: 4px; }
+}

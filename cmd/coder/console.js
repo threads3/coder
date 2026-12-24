@@ -196,6 +196,7 @@ function updateConnectFocus(connected) {
     sideQuestion.clear();
     sourceReview.clear();
     taskBrief.clear();
+    messageReader.close();
     showNavigation(false);
     if ($('launcher').open) $('launcher').close();
   }
@@ -1177,6 +1178,7 @@ async function selectTask(id) {
     sideQuestion.clear();
     sourceReview.clear();
     taskBrief.clear();
+    messageReader.close();
     $('decisionDialog').close();
     abortTranscriptStream();
     if (phoneLayout.matches) window.scrollTo(0, 0);
@@ -1748,7 +1750,7 @@ function activeTranscriptBranch(items) {
 function transcriptText(value, limit) {
   const text = String(value === undefined || value === null ? '' : value);
   if (text.length <= limit) return text;
-  return text.slice(0, limit) + '\n… truncated in console; use the durable thread entries for the complete content …';
+  return text.slice(0, limit) + (limit <= 240 ? '…' : '\n' + t('… Only the beginning is shown.'));
 }
 
 function transcriptTimeLabel(value) {
@@ -2054,7 +2056,7 @@ async function copyText(text) {
     area.setAttribute('readonly', '');
     area.style.position = 'fixed';
     area.style.opacity = '0';
-    document.body.appendChild(area);
+    (document.querySelector('dialog[open]') || document.body).appendChild(area);
     area.select();
     let ok = false;
     try { ok = document.execCommand('copy'); } catch (_) {}
@@ -2424,8 +2426,7 @@ function appendToolResultBlock(card, block, toolNames) {
 function renderTranscriptBlock(card, block, toolNames) {
   if (!block || typeof block !== 'object') return;
   if (block.type === 'text') {
-    const text = transcriptText(block.text || '', 6000);
-    if (text.trim()) appendTranscriptMarkdown(card, text);
+    messageReader.append(card, block.text);
     return;
   }
   if (block.type === 'tool_use') {
@@ -2722,6 +2723,14 @@ function updateQuoteSelectionButton() {
     hideQuoteSelectionButton();
     return;
   }
+  // A compact excerpt joins non-adjacent pieces. Never quote its inline
+  // reader button or imply the two fragments are one uninterrupted passage.
+  for (const opener of transcript.querySelectorAll('.reader-open')) {
+    if (range.intersectsNode(opener)) {
+      hideQuoteSelectionButton();
+      return;
+    }
+  }
   const text = normalizeQuoteSelectionText(selection.toString());
   if (!text.trim()) {
     hideQuoteSelectionButton();
@@ -2750,7 +2759,10 @@ function markdownQuoteLines(text) {
 function addQuoteSelectionToChat() {
   const button = $('quoteSelectionButton');
   const text = button && button.dataset.quoteText;
-  if (!text) return;
+  if (text) appendQuoteToDraft(text);
+}
+
+function appendQuoteToDraft(text) {
   const textarea = $('revisionPrompt');
   const quote = markdownQuoteLines(text);
   const existing = textarea.value.replace(/\s+$/g, '');
@@ -2947,10 +2959,10 @@ function appendInputMessage(bubble, text) {
   const inputs = state.selectedDetail?.input_files;
   const suffix = inputs?.length && '\n\nAttached files copied into the workspace: ' + inputs.join(', ') + '.';
   if (!suffix || typeof text !== 'string' || !text.endsWith(suffix)) {
-    appendTranscriptMarkdown(bubble, transcriptText(text, 6000));
+    messageReader.append(bubble, text);
     return;
   }
-  appendTranscriptMarkdown(bubble, transcriptText(text.slice(0, -suffix.length), 6000));
+  messageReader.append(bubble, text.slice(0, -suffix.length));
   const files = el('div', 'transcript-input-files');
   files.append(el('span', 'muted', t('Attached at start')));
   for (const name of inputs) files.append(el('span', '', name));
@@ -7391,6 +7403,7 @@ function resetOperationalReadModels() {
   sideQuestion.clear();
   sourceReview.clear();
   taskBrief.clear();
+  messageReader.close();
   revisionReceipts.clear();
   drafts.clear();
   try { sessionStorage.removeItem(draftsKey); } catch (_) {}
@@ -7964,6 +7977,7 @@ function setView(view, updateHash = true) {
     sideQuestion.clear();
     sourceReview.clear();
     taskBrief.close();
+    messageReader.close();
   }
   showNavigation(false);
   const normalized = VIEW_TITLES[view] ? view : 'tasks';
