@@ -3542,6 +3542,23 @@ async function main() {
     })()`);
     assert.deepEqual(resizeProof,[true,true,3,true,true,360,true,713,405,true,true,true],
       'approval and observations bind resizes, mobile overflows and downloads to their own viewport');
+    const rowProof = await cdp.evaluate(`(() => {
+      const plan = {path:'report.html',width:360,steps:[
+        {action:'inspect',selector:'select'}, {action:'inspect',selector:'table tbody tr'}
+      ]};
+      const data = {ok:true,width:360,initial:{scrollWidth:360},blocked:0,errors:[],observations:[
+        {step:1,action:'inspect',viewportWidth:360,scrollWidth:360,selection:{count:1,index:2,label:'<img src=x>'}},
+        {step:2,action:'inspect',viewportWidth:360,scrollWidth:360,firstRow:{totalCells:2,cells:[{column:1,fitsWidth:true},{column:2,fitsWidth:false}]}}
+      ]};
+      const observations = () => pageObservations(plan,{content:[{type:'text',text:JSON.stringify(data)}]});
+      const info=observations(), panel=document.createElement('div');
+      appendPageObservations(panel,info);
+      data.observations[0].selection.count = 2;
+      data.observations[1].firstRow.totalCells = 18;
+      return [info.tooWide, !!panel.querySelector('img'), panel.textContent.includes('<img src=x>'),
+        panel.querySelector('.write-warning').textContent.includes('1/2'), observations().views[0].notes.length];
+    })()`);
+    assert.deepEqual(rowProof,[true,false,true,true,0],'selected labels and cell widths require a single label and a consistent sample');
     const pathEdit = await cdp.evaluate(`(() => {
       const pending = [{ key: 'path-only', prompt: { tool: 'write_file', args: { path: 'a.md', content: '你好' },
         allowed: ['approve', 'edit', 'reject'] } }];

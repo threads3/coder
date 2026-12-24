@@ -2525,20 +2525,36 @@ function pageObservations(input, result) {
   const downloads = [];
   // Compare each step with its own viewport. A later desktop width must
   // neither hide mobile clipping nor create a false overflow on a phone.
-  let current = { width, widest: data.initial.scrollWidth, actions: 0 };
+  let current = { width, widest: data.initial.scrollWidth, actions: 0, notes: [] };
   const views = [current];
   const resizes = steps.some(s => s?.action === 'resize');
   for (const [i, step] of data.observations.entries()) {
     if (step?.step !== i + 1 || step.action !== steps[i]?.action || !measured(step.scrollWidth)) return null;
     if (step.action === 'resize') {
       if (!isPageResize(steps[i])) return null;
-      current = { width: steps[i].width, widest: 0, actions: 0 };
+      current = { width: steps[i].width, widest: 0, actions: 0, notes: [] };
       views.push(current);
     }
     // Older fixed-width drivers did not emit viewportWidth.
     if ((resizes || step.viewportWidth !== undefined) && step.viewportWidth !== current.width) return null;
     current.widest = Math.max(current.widest, step.scrollWidth);
     current.actions++;
+    if (step.action === 'inspect') {
+      const selection = step.selection;
+      if (selection?.count === 1 && measured(selection.index) && typeof selection.label === 'string' &&
+          selection.label.length > 0 && selection.label.length <= 181) {
+        current.notes.push({ text: t('Step {step} · selected {label}', { step: step.step, label: selection.label }) });
+      }
+      const row = step.firstRow;
+      if (measured(row?.totalCells) && row.totalCells && Array.isArray(row.cells) &&
+          row.cells.length === Math.min(row.totalCells, 12) &&
+          row.cells.every((c, j) => c?.column === j + 1 && typeof c.fitsWidth === 'boolean')) {
+        const fit = row.cells.filter(c => c.fitsWidth).length;
+        current.notes.push({ warn: fit < row.cells.length,
+          text: t('Step {step} · first row · {fit}/{sample} sampled cells fit horizontally ({total} cells)',
+            { step: step.step, fit, sample: row.cells.length, total: row.totalCells }) });
+      }
+    }
     if (step.action !== 'download') continue;
     const file = step.download;
     if (file?.count !== 1 || !measured(file.bytes) || typeof file.name !== 'string' ||
@@ -2547,7 +2563,7 @@ function pageObservations(input, result) {
   }
   const regions = [data.initial.horizontalOverflow, ...data.observations.map(s => s.horizontalOverflow), data.finalHorizontalOverflow]
     .filter(Array.isArray).flat().filter(x => measured(x?.width) && measured(x?.contentWidth) && x.width < x.contentWidth);
-  return { views, downloads, overflow: regions[0], tooWide: views.some(v => v.widest > v.width) };
+  return { views, downloads, overflow: regions[0], tooWide: views.some(v => v.widest > v.width || v.notes.some(n => n.warn)) };
 }
 
 function appendPageObservations(body, info) {
@@ -2557,6 +2573,7 @@ function appendPageObservations(body, info) {
     panel.appendChild(el('div', 'small', t('Viewport {width} px · widest page {widest} px · {count} actions',
       { width: view.width, widest: view.widest, count: view.actions })));
     if (view.widest > view.width) panel.appendChild(el('div', 'write-warning', t('The page was wider than the viewport.')));
+    for (const note of view.notes) panel.appendChild(el('div', note.warn ? 'write-warning' : 'small', note.text));
   }
   if (info.overflow) panel.appendChild(el('div', 'small', t('A section showed {width} px of {content} px. Check for hidden content or horizontal scrolling.',
     { width: info.overflow.width, content: info.overflow.contentWidth })));

@@ -353,6 +353,8 @@ func TestReportFitsNarrowWindowsAfterFiltering(t *testing.T) {
 		{Action: "inspect", Selector: "#detail tbody td[data-label='退款金额']"},
 		{Action: "inspect", Selector: "#summary tbody td:nth-child(6)"},
 		{Action: "download", Selector: "#download"},
+		{Action: "inspect", Selector: "#filter"},
+		{Action: "inspect", Selector: "#detail tbody tr"},
 		{Action: "resize", Width: 1280},
 		{Action: "inspect", Selector: "#detail tbody tr"},
 	}}
@@ -366,23 +368,71 @@ func TestReportFitsNarrowWindowsAfterFiltering(t *testing.T) {
 			HorizontalOverflow                  []json.RawMessage
 			Text                                string
 			FirstBounds                         struct{ X, Width int }
-			Download                            struct{ Sample string }
+			Selection                           struct {
+				Index, Count int
+				Label        string
+			}
+			FirstRow struct {
+				TotalCells int
+				Cells      []struct {
+					Column, X, Width int
+					FitsWidth        bool
+				}
+			}
+			Download struct{ Sample string }
 		}
 	}
 	if err := json.Unmarshal([]byte(raw), &result); err != nil {
 		t.Fatal(err)
 	}
 	obs := result.Observations
-	if len(obs) != 7 || obs[1].ViewportWidth != 320 || obs[1].ScrollWidth != 320 || len(obs[1].HorizontalOverflow) != 0 ||
+	if len(obs) != 9 || obs[1].ViewportWidth != 320 || obs[1].ScrollWidth != 320 || len(obs[1].HorizontalOverflow) != 0 ||
 		obs[2].Visible != 1 || obs[2].Text != "123.40" || obs[3].Visible != 2 ||
 		!strings.Contains(obs[4].Download.Sample, "0003,北店") || strings.Contains(obs[4].Download.Sample, "0058") ||
-		obs[6].ViewportWidth != 1280 || obs[6].Visible != 1 || !strings.Contains(obs[6].Text, "123.40") {
+		obs[5].Selection.Label != "北店" || obs[5].Selection.Count != 1 || obs[5].Selection.Index != 1 ||
+		obs[6].FirstRow.TotalCells != 6 || len(obs[6].FirstRow.Cells) != 6 ||
+		obs[8].ViewportWidth != 1280 || obs[8].Visible != 1 || !strings.Contains(obs[8].Text, "123.40") {
 		t.Fatal(raw)
+	}
+	for i, cell := range obs[6].FirstRow.Cells {
+		if !cell.FitsWidth || cell.X < 0 || cell.Width <= 0 || cell.X+cell.Width > 320 || cell.Column != i+1 {
+			t.Fatal(raw)
+		}
 	}
 	for _, i := range []int{2, 3} {
 		rect := obs[i].FirstBounds
 		if rect.X < 0 || rect.Width <= 0 || rect.X+rect.Width > 320 {
 			t.Fatalf("cell outside viewport: %+v", rect)
 		}
+	}
+}
+
+func TestInspectRecognizesClippedCellsAndPrivateValues(t *testing.T) {
+	r := testBrowser(t)
+	in := Input{Path: "test.html", Width: 1280, Steps: []Step{
+		{Action: "inspect", Selector: "select"},
+		{Action: "inspect", Selector: "tr"},
+	}}
+	raw, err := r.Run(t.Context(), in, map[string][]byte{"test.html": []byte(`<!doctype html>
+    <select><option value="internal-only" selected>Public label</option><option>Other</option></select>
+    <div style="width:170px;overflow:auto"><table style="width:320px;table-layout:fixed"><tr><td>One</td><td>Two</td></tr></table></div>`)})
+	if err != nil || strings.Contains(raw, "internal-only") {
+		t.Fatal(raw, err)
+	}
+	var result struct {
+		Observations []struct {
+			Selection struct{ Label string }
+			FirstRow  struct{ Cells []struct{ FitsWidth bool } }
+		}
+	}
+	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Observations) != 2 || result.Observations[0].Selection.Label != "Public label" {
+		t.Fatal(raw)
+	}
+	cells := result.Observations[1].FirstRow.Cells
+	if len(cells) != 2 || !cells[0].FitsWidth || cells[1].FitsWidth {
+		t.Fatal(raw)
 	}
 }
