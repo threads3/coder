@@ -359,7 +359,7 @@ func (s *session) rebuildWithMode(spec string, mode code.ApprovalMode) (*code.Ag
 // installing it in an interactive session. The service worker path uses the
 // same construction so shell policy, fallback models, read-only delegation and
 // budget middleware cannot diverge between CLI and REST execution.
-func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Agent, error) {
+func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...agent.Middleware) (*code.Agent, error) {
 	// Operator model configuration (models.json below the protected sessions
 	// subtree) fills credential gaps the real environment does not provide;
 	// environment variables still win when both exist.
@@ -368,6 +368,11 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 		return nil, err
 	}
 	var middleware []agent.Middleware
+	for _, mw := range extra {
+		if mw != nil {
+			middleware = append(middleware, mw)
+		}
+	}
 	// The delegation contract is product workflow, but it must be more than
 	// prompt text: benchmark evidence showed otherwise capable models delegating
 	// with no diff and then retrying with a model-invented schema. Keep this as

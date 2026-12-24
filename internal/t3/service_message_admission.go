@@ -469,6 +469,16 @@ func (s *Service) admitSteeringOperatorMessage(ctx context.Context, row ServiceO
 		if err := s.store.messages.ClaimOperatorMessage(ctx, row, s.workerID, serviceOperatorMessageClaimLease); err != nil {
 			return err
 		}
+		// The last live model step can commit this key between the first
+		// evidence read and InputReady. Check again under the admission
+		// claim before changing paths to a new keyed input.
+		recorded, checkErr := s.steeringWrittenInThread(ctx, row.Thread, key)
+		if checkErr != nil && !errors.Is(checkErr, log.ErrNotFound) {
+			return releaseOperatorMessageAdmission(ctx, s, row, checkErr, time.Second)
+		}
+		if recorded {
+			return s.finishSteeringWriteAdmission(ctx, row, key)
+		}
 		runID, enqueueErr := s.EnqueuePromptWithKey(ctx, row.Task, row.Thread, row.Prompt, key)
 		if enqueueErr != nil && (errors.Is(enqueueErr, ErrServiceWorkerAssignmentConflict) || errors.Is(enqueueErr, ErrServiceWorkerAssignmentMigrating)) {
 			// The assignment raced to another placement after the precheck.
@@ -476,6 +486,14 @@ func (s *Service) admitSteeringOperatorMessage(ctx context.Context, row ServiceO
 			return releaseOperatorMessageAdmission(ctx, s, row, enqueueErr, time.Second)
 		}
 		return finishOperatorMessageEnqueueAdmission(ctx, s, row, runID, enqueueErr)
+	}
+
+	// The live worker owns the thread writer throughout a turn. It polls
+	// queued guidance before each new model request. Trying to open another
+	// writer here would stall the HTTP acknowledgment and block other tasks.
+	// Paused or interrupted invocations still need the direct write below.
+	if active, err := s.operatorMessageThreadActive(ctx, row); err != nil || active {
+		return err
 	}
 
 	// Routing ownership is a per-placement property, so check it before

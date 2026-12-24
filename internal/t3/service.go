@@ -337,6 +337,7 @@ type workspaceAgentFactory struct {
 	observe   func(context.Context, string, Result)
 	store     log.Store
 	snapshots *ServiceTurnSnapshotStore
+	steering  agent.Middleware
 
 	mu      sync.Mutex
 	key     string
@@ -409,7 +410,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	if err != nil {
 		return nil, err
 	}
-	built, err := buildCodingAgent(cfg, cfg.Model, mode)
+	built, err := buildCodingAgent(cfg, cfg.Model, mode, f.steering)
 	if err != nil {
 		return nil, err
 	}
@@ -2160,7 +2161,7 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	// its fail-closed validation for untagged threads rather than treating
 	// missing workspace metadata as legacy terminal state.
 	agentCfg.SessionStore = s.store.Threads
-	factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, observe: workspace.ObserveRun, store: s.store.Threads, snapshots: s.store.turnSnapshots}
+	factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, observe: workspace.ObserveRun, store: s.store.Threads, snapshots: s.store.turnSnapshots, steering: s.activeSteering(workspace.Name)}
 
 	s.bindingsMu.Lock()
 	if _, exists := s.bindings[workspace.Name]; exists {

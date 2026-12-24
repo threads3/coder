@@ -418,11 +418,12 @@ function createStudio() {
       const next = entry.contentRect.width >= 860;
       if (!entry.contentRect.width || next === wide) return;
       wide = next;
-      // Keep an active file dialog and its selection across a resize. A
-      // pending operator decision still takes precedence on narrow screens.
+      // ResizeObserver may run after a branch-start click in the same
+      // frame. Keep the explicit version or focused review across a resize,
+      // except when the operator has a pending decision to review.
       if (!wide) {
-        const keepDialog = body.querySelector('dialog[open]') && $('reviewPending').classList.contains('hidden');
-        if (keepDialog) preference = true;
+        const reviewing = !pane.hidden && (turn || body.contains(document.activeElement) || body.querySelector('dialog[open]'));
+        if (reviewing && $('reviewPending').classList.contains('hidden')) preference = true;
         else if (preference === true) preference = null;
       }
       sync(state.selectedDetail);

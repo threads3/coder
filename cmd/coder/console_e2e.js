@@ -268,11 +268,13 @@ async function apiRequest(baseURL, token, pathName, body) {
   return text ? JSON.parse(text) : null;
 }
 
+let completionID = 0;
 function writeChatCompletion(response, delta, finish) {
+  const id = 'console-e2e-model-' + (++completionID);
   response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
   const chunk = (part, finishReason) => {
     response.write('data: ' + JSON.stringify({
-      id: 'console-e2e-model',
+      id,
       model: 'coder-fixture',
       choices: [{ index: 0, delta: part, finish_reason: finishReason }],
     }) + '\n\n');
@@ -423,6 +425,56 @@ async function verifyWriteReview(cdp, home) {
   log('reviewed writes detect stale proposals, preserve other lines and block unsafe paths');
 }
 
+async function testLiveSteering(cdp, guidance) {
+  await cdp.evaluate(`(() => {
+    document.querySelector('#newConversationButton').click();
+    const prompt = document.querySelector('#quickPrompt');
+    prompt.value = 'Compare delivery boundaries GUIDANCE_REPORT';
+    prompt.dispatchEvent(new Event('input'));
+    document.querySelector('#quickSource').value = '';
+    document.querySelector('#quickIntakeForm [name="approval_mode"]').value = 'auto';
+    document.querySelector('#quickIntakeForm').requestSubmit();
+  })()`);
+  const guide = async (text, index) => {
+    await waitFor(async () => guidance.calls.length === index && !!guidance.respond &&
+      await cdp.evaluate(`state.selectedDetail?.operator_messages?.[0]?.operator_prompt.includes('GUIDANCE_REPORT')`),
+    'model is waiting at guidance boundary ' + index, 35000);
+    await cdp.evaluate(`(() => {
+      const textarea = document.querySelector('#revisionPrompt');
+      textarea.value = ${JSON.stringify(text)};
+      textarea.dispatchEvent(new Event('input'));
+      const mode = document.querySelector('#deliveryModeSelect');
+      mode.value = 'steer';
+      mode.dispatchEvent(new Event('change'));
+      document.querySelector('#revisionForm').requestSubmit();
+    })()`);
+    await waitFor(async () => cdp.evaluate(`!state.queueingRevision &&
+      state.selectedDetail?.operator_messages?.some(row => row.kind === 'steer' && row.state === 'queued' &&
+        row.operator_prompt === ${JSON.stringify(text)})`),
+    'active guidance acknowledged while the worker still holds the writer', 9000);
+    const reply = guidance.respond;
+    guidance.respond = null;
+    reply();
+  };
+  await guide('Use 130 GUIDANCE_LIVE', 1);
+  await guide('Add a note GUIDANCE_LATE', 2);
+  await waitFor(async () => {
+    await cdp.evaluate('refreshDetail(false)');
+    return cdp.evaluate(`state.selectedDetail?.branch_snapshots?.length === 2 &&
+      document.querySelector('#transcriptList').innerText.includes('Next turn received.') &&
+      document.querySelectorAll('#transcriptList .transcript-guidance').length === 2`);
+  }, 'one live correction and one fallback input', 35000, 500);
+  assert.deepEqual(guidance.calls, [[0, 0], [1, 0], [1, 1]], 'guidance reaches each provider request once and in order');
+  const roundTrip = ['call/guidance-first', 'result/guidance-first'];
+  assert.deepEqual(guidance.tools, [[], roundTrip, roundTrip], 'the call and result stay paired across both turns');
+  assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('#transcriptList .transcript-guidance'),
+    el => [el.dataset.delivery, el.textContent, el.closest('.transcript-message').querySelector('.transcript-user-bubble').textContent])`),
+  [['current', 'Added during this turn', 'Use 130 GUIDANCE_LIVE'], ['next', 'Started the next turn', 'Add a note GUIDANCE_LATE']],
+  'the visible route follows committed evidence and keeps system text out of the bubble');
+  await runAccessibilityScan(cdp, 'live and next-turn guidance');
+  log('active writer receives guidance before tool follow-up, late guidance becomes exactly one new turn');
+}
+
 async function startModelFixture() {
   // The fixture is intentionally small but real: coder's worker uses the
   // production OpenAI streaming adapter against it. Two sequential tool calls
@@ -430,6 +482,7 @@ async function startModelFixture() {
   // coding sessions produce, so transcript grouping is validated against
   // durable execution rather than only DOM-only fixtures.
   let requestCount = 0;
+  const guidance = { calls: [], tools: [], respond: null };
   const server = http.createServer((request, response) => {
     if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
       response.writeHead(404);
@@ -452,7 +505,26 @@ async function startModelFixture() {
           return '';
         })
         .join('\n');
-      if (userText.includes('Separate explanation for the UI test')) {
+      if (userText.includes('GUIDANCE_REPORT')) {
+        guidance.calls.push([userText.split('GUIDANCE_LIVE').length - 1, userText.split('GUIDANCE_LATE').length - 1]);
+        guidance.tools.push(payload.messages.flatMap(m => m.role === 'tool'
+          ? ['result/' + m.tool_call_id] : (m.tool_calls || []).map(c => 'call/' + c.id)));
+        // Keep the actual worker inside the request while the browser submits.
+        // The first call returns a tool, the second a final answer. Both
+        // receive guidance, but only the former has another in-turn step.
+        if (guidance.calls.length === 1) {
+          guidance.respond = () => writeChatCompletion(response, {
+            role: 'assistant', tool_calls: [{
+              index: 0, id: 'guidance-first', type: 'function',
+              function: { name: 'bash', arguments: JSON.stringify({ command: 'printf guidance-output' }) },
+            }],
+          }, 'tool_calls');
+        } else if (guidance.calls.length === 2) {
+          guidance.respond = () => writeChatCompletion(response, { role: 'assistant', content: 'Live step complete.' }, 'stop');
+        } else {
+          writeChatCompletion(response, { role: 'assistant', content: 'Next turn received.' }, 'stop');
+        }
+      } else if (userText.includes('Separate explanation for the UI test')) {
         const input = JSON.parse(userText);
         const minimal = !payload.tools?.length && !toolResultCount && input.quoted_context === 'Tool path complete.' &&
           !raw.includes('keep this private draft') && !raw.includes('fixture-tool-output');
@@ -486,7 +558,7 @@ async function startModelFixture() {
     server.listen(0, '127.0.0.1', resolve);
   });
   const address = server.address();
-  return { server, baseURL: 'http://127.0.0.1:' + address.port + '/v1' };
+  return { server, guidance, baseURL: 'http://127.0.0.1:' + address.port + '/v1' };
 }
 
 function stopChild(child) {
@@ -1836,6 +1908,23 @@ async function main() {
     assert.equal(terminalLifecyclePresentation.lifecycle, 'Run ended as failed; this input may or may not have started. Inspect run history before resending.');
     assert.equal(terminalLifecyclePresentation.advisesResend, false, 'terminal admitted input must not use absence from the bounded transcript projection as resend advice');
     assert.equal(terminalLifecyclePresentation.claimsWillNotExecute, false, 'terminal admitted input must not claim non-execution without positive receipt evidence');
+
+    const stoppedDelivery = await cdp.evaluate(`(() => {
+      const old = state.selectedDetail;
+      try {
+        state.selectedDetail = { task_id: 'stopped', thread_status: 'cancelled', operator_messages: [
+          { id: 'unknown', kind: 'steer', state: 'admitting', attempt_count: 1, operator_prompt: 'delivery in progress' },
+          { id: 'waiting', kind: 'input', state: 'queued', attempt_count: 0, operator_prompt: 'still queued' },
+        ] };
+        const box = document.createElement('div');
+        appendQueuedOperatorMessages(box, new Set());
+        return [box.textContent.includes('will not execute'), box.textContent.includes('Resend as a new input'),
+          box.textContent.includes('Check the conversation and files'), box.textContent.includes('still queued. Cancel')];
+      } finally {
+        state.selectedDetail = old;
+      }
+    })()`);
+    assert.deepEqual(stoppedDelivery, [false, false, true, true], 'a stopped session cannot prove a pending message was never processed');
 
     const toolRender = await cdp.evaluate(`(() => {
       const host = document.createElement('div');
@@ -3754,6 +3843,14 @@ async function main() {
     await waitFor(async () => cdp.evaluate(`document.querySelector('#studioBody .file-version')?.value === state.selectedDetail.branch_boundary_entry &&
       document.querySelector('#studioBody .file-version option:checked')?.textContent.startsWith('Branch start') &&
       document.querySelector('#studioBody table')?.innerText.includes('175')`), 'branch starting file read from the inherited checkpoint');
+    // Rotation must not discard the historical copy the operator chose.
+    for (const width of [1440, 390]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: width < 500 });
+      await cdp.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+      assert.equal(await cdp.evaluate(`!document.querySelector('#studioPane').hidden &&
+        document.querySelector('#studioBody .file-version')?.value === state.selectedDetail.branch_boundary_entry`), true,
+      'selected branch start stays open when crossing the compact layout boundary');
+    }
     await runAccessibilityScan(cdp, 'mobile branch starting files');
     await cdp.evaluate(`document.querySelector('.branch-jump').click()`);
     await waitFor(async () => cdp.evaluate(`state.selectedDetail?.task_id === ${JSON.stringify(intake.task_id)} &&
@@ -3909,6 +4006,8 @@ async function main() {
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
     await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
     log('empty-workspace browser intake and simple-task progressive disclosure validated');
+
+    await testLiveSteering(cdp, modelFixture.guidance);
 
     // Browser compatibility is enforced as a fail-closed product boundary, not
     // as a best-effort user-agent sniff. Remove one required capability before
