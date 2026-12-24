@@ -1348,7 +1348,7 @@ func TestBudgetLimitsModelTurns(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	result, err := s.Run(t.Context(), "budget-fixture", "write", func(Event) error { return nil })
-	if err != nil || result.Status != Completed || result.Text != "wrapped up" {
+	if err != nil || result.Status != Blocked || result.Reason != "budget_exhausted:turns" || result.Text != "wrapped up" {
 		t.Fatalf("run: %+v, %v", result, err)
 	}
 	if requests.Load() != 2 || !sawWrapup.Load() || !wrapupHadNoTools.Load() {

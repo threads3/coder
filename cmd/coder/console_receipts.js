@@ -150,6 +150,11 @@ function createRevisionReceipts() {
     if (accepted && editor.value === prompt && !state.editingOperatorMessage) {
       editor.value = '';
       editor.dispatchEvent(new Event('input'));
+      if (!recovered && document.activeElement === editor) {
+        const chat = $('chatScroll');
+        chat.scrollTop = chat.scrollHeight;
+        updateScrollToBottomButton();
+      }
     }
     let message;
     if (cancelled) message = t('This message was cancelled. Nothing was sent again.');

@@ -378,7 +378,7 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 	// with no diff and then retrying with a model-invented schema. Keep this as
 	// ordinary middleware so CLI, service workers and recovered durable runs all
 	// enforce the same boundary.
-	middleware = append(middleware, semanticReviewDelegationMiddleware(), approvalContext())
+	middleware = append(middleware, semanticReviewDelegationMiddleware(), approvalContext(), tablePreview())
 	if budget, enabled := cfg.Budget.framework(); enabled {
 		middleware = append(middleware, deep.Budget(budget))
 	}
@@ -485,6 +485,12 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 		Middleware:       middleware,
 		DeepOptions:      deepOptions,
 	}
+	if cfg.Budget.MaxTurns > 0 {
+		coding.SystemPrompt += fmt.Sprintf("\nThere are at most %d model calls with tools per user turn. Each tool result needs another model call to act on it. Use existing evidence and spend the first available action on the next unfinished deliverable when safe. At one call, do not spend it on redundant reads or planning.", cfg.Budget.MaxTurns)
+	}
+	if cfg.Budget.MaxOutputTokens > 0 {
+		coding.SystemPrompt += fmt.Sprintf("\nThe run output budget is %d tokens including reasoning. Save partial work early and keep generated code, verification and the final response concise.", cfg.Budget.MaxOutputTokens)
+	}
 	// A shared thread can move between a CLI process and a service worker.
 	// Both must reconstruct exactly the same durable approval prompt.
 	if cfg.SessionStore != nil {
@@ -498,6 +504,8 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 	if err != nil {
 		return nil, err
 	}
+	reports := reportFiles{workdir: env.Workdir, permissions: permissions, rules: toolRules}
+	coding.ExtraTools = []tool.Tool{reports.tool()}
 	deepOptions = append(deepOptions, deep.WithPermissions(permissions...))
 	// Config captured the earlier slice header by value; publish the appended
 	// permissions explicitly so rebuilding the agent cannot silently drop the
@@ -618,13 +626,13 @@ func (s *session) interactiveConfig(thread string) tui.Config {
 }
 
 func (s *session) Run(ctx context.Context, thread, prompt string, emit func(Event) error) (Result, error) {
-	return consume(ctx, emit, func(ctx context.Context) iter.Seq2[agent.Event, error] {
+	return s.consume(ctx, emit, func(ctx context.Context) iter.Seq2[agent.Event, error] {
 		return s.a.Stream(ctx, thread, deep.UserMessages(deep.UserText(prompt)))
 	})
 }
 
 func (s *session) Continue(ctx context.Context, thread string, emit func(Event) error) (Result, error) {
-	return consume(ctx, emit, func(ctx context.Context) iter.Seq2[agent.Event, error] {
+	return s.consume(ctx, emit, func(ctx context.Context) iter.Seq2[agent.Event, error] {
 		return s.a.Stream(ctx, thread, agent.Input{})
 	})
 }
@@ -694,7 +702,7 @@ func (t *transcript) observe(ev agent.Event) {
 	}
 }
 
-func consume(ctx context.Context, emit func(Event) error, stream func(context.Context) iter.Seq2[agent.Event, error]) (Result, error) {
+func (s *session) consume(ctx context.Context, emit func(Event) error, stream func(context.Context) iter.Seq2[agent.Event, error]) (Result, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var sinkErr error
@@ -736,6 +744,17 @@ func consume(ctx context.Context, emit func(Event) error, stream func(context.Co
 					result.Usage = &usage
 				}
 				result.ToolCalls = append([]ToolCall(nil), transcript.calls...)
+				if _, enabled := s.cfg.Budget.framework(); enabled && result.Status == Completed && ev.Result.Message != nil {
+					// A tool-free wrap-up is a normal provider reply, but a
+					// headless caller must not treat a forced stop as success.
+					entries, readErr := s.a.Entries(ctx, ev.Result.Thread)
+					if readErr != nil {
+						return result, fmt.Errorf("check run limits: %w", readErr)
+					}
+					if reason := budgetStopReason(entries, ev.Result.Message.ID); reason != "" {
+						result.Status, result.Reason = Blocked, reason
+					}
+				}
 			}
 			return result, err
 		}
@@ -747,6 +766,23 @@ func consume(ctx context.Context, emit func(Event) error, stream func(context.Co
 		return Result{ToolCalls: append([]ToolCall(nil), transcript.calls...)}, sinkErr
 	}
 	return Result{ToolCalls: append([]ToolCall(nil), transcript.calls...)}, fmt.Errorf("threads3 stream ended without a result")
+}
+
+func budgetStopReason(entries []log.Entry, replyID string) string {
+	for i := len(entries) - 1; i > 0; i-- {
+		if !log.Message.Is(entries[i]) {
+			continue
+		}
+		message, err := log.Message.Decode(entries[i])
+		if err != nil || message.ID != replyID || message.Role != schema.RoleAssistant || !deep.BudgetExhausted.Is(entries[i-1]) {
+			return ""
+		}
+		if hit, err := deep.BudgetExhausted.Decode(entries[i-1]); err == nil {
+			return "budget_exhausted:" + hit.Reason
+		}
+		return ""
+	}
+	return ""
 }
 
 // Project tool events from committed messages rather than the best-effort live broker.

@@ -13,6 +13,7 @@ function createStudio() {
   let tab = '';
   let version = '', source = '';
   let file = '';
+  let choseFile = false;
   let turn = '';
   let cached = null;
   let pending;
@@ -46,6 +47,7 @@ function createStudio() {
       cancelRead();
       task = id;
       preference = null;
+      choseFile = false;
       turn = file = tab = version = transcriptNotice = '';
       cached = null;
       commands = [];
@@ -205,8 +207,15 @@ function createStudio() {
       body.append(hint(t('No current files to show. Open Changes to review removed files.')));
       return;
     }
-    if (!choices.some(f => f.path === file)) {
-      file = choices[0].path;
+    // An input is often the only visible file during the first update.
+    // Follow a new deliverable until the user chooses a file or version.
+    // Prefer a report over its source tables in a standalone task.
+    const present = choices.some(f => f.path === file);
+    if (!present) choseFile = false;
+    if (!present || (!choseFile && !turn)) {
+      const report = detail.empty_workspace && choices.find(entry =>
+        !detail.input_files?.includes(entry.path) && /\.html?$/i.test(entry.path));
+      file = report?.path || choices[0].path;
     }
     const path = file;
     const header = el('div', 'studio-line file-head');
@@ -220,6 +229,7 @@ function createStudio() {
     picker.title = path;
     picker.addEventListener('change', () => {
       file = picker.value;
+      choseFile = true;
       turn = '';
       paint(state.selectedDetail);
       body.querySelector('.file-picker')?.focus();
@@ -230,6 +240,7 @@ function createStudio() {
     const versionLine = el('div', 'studio-line file-time');
     versions.addEventListener('change', () => {
       turn = versions.value;
+      choseFile = true;
       paint(state.selectedDetail);
       body.querySelector('.file-version')?.focus();
     });

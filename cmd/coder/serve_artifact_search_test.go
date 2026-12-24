@@ -31,14 +31,17 @@ func TestServiceArtifactFileNamesReadsBoundedDeliveredList(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "patch.json"), metadata, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	names := serviceArtifactFileNames(state, taskID, 30)
+	names := serviceArtifactFileNames(state, taskID, 30, nil)
 	if len(names) != 3 || names[0] != "weekly.csv" || names[2] != "docs/report.md" {
 		t.Fatalf("artifact file names %#v", names)
 	}
-	if bounded := serviceArtifactFileNames(state, taskID, 2); len(bounded) != 2 {
+	if bounded := serviceArtifactFileNames(state, taskID, 2, nil); len(bounded) != 2 {
 		t.Fatalf("bounded names %#v, want 2", bounded)
 	}
-	if missing := serviceArtifactFileNames(state, "task-does-not-exist", 30); missing != nil {
+	if names := serviceArtifactFileNames(state, taskID, 1, []string{"weekly.csv", "rate.py"}); len(names) != 1 || names[0] != "docs/report.md" {
+		t.Fatalf("expected output names before truncation, got %#v", names)
+	}
+	if missing := serviceArtifactFileNames(state, "task-does-not-exist", 30, nil); missing != nil {
 		t.Fatalf("missing task names %#v, want nil", missing)
 	}
 }
