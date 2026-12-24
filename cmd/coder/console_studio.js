@@ -383,8 +383,13 @@ function createStudio() {
       const next = entry.contentRect.width >= 860;
       if (!entry.contentRect.width || next === wide) return;
       wide = next;
-      // A split view must never obscure a pending decision after resizing.
-      if (!wide && preference === true) preference = null;
+      // Keep an active file dialog and its selection across a resize. A
+      // pending operator decision still takes precedence on narrow screens.
+      if (!wide) {
+        const keepDialog = body.querySelector('dialog[open]') && $('reviewPending').classList.contains('hidden');
+        if (keepDialog) preference = true;
+        else if (preference === true) preference = null;
+      }
       sync(state.selectedDetail);
     }).observe(content);
   }

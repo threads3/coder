@@ -325,6 +325,7 @@ async function api(path, options = {}) {
     }
     throw new Error(message);
   }
+  if (options.rawResponse) return response;
   if (response.status === 204) return null;
   return response.json();
 }
@@ -5899,6 +5900,17 @@ async function fetchWorkspaceFile(taskID, relPath, turn, signal, inspect = false
   return response;
 }
 
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
 async function downloadWorkspaceFile(taskID, relPath, button, turn, preview) {
   if (button) button.disabled = true;
   const version = button?.dataset.version;
@@ -5906,15 +5918,8 @@ async function downloadWorkspaceFile(taskID, relPath, button, turn, preview) {
     // Always download the actual bytes used for the visible preview.
     const blob = preview || await (await fetchWorkspaceFile(taskID, relPath, turn)).blob();
     if (button && (!button.isConnected || version !== button.dataset.version)) return;
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
     const filename = relPath.split('/').pop() || 'file';
-    anchor.download = turn ? filename.replace(/(\.[^.]+)?$/, '-v' + version + '$1') : filename;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    downloadBlob(blob, turn ? filename.replace(/(\.[^.]+)?$/, '-v' + version + '$1') : filename);
   } catch (err) {
     setMessage(t('Download failed: {error}', { error: err.message }));
   } finally {
@@ -5944,6 +5949,9 @@ function appendDeliveredFilesSection(view, files) {
   if (!detail.remote) head.appendChild(el('span', 'muted small', detail.branch_snapshots?.length && !detail.in_place
     ? t('Choose a version to preview or download. This does not change the workspace.')
     : t('Preview or download the current workspace copy.')));
+  if (deliverable.filter(file => !detail.input_files?.includes(file.path)).length > 1) {
+    appendBundlePicker(head, detail);
+  }
   section.appendChild(head);
   if (detail.remote) {
     section.appendChild(el('div', 'muted small', t('This task ran on a remote execution domain; workspace files are not available from this service.')));

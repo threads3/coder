@@ -13,7 +13,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/threads3/coder/internal/safety"
 	"github.com/threads3/threads3/deep"
 	"github.com/threads3/threads3/tool"
 	"github.com/threads3/threads3/tools/coding"
@@ -68,16 +67,7 @@ func reviewTarget(workdir, name string, policy json.RawMessage) (string, error) 
 	if !filepath.IsLocal(rel) || rel == "." || strings.Contains(rel, ":") || strings.HasSuffix(name, "/") {
 		return "", errReviewPath
 	}
-	if safety.SensitiveWorkspaceFile(rel) {
-		return "", errReviewPolicy
-	}
-	p, err := loadSafetyPolicy(policy)
-	if err != nil {
-		return "", errReviewPolicy
-	}
-	rules, err := userFilePermissions(workdir, p)
-	full := filepath.ToSlash(filepath.Join(workdir, rel))
-	if err != nil || firstPermissionVerdict(rules, deep.OpRead, full) == permissionAskOrDeny {
+	if !AutomaticFileRead(workdir, policy)(rel) {
 		return "", errReviewPolicy
 	}
 	return filepath.ToSlash(rel), nil

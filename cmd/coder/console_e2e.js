@@ -3358,6 +3358,31 @@ async function main() {
       await waitFor(async () => fs.existsSync(past), 'actual historical download');
       assert.equal(fs.readFileSync(past, 'utf8'), original);
       assert.equal(fs.readFileSync(report, 'utf8'), later);
+      await cdp.evaluate(`document.querySelector('[data-studio="files"]').click()`);
+      await waitFor(async () => cdp.evaluate(`!!document.querySelector('#studioBody .bundle-open')`), 'bundle from two outputs');
+      await cdp.evaluate(`document.querySelector('#studioBody .bundle-open').click()`);
+      await waitFor(async () => cdp.evaluate(`document.querySelectorAll('.bundle-file').length === 2`), 'list saved ZIP members');
+      const bundle = await cdp.evaluate(`(() => {
+        const dialog = document.querySelector('.bundle-dialog');
+        const disabled = dialog.querySelector('.bundle-download').disabled;
+        dialog.querySelector('.bundle-all input').click();
+        const names = [...dialog.querySelectorAll('.bundle-file bdi')].map(node => node.textContent);
+        return [disabled, dialog.querySelector('.bundle-download').disabled, ...names.sort()];
+      })()`);
+      assert.deepEqual(bundle, [true, false, 'report.csv', 'studio.css']);
+      await runAccessibilityScan(cdp, 'select saved outputs');
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+      await waitFor(async () => cdp.evaluate(`!document.querySelector('#detailContent').classList.contains('studio-wide')`), 'single pane with ZIP dialog');
+      assert.equal(await cdp.evaluate(`document.querySelectorAll('.bundle-dialog[open] .bundle-file input:checked').length`), 2, 'selected files survive resizing');
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+      await waitFor(async () => cdp.evaluate(`document.querySelector('#detailContent').classList.contains('studio-wide')`), 'restore split workspace');
+      await cdp.evaluate(`document.querySelector('.bundle-download').click()`);
+      const zipPath = path.join(downloads, 'coder-files-v' + number + '.zip');
+      await waitFor(async () => fs.existsSync(zipPath), 'bundle ZIP saved through browser');
+      const archive = fs.readFileSync(zipPath);
+      assert.equal(archive.readUInt32LE(), 0x04034b50);
+      assert.ok(archive.includes('report.csv') && archive.includes('studio.css'));
+      assert.ok(await cdp.evaluate(`document.activeElement.classList.contains('bundle-open')`), 'restores focus after download');
     } finally {
       fs.writeFileSync(report, original);
       await cdp.send('Browser.setDownloadBehavior', { behavior: 'default' });

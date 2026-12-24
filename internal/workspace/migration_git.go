@@ -16,7 +16,7 @@ import (
 // also benefit from avoiding single very large argv vectors.
 const migrationFetchMaxCommandChars = 8192
 
-func validMigrationGitObjectID(id string) bool {
+func validGitObjectID(id string) bool {
 	if len(id) != 40 && len(id) != 64 {
 		return false
 	}
@@ -49,7 +49,7 @@ func resolveMigrationBundleObjects(ctx context.Context, dir string, revisions []
 	objects := make([]string, 0, len(revisions))
 	for i, line := range lines {
 		fields := strings.Fields(line)
-		if len(fields) < 3 || !validMigrationGitObjectID(fields[0]) {
+		if len(fields) < 3 || !validGitObjectID(fields[0]) {
 			return nil, fmt.Errorf("migration bundle revision %q did not resolve to a local object", revisions[i])
 		}
 		objects = append(objects, fields[0])

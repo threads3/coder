@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -693,15 +692,10 @@ func SnapshotFile(ctx context.Context, dir, ref, name string) (string, error) {
 			return "", os.ErrNotExist
 		}
 	}
-	out, err := runGit(ctx, dir, true, "--no-replace-objects", "--literal-pathspecs", "ls-tree", "-zl", ref, "--", name)
-	header, path, found := strings.Cut(out, "\t")
-	fields := strings.Fields(header)
-	if err != nil || !found || path != name+"\x00" || len(fields) != 4 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
+	entries, err := snapshotEntries(ctx, dir, ref, []string{name})
+	file, found := entries[name]
+	if err != nil || !found || len(entries) != 1 {
 		return "", os.ErrNotExist
 	}
-	size, err := strconv.ParseInt(fields[3], 10, 64)
-	if err != nil || size < 0 || size > 8<<20 {
-		return "", errors.New("file exceeds the 8 MiB history limit")
-	}
-	return runGit(ctx, dir, true, "--no-replace-objects", "cat-file", "blob", fields[2])
+	return file.Read(ctx)
 }
