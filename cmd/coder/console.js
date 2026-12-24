@@ -2253,11 +2253,24 @@ function toolStepMeta(name, input, resultText, isError) {
   return parts;
 }
 
+function isPageResize(step) {
+  return step?.action === 'resize' && Number.isInteger(step.width) && step.width >= 320 && step.width <= 1920 &&
+    (step.selector === undefined || step.selector === '') && (step.value === undefined || step.value === '');
+}
+
+function pageViewportPlan(input) {
+  const widths = [input.width || 1280];
+  if (Array.isArray(input.steps) && input.steps.length <= 16) {
+    for (const step of input.steps) if (isPageResize(step)) widths.push(step.width);
+  }
+  return widths.join(' → ');
+}
+
 // Approvals show the exact files, order, selectors and values in readable
 // form. Preserve unrecognized requests in the ordinary structured renderer.
 function appendPageActions(body, input) {
   const labels = {
-    inspect: t('Inspect'), fill: t('Enter text'), select: t('Select option'),
+    inspect: t('Inspect'), fill: t('Enter text'), select: t('Select option'), resize: t('Resize page'),
     check: t('Check box'), uncheck: t('Uncheck box'), click: t('Click'), download: t('Download'),
   };
   const { path, width = 1280, steps = [], assets = [] } = input;
@@ -2265,16 +2278,17 @@ function appendPageActions(body, input) {
       !Array.isArray(assets) || assets.length > 12 || assets.some(a => typeof a !== 'string') ||
       !Array.isArray(steps) || steps.length > 16 ||
       Object.keys(input).some(k => !['path', 'assets', 'steps', 'width'].includes(k)) ||
-      steps.some(s => !s || typeof s.action !== 'string' || !Object.hasOwn(labels, s.action) || typeof s.selector !== 'string' ||
+      steps.some(s => !s || typeof s.action !== 'string' || !Object.hasOwn(labels, s.action) ||
+        (s.action === 'resize' ? !isPageResize(s) : typeof s.selector !== 'string' || s.width !== undefined) ||
         (s.value !== undefined && typeof s.value !== 'string') ||
-        Object.keys(s).some(k => !['action', 'selector', 'value'].includes(k)))) return false;
+        Object.keys(s).some(k => !['action', 'selector', 'value', 'width'].includes(k)))) return false;
   const box = el('div', 'browser-actions');
   const files = el('div', 'browser-files');
   for (const name of [path, ...assets]) files.appendChild(el('bdi', '', name));
   box.appendChild(files);
   const downloads = steps.filter(s => s.action === 'download').length;
   box.appendChild(el('div', 'small muted', t('{width} px · {actions} actions · {downloads} download requests',
-    { width: width || 1280, actions: steps.length, downloads })));
+    { width: pageViewportPlan(input), actions: steps.length, downloads })));
   if (steps.length) {
     const list = el('ol', 'browser-action-list');
     list.tabIndex = 0;
@@ -2282,8 +2296,12 @@ function appendPageActions(body, input) {
     for (const step of steps) {
       const row = el('li');
       row.appendChild(el('span', '', labels[step.action]));
-      row.appendChild(el('bdi', 'browser-selector', step.selector));
-      if (step.value !== undefined) row.appendChild(el('bdi', 'browser-value', JSON.stringify(step.value)));
+      if (isPageResize(step)) {
+        row.appendChild(el('bdi', 'browser-value', t('{width} px', { width: step.width })));
+      } else {
+        row.appendChild(el('bdi', 'browser-selector', step.selector));
+        if (step.value !== undefined) row.appendChild(el('bdi', 'browser-value', JSON.stringify(step.value)));
+      }
       list.appendChild(row);
     }
     box.appendChild(list);
@@ -2505,32 +2523,46 @@ function pageObservations(input, result) {
       !measured(width) || width < 320 || width > 1920 || data.width !== width || !measured(data.initial?.scrollWidth) ||
       !Array.isArray(steps) || !Array.isArray(data.observations) || data.observations.length !== steps.length || steps.length > 16) return null;
   const downloads = [];
-  let widest = data.initial.scrollWidth;
+  // Compare each step with its own viewport. A later desktop width must
+  // neither hide mobile clipping nor create a false overflow on a phone.
+  let current = { width, widest: data.initial.scrollWidth, actions: 0 };
+  const views = [current];
+  const resizes = steps.some(s => s?.action === 'resize');
   for (const [i, step] of data.observations.entries()) {
     if (step?.step !== i + 1 || step.action !== steps[i]?.action || !measured(step.scrollWidth)) return null;
-    widest = Math.max(widest, step.scrollWidth);
+    if (step.action === 'resize') {
+      if (!isPageResize(steps[i])) return null;
+      current = { width: steps[i].width, widest: 0, actions: 0 };
+      views.push(current);
+    }
+    // Older fixed-width drivers did not emit viewportWidth.
+    if ((resizes || step.viewportWidth !== undefined) && step.viewportWidth !== current.width) return null;
+    current.widest = Math.max(current.widest, step.scrollWidth);
+    current.actions++;
     if (step.action !== 'download') continue;
     const file = step.download;
     if (file?.count !== 1 || !measured(file.bytes) || typeof file.name !== 'string' ||
         typeof file.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(file.sha256)) return null;
-    downloads.push(file);
+    downloads.push({ ...file, width: current.width });
   }
-  const regions = [data.initial.horizontalOverflow, data.finalHorizontalOverflow]
+  const regions = [data.initial.horizontalOverflow, ...data.observations.map(s => s.horizontalOverflow), data.finalHorizontalOverflow]
     .filter(Array.isArray).flat().filter(x => measured(x?.width) && measured(x?.contentWidth) && x.width < x.contentWidth);
-  return { width, widest, downloads, actions: steps.length, overflow: regions[0] };
+  return { views, downloads, overflow: regions[0], tooWide: views.some(v => v.widest > v.width) };
 }
 
 function appendPageObservations(body, info) {
   const panel = el('div', 'transcript-step-section page-observations');
   panel.appendChild(el('span', 'transcript-step-section-label', t('Browser observations')));
-  panel.appendChild(el('div', 'small', t('Viewport {width} px · widest page {widest} px · {count} actions',
-    { width: info.width, widest: info.widest, count: info.actions })));
-  if (info.widest > info.width) panel.appendChild(el('div', 'write-warning', t('The page was wider than the viewport.')));
+  for (const view of info.views) {
+    panel.appendChild(el('div', 'small', t('Viewport {width} px · widest page {widest} px · {count} actions',
+      { width: view.width, widest: view.widest, count: view.actions })));
+    if (view.widest > view.width) panel.appendChild(el('div', 'write-warning', t('The page was wider than the viewport.')));
+  }
   if (info.overflow) panel.appendChild(el('div', 'small', t('A section showed {width} px of {content} px. Check for hidden content or horizontal scrolling.',
     { width: info.overflow.width, content: info.overflow.contentWidth })));
   for (const file of info.downloads) {
     const row = el('div', 'transcript-input-field');
-    row.appendChild(el('span', 'transcript-input-key', t('Download')));
+    row.appendChild(el('span', 'transcript-input-key', info.views.length === 1 ? t('Download') : t('Download at {width} px', { width: file.width })));
     row.appendChild(el('span', 'transcript-input-value', t('{file} · {count} bytes', { file: file.name, count: file.bytes })));
     panel.appendChild(row);
   }
@@ -2566,8 +2598,8 @@ function appendToolUseBlock(card, block) {
   const meta = toolStepMeta(name, input, resultText, isError);
   const observations = name === 'check_page' && pageObservations(input, result);
   if (observations) {
-    meta.push([observations.widest > observations.width || observations.overflow ? 'meta-warn' : '', t('{width} px · downloads {count}',
-      { width: observations.width, count: observations.downloads.length })]);
+    meta.push([observations.tooWide || observations.overflow ? 'meta-warn' : '', t('{width} px · downloads {count}',
+      { width: pageViewportPlan(input), count: observations.downloads.length })]);
   }
   const staleWrite = isError && (name === 'write_file' || name === 'edit_file') &&
     resultText.includes('approval condition failed: file or proposed change no longer matches the review.');
@@ -4900,7 +4932,7 @@ function approvalTargetSummary(tool, args) {
   const size = typeof args.content === 'string' ? new TextEncoder().encode(args.content).byteLength : 0;
   if (tool === 'check_page') {
     return t('Open {path} offline at {width} px and run {count} actions',
-      { path: folded, width: args.width || 1280, count: Array.isArray(args.steps) ? args.steps.length : 0 });
+      { path: folded, width: pageViewportPlan(args), count: Array.isArray(args.steps) ? args.steps.length : 0 });
   }
   if (tool === 'create_table_report') {
     const files = [args.detail, args.summary].filter(name => typeof name === 'string' && name).join(' · ');

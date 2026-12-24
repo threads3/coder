@@ -31,6 +31,7 @@ func TestDriverSyntax(t *testing.T) {
 
 func TestRequestBoundary(t *testing.T) {
 	valid := Input{Path: "退货台.html", Assets: []string{"data.js", "app.css"}, Width: 360, Steps: []Step{{Action: "check", Selector: "#late"}}}
+	valid.Steps = append(valid.Steps, Step{Action: "resize", Width: 320}, Step{Action: "resize", Width: 1920})
 	if err := valid.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -42,6 +43,13 @@ func TestRequestBoundary(t *testing.T) {
 		{Path: "index.html", Steps: []Step{{Action: "execute", Selector: "body"}}},
 		{Path: "index.html", Steps: []Step{{Action: "inspect", Selector: "div >> text=other"}}},
 		{Path: "index.html", Steps: make([]Step, 17)},
+		{Path: "index.html", Steps: []Step{{Action: "inspect"}}},
+		{Path: "index.html", Steps: []Step{{Action: "inspect", Selector: "body", Width: 360}}},
+		{Path: "index.html", Steps: []Step{{Action: "resize"}}},
+		{Path: "index.html", Steps: []Step{{Action: "resize", Width: 319}}},
+		{Path: "index.html", Steps: []Step{{Action: "resize", Width: 1921}}},
+		{Path: "index.html", Steps: []Step{{Action: "resize", Width: 360, Selector: "#go"}}},
+		{Path: "index.html", Steps: []Step{{Action: "resize", Width: 360, Value: "ignored"}}},
 	} {
 		if in.Validate() == nil {
 			t.Errorf("accepted invalid request %+v", in)
@@ -270,6 +278,111 @@ func TestReportInteraction(t *testing.T) {
 		digest := sha256.Sum256([]byte(expected))
 		if obs[step].Download.SHA256 != hex.EncodeToString(digest[:]) {
 			t.Fatalf("CSV mismatch on step %d", step+1)
+		}
+	}
+}
+
+func TestResizeRetainsSelectionAcrossBreakpoints(t *testing.T) {
+	r := testBrowser(t)
+	in := Input{Path: "index.html", Width: 1280, Steps: []Step{
+		{Action: "select", Selector: "#shop", Value: "n"},
+		{Action: "resize", Width: 360},
+		{Action: "inspect", Selector: "#row"},
+		{Action: "download", Selector: "#go"},
+		{Action: "resize", Width: 1280},
+		{Action: "inspect", Selector: "#row"},
+	}}
+	raw, err := r.Run(t.Context(), in, map[string][]byte{"index.html": []byte(`<!doctype html>
+    <style>body{margin:0}#wrap{overflow:auto}#row{width:600px}#narrow{display:none}
+    @media(max-width:560px){#wide{display:none}#narrow{display:inline}}</style>
+    <select id="shop"><option value="">All</option><option value="n">North</option></select>
+    <div id="wrap"><div id="row"><b id="wide">wide</b><b id="narrow">phone</b> <span id="value">All</span></div></div>
+    <button id="go">Download</button>
+    <script>const select=document.querySelector('select');
+      select.onchange=()=>document.querySelector('#value').textContent=select.selectedOptions[0].text;
+      document.querySelector('#go').onclick=()=>{const a=document.createElement('a');a.download='store.csv';
+        a.href=URL.createObjectURL(new Blob([select.value]));a.click()};
+    </script>`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Width        int
+		Observations []struct {
+			ViewportWidth, ScrollWidth int
+			Text                       string
+			HorizontalOverflow         []struct{ Width, ContentWidth int }
+			Download                   struct {
+				Sample string
+				Count  int
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+		t.Fatal(err)
+	}
+	steps := result.Observations
+	if result.Width != 1280 || len(steps) != 6 {
+		t.Fatal(raw)
+	}
+	for i, width := range []int{1280, 360, 360, 360, 1280, 1280} {
+		if steps[i].ViewportWidth != width || steps[i].ScrollWidth != width {
+			t.Fatal(raw)
+		}
+	}
+	clip := steps[1].HorizontalOverflow
+	if len(clip) != 1 || clip[0].Width != 360 || clip[0].ContentWidth != 600 || len(steps[4].HorizontalOverflow) != 0 ||
+		steps[2].Text != "phone North" || steps[5].Text != "wide North" || steps[3].Download.Count != 1 || steps[3].Download.Sample != "n" {
+		t.Fatal(raw)
+	}
+}
+
+func TestReportFitsNarrowWindowsAfterFiltering(t *testing.T) {
+	r := testBrowser(t)
+	table := report.Table{Columns: []string{"编号", "门店", "商品", "退款金额", "状态", "说明"}, Rows: [][]string{
+		{"0003", "北店", strings.Repeat("超长商品001", 20), "123.40", "已核对", ""},
+		{"0058", "南店", "second", "3.09", "已核对", ""},
+	}}
+	page, err := report.Render(report.Page{Title: "核对", Detail: table, Summary: &table, FilterBy: "门店", Chinese: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := Input{Path: "sheet.html", Width: 1280, Steps: []Step{
+		{Action: "select", Selector: "#filter", Value: "北店"},
+		{Action: "resize", Width: 320},
+		{Action: "inspect", Selector: "#detail tbody td[data-label='退款金额']"},
+		{Action: "inspect", Selector: "#summary tbody td:nth-child(6)"},
+		{Action: "download", Selector: "#download"},
+		{Action: "resize", Width: 1280},
+		{Action: "inspect", Selector: "#detail tbody tr"},
+	}}
+	raw, err := r.Run(t.Context(), in, map[string][]byte{in.Path: page})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Observations []struct {
+			ViewportWidth, ScrollWidth, Visible int
+			HorizontalOverflow                  []json.RawMessage
+			Text                                string
+			FirstBounds                         struct{ X, Width int }
+			Download                            struct{ Sample string }
+		}
+	}
+	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+		t.Fatal(err)
+	}
+	obs := result.Observations
+	if len(obs) != 7 || obs[1].ViewportWidth != 320 || obs[1].ScrollWidth != 320 || len(obs[1].HorizontalOverflow) != 0 ||
+		obs[2].Visible != 1 || obs[2].Text != "123.40" || obs[3].Visible != 2 ||
+		!strings.Contains(obs[4].Download.Sample, "0003,北店") || strings.Contains(obs[4].Download.Sample, "0058") ||
+		obs[6].ViewportWidth != 1280 || obs[6].Visible != 1 || !strings.Contains(obs[6].Text, "123.40") {
+		t.Fatal(raw)
+	}
+	for _, i := range []int{2, 3} {
+		rect := obs[i].FirstBounds
+		if rect.X < 0 || rect.Width <= 0 || rect.X+rect.Width > 320 {
+			t.Fatalf("cell outside viewport: %+v", rect)
 		}
 	}
 }

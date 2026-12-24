@@ -11,14 +11,14 @@ import (
 )
 
 const pageCheckGuidance = `
-When asked to verify a local static page, use check_page with the HTML filename, every required JS/CSS asset, a viewport width and a short sequence of CSS-selector actions. It runs a real isolated Chromium browser. Use inspect on important controls or table rows after changes, download on an export control, and compare actual values, row counts and bytes with the expected output. The standard create_table_report template uses #filter, #search, #detail tbody tr, #count, #reset and #download. Reuse one page per sequence. Check page errors, scrollWidth, firstBounds and any horizontalOverflow. If the page fits but a nested region scrolls or clips, check whether important controls and values are reachable. On phones, keep key fields visible together when feasible. An ok driver result means the actions ran, not that the data is correct. Never install a browser, write a replacement driver, or request an unsandboxed shell to retry a blocked page check.`
+When asked to verify a local static page, use check_page with the HTML filename, every required JS/CSS asset, a viewport width and a short sequence of CSS-selector actions. It runs a real isolated Chromium browser. Use inspect on important controls or table rows after changes, download on an export control, and compare actual values, row counts and bytes with the expected output. The standard create_table_report template uses #filter, #search, #detail tbody tr, #count, #reset and #download. When checking how one page adapts to multiple widths, group the steps in one call. Start at one width, then use {"action":"resize","width":360} without selector or value and inspect again. Resize preserves the current document and filters. Use a fresh check when initial load at a particular width matters. Check page errors, scrollWidth, firstBounds and any horizontalOverflow. If the page fits but a nested region scrolls or clips, check whether important controls and values are reachable. On phones, keep key fields visible together when feasible. An ok driver result means the actions ran, not that the data is correct. Never install a browser, write a replacement driver, or request an unsandboxed shell to retry a blocked page check.`
 
 // ExternalWrite keeps an explicit approval boundary in ask and auto. This is
 // a separate browser process, not a command in the workspace shell sandbox.
 func (f workspaceFiles) pageTool(runner pagecheck.Runner) tool.Tool {
 	return tool.Typed(tool.Spec{
 		Name: "check_page", Version: "1", Effect: tool.EffectExternalWrite,
-		Description: "Use isolated, offline Chromium on the listed local HTML, JS and CSS files. Measure layout, inspect visible text, interact and observe actual downloads (count, BOM, byte length, hash and sample). No shell, URLs, server or arbitrary evaluation. Workspace-root files only, 2 MiB total.",
+		Description: "Use isolated, offline Chromium on the listed local HTML, JS and CSS files. Resize the same page, measure layout, inspect visible text, interact and observe actual downloads (count, BOM, byte length, hash and sample). No shell, URLs, server or arbitrary evaluation. Workspace-root files only, 2 MiB total.",
 	}, func(ctx context.Context, call tool.Call, in pagecheck.Input) (tool.Result, error) {
 		if err := ctx.Err(); err != nil {
 			return tool.TextResult(err.Error(), true), nil

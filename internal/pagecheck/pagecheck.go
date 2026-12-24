@@ -22,15 +22,16 @@ var driver string
 const MaxBytes = 2 << 20
 
 type Step struct {
-	Action   string `json:"action" desc:"One of select, fill, check, uncheck, click, inspect, download"`
-	Selector string `json:"selector" desc:"CSS selector. Use a single control for actions or a region for inspect."`
+	Action   string `json:"action" desc:"One of select, fill, check, uncheck, click, inspect, download, resize"`
+	Selector string `json:"selector,omitempty" desc:"Required CSS selector except for resize. Use a single control for actions or a region for inspect."`
+	Width    int    `json:"width,omitempty" desc:"For resize only, new viewport width in CSS pixels (320 to 1920). Keep the same page and filters."`
 	Value    string `json:"value,omitempty" desc:"Option value or label for select, text for fill"`
 }
 
 type Input struct {
 	Path   string   `json:"path" desc:"Workspace-root .html file to load"`
 	Assets []string `json:"assets,omitempty" desc:"List EVERY required local .js or .css file by workspace-root name. No directories or URLs."`
-	Width  int      `json:"width,omitempty" desc:"Viewport width from 320 to 1920 CSS pixels (default 1280)"`
+	Width  int      `json:"width,omitempty" desc:"Initial viewport width from 320 to 1920 CSS pixels (default 1280)"`
 	Steps  []Step   `json:"steps,omitempty" desc:"At most 16 UI steps. Use download instead of click on export controls. Inspect may match multiple elements."`
 }
 
@@ -54,6 +55,15 @@ func (in Input) Validate() error {
 	}
 	downloads := 0
 	for i, s := range in.Steps {
+		if s.Action == "resize" {
+			if s.Width < 320 || s.Width > 1920 || s.Selector != "" || s.Value != "" {
+				return fmt.Errorf("step %d: resize takes only a width of 320–1920 CSS pixels", i+1)
+			}
+			continue
+		}
+		if s.Width != 0 {
+			return fmt.Errorf("step %d: only resize takes a width", i+1)
+		}
 		if len(s.Selector) > 240 || strings.TrimSpace(s.Selector) == "" || strings.Contains(s.Selector, ">>") || len(s.Value) > 512 {
 			return fmt.Errorf("step %d needs a short CSS selector and optional short value", i+1)
 		}

@@ -122,11 +122,20 @@ async function run() {
     const initialRegions = await regions();
     if (initialRegions.length) result.initial.horizontalOverflow = initialRegions;
     for (const [i, action] of (input.steps || []).entries()) {
-      const target = page.locator('css=' + action.selector);
+      const target = action.action === 'resize' ? null : page.locator('css=' + action.selector);
       failure = 'step ' + (i + 1) + ' (' + action.action + ')';
       const entry = { step: i + 1, action: action.action };
       const value = action.value || '';
       switch (action.action) {
+        case 'resize': {
+          // Keep the existing document, including the user's filter and any
+          // responsive event listeners. A resize is not a fresh page load.
+          await page.setViewportSize({ width: action.width, height: page.viewportSize().height });
+          await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+          const clipped = await regions();
+          if (clipped.length) entry.horizontalOverflow = clipped;
+          break;
+        }
         case 'select': {
           const option = await target.evaluate((el, text) =>
             [...el.options].find(opt => opt.value === text || opt.label === text)?.value, value);
@@ -171,6 +180,7 @@ async function run() {
         }
         default: throw new Error('unknown action');
       }
+      entry.viewportWidth = page.viewportSize().width;
       entry.scrollWidth = await width();
       result.observations.push(entry);
     }

@@ -3508,6 +3508,40 @@ async function main() {
         !!unexpected.querySelector('.browser-actions'), unexpected.textContent.includes('unknown')];
     })()`);
     assert.deepEqual(browserActions,[3,3,true,true,false,false,true],'approval lists all files and browser actions in order and preserves unknown inputs');
+    const resizeProof = await cdp.evaluate(`(() => {
+      const requested = {path:'orders.html',width:1280,steps:[
+        {action:'resize',width:360}, {action:'download',selector:'#export'}, {action:'resize',width:1280}
+      ]};
+      const target = document.createElement('div');
+      appendToolStepInput(target,'check_page',requested);
+      const purpose = approvalTargetSummary('check_page', requested);
+      const data = {ok:true,width:1280,initial:{scrollWidth:1280},blocked:0,errors:[],observations:[
+        {step:1,action:'resize',viewportWidth:360,scrollWidth:360},
+        {step:2,action:'download',viewportWidth:360,scrollWidth:360,download:{count:1,bytes:250,name:'one.csv',sha256:'d'.repeat(64)}},
+        {step:3,action:'resize',viewportWidth:1280,scrollWidth:1280}
+      ]};
+      const observations = () => pageObservations(requested,{content:[{type:'text',text:JSON.stringify(data)}]});
+      const fitted = observations();
+      const example = document.createElement('div');
+      appendPageObservations(example,fitted);
+      data.observations[0].horizontalOverflow = [{width:335, contentWidth:713}];
+      data.observations[1].scrollWidth = 405;
+      const clipped = observations();
+      data.observations[2].viewportWidth = 360;
+      const wrongWidth = observations();
+      delete data.observations[2].viewportWidth;
+      const missingWidth = observations();
+      requested.steps[0].selector = '#unrelated';
+      const raw = document.createElement('div');
+      appendToolStepInput(raw, 'check_page', requested);
+      return [purpose.includes('1280 → 360 → 1280'),target.textContent.includes('1280 → 360 → 1280'),
+        target.querySelectorAll('li').length,!example.querySelector('.write-warning'),
+        example.querySelector('.transcript-input-key').textContent.includes('360'), fitted.downloads[0].width,
+        clipped.tooWide,clipped.overflow.contentWidth,clipped.views[1].widest,
+        wrongWidth===null,missingWidth===null,!raw.querySelector('.browser-actions')&&raw.textContent.includes('#unrelated')];
+    })()`);
+    assert.deepEqual(resizeProof,[true,true,3,true,true,360,true,713,405,true,true,true],
+      'approval and observations bind resizes, mobile overflows and downloads to their own viewport');
     const pathEdit = await cdp.evaluate(`(() => {
       const pending = [{ key: 'path-only', prompt: { tool: 'write_file', args: { path: 'a.md', content: '你好' },
         allowed: ['approve', 'edit', 'reject'] } }];

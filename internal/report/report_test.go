@@ -43,3 +43,21 @@ func TestRenderIsInertAndSelfContained(t *testing.T) {
 		t.Error("too many metrics accepted")
 	}
 }
+
+func TestMobileLabelsRespectTextAndBoundedPreviews(t *testing.T) {
+	table := Table{Columns: []string{`描述 " <img src=x>`, "金额"}, Rows: [][]string{{"001", "-1.20"}}}
+	raw, err := Render(Page{Title: "核对", Detail: table, Summary: &table, Chinese: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	if strings.Count(html, `data-label="金额"`) != 2 || strings.Count(html, `class="records"`) != 2 ||
+		strings.Contains(html, "<img") || !strings.Contains(html, `data-label="描述 &#34; &lt;img src=x&gt;"`) {
+		t.Fatal("both previews should contain escaped text labels")
+	}
+	table.Columns[0] = strings.Repeat("a", 1025)
+	raw, err = Render(Page{Title: "核对", Detail: table})
+	if err != nil || strings.Contains(string(raw), `data-label="`) || strings.Contains(string(raw), `class="records"`) {
+		t.Fatalf("oversized headers need a plain preview: %v", err)
+	}
+}
