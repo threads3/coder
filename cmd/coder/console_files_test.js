@@ -55,3 +55,25 @@ test('rendering is capped independently from full change counts', () => {
   assert.equal(diff.added, 400);
   assert.equal(diff.rows.length, 150);
 });
+
+const visual = vm.runInNewContext(fs.readFileSync(__dirname + '/console_preview.js', 'utf8') + '\nstaticPreview;', Object.create(null));
+test('only listed page-relative assets are supported', () => {
+  const manifest = new Set(['site/style.css', 'site/a b.png', 'site/icons/a.svg', 'secret.css', 'site/.git/config']);
+  const resolve = href => visual.relativeAsset('site/index.html', href, manifest);
+  assert.equal(resolve('style.css'), 'site/style.css');
+  assert.equal(resolve('./style.css?v=1'), 'site/style.css');
+  assert.equal(resolve('./a%20b.png#tile'), 'site/a b.png');
+  for (const src of ['../secret.css', '%2e%2e/secret.css', 'unlisted.css', '/site/style.css', '%2fsite/style.css', 'file:///site/style.css',
+    'https://example.invalid/site/style.css', '//example.invalid', 'data:text/plain,text', '.git/config', 'bad%', 'a\\style.css', '']) {
+    assert.equal(resolve(src), '', src);
+  }
+});
+
+test('image display requires a recognized extension and a matching signature', () => {
+  const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.equal(visual.imageType('a.png', png), 'image/png');
+  assert.equal(visual.imageType('a.jpg', png), '');
+  assert.equal(visual.imageType('a.svg', png), '');
+  assert.equal(visual.imageType('a.PNG', new TextEncoder().encode('<svg/>')), '');
+  assert.equal(visual.imageType('a.PNG', null), '');
+});

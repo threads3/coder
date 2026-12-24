@@ -5974,7 +5974,7 @@ function appendDeliveredFilesSection(view, files) {
         try {
           const data = await filePreview.read(taskID, file.path, turn, request.signal);
           if (request.signal.aborted || !content.isConnected) return;
-          filePreview.render(content, file.path, data);
+          filePreview.render(content, file.path, data, detail, turn, request.signal);
           preview = data.blob;
           delete download.dataset.pendingRead;
           download.disabled = false;
@@ -6574,7 +6574,7 @@ async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = t
       const rows = [...view.querySelectorAll('.delivered-file-row')].filter(row => !row.querySelector('.file-origin'));
       const path = rows[0]?.querySelector('.delivered-file-name')?.textContent;
       const size = detail.artifacts?.patch?.file_sizes?.[path];
-      if (rows.length === 1 && size > 0 && size <= 512 * 1024 && /\.(csv|tsv|txt|md|markdown)$/i.test(path)) {
+      if (rows.length === 1 && size > 0 && size <= 512 * 1024 && /\.(csv|tsv|txt|md|markdown|html?|svg|png|jpe?g|gif|webp)$/i.test(path)) {
         rows[0].querySelector('.preview-file')?.click();
       }
     }

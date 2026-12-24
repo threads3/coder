@@ -113,6 +113,9 @@ class CDPConnection {
       else pending.resolve(message.result || {});
       return;
     }
+    if (message.method === 'Network.requestWillBeSent' && message.params.request.url.includes('preview-must-not-load')) {
+      this.previewNetwork.push(message.params.request.url);
+    }
     if (message.method === 'Runtime.exceptionThrown') {
       const details = message.params && message.params.exceptionDetails;
       this.exceptions.push(details && (details.text + ' ' + ((details.exception && details.exception.description) || '')) || 'runtime exception');
@@ -280,6 +283,73 @@ function writeChatCompletion(response, delta, finish) {
   response.end();
 }
 
+// Exercise untrusted markup in a real browser. The preview may inspect
+// a listed stylesheet in this task, but no URL from the document may be
+// navigated to or fetched by the console.
+async function verifyVisualPreview(cdp) {
+  await cdp.send('Network.enable');
+  cdp.previewNetwork = [];
+  const markup = [
+    '<!doctype html><title>Not body text</title>',
+    '<link rel="stylesheet" href="studio.css">',
+    '<meta http-equiv="refresh" content="0;url=/preview-must-not-load">',
+    '<script>parent.postMessage("unexpected preview activity", "*")</script>',
+    '<iframe src="/preview-must-not-load"></iframe>',
+    '<form action="/preview-must-not-load"><input value="preview"></form>',
+    '<img src="/preview-must-not-load" alt="local sample">',
+    '<a href="/preview-must-not-load">Read this</a>',
+    '<svg viewBox="0 0 30 30"><rect width="12" height="10" /></svg>',
+    '<h1 style="color:rgb(1,2,3)" onclick="return false">Daily report</h1>',
+  ].join('');
+  await cdp.evaluate(`(() => {
+    const container = el('div', 'delivered-file-preview');
+    container.id = 'visualFixture';
+    document.body.append(container);
+    const text = ${JSON.stringify(markup)};
+    const bytes = new TextEncoder().encode(text);
+    filePreview.render(container, 'page.html', { text, bytes, size: bytes.length, blob: new Blob([bytes]) },
+      state.selectedDetail, '', new AbortController().signal);
+  })()`);
+  await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#visualFixture iframe')`), 'static document mounted');
+  const result = await cdp.evaluate(`(() => {
+    const frame = document.querySelector('#visualFixture iframe');
+    const source = frame.srcdoc;
+    const button = document.querySelector('#visualFixture .preview-width');
+    button.click();
+    const narrow = frame.parentNode.classList.contains('preview-phone');
+    document.querySelector('#visualFixture .preview-expand').click();
+    const expanded = document.querySelector('#visualFixture dialog[open] iframe');
+    const copyIsolated = expanded?.getAttribute('sandbox') === '' && expanded.srcdoc === source;
+    document.querySelector('#visualFixture dialog').close();
+    document.querySelector('#visualFixture .preview-modes button:nth-child(2)').click();
+    const original = document.querySelector('#visualFixture .preview-source');
+    return {
+      isolation: frame.getAttribute('sandbox') === '' && frame.contentDocument === null && copyIsolated,
+      policy: source.includes("default-src 'none'") && source.includes("script-src 'none'") && source.includes("form-action 'none'"),
+      active: /<(?:script|iframe|form|link)\\b|onclick|href=|preview-must-not-load|Not body text/i.test(source),
+      source: !original.hidden && original.textContent === ${JSON.stringify(markup)},
+      content: source.includes('Daily report') && source.includes('rgb(1,2,3)') &&
+        source.includes('font-weight:700') && source.includes('<rect') && source.includes('disabled'),
+      narrow,
+    };
+  })()`);
+  assert.deepEqual(result, { isolation: true, policy: true, active: false, source: true, content: true, narrow: true });
+  assert.deepEqual(cdp.previewNetwork, []);
+  await cdp.evaluate(`(() => {
+    const node = document.querySelector('#visualFixture');
+    const canvas = el('canvas');
+    canvas.width = 7;
+    canvas.height = 5;
+    const bytes = Uint8Array.from(atob(canvas.toDataURL().split(',')[1]), c => c.charCodeAt(0));
+    filePreview.render(node, 'chart.png', { bytes, size: bytes.length, blob: new Blob([bytes]) },
+      state.selectedDetail, '', new AbortController().signal);
+  })()`);
+  await waitFor(async () => cdp.evaluate(`document.querySelector('#visualFixture img')?.naturalWidth === 7`), 'PNG decoded');
+  await cdp.evaluate(`document.querySelector('#visualFixture').remove()`);
+  await cdp.send('Network.disable');
+  log('opaque, static preview with local CSS, SVG and image decoding validated');
+}
+
 async function startModelFixture() {
   // The fixture is intentionally small but real: coder's worker uses the
   // production OpenAI streaming adapter against it. Two sequential tool calls
@@ -324,7 +394,7 @@ async function startModelFixture() {
             type: 'function',
             function: {
               name: 'bash',
-              arguments: JSON.stringify({ command: second ? 'printf fixture-second-output; printf "region,total\\nNorth,175\\nSouth,120\\n" > report.csv' : 'printf fixture-tool-output\ni=0; while [ "$i" -lt 500 ]; do printf x; i=$((i+1)); done' }),
+              arguments: JSON.stringify({ command: second ? 'printf fixture-second-output; printf "region,total\\nNorth,175\\nSouth,120\\n" > report.csv; printf "h1{font-weight:700}" > studio.css' : 'printf fixture-tool-output\ni=0; while [ "$i" -lt 500 ]; do printf x; i=$((i+1)); done' }),
             },
           }],
         }, 'tool_calls');
@@ -3096,6 +3166,7 @@ async function main() {
     })()`);
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#studioBody .file-preview-table')?.textContent.includes('North175')`), 'real CSV preview');
     await runAccessibilityScan(cdp, 'studio preview');
+    await verifyVisualPreview(cdp);
     assert.equal(await cdp.evaluate(`(() => {
       const pane = document.querySelector('#studioPane');
       const footer = pane.querySelector('.studio-footer button').getBoundingClientRect();

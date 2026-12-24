@@ -241,7 +241,7 @@ function createStudio() {
     view.append(hint(t('loading…')));
     filePreview.read(detail.task_id, path, selected, request.signal).then(data => {
       if (request.signal.aborted || !view.isConnected) return;
-      filePreview.render(view, path, data);
+      filePreview.render(view, path, data, detail, selected, request.signal);
       copy = data;
       download.disabled = false;
       compare.disabled = !copy.bytes;
@@ -266,7 +266,9 @@ function createStudio() {
       const load = async () => {
         baseline?.abort();
         const op = baseline = new AbortController();
-        const signal = AbortSignal.any([request.signal, op.signal]);
+        const cancel = () => op.abort();
+        request.signal.addEventListener('abort', cancel, { once: true });
+        const signal = op.signal;
         diff.replaceChildren(hint(t('loading…')));
         try {
           const data = await filePreview.read(detail.task_id, path, previous.value, signal);
@@ -274,6 +276,8 @@ function createStudio() {
           filePreview.compare(diff, path, data, copy);
         } catch (err) {
           if (!signal.aborted) diff.replaceChildren(hint(t('Preview unavailable: {error}', { error: err.message })));
+        } finally {
+          request.signal.removeEventListener('abort', cancel);
         }
       };
       previous.addEventListener('change', load);
