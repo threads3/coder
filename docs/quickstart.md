@@ -23,6 +23,13 @@ Use **Review locally** on an attachment to check UTF-8 text up to 512 KiB before
 
 Only exact, case-sensitive matches are hidden. Check other spellings, filenames, your prompt and any additional attachments separately. Remove a file if you cannot verify its contents. Starting a task uploads the chosen copies to the Coder service and the configured model may see them. Files can already be staged if task creation fails. Editing a file later cannot withdraw a previous upload.
 
+<details>
+<summary>See the phone layout for attachment review</summary>
+
+<img src="attachment-review-en.png" width="320" alt="Local preview showing the first of two matching example addresses on line 5">
+
+</details>
+
 Use **⌘ K** on macOS or **Ctrl K** on Windows and Linux to search sessions, filenames and templates. Use the arrow keys and Enter to choose a result. A template adds editable text to your draft and waits for you to send it. On a phone, open the top-left menu to switch sessions. Tap **Review request** to inspect a pending action before deciding.
 
 The Models page identifies the default for new tasks and whether it came from the startup flag, a saved setting or automatic selection. A model chosen for an individual task takes priority.
