@@ -3171,8 +3171,11 @@ async function main() {
         assert.ok(desktopState.taskText.includes('Initial goal'), 'desktop sees the shared task title');
         assert.equal(desktopState.hasMarkdown, true, 'desktop sees the same durable queued markdown message');
         assert.equal(desktopState.transcriptError, false, 'queue-first missing thread log must not render as a transcript failure');
+        // The bridge can authenticate before the asynchronous task list
+        // arrives. Wait for the same shared row as on first boot, then
+        // independently assert the title to detect accidental translation.
         await desktopCDP.evaluate(`localStorage.setItem('coder-console-language', 'zh-CN'); location.reload()`);
-        await waitFor(async () => await desktopCDP.evaluate(`document.readyState === 'complete' && document.documentElement.lang === 'zh-CN' && document.querySelector('#connectionStatus')?.textContent === '桌面安全会话'`), 'desktop Chinese console reload', 15000);
+        await waitFor(async () => await desktopCDP.evaluate(`document.readyState === 'complete' && document.documentElement.lang === 'zh-CN' && document.querySelector('#connectionStatus')?.textContent === '桌面安全会话' && document.querySelectorAll('.task-row').length === 1`), 'desktop Chinese console reload', 15000);
         const desktopChinese = await desktopCDP.evaluate(`(() => ({
           heading: document.querySelector('.home-hero h2')?.textContent || '',
           taskText: document.querySelector('.task-row')?.textContent || '',
@@ -3182,7 +3185,8 @@ async function main() {
         assert.ok(desktopChinese.taskText.includes('Initial goal'), 'desktop Chinese localization must not translate shared user evidence');
         assert.equal(desktopChinese.language, 'zh-CN');
         await desktopCDP.evaluate(`document.querySelector('#languageToggle').click()`);
-        await waitFor(async () => await desktopCDP.evaluate(`document.readyState === 'complete' && document.documentElement.lang === 'en' && document.querySelector('#connectionStatus')?.textContent === 'Desktop secure session'`), 'desktop English console reload', 15000);
+        await waitFor(async () => await desktopCDP.evaluate(`document.readyState === 'complete' && document.documentElement.lang === 'en' && document.querySelector('#connectionStatus')?.textContent === 'Desktop secure session' && document.querySelectorAll('.task-row').length === 1`), 'desktop English console reload', 15000);
+        assert.ok(await desktopCDP.evaluate(`document.querySelector('.task-row').textContent.includes('Initial goal')`), 'desktop retains user evidence on return to English');
         await desktopCDP.evaluate(`document.querySelector('.task-row').click()`);
         await waitFor(async () => await desktopCDP.evaluate(`!!document.querySelector('.markdown-text .markdown-heading')`), 'desktop transcript after language switch', 15000);
         await desktopCDP.evaluate(`document.querySelector('a.markdown-link[href="https://example.com/docs"]')?.click()`);
