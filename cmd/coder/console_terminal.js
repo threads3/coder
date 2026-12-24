@@ -38,7 +38,7 @@ const commandHistory = (() => {
   }
 
   function label(item) {
-    if (group(item.status) === 'missing' && !item.awaiting) return t('No result recorded');
+    if (group(item.status) === 'missing' && !item.awaiting && !item.inFlight) return t('No result recorded');
     if (item.status === 'warning' && item.exit !== undefined) return t('Non-zero exit · {code}', { code: item.exit });
     if (item.exit !== undefined) {
       return item.label + ' · ' + t('exit {code}', { code: item.exit });

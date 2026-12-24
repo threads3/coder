@@ -425,6 +425,104 @@ async function verifyWriteReview(cdp, home) {
   log('reviewed writes detect stale proposals, preserve other lines and block unsafe paths');
 }
 
+// Use the existing frozen projection window. All run/attempt transitions
+// below are simulated, including admissions. No command is sent to a worker.
+async function testUncertainAction(cdp) {
+  const result = await cdp.evaluate(`(async () => {
+    const originalFetch = window.fetch;
+    const originalConfirm = window.confirm;
+    const threadID = state.selectedDetail.thread_id;
+    const path = '/v1/threads/' + encodeURIComponent(threadID);
+    const item = {
+      key: 'attempt-to-check', unknown: true, effect_id: 'attempt-1',
+      effect: { tool: 'bash', call_id: 'export', input: { command: 'node export.js > orders.csv' } },
+    };
+    const thread = { id: threadID, status: 'outcome_unknown', pending: [item] };
+    let runs = [];
+    let current = thread;
+    const posts = [];
+    const inspect = () => resolveUnknownThreadStatus(thread, threadID);
+    const controls = () => document.querySelectorAll('#pendingList [data-reconcile]').length;
+    const key = outcomeUnknownDraftKey(threadID, item);
+    const observed = {};
+    try {
+      window.confirm = () => true;
+      window.fetch = async (url, init) => {
+        if (url === path + '/runs') return runs === null ? Response.error() : Response.json({ runs });
+        if (url === path) return Response.json(current);
+        if (url === path + '/reconcile') {
+          posts.push(init.body);
+          return Response.json({ run: 'review-job' });
+        }
+        throw new Error('unexpected request during effect check');
+      };
+      for (const status of ['queued', 'running']) {
+        runs = [{ id: 'older', status: 'done' }, { id: 'live', status }];
+        const active = await inspect();
+        renderPending(active.pending);
+        observed[status] = [active.status, active.pending.length, controls(), active.inFlight];
+      }
+      runs = [{ id: 'stopped', status: 'failed' }];
+      current = { id: threadID, status: 'ready', pending: [] };
+      observed.completedBetweenReads = (await inspect()).status;
+      current = thread;
+      const [stable] = (await inspect()).pending;
+      renderPending([stable]);
+      observed.stable = [controls(), document.querySelector('.action-check pre').textContent];
+      const note = document.querySelector('.action-check textarea');
+      note.value = 'Checked the export record';
+      note.dispatchEvent(new Event('input'));
+      runs = null;
+      renderPending((await inspect()).pending);
+      observed.offline = controls();
+      await queueReconcileVerdict(threadID, stable, false, '', '');
+      runs = [{ id: 'live', status: 'running' }];
+      await queueReconcileVerdict(threadID, stable, false, '', '');
+      runs = [];
+      current = { ...thread, pending: [{ ...item, effect_id: 'attempt-2' }] };
+      await queueReconcileVerdict(threadID, stable, false, '', '');
+      renderPending((await inspect()).pending);
+      observed.replaced = controls();
+      current = thread;
+      renderPending((await inspect()).pending);
+      observed.note = document.querySelector('.action-check textarea').value;
+      observed.rejected = posts.length;
+      await queueReconcileVerdict(threadID, stable, true, observed.note, '{"number":9007199254740993}');
+      await queueReconcileVerdict(threadID, stable, false, '', '');
+      renderPending((await inspect()).pending);
+      observed.admitted = [posts.length, controls(), state.reconcileDrafts.has(key)];
+      observed.body = posts[0];
+      runs = [{ id: 'review-job', status: 'failed' }];
+      renderPending((await inspect()).pending);
+      observed.recoverable = controls();
+      return observed;
+    } finally {
+      window.fetch = originalFetch;
+      window.confirm = originalConfirm;
+      state.reconcileDrafts.delete(key);
+      state.reconcileRuns.delete(key);
+      setMessage('');
+    }
+  })()`);
+  assert.deepEqual(result.running, ['running', 0, 0, ['export']]);
+  assert.deepEqual(result.queued, ['queued', 0, 0, ['export']]);
+  assert.equal(result.completedBetweenReads, 'ready');
+  assert.deepEqual(result.stable, [2, 'node export.js > orders.csv']);
+  assert.equal(result.offline, 0);
+  assert.equal(result.replaced, 0);
+  assert.equal(result.rejected, 0, 'offline, active and superseded attempts never post a stale choice');
+  assert.equal(result.note, 'Checked the export record');
+  assert.deepEqual(result.admitted, [1, 0, false]);
+  assert.match(result.body, /9007199254740993/);
+  assert.equal(JSON.parse(result.body).verdict.effect_id, 'attempt-1');
+  assert.equal(result.recoverable, 2, 'a failed admission job can be reviewed again');
+  await cdp.evaluate(`document.querySelector('#reviewPending').click()`);
+  await runAccessibilityScan(cdp, 'uncertain action on phone');
+  await cdp.evaluate(`document.querySelector('#closeDecision').click()`);
+  await waitFor(async () => cdp.evaluate(`!!document.querySelector('#decisionDock #pendingList')`), 'return step after review');
+  log('unfinished tools, stale decisions and exact recovery verdicts validated');
+}
+
 async function testLiveSteering(cdp, guidance) {
   await cdp.evaluate(`(() => {
     document.querySelector('#newConversationButton').click();
@@ -2949,6 +3047,7 @@ async function main() {
     await runAccessibilityScan(cdp, 'phone approval dialog');
     await cdp.evaluate(`document.querySelector('#closeDecision').click()`);
     await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#decisionDock #pendingList')`), 'return approval after mobile review');
+    await testUncertainAction(cdp);
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
 
     // Destructive and hard-to-reverse commands never become session-grantable,
@@ -3383,6 +3482,20 @@ async function main() {
         return !queuedMarkdown && !!durableCard && !durableCard.textContent.includes('explicitly requested a revision');
       })()`);
     }, 'queued operator projection reconciliation', 20000, 250);
+    // The stream can expose the final tool output before the task detail
+    // carries the run that produced it. Compare the run across an independent
+    // question only after the already queued work has settled.
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`(() => {
+        const detail = state.selectedDetail;
+        const runs = state.runs.get(detail.task_id);
+        return detail.artifacts?.patch?.files > 0 && detail.branch_snapshots?.length > 0 &&
+          latestTaskRun(detail, runs?.items)?.status === 'done' &&
+          state.statuses.get(detail.task_id)?.status === 'ready' &&
+          !(detail.operator_messages || []).some(row => ['queued', 'admitting'].includes(row.state));
+      })()`);
+    }, 'worker completed queued turns and saved a real CSV patch', 20000, 250);
     const liveTranscript = await cdp.evaluate(`(() => ({
       toolPreview: document.querySelector('#transcriptList .transcript-tool .transcript-tool-preview')?.textContent || '',
       resultToolName: document.querySelector('#transcriptList .transcript-step .transcript-tool-name')?.textContent || '',
@@ -3444,17 +3557,6 @@ async function main() {
     })()`);
     assert.deepEqual(afterQuestion, ['keep this private draft', beforeQuestion[1], true, false]);
     log('separate model question, opt-in context and task draft preservation verified');
-    await waitFor(async () => {
-      await cdp.evaluate('refreshDetail(false)');
-      return cdp.evaluate(`(() => {
-        const detail = state.selectedDetail;
-        const runs = state.runs.get(detail.task_id);
-        return detail.artifacts?.patch?.files > 0 && detail.branch_snapshots?.length > 0 &&
-          latestTaskRun(detail, runs?.items)?.status === 'done' &&
-          state.statuses.get(detail.task_id)?.status === 'ready' &&
-          !(detail.operator_messages || []).some(row => ['queued', 'admitting'].includes(row.state));
-      })()`);
-    }, 'worker completed queued turns and saved a real CSV patch', 20000, 250);
     await cdp.evaluate(`(() => {
       setDetailTab('chat');
       if (document.querySelector('#studioPane').hidden) document.querySelector('#studioToggle').click();

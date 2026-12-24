@@ -4288,3 +4288,13 @@ button.launcher-item {
 
 .stored-input summary { cursor: pointer; font-size: 13px; }
 .stored-input pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 15rem; overflow: auto; }
+
+.action-check .approval-target-line { white-space: pre-wrap; max-height: 12rem; overflow-y: auto; }
+.action-check .approval-scope-line { line-height: 1.6; }
+.action-check label { display: grid; gap: 5px; color: var(--text-strong); font-size: 12px; }
+.action-check .approval-more > * + * { margin-top: 10px; }
+.action-check .approval-actions button { min-height: 38px; flex: 1 1 auto; }
+@media (max-width: 540px) {
+  .action-check .approval-actions button { flex-basis: 100%; min-height: 44px; }
+  .pending > .action-check.approval-node > .approval-actions { position: static; box-shadow: none; }
+}

@@ -127,10 +127,10 @@ function createStudio() {
         const result = pairs.resultByUse.get(use);
         const input = executedToolInput(use, result);
         const status = toolOutcomeState(result);
-        const { awaiting, statusLabel } = toolStepStatus(use, status);
+        const { awaiting, inFlight, statusLabel } = toolStepStatus(use, status);
         rows.push({
           command: typeof input?.command === 'string' ? input.command : toolInputPreview(input) || use.tool_name,
-          status: status.status, awaiting, label: statusLabel, exit: status.exitMatch?.[1],
+          status: status.status, awaiting, inFlight, label: statusLabel, exit: status.exitMatch?.[1],
           output: result ? transcriptBlockText(result) : '',
         });
       }
