@@ -737,10 +737,52 @@ async function testSourceSearch(cdp) {
     prompt.dispatchEvent(new Event('input'));
     document.querySelector('#quickSource').value = '';
     await addQuickAttachments([
-      new File(['private header\\nresponse time = 8 min\\nprivate footer'], 'alpha.txt'),
+      new File(['\\uFEFFprivate header ID.941\\r\\nresponse time = 8 min\\r\\nprivate footer ID.941'], 'alpha.txt'),
       new File(['response time last year\\nresponse time = 5 min'], 'beta.txt'),
       new File(['<img src="https://example.invalid"> response time = undisclosed'], 'gamma.txt'),
     ]);
+    document.querySelectorAll('.attach-chip-review')[2].click();
+  })()`);
+  assert.equal(await cdp.evaluate(`document.querySelectorAll('.attachment-body img').length`), 0, 'review is inert text');
+  await cdp.evaluate(`(() => {
+    document.querySelector('.attachment-cancel').click();
+    document.querySelector('.attach-chip-review').click();
+    const term = document.querySelector('.attachment-term');
+    term.value = 'ID.941';
+    term.dispatchEvent(new Event('input'));
+    document.querySelector('.attachment-mask').click();
+  })()`);
+  await runAccessibilityScan(cdp, 'review local attachment');
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: true });
+  await runAccessibilityScan(cdp, 'phone attachment review');
+  const preflight = await cdp.evaluate(`(() => {
+    const dialog = document.querySelector('.attachment-dialog');
+    const body = dialog.querySelector('.attachment-body');
+    const before = quickAttachments()[0].contentBase64;
+    const read = () => body.textContent;
+    const hidden = read().split('***').length === 3 && !read().includes('ID.941');
+    const overflow = dialog.scrollWidth > dialog.clientWidth + 1;
+    dialog.querySelector('.attachment-reset').click();
+    const restored = read().includes('ID.941') && dialog.querySelector('.attachment-apply').disabled;
+    const term = dialog.querySelector('.attachment-term');
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', 'ID.\\n941');
+    const pasteBlocked = !term.dispatchEvent(new ClipboardEvent('paste', { clipboardData, cancelable: true })) &&
+      dialog.querySelector('.attachment-mask').disabled;
+    term.value = 'ID.941';
+    term.dispatchEvent(new Event('input'));
+    dialog.querySelector('.attachment-next').click();
+    const found = dialog.querySelector('.attachment-body mark')?.textContent === term.value &&
+      dialog.querySelector('[role=status]').textContent.includes('line 3');
+    dialog.querySelector('.attachment-mask').click();
+    const unchanged = before === quickAttachments()[0].contentBase64;
+    dialog.querySelector('.attachment-apply').click();
+    return { hidden, overflow, restored, unchanged, pasteBlocked, found, edited: attachmentReview.edited(quickAttachments()[0]),
+      stored: Object.values(sessionStorage).some(value => value.includes('ID.941') || value.includes(before)) };
+  })()`);
+  assert.deepEqual(preflight, { hidden: true, overflow: false, restored: true, unchanged: true, pasteBlocked: true, found: true, edited: true, stored: false });
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+  await cdp.evaluate(`(() => {
     document.querySelector('#quickIntakeForm').requestSubmit();
   })()`);
   await waitFor(async () => {
@@ -748,6 +790,9 @@ async function testSourceSearch(cdp) {
     return cdp.evaluate(`state.selectedDetail?.input_files?.length === 3 &&
       !!state.selectedDetail.branch_snapshots?.length && !!document.querySelector('.transcript-input-files .sources-open')`);
   }, 'three readable attachments and a saved turn', 35000);
+  const workspace = await cdp.evaluate('state.selectedDetail.workspace');
+  assert.equal(fs.readFileSync(path.join(workspace, 'alpha.txt'), 'utf8'),
+    '\uFEFFprivate header ***\r\nresponse time = 8 min\r\nprivate footer ***', 'only the approved copy reached the task');
   const run = await cdp.evaluate(`(() => {
     document.querySelector('#revisionPrompt').value = 'Unsaved question';
     document.querySelector('.transcript-input-files .sources-open').click();

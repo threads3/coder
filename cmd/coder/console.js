@@ -201,6 +201,7 @@ function updateConnectFocus(connected) {
     sourceReview.clear();
     taskBrief.clear();
     messageReader.close();
+    attachmentReview.close();
     showNavigation(false);
     if ($('launcher').open) $('launcher').close();
   }
@@ -1239,7 +1240,7 @@ function rememberQuickDraft() {
   const missing = (state.missingAttachments || []).filter((name) => !files.includes(name));
   const warning = $('attachmentReminder');
   warning.classList.toggle('hidden', !missing.length);
-  warning.textContent = missing.length ? t('Reattach files after refreshing: {files}', { files: missing.join(', ') }) : '';
+  warning.textContent = missing.length ? t('After a refresh, attach {files} again and repeat any masking.', { files: missing.join(', ') }) : '';
   rememberDraft('', $('quickPrompt').value, $('quickSource').value, [...missing, ...files]);
 }
 
@@ -1280,6 +1281,7 @@ async function selectTask(id) {
     sourceReview.clear();
     taskBrief.clear();
     messageReader.close();
+    attachmentReview.close();
     $('decisionDialog').close();
     abortTranscriptStream();
     if (phoneLayout.matches) window.scrollTo(0, 0);
@@ -6966,7 +6968,7 @@ function updateQuickSubmit() {
   $('quickAttachButton').disabled = sending || reading;
   $('emptyIntakeButton').disabled = sending || reading || !!quickAttachments().length;
   $('emptyIntakeButton').title = quickAttachments().length ? t('Remove attachments before switching to advanced options.') : '';
-  for (const control of form.querySelectorAll('textarea, input:not([type=file]), select, .attach-chip-remove')) {
+  for (const control of form.querySelectorAll('textarea, input:not([type=file]), select, .attach-chip-remove, .attach-chip-review')) {
     control.disabled = sending;
   }
   for (const button of document.querySelectorAll('[data-suggested-prompt]')) button.disabled = sending;
@@ -7095,12 +7097,16 @@ function renderAttachChips() {
   box.textContent = '';
   const files = quickAttachments();
   rememberQuickDraft();
-  updateQuickSubmit();
   box.classList.toggle('hidden', files.length === 0);
   for (const file of files) {
     const chip = el('span', 'attach-chip');
-    chip.appendChild(el('span', 'attach-chip-name', file.name));
-    chip.appendChild(el('span', 'muted small', ' ' + Math.ceil(file.size / 1024) + ' KiB'));
+    const review = el('button', 'ghost attach-chip-review');
+    review.type = 'button';
+    review.setAttribute('aria-label', attachmentReview.edited(file) ? t('Review edited copy of {name}', { name: file.name }) : t('Review attachment {name}', { name: file.name }));
+    review.append(el('span', 'attach-chip-name', file.name), el('span', 'muted small', ' ' + Math.ceil(file.size / 1024) + ' KiB'));
+    review.append(el('span', 'attach-chip-state', attachmentReview.edited(file) ? t('Edited copy') : t('Review locally')));
+    review.addEventListener('click', () => attachmentReview.open(file, review));
+    chip.append(review);
     const remove = el('button', 'ghost small attach-chip-remove', '×');
     remove.type = 'button';
     remove.setAttribute('aria-label', t('Remove attachment {name}', { name: file.name }));
@@ -7113,6 +7119,8 @@ function renderAttachChips() {
     chip.appendChild(remove);
     box.appendChild(chip);
   }
+  if (files.length) box.append(el('span', 'muted small attachment-notice', t('Starting uploads these files to Coder. Your model may receive their contents.')));
+  updateQuickSubmit();
 }
 
 function readFileAsBase64(file) {
@@ -7147,6 +7155,11 @@ async function readQuickAttachments(files) {
       setMessage(t('At most 8 attachments per task'));
       break;
     }
+    const name = attachmentReview.uploadName(file.name);
+    if (!name) {
+      setMessage(t('Rename this file before attaching. Use a plain name up to 120 UTF-8 bytes with no leading dot or path separators.'));
+      continue;
+    }
     if (!file.size) {
       setMessage(t('{name} is empty. Choose a file with content.', { name: file.name }));
       continue;
@@ -7155,13 +7168,13 @@ async function readQuickAttachments(files) {
       setMessage(t('{name} exceeds the 2 MiB per-file limit', { name: file.name }));
       continue;
     }
-    if (existing.some((item) => item.name === file.name)) {
-      setMessage(t('{name} is already attached', { name: file.name }));
+    if (existing.some((item) => item.name === name)) {
+      setMessage(t('{name} is already attached', { name }));
       continue;
     }
     try {
       const contentBase64 = await readFileAsBase64(file);
-      existing.push({ name: file.name, size: file.size, contentBase64 });
+      existing.push({ name, size: file.size, contentBase64 });
     } catch (err) {
       setMessage(err.message);
     }
@@ -7522,6 +7535,7 @@ function resetOperationalReadModels() {
   sourceReview.clear();
   taskBrief.clear();
   messageReader.close();
+  attachmentReview.close();
   revisionReceipts.clear();
   drafts.clear();
   try { sessionStorage.removeItem(draftsKey); } catch (_) {}
@@ -8100,6 +8114,7 @@ function setView(view, updateHash = true) {
     sourceReview.clear();
     taskBrief.close();
     messageReader.close();
+    attachmentReview.close();
   }
   showNavigation(false);
   const normalized = VIEW_TITLES[view] ? view : 'tasks';
