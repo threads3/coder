@@ -31,7 +31,7 @@ import (
 )
 
 func TestTaskWorkflowPromptWorkspaceContext(t *testing.T) {
-	if taskWorkflowPrompt(false) != workflowPrompt || !strings.Contains(taskWorkflowPrompt(true), "without a project") {
+	if taskWorkflowPrompt(false, true) != workflowPrompt || !strings.Contains(taskWorkflowPrompt(true, true), "without a project") {
 		t.Fatal("only a task launched without a project should receive the managed workspace instructions")
 	}
 }

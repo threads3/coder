@@ -7,6 +7,17 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "A section showed {width} px of {content} px. Check for hidden content or horizontal scrolling.": "某个区域的内容宽 {content} 像素，可见宽度 {width} 像素。请检查是否有内容被遮挡或需要横向滚动。",
+    "Inspect": "查看",
+    "Enter text": "输入文字",
+    "Select option": "选择",
+    "Check box": "勾选",
+    "Uncheck box": "取消勾选",
+    "Click": "点击",
+    "{width} px · {actions} actions · {downloads} download requests": "宽度 {width} 像素 · 共 {actions} 步 · 计划下载 {downloads} 次",
+    "Browser actions": "浏览器操作",
+    "Allow an offline browser check?": "允许在离线浏览器中检查页面吗？",
+    "Create an offline report?": "允许生成离线报告吗？",
     "Browser observations": "浏览器实测",
     "Viewport {width} px · widest page {widest} px · {count} actions": "视口 {width} 像素 · 页面最宽 {widest} 像素 · 操作 {count} 次",
     "The page was wider than the viewport.": "页面宽度超过视口，可能需要横向滚动。",

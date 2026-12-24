@@ -3481,6 +3481,19 @@ async function main() {
     })()`);
     assert.deepEqual(browserEvidence,[true,true,true,false,false,false,false,true,true,true],
       'only matching executed browser steps can summarize measurements, with full records and safe text');
+    const browserActions = await cdp.evaluate(`(() => {
+      const args = {path:'report.html',assets:['data.js','styles.css'],width:390,steps:[
+        {action:'select',selector:'#store',value:'<img src=x>'},{action:'click',selector:'#reset'},{action:'download',selector:'#save'}
+      ]};
+      const target = document.createElement('div');
+      appendToolStepInput(target,'check_page',args);
+      const unexpected = document.createElement('div');
+      appendToolStepInput(unexpected,'check_page',{...args,steps:[{action:'unknown',selector:'button'}]});
+      return [target.querySelectorAll('.browser-files bdi').length, target.querySelectorAll('.browser-action-list li').length,
+        target.textContent.includes('data.js'), target.textContent.includes('<img src=x>'), !!target.querySelector('img'),
+        !!unexpected.querySelector('.browser-actions'), unexpected.textContent.includes('unknown')];
+    })()`);
+    assert.deepEqual(browserActions,[3,3,true,true,false,false,true],'approval lists all files and browser actions in order and preserves unknown inputs');
     const pathEdit = await cdp.evaluate(`(() => {
       const pending = [{ key: 'path-only', prompt: { tool: 'write_file', args: { path: 'a.md', content: '你好' },
         allowed: ['approve', 'edit', 'reject'] } }];

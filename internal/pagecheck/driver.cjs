@@ -103,7 +103,24 @@ async function run() {
     await page.goto(start, {waitUntil: 'load', timeout: 5500});
     const width = () => page.evaluate(() => document.documentElement.scrollWidth);
     const body = page.locator('body');
+    // The document can fit a phone while useful columns are off screen.
+    // Capture a small sample of nested scrollers and clipped regions.
+    const regions = () => page.evaluate(() => {
+      const found = [];
+      const nodes = document.body.getElementsByTagName('*');
+      for (let i = 0; i < Math.min(nodes.length, 2000) && found.length < 4; i++) {
+        const el = nodes[i];
+        if (!el.clientWidth || el.scrollWidth <= el.clientWidth + 1) continue;
+        const overflow = getComputedStyle(el).overflowX;
+        if (overflow === 'visible' || getComputedStyle(el).visibility === 'hidden') continue;
+        const name = el.localName + (el.id ? '#' + el.id : el.classList.length ? '.' + el.classList[0] : '');
+        found.push({ element: name.slice(0, 80), width: el.clientWidth, contentWidth: el.scrollWidth, overflow });
+      }
+      return found;
+    });
     result.initial = { scrollWidth: await width(), text: clip(await body.evaluate(el => el.innerText.slice(0, 960)), 950) };
+    const initialRegions = await regions();
+    if (initialRegions.length) result.initial.horizontalOverflow = initialRegions;
     for (const [i, action] of (input.steps || []).entries()) {
       const target = page.locator('css=' + action.selector);
       failure = 'step ' + (i + 1) + ' (' + action.action + ')';
@@ -124,6 +141,10 @@ async function run() {
         case 'inspect': {
           const found = await target.evaluateAll(els => ({
             matches: els.length,
+            firstBounds: els.length ? (() => {
+              const { x, y, width, height } = els[0].getBoundingClientRect();
+              return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
+            })() : undefined,
             visible: els.filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden').length,
             text: els.slice(0, 30).map(el => (el.innerText || '').slice(0, 1100)).join('\n').slice(0, 1400),
           }));
@@ -154,6 +175,8 @@ async function run() {
       result.observations.push(entry);
     }
     await page.waitForTimeout(100);
+    const finalRegions = await regions();
+    if (JSON.stringify(finalRegions) !== JSON.stringify(initialRegions)) result.finalHorizontalOverflow = finalRegions;
     if (!loaded || page.url() !== start) problem('the page navigated away');
     result.ok = !errors.length && !result.blocked;
   } finally {

@@ -413,13 +413,21 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 	if err != nil {
 		return nil, err
 	}
-	deepOptions := []deep.Option{
-		deep.WithFileTools(fileTools...),
+	// A denied task tool must not advertise specialists or ask the model to
+	// generate a review payload that the policy will never let it use.
+	// An ask rule still permits delegation after an operator decision.
+	toolPolicy := policy.Config{Mode: policy.ModeSuggest, Rules: toolRules}
+	task := tool.Spec{Name: "task", Effect: tool.EffectReadOnly}
+	delegate := policy.Evaluate(toolPolicy, task, nil, policy.Env{}) != policy.DecisionDeny
+	deepOptions := []deep.Option{deep.WithFileTools(fileTools...)}
+	if !delegate {
+		deepOptions = append(deepOptions, deep.WithoutGeneralPurpose())
+	} else {
 		// The exploration specialist is part of coder's product workflow:
 		// broad repository reading should be isolated from the editing agent's
 		// shell/write capabilities. The framework enforces ReadOnly as a hard
 		// boundary; the prompt below only shapes how the child reports evidence.
-		deep.WithSubAgents(
+		deepOptions = append(deepOptions, deep.WithSubAgents(
 			deep.SubAgent{
 				Name:         "explore",
 				Description:  "Read-only workspace exploration and evidence gathering",
@@ -463,7 +471,7 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 					}),
 				},
 			},
-		),
+		))
 	}
 	rules := []policy.Rule{
 		{Tool: "web_fetch", Decision: policy.DecisionDeny},
@@ -482,7 +490,7 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 		SandboxNetwork:   cfg.SandboxNetwork,
 		SandboxReadRoots: append([]string(nil), cfg.SandboxReadRoots...),
 		WritableRoots:    append([]string(nil), cfg.SandboxWritableRoots...),
-		SystemPrompt:     taskWorkflowPrompt(cfg.EmptyWorkspace),
+		SystemPrompt:     taskWorkflowPrompt(cfg.EmptyWorkspace, delegate),
 		Middleware:       middleware,
 		DeepOptions:      deepOptions,
 	}

@@ -2253,11 +2253,51 @@ function toolStepMeta(name, input, resultText, isError) {
   return parts;
 }
 
+// Approvals show the exact files, order, selectors and values in readable
+// form. Preserve unrecognized requests in the ordinary structured renderer.
+function appendPageActions(body, input) {
+  const labels = {
+    inspect: t('Inspect'), fill: t('Enter text'), select: t('Select option'),
+    check: t('Check box'), uncheck: t('Uncheck box'), click: t('Click'), download: t('Download'),
+  };
+  const { path, width = 1280, steps = [], assets = [] } = input;
+  if (typeof path !== 'string' || !Number.isInteger(width) ||
+      !Array.isArray(assets) || assets.length > 12 || assets.some(a => typeof a !== 'string') ||
+      !Array.isArray(steps) || steps.length > 16 ||
+      Object.keys(input).some(k => !['path', 'assets', 'steps', 'width'].includes(k)) ||
+      steps.some(s => !s || typeof s.action !== 'string' || !Object.hasOwn(labels, s.action) || typeof s.selector !== 'string' ||
+        (s.value !== undefined && typeof s.value !== 'string') ||
+        Object.keys(s).some(k => !['action', 'selector', 'value'].includes(k)))) return false;
+  const box = el('div', 'browser-actions');
+  const files = el('div', 'browser-files');
+  for (const name of [path, ...assets]) files.appendChild(el('bdi', '', name));
+  box.appendChild(files);
+  const downloads = steps.filter(s => s.action === 'download').length;
+  box.appendChild(el('div', 'small muted', t('{width} px · {actions} actions · {downloads} download requests',
+    { width: width || 1280, actions: steps.length, downloads })));
+  if (steps.length) {
+    const list = el('ol', 'browser-action-list');
+    list.tabIndex = 0;
+    list.setAttribute('aria-label', t('Browser actions'));
+    for (const step of steps) {
+      const row = el('li');
+      row.appendChild(el('span', '', labels[step.action]));
+      row.appendChild(el('bdi', 'browser-selector', step.selector));
+      if (step.value !== undefined) row.appendChild(el('bdi', 'browser-value', JSON.stringify(step.value)));
+      list.appendChild(row);
+    }
+    box.appendChild(list);
+  }
+  body.appendChild(box);
+  return true;
+}
+
 function appendToolStepInput(body, name, input) {
   if (!input || typeof input !== 'object') {
     if (input !== undefined && input !== null) body.appendChild(el('pre', 'transcript-json', transcriptText(JSON.stringify(input, null, 2), 3000)));
     return;
   }
+  if (name === 'check_page' && appendPageActions(body, input)) return;
   if (typeof input.command === 'string' && (shellToolNames.has(name) || Object.keys(input).every((key) => ['command', 'timeout_seconds', 'run_in_background', 'description'].includes(key)))) {
     const block = el('div', 'transcript-step-section');
     const head = el('div', 'transcript-step-section-head');
@@ -2475,7 +2515,9 @@ function pageObservations(input, result) {
         typeof file.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(file.sha256)) return null;
     downloads.push(file);
   }
-  return { width, widest, downloads, actions: steps.length };
+  const regions = [data.initial.horizontalOverflow, data.finalHorizontalOverflow]
+    .filter(Array.isArray).flat().filter(x => measured(x?.width) && measured(x?.contentWidth) && x.width < x.contentWidth);
+  return { width, widest, downloads, actions: steps.length, overflow: regions[0] };
 }
 
 function appendPageObservations(body, info) {
@@ -2484,6 +2526,8 @@ function appendPageObservations(body, info) {
   panel.appendChild(el('div', 'small', t('Viewport {width} px · widest page {widest} px · {count} actions',
     { width: info.width, widest: info.widest, count: info.actions })));
   if (info.widest > info.width) panel.appendChild(el('div', 'write-warning', t('The page was wider than the viewport.')));
+  if (info.overflow) panel.appendChild(el('div', 'small', t('A section showed {width} px of {content} px. Check for hidden content or horizontal scrolling.',
+    { width: info.overflow.width, content: info.overflow.contentWidth })));
   for (const file of info.downloads) {
     const row = el('div', 'transcript-input-field');
     row.appendChild(el('span', 'transcript-input-key', t('Download')));
@@ -2522,7 +2566,7 @@ function appendToolUseBlock(card, block) {
   const meta = toolStepMeta(name, input, resultText, isError);
   const observations = name === 'check_page' && pageObservations(input, result);
   if (observations) {
-    meta.push([observations.widest > observations.width ? 'meta-warn' : '', t('{width} px · downloads {count}',
+    meta.push([observations.widest > observations.width || observations.overflow ? 'meta-warn' : '', t('{width} px · downloads {count}',
       { width: observations.width, count: observations.downloads.length })]);
   }
   const staleWrite = isError && (name === 'write_file' || name === 'edit_file') &&
@@ -4823,6 +4867,8 @@ function sortedKeys(object) {
 }
 
 function approvalHeadline(tool) {
+  if (tool === 'check_page') return t('Allow an offline browser check?');
+  if (tool === 'create_table_report') return t('Create an offline report?');
   if (shellToolNames.has(tool)) return t('coder wants to run a command');
   if (editToolNames.has(tool)) return t('coder wants to change files');
   if (readToolNames.has(tool)) return t('coder wants to read files');

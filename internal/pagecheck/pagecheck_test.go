@@ -148,6 +148,41 @@ func TestIsolatedBrowserDownloads(t *testing.T) {
 	}
 }
 
+func TestPageCanFitWhileContentsDoNot(t *testing.T) {
+	r := testBrowser(t)
+	in := Input{Path: "index.html", Width: 360, Steps: []Step{
+		{Action: "inspect", Selector: "#amount"}, {Action: "click", Selector: "#compact"},
+	}}
+	raw, err := r.Run(t.Context(), in, map[string][]byte{"index.html": []byte(`<!doctype html>
+    <style>body{margin:0}#wrap{width:330px;overflow:auto}#row{width:620px;text-align:right}</style>
+    <div id="wrap"><div id="row"><span id="amount">9.99</span></div></div>
+    <button id="compact" onclick="document.getElementById('row').style.width='100%'">Fit</button>`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type region struct {
+		Element             string
+		Width, ContentWidth int
+	}
+	var result struct {
+		Initial struct {
+			ScrollWidth        int
+			HorizontalOverflow []region
+		}
+		Observations            []struct{ FirstBounds struct{ X, Width int } }
+		FinalHorizontalOverflow []region
+	}
+	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Initial.ScrollWidth != 360 || len(result.Initial.HorizontalOverflow) != 1 ||
+		result.Initial.HorizontalOverflow[0] != (region{"div#wrap", 330, 620}) ||
+		len(result.Observations) != 2 || result.Observations[0].FirstBounds.X < 360 ||
+		result.FinalHorizontalOverflow == nil || len(result.FinalHorizontalOverflow) > 0 {
+		t.Fatal(raw)
+	}
+}
+
 func TestBrowserReportsBlockedResourcesAndFailedActions(t *testing.T) {
 	r := testBrowser(t)
 	ctx := t.Context()

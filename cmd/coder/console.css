@@ -4545,3 +4545,25 @@ button.launcher-item {
   .attachment-dialog .reader-info { font-size: 13px; }
   .attachment-dialog .attachment-actions button { padding-inline: 8px; }
 }
+/* List every file and requested action without exposing JSON as the main approval UI. */
+.browser-actions { display: grid; min-width: 0; gap: 6px; font-size: 12px; }
+.browser-files { display: flex; flex-wrap: wrap; gap: 4px; }
+.browser-files bdi { color: var(--accent); background: var(--bg); padding: 2px 6px; border-radius: 5px; overflow-wrap: anywhere; }
+.browser-action-list {
+  margin: 0;
+  padding: 2px 8px 2px 32px;
+  min-width: 0;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: auto;
+  max-height: min(34vh, 280px);
+}
+#decisionDock .browser-action-list { max-height: clamp(85px, 15vh, 180px); }
+.browser-action-list li { padding: 5px 0; line-height: 1.45; overflow-wrap: anywhere; }
+.browser-action-list li + li { border-top: 1px solid var(--border); }
+.browser-action-list li::marker { color: var(--muted); font-variant-numeric: tabular-nums; }
+.browser-selector, .browser-value { white-space: pre-wrap; margin-inline-start: 7px; }
+.browser-selector { color: var(--muted); font: 11px var(--mono); }
+.browser-value { color: var(--text); font-weight: 600; }
+.page-observations { display: grid; gap: 4px; }
