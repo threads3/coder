@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>风物 · 退货管理</title>
+<style>
+*{box-sizing:border-box}body{font:15px/1.6 system-ui;margin:auto;padding:22px;background:#f4f7fa;color:#1c2940;max-width:1020px}h1{font-size:22px}
+header,nav{display:flex;align-items:center;justify-content:space-between;gap:16px}nav{background:white;padding:18px;border-radius:12px}
+button,select,input{font:inherit;border-radius:7px;border:1px solid #d4deee;padding:8px}button{background:#154b42;color:white}
+table{min-width:760px;width:100%;border-collapse:collapse;background:white}td,th{padding:10px;text-align:left;border-bottom:1px solid #e5edf2}
+</style>
+<header><h1>风物 · 退货管理</h1><button id="export">导出 CSV</button></header>
+<nav><label>门店 <select id="store"><option value="">全部门店</option><option>南店</option><option>北店</option></select></label>
+<label>日期 <input type="date" id="day"></label></nav>
+<p>共 <b id="count"></b> 条</p>
+<table><thead><tr><th>编号</th><th>日期</th><th>门店</th><th>商品</th><th>退款金额</th><th>状态</th></tr></thead><tbody id="rows"></tbody></table>
+<p id="empty" hidden>没有匹配的退货</p>
+<script src="./data.js"></script><script src="./logic.js"></script><script src="./page.js"></script></html>
