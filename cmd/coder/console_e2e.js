@@ -522,6 +522,86 @@ async function testUncertainAction(cdp) {
   log('unfinished tools, stale decisions and exact recovery verdicts validated');
 }
 
+// Exercise ordering with held responses instead of wall-clock thresholds.
+// Only older rows and the slow worker request are synthetic. Task detail,
+// transcript and the new connection use the real authenticated service.
+async function testFocusedLoading(cdp) {
+  await cdp.evaluate(`(() => {
+    clearInterval(state.refreshTimer);
+    clearInterval(state.transcriptTimer);
+    abortTranscriptStream();
+  })()`);
+  await waitFor(async () => cdp.evaluate(`!state.refreshing && !state.refreshingOperations &&
+    !state.pollingSessions && !state.detailRefreshInFlight`), 'idle refresh queues');
+  await cdp.evaluate(`(async () => {
+    const original = window.fetch;
+    const id = state.selected;
+    const rows = Array.from({length: 12}, (_, i) => ({task_id: 'old-' + i, thread_id: 'slow-' + i}));
+    await selectTask('');
+    history.replaceState(null, '', '#tasks/' + encodeURIComponent(id));
+    state.routeRestored = false;
+    const probe = window.listProbe = {id, original, started: 0, outstanding: 0, peak: 0};
+    const historyGate = new Promise(resolve => { probe.releaseRows = resolve; });
+    const workerGate = new Promise(resolve => { probe.releaseWorker = resolve; });
+    const json = value => new Response(JSON.stringify(value), {status: 200});
+    window.fetch = async (url, options) => {
+      if (url === '/coder/v1/tasks') return json({tasks: rows});
+      if (url === '/coder/v1/workers') {
+        probe.worker = true;
+        await workerGate;
+        return new Response('{}', {status: 401});
+      }
+      if (url === '/coder/v1/tasks/' + encodeURIComponent(id) && probe.beforeDetail == null) {
+        probe.beforeDetail = probe.started;
+      }
+      if (String(url).startsWith('/v1/threads/slow-')) {
+        if (probe.newer) return json({status: 'paused', pending: [{key: 'fresh'}]});
+        probe.started++;
+        probe.peak = Math.max(probe.peak, ++probe.outstanding);
+        await historyGate;
+        probe.outstanding--;
+        return json({status: 'ready', pending: []});
+      }
+      return original.call(window, url, options);
+    };
+    refreshTasks();
+  })()`);
+  await waitFor(async () => cdp.evaluate(`listProbe.worker && listProbe.started >= 2 &&
+    !state.refreshing && state.selectedDetail?.task_id === listProbe.id &&
+    !!document.querySelector('#transcriptList .reader-open')`), 'focused conversation before history or management');
+  assert.deepEqual(await cdp.evaluate(`[listProbe.beforeDetail, listProbe.started, listProbe.peak]`), [0, 2, 2]);
+  await cdp.evaluate(`(async () => {
+    listProbe.newer = true;
+    await refreshThreadStatus(state.tasks.find(row => row.task_id === 'old-11'));
+    listProbe.newer = false;
+    listProbe.releaseRows();
+  })()`);
+  await waitFor(async () => cdp.evaluate('!state.pollingSessions'), 'remaining history updates');
+  assert.deepEqual(await cdp.evaluate(`[listProbe.started, listProbe.peak, state.statuses.get('old-11')?.status]`),
+    [12, 2, 'paused'], 'a late background reply must not replace a newer approval');
+  await cdp.evaluate(`(async () => {
+    const old = window.fetch;
+    const gate = new Promise(resolve => { listProbe.releaseList = resolve; });
+    window.fetch = async (path, options) => {
+      if (path === '/coder/v1/tasks') await gate;
+      return old(path, options);
+    };
+    listProbe.pending = refreshTasks();
+    resetOperationalReadModels();
+    window.fetch = listProbe.original;
+    await refreshTasks();
+    listProbe.releaseWorker();
+    listProbe.releaseList();
+    await listProbe.pending;
+  })()`);
+  await waitFor(async () => cdp.evaluate(`!state.refreshingOperations && !state.pollingSessions`), 'new connection refresh');
+  assert.deepEqual(await cdp.evaluate(`[!!state.token, state.tasks.some(row => row.task_id === listProbe.id),
+    state.tasks.some(row => row.task_id.startsWith('old-')), state.statuses.has('old-11')]`),
+    [true, true, false, false], 'late rows and a 401 from a prior connection must not affect this connection');
+  await cdp.evaluate('delete window.listProbe');
+  log('focused task, bounded background requests and late responses after reconnect validated');
+}
+
 async function testTaskBrief(cdp, requests) {
   const latest = 'Correct the third day to 130. Keep solved counts unchanged.';
   await cdp.evaluate(`(() => {
@@ -4313,13 +4393,14 @@ async function main() {
     await testLiveSteering(cdp, modelFixture.guidance);
     await testSourceSearch(cdp);
     await testTaskBrief(cdp, modelFixture.briefRequests);
+    await testFocusedLoading(cdp);
 
     // Browser compatibility is enforced as a fail-closed product boundary, not
     // as a best-effort user-agent sniff. Remove one required capability before
     // the page scripts run and verify that no credential/control-plane form is
     // left active; restoring the capability must return the same shell.
     const unsupportedScript = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
-      source: 'window.ResizeObserver = undefined;',
+      source: 'window.ResizeObserver = undefined; window.AbortController = undefined;',
     });
     await cdp.send('Page.reload', { ignoreCache: true });
     await waitFor(async () => await cdp.evaluate(`document.readyState === 'complete' && !document.querySelector('#browserSupportNotice').classList.contains('hidden')`), 'unsupported browser notice', 8000);

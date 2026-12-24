@@ -47,6 +47,10 @@ const state = {
   // trust boundary and deliberately closes the previous stream.
   transcriptStream: null,
   refreshing: false,
+  connection: null,
+  statusReads: new Map(),
+  pollingSessions: false,
+  refreshingOperations: false,
   detailRefreshSeq: 0,
   detailRefreshInFlight: '',
   detailRefreshCoalesced: false,
@@ -287,6 +291,7 @@ async function api(path, options = {}) {
   if (location.protocol === 'http:' && !loopbackHost()) {
     throw new Error(t('refusing to send a bearer token over non-loopback plain HTTP'));
   }
+  const connection = state.connection;
   const headers = authHeaders();
   let body;
   if (options.bodyText !== undefined) {
@@ -298,7 +303,9 @@ async function api(path, options = {}) {
   }
   let response;
   try {
-    response = await fetch(path, { method: options.method || 'GET', headers, body, signal: options.signal });
+    const method = options.method || 'GET';
+    const signal = options.signal || (method === 'GET' ? connection.signal : undefined);
+    response = await fetch(path, { method, headers, body, signal, priority: options.priority });
   } catch (err) {
     // A type error here means the loopback service itself is unreachable —
     // almost always a closed terminal or a crashed coder serve. Raw fetch
@@ -306,6 +313,9 @@ async function api(path, options = {}) {
     if (err instanceof TypeError) throw new Error(t('Could not reach the local service. Is coder serve still running?'));
     throw err;
   }
+  // Do not present data or an authorization verdict from a previous
+  // connection after the operator has signed out or switched credentials.
+  if (connection.signal.aborted) throw new DOMException('Connection changed', 'AbortError');
   if (!response.ok) {
     let message = response.status + ' ' + response.statusText;
     let field = '';
@@ -324,7 +334,7 @@ async function api(path, options = {}) {
       throw fieldError;
     }
     if (response.status === 401) {
-      handleUnauthorizedToken();
+      if (connection === state.connection) handleUnauthorizedToken();
       // The raw server text ("missing or invalid operator bearer token") only
       // restates the symptom; the actionable cause is always the same, so say
       // it in the operator's language instead.
@@ -336,7 +346,9 @@ async function api(path, options = {}) {
   }
   if (options.rawResponse) return response;
   if (response.status === 204) return null;
-  return response.json();
+  const data = await response.json();
+  if (connection.signal.aborted) throw new DOMException('Connection changed', 'AbortError');
+  return data;
 }
 
 function el(tag, className, text) {
@@ -448,11 +460,11 @@ function latestTaskRun(detail, items) {
 // appended this looks identical to a crash. Check the operational queue before
 // asking for a verdict, then read the log again to cover completion in between.
 // This is a display preflight, not a lock. The worker checks the exact entry ID.
-async function reviewUnfinishedActions(thread, threadID) {
+async function reviewUnfinishedActions(thread, threadID, read = api) {
   const path = '/v1/threads/' + encodeURIComponent(threadID);
   const unresolved = (item) => item.unknown && item.key && item.effect_id;
   try {
-    const { runs } = await api(path + '/runs');
+    const { runs } = await read(path + '/runs');
     if (!Array.isArray(runs)) return thread;
     const active = runs.find(run => run?.status === 'running') || runs.find(cancelableRun);
     if (active) {
@@ -461,7 +473,7 @@ async function reviewUnfinishedActions(thread, threadID) {
       return { ...thread, status: active.status, pending, inFlight };
     }
     if (runs.some(run => !['done', 'cancelled', 'failed', 'paused', 'outcome_unknown'].includes(run?.status))) return thread;
-    const current = await api(path);
+    const current = await read(path);
     if (current.id !== threadID) return thread;
     if (current.status !== 'outcome_unknown') return current;
     return {
@@ -485,13 +497,13 @@ async function reviewUnfinishedActions(thread, threadID) {
   }
 }
 
-async function resolveUnknownThreadStatus(thread, threadID) {
+async function resolveUnknownThreadStatus(thread, threadID, read = api) {
   if (thread?.status === 'outcome_unknown' && thread.pending?.some(item => item.unknown)) {
-    return reviewUnfinishedActions(thread, threadID);
+    return reviewUnfinishedActions(thread, threadID, read);
   }
   if (!thread || thread.status !== 'unknown') return thread;
   try {
-    const data = await api('/v1/threads/' + encodeURIComponent(threadID) + '/runs');
+    const data = await read('/v1/threads/' + encodeURIComponent(threadID) + '/runs');
     const detail = state.selectedDetail?.thread_id === threadID ? state.selectedDetail : null;
     const latest = latestTaskRun(detail, data.runs);
     if (data.runs?.some(cancelableRun)) return thread;
@@ -505,27 +517,31 @@ async function resolveUnknownThreadStatus(thread, threadID) {
   return thread;
 }
 
-async function refreshThreadStatus(task) {
+async function refreshThreadStatus(task, background = false) {
   if (!task.thread_id) return false;
-  const previousKey = threadListProjectionKey(state.statuses.get(task.task_id));
+  const id = task.task_id;
+  const request = Symbol();
+  state.statusReads.set(id, request);
+  const current = () => state.statusReads.get(id) === request && (!background || state.selected !== id);
+  let next;
   try {
-    const thread = await api('/v1/threads/' + encodeURIComponent(task.thread_id));
-    state.statuses.set(task.task_id, await resolveUnknownThreadStatus(thread, task.thread_id));
+    const path = '/v1/threads/' + encodeURIComponent(task.thread_id);
+    const thread = await (background ? backgroundRead(path) : api(path));
+    if (current()) next = await resolveUnknownThreadStatus(thread, task.thread_id, background ? backgroundRead : api);
   } catch (err) {
-    if (threadLogNotFound(err)) {
-      // Queue-first service tasks register their canonical thread ID before a
-      // worker has had a safe execution boundary at which to create the log.
-      // That absence is a pending conversation state, not a broken transcript.
-      state.statuses.set(task.task_id, { status: 'queued', entries: 0, pending: [], thread_missing: true });
-    } else {
-      state.statuses.set(task.task_id, { status: 'unavailable', error: err.message, pending: [] });
-    }
+    // A queued input can exist before the first worker creates a thread log.
+    next = threadLogNotFound(err) ? { status: 'queued', entries: 0, pending: [], thread_missing: true } :
+      { status: 'unavailable', error: err.message, pending: [] };
   }
-  // Detail polling observes queued→running→ready transitions before the
-  // slower task-list refresh. Return whether the list-visible projection
-  // changed so the caller can update that row without rewriting the session
-  // list—and disturbing keyboard focus or scroll—on every transcript poll.
-  return threadListProjectionKey(state.statuses.get(task.task_id)) !== previousKey;
+  // A focused read supersedes an earlier poll of the same row. Never
+  // replace a fresh decision or run status with the older projection.
+  if (state.statusReads.get(id) !== request) return false;
+  state.statusReads.delete(id);
+  if (!next || (background && (state.selected === id ||
+      !state.tasks.some(row => row.task_id === id && row.thread_id === task.thread_id)))) return false;
+  const previous = state.statuses.get(id);
+  state.statuses.set(id, next);
+  return threadListProjectionKey(next) !== threadListProjectionKey(previous);
 }
 
 function updateBranchProvisionRequests() {
@@ -551,25 +567,39 @@ function updateBranchProvisionRequests() {
   }
 }
 
-async function refreshTasks() {
-  if (!state.token || state.refreshing) return;
-  state.refreshing = true;
+function backgroundRead(path) {
+  // Keep a hung host or worker lookup from holding a background slot
+  // indefinitely. The connection signal also invalidates a whole session.
+  const signal = typeof AbortSignal.any === 'function'
+    ? AbortSignal.any([state.connection.signal, AbortSignal.timeout(15000)]) : state.connection.signal;
+  return api(path, { signal, priority: 'low' });
+}
+
+// A loopback HTTP connection through SSH also carries an open transcript
+// stream. Bound both background queues to leave room for operator requests.
+async function readInPairs(items, read) {
+  const connection = state.connection;
+  const results = [];
+  let index = 0;
+  async function drain() {
+    while (connection === state.connection && index < items.length) {
+      const next = index++;
+      results[next] = await read(items[next]);
+    }
+  }
+  await Promise.all([drain(), drain()]);
+  return results;
+}
+
+async function refreshOperations() {
+  if (state.refreshingOperations) return;
+  const connection = state.connection;
+  state.refreshingOperations = true;
   try {
-    // Worker discovery and task metadata are independent read models. A worker
-    // endpoint failure must not hide the existing task list because discovery
-    // is operational evidence rather than execution authority.
-    const workersPromise = api('/coder/v1/workers').catch((err) => ({ workers: [], fetch_error: err.message }));
-    const decommissionedPromise = api('/coder/v1/placements/decommissioned').catch(() => ({ placements: [] }));
-    const provisionsPromise = api('/coder/v1/provisions').catch((err) => ({ provisions: [], fetch_error: err.message }));
-    const issueWatchesPromise = api('/coder/v1/issue-watches').catch((err) => ({ watches: [], intakes: [], fetch_error: err.message }));
-    const serviceInfoPromise = refreshServiceInfo();
-    const data = await api('/coder/v1/tasks');
-    const workers = await workersPromise;
-    const decommissioned = await decommissionedPromise;
-    const provisions = await provisionsPromise;
-    const issueWatchData = await issueWatchesPromise;
-    await serviceInfoPromise;
-    state.tasks = data.tasks || [];
+    const [workers, provisions, decommissioned, watches] = await readInPairs([
+      '/coder/v1/workers', '/coder/v1/provisions', '/coder/v1/placements/decommissioned', '/coder/v1/issue-watches',
+    ], path => backgroundRead(path).catch(err => ({ fetch_error: err.message })));
+    if (connection !== state.connection) return;
     state.workers = workers.workers || [];
     state.workerDiagnostics = workers.heartbeat_error || '';
     state.workerRemoteSyncError = workers.remote_sync_error || '';
@@ -579,28 +609,99 @@ async function refreshTasks() {
     state.provisions = provisions.provisions || [];
     state.provisionFetchError = provisions.fetch_error || '';
     updateBranchProvisionRequests();
-    state.issueWatches = issueWatchData.watches || [];
-    state.issueWatchPollSeconds = typeof issueWatchData.poll_interval_seconds === 'number' ? issueWatchData.poll_interval_seconds : null;
-    state.issueIntakes = issueWatchData.intakes || [];
-    state.issueWatchFetchError = issueWatchData.fetch_error || '';
-    state.taskWarnings = data.warnings || [];
+    state.issueWatches = watches.watches || [];
+    state.issueWatchPollSeconds = typeof watches.poll_interval_seconds === 'number' ? watches.poll_interval_seconds : null;
+    state.issueIntakes = watches.intakes || [];
+    state.issueWatchFetchError = watches.fetch_error || '';
     renderWorkers();
     renderProvisions();
     renderIssueWatches();
-    renderTasks(state.taskWarnings);
-    await Promise.all(state.tasks.filter((task) => task.thread_id).map(refreshThreadStatus));
-    renderTasks(state.taskWarnings);
-    if (state.selected) await refreshDetail(false);
-    setMessage('', false);
-    if (!state.routeRestored) {
-      state.routeRestored = true;
-      await applyRoute();
-    }
-  } catch (err) {
-    setMessage(err.message);
   } finally {
-    state.refreshing = false;
+    if (connection === state.connection) state.refreshingOperations = false;
   }
+}
+
+// Opening a task must not wait for a status request per older session. Use
+// two background slots, put current work before archived history and coalesce
+// list renders to preserve keyboard focus and scroll position.
+async function refreshSessionRows() {
+  if (state.pollingSessions) return;
+  const connection = state.connection;
+  state.pollingSessions = true;
+  const rows = state.tasks.filter(row => row.thread_id).reverse();
+  const priority = row => {
+    if (row.archived_at) return 2;
+    const thread = state.statuses.get(row.task_id);
+    return thread?.pending?.length || ['running', 'queued', 'cancelling'].includes(thread?.status) ? 0 : 1;
+  };
+  rows.sort((a, b) => priority(a) - priority(b));
+  let timer;
+  function update() {
+    timer = null;
+    if (connection === state.connection) renderTasks(state.taskWarnings);
+  }
+  try {
+    await readInPairs(rows, async task => {
+      if (task.task_id === state.selected) return;
+      const changed = await refreshThreadStatus(task, true);
+      if (changed && !timer) timer = setTimeout(update, 250);
+    });
+  } finally {
+    if (connection === state.connection) state.pollingSessions = false;
+    if (timer) {
+      clearTimeout(timer);
+      update();
+    }
+  }
+}
+
+async function refreshTasks(options) {
+  if (!state.token) return;
+  if (state.refreshing) {
+    if (options?.listOnly) state.listChanged = true;
+    return;
+  }
+  const connection = state.connection;
+  const report = err => {
+    if (connection === state.connection) setMessage(err.message);
+  };
+  state.refreshing = true;
+  try {
+    const list = api('/coder/v1/tasks');
+    refreshServiceInfo().catch(report);
+    refreshOperations().catch(report);
+    const data = await list;
+    if (connection !== state.connection) return;
+    state.tasks = data.tasks || [];
+    state.taskWarnings = data.warnings || [];
+    updateBranchProvisionRequests();
+    renderTasks(state.taskWarnings);
+    // Restore the link before scheduling older sessions. Detail polling
+    // fetches the selected status once, independently of worker discovery.
+    const restore = !state.routeRestored && !state.selected;
+    state.routeRestored = true;
+    const focused = restore ? applyRoute() : !options?.listOnly && state.selected && refreshDetail(false);
+    refreshSessionRows().catch(report);
+    await focused;
+  } catch (err) {
+    report(err);
+  } finally {
+    if (connection === state.connection) {
+      state.refreshing = false;
+      if (state.listChanged) {
+        state.listChanged = false;
+        refreshTasks({ listOnly: true });
+      }
+    }
+  }
+}
+
+// Local intake and branching return an addressable task. Start reading
+// that task immediately, even on a slow host with many other sessions.
+function openCreatedTask(id) {
+  const focused = selectTask(id);
+  refreshTasks({ listOnly: true });
+  return focused;
 }
 
 function heartbeatAgeText(seconds) {
@@ -1229,6 +1330,7 @@ async function selectTask(id) {
 }
 
 async function refreshPublication(detail) {
+  const connection = state.connection;
   if (!detail || !detail.task_id) return;
   if (detail.remote) {
     state.publications.delete(detail.task_id);
@@ -1236,8 +1338,9 @@ async function refreshPublication(detail) {
   }
   try {
     const publication = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/publication');
-    state.publications.set(detail.task_id, { data: publication, error: '' });
+    if (connection === state.connection) state.publications.set(detail.task_id, { data: publication, error: '' });
   } catch (err) {
+    if (connection !== state.connection) return;
     const previous = state.publications.get(detail.task_id) || {};
     state.publications.set(detail.task_id, { data: previous.data || null, error: err.message });
   }
@@ -1245,10 +1348,12 @@ async function refreshPublication(detail) {
 
 async function refreshRuns(detail) {
   if (!detail.thread_id) return;
+  const read = state.runRead = Symbol();
   try {
     const data = await api('/v1/threads/' + encodeURIComponent(detail.thread_id) + '/runs');
-    state.runs.set(detail.task_id, { items: data.runs || [], error: '' });
+    if (state.runRead === read) state.runs.set(detail.task_id, { items: data.runs || [], error: '' });
   } catch (err) {
+    if (state.runRead !== read) return;
     // Keep the last successful operational view on a transient read failure.
     // Replacing it with an empty list would momentarily hide exactly the active
     // run an operator may need to cancel.
@@ -1659,6 +1764,7 @@ async function refreshDetail(showErrors) {
   // Single-flight only for the same task preserves slow responses while still
   // letting a real selection change start the newly selected task immediately.
   state.detailRefreshInFlight = taskID;
+  const request = state.detailOwner = Symbol();
   const refreshSeq = ++state.detailRefreshSeq;
   try {
     const detail = await api('/coder/v1/tasks/' + encodeURIComponent(taskID));
@@ -1689,12 +1795,14 @@ async function refreshDetail(showErrors) {
       // questions: the thread may not exist yet for queue-first intake, while
       // the run list is exactly the cancellation surface for that early work.
       const [threadListChanged] = await Promise.all([refreshThreadStatus(detail), refreshRuns(detail), refreshPublication(detail)]);
+      if (state.selected !== taskID || refreshSeq !== state.detailRefreshSeq) return;
       if (threadListChanged) renderTasks(state.taskWarnings);
       // Transcript pagination uses the fresh projection's entry count, so it
       // intentionally runs after the status read rather than racing it with a
       // stale tail offset. The entries API is still only a read projection;
       // rendering never mutates thread or queue state.
       await refreshTranscript(detail);
+      if (state.selected !== taskID || refreshSeq !== state.detailRefreshSeq) return;
       ensureTranscriptStream(detail);
     } else {
       abortTranscriptStream();
@@ -1707,7 +1815,7 @@ async function refreshDetail(showErrors) {
   } catch (err) {
     if (showErrors && state.selected === taskID && refreshSeq === state.detailRefreshSeq) setMessage(err.message);
   } finally {
-    if (state.detailRefreshInFlight === taskID) {
+    if (state.detailOwner === request && state.detailRefreshInFlight === taskID) {
       state.detailRefreshInFlight = '';
       if (state.detailRefreshCoalesced && state.selected === taskID) {
         state.detailRefreshCoalesced = false;
@@ -3271,10 +3379,10 @@ async function createBranchFromReply(entryID) {
     } else {
       state.branchProvisionRequests.delete(requestKey);
       clearBranchIdempotencyKey(detail.task_id, entryID);
-      const stillOnSource = state.selected === detail.task_id;
+      const stillOnSource = state.selected === detail.task_id && document.body.dataset.view === 'tasks';
       setMessage(t('Branch task created') + (stillOnSource ? t('; opening its independent conversation.') : t(' in the session list.')) + (created.registration_warning ? t(' Service registration is delayed: {warning}', { warning: created.registration_warning }) : ''), false);
-      try { await refreshTasks(); } catch (_) {}
-      if (stillOnSource) await selectTask(created.task_id);
+      if (stillOnSource) await openCreatedTask(created.task_id);
+      else refreshTasks({ listOnly: true });
     }
   } catch (err) {
     setMessage(err.message || t('branch creation failed'));
@@ -6939,16 +7047,16 @@ async function postIntake(form, body, result) {
     state.quickAttachments = [];
     renderAttachChips();
     setMessage(out.status === 'pending' ? t('remote intake queued') : t('task queued'), false);
-    await refreshTasks();
     if (out.target_placement) {
       // Remote intake is accepted before the target worker clones and
       // registers a workspace. Selecting the task immediately would ask the
       // task-detail endpoint for metadata that legitimately does not exist
       // yet; the provisioning table is the truthful pending-request view.
       setView('remote');
+      refreshTasks();
     } else if (out.task_id) {
-      selectTask(out.task_id);
-    }
+      openCreatedTask(out.task_id);
+    } else refreshTasks();
   } catch (err) {
     if (!showIntakeFieldError(form, err)) {
       setMessage(t('Could not start the task: {error}', { error: err.message }));
@@ -7400,6 +7508,16 @@ async function submitRevision(event, retry = null) {
 }
 
 function resetOperationalReadModels() {
+  state.connection.abort();
+  state.connection = new AbortController();
+  state.refreshing = state.pollingSessions = state.refreshingOperations = state.listChanged = false;
+  state.statusReads.clear();
+  state.runRead = null;
+  state.detailRefreshSeq++;
+  state.detailOwner = null;
+  state.detailRefreshInFlight = '';
+  state.detailRefreshCoalesced = false;
+  state.serviceInfoSeq = (state.serviceInfoSeq || 0) + 1;
   sideQuestion.clear();
   sourceReview.clear();
   taskBrief.clear();
@@ -7508,6 +7626,7 @@ function handleUnauthorizedToken() {
   try { sessionStorage.removeItem('coder-console-token'); } catch (_) {}
   resetOperationalReadModels();
   updateConnectionStatus();
+  setMessage(t('The token was rejected. Copy the current operator token and paste it again.'));
 }
 
 function clearToken() {
@@ -7649,11 +7768,13 @@ function updateModelFormVisibility() {
 
 async function loadModelsConfig() {
   if (!state.token) return;
+  const connection = state.connection;
   try {
     const data = await api('/coder/v1/config/models');
     state.modelConfig = data;
     renderModelProviders(data);
   } catch (err) {
+    if (connection !== state.connection) return;
     // The settings surface reports its own load failure rather than the
     // global toast because the operator may be here exactly to repair state.
     const box = $('modelConfigError');
@@ -7963,6 +8084,7 @@ async function applyRoute() {
   if (route.view !== 'tasks') return;
   if (route.taskID) {
     if (route.taskID !== state.selected) await selectTask(route.taskID);
+    if (route.taskID !== state.selected || document.body.dataset.view !== 'tasks') return;
     if (route.tab) setDetailTab(route.tab);
     if (route.tab === 'artifacts') openPatchReviewByDefault();
   } else if (state.selected) {
@@ -8426,6 +8548,7 @@ function install() {
   // The static markup starts unverified so a browser too old to parse this
   // file still shows the compatibility warning with mutation surfaces hidden.
   // Only a successful capability gate may remove that fail-closed state.
+  state.connection = new AbortController();
   studio.install();
   $('browserSupportNotice').classList.add('hidden');
   document.body.classList.remove('browser-unverified');
