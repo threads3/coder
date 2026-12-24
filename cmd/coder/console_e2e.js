@@ -1425,6 +1425,26 @@ async function main() {
       select.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
     assert.equal(await cdp.evaluate(`document.querySelector('#deliveryModeValue').textContent`), 'Steer into the current reply', 'visible delivery value tracks steer selection with the C18 user-language label');
+    // Drop a successful admission response. The first recovery is read only.
+    // For the following input, lose the lookup too and require an explicit
+    // retry with the same durable key.
+    await cdp.evaluate(`(() => {
+      const original = window.fetch;
+      const test = window.receiptTest = { original, writes: [], queries: 0 };
+      window.fetch = async (url, options) => {
+        if (String(url).endsWith('/revise/receipt')) {
+          if (++test.queries === 2) throw new TypeError('offline during receipt lookup');
+        }
+        if (!String(url).endsWith('/revise')) return original.call(window, url, options);
+        test.writes.push(JSON.parse(options.body));
+        const response = await original.call(window, url, options);
+        if (response.ok && test.writes.length <= 2) {
+          await response.text();
+          throw new TypeError('lost the successful response');
+        }
+        return response;
+      };
+    })()`);
     const steerMessage = 'steer fixture message DELIVERY_KIND';
     await cdp.evaluate(`(() => {
       const textarea = document.querySelector('#revisionPrompt');
@@ -1438,6 +1458,9 @@ async function main() {
     await waitFor(async () => await cdp.evaluate(`!state.queueingRevision && ((state.selectedDetail && state.selectedDetail.operator_messages) || []).some((message) => message.kind === 'steer' && message.operator_prompt.includes('DELIVERY_KIND'))`), 'steering row reaches durable operator-message lifecycle');
     const steeringRow = await cdp.evaluate(`((state.selectedDetail && state.selectedDetail.operator_messages) || []).find((message) => message.kind === 'steer' && message.operator_prompt.includes('DELIVERY_KIND'))`);
     assert.equal(steeringRow.kind, 'steer', 'durable row records the steering lane');
+    assert.deepEqual(await cdp.evaluate(`[receiptTest.writes.length, receiptTest.queries,
+      document.querySelector('#revisionReceipt').hidden, document.querySelector('#revisionPrompt').value]`),
+      [1, 1, true, ''], 'a successful lookup never submits again');
     assert.ok(['queued', 'admitting', 'admitted'].includes(steeringRow.state), 'steering row enters the admission lifecycle, got ' + steeringRow.state);
     await cdp.evaluate(`(() => {
       const select = document.querySelector('#deliveryModeSelect');
@@ -1466,8 +1489,40 @@ async function main() {
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
       document.querySelector('#revisionForm').requestSubmit();
     })()`);
+    await waitFor(async () => cdp.evaluate(`!state.queueingRevision &&
+      !document.querySelector('#revisionReceipt').hidden && receiptTest.queries === 2`), 'unresolved submission banner');
+    await runAccessibilityScan(cdp, 'unresolved revision receipt');
+    assert.deepEqual(await cdp.evaluate(`(async () => {
+      const form = document.querySelector('#revisionForm');
+      const input = document.querySelector('#revisionPrompt');
+      const original = input.value;
+      form.requestSubmit();
+      const disabled = document.querySelector('#revisionSubmit').disabled;
+      input.value = 'another draft';
+      input.dispatchEvent(new Event('input'));
+      const pending = revisionReceipts.pending(state.selectedDetail);
+      await submitRevision(new Event('submit'), pending);
+      const changed = document.querySelector('#receiptHelp').textContent.includes('draft changed');
+      input.value = original;
+      input.dispatchEvent(new Event('input'));
+      return [disabled, changed, receiptTest.writes.length,
+        sessionStorage.getItem('coder-revision-receipts-v1').includes('Goal')];
+    })()`), [true, true, 2, false], 'Enter and an edited draft cannot bypass reconciliation');
+    await cdp.evaluate(`document.querySelector('#receiptRetry').click()`);
     // Wait for submission as well as rendering before editing the same row.
     await waitFor(async () => await cdp.evaluate(`!state.queueingRevision && [...document.querySelectorAll('.markdown-text .markdown-heading')].some((node) => node.textContent === 'Goal')`), 'queued markdown submission and rendering');
+    const retryCheck = await cdp.evaluate(`(() => {
+      const { writes, queries, original } = receiptTest;
+      window.fetch = original;
+      delete window.receiptTest;
+      return [writes.length, queries, writes[0]?.idempotency_key !== writes[1]?.idempotency_key,
+        writes[1]?.idempotency_key === writes[2]?.idempotency_key,
+        taskOperatorMessages().filter(m => m.operator_prompt === writes[1].prompt).length,
+        document.querySelector('#revisionReceipt').hidden,
+        sessionStorage.getItem('coder-revision-receipts-v1') === null];
+    })()`);
+    assert.deepEqual(retryCheck, [3, 2, true, true, 1, true, true], 'two POST attempts produced one durable input');
+    log('lost response, read-only recovery and idempotent retry verified');
     const markdownAssertions = await cdp.evaluate(`(() => {
       const card = [...document.querySelectorAll('.transcript-message')].find((node) => node.textContent.includes('Use markdown'));
       return {

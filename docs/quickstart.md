@@ -31,6 +31,14 @@ Close the window and reopen it on the same task to see the last answer. Switchin
 
 API clients can send an authenticated `POST /coder/v1/tasks/{id}/question` with the current `thread_id`, `model`, `question` (up to 4,000 characters) and optional `quoted_context` (up to 8,000 characters). A stale task or model returns a conflict. A timeout does not tell you whether the provider processed the request.
 
+## Change a running task
+
+Use **Send next turn** to wait for the current reply, or **Steer into the current reply** to try to correct the task sooner. Guidance that misses the current turn becomes a new input. A remotely assigned workspace supports the next-turn option only.
+
+If the connection drops after a follow-up, the console looks for a receipt. **Check status** only reads. If the original request is still in flight, **Retry same message** reuses the request ID, text and mode. **Stop checking** cannot recall a message. Sending a new request can repeat the work. The current tab can restore a pending check on reload while signed in. Disconnecting or changing the token clears it. Inspect the task before sending again after signing back in.
+
+API clients can include the current `thread_id` and a fresh `idempotency_key` (16 random bytes encoded as 32 lowercase hex characters) when posting `prompt` and `delivery` to `/coder/v1/tasks/{id}/revise`. Use exactly the same fields for retries. POST just the thread and key to `/coder/v1/tasks/{id}/revise/receipt` to look up that message with the same operator authorization. An absent receipt can still be in flight. A receipt confirms storage of that follow-up only. Check the conversation, tool results and files to verify the outcome. New tasks and external actions have separate lifecycles.
+
 ## Continue a task and compare versions
 
 - In **Studio → Preview**, pick the current copy or a saved turn. **Compare** shows changes against the turn you choose. For complete CSV and TSV tables with matching headers and row labels, changed cells show both values. Other text uses a bounded line comparison. If task files change during a comparison, the console keeps both displayed versions until you leave the view or refresh them. The format check covers structure only. Verify totals separately.

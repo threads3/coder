@@ -38,12 +38,18 @@ func (s *Service) QueueOperatorMessage(ctx context.Context, task, thread, prompt
 // still only an optimization; the SQL row and stable message ID remain the
 // crash-recovery authority for both lanes.
 func (s *Service) QueueOperatorMessageKind(ctx context.Context, task, thread, prompt, operatorPrompt, kind string) (ServiceOperatorMessage, error) {
+	return s.QueueOperatorMessageWithKey(ctx, task, thread, prompt, operatorPrompt, kind, "")
+}
+
+// QueueOperatorMessageWithKey accepts retries of one revision. A receipt
+// confirms storage only. It cannot report an external tool's outcome.
+func (s *Service) QueueOperatorMessageWithKey(ctx context.Context, task, thread, prompt, operatorPrompt, kind, key string) (ServiceOperatorMessage, error) {
 	if s == nil || s.store == nil || s.store.messages == nil {
 		return ServiceOperatorMessage{}, errors.New("service operator message store is unavailable")
 	}
-	message, err := s.store.messages.CreateOperatorMessageKind(ctx, task, thread, prompt, operatorPrompt, kind)
-	if err != nil {
-		return ServiceOperatorMessage{}, err
+	message, created, err := s.store.messages.createMessage(ctx, task, thread, prompt, operatorPrompt, kind, key)
+	if err != nil || !created {
+		return message, err
 	}
 	// Admission after the durable insert intentionally uses a fresh bounded
 	// context. A browser disconnect must not turn an acknowledged chat row
@@ -56,6 +62,22 @@ func (s *Service) QueueOperatorMessageKind(ctx context.Context, task, thread, pr
 		return current, nil
 	}
 	return message, nil
+}
+
+// RevisionReceipt never queues work or retries admission. A missing record
+// does not exclude a concurrent submission which has not yet committed.
+func (s *Service) RevisionReceipt(ctx context.Context, task, key string) (ServiceOperatorMessage, error) {
+	if key == "" || task == "" || s == nil || s.store == nil || s.store.messages == nil {
+		return ServiceOperatorMessage{}, errors.New("revision receipt unavailable")
+	}
+	row, err := s.store.messages.OperatorMessage(ctx, revisionMessageID(task, key))
+	if err != nil {
+		return ServiceOperatorMessage{}, err
+	}
+	if row.Task != task {
+		return ServiceOperatorMessage{}, ErrRevisionKeyConflict
+	}
+	return row, nil
 }
 
 // OperatorMessagesForTask exposes product chat lifecycle rows without leaking

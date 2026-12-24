@@ -3,6 +3,7 @@ package t3
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -50,6 +51,9 @@ const (
 )
 
 var (
+	// ErrRevisionKeyConflict means the operation already has a different
+	// thread, delivery lane or operator text. Never append a second input.
+	ErrRevisionKeyConflict = errors.New("revision key is already bound to a different message")
 	// ErrServiceOperatorMessageNotFound means the durable chat row is absent
 	// from this service SQL scope.
 	ErrServiceOperatorMessageNotFound = errors.New("service operator message not found")
@@ -334,25 +338,44 @@ func (s *ServiceOperatorMessageStore) CreateOperatorMessage(ctx context.Context,
 // The lane is immutable after creation because editing text must never rewrite
 // the operator's delivery decision under an already stable idempotency key.
 func (s *ServiceOperatorMessageStore) CreateOperatorMessageKind(ctx context.Context, task, thread, prompt, operatorPrompt, kind string) (ServiceOperatorMessage, error) {
-	id, err := newServiceOperatorMessageID()
-	if err != nil {
-		return ServiceOperatorMessage{}, err
+	message, _, err := s.createMessage(ctx, task, thread, prompt, operatorPrompt, kind, "")
+	return message, err
+}
+
+// The SQL scope and primary key already serialize a logical message. Bind
+// retries to the task and an independent random request key, not the text:
+// intentionally sending identical instructions twice must still work.
+func revisionMessageID(task, key string) string {
+	sum := sha256.Sum256([]byte("coder-revision-v1\x00" + task + "\x00" + key))
+	return "om-" + hex.EncodeToString(sum[:16])
+}
+
+func (s *ServiceOperatorMessageStore) createMessage(ctx context.Context, task, thread, prompt, operatorPrompt, kind, key string) (ServiceOperatorMessage, bool, error) {
+	var id string
+	if key == "" {
+		generated, err := newServiceOperatorMessageID()
+		if err != nil {
+			return ServiceOperatorMessage{}, false, err
+		}
+		id = generated
+	} else {
+		id = revisionMessageID(task, key)
 	}
 	now, err := s.store.dbNow(ctx)
 	if err != nil {
-		return ServiceOperatorMessage{}, err
+		return ServiceOperatorMessage{}, false, err
 	}
 	message := ServiceOperatorMessage{
 		ID: id, Task: task, Thread: thread, Prompt: prompt, OperatorPrompt: operatorPrompt,
 		Kind: kind, State: ServiceOperatorMessageQueued, CreatedAt: now, UpdatedAt: now,
 	}
 	if err := validateServiceOperatorMessage(message); err != nil {
-		return ServiceOperatorMessage{}, err
+		return ServiceOperatorMessage{}, false, err
 	}
 	createdMS, updatedMS := now.UnixMilli(), now.UnixMilli()
 	tx, err := s.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return ServiceOperatorMessage{}, fmt.Errorf("begin service operator message sequence transaction: %w", err)
+		return ServiceOperatorMessage{}, false, fmt.Errorf("begin service operator message sequence transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	// The lifecycle-lock row is a deliberate short critical section shared by
@@ -361,22 +384,39 @@ func (s *ServiceOperatorMessageStore) CreateOperatorMessageKind(ctx context.Cont
 	// clocks or database-specific autoincrement spellings in a composite-key
 	// table.
 	if _, err := tx.ExecContext(ctx, s.store.query(`UPDATE coder_service_lifecycle_locks SET revision=revision+1 WHERE `+s.store.eq("scope")), s.store.eqArgs(s.store.scope)...); err != nil {
-		return ServiceOperatorMessage{}, fmt.Errorf("lock service operator message sequence: %w", err)
+		return ServiceOperatorMessage{}, false, fmt.Errorf("lock service operator message sequence: %w", err)
+	}
+	if key != "" {
+		// Perform this lookup under the same database lock as allocation.
+		// Checking before the transaction would let retries on two control
+		// planes both conclude that a new message is required.
+		row := tx.QueryRowContext(ctx, s.store.query(serviceOperatorMessageSelect+` WHERE `+s.store.eq("scope")+` AND `+s.store.eq("message_id")), s.store.eqArgs(s.store.scope, id)...)
+		existing, err := scanServiceOperatorMessage(row)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			// First submission of this operation.
+		case err != nil:
+			return ServiceOperatorMessage{}, false, fmt.Errorf("read revision receipt: %w", err)
+		case existing.Task != task || existing.Thread != thread || existing.Kind != kind || existing.OperatorPrompt != operatorPrompt:
+			return ServiceOperatorMessage{}, false, ErrRevisionKeyConflict
+		default:
+			return existing, false, nil
+		}
 	}
 	if err := tx.QueryRowContext(ctx, s.store.query(`SELECT COALESCE(MAX(message_seq),0)+1 FROM coder_service_operator_messages WHERE `+s.store.eq("scope")), s.store.eqArgs(s.store.scope)...).Scan(&message.Sequence); err != nil {
-		return ServiceOperatorMessage{}, fmt.Errorf("allocate service operator message sequence: %w", err)
+		return ServiceOperatorMessage{}, false, fmt.Errorf("allocate service operator message sequence: %w", err)
 	}
 	_, err = tx.ExecContext(ctx, s.store.query(`INSERT INTO coder_service_operator_messages
     (scope,message_id,message_seq,task_id,thread_id,prompt,operator_prompt,message_kind,message_state,run_id,message_error,attempt_count,claim_owner,claim_until_ms,next_attempt_ms,created_ms,updated_ms,admitted_ms)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 		s.store.scope, id, message.Sequence, task, thread, prompt, operatorPrompt, message.Kind, message.State, "", "", 0, "", 0, 0, createdMS, updatedMS, 0)
 	if err != nil {
-		return ServiceOperatorMessage{}, fmt.Errorf("create service operator message: %w", err)
+		return ServiceOperatorMessage{}, false, fmt.Errorf("create service operator message: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return ServiceOperatorMessage{}, fmt.Errorf("commit service operator message: %w", err)
+		return ServiceOperatorMessage{}, false, fmt.Errorf("commit service operator message: %w", err)
 	}
-	return message, nil
+	return message, true, nil
 }
 
 func concatServiceMessageArgs(parts ...[]any) []any {

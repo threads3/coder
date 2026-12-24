@@ -46,7 +46,7 @@ function templateVars(text) {
 }
 
 function consoleTKeys() {
-  const source = ['console.js', 'console_studio.js', 'console_files.js', 'console_table.js', 'console_bundle.js', 'console_question.js', 'console_branches.js', 'console_review.js', 'console_terminal.js', 'console_preview.js', 'console_cloud.js'].map(name => fs.readFileSync(__dirname + '/' + name, 'utf8')).join('\n');
+  const source = ['console.js', 'console_studio.js', 'console_files.js', 'console_table.js', 'console_bundle.js', 'console_question.js', 'console_branches.js', 'console_receipts.js', 'console_review.js', 'console_terminal.js', 'console_preview.js', 'console_cloud.js'].map(name => fs.readFileSync(__dirname + '/' + name, 'utf8')).join('\n');
   const keys = [];
   const call = /\bt\(/g;
   let match;
