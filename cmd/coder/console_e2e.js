@@ -3259,6 +3259,20 @@ async function main() {
         state.transcripts.set(detail.task_id, record);
         state.runs.set(detail.task_id, blocked);
         try {
+          const running = {id:'current',status:'running'};
+          const items = record.items;
+          const entry = {seq:2,id:'notice',type:'coder.budget_notice',parent:'input',data:{reason:'input_tokens',used:81,limit:100}};
+          const tool = {seq:3,id:'working',type:'message',parent:'notice',data:{role:'assistant',content:[{type:'tool_use',tool_name:'read_file',tool_call_id:'read1'}]}};
+          record.items = [items[0], entry, tool];
+          renderChatRunStatus({items:[running]});
+          if (!$('chatRunStatusTitle').textContent.includes('81%') || !$('recoveryPanel').classList.contains('hidden')) throw new Error('budget notice must keep the task active');
+          if (liveBudgetNotice(detail, {id:'other', status:'running'}) || liveBudgetNotice(detail, {id:'current',status:'done'})) throw new Error('advisory escaped its active run');
+          entry.data.used = 100;
+          if (liveBudgetNotice(detail,running)) throw new Error('invalid usage shown as advisory');
+          entry.data.used = 81;
+          record.items.push({seq:4,id:'later',parent:'working',type:'agent.inbox',data:{}});
+          if (liveBudgetNotice(detail,running)) throw new Error('stale advisory survived follow-up');
+          record.items = items;
           detail.artifacts.patch.file_names = ['draft.csv'];
           renderPublication(detail);
           renderChatRunStatus(blocked);

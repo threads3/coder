@@ -5655,6 +5655,43 @@ function currentActivityCopy(activity) {
   return t('Using tool {tool}', { tool: tool.name });
 }
 
+function budgetResource(reason) {
+  const labels = {
+    turns: t('model calls'), input_tokens: t('input tokens'), output_tokens: t('output tokens'),
+    cost_usd: t('model cost (USD)'), duration_seconds: t('elapsed seconds'),
+  };
+  return Object.hasOwn(labels, reason) ? labels[reason] : '';
+}
+
+// A refresh can see the queue advance before the new transcript arrives.
+function hasCurrentInput(detail, current, record, branch) {
+  const messages = (detail.operator_messages || []).filter(m => m.run_id === current.id);
+  return !messages.length || messages.some(m => record.headInputKeys?.has('operator-message/' + m.id) ||
+    branch.some(e => e.type === 'agent/input' && e.data?.key === 'operator-message/' + m.id ||
+      e.type === 'agent.inbox' && e.data?.id === 'operator-message/' + m.id));
+}
+
+// Show only measured pre-call usage for a live tool step. An advisory
+// cannot turn a successful delivery into a stopped or blocked run.
+function liveBudgetNotice(detail, active) {
+  if (active.status !== 'running' || !active.id || active.id !== detail.latest_run_id) return '';
+  const record = state.transcripts.get(detail.task_id);
+  if (record?.threadID !== detail.thread_id || !record?.items?.length || record.error) return '';
+  const { branch } = activeTranscriptBranch(record.items);
+  const step = branch.findLastIndex(e => transcriptMessage(e)?.role === 'assistant');
+  if (step < 1 || branch[step - 1].type !== 'coder.budget_notice' ||
+      !transcriptMessage(branch[step]).content?.some?.(b => b.type === 'tool_use') ||
+      branch.slice(step + 1).some(e => e.type === 'agent/input' || e.type === 'agent.inbox' ||
+        transcriptMessage(e)?.role === 'user' && transcriptMessage(e).content?.some?.(b => b.type === 'text')) ||
+      !hasCurrentInput(detail, active, record, branch)) return '';
+  const data = branch[step - 1].data;
+  if (!data || !Number.isFinite(data.used) || !Number.isFinite(data.limit) ||
+      data.used <= 0 || data.used >= data.limit || !budgetResource(data.reason)) return '';
+  const percent = Math.floor(data.used * 100 / data.limit);
+  return t('Near run limit · {resource} at {percent}% before the last call',
+    { resource: budgetResource(data.reason), percent });
+}
+
 // A provider can end a budget-forced answer normally. Bind the durable
 // middleware event to the last reply on this branch, never to answer text,
 // another worker's run, an older turn or a pending approval.
@@ -5672,19 +5709,10 @@ function latestBudgetStop(detail, thread, runs) {
   if (hit.type !== 'deep.budget_exhausted') return null;
   const data = hit.data;
   if (!data || !Number.isFinite(data.used) || !Number.isFinite(data.limit) || data.limit <= 0 || data.used < data.limit) return null;
-  const messages = (detail.operator_messages || []).filter(m => m.run_id === current.id);
-  // A refresh can observe the new run before its transcript arrives.
-  if (messages.length && !messages.some(m => record.headInputKeys?.has('operator-message/' + m.id) ||
-      branch.some(e => e.type === 'agent/input' && e.data?.key === 'operator-message/' + m.id ||
-        e.type === 'agent.inbox' && e.data?.id === 'operator-message/' + m.id))) return null;
-  const labels = {
-    turns: t('model calls'), input_tokens: t('input tokens'), output_tokens: t('output tokens'),
-    cost_usd: t('model cost (USD)'), duration_seconds: t('elapsed seconds'),
-  };
-  if (!Object.hasOwn(labels, data.reason)) return null;
+  if (!hasCurrentInput(detail, current, record, branch) || !budgetResource(data.reason)) return null;
   const format = value => value.toLocaleString(undefined, { maximumSignificantDigits: 7 });
   return t('Limit reached for {resource} ({used} / {limit}). Check what is still missing before continuing.', {
-    resource: labels[data.reason], used: format(data.used), limit: format(data.limit),
+    resource: budgetResource(data.reason), used: format(data.used), limit: format(data.limit),
   });
 }
 
@@ -5747,7 +5775,8 @@ function renderChatRunStatus(runsState) {
   badge.className = 'status-pill ' + normalized;
   badge.textContent = t(status);
   const activeCount = activeItems.length;
-  $('chatRunStatusTitle').textContent = active.status === 'running' ? t('coder is working') : t('coder run queued');
+  const notice = runsState.error ? '' : liveBudgetNotice(detail, active);
+  $('chatRunStatusTitle').textContent = notice || (active.status === 'running' ? t('coder is working') : t('coder run queued'));
   // Run ids are routing/debug identifiers, not conversation content. Keep the
   // near-composer copy action-oriented and expose the exact id through the
   // strip tooltip plus the full Runs tab.

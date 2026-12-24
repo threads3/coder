@@ -381,7 +381,7 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 	// enforce the same boundary.
 	middleware = append(middleware, semanticReviewDelegationMiddleware(), approvalContext(), tablePreview())
 	if budget, enabled := cfg.Budget.framework(); enabled {
-		middleware = append(middleware, deep.Budget(budget))
+		middleware = append(middleware, deep.Budget(budget), budgetGuidance(cfg.Budget))
 	}
 	if len(cfg.FallbackModels) != 0 {
 		chain := make([]model.Model, 0, len(cfg.FallbackModels)+1)
