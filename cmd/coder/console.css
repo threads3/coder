@@ -4040,3 +4040,36 @@ button.launcher-item {
   .write-review-body .file-comparison-lines > div { grid-template-columns: 36px minmax(0, 1fr); padding-inline: 6px; }
 }
 .write-warning .keep-lines { display: block; margin-top: 7px; white-space: normal; height: auto; min-height: 32px; }
+
+/* The history toolbar remains reachable when a long tool log fills Studio. */
+.command-controls {
+  position: sticky; top: calc(-1 * clamp(12px, 3.5cqw, 26px)); z-index: 2;
+  padding-block: 10px 12px; background: var(--bg-soft);
+}
+.command-controls .studio-line { margin-bottom: 9px; }
+.command-search-row { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr) minmax(110px, auto); }
+.command-search-row > * { min-width: 0; max-width: 100%; height: 34px; font-size: 13px; }
+.command-search-row .command-filter { width: auto; max-width: 165px; }
+.command-count { display: block; color: var(--muted); font-size: 12px; margin-top: 9px; }
+.command-results, .command-results .studio-command { min-width: 0; }
+.studio-command .studio-input { background: var(--bg-soft); border: 0; padding: 9px 10px; font-weight: 550; }
+.studio-command pre.command-output {
+  max-height: min(36dvh, 340px); overflow: auto; border: 0; margin: 4px 0 0; padding: 9px 10px;
+  color: var(--text); background: transparent; white-space: pre-wrap; unicode-bidi: plaintext;
+}
+.studio-command:has(.studio-outcome:is(.error,.warning)) {
+  border-color: color-mix(in srgb, var(--warning) 52%, var(--border));
+}
+.command-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+.command-actions .ghost { color: var(--text); border-color: var(--border); font-size: 12px; height: 29px; }
+.command-actions .command-explain, .command-actions .command-review { color: var(--accent); border-color: transparent; background: var(--accent-soft); }
+.command-actions .copy-button { margin-inline-start: auto; }
+.command-more { width: 100%; }
+@container results (max-width: 365px) {
+  .command-search-row { grid-template-columns: 1fr; }
+  .command-search-row .command-filter { width: 100%; max-width: none; }
+  .command-actions .copy-button { margin-inline-start: 0; }
+}
+.studio-command mark { background: #fce078; color: #28220f; border-radius: 3px; }
+.studio-command pre.studio-input { max-height: 11em; overflow: auto; }
+.command-results .studio-hint { margin-bottom: 6px; }

@@ -3342,6 +3342,42 @@ async function main() {
     })()`);
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#studioBody')?.textContent.includes('report.csv') &&
       !!document.querySelector('#studioBody .diff-add')`), 'studio patch independent from file previews');
+    await cdp.evaluate(`document.querySelector('[data-studio="terminal"]').click()`);
+    await runAccessibilityScan(cdp, 'searchable command history');
+    const filtered = await cdp.evaluate(`(() => {
+      const body = document.querySelector('#studioBody');
+      const search = body.querySelector('.command-search');
+      const prompt = document.querySelector('#revisionPrompt');
+      const prior = prompt.value;
+      search.focus();
+      search.value = 'FIXTURE-SECOND';
+      search.dispatchEvent(new Event('input'));
+      studio.sync(state.selectedDetail, true);
+      const focus = document.activeElement === search;
+      const hits = body.querySelectorAll('.studio-command').length;
+      const mark = body.querySelector('.studio-command mark')?.textContent;
+      prompt.value = 'My current draft';
+      body.querySelector('.command-explain').click();
+      const diagnosis = prompt.value;
+      body.querySelector('.command-retry').click();
+      const retry = prompt.value;
+      prompt.value = prior;
+      prompt.dispatchEvent(new Event('input'));
+      const filters = body.querySelector('.command-filter');
+      filters.value = 'failed';
+      filters.dispatchEvent(new Event('change'));
+      const empty = !body.querySelector('.studio-command');
+      body.querySelector('.clear-command-search').click();
+      return {focus,hits,mark,empty,diagnosis,retry,total:body.querySelectorAll('.studio-command').length};
+    })()`);
+    assert.equal(filtered.focus, true, 'refresh retains command search focus');
+    assert.equal(filtered.hits, 1);
+    assert.equal(filtered.mark, 'fixture-second');
+    assert.equal(filtered.empty, true);
+    assert.equal(filtered.total, 2);
+    assert.ok(filtered.diagnosis.startsWith('My current draft') && filtered.diagnosis.includes('Do not run'));
+    assert.ok(filtered.retry.includes('side effects') && filtered.retry.startsWith(filtered.diagnosis));
+    log('terminal search, filters and unsent follow-up drafts validated');
     const terminalState = await cdp.evaluate(`(() => {
       const body = document.querySelector('#studioBody');
       document.querySelector('[data-studio="terminal"]').click();
