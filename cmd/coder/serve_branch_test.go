@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -188,6 +189,35 @@ func TestServiceControlBranchFromReply(t *testing.T) {
 	// Select snapshots by task and completed turn, never by caller-supplied ref.
 	files := api.URL + "/coder/v1/tasks/" + item.ID + "/files/"
 	turn := "?turn=" + url.QueryEscape(response.BoundaryEntry)
+	if err := os.WriteFile(filepath.Join(item.Path, "untracked-branch-file.txt"), []byte("   "), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range []struct {
+		query, body string
+		valid       bool
+	}{
+		{"?inspect=1", "   ", false},
+		{turn + "&inspect=1", "captured\n", true},
+	} {
+		req, err := http.NewRequest("GET", files+"untracked-branch-file.txt"+check.query, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer control-token")
+		resp, err := api.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		var verdict serviceFileValidation
+		if err != nil || resp.StatusCode != 200 || string(raw) != check.body ||
+			json.Unmarshal([]byte(resp.Header.Get("X-Coder-File-Check")), &verdict) != nil ||
+			verdict.Type != "text" || verdict.Valid != check.valid || verdict.Unchecked ||
+			!strings.HasPrefix(resp.Header.Get("Content-Disposition"), "attachment;") || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("inconsistent inspected download %q: %d %q %+v %v", check.query, resp.StatusCode, raw, verdict, err)
+		}
+	}
 	for _, check := range []struct {
 		url, token string
 		status     int

@@ -30,6 +30,9 @@ type Workspace struct {
 	InPlace      bool   `json:"in_place"`
 	GitCommonDir string `json:"git_common_dir,omitempty"`
 	Thread       string `json:"thread_id,omitempty"`
+	// InputFiles preserves the names materialized by task intake, even on a
+	// branch. The current content may have changed since the original upload.
+	InputFiles []string `json:"input_files,omitempty"`
 	// SessionBackend records which durable thread backend this task was
 	// launched against. Empty means the original per-project JSONL layout and is
 	// kept for pre-service task records; shared-sql means the service database

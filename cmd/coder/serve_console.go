@@ -32,7 +32,7 @@ import (
 // navigation. Every data endpoint behind the UI still requires the operator
 // token explicitly.
 //
-//go:embed console.html console.js console_studio.js console_markdown.js console_i18n.js console.css
+//go:embed console.html console.js console_files.js console_studio.js console_markdown.js console_i18n.js console.css
 var consoleAssets embed.FS
 
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -130,18 +130,16 @@ type servicePatchSummary struct {
 	FileNames []string `json:"file_names,omitempty"`
 	// FileValidations type-checks each delivered file against its format
 	// contract (CSV column consistency, JSON parseability, magic bytes for
-	// common binary types). Computed live at read time like FileSizes, so the
-	// check applies retroactively to tasks delivered before it existed and can
-	// never diverge from the bytes a reviewer would download (C10).
+	// common binary types). This list is a point-in-time hint. An inspected
+	// download carries a separate check bound to the exact returned bytes.
 	FileValidations map[string]serviceFileValidation `json:"file_validations,omitempty"`
 	// FileSizes maps each delivered file to its current workspace size in
 	// bytes. Size belongs to the file object, never to the patch: the review
 	// report caught operators unable to tell whether a byte count described
 	// the file, the diff, or the whole artifact bundle (C11). Only the local
 	// detail read fills this map because remote control planes cannot stat
-	// the worker's worktree; the download endpoint serves the same object,
-	// so the numbers always reconcile byte-for-byte with what the operator
-	// can take away.
+	// the worker's worktree. Reconcile against the actual download if a
+	// later turn may have modified the live copy.
 	FileSizes map[string]int64 `json:"file_sizes,omitempty"`
 }
 
@@ -167,7 +165,8 @@ type serviceArtifactsSummary struct {
 }
 
 type serviceTaskDetailResponse struct {
-	LatestRunID string `json:"latest_run_id,omitempty"`
+	InputFiles  []string `json:"input_files,omitempty"`
+	LatestRunID string   `json:"latest_run_id,omitempty"`
 	serviceTaskSummary
 	// RemoteLimitation is explicit product evidence rather than a hidden empty
 	// artifact view: transcript/approval/revision control works through the
@@ -256,7 +255,7 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "console.html":
 		contentType = "text/html; charset=utf-8"
-	case "console.js", "console_studio.js", "console_markdown.js", "console_i18n.js":
+	case "console.js", "console_files.js", "console_studio.js", "console_markdown.js", "console_i18n.js":
 		contentType = "text/javascript; charset=utf-8"
 	case "console.css":
 		contentType = "text/css; charset=utf-8"
@@ -778,6 +777,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 	writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
 		serviceTaskSummary:        summary,
 		Artifacts:                 artifacts,
+		InputFiles:                item.InputFiles,
 		RestoreHistory:            history,
 		RestoreHistoryError:       historyError,
 		Migration:                 migration,
@@ -902,9 +902,26 @@ func serviceArtifactFileNames(state, id string, limit int) []string {
 // correctness of the content itself, which remains the evidence artifact's
 // job; conflating the two would overclaim verification.
 type serviceFileValidation struct {
-	Type   string `json:"type"`
-	Valid  bool   `json:"valid"`
-	Detail string `json:"detail,omitempty"`
+	Type      string `json:"type"`
+	Valid     bool   `json:"valid"`
+	Unchecked bool   `json:"unchecked,omitempty"`
+	Rows      int    `json:"rows,omitempty"`
+	Columns   int    `json:"columns,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+// A workspace-relative path must retain its identity across the manifest,
+// file list and download. Do not normalize traversal to a different file.
+func serviceFilePath(name string) bool {
+	if name == "" || name == "." || strings.HasPrefix(name, "/") || path.Clean(name) != name {
+		return false
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		if part == ".." || strings.EqualFold(part, ".git") {
+			return false
+		}
+	}
+	return true
 }
 
 // serviceWorkspaceFileValidations parses delivered files in-process according
@@ -925,11 +942,10 @@ func serviceWorkspaceFileValidations(item workspace.Workspace, names []string) m
 	defer root.Close()
 	out := map[string]serviceFileValidation{}
 	for _, name := range names {
-		rel := strings.TrimPrefix(path.Clean("/"+name), "/")
-		if rel == "" || rel == "." || rel == ".git" || strings.HasPrefix(rel, ".git/") {
+		if !serviceFilePath(name) {
 			continue
 		}
-		validation, checked := validateServiceWorkspaceFile(root, rel)
+		validation, checked := validateServiceWorkspaceFile(root, name)
 		if checked {
 			out[name] = validation
 		}
@@ -952,7 +968,7 @@ func validateServiceWorkspaceFile(root *os.Root, rel string) (serviceFileValidat
 		return serviceFileValidation{}, false
 	}
 	if info.Size() > serviceFileValidationCap {
-		return serviceFileValidation{Type: kind, Valid: false, Detail: "unchecked: file exceeds the 4 MiB validation cap"}, true
+		return serviceFileValidation{Type: kind, Unchecked: true, Detail: "unchecked: file exceeds the 4 MiB validation cap"}, true
 	}
 	file, err := root.Open(rel)
 	if err != nil {
@@ -961,7 +977,7 @@ func validateServiceWorkspaceFile(root *os.Root, rel string) (serviceFileValidat
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, serviceFileValidationCap+1))
 	if err != nil {
-		return serviceFileValidation{Type: kind, Valid: false, Detail: "unreadable: " + err.Error()}, true
+		return serviceFileValidation{Type: kind, Unchecked: true, Detail: "unreadable: " + err.Error()}, true
 	}
 	return validateServiceFileBytes(kind, data), true
 }
@@ -977,8 +993,10 @@ func serviceFileValidationType(name string) string {
 		return "csv"
 	case ".tsv":
 		return "tsv"
-	case ".json", ".jsonl":
+	case ".json":
 		return "json"
+	case ".jsonl", ".ndjson":
+		return "jsonl"
 	case ".md", ".markdown":
 		return "markdown"
 	case ".txt", ".text":
@@ -998,11 +1016,29 @@ func serviceFileValidationType(name string) string {
 }
 
 func validateServiceFileBytes(kind string, data []byte) serviceFileValidation {
+	if len(data) > serviceFileValidationCap {
+		return serviceFileValidation{Type: kind, Unchecked: true, Detail: "unchecked: file exceeds the 4 MiB validation cap"}
+	}
 	switch kind {
 	case "csv", "tsv":
 		return validateServiceSeparatedValues(kind, data)
+	case "jsonl":
+		if !utf8.Valid(data) {
+			return serviceFileValidation{Type: kind, Detail: "not valid UTF-8 text"}
+		}
+		rows := 0
+		for line := range bytes.Lines(data) {
+			rows++
+			if !json.Valid(line) {
+				return serviceFileValidation{Type: kind, Detail: "invalid JSON at line " + strconv.Itoa(rows)}
+			}
+		}
+		if rows == 0 {
+			return serviceFileValidation{Type: kind, Detail: "no rows"}
+		}
+		return serviceFileValidation{Type: kind, Valid: true, Rows: rows, Detail: strconv.Itoa(rows) + " JSON records"}
 	case "json":
-		if !json.Valid(data) {
+		if !utf8.Valid(data) || !json.Valid(data) {
 			return serviceFileValidation{Type: kind, Valid: false, Detail: "invalid JSON"}
 		}
 		return serviceFileValidation{Type: kind, Valid: true, Detail: "parses as JSON"}
@@ -1049,20 +1085,27 @@ func validateServiceSeparatedValues(kind string, data []byte) serviceFileValidat
 		reader.Comma = '\t'
 	}
 	reader.FieldsPerRecord = -1
-	rows, err := reader.ReadAll()
-	if err != nil {
-		return serviceFileValidation{Type: kind, Valid: false, Detail: "parse error: " + err.Error()}
-	}
-	if len(rows) == 0 {
-		return serviceFileValidation{Type: kind, Valid: false, Detail: "no rows"}
-	}
-	width := len(rows[0])
-	for i, row := range rows {
-		if len(row) != width {
-			return serviceFileValidation{Type: kind, Valid: false, Detail: "row " + strconv.Itoa(i+1) + " has " + strconv.Itoa(len(row)) + " columns, expected " + strconv.Itoa(width)}
+	reader.ReuseRecord = true
+	rows, width := 0, 0
+	for {
+		row, err := reader.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return serviceFileValidation{Type: kind, Detail: "parse error: " + err.Error()}
+		}
+		rows++
+		if rows == 1 {
+			width = len(row)
+		} else if len(row) != width {
+			return serviceFileValidation{Type: kind, Detail: "row " + strconv.Itoa(rows) + " has " + strconv.Itoa(len(row)) + " columns, expected " + strconv.Itoa(width)}
 		}
 	}
-	return serviceFileValidation{Type: kind, Valid: true, Detail: strconv.Itoa(len(rows)) + " rows × " + strconv.Itoa(width) + " columns, consistent"}
+	if rows == 0 {
+		return serviceFileValidation{Type: kind, Detail: "no rows"}
+	}
+	return serviceFileValidation{Type: kind, Valid: true, Rows: rows, Columns: width, Detail: strconv.Itoa(rows) + " rows × " + strconv.Itoa(width) + " columns, consistent"}
 }
 
 // serviceWorkspaceFileSizes stats the delivered files inside the task
@@ -1083,12 +1126,10 @@ func serviceWorkspaceFileSizes(item workspace.Workspace, names []string) map[str
 	defer root.Close()
 	out := map[string]int64{}
 	for _, name := range names {
-		rel := path.Clean("/" + name)
-		rel = strings.TrimPrefix(rel, "/")
-		if rel == "" || rel == "." || rel == ".git" || strings.HasPrefix(rel, ".git/") {
+		if !serviceFilePath(name) {
 			continue
 		}
-		info, err := root.Stat(rel)
+		info, err := root.Stat(name)
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
@@ -1206,9 +1247,8 @@ func (c serviceControl) taskWorkspaceFile(w http.ResponseWriter, r *http.Request
 		writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
 		return
 	}
-	rel := path.Clean("/" + r.PathValue("path"))
-	rel = strings.TrimPrefix(rel, "/")
-	if rel == "" || rel == "." || rel == ".git" || strings.HasPrefix(rel, ".git/") {
+	rel := r.PathValue("path")
+	if !serviceFilePath(rel) {
 		writeServiceError(w, http.StatusNotFound, errors.New("no such workspace file"))
 		return
 	}
@@ -1216,7 +1256,7 @@ func (c serviceControl) taskWorkspaceFile(w http.ResponseWriter, r *http.Request
 	// Git ref from the client or fall back to live bytes for a missing version.
 	if r.URL.Query().Has("turn") {
 		boundary := r.URL.Query().Get("turn")
-		if boundary == "" || len(boundary) > 512 || len(r.URL.Query()["turn"]) != 1 || rel != r.PathValue("path") || taskWorkspace.InPlace {
+		if boundary == "" || len(boundary) > 512 || len(r.URL.Query()["turn"]) != 1 || taskWorkspace.InPlace {
 			writeServiceError(w, http.StatusBadRequest, errors.New("invalid file version"))
 			return
 		}
@@ -1240,7 +1280,7 @@ func (c serviceControl) taskWorkspaceFile(w http.ResponseWriter, r *http.Request
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(name))
-		http.ServeContent(w, r, name, snapshot.CreatedAt, strings.NewReader(data))
+		serveWorkspaceContent(w, r, name, snapshot.CreatedAt, int64(len(data)), strings.NewReader(data))
 		return
 	}
 	root, err := os.OpenRoot(taskWorkspace.Path)
@@ -1289,7 +1329,33 @@ func (c serviceControl) taskWorkspaceFile(w http.ResponseWriter, r *http.Request
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(name))
-	http.ServeContent(w, r, name, info.ModTime(), file)
+	serveWorkspaceContent(w, r, name, info.ModTime(), info.Size(), file)
+}
+
+// serveWorkspaceContent keeps the usual streaming download path. For an
+// inspected file validate one bounded read and serve that very buffer, so a
+// writer cannot make a preview display a verdict for a different revision.
+func serveWorkspaceContent(w http.ResponseWriter, r *http.Request, name string, modified time.Time, size int64, reader io.ReadSeeker) {
+	if kind := serviceFileValidationType(name); kind != "" && r.URL.Query().Get("inspect") == "1" {
+		check := serviceFileValidation{Type: kind, Unchecked: true, Detail: "unchecked: file exceeds the 4 MiB validation cap"}
+		if size <= serviceFileValidationCap {
+			data, err := io.ReadAll(io.LimitReader(reader, serviceFileValidationCap+1))
+			if err != nil || len(data) > serviceFileValidationCap {
+				writeServiceError(w, http.StatusConflict, errors.New("cannot read a bounded copy of this file"))
+				return
+			}
+			check = validateServiceFileBytes(kind, data)
+			reader = bytes.NewReader(data)
+		}
+		// Clients use structured counts and localized labels. Keep the
+		// response header ASCII and avoid repeating a human-readable success.
+		if check.Valid {
+			check.Detail = ""
+		}
+		raw, _ := json.Marshal(check)
+		w.Header().Set("X-Coder-File-Check", string(raw))
+	}
+	http.ServeContent(w, r, name, modified, reader)
 }
 
 // taskArtifact serves exactly the three review artifacts the console knows how
