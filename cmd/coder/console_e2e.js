@@ -3944,6 +3944,44 @@ async function main() {
       await waitFor(async () => fs.existsSync(past), 'actual historical download');
       assert.equal(fs.readFileSync(past, 'utf8'), original);
       assert.equal(fs.readFileSync(report, 'utf8'), later);
+      // Correct CSV structure does not prove that a reported rate survived
+      // a revision. Read actual workspace bytes with an outdated total.
+      const stale = 'Day,Received,Resolved,Resolution rate\nMon,100,80,80%\nTue,50,30,60%\nWed,130,110,84.6%\nTotal,280,220,81.5%\n';
+      fs.writeFileSync(report, stale);
+      await cdp.evaluate(`(() => {
+        const picker = document.querySelector('#studioBody .file-version');
+        picker.selectedIndex = 0;
+        picker.dispatchEvent(new Event('change'));
+      })()`);
+      await waitFor(async () => cdp.evaluate(`!!document.querySelector('#studioBody .table-discrepancy')`), 'stale overall rate');
+      await runAccessibilityScan(cdp, 'table discrepancy');
+      const calculation = await cdp.evaluate(`(() => {
+        const root = document.querySelector('#studioBody');
+        const prompt = document.querySelector('#revisionPrompt');
+        const draft = prompt.value;
+        root.querySelector('.check-locate').click();
+        root.querySelector('.check-quote').click();
+        const values = [!!root.querySelector('.file-facts .valid'),
+          root.querySelector('.table-discrepancy').dataset.cell,
+          root.querySelector('.table-discrepancy').getAttribute('aria-pressed'),
+          prompt.value.includes('D5') && prompt.value.includes('220 ÷ 280 = 78.6%') && prompt.value.includes('81.5%')];
+        prompt.value = draft;
+        prompt.dispatchEvent(new Event('input'));
+        root.querySelector('.check-change').click();
+        const divisor = root.querySelector('.check-denominator');
+        divisor.value = root.querySelector('.check-numerator').value;
+        divisor.dispatchEvent(new Event('change', {bubbles: true}));
+        const detail = structuredClone(state.selectedDetail);
+        detail.artifacts.patch.generated_at = '2099-01-01T00:00:00Z';
+        studio.sync(detail);
+        studio.sync(state.selectedDetail);
+        return values.concat(root.querySelector('.check-run').disabled, !!root.querySelector('.studio-update'),
+          divisor.isConnected && root.querySelector('.table-review').open);
+      })()`);
+      assert.deepEqual(calculation, [true, 'D5', 'true', true, true, true, true]);
+      await runAccessibilityScan(cdp, 'custom table formula');
+      assert.equal(fs.readFileSync(report, 'utf8'), stale);
+      fs.writeFileSync(report, later);
       await cdp.evaluate(`document.querySelector('[data-studio="files"]').click()`);
       await waitFor(async () => cdp.evaluate(`!!document.querySelector('#studioBody .bundle-open')`), 'bundle from two outputs');
       await cdp.evaluate(`document.querySelector('#studioBody .bundle-open').click()`);

@@ -4460,3 +4460,45 @@ button.launcher-item {
   .reader-dialog { padding: 8px 12px; }
   .reader-dialog[open] { gap: 4px; }
 }
+
+/* Local arithmetic is distinct from the service's CSV structure check. */
+.table-review {
+  min-width: 0; max-width: 100%; padding: 8px 12px; font-size: 12px; line-height: 1.55;
+  border-bottom: 1px solid var(--border); color: var(--text); overflow-wrap: anywhere;
+}
+.table-review summary { color: var(--accent); font-size: 13px; font-weight: 550; }
+.table-review.check-warning { background: color-mix(in srgb, var(--warning) 5%, var(--panel)); }
+.table-review.check-warning summary { color: var(--warning); }
+.table-review [hidden] { display: none; }
+.table-check-content { container-type: inline-size; display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; margin-top: 8px; }
+.table-check-row { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.table-review p { margin: 0; }
+.table-review select, .table-review button {
+  min-width: 0; max-width: 100%; padding: 4px 9px; min-height: 30px; height: auto; font-size: 12px;
+}
+.table-review select { width: 100%; }
+.table-review .check-mode { width: fit-content; }
+.table-review .check-run { color: var(--accent); border-color: var(--accent); }
+.table-check-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%,125px),1fr)); gap: 9px; }
+.table-check-fields label { min-width: 0; gap: 3px; }
+@container (max-width: 410px) {
+  .table-check-fields { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .table-check-fields label:first-child { grid-column: 1 / -1; }
+}
+.table-check-rule { flex: 1 1 150px; font-weight: 550; }
+.table-check-list { max-height: min(26dvh, 200px); overflow: auto; }
+.table-check-list .table-check-row { padding-block: 7px; border-block-start: 1px solid var(--border); }
+.table-check-values { flex: 1 1 122px; }
+.table-check-values strong { display: block; color: var(--text-strong); font-size: 13px; font-variant-numeric: tabular-nums; }
+.inspect-table .table-cell.table-discrepancy {
+  background: color-mix(in srgb, var(--warning) 12%, var(--panel)); color: var(--warning);
+  box-shadow: inset 0 -2px var(--warning); font-weight: 650;
+}
+@media (max-width: 680px) {
+  .table-review { padding: 5px 9px; }
+  .table-review summary { padding-block: 8px; }
+  .table-review button, .table-review select { min-height: 44px; }
+  .table-review select { font-size: 16px; }
+  .table-check-row { gap: 6px; }
+  .table-check-row .check-quote { margin-inline-start: auto; }
+}

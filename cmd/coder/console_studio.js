@@ -80,7 +80,7 @@ function createStudio() {
     const identity = JSON.stringify([task, detail.thread_id, detail.workspace, detail.remote]);
     if (next !== version || identity !== source) {
       const reviewing = identity === source && !force && open && !opening &&
-        body.querySelector('.compare-file[aria-pressed=true], .bundle-dialog[open], .visual-dialog[open]');
+        body.querySelector('.compare-file[aria-pressed=true], .bundle-dialog[open], .visual-dialog[open], .table-review[open] .check-mode');
       version = next;
       source = identity;
       cached = null;
@@ -422,7 +422,8 @@ function createStudio() {
       // frame. Keep the explicit version or focused review across a resize,
       // except when the operator has a pending decision to review.
       if (!wide) {
-        const reviewing = !pane.hidden && (turn || body.contains(document.activeElement) || body.querySelector('dialog[open]'));
+        const reviewing = !pane.hidden && (turn || body.contains(document.activeElement) ||
+          body.querySelector('dialog[open], .table-review[open] .check-mode'));
         if (reviewing && $('reviewPending').classList.contains('hidden')) preference = true;
         else if (preference === true) preference = null;
       }
