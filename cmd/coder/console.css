@@ -4502,3 +4502,46 @@ button.launcher-item {
   .table-check-row { gap: 6px; }
   .table-check-row .check-quote { margin-inline-start: auto; }
 }
+
+/* The chip describes the exact local copy selected for upload. */
+.attach-chip { min-width: 0; max-width: 100%; padding: 2px 5px 2px 8px; gap: 2px; }
+.attach-chip .attach-chip-review {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+  height: auto; min-height: 32px; padding: 3px 6px; font-size: 13px; border-radius: 16px;
+}
+.attach-chip-name {
+  min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;
+  unicode-bidi: isolate; color: var(--text-strong);
+}
+.attach-chip-review .small, .attach-chip-state { flex-shrink: 0; font-size: 12px; white-space: nowrap; }
+.attach-chip-state { color: var(--accent); font-weight: 600; }
+.attach-chip .attach-chip-remove {
+  display: grid; place-items: center; flex: 0 0 32px; width: 32px; height: 32px;
+  min-height: 32px; border-radius: 50%; padding: 0; font-size: 18px;
+}
+.attachment-notice { flex-basis: 100%; text-align: left; line-height: 1.5; }
+.attachment-dialog[open] {
+  height: fit-content; max-height: min(780px, 100dvh - 28px);
+  grid-template-rows: auto auto auto auto auto minmax(146px, 1fr) auto;
+}
+.attachment-dialog.attachment-unavailable[open] { width: min(520px, 100% - 20px); grid-template-rows: repeat(4, auto); }
+.attachment-dialog.attachment-unavailable .attachment-body { min-height: 0; }
+.attachment-meta { overflow-wrap: anywhere; line-height: 1.45; font-size: 14px; font-weight: 600; color: var(--text-strong); }
+.attachment-dialog p { margin: 0; }
+.attachment-tools { display: grid; gap: 8px; grid-template-columns: minmax(0,1fr) auto; }
+.attachment-controls { display: flex; align-items: center; gap: 6px; }
+.attachment-controls button { min-height: 38px; }
+.attachment-body { user-select: text; cursor: text; min-height: 146px; }
+.attachment-dialog .attachment-previous, .attachment-dialog .attachment-next { min-width: 38px; font-size: 17px; }
+.attachment-actions { justify-content: space-between; }
+.attachment-actions .attachment-apply { margin-left: auto; }
+@media (max-width:650px) {
+  .attach-chip .attach-chip-remove, .attach-chip .attach-chip-review { min-height: 44px; }
+  .attach-chip .attach-chip-remove { width: 40px; flex-basis: 40px; }
+  .attach-chip-review .small { display: none; }
+  .attachment-tools { grid-template-columns: minmax(0,1fr); }
+  .attachment-tools .attachment-mask { margin-left: auto; }
+  .attachment-dialog .attachment-previous, .attachment-dialog .attachment-next { width: 44px; }
+  .attachment-dialog .reader-info { font-size: 13px; }
+  .attachment-dialog .attachment-actions button { padding-inline: 8px; }
+}
