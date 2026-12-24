@@ -33,7 +33,9 @@ API clients can send an authenticated `POST /coder/v1/tasks/{id}/question` with 
 
 ## Change a running task
 
-Use **Send next turn** to wait for the current reply, or **Steer into the current reply** to try to correct the task sooner. Guidance that misses the current turn becomes a new input. A remotely assigned workspace supports the next-turn option only.
+Use **Send next turn** to wait for the current reply, or **Steer into the current reply** to try to correct the task sooner. The live worker checks for pending instructions before a new model request, after any tool results. The conversation labels the actual delivery path with **Added during this turn** or **Started the next turn**. An in-flight request or tool keeps running. Check the results to see whether your correction was applied. A remotely assigned workspace supports the next-turn option only.
+
+For example, ask for a report based on 120 incoming tickets on Wednesday. While the task is still working, correct that number to 130. If the correction arrives during the turn, the first completed file can already include 130. If a second turn starts, inspect both snapshots. In either case, check the final count of 280 and rate of 78.6%.
 
 If the connection drops after a follow-up, the console looks for a receipt. **Check status** only reads. If the original request is still in flight, **Retry same message** reuses the request ID, text and mode. **Stop checking** cannot recall a message. Sending a new request can repeat the work. The current tab can restore a pending check on reload while signed in. Disconnecting or changing the token clears it. Inspect the task before sending again after signing back in.
 

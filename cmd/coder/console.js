@@ -2401,9 +2401,16 @@ function keyedOperatorPrompts(branch) {
   const detail = state.selectedDetail || {};
   const prompts = new Map();
   for (const row of detail.operator_messages || []) {
-    if (row && row.id && typeof row.operator_prompt === 'string') prompts.set('operator-message/' + row.id, row.operator_prompt);
+    if (row && row.id && typeof row.operator_prompt === 'string') prompts.set('operator-message/' + row.id, row);
   }
   const byEntry = new Map();
+  function bind(entry, key, path) {
+    const row = prompts.get(key);
+    byEntry.set(entry.id, {
+      text: row?.operator_prompt ?? null,
+      guidance: row?.kind === 'steer' ? path : '',
+    });
+  }
   // Steering rows enter the conversation through a different durable path than
   // queued input: a direct write either answers an input wait (the user message
   // keeps the operator-message/<id> identity) or lands in the framework inbox
@@ -2423,13 +2430,13 @@ function keyedOperatorPrompts(branch) {
     if (!message || message.role !== 'user') continue;
     if (typeof message.id === 'string') {
       if (message.id.startsWith('operator-message/')) {
-        byEntry.set(entry.id, prompts.get(message.id) ?? null);
+        bind(entry, message.id, 'next');
         continue;
       }
       if (message.id.indexOf('inbox-') === 0) {
         const key = inboxKeyByEntry.get(message.id.slice('inbox-'.length));
         if (key) {
-          byEntry.set(entry.id, prompts.get(key) ?? null);
+          bind(entry, key, 'current');
           continue;
         }
       }
@@ -2441,7 +2448,7 @@ function keyedOperatorPrompts(branch) {
       if (transcriptMessage(branch[scan])) break;
       const data = branch[scan] && branch[scan].data;
       if (branch[scan].type !== 'agent/input' || !data || typeof data.key !== 'string') continue;
-      if (data.key.startsWith('operator-message/')) byEntry.set(entry.id, prompts.get(data.key) ?? null);
+      if (data.key.startsWith('operator-message/')) bind(entry, data.key, 'next');
       break;
     }
   }
@@ -2468,8 +2475,6 @@ function collectConsumedSteeringKeys(items) {
     if (message.id.indexOf('inbox-') === 0) {
       const key = inboxKeyByEntry.get(message.id.slice('inbox-'.length));
       if (key) consumed.add(key);
-    } else if (inboxKeyByEntry.size && message.id.indexOf('operator-message/') === 0) {
-      consumed.add(message.id);
     } else if (message.id.indexOf('operator-message/') === 0) {
       // Input-wait answers preserve the stable steering ID directly; this does
       // not require any inbox entry to exist in the bounded tail.
@@ -2780,12 +2785,8 @@ function appendQueuedOperatorMessages(box, inputKeys) {
     appendTranscriptRole(card, t('You'), message.created_at);
     appendUserMessageContent(card, operatorText);
     const steering = message.kind === 'steer';
-    // Queue fate honesty: the verbs below promise a future execution boundary.
-    // When the thread itself has been stopped there is no such boundary —
-    // industry queue UX (Devin/Codex) treats interrupted queued input as dead
-    // until the operator deliberately revives it, never as silently pending.
-    // Detect the terminal thread state and replace the promise with the real
-    // fate plus a one-click resend, which is the only honest affordance left.
+    // A thread can stop between receipt and projection. Its status alone
+    // cannot settle an outstanding operator message or justify a resend.
     const threadTerminal = (() => {
       const threadStatus = detail && detail.thread_status ? detail.thread_status : '';
       if (threadStatus === 'cancelled' || threadStatus === 'failed') return threadStatus;
@@ -2799,17 +2800,19 @@ function appendQueuedOperatorMessages(box, inputKeys) {
       : (cancelled
         ? t('Cancelled before admission; this input will not execute.')
         : (threadTerminal && undelivered
-          ? t('Session stopped before this input was admitted; it will not execute. Resend it if you still need it.')
+          ? (recallableOperatorMessage(message)
+            ? t('The task stopped. This message is still queued. Cancel it if no longer needed.')
+            : t('The task stopped. Check the conversation and files before sending this again.'))
           : (message.state === 'admitted'
             ? (steering
-              ? t('Steering write accepted; enters the next model step.')
+              ? t('Guidance saved. Waiting for it to appear in the conversation.')
               : t('Accepted for execution; waiting for the execution transcript.'))
             : (message.state === 'admitting'
-              ? (steering ? t('Steering write in progress; cancellation is unavailable.') : t('Admission in progress; cancellation is unavailable.'))
+              ? (steering ? t('Adding guidance. It can no longer be recalled.') : t('Admission in progress; cancellation is unavailable.'))
               : (publicationAttempted
                 ? t('Retrying after an uncertain queue result; cancellation is unavailable.')
                 : (steering
-                  ? t('Queued as a steer — will reach the agent at the next pause in the current step, or become the next input if the step has already finished.')
+                  ? t('Waiting for the next model request. If this turn ends first, your message starts the next one.')
                   : t('Queued — will be sent as the next turn after the current reply finishes.')))))));
     if (message.state === 'queued' && !failed && !cancelled && !threadTerminal) {
       const queuedRows = taskOperatorMessages().filter(row => row.state === 'queued');
@@ -2860,11 +2863,8 @@ function appendQueuedOperatorMessages(box, inputKeys) {
       cancel.addEventListener('click', () => cancelOperatorMessage(message));
       actions.appendChild(cancel);
       card.appendChild(actions);
-    } else if (threadTerminal && undelivered && !failed && !cancelled && operatorText) {
-      // Dead queued input on a stopped session: the only honest revival is a
-      // deliberate new send. Load the original text into the composer as a
-      // draft — never auto-fire it, because the operator may have moved on
-      // and a stopped session accepts fresh input at its own pace.
+    } else if (cancelled && operatorText) {
+      // Only a confirmed recall provides proof that this row did not run.
       const actions = el('div', 'transcript-actions');
       const resend = el('button', 'secondary small-button', t('Resend as a new input'));
       resend.type = 'button';
@@ -2872,6 +2872,11 @@ function appendQueuedOperatorMessages(box, inputKeys) {
       resend.addEventListener('click', () => {
         const textarea = document.querySelector('#revisionPrompt');
         if (!textarea) return;
+        if (state.editingOperatorMessage || textarea.value.trim()) {
+          setMessage(t('Finish or clear your current draft first.'));
+          textarea.focus();
+          return;
+        }
         textarea.value = operatorText;
         textarea.focus();
         textarea.dispatchEvent(new Event('input'));
@@ -2915,10 +2920,17 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
   if (entry.type === 'injected' && entry.data && entry.data.source) visibleRole += t(' · injected by {source}', { source: entry.data.source });
   // A streamed receipt can arrive before the detail projection. Avoid
   // attributing the system's authority wrapper to the operator in that gap.
-  const operatorText = operatorPromptByEntry.get(entry.id);
+  const source = operatorPromptByEntry.get(entry.id);
+  const operatorText = source?.text;
   if (displayRole === 'user' && operatorText === null) visibleRole = t('Task input');
-  appendTranscriptRole(card, visibleRole, entry.time);
+  const role = appendTranscriptRole(card, visibleRole, entry.time);
   if (displayRole === 'user') {
+    if (source?.guidance) {
+      const note = el('span', 'transcript-guidance', source.guidance === 'current'
+        ? t('Added during this turn') : t('Started the next turn'));
+      note.dataset.delivery = source.guidance;
+      role.prepend(note);
+    }
     const bubble = el('div', 'transcript-user-bubble');
     if (operatorText === null) {
       const disclosure = el('details', 'stored-input');

@@ -50,6 +50,10 @@ func steeringTestService(t *testing.T, task string) (*Service, *ServiceStore) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = service.Close() })
+	// These tests drive admission explicitly. A live ticker could claim
+	// the row between a simulated crash and the recovery assertion. The
+	// browser regression runs with the real controller and worker.
+	service.stopOperatorMessageAdmission()
 	return service, store
 }
 
@@ -224,6 +228,7 @@ func TestServiceSteeringAdmissionFallsBackToInputAtBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer service.Close()
+	service.stopOperatorMessageAdmission()
 	service.registry.RegisterInfo(serve.AgentInfo{Name: "task-steer-ready"}, func(context.Context) (serve.Agent, error) { return nil, nil })
 	thread := ServiceThreadID("task-steer-ready")
 	message, err := store.messages.CreateOperatorMessageKind(t.Context(), "task-steer-ready", thread, "wrapped steering", "steering", ServiceOperatorMessageKindSteer)
@@ -398,6 +403,7 @@ func TestServiceSteeringFallbackWaitsBehindQueuedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer service.Close()
+	service.stopOperatorMessageAdmission()
 	service.registry.RegisterInfo(serve.AgentInfo{Name: task}, func(context.Context) (serve.Agent, error) { return nil, nil })
 	thread := ServiceThreadID(task)
 	// The first keyed input creates a queued run; the empty thread still reads
