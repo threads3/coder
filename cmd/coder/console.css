@@ -3953,3 +3953,46 @@ button.launcher-item {
   .visual-dialog { width: 100vw; height: 100dvh; border-radius: 0; padding: 8px; }
   .visual-dialog .preview-width { display: none; }
 }
+
+/* Saved SSH addresses contain only connection coordinates. */
+#cloudDialog { width: min(514px, calc(100% - 24px)); }
+#cloudDialog p { margin: 8px 0 0; }
+.cloud-saved, .cloud-identity-line, #cloudButtons, #cloudGuide label {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.cloud-saved select {
+  flex: 1 1 154px;
+  min-width: 0;
+  max-width: 100%;
+  font: 13px var(--mono);
+  text-overflow: ellipsis;
+}
+#cloudKeyName { flex: 1 1 100px; overflow-wrap: anywhere; color: var(--text-strong); font-size: 13px; }
+#cloudIdentity, #cloudHelp {
+  background: var(--bg-soft);
+  border-radius: 10px;
+  padding: 12px;
+  color: var(--muted);
+  font: 13px/1.65 var(--font);
+}
+#cloudIdentity p { margin-top: 5px; font-size: 12px; }
+#cloudHelp summary { cursor: pointer; color: var(--text); font-weight: 600; }
+#cloudHelp ol { margin: 8px 0 0; padding-left: 20px; }
+#cloudHelp li + li { margin-top: 7px; }
+#cloudStart { display: block; overflow-wrap: anywhere; font-size: 12px; user-select: all; color: var(--text-strong); }
+#cloudButtons button { min-height: 42px; }
+#cloudSubmit { flex: 1 1 135px; }
+#cloudGuide label { font-size: 13px; }
+#cloudLocalPort { height: 36px; width: 110px; padding: 8px; }
+#cloudDialog .cloud-error { border: 1px solid color-mix(in srgb,var(--warning) 40%,transparent); }
+[data-cloud-open][hidden] { display: none !important; }
+@media (max-width: 460px) {
+  #cloudDialog { padding: 16px; }
+  .cloud-fields { gap: 12px 9px; grid-template-columns: minmax(0, 1fr) 86px; }
+  #cloudDialog button { min-height: 44px; }
+  #cloudKeyName { flex-basis: 100%; }
+}

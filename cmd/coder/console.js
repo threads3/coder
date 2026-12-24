@@ -2,12 +2,16 @@
 
 const desktopBridge = window.coderDesktop && window.coderDesktop.enabled ? window.coderDesktop : null;
 
+// A forwarded loopback port may be reused for a different service. Never
+// restore or cache an operator token on an SSH entry point.
+const forwardedConsole = !desktopBridge && new URLSearchParams(location.search).get('via') === 'ssh';
+
 const state = {
   desktop: !!desktopBridge,
   // In the Electron shell the main process attaches the real operator token to
   // loopback requests. This placeholder only records that the renderer is
   // allowed to use the same product APIs; it is not a credential.
-  token: desktopBridge ? 'desktop-managed' : (sessionStorage.getItem('coder-console-token') || ''),
+  token: desktopBridge ? 'desktop-managed' : (forwardedConsole ? '' : sessionStorage.getItem('coder-console-token') || ''),
   taskFilter: '',
   taskWarnings: [],
   messageTimer: 0,
@@ -160,8 +164,6 @@ function updateConnectionStatus() {
 // becomes a confirmation instead, and the copy explains why a new tab still
 // asks for the token (per-tab session storage is a deliberate security
 // choice, not a malfunction).
-// A display hint only. This never enables the desktop bridge or grants access.
-const forwardedConsole = !state.desktop && new URLSearchParams(location.search).get('via') === 'ssh';
 
 function updateConnectServiceState() {
   const title = $('connectStepStartTitle');
@@ -171,7 +173,7 @@ function updateConnectServiceState() {
   if (location.protocol === 'http:' || location.protocol === 'https:') {
     if (forwardedConsole) {
       title.textContent = t('Cloud console over SSH');
-      copy.textContent = t('Use the cloud service token, never your local token.');
+      copy.textContent = t('Use the cloud service token, never your local token.') + ' ' + t('Reloading this window requires signing in again.');
       $('connectTokenCommand').parentElement.previousElementSibling.textContent = t('Run this on the cloud host in a separate SSH session.');
       command.classList.add('hidden');
       return;
@@ -7353,7 +7355,7 @@ function saveToken() {
   // a slow or failed refresh cannot present them under the new credential.
   resetOperationalReadModels();
   state.token = input.value.trim();
-  if (state.token) sessionStorage.setItem('coder-console-token', state.token);
+  if (state.token && !forwardedConsole) sessionStorage.setItem('coder-console-token', state.token);
   else sessionStorage.removeItem('coder-console-token');
   $('tokenInput').value = '';
   updateConnectionStatus();

@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const http = require('node:http');
-const { sshArgs, targetOf, tunnel, installCloud } = require('./cloud');
+const { sshArgs, targetOf, tunnel, installCloud, sshFailure } = require('./cloud');
 
 const target = { host: 'dev.example.com', user: 'coder', port: 2222, service: 7788 };
 
@@ -100,4 +100,81 @@ test('only the verified owner can request a native confirmation, cancellation op
   assert.deepEqual(replies, [{ phase: 'invalid' }, { phase: 'closed' }]);
   owner.emit('closed');
   assert.equal(action, null);
+});
+
+test('SSH failures suggest distinct remedies and never include raw diagnostics', () => {
+  for (const [sample, phase] of [
+    ['REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.', 'key-changed'],
+    ['Host key verification failed.', 'unverified-host'],
+    ['Load key "/private/fixture": bad permissions\nPermission denied (publickey).', 'identity-file'],
+    ['Permission denied (publickey).', 'auth-denied'],
+    ['channel 2: open failed: administratively prohibited: open failed', 'forward-denied'],
+    ['channel 2: open failed: connect failed: Connection refused', 'no-service'],
+    ['connect to host fixture port 22: Connection refused', 'ssh-refused'],
+    ['Could not resolve hostname fixture', 'dns'],
+    ['Operation timed out', 'timeout'],
+    ['random server banner with a private account path', 'ssh-exit'],
+  ]) assert.equal(sshFailure(sample), phase);
+});
+
+test('identity files use one argument selected in the main process', () => {
+  const file = '/tmp/test key.pem';
+  const args = sshArgs(target, '/tmp/forward', file);
+  assert.ok(args.includes('IdentitiesOnly=yes'));
+  assert.equal(args[args.indexOf('-i') + 1], file);
+  const plain = sshArgs({ ...target, identity: file, privateKey: 'ignored' }, '/tmp/forward');
+  assert.equal(plain.includes('-i'), false);
+  assert.equal(plain.join(' ').includes(file), false);
+});
+
+test('failed forwarding closes the private listener during startup', async t => {
+  const child = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.exitCode = null;
+  child.kill = () => { child.killed = true; };
+  let socket;
+  const reasons = [];
+  const link = tunnel(target, reason => reasons.push(reason), (_cmd, args, options) => {
+    assert.equal(options.stdio[2], 'pipe');
+    socket = args[args.indexOf('-L') + 1].split(':')[0];
+    return child;
+  });
+  t.after(link.close);
+  child.stderr.emit('data', 'channel 2: open failed: connect failed: ');
+  child.stderr.emit('data', 'Connection refused\n');
+  child.emit('exit', 255);
+  await assert.rejects(link.ready, /closed/);
+  assert.deepEqual(reasons, ['no-service']);
+  assert.equal(child.killed, true);
+  assert.equal(fs.existsSync(require('node:path').dirname(socket)), false);
+});
+
+test('key chooser returns a basename only and a cancelled confirmation never starts a tunnel', async () => {
+  const origin = 'http://127.0.0.1:7788';
+  const owner = new EventEmitter();
+  const frame = { url: origin + '/coder/console/#tasks' };
+  const events = [];
+  owner.isDestroyed = () => false;
+  owner.webContents = { mainFrame: frame, send: (_, data) => events.push(data) };
+  let action, request, opens = 0;
+  const ipcMain = { handle: (_, fn) => { action = fn; }, removeHandler() {} };
+  const dialog = {
+    showOpenDialog: async () => { opens++; return { filePaths: [__filename], canceled: false }; },
+    showMessageBox: async (_parent, options) => { request = options; return { response: 0 }; },
+  };
+  installCloud({ ipcMain, dialog }, owner, origin);
+  const event = { sender: owner.webContents, senderFrame: frame };
+  await assert.rejects(action({ ...event, senderFrame: { ...frame } }, 'choose-key'), /untrusted/);
+  assert.equal(opens, 0);
+  await action(event, 'connect', { ...target, useSelectedKey: true, path: __filename });
+  assert.deepEqual(events, [{ phase: 'identity-file' }]);
+  assert.deepEqual(await action(event, 'choose-key', 'en'), { name: 'cloud_test.js' });
+  await action(event, 'connect', { ...target, useSelectedKey: true, path: '/ignored-file' });
+  assert.ok(request.detail.includes(__filename));
+  assert.ok(!request.detail.includes('/ignored-file'));
+  assert.equal(JSON.stringify(events).includes(__dirname), false);
+  await action(event, 'clear-key');
+  await action(event, 'connect', { ...target, useSelectedKey: true });
+  assert.equal(events.at(-1).phase, 'identity-file');
+  owner.emit('closed');
 });

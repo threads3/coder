@@ -810,6 +810,34 @@ async function main() {
     assert.match(cloud.command, /StrictHostKeyChecking=yes .*127\.0\.0\.1:\d+:127\.0\.0\.1:7788 -p 22 -l coder dev\.example\.com$/);
     await runAccessibilityScan(cdp, 'SSH connection guide');
     fs.writeFileSync(path.join(shotDir, 'cloud.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+    const profiles = await cdp.evaluate(`(() => {
+      const key = 'coder-cloud-addresses-v1';
+      const field = document.querySelector('#cloudLocalPort');
+      const input = element => element.dispatchEvent(new Event('input', { bubbles: true }));
+      field.value = '65536';
+      input(field);
+      const invalid = !document.querySelector('#cloudForwarded').hasAttribute('href') && document.querySelector('#cloudCopy').disabled;
+      field.value = '18181';
+      input(field);
+      const forwarded = new URL(document.querySelector('#cloudForwarded').href);
+      document.querySelector('#cloudSave').click();
+      const saved = JSON.parse(localStorage.getItem(key));
+      const form = document.querySelector('#cloudForm');
+      form.elements.user.value = 'other';
+      input(form.elements.user);
+      const hidden = document.querySelector('#cloudGuide').hidden;
+      const pick = document.querySelector('#cloudProfiles');
+      pick.value = '0';
+      pick.dispatchEvent(new Event('change'));
+      const restored = form.elements.user.value;
+      document.querySelector('#cloudForget').click();
+      const forgotten = JSON.parse(localStorage.getItem(key));
+      return { invalid, port: forwarded.port, saved, hidden, restored, forgotten,
+        bad: cloudAddress({ host: '999.0.0.1', user:'coder', port:22, service:7788 }) };
+    })()`);
+    assert.deepEqual(profiles, { invalid: true, port: '18181',
+      saved: [{ host: 'dev.example.com', user: 'coder', port: 22, service: 7788 }],
+      hidden: true, restored: 'coder', forgotten: [], bad: null });
     await cdp.evaluate(`document.querySelector('#cloudClose').click()`);
 
     // The primary chat journey is necessary but not sufficient: the same shell
