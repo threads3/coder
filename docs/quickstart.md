@@ -23,6 +23,16 @@ Use **⌘ K** on macOS or **Ctrl K** on Windows and Linux to search sessions, fi
 
 The Models page identifies the default for new tasks and whether it came from the startup flag, a saved setting or automatic selection. A model chosen for an individual task takes priority.
 
+## Keep the latest requirements visible
+
+In an existing task, choose **Task brief** next to Send. Write the constraints you want to keep, such as “Use 130 for Wednesday, keep solved counts unchanged, deliver weekly.csv.” **Find an earlier instruction** searches admitted inputs from the last 200 messages in this task. For repeated matches it shows the last matching lines first. You can add one line or select a shorter passage. Check it against newer corrections before saving.
+
+**Save brief** stores up to 2,000 characters on the service for this task and thread. People with access to the task can read or update it. Saving alone never starts work. On subsequent sends, the console places the visible version before your current message as ordinary user text. The model is asked to follow your latest corrections. **Skip once** omits the brief from one submission. Removing it leaves previously sent text in place. It grants no permissions and does not change existing queue entries, approvals, separate questions or other tasks.
+
+A change from another window may require review. Compare the versions, then load the latest or finish your edit. Check your pending message before sending it again. If a submission lost its reply, check the receipt first.
+
+API clients can read `brief` in the registered task detail and POST `{thread_id, base_revision, text}` to `/coder/v1/tasks/{id}/brief`. Start at revision 0 and clear with an empty string. To prevent a new submission against an outdated brief, include `thread_id` and `brief_revision` with `/revise`. A stale version returns HTTP 409. The client supplies the entire prompt. The API never inserts the brief automatically.
+
 ## Verify several sources
 
 Open **Find in attachments** from the first message or the workspace file list. Choose a saved turn or the current workspace copies. Search for a literal phrase such as “response time”. The search runs locally in the console. The service supplies the text only after you search. Readable files must be UTF-8 text up to 512 KiB each.

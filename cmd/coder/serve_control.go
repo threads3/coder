@@ -208,10 +208,11 @@ type serviceScanResponse struct {
 }
 
 type serviceReviseRequest struct {
-	Prompt   string `json:"prompt"`
-	Delivery string `json:"delivery,omitempty"`
-	Thread   string `json:"thread_id,omitempty"`
-	Key      string `json:"idempotency_key,omitempty"`
+	BriefRevision *int64 `json:"brief_revision,omitempty"`
+	Prompt        string `json:"prompt"`
+	Delivery      string `json:"delivery,omitempty"`
+	Thread        string `json:"thread_id,omitempty"`
+	Key           string `json:"idempotency_key,omitempty"`
 }
 
 type serviceReviseResponse struct {
@@ -335,6 +336,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("POST /coder/v1/tasks/{id}/archive", operatorAuth(token, http.HandlerFunc(c.archiveTask)))
 	mux.Handle("POST /coder/v1/tasks/{id}/unarchive", operatorAuth(token, http.HandlerFunc(c.unarchiveTask)))
 	mux.Handle("POST /coder/v1/tasks/{id}/revise", operatorAuth(token, http.HandlerFunc(c.revise)))
+	mux.Handle("POST /coder/v1/tasks/{id}/brief", operatorAuth(token, http.HandlerFunc(c.saveBrief)))
 	mux.Handle("POST /coder/v1/tasks/{id}/revise/receipt", operatorAuth(token, http.HandlerFunc(c.revisionReceipt)))
 	mux.Handle("POST /coder/v1/tasks/{id}/branch", operatorAuth(token, http.HandlerFunc(c.branch)))
 	mux.Handle("POST /coder/v1/tasks/{id}/approval-mode", operatorAuth(token, http.HandlerFunc(c.approvalMode)))
@@ -393,7 +395,7 @@ func controlStoreMutation(r *http.Request) bool {
 	if !strings.HasPrefix(path, "/coder/v1/tasks/") {
 		return false
 	}
-	return strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/approval-mode") || strings.HasSuffix(path, "/restore") || strings.HasSuffix(path, "/publish") || strings.HasSuffix(path, "/publication/comment") || strings.Contains(path, "/operator-messages/") || strings.Contains(path, "/assignment/") || strings.Contains(path, "/migration/")
+	return strings.HasSuffix(path, "/brief") || strings.HasSuffix(path, "/revise") || strings.HasSuffix(path, "/approval-mode") || strings.HasSuffix(path, "/restore") || strings.HasSuffix(path, "/publish") || strings.HasSuffix(path, "/publication/comment") || strings.Contains(path, "/operator-messages/") || strings.Contains(path, "/assignment/") || strings.Contains(path, "/migration/")
 }
 
 func validOperatorToken(r *http.Request, token string) bool {
@@ -1111,6 +1113,62 @@ func (c serviceControl) setTaskArchived(w http.ResponseWriter, r *http.Request, 
 	}
 }
 
+// revisionThread resolves the current registered thread for an operator
+// message or a task brief. Neither write may follow an obsolete checkout.
+func (c serviceControl) revisionThread(w http.ResponseWriter, r *http.Request, id string) (string, bool) {
+	item, err := workspace.Open(r.Context(), c.state, id)
+	thread := ""
+	if err == nil {
+		thread = item.Thread
+		if authoritativeThread, remoteAuthority, authoritativeErr := c.service.AssignedRemoteWorkspaceRoutingThread(r.Context(), id); remoteAuthority {
+			if authoritativeErr != nil {
+				writeServiceError(w, http.StatusConflict, fmt.Errorf("resolve authoritative remote revision thread: %w", authoritativeErr))
+				return "", false
+			}
+			thread = authoritativeThread
+		}
+		if thread == "" {
+			writeServiceError(w, http.StatusConflict, errors.New("task does not have a service thread"))
+			return "", false
+		}
+		if !c.service.WorkspaceRegistered(id) {
+			writeServiceError(w, http.StatusConflict, errors.New("task workspace is not registered; run scan first"))
+			return "", false
+		}
+	} else {
+		if !errors.Is(err, os.ErrNotExist) {
+			writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+			return "", false
+		}
+		// Remote revision uses the same product safety rules as local revision,
+		// but assignment evidence comes from the shared worker directory rather
+		// than a local checkout record. Synchronize first so a just-started
+		// worker does not depend on the background loop's next tick. A conflict
+		// or missing heartbeat remains fail-closed at the exact registration
+		// check below even if another workspace produced a synchronization error.
+		_ = c.service.SyncRemoteWorkspaces(r.Context())
+		remote, ok, remoteErr := c.remoteWorkspace(r.Context(), id)
+		if remoteErr != nil {
+			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("discover remote task: %w", remoteErr))
+			return "", false
+		}
+		if !ok {
+			writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
+			return "", false
+		}
+		thread = t3.ServiceWorkspaceRoutingThread(remote.Metadata)
+		if thread == "" {
+			writeServiceError(w, http.StatusConflict, errors.New("remote task heartbeat does not carry a service thread"))
+			return "", false
+		}
+		if !c.service.RemoteWorkspaceRegistered(id) {
+			writeServiceError(w, http.StatusConflict, errors.New("remote task workspace is not safely registered for assignment"))
+			return "", false
+		}
+	}
+	return thread, true
+}
+
 func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("revise requires POST"))
@@ -1138,55 +1196,13 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	item, err := workspace.Open(r.Context(), c.state, id)
-	thread := ""
-	if err == nil {
-		thread = item.Thread
-		if authoritativeThread, remoteAuthority, authoritativeErr := c.service.AssignedRemoteWorkspaceRoutingThread(r.Context(), id); remoteAuthority {
-			if authoritativeErr != nil {
-				writeServiceError(w, http.StatusConflict, fmt.Errorf("resolve authoritative remote revision thread: %w", authoritativeErr))
-				return
-			}
-			thread = authoritativeThread
-		}
-		if thread == "" {
-			writeServiceError(w, http.StatusConflict, errors.New("task does not have a service thread"))
-			return
-		}
-		if !c.service.WorkspaceRegistered(id) {
-			writeServiceError(w, http.StatusConflict, errors.New("task workspace is not registered; run scan first"))
-			return
-		}
-	} else {
-		if !errors.Is(err, os.ErrNotExist) {
-			writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
-			return
-		}
-		// Remote revision uses the same product safety rules as local revision,
-		// but assignment evidence comes from the shared worker directory rather
-		// than a local checkout record. Synchronize first so a just-started
-		// worker does not depend on the background loop's next tick. A conflict
-		// or missing heartbeat remains fail-closed at the exact registration
-		// check below even if another workspace produced a synchronization error.
-		_ = c.service.SyncRemoteWorkspaces(r.Context())
-		remote, ok, remoteErr := c.remoteWorkspace(r.Context(), id)
-		if remoteErr != nil {
-			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("discover remote task: %w", remoteErr))
-			return
-		}
-		if !ok {
-			writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
-			return
-		}
-		thread = t3.ServiceWorkspaceRoutingThread(remote.Metadata)
-		if thread == "" {
-			writeServiceError(w, http.StatusConflict, errors.New("remote task heartbeat does not carry a service thread"))
-			return
-		}
-		if !c.service.RemoteWorkspaceRegistered(id) {
-			writeServiceError(w, http.StatusConflict, errors.New("remote task workspace is not safely registered for assignment"))
-			return
-		}
+	thread, ok := c.revisionThread(w, r, id)
+	if !ok {
+		return
+	}
+	if request.BriefRevision != nil && (request.Thread == "" || *request.BriefRevision < 0) {
+		writeServiceError(w, http.StatusBadRequest, errors.New("a brief condition requires thread_id and a non-negative brief_revision"))
+		return
 	}
 	if request.Thread != "" && request.Thread != thread {
 		writeServiceError(w, http.StatusConflict, errors.New("task thread changed before submission"))
@@ -1223,7 +1239,11 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, http.StatusBadRequest, err)
 		return
 	}
-	message, err := c.service.QueueOperatorMessageWithKey(r.Context(), id, thread, wrapped, prompt, delivery, request.Key)
+	message, err := c.service.QueueCheckedRevision(r.Context(), id, thread, wrapped, prompt, delivery, request.Key, request.BriefRevision)
+	if errors.Is(err, t3.ErrBriefChanged) {
+		writeServiceFieldError(w, http.StatusConflict, "brief_revision", "brief_changed", err.Error())
+		return
+	}
 	if err != nil {
 		if errors.Is(err, t3.ErrServiceWorkerAssignmentRevoked) || errors.Is(err, t3.ErrRevisionKeyConflict) {
 			writeServiceError(w, http.StatusConflict, err)

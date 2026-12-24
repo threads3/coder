@@ -33,7 +33,7 @@ import (
 // navigation. Every data endpoint behind the UI still requires the operator
 // token explicitly.
 //
-//go:embed console.html console.js console_table.js console_files.js console_sources.js console_bundle.js console_question.js console_branches.js console_receipts.js console_review.js console_terminal.js console_preview.js console_cloud.js console_studio.js console_markdown.js console_i18n.js console.css
+//go:embed console.html console.js console_table.js console_files.js console_sources.js console_bundle.js console_question.js console_branches.js console_brief.js console_receipts.js console_review.js console_terminal.js console_preview.js console_cloud.js console_studio.js console_markdown.js console_i18n.js console.css
 var consoleAssets embed.FS
 
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -166,8 +166,9 @@ type serviceArtifactsSummary struct {
 }
 
 type serviceTaskDetailResponse struct {
-	InputFiles  []string `json:"input_files,omitempty"`
-	LatestRunID string   `json:"latest_run_id,omitempty"`
+	Brief       *t3.TaskBrief `json:"brief,omitempty"`
+	InputFiles  []string      `json:"input_files,omitempty"`
+	LatestRunID string        `json:"latest_run_id,omitempty"`
 	serviceTaskSummary
 	// RemoteLimitation is explicit product evidence rather than a hidden empty
 	// artifact view: transcript/approval/revision control works through the
@@ -261,7 +262,7 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "console.html":
 		contentType = "text/html; charset=utf-8"
-	case "console.js", "console_table.js", "console_files.js", "console_sources.js", "console_bundle.js", "console_question.js", "console_branches.js", "console_receipts.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_studio.js", "console_markdown.js", "console_i18n.js":
+	case "console.js", "console_table.js", "console_files.js", "console_sources.js", "console_bundle.js", "console_question.js", "console_branches.js", "console_brief.js", "console_receipts.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_studio.js", "console_markdown.js", "console_i18n.js":
 		contentType = "text/javascript; charset=utf-8"
 	case "console.css":
 		contentType = "text/css; charset=utf-8"
@@ -737,7 +738,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 				writeServiceError(w, http.StatusNotFound, fmt.Errorf("open task: %w", err))
 				return
 			}
-			writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
+			c.writeTaskDetail(w, r, serviceTaskDetailResponse{
 				serviceTaskSummary: withServiceAssignment(summarizeServiceAssignmentTask(assignment), assignment, true),
 				RemoteLimitation:   "only the durable assignment lifecycle row remains visible on this control plane; local task metadata and remote checkout files are unavailable, so reinstatement requires a worker domain that still scans the same task identity",
 				Migration:          migration,
@@ -747,7 +748,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 		}
 		summary := withServiceAssignment(summarizeRemoteServiceTask(remote, c.service.RemoteWorkspaceRegistered(id), time.Now().UTC()), assignment, hasAssignment)
 		messages, unavailable := c.branchMessages(r.Context(), summary, operatorMessages)
-		writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
+		c.writeTaskDetail(w, r, serviceTaskDetailResponse{
 			serviceTaskSummary:          summary,
 			RemoteLimitation:            "remote workspace checkout files and checkpoint restore remain unavailable on this control plane; transcript, approvals, cancellation, revision and replicated review artifacts use the shared durable SQL state",
 			Artifacts:                   c.readRemoteServiceArtifactSummary(r.Context(), id),
@@ -777,7 +778,7 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 	artifacts := readServiceArtifactSummary(c.state, id)
 	artifacts.Patch.FileSizes = serviceWorkspaceFileSizes(item, artifacts.Patch.FileNames)
 	artifacts.Patch.FileValidations = serviceWorkspaceFileValidations(item, artifacts.Patch.FileNames)
-	writeServiceJSON(w, http.StatusOK, serviceTaskDetailResponse{
+	c.writeTaskDetail(w, r, serviceTaskDetailResponse{
 		serviceTaskSummary:          summary,
 		Artifacts:                   artifacts,
 		InputFiles:                  item.InputFiles,

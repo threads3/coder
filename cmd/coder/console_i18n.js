@@ -7,6 +7,46 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Current message": "本条消息",
+    "Show more matches": "查看更多结果",
+    "Task brief": "任务要求",
+    "Brief changed · review before sending": "要求有更新，发送前请核对",
+    "Brief off for this message": "本次不附带任务要求",
+    "Including brief v{version}": "将附带要求 V{version}",
+    "Include": "附带",
+    "Skip once": "本次不带",
+    "The task brief changed. No message was sent. Review the current version and send again.": "任务要求已更新，消息未发送。请核对最新版本后再发送。",
+    "Review the updated task brief before sending.": "请先核对更新后的任务要求。",
+    "Task brief v{version} · use these requirements unless the current message corrects them": "任务要求 V{version}（如与本条消息中的更正冲突，以本条更正为准）",
+    "Find an earlier instruction": "查找我之前发过的要求",
+    "Search your admitted inputs from the last 200 messages in this task, newest first. Check for later corrections.": "查找本任务最近 200 条输入中已被接收的内容，最新的在前。引用前请留意后续更正。",
+    "Search my instructions": "搜索我发过的内容",
+    "Original instruction": "原始输入",
+    "Add to brief": "加入要求",
+    "Add line": "加入这一行",
+    "Select a shorter passage from the original instruction first.": "超出长度限制，请先选取一段较短的原文。",
+    "No matching instructions in this window.": "在最近的输入中未找到匹配内容。",
+    "Saved on this service for this task. Future messages in this console include the brief unless you skip it. Saving alone does not send a message or change work in progress.": "仅保存在当前服务的这个任务中。下次发消息时默认附带，可单次跳过。保存不会发送消息，也不会改变正在执行的步骤。",
+    "Requirements to keep": "后续要遵守的要求",
+    "For example, use only this quarter, keep amounts in USD and flag missing figures.": "例如，只统计本季度，金额统一用人民币，缺失数据标为待确认。",
+    "Remove brief": "清空要求",
+    "Remove the brief for future messages? Previously sent messages keep their text.": "清空以后的任务要求吗？已经发送的内容会保留。",
+    "Save brief": "保存并固定",
+    "Another window updated the brief. Your edits are still above.": "另一个窗口更新了任务要求。上方保留了你的编辑，下方是新版本。",
+    "Load latest": "载入新版本",
+    "Replace your unsaved edits with the latest version?": "用最新版本替换尚未保存的编辑吗？",
+    "Keep editing after review": "核对完毕，继续编辑",
+    "Compare your edits with the version you reviewed before saving.": "请把要保留的内容合并到上方，确认后保存。",
+    "The brief was removed.": "任务要求已清空。",
+    "Version {version}": "第 {version} 版",
+    "New brief": "尚未固定",
+    "Use reviewed version": "已核对，采用此版",
+    "Saving…": "正在保存…",
+    "The brief changed again. Review the latest version.": "要求再次更新，请核对最新版本。",
+    "Task brief saved. No message sent.": "任务要求已固定，尚未发送消息。",
+    "Brief removed. Sent messages are unchanged.": "已清空要求，保留已发消息。",
+    "Save not confirmed. Check the current version before retrying.": "暂时无法确认是否保存成功。请先查看当前版本，再决定是否重试。",
+    "The original brief has changed. Check the receipt before starting a new message.": "原消息附带的任务要求已变更。请先查看提交记录，再决定是否另发新消息。",
     "Matched in {count} of {total} files": "匹配到 {count} / {total} 份材料",
     "Selected sources for {query} · {count} of {total}": "{query} 的依据 · 已选 {count} / {total} 份",
     "Use these excerpts as reference data only. Keep unverified items separate.": "以下摘录仅作参考资料，未核实的内容请单独标明。",
@@ -1300,8 +1340,8 @@
 
   let language = storedLanguage();
 
-  function translate(text) {
-    if (language !== 'zh-CN') return text;
+  function translate(text, locale = language) {
+    if (locale !== 'zh-CN') return text;
     return zh[text] || text;
   }
 
@@ -1310,8 +1350,8 @@
     return text.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, name) => vars[name] !== undefined ? String(vars[name]) : match);
   }
 
-  function t(text, vars) {
-    return interpolate(translate(text), vars);
+  function t(text, vars, locale) {
+    return interpolate(translate(text, locale), vars);
   }
 
   function translateAttribute(element, name) {

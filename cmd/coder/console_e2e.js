@@ -522,6 +522,101 @@ async function testUncertainAction(cdp) {
   log('unfinished tools, stale decisions and exact recovery verdicts validated');
 }
 
+async function testTaskBrief(cdp, requests) {
+  const latest = 'Correct the third day to 130. Keep solved counts unchanged.';
+  await cdp.evaluate(`(() => {
+    document.querySelector('#newConversationButton').click();
+    const editor = document.querySelector('#quickPrompt');
+    editor.value = 'PIN_TEST\\nSet third day to 110.\\n' + 'historical entry, for reference only\\n'.repeat(500) + ${JSON.stringify(latest)};
+    editor.dispatchEvent(new Event('input'));
+    document.querySelector('#quickSource').value = '';
+    document.querySelector('#quickIntakeForm').requestSubmit();
+  })()`);
+  const completed = async turns => waitFor(async () => {
+    await cdp.evaluate('refreshDetail(false)');
+    return cdp.evaluate(`state.selectedDetail?.operator_messages?.some(row => row.operator_prompt.includes('PIN_TEST')) &&
+      state.selectedDetail.branch_snapshots?.length === ${turns} && !state.queueingRevision &&
+      state.statuses.get(state.selected)?.status === 'ready'`);
+  }, 'brief input ' + turns, 35000);
+  await completed(1);
+  await cdp.evaluate(`document.querySelector('#briefOpen').click()`);
+  const original = await cdp.evaluate(`(() => {
+    const history = document.querySelector('.brief-history');
+    history.open = true;
+    const find = history.querySelector('.brief-find');
+    find.value = 'third day';
+    find.dispatchEvent(new Event('input'));
+    if (history.querySelectorAll('.brief-use').length !== 2) throw new Error('missing earlier match');
+    history.querySelector('.brief-use').click();
+    return document.querySelector('.brief-text').value;
+  })()`);
+  assert.equal(original, latest, 'search includes original text beyond the chat display limit');
+  await runAccessibilityScan(cdp, 'task brief');
+  await cdp.evaluate(`document.querySelector('.brief-save').click()`);
+  await waitFor(async () => cdp.evaluate(`state.selectedDetail?.brief?.revision === 1 && !document.querySelector('.brief-dialog[open]')`),
+    'persisted task brief');
+  const conflict = await cdp.evaluate(`(async () => {
+    const prompt = document.querySelector('#revisionPrompt');
+    prompt.value = 'keep my pending instruction';
+    prompt.dispatchEvent(new Event('input'));
+    document.querySelector('#briefSummary').click();
+    const field = document.querySelector('.brief-text');
+    field.value += ' Draft only.';
+    field.dispatchEvent(new Event('input'));
+    const d = state.selectedDetail;
+    await api('/coder/v1/tasks/' + encodeURIComponent(d.task_id) + '/brief', {
+      method: 'POST', body: { thread_id: d.thread_id, base_revision: 1, text: 'Use day three = 135.' },
+    });
+    await refreshDetail(false);
+    return prompt.value;
+  })()`);
+  assert.equal(conflict, 'keep my pending instruction');
+  await waitFor(async () => cdp.evaluate(`!document.querySelector('.brief-conflict').hidden`), 'newer task brief');
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 1, mobile: true });
+  await runAccessibilityScan(cdp, 'phone task brief conflict');
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    const field = document.querySelector('.brief-text');
+    const result = [field.value, document.querySelector('.brief-save').disabled];
+    document.querySelector('.brief-close').click();
+    document.querySelector('#revisionForm').requestSubmit();
+    return result.concat(state.queueingRevision, document.querySelector('#revisionSubmit').disabled);
+  })()`), [latest + ' Draft only.', true, false, true], 'do not send stale requirements via Enter');
+  await waitFor(async () => cdp.evaluate(`!document.querySelector('.brief-dialog')`), 'closed conflicting editor');
+  await cdp.evaluate(`(() => {
+    document.querySelector('#briefSummary').click();
+    document.querySelector('.brief-save').click();
+  })()`);
+  assert.equal(requests.length, 1, 'edits and reviews do not invoke the model');
+  const send = async (text, skip) => cdp.evaluate(`(() => {
+    const prompt = document.querySelector('#revisionPrompt');
+    prompt.value = ${JSON.stringify(text)};
+    prompt.dispatchEvent(new Event('input'));
+    if (${skip}) document.querySelector('#briefSkip').click();
+    document.querySelector('#revisionForm').requestSubmit();
+    if (${skip}) {
+      prompt.value = 'I started the next message before the reply';
+      prompt.dispatchEvent(new Event('input'));
+    }
+  })()`);
+  await send('Skip once.', true);
+  await completed(2);
+  assert.equal(await cdp.evaluate(`document.querySelector('#revisionPrompt').value`), 'I started the next message before the reply');
+  await send('Correct day three to 140.', false);
+  await completed(3);
+  assert.equal(requests.length, 3);
+  assert.doesNotMatch(requests[1], /Use day three|Task brief v/);
+  assert.match(requests[2], /Task brief v2[\s\S]*Use day three = 135\.[\s\S]*Current message\nCorrect day three to 140\./);
+  const retry = await cdp.evaluate(`(() => {
+    const prepare = locale => taskBrief.prepare(state.selectedDetail, 'user text', {briefLocale: locale, briefRevision: 2}).text;
+    return [prepare('zh-CN'), prepare('en')];
+  })()`);
+  assert.match(retry[0], /任务要求 V2[\s\S]*本条消息\nuser text$/);
+  assert.match(retry[1], /Task brief v2[\s\S]*Current message\nuser text$/);
+  assert.doesNotMatch(requests[2], /Draft only|third day to 130/);
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+  log('task brief history, competing edits, skip once and final wire text verified');
+}
+
 async function testSourceSearch(cdp) {
   await cdp.evaluate(`(async () => {
     document.querySelector('#newConversationButton').click();
@@ -643,6 +738,7 @@ async function startModelFixture() {
   // durable execution rather than only DOM-only fixtures.
   let requestCount = 0;
   const guidance = { calls: [], tools: [], respond: null };
+  const briefRequests = [];
   const server = http.createServer((request, response) => {
     if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
       response.writeHead(404);
@@ -657,15 +753,18 @@ async function startModelFixture() {
       let payload = {};
       try { payload = JSON.parse(raw || '{}'); } catch (_) {}
       const toolResultCount = (payload.messages || []).filter((message) => message && message.role === 'tool').length;
-      const userText = (payload.messages || [])
+      const userInputs = (payload.messages || [])
         .filter((message) => message && message.role === 'user')
         .map((message) => {
           if (typeof message.content === 'string') return message.content;
           if (Array.isArray(message.content)) return message.content.map((part) => part && typeof part.text === 'string' ? part.text : '').join('\n');
           return '';
-        })
-        .join('\n');
-      if (userText.includes('SOURCE_REVIEW')) {
+        });
+      const userText = userInputs.join('\n');
+      if (userText.includes('PIN_TEST')) {
+        briefRequests.push(userInputs.at(-1));
+        writeChatCompletion(response, { role: 'assistant', content: 'Brief fixture reply.' }, 'stop');
+      } else if (userText.includes('SOURCE_REVIEW')) {
         writeChatCompletion(response, { role: 'assistant', content: 'Review the three sources.' }, 'stop');
       } else if (userText.includes('GUIDANCE_REPORT')) {
         guidance.calls.push([userText.split('GUIDANCE_LIVE').length - 1, userText.split('GUIDANCE_LATE').length - 1]);
@@ -723,7 +822,7 @@ async function startModelFixture() {
     server.listen(0, '127.0.0.1', resolve);
   });
   const address = server.address();
-  return { server, guidance, baseURL: 'http://127.0.0.1:' + address.port + '/v1' };
+  return { server, guidance, briefRequests, baseURL: 'http://127.0.0.1:' + address.port + '/v1' };
 }
 
 function stopChild(child) {
@@ -4178,6 +4277,7 @@ async function main() {
 
     await testLiveSteering(cdp, modelFixture.guidance);
     await testSourceSearch(cdp);
+    await testTaskBrief(cdp, modelFixture.briefRequests);
 
     // Browser compatibility is enforced as a fail-closed product boundary, not
     // as a best-effort user-agent sniff. Remove one required capability before
