@@ -675,3 +675,46 @@ func TestInitializeEmptyRepository(t *testing.T) {
 		t.Fatal("initializing over an existing repository unexpectedly succeeded")
 	}
 }
+
+func TestOpenChecksBothCheckoutPaths(t *testing.T) {
+	repo, _ := createPatchSourceRepo(t)
+	state := t.TempDir()
+	w, err := Prepare(t.Context(), repo, state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Open(t.Context(), state, w.ID)
+	if err != nil || got.GitCommonDir != w.GitCommonDir || got.Path != w.Path {
+		t.Fatalf("open linked task: %+v, %v", got, err)
+	}
+	// The same absolute worktree path now belongs to a different repository.
+	if err := os.Rename(w.Path, w.Path+".previous"); err != nil {
+		t.Fatal(err)
+	}
+	runPatchGitTest(t, "", "init", "-q", w.Path)
+	if _, err := Open(t.Context(), state, w.ID); err == nil || !strings.Contains(err.Error(), "metadata") {
+		t.Fatalf("accepted replacement repository or wrong error: %v", err)
+	}
+}
+
+func TestOpenInPlaceWithLineBreakInPath(t *testing.T) {
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(parent, "two\nlines with spaces")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Skipf("cannot create a directory containing a newline: %v", err)
+	}
+	runPatchGitTest(t, path, "init", "-q")
+	runPatchGitTest(t, path, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial", "--allow-empty")
+	state := t.TempDir()
+	w, err := Prepare(t.Context(), path, state, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Open(t.Context(), state, w.ID)
+	if err != nil || got.GitCommonDir != filepath.Join(path, ".git") || got.Path != path {
+		t.Fatalf("open in place: %+v, %v", got, err)
+	}
+}
