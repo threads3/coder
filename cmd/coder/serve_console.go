@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"embed"
 	"encoding/csv"
@@ -32,7 +33,7 @@ import (
 // navigation. Every data endpoint behind the UI still requires the operator
 // token explicitly.
 //
-//go:embed console.html console.js console_files.js console_studio.js console_markdown.js console_i18n.js console.css
+//go:embed console.html console.js console_files.js console_preview.js console_studio.js console_markdown.js console_i18n.js console.css
 var consoleAssets embed.FS
 
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -255,7 +256,7 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "console.html":
 		contentType = "text/html; charset=utf-8"
-	case "console.js", "console_files.js", "console_studio.js", "console_markdown.js", "console_i18n.js":
+	case "console.js", "console_files.js", "console_preview.js", "console_studio.js", "console_markdown.js", "console_i18n.js":
 		contentType = "text/javascript; charset=utf-8"
 	case "console.css":
 		contentType = "text/css; charset=utf-8"
@@ -275,7 +276,18 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	// that happens to occupy the loopback port from looking like a coder
 	// console endpoint by accident.
 	w.Header().Set("X-Coder-Service", "coder")
-	w.Header().Set("Content-Security-Policy", consoleCSP)
+	policy := consoleCSP
+	if name == "console.html" {
+		// Sandboxed srcdoc frames inherit the document policy. Authorize
+		// the isolated preview's stylesheet without enabling inline style
+		// attributes or scripts on the console itself.
+		var secret [16]byte
+		rand.Read(secret[:])
+		nonce := hex.EncodeToString(secret[:])
+		policy = strings.Replace(policy, "style-src 'self'", "style-src 'self' 'nonce-"+nonce+"'", 1)
+		raw = bytes.Replace(raw, []byte("PREVIEW_STYLE_NONCE"), []byte(nonce), 1)
+	}
+	w.Header().Set("Content-Security-Policy", policy)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "no-store")

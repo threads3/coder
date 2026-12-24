@@ -7,6 +7,18 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Expand preview": "放大预览",
+    "Expanded preview of {file}": "放大查看 {file}",
+    "This document is too complex for a static preview. View its source instead.": "文档结构较复杂，请切换至源码查看。",
+    "The image could not be decoded. Download to inspect the original file.": "图片无法解析，请下载后检查原文件。",
+    "{width} × {height} pixels": "{width} × {height} 像素",
+    "Static view": "静态预览",
+    "Source": "源码",
+    "Phone width": "手机宽度",
+    "Static preview. Scripts, links, forms and external resources are disabled.": "仅展示静态内容，脚本、链接、表单和外部资源已停用。",
+    "Static preview of {file}": "{file} 的静态预览",
+    "{count} resources omitted.": "已略过 {count} 个资源。",
+    "Image exceeds 4 MiB. Download to open it.": "图片超过 4 MiB，请下载后查看。",
     "{rows} records": "{rows} 条记录",
     "Workspace files ({count})": "工作区文件（{count}）",
     "invalid JSON": "无法解析 JSON",

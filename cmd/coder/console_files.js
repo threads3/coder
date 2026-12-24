@@ -3,7 +3,7 @@
 // Both Studio and Results inspect a single, bounded response. The displayed
 // content, its structural check, comparisons and download all use those bytes.
 const filePreview = (() => {
-  const limit = 512 * 1024;
+  const textBytes = 512 * 1024;
   const textLimit = 20000;
 
   function versions(detail) {
@@ -78,6 +78,7 @@ const filePreview = (() => {
     const raw = response.headers.get('X-Coder-File-Check');
     const check = raw ? JSON.parse(raw) : null;
     const size = Number(response.headers.get('Content-Length'));
+    const limit = staticPreview.raster.test(path) ? 4 * 1024 * 1024 : textBytes;
     if (size > limit) {
       await response.body?.cancel();
       return { size, check };
@@ -85,7 +86,7 @@ const filePreview = (() => {
     const bytes = new Uint8Array(await response.arrayBuffer());
     if (bytes.length > limit) return { size: bytes.length, check };
     let text = null;
-    if (!bytes.includes(0)) {
+    if (bytes.length <= textBytes && !bytes.includes(0)) {
       try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
       catch (_) { /* Keep the download intact for other encodings. */ }
     }
@@ -135,12 +136,16 @@ const filePreview = (() => {
     return wrap;
   }
 
-  function render(container, path, data) {
+  function render(container, path, data, detail, turn, signal) {
     container.replaceChildren(facts(data));
     if (!data.blob) {
-      container.append(el('p', 'muted small', t('File is larger than 512 KB; use download instead of preview.')));
+      container.append(el('p', 'muted small', staticPreview.raster.test(path)
+        ? t('Image exceeds 4 MiB. Download to open it.')
+        : t('File is larger than 512 KB; use download instead of preview.')));
       return;
     }
+    const context = { task: detail.task_id, names: detail.artifacts?.patch?.file_names || [], turn, signal };
+    if (staticPreview.showImage(container, path, data) || staticPreview.showDocument(container, path, data, context)) return;
     if (data.text == null) {
       container.append(el('p', 'muted small', t('Binary or non-UTF-8 file. Download to open it in another app.')));
       return;
