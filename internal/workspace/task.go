@@ -273,6 +273,12 @@ func validSessionStoreEndpoint(backend, marker string) bool {
 	return len(parts) != 0 && parts[0] == backend
 }
 
+// ReadMetadata verifies the stored task record without invoking Git or
+// opening its checkout. Use Open for any operation on workspace files.
+func ReadMetadata(state, id string) (Workspace, error) {
+	return record(state, id)
+}
+
 func Open(ctx context.Context, state, id string) (Workspace, error) {
 	w, err := record(state, id)
 	if err != nil {

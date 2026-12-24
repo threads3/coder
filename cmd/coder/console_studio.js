@@ -11,7 +11,7 @@ function createStudio() {
   let task = '';
   let preference = null;
   let tab = '';
-  let version = '';
+  let version = '', source = '';
   let file = '';
   let turn = '';
   let cached = null;
@@ -77,9 +77,26 @@ function createStudio() {
     $('studioPath').title = $('studioPath').textContent;
     const next = JSON.stringify([artifactVersion(detail, 'patch.diff'), patch?.empty, patch?.files,
       detail.thread_id, detail.remote, detail.checkpoint_id, detail.input_files, patch?.file_names, patch?.file_sizes]);
-    if (next !== version) {
+    const identity = JSON.stringify([task, detail.thread_id, detail.workspace, detail.remote]);
+    if (next !== version || identity !== source) {
+      const reviewing = identity === source && !force && open && !opening &&
+        body.querySelector('.compare-file[aria-pressed=true], .bundle-dialog[open], .visual-dialog[open]');
       version = next;
+      source = identity;
       cached = null;
+      if (reviewing) {
+        // An arriving task event must not tear down a comparison or a
+        // selection. Preserve the displayed read until the operator leaves
+        // this view or explicitly requests a new one.
+        if (!body.querySelector('.studio-update')) {
+          const notice = el('div', 'studio-line studio-update');
+          notice.setAttribute('role', 'status');
+          notice.append(el('span', '', t('Task files updated. You are still viewing the earlier copy.')),
+            action(t('Refresh'), () => paint(state.selectedDetail)));
+          body.prepend(notice);
+        }
+        return;
+      }
       if (tab !== 'terminal') force = true;
     }
     if (!open) {
@@ -234,6 +251,7 @@ function createStudio() {
       else {
         baseline?.abort();
         comparison.replaceChildren();
+        if (body.querySelector('.studio-update')) paint(state.selectedDetail);
       }
     });
     compare.classList.add('compare-file');
