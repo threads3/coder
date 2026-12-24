@@ -470,7 +470,6 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 	}
 	coding := code.Config{
 		Name: name, Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
-		ApprovalChecks:   writeApprovalChecks(cfg.Policy),
 		StableScratchKey: cfg.StableScratchKey,
 		SessionStore:     cfg.SessionStore,
 		Rules:            rules,
@@ -480,6 +479,11 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode) (*code.Ag
 		SystemPrompt:     taskWorkflowPrompt(cfg.EmptyWorkspace),
 		Middleware:       middleware,
 		DeepOptions:      deepOptions,
+	}
+	// A shared thread can move between a CLI process and a service worker.
+	// Both must reconstruct exactly the same durable approval prompt.
+	if cfg.SessionStore != nil {
+		coding.ApprovalChecks = writeApprovalChecks(cfg.Policy)
 	}
 	env, err := code.Prepare(coding)
 	if err != nil {

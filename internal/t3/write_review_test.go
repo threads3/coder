@@ -116,3 +116,17 @@ func TestConditionalApprovalAnswers(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIProjectionPreservesConditionalServicePrompt(t *testing.T) {
+	nested := deep.ApprovalRequest{
+		Tool:    "write_file",
+		Allowed: []deep.DecisionType{deep.Approve, deep.Edit, deep.Reject, deep.Respond, deep.ApproveIf, deep.EditIf},
+	}
+	event := approvalEvent("parent", deep.ApprovalRequest{
+		Tool: "task", Nested: map[string]deep.ApprovalRequest{"write": nested},
+	})
+	got := event.Nested["write"].Allowed
+	if len(got) != 4 || got[3] != deep.Respond || nested.Allowed[4] != deep.ApproveIf || nested.Allowed[5] != deep.EditIf {
+		t.Fatalf("unexpected CLI or service prompt: %+v %+v", got, nested.Allowed)
+	}
+}

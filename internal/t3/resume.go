@@ -21,7 +21,13 @@ type ApprovalOption struct {
 }
 
 func approvalOption(req deep.ApprovalRequest) ApprovalOption {
-	opt := ApprovalOption{ToolCallID: req.CallID, Tool: req.Tool, Allowed: req.Allowed}
+	// JSONL v1 exposes the command-line choices. Conditional decisions need
+	// an authenticated workspace preview from the service. Leave them on
+	// the durable request so the same thread can be resumed in the console.
+	allowed := slices.DeleteFunc(slices.Clone(req.Allowed), func(d deep.DecisionType) bool {
+		return d == deep.ApproveIf || d == deep.EditIf
+	})
+	opt := ApprovalOption{ToolCallID: req.CallID, Tool: req.Tool, Allowed: allowed}
 	if len(req.Nested) > 0 {
 		opt.Nested = make(map[string]ApprovalOption, len(req.Nested))
 		for key, nested := range req.Nested {
