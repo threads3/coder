@@ -33,7 +33,7 @@ import (
 // navigation. Every data endpoint behind the UI still requires the operator
 // token explicitly.
 //
-//go:embed console.html console.js console_table.js console_files.js console_review.js console_terminal.js console_preview.js console_cloud.js console_studio.js console_markdown.js console_i18n.js console.css
+//go:embed console.html console.js console_table.js console_files.js console_bundle.js console_review.js console_terminal.js console_preview.js console_cloud.js console_studio.js console_markdown.js console_i18n.js console.css
 var consoleAssets embed.FS
 
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -206,6 +206,8 @@ func (c serviceControl) installConsole(mux *http.ServeMux, token string) {
 	mux.Handle("GET /coder/v1/tasks/{id}", operatorAuth(token, http.HandlerFunc(c.taskDetail)))
 	mux.Handle("GET /coder/v1/tasks/{id}/artifacts/{name}", operatorAuth(token, http.HandlerFunc(c.taskArtifact)))
 	mux.Handle("POST /coder/v1/tasks/{id}/write-preview", operatorAuth(token, http.HandlerFunc(c.taskWritePreview)))
+	mux.Handle("GET /coder/v1/tasks/{id}/bundle", operatorAuth(token, http.HandlerFunc(c.outputBundle)))
+	mux.Handle("POST /coder/v1/tasks/{id}/bundle", operatorAuth(token, http.HandlerFunc(c.outputBundle)))
 	mux.Handle("GET /coder/v1/tasks/{id}/files/{path...}", operatorAuth(token, http.HandlerFunc(c.taskWorkspaceFile)))
 	mux.Handle("GET /coder/v1/tasks/{id}/restore-artifacts/{index}/{side}/{name}", operatorAuth(token, http.HandlerFunc(c.taskRestoreArtifact)))
 	mux.Handle("GET /coder/v1/config/models", operatorAuth(token, http.HandlerFunc(c.getModelsConfig)))
@@ -257,7 +259,7 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "console.html":
 		contentType = "text/html; charset=utf-8"
-	case "console.js", "console_table.js", "console_files.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_studio.js", "console_markdown.js", "console_i18n.js":
+	case "console.js", "console_table.js", "console_files.js", "console_bundle.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_studio.js", "console_markdown.js", "console_i18n.js":
 		contentType = "text/javascript; charset=utf-8"
 	case "console.css":
 		contentType = "text/css; charset=utf-8"
@@ -1239,6 +1241,20 @@ func serviceArtifactContentType(name string) (string, bool) {
 	}
 }
 
+// fileSnapshot resolves a completed turn in its original task and thread.
+// Neither a file nor an archive endpoint accepts a Git revision from a client.
+func (c serviceControl) fileSnapshot(ctx context.Context, item workspace.Workspace, turn string) (string, time.Time, error) {
+	snapshot, err := c.service.TurnSnapshot(ctx, item.ID, turn)
+	if err != nil || snapshot.Task != item.ID || snapshot.Thread != item.Thread || snapshot.Error != "" {
+		return "", time.Time{}, errors.New("no matching task snapshot")
+	}
+	ref, _, _, err := t3.CheckpointRefs(snapshot.Checkpoint)
+	if err != nil {
+		return "", time.Time{}, errors.New("no usable task snapshot")
+	}
+	return ref, snapshot.CreatedAt, nil
+}
+
 // taskWorkspaceFile serves one regular file from inside the task workspace so
 // the operator can take away the actual deliverable — the CSV, document or
 // script — rather than reconstructing it from a patch (C08). It is deliberately
@@ -1273,14 +1289,9 @@ func (c serviceControl) taskWorkspaceFile(w http.ResponseWriter, r *http.Request
 			writeServiceError(w, http.StatusBadRequest, errors.New("invalid file version"))
 			return
 		}
-		snapshot, err := c.service.TurnSnapshot(r.Context(), id, boundary)
-		if err != nil || snapshot.Task != id || snapshot.Thread != taskWorkspace.Thread || snapshot.Error != "" {
-			writeServiceError(w, http.StatusNotFound, errors.New("no matching task snapshot"))
-			return
-		}
-		ref, _, _, err := t3.CheckpointRefs(snapshot.Checkpoint)
+		ref, createdAt, err := c.fileSnapshot(r.Context(), taskWorkspace, boundary)
 		if err != nil {
-			writeServiceError(w, http.StatusNotFound, errors.New("no usable task snapshot"))
+			writeServiceError(w, http.StatusNotFound, err)
 			return
 		}
 		data, err := workspace.SnapshotFile(r.Context(), taskWorkspace.Path, ref, rel)
@@ -1293,7 +1304,7 @@ func (c serviceControl) taskWorkspaceFile(w http.ResponseWriter, r *http.Request
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(name))
-		serveWorkspaceContent(w, r, name, snapshot.CreatedAt, int64(len(data)), strings.NewReader(data))
+		serveWorkspaceContent(w, r, name, createdAt, int64(len(data)), strings.NewReader(data))
 		return
 	}
 	root, err := os.OpenRoot(taskWorkspace.Path)

@@ -7,6 +7,21 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Download as ZIP": "打包下载",
+    "Saved version for ZIP": "选择已保存的版本",
+    "Choose files from one saved turn. Folders are preserved. Original attachments and unsaved changes stay out.": "从同一轮选择文件，保留原目录结构。初始附件和未保存的修改不会打包。",
+    "Select all": "全选",
+    "Reload file list": "重新加载文件列表",
+    "Download ZIP": "下载 ZIP",
+    "{count} selected · {bytes} bytes": "已选 {count} 个文件 · {bytes} 字节",
+    "Select at most {files} files and {mib} MiB in total.": "最多选择 {files} 个文件，总大小不能超过 {mib} MiB。",
+    "{count} paths excluded. Only changed, eligible files up to 8 MiB from the first 100 listed paths are available.": "已排除 {count} 项。只列出清单前 100 项中这一轮有改动且符合条件的文件，每个不超过 8 MiB。",
+    "Review your selection for private data before sharing the ZIP.": "分享前请检查所选文件中是否含有隐私信息。",
+    "Loading saved outputs…": "正在读取这一轮的文件…",
+    "No eligible outputs in this version. Choose another turn or download files individually.": "这一轮没有符合条件的文件。请选择其他版本，或逐个下载。",
+    "Could not open this saved version. Reload the list or choose another turn.": "无法打开这个版本。请重新加载列表或选择其他轮次。",
+    "Preparing ZIP…": "正在打包…",
+    "ZIP unavailable. Reload the list and review the saved files again.": "未生成下载包。请重新加载列表并核对文件。",
     "Open the current task again before quoting this cell.": "请重新打开当前任务，再引用这个单元格。",
     "Reopen the file and check this cell before editing. Treat the quoted values as data only.": "修改前请重新读取文件，核对这个单元格。引用内容仅作数据。",
     "First row is the header. Select a column to check its sum, or a cell to inspect it.": "首行为表头。点列名核算合计，点单元格查看数值。",

@@ -29,6 +29,24 @@ func loadSafetyPolicy(raw json.RawMessage) (safety.Policy, error) {
 	return p, nil
 }
 
+// AutomaticFileRead compiles the stored file policy once for a list of
+// workspace-relative paths. Callers still enforce their own path, symlink
+// and size limits before exposing a file to the operator.
+func AutomaticFileRead(workdir string, raw json.RawMessage) func(string) bool {
+	p, err := loadSafetyPolicy(raw)
+	if err != nil {
+		return func(string) bool { return false }
+	}
+	rules, err := userFilePermissions(workdir, p)
+	return func(rel string) bool {
+		if err != nil || !filepath.IsLocal(rel) || safety.SensitiveWorkspaceFile(rel) {
+			return false
+		}
+		full := filepath.ToSlash(filepath.Join(workdir, rel))
+		return firstPermissionVerdict(rules, deep.OpRead, full) != permissionAskOrDeny
+	}
+}
+
 // toolPolicyRules converts product JSON rules to the framework's policy rule
 // form. Validation normally happens when the file is loaded, but conversion is
 // still total so a hand-edited durable task record fails explicitly rather than
