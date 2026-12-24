@@ -3382,7 +3382,9 @@ async function main() {
       const archive = fs.readFileSync(zipPath);
       assert.equal(archive.readUInt32LE(), 0x04034b50);
       assert.ok(archive.includes('report.csv') && archive.includes('studio.css'));
-      assert.ok(await cdp.evaluate(`document.activeElement.classList.contains('bundle-open')`), 'restores focus after download');
+      // File persistence and the native dialog close event run independently.
+      await waitFor(async () => cdp.evaluate(`!document.querySelector('.bundle-dialog')`), 'ZIP dialog closed and removed');
+      assert.ok(await cdp.evaluate(`document.activeElement === document.querySelector('#studioBody .bundle-open')`), 'restores focus after download');
     } finally {
       fs.writeFileSync(report, original);
       await cdp.send('Browser.setDownloadBehavior', { behavior: 'default' });

@@ -147,8 +147,11 @@ function appendBundlePicker(host, detail) {
     dialog.addEventListener('close', () => {
       operation?.abort();
       dialog.remove();
-      if (trigger.isConnected) trigger.focus();
+      if (trigger.isConnected && document.activeElement === document.body) trigger.focus();
     });
+    // A mouse or programmatic activation may not focus a button. Give
+    // showModal an explicit return target before the browser takes focus.
+    trigger.focus({ preventScroll: true });
     host.append(dialog);
     dialog.showModal();
     version.focus();
