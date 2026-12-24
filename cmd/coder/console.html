@@ -9,6 +9,7 @@
   <script src="./console_i18n.js" defer></script>
   <script src="./console_preview.js" defer></script>
   <script src="./console_files.js" defer></script>
+  <script src="./console_cloud.js" defer></script>
   <script src="./console_studio.js" defer></script>
   <script src="./console.js" defer></script>
 </head>
@@ -68,17 +69,40 @@
       <p>Open a separate Coder console over SSH. Existing tasks stay on their original service.</p>
       <div id="cloudStatus" role="status"></div>
       <form id="cloudForm" autocomplete="off">
+        <div class="cloud-saved" id="cloudSaved" hidden>
+          <select id="cloudProfiles" aria-label="Saved hosts"></select>
+          <button type="button" id="cloudForget" class="ghost">Forget host</button>
+        </div>
         <div class="cloud-fields">
           <label>Host name or IP<input name="host" required maxlength="253" autocapitalize="off" spellcheck="false" placeholder="dev.example.com"></label>
           <label>SSH port<input name="port" type="number" required min="1" max="65535" value="22"></label>
           <label>SSH user<input name="user" required maxlength="64" autocapitalize="off" spellcheck="false" placeholder="coder"></label>
           <label>Coder port<input name="service" type="number" required min="1" max="65535" value="7788"></label>
         </div>
-        <p id="cloudHelp">Start coder serve on the host first. Use a verified SSH host key and your local SSH identity. Never paste a private key here.</p>
-        <button id="cloudSubmit" type="submit">Connect with SSH</button>
+        <div id="cloudIdentity" hidden>
+          <div class="cloud-identity-line">
+            <span id="cloudKeyName" dir="auto">Default key or SSH agent</span>
+            <button type="button" id="cloudKey" class="secondary">Choose key file</button>
+            <button type="button" id="cloudClearKey" class="ghost" hidden>Use default</button>
+          </div>
+          <p>OpenSSH uses the selected file locally. Never paste a private key.</p>
+        </div>
+        <details id="cloudHelp">
+          <summary>First connection</summary>
+          <ol>
+            <li>Confirm the host fingerprint with your provider before trusting the SSH host key.</li>
+            <li>On the host, start Coder on the loopback address.<code id="cloudStart"></code></li>
+            <li>Sign in with the cloud service token in the separate console. Do not use your local token.</li>
+          </ol>
+        </details>
+        <div id="cloudButtons">
+          <button id="cloudSave" class="secondary" type="button">Save address</button>
+          <button id="cloudSubmit" type="submit">Connect with SSH</button>
+        </div>
       </form>
       <div id="cloudGuide" hidden>
         <p>Run this in a local terminal and leave it open. After SSH connects, open the forwarded console and sign in with the remote operator token.</p>
+        <label>Local port<input id="cloudLocalPort" type="number" min="1024" max="65535" required></label>
         <pre id="cloudCommand"></pre>
         <div class="row"><button type="button" class="secondary" id="cloudCopy">Copy command</button><a id="cloudForwarded" target="_blank" rel="noopener noreferrer">Open forwarded console</a></div>
       </div>

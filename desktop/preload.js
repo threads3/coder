@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('coderDesktop', Object.freeze({
   enabled: true,
   platform: process.platform,
   cloud: ['darwin', 'linux'].includes(process.platform) ? Object.freeze({
+    chooseKey: language => ipcRenderer.invoke('cloud:action', 'choose-key', language),
+    clearKey: () => ipcRenderer.invoke('cloud:action', 'clear-key'),
     connect: target => ipcRenderer.invoke('cloud:action', 'connect', target),
     disconnect: () => ipcRenderer.invoke('cloud:action', 'disconnect'),
     focus: () => ipcRenderer.invoke('cloud:action', 'focus'),

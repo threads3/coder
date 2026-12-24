@@ -33,6 +33,15 @@ The Models page identifies the default for new tasks and whether it came from th
 - After a stop or failure, inspect any files already created. **Prepare a follow-up** fills an empty composer and leaves existing text alone. Review the draft before sending. To change a pending write, edit the path or content under **More options** and choose **Edit and run**.
 - Add 20 incoming and 10 resolved tickets for Thursday. Check for 300 received, 230 resolved and 76.7% overall. Under Results, choose the second turn for `weekly.csv` to see the earlier 78.6% without restoring the workspace. Local isolated tasks support historical downloads of regular files up to 8 MiB when a snapshot exists and contains that file.
 
+## Connect a cloud host
+
+1. On a trusted host, start a separate service with `coder serve --addr 127.0.0.1:7788`. Check the host fingerprint with the provider before trusting it on your computer. The account must allow forwarding.
+2. Choose **Cloud hosts** and enter a hostname or IP address, SSH username, SSH port and Coder port. **Save address** optionally remembers those four fields on this device. Choose **Forget host** to remove the entry.
+3. On macOS or Linux desktop, pick an identity file or use your default identity or SSH agent. Review the destination in the native confirmation. The browser version gives you a command to run in your own terminal. If the local port is busy, change it and run the updated command before opening the forwarded console.
+4. Sign in separately with the host's service token. A forwarded console asks again on reload. After a disconnect, reconnect and inspect the original task before resending anything. Closing the tunnel leaves the remote service running.
+
+The desktop connector uses [OpenSSH host key verification](https://man.openbsd.org/ssh_config.5#StrictHostKeyChecking) and bypasses SSH config aliases. If a host key changes, verify the new fingerprint with the administrator before reconnecting.
+
 ## Work with an existing project
 
 Use **Project** and enter the absolute path to a local Git repository with a commit. The default task starts in a separate Git worktree. Uncommitted changes from your original checkout are excluded. You can also run the CLI from a checked-out project after configuring your provider.

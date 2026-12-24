@@ -20,13 +20,29 @@ function targetOf(input) {
   return { host, user, port, service };
 }
 
-function sshArgs(target, socketPath) {
+function sshArgs(target, socketPath, identity = '') {
   const { host, user, port, service } = targetOf(target);
   return ['-F', '/dev/null', '-N', '-T', '-a', '-x',
     '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no',
+    ...(identity ? ['-o', 'IdentitiesOnly=yes', '-i', identity] : []),
     '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=10',
     '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2',
     '-L', socketPath + ':127.0.0.1:' + service, '-p', String(port), '-l', user, host];
+}
+
+// Never expose raw SSH diagnostics (which may contain local paths, server
+// banners or account details) to a renderer. Use stable, actionable states.
+function sshFailure(output) {
+  if (/REMOTE HOST IDENTIFICATION HAS CHANGED|host key for .* has changed/i.test(output)) return 'key-changed';
+  if (/Host key verification failed|No .* host key is known/i.test(output)) return 'unverified-host';
+  if (/bad permissions|unprotected private key|load key .*:|identity file .* not accessible/i.test(output)) return 'identity-file';
+  if (/permission denied|authentication failed|too many authentication failures/i.test(output)) return 'auth-denied';
+  if (/administratively prohibited|forwarding disabled|cannot listen to port/i.test(output)) return 'forward-denied';
+  if (/open failed: connect failed|connect failed: connection refused/i.test(output)) return 'no-service';
+  if (/could not resolve hostname|name or service not known/i.test(output)) return 'dns';
+  if (/connection refused/i.test(output)) return 'ssh-refused';
+  if (/timed out|no route to host|network is unreachable/i.test(output)) return 'timeout';
+  return 'ssh-exit';
 }
 
 function probe(socketPath) {
@@ -43,7 +59,7 @@ function probe(socketPath) {
 
 // OpenSSH binds a socket in a private directory. Keep ownership of the
 // ephemeral TCP listener throughout, including the initial readiness check.
-function tunnel(target, onExit, start = spawn) {
+function tunnel(target, onExit, start = spawn, identity = '') {
   const dir = fs.mkdtempSync('/tmp/coder-cloud-');
   const socketPath = path.join(dir, 'service');
   let child;
@@ -77,9 +93,19 @@ function tunnel(target, onExit, start = spawn) {
   }
   const ready = (async () => {
     try {
-      child = start('/usr/bin/ssh', sshArgs(target, socketPath), { stdio: 'ignore', shell: false });
+      let output = '';
+      child = start('/usr/bin/ssh', sshArgs(target, socketPath, identity), {
+        stdio: ['ignore', 'ignore', 'pipe'], shell: false, env: { ...process.env, LC_ALL: 'C' },
+      });
+      child.stderr?.on('data', chunk => {
+        output = (output + chunk.toString()).slice(-4096);
+        const failure = sshFailure(output);
+        // OpenSSH can keep the control connection alive when the service
+        // is unreachable. A denied open must not appear to be connected.
+        if (failure === 'forward-denied' || failure === 'no-service') fail(failure);
+      });
       child.once('error', () => fail('ssh-missing'));
-      child.once('exit', () => fail('ssh-exit'));
+      child.once('exit', () => fail(sshFailure(output)));
       const deadline = Date.now() + 18000;
       while (!closed && Date.now() < deadline) {
         const result = await probe(socketPath);
@@ -110,6 +136,7 @@ function tunnel(target, onExit, start = spawn) {
 function installCloud({ ipcMain, BrowserWindow, dialog }, owner, origin) {
   let active;
   let confirming = false;
+  let identity = '';
   function send(status) {
     if (!owner.isDestroyed()) owner.webContents.send('cloud:change', status);
   }
@@ -129,6 +156,26 @@ function installCloud({ ipcMain, BrowserWindow, dialog }, owner, origin) {
   ipcMain.handle('cloud:action', async (event, action, input) => {
     if (!trusted(event)) throw new Error('untrusted');
     if (action === 'status') return active?.status || { phase: 'closed' };
+    if (action === 'choose-key' && !confirming && !active) {
+      confirming = true;
+      try {
+        const selection = await dialog.showOpenDialog(owner, {
+          title: input === 'zh-CN' ? '选择本机 SSH 身份文件' : 'Choose a local SSH identity file',
+          properties: ['openFile', 'showHiddenFiles'],
+        });
+        if (selection.canceled || !trusted(event)) return;
+        const file = selection.filePaths[0];
+        // OpenSSH expands % tokens and environment placeholders in paths.
+        // Refuse ambiguous selections. Only OpenSSH reads the actual key.
+        if (!file || !path.isAbsolute(file) || /[%$\x00-\x1f\x7f]/.test(file) || !fs.statSync(file).isFile()) {
+          return { error: 'identity-file' };
+        }
+        identity = file;
+        return { name: path.basename(identity) };
+      } catch (_) { return { error: 'identity-file' }; }
+      finally { confirming = false; }
+    }
+    if (action === 'clear-key' && !confirming) { identity = ''; return; }
     if (action === 'disconnect') { stop(); return; }
     if (action === 'focus') {
       if (active?.window?.isMinimized()) active.window.restore();
@@ -140,6 +187,9 @@ function installCloud({ ipcMain, BrowserWindow, dialog }, owner, origin) {
     try { target = targetOf(input); } catch (_) { return send({ phase: 'invalid' }); }
     const { user, host, port, service } = target;
     const zh = input.language === 'zh-CN';
+    // The renderer can request the native selection, never supply its path.
+    const key = input.useSelectedKey === true ? identity : '';
+    if (input.useSelectedKey && !key) return send({ phase: 'identity-file' });
     confirming = true;
     let consent;
     try {
@@ -148,6 +198,7 @@ function installCloud({ ipcMain, BrowserWindow, dialog }, owner, origin) {
         buttons: zh ? ['取消', '连接'] : ['Cancel', 'Connect'],
         message: (zh ? '使用本机 SSH 身份连接 ' : 'Use your SSH identity to connect to ') + user + '@' + host + '?',
         detail: 'SSH ' + port + ' → 127.0.0.1:' + service + '\n' +
+          (key ? (zh ? '身份文件 ' : 'Identity file ') + key + '\n' : '') +
           (zh ? '在独立窗口中登录云端 Coder。本机任务和令牌不会迁移。' :
             'Sign in separately. Local tasks and credentials stay here.'),
       });
@@ -157,7 +208,7 @@ function installCloud({ ipcMain, BrowserWindow, dialog }, owner, origin) {
     active = connection;
     send(connection.status);
     try {
-      connection.tunnel = tunnel(target, reason => { if (active === connection) stop(reason); });
+      connection.tunnel = tunnel(target, reason => { if (active === connection) stop(reason); }, spawn, key);
       const url = await connection.tunnel.ready;
       if (active !== connection) return;
       const title = 'Coder · SSH · ' + user + '@' + host;
@@ -170,6 +221,14 @@ function installCloud({ ipcMain, BrowserWindow, dialog }, owner, origin) {
       });
       connection.window = remote;
       const contents = remote.webContents;
+      // Keep requests in the isolated tunnel. A remote web app has no
+      // reason to contact other loopback services or external endpoints.
+      contents.session.webRequest.onBeforeRequest((details, done) => {
+        try {
+          const dest = new URL(details.url);
+          done({ cancel: dest.origin !== url.origin && !['about:', 'data:'].includes(dest.protocol) });
+        } catch (_) { done({ cancel: true }); }
+      });
       contents.session.setPermissionRequestHandler((_wc, _permission, answer) => answer(false));
       contents.session.setPermissionCheckHandler(() => false);
       contents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -195,4 +254,4 @@ function installCloud({ ipcMain, BrowserWindow, dialog }, owner, origin) {
   });
 }
 
-module.exports = { installCloud, tunnel, targetOf, sshArgs };
+module.exports = { installCloud, tunnel, targetOf, sshArgs, sshFailure };
