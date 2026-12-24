@@ -23,6 +23,16 @@ Use **⌘ K** on macOS or **Ctrl K** on Windows and Linux to search sessions, fi
 
 The Models page identifies the default for new tasks and whether it came from the startup flag, a saved setting or automatic selection. A model chosen for an individual task takes priority.
 
+## Verify several sources
+
+Open **Find in attachments** from the first message or the workspace file list. Choose a saved turn or the current workspace copies. Search for a literal phrase such as “response time”. The search runs locally in the console. The service supplies the text only after you search. Readable files must be UTF-8 text up to 512 KiB each.
+
+- Use the arrows to check other matching lines, for example last quarter and this quarter. **Nearby text** gives context. Choose one line per supporting document. A source saying “not disclosed” can contain the phrase without answering the question.
+- **Download notes** saves the selection, line numbers, version and any gaps. **Add to draft** adds only the selected excerpts and the status of other files. Review sensitive text before sending it.
+- **Follow up on this file** prepares a draft for one source. You can add the missing data yourself. This is a request to keep other results unchanged. Verify the resulting changes before you accept them.
+
+Changing the search or version starts a new selection. Search reads the copies attached by name at the selected point in time. A workspace copy may have changed since upload. The console checks live text again before using it. When a file is unavailable or its format is unsupported, the result stays distinct from a search with no hits.
+
 ## Ask a question while work continues
 
 Use **Ask only** for a separate explanation, for example “Why is the overall rate different from the mean of three daily rates?” Add the latest reply, your draft or the last explanation if helpful. Review the reference text before sending. Only your question and the reference shown go to the task's model as user input. There are no tools, file access or automatic instructions to the task. This is a separate request and may incur a charge even if you stop waiting.
