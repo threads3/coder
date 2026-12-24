@@ -55,6 +55,7 @@ const state = {
   autoSubmittedApprovals: new Set(),
   reconcilingEffect: false,
   reconcileDrafts: new Map(),
+  reconcileRuns: new Map(),
   approvalDrafts: new Map(),
   pendingRenderKey: '',
   queueingRevision: false,
@@ -440,7 +441,51 @@ function latestTaskRun(detail, items) {
   return items.length === 1 ? items[0] : null;
 }
 
+// The log records an effect start before a tool runs. Until its result is
+// appended this looks identical to a crash. Check the operational queue before
+// asking for a verdict, then read the log again to cover completion in between.
+// This is a display preflight, not a lock. The worker checks the exact entry ID.
+async function reviewUnfinishedActions(thread, threadID) {
+  const path = '/v1/threads/' + encodeURIComponent(threadID);
+  const unresolved = (item) => item.unknown && item.key && item.effect_id;
+  try {
+    const { runs } = await api(path + '/runs');
+    if (!Array.isArray(runs)) return thread;
+    const active = runs.find(run => run?.status === 'running') || runs.find(cancelableRun);
+    if (active) {
+      const pending = thread.pending.filter(item => !item.unknown);
+      const inFlight = thread.pending.filter(item => item.unknown).map(item => item.effect?.call_id).filter(Boolean);
+      return { ...thread, status: active.status, pending, inFlight };
+    }
+    if (runs.some(run => !['done', 'cancelled', 'failed', 'paused', 'outcome_unknown'].includes(run?.status))) return thread;
+    const current = await api(path);
+    if (current.id !== threadID) return thread;
+    if (current.status !== 'outcome_unknown') return current;
+    return {
+      ...current,
+      pending: current.pending.map(item => {
+        if (!unresolved(item)) return item;
+        const seen = thread.pending.some(prev => unresolved(prev) && prev.key === item.key && prev.effect_id === item.effect_id);
+        const receipt = state.reconcileRuns.get(outcomeUnknownDraftKey(threadID, item));
+        // An accepted verdict can briefly be missing from the run list.
+        // Only a failed or cancelled attempt with an unchanged effect can
+        // legitimately need the same write again.
+        const admitted = !!receipt && !runs.some(run =>
+          run.id === receipt && (run.status === 'failed' || run.status === 'cancelled'));
+        if (receipt && !admitted) state.reconcileRuns.delete(outcomeUnknownDraftKey(threadID, item));
+        return { ...item, canReconcile: seen && !admitted, admitted };
+      }),
+    };
+  } catch (_) {
+    // A missing run list or log must not turn into permission to rerun.
+    return thread;
+  }
+}
+
 async function resolveUnknownThreadStatus(thread, threadID) {
+  if (thread?.status === 'outcome_unknown' && thread.pending?.some(item => item.unknown)) {
+    return reviewUnfinishedActions(thread, threadID);
+  }
   if (!thread || thread.status !== 'unknown') return thread;
   try {
     const data = await api('/v1/threads/' + encodeURIComponent(threadID) + '/runs');
@@ -2272,9 +2317,13 @@ function toolStepStatus(block, { status, exitMatch }) {
   // A paused thread with an unanswered step is waiting on the operator, not
   // on the tool. Say so instead of showing a spinner that implies progress.
   const detail = state.selectedDetail || {};
-  const pending = state.statuses.get(detail.task_id)?.pending || [];
-  const awaiting = status === 'pending' && pending.some((item) => item.prompt?.call_id
-    ? item.prompt.call_id === block.tool_call_id : item.prompt?.tool === name);
+  const thread = state.statuses.get(detail.task_id);
+  const pending = thread?.pending || [];
+  const inFlight = status === 'pending' && !!thread?.inFlight?.includes(block.tool_call_id);
+  const verify = status === 'pending' && !!block.tool_call_id && pending.some(item =>
+    item.unknown && item.effect?.call_id === block.tool_call_id);
+  const awaiting = verify || (status === 'pending' && pending.some((item) => item.prompt?.call_id
+    ? item.prompt.call_id === block.tool_call_id : item.prompt?.tool === name));
   const statusLabels = {
     done: t('succeeded'),
     error: t('failed'),
@@ -2284,7 +2333,7 @@ function toolStepStatus(block, { status, exitMatch }) {
     denied: t('denied by policy · not run'),
   };
   const statusLabel = status === 'pending' ? (awaiting ? t('waiting for your approval') : t('waiting for result')) : statusLabels[status];
-  return { awaiting, statusLabel };
+  return { awaiting, inFlight, statusLabel: verify ? t('Check the last step') : statusLabel };
 }
 
 function appendToolUseBlock(card, block) {
@@ -2314,7 +2363,7 @@ function appendToolUseBlock(card, block) {
     resultText.includes('approval condition failed: file or proposed change no longer matches the review.');
   if (staleWrite) meta.push(['meta-warn', t('File changed · not written')]);
   else if (input !== block.input) meta.push(['meta-warn', t('Edited before running')]);
-  if (awaiting) meta.push(['meta-warn', t('waiting for your approval')]);
+  if (awaiting) meta.push(['meta-warn', statusLabel]);
   if (meta.length) {
     const metaBox = el('span', 'transcript-step-meta');
     for (const [kind, text] of meta) metaBox.appendChild(el('span', kind, text));
@@ -5008,13 +5057,13 @@ async function queueResumeAnswers(threadID, answers, label, bodyText) {
     const request = { method: 'POST' };
     if (bodyText !== undefined) request.bodyText = bodyText;
     else request.body = { answers, background: true };
-    const out = await api('/v1/threads/' + encodeURIComponent(threadID) + '/resume', request);
+    await api('/v1/threads/' + encodeURIComponent(threadID) + '/resume', request);
     // Background mode is the important durability boundary: the HTTP response
     // only acknowledges queue admission, while the service worker owns writing
     // the answer and continuing the workflow. Refreshing or closing this tab
     // therefore cannot strand execution halfway through the decision.
     state.pendingRenderKey = '';
-    setMessage(t('{label} queued in background run {run}; refresh will show the result', { label: t(label), run: out.run || t('(unknown)') }), false);
+    if (state.selectedDetail?.thread_id === threadID) setMessage(t('Decision submitted · {label}. Progress updates automatically.', { label: t(label) }), false);
     await refreshDetail(false);
     return true;
   } catch (err) {
@@ -5073,17 +5122,9 @@ function outcomeUnknownDraftKey(threadID, item) {
 }
 
 function outcomeUnknownWriteID(threadID, item) {
-  // When the framework projection supplies the exact started-effect entry,
-  // make the write ID deterministic for that one attempt. A browser retry
-  // after an uncertain admission response then replays the same logical write
-  // instead of creating a second conflicting verdict ID. A rerun creates a
-  // new effect ID and therefore a new write ID, so this cannot silently decide
-  // an outcome the operator never inspected. Legacy projections without an
-  // effect ID get a random write rather than risking collision across rerun
-  // attempts of the same key.
-  if (item.effect_id) return 'console:' + JSON.stringify([threadID, item.key || '', item.effect_id]);
-  if (window.crypto && typeof window.crypto.randomUUID === 'function') return 'console:' + window.crypto.randomUUID();
-  return 'console:' + Date.now() + ':' + Math.random().toString(16).slice(2);
+  // Retrying an uncertain admission must identify the same attempt, while a
+  // new attempt at the very same command must require a fresh decision.
+  return 'console:' + JSON.stringify([threadID, item.key, item.effect_id]);
 }
 
 function parseReconcileResult(text) {
@@ -5127,13 +5168,24 @@ function reconcileRequestBody(key, verdict, rawResult) {
 }
 
 function setReconcileButtonsDisabled(disabled) {
-  for (const button of document.querySelectorAll('button[data-reconcile]')) {
-    button.disabled = disabled;
+  for (const control of document.querySelectorAll('.action-check button, .action-check textarea')) {
+    control.disabled = disabled || state.reconcileRuns.has(control.closest('.action-check').dataset.attempt);
   }
 }
 
+function actionToCheck(item) {
+  const tool = item.effect?.tool || '';
+  const input = item.effect?.input;
+  if (typeof input?.command === 'string' && input.command) return input.command;
+  const target = approvalTargetSummary(tool, input);
+  return target || tool || item.key || t('effect');
+}
+
 async function queueReconcileVerdict(threadID, item, applied, note, resultText) {
-  if (!threadID || state.reconcilingEffect) return;
+  const selected = state.selected;
+  const token = state.token;
+  const stillHere = () => state.selected === selected && state.token === token && state.selectedDetail?.thread_id === threadID;
+  if (!threadID || !item.key || !item.effect_id || !item.canReconcile || state.reconcilingEffect || !stillHere()) return;
   let result;
   try {
     result = parseReconcileResult(resultText);
@@ -5150,20 +5202,30 @@ async function queueReconcileVerdict(threadID, item, applied, note, resultText) 
     return;
   }
   const consequence = applied
-    ? t('The workflow will trust your verdict and continue without re-executing this side effect.')
-    : t('The workflow will re-execute this side effect; choose this only when you know the first attempt did not take effect.');
-  if (!window.confirm(t('Reconcile {effect} as {verdict}?\n\n{consequence}', { effect: item.key || t('effect'), verdict: applied ? t('applied') : t('not applied'), consequence }))) return;
+    ? t('Continue without running this step again? Your decision will be recorded permanently.')
+    : t('Run this step again? A second attempt could duplicate changes. Only continue if you verified that nothing took effect.');
+  if (!window.confirm(consequence + '\n\n' + actionToCheck(item))) return;
 
   const draftKey = outcomeUnknownDraftKey(threadID, item);
   state.reconcilingEffect = true;
   setReconcileButtonsDisabled(true);
   try {
+    // The operator may have left this dialog open while another console
+    // resolved the attempt. Never trust a cached "canReconcile" here.
+    const expected = { key: item.key, effect_id: item.effect_id, unknown: true };
+    const fresh = await reviewUnfinishedActions({ pending: [expected] }, threadID);
+    if (!stillHere()) return;
+    if (!fresh.pending?.some(now => now.canReconcile && now.key === item.key && now.effect_id === item.effect_id)) {
+      setMessage(t('No decision sent. The task changed or its state could not be verified. Check the current step again.'));
+      await refreshDetail(false);
+      return;
+    }
     const verdict = {
       applied,
       note: note || '',
       write_id: outcomeUnknownWriteID(threadID, item),
+      effect_id: item.effect_id,
     };
-    if (item.effect_id) verdict.effect_id = item.effect_id;
     const out = await api('/v1/threads/' + encodeURIComponent(threadID) + '/reconcile', {
       method: 'POST',
       bodyText: reconcileRequestBody(item.key || '', verdict, result),
@@ -5171,17 +5233,14 @@ async function queueReconcileVerdict(threadID, item, applied, note, resultText) 
     // As with approval resume, the response is admission only. The worker owns
     // the immutable audit write plus continuation, so browser lifetime cannot
     // strand the workflow between those two durable operations.
+    if (!stillHere()) return;
     state.reconcileDrafts.delete(draftKey);
-    // The durable verdict may still be queued behind the worker, so the
-    // pending projection itself is often unchanged on this immediate refresh.
-    // Force one redraw anyway: otherwise the just-submitted audit note/result
-    // would remain visible in the old textarea even though its local draft was
-    // deliberately discarded after admission.
+    state.reconcileRuns.set(draftKey, out.run);
     state.pendingRenderKey = '';
-    setMessage(t('reconcile verdict queued in background run {run}; refresh will show the result', { run: out.run || t('(unknown)') }), false);
+    setMessage(t('Decision queued. Waiting for the worker to continue.'), false);
     await refreshDetail(false);
   } catch (err) {
-    setMessage(err.message);
+    if (stillHere()) setMessage(err.message);
   } finally {
     state.reconcilingEffect = false;
     setReconcileButtonsDisabled(false);
@@ -5189,13 +5248,29 @@ async function queueReconcileVerdict(threadID, item, applied, note, resultText) 
 }
 
 function renderOutcomeUnknown(card, item, threadID) {
-  card.appendChild(el('div', 'key', item.key || ''));
-  card.appendChild(el('div', 'approval-title', t('Outcome-unknown side effect')));
-  card.appendChild(el('pre', 'json-preview', JSON.stringify({ effect: item.effect, effect_id: item.effect_id }, null, 2)));
-  card.appendChild(el('div', 'muted small',
-    t('Inspect the workspace or external system yourself before choosing. The console never infers whether the side effect happened; an applied verdict is immutable audit input, while not-applied permits one rerun.')));
-
   const draftKey = outcomeUnknownDraftKey(threadID, item);
+  const panel = el('div', 'approval-node action-check');
+  card.appendChild(panel);
+  panel.dataset.attempt = draftKey;
+  const queued = item.admitted || state.reconcileRuns.has(draftKey);
+  panel.appendChild(el('div', 'approval-title', queued ? t('Decision queued') : t('Did this step take effect?')));
+  panel.appendChild(el('pre', 'approval-target-line', actionToCheck(item)));
+  const refresh = el('button', 'secondary', t('Check again'));
+  refresh.type = 'button';
+  refresh.addEventListener('click', async () => {
+    refresh.disabled = true;
+    try { await refreshDetail(true); } finally { refresh.disabled = false; }
+  });
+  if (queued || !item.canReconcile) {
+    panel.appendChild(el('div', 'approval-scope-line', queued
+      ? t('Decision queued. Waiting for the worker to continue.')
+      : t('Could not verify that this step stopped. You can check its status again without repeating the action.')));
+    if (!queued) panel.appendChild(refresh);
+    return;
+  }
+  panel.appendChild(el('div', 'approval-scope-line',
+    t('There is no saved result. Check the files or external records first. If you are unsure, leave this step pending. Retrying may duplicate changes.')));
+
   const draft = state.reconcileDrafts.get(draftKey) || { note: '', result: '' };
   const rememberDraft = () => {
     if (!note.value && !result.value) state.reconcileDrafts.delete(draftKey);
@@ -5209,8 +5284,11 @@ function renderOutcomeUnknown(card, item, threadID) {
   note.value = draft.note;
   note.addEventListener('input', rememberDraft);
   noteLabel.appendChild(note);
-  card.appendChild(noteLabel);
+  panel.appendChild(noteLabel);
 
+  const details = el('details', 'approval-more');
+  details.appendChild(el('summary', '', t('Technical details and optional result')));
+  details.appendChild(el('pre', 'json-preview', JSON.stringify({ key: item.key, effect: item.effect, effect_id: item.effect_id }, null, 2)));
   const resultLabel = el('label', '', t('Result JSON (optional; omitting it replays an empty outcome)'));
   const result = el('textarea');
   result.rows = 4;
@@ -5218,21 +5296,22 @@ function renderOutcomeUnknown(card, item, threadID) {
   result.value = draft.result;
   result.addEventListener('input', rememberDraft);
   resultLabel.appendChild(result);
-  card.appendChild(resultLabel);
+  details.appendChild(resultLabel);
+  details.open = !!draft.result;
+  panel.appendChild(details);
 
   const actions = el('div', 'row approval-actions');
-  const appliedButton = el('button', '', t('Effect happened'));
+  const appliedButton = el('button', 'secondary', t('Effect happened — continue without repeating'));
   appliedButton.type = 'button';
   appliedButton.dataset.reconcile = 'applied';
-  appliedButton.disabled = state.reconcilingEffect;
   appliedButton.addEventListener('click', () => queueReconcileVerdict(threadID, item, true, note.value, result.value));
-  const rerunButton = el('button', 'danger', t('Effect did not happen'));
+  const rerunButton = el('button', 'danger', t('Effect did not happen — retry'));
   rerunButton.type = 'button';
   rerunButton.dataset.reconcile = 'rerun';
-  rerunButton.disabled = state.reconcilingEffect;
   rerunButton.addEventListener('click', () => queueReconcileVerdict(threadID, item, false, note.value, result.value));
-  actions.append(appliedButton, rerunButton);
-  card.appendChild(actions);
+  actions.append(refresh, appliedButton, rerunButton);
+  panel.appendChild(actions);
+  for (const control of [refresh, appliedButton, rerunButton, note, result]) control.disabled = state.reconcilingEffect;
 }
 
 function cancelableRun(run) {
@@ -5538,7 +5617,7 @@ async function executeCancelRun(threadID, runID, discardQueued, recallable) {
     // The console does not infer or mutate queue rows itself; x/serve verifies
     // that this run belongs to the selected thread before cancelling it.
     await api('/v1/threads/' + encodeURIComponent(threadID) + '/runs/' + encodeURIComponent(runID), { method: 'DELETE' });
-    setMessage(t('cancellation requested for run {run}; refresh will show the terminal state', { run: runID }), false);
+    if (state.selectedDetail?.thread_id === threadID) setMessage(t('Stop requested. Waiting for confirmation from the worker.'), false);
     await refreshDetail(false);
   } catch (err) {
     setMessage(err.message);
@@ -5561,7 +5640,8 @@ function renderPending(pending) {
   // replacing those textareas would steal focus from an operator in the middle
   // of an outcome-unknown audit note. Skip only a fully identical render; any
   // changed key/prompt/effect/thread still rebuilds the decision surface.
-  const title = pending.length > 1 ? t('Decisions needed ({count})', { count: pending.length }) : t('Needs your decision');
+  const title = pending.length > 1 ? t('Decisions needed ({count})', { count: pending.length })
+    : pending[0]?.unknown ? t('Check the last step') : t('Needs your decision');
   $('pendingTitle').textContent = $('dialogDecisionTitle').textContent = $('pendingNotice').textContent = title;
   updateMobileComposerInset();
   const renderKey = JSON.stringify({
@@ -7341,6 +7421,7 @@ function resetOperationalReadModels() {
   state.pendingApprovalMode = null;
   state.approvalDrafts.clear();
   state.reconcileDrafts.clear();
+  state.reconcileRuns.clear();
   state.openArtifact = '';
   state.openArtifactTask = '';
   state.publications.clear();

@@ -67,6 +67,16 @@ If a file changes while you read it, the console refreshes the comparison and as
 - Earlier threads, automatic operations, ordinary approvals, shell commands and patches retain their existing rules. The check runs immediately before execution. It does not lock the filesystem against another writer racing that operation.
 - API clients can request a preview using an authenticated `POST /coder/v1/tasks/{id}/write-preview` with `thread_id`, `tool` and `args`. Only send `approve_if` or `edit_if` when the pending request offers that decision. Include the returned `condition` unchanged, plus the exact reviewed `args` for `edit_if`. A queue receipt acknowledges submission. Check the tool outcome for execution.
 
+## Check an interrupted step
+
+When a tool starts, its result may take a while to arrive. A queued or running task can still be stopped. If the task has stopped and the result is missing, open **Check the last step**. Read the exact command or target and inspect the affected file or external record.
+
+- **Check again** refreshes the status without running the step. Use this when the service is unavailable or the evidence is inconclusive. You can return to chat without making a decision.
+- **Effect happened — continue without repeating** records your decision permanently. Include the result under **Technical details and optional result** if later work needs it. Omitting the result replays an empty outcome.
+- **Effect did not happen — retry** can run the operation again. Use it only after verifying that the first attempt had no effect.
+
+The console rechecks the run list and the specific attempt before submitting. The worker validates the attempt and writes the decision. A queued decision still needs a worker to finish. If a command partially succeeded, leave it pending until you understand what would be repeated.
+
 ## Connect a cloud host
 
 1. On a trusted host, start a separate service with `coder serve --addr 127.0.0.1:7788`. Check the host fingerprint with the provider before trusting it on your computer. The account must allow forwarding.
