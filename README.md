@@ -228,6 +228,27 @@ coder 默认叠加两类内置保护。第一类是敏感文件保护：`.env`�
 - 报告只新建文件，拒绝覆盖、符号链接、受限路径和另需批准的读写操作。`plan` 禁止创建，`ask` 等待审批。可用工具策略限制 `create_table_report`。
 - 内置模板负责呈现，核算与观点仍需核对。为降低电子表格误执行文本公式的风险，下载时会为疑似公式的文本添加单引号前缀。合法负数保持原值。
 
+### 让 Coder 在浏览器里复核页面（可选）
+
+可以要求 Coder “在 360 像素宽度打开报告，筛选一个门店，下载明细，核对行数和金额。说明哪些检查没跑”。`check_page` 启动一个全新的本地 Chromium 实例。任务记录会显示实际视口和页面宽度、操作、下载次数和文件字节数。展开后还可以检查文件摘要、内容样本和页面文字。工具成功只表示操作已完成，核算和验收仍要依据原始数据。
+
+默认不启动浏览器。需要此能力时，在运行 Coder 的机器上准备受信任的 Node.js、Playwright（需要 `routeWebSocket`）及支持沙箱的 Chrome 或 Chromium。在启动 Coder 或 worker 的**同一终端**设置以下变量。将示例替换为本机工作区外的绝对路径。服务和 worker 应使用一致的配置。
+
+```sh
+export CODER_BROWSER_PLAYWRIGHT="/opt/coder-browser/node_modules/playwright"
+export CODER_BROWSER_EXECUTABLE="/usr/bin/google-chrome"
+# macOS example
+# export CODER_BROWSER_EXECUTABLE="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+# Optional local smoke test from a source checkout. No model key required.
+CODER_TEST_BROWSER_CHECK=1 go test -count=1 -v ./internal/pagecheck
+```
+
+- 只有信任页面和脚本时才批准。工具在独立的浏览器进程中运行页面脚本，使用临时配置、内存文件映射、浏览器沙箱、离线模式和请求拦截。它不使用你的日常浏览器配置，也不向驱动传入模型密钥。浏览器限制不能替代操作系统或虚拟机提供的隔离。不要为此关闭 Chromium 沙箱。
+- `ask` 和 `auto` 默认需单独批准，`plan` 禁止执行。可用 `check_page` 工具规则明确拒绝。被单独限制读取的文件不能通过这项批准解锁。页面文字和下载内容样本会进入任务记录，可能作为上下文发送给模型。
+- 仅支持根目录 UTF-8 HTML，可明确列出最多 12 个 JS 或 CSS 文件，总计不超过 2 MiB。支持 320–1920 像素视口、最多 16 步，包括选择、搜索、勾选、点击、查看和最多 5 次下载检查。下载保存在临时浏览器目录中，单个文件只检查至多 2 MiB。
+- 不访问在线网址，不连接应用服务器，不处理登录或任意脚本求值。禁用或不支持浏览器时可用项目已有的测试核对逻辑，并在交付时注明未实测的交互。
+
 ### 运行预算和模型回退
 
 启动命令和 `coder eval` 都接受相同的治理参数：`--max-turns`、`--max-input-tokens`、`--max-output-tokens`、`--max-duration`、`--max-cost-usd` 和可重复/可逗号分隔的 `--fallback-model`。所有预算默认 unlimited；预算按“最近一次用户输入开启的运行”计算，交互中的新输入或运行中 steering 会开启新的预算边界。达到上限后，框架会给模型一次不带工具的简短收尾机会，而不是静默丢弃已有证据。

@@ -15,7 +15,7 @@ import (
 
 func TestReportFilesOnlyCreateNewPermittedReports(t *testing.T) {
 	dir := t.TempDir()
-	f := reportFiles{workdir: dir}
+	f := workspaceFiles{workdir: dir}
 	in := tableReportInput{Title: "Report", Detail: "detail.csv", Path: "report.html", Summary: "summary.tsv", FilterBy: "region"}
 	for name, data := range map[string]string{"detail.csv": "id,region\n0001,south\n", "summary.tsv": "region\tcount\nsouth\t1\n", "blocked.csv": "id,secret\n1,redacted\n"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
@@ -38,7 +38,7 @@ func TestReportFilesOnlyCreateNewPermittedReports(t *testing.T) {
 		t.Fatal("existing bytes changed")
 	}
 	in.Path = "next.html"
-	try := func(name string, files reportFiles, input tableReportInput) {
+	try := func(name string, files workspaceFiles, input tableReportInput) {
 		t.Helper()
 		if _, err := files.create(t.Context(), input); err == nil {
 			t.Fatalf("accepted %q", name)

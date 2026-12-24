@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/threads3/coder/internal/pagecheck"
 	"github.com/threads3/threads3/agent"
 	"github.com/threads3/threads3/deep"
 	"github.com/threads3/threads3/integrations/model/provider"
@@ -504,8 +505,14 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 	if err != nil {
 		return nil, err
 	}
-	reports := reportFiles{workdir: env.Workdir, permissions: permissions, rules: toolRules}
-	coding.ExtraTools = []tool.Tool{reports.tool()}
+	files := workspaceFiles{workdir: env.Workdir, permissions: permissions, rules: toolRules}
+	coding.ExtraTools = []tool.Tool{files.reportTool()}
+	if browser, enabled := pagecheck.FromEnvironment(env.Workdir); enabled {
+		coding.ExtraTools = append(coding.ExtraTools, files.pageTool(browser))
+		coding.SystemPrompt += pageCheckGuidance
+	} else {
+		coding.SystemPrompt += "\nThere is no configured check_page browser. For requested browser checks, use a project's existing trusted test setup when allowed. If unavailable, check the saved files and logic, and state what remains unverified. Do not invent a driver or request an unsandboxed browser command."
+	}
 	deepOptions = append(deepOptions, deep.WithPermissions(permissions...))
 	// Config captured the earlier slice header by value; publish the appended
 	// permissions explicitly so rebuilding the agent cannot silently drop the
