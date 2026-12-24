@@ -314,6 +314,7 @@ async function api(path, options = {}) {
     } catch (_) {}
     if ((field || code) && response.status !== 401) {
       const fieldError = new Error(message);
+      fieldError.status = response.status;
       fieldError.field = field;
       fieldError.code = code;
       throw fieldError;
@@ -325,7 +326,9 @@ async function api(path, options = {}) {
       // it in the operator's language instead.
       throw new Error(t('The token was rejected. Copy the current operator token and paste it again.'));
     }
-    throw new Error(message);
+    const requestError = new Error(message);
+    requestError.status = response.status;
+    throw requestError;
   }
   if (options.rawResponse) return response;
   if (response.status === 204) return null;
@@ -2419,14 +2422,14 @@ function keyedOperatorPrompts(branch) {
     const message = transcriptMessage(entry);
     if (!message || message.role !== 'user') continue;
     if (typeof message.id === 'string') {
-      if (prompts.has(message.id)) {
-        byEntry.set(entry.id, prompts.get(message.id));
+      if (message.id.startsWith('operator-message/')) {
+        byEntry.set(entry.id, prompts.get(message.id) ?? null);
         continue;
       }
       if (message.id.indexOf('inbox-') === 0) {
         const key = inboxKeyByEntry.get(message.id.slice('inbox-'.length));
-        if (key && prompts.has(key)) {
-          byEntry.set(entry.id, prompts.get(key));
+        if (key) {
+          byEntry.set(entry.id, prompts.get(key) ?? null);
           continue;
         }
       }
@@ -2438,8 +2441,7 @@ function keyedOperatorPrompts(branch) {
       if (transcriptMessage(branch[scan])) break;
       const data = branch[scan] && branch[scan].data;
       if (branch[scan].type !== 'agent/input' || !data || typeof data.key !== 'string') continue;
-      const prompt = prompts.get(data.key);
-      if (prompt !== undefined) byEntry.set(entry.id, prompt);
+      if (data.key.startsWith('operator-message/')) byEntry.set(entry.id, prompts.get(data.key) ?? null);
       break;
     }
   }
@@ -2911,11 +2913,22 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
   const card = el('div', 'transcript-message ' + displayRole);
   let visibleRole = toolResultOnly ? t('tool') : (message.role === 'user' ? t('You') : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown')));
   if (entry.type === 'injected' && entry.data && entry.data.source) visibleRole += t(' · injected by {source}', { source: entry.data.source });
-  appendTranscriptRole(card, visibleRole, entry.time);
+  // A streamed receipt can arrive before the detail projection. Avoid
+  // attributing the system's authority wrapper to the operator in that gap.
   const operatorText = operatorPromptByEntry.get(entry.id);
+  if (displayRole === 'user' && operatorText === null) visibleRole = t('Task input');
+  appendTranscriptRole(card, visibleRole, entry.time);
   if (displayRole === 'user') {
     const bubble = el('div', 'transcript-user-bubble');
-    if (operatorText !== undefined) {
+    if (operatorText === null) {
+      const disclosure = el('details', 'stored-input');
+      disclosure.append(el('summary', '', t('View stored input with system instructions')));
+      for (const block of contentBlocks) {
+        if (block?.type === 'text') disclosure.append(el('pre', '', block.text));
+        else renderTranscriptBlock(disclosure, block, transcriptToolNames);
+      }
+      bubble.append(disclosure);
+    } else if (operatorText !== undefined) {
       appendInputMessage(bubble, operatorText);
     } else {
       for (const block of message.content || []) {
@@ -7122,7 +7135,9 @@ function updateRevisionControls() {
   if (steerOption) steerOption.disabled = !steerAllowed;
   if (!steerAllowed && delivery.value === 'steer') delivery.value = 'input';
   deliveryControl.classList.toggle('hidden', !detail.task_id);
-  delivery.disabled = !detail.task_id || !detail.thread_id || !!state.editingOperatorMessage;
+  const receipt = revisionReceipts.pending(detail);
+  if (receipt && (!detail.remote || receipt.delivery === 'input')) delivery.value = receipt.delivery;
+  delivery.disabled = !detail.task_id || !detail.thread_id || !!state.editingOperatorMessage || !!receipt;
   deliveryControl.classList.toggle('disabled', delivery.disabled);
   delivery.title = detail.remote
     ? t('Steering is unavailable for remote workspaces in v0; messages are queued for the next turn instead.')
@@ -7148,9 +7163,10 @@ function updateRevisionControls() {
   const editingBaseCurrent = !!(editing && editingRow && String(editingRow.operator_prompt || '') === editing.baseOperatorPrompt);
   const editingStillSafe = !!(editing && editingRow && recallableOperatorMessage(editingRow) && editingBaseCurrent);
   const hasText = !!$('revisionPrompt').value.trim();
-  submit.textContent = editing ? t('Update') : t('Send');
+  submit.textContent = editing ? t('Update') : receipt?.sending ? t('Sending…') : t('Send');
   form.classList.toggle('editing-queued-message', !!editing);
-  submit.disabled = !detail.task_id || !detail.thread_id || state.queueingRevision || !hasText || (!!editing && !editingStillSafe);
+  const unresolved = revisionReceipts.sync(detail, editing);
+  submit.disabled = !detail.task_id || !detail.thread_id || state.queueingRevision || unresolved || !hasText || (!!editing && !editingStillSafe);
   if (!detail.task_id) hint.textContent = '';
   else if (!detail.thread_id) hint.textContent = t('This task has no service thread, so chat input cannot be admitted.');
   else if (editing) {
@@ -7159,7 +7175,9 @@ function updateRevisionControls() {
       : (editingRow && recallableOperatorMessage(editingRow) && !editingBaseCurrent
         ? t('This queued input changed elsewhere; Esc restores your draft, then press Edit again for the latest text.')
         : t('This queued input is no longer editable; Esc restores your previous draft.'));
-  } else if (!hasText) hint.textContent = t('Type a message to enable Send') + (latestRecallableOperatorMessage() ? t(' · ↑ edits the latest queued input') : '');
+  } else if (receipt?.sending) hint.textContent = t('Waiting for a receipt from the service…');
+  else if (unresolved) hint.textContent = '';
+  else if (!hasText) hint.textContent = t('Type a message to enable Send') + (latestRecallableOperatorMessage() ? t(' · ↑ edits the latest queued input') : '');
   else if (thread.status === 'ready') hint.textContent = t('Enter sends · Shift+Enter inserts a newline');
   else if (delivery.value === 'steer') hint.textContent = t('Coder is {status}; Enter tries to reach the agent during the current step. If the step already passed the point where it can accept input, the message automatically becomes the next turn.', { status: t(thread.status || 'unknown') });
   else hint.textContent = t('Coder is {status}; Enter queues your message for the next turn. The current step may continue meanwhile.', { status: t(thread.status || 'unknown') });
@@ -7207,7 +7225,11 @@ async function changeApprovalMode() {
   }
 }
 
-async function submitRevision(event) {
+function revisionURL(task) {
+  return '/coder/v1/tasks/' + encodeURIComponent(task) + '/revise';
+}
+
+async function submitRevision(event, retry = null) {
   event.preventDefault();
   const detail = state.selectedDetail;
   if (!detail || state.queueingRevision) return;
@@ -7217,6 +7239,9 @@ async function submitRevision(event) {
     return;
   }
   const editing = state.editingOperatorMessage;
+  // Enter and requestSubmit can bypass disabled buttons. Only the explicit
+  // retry action can reuse an unresolved submission, never an ordinary send.
+  if (editing ? retry : revisionReceipts.pending(detail) !== retry) return;
   state.queueingRevision = true;
   updateRevisionControls();
   try {
@@ -7236,26 +7261,8 @@ async function submitRevision(event) {
       $('revisionPrompt').dispatchEvent(new Event('input'));
       setMessage(t('queued message updated before admission'), false);
     } else {
-      const out = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/revise', {
-        method: 'POST',
-        body: { prompt, delivery: $('deliveryModeSelect').value === 'steer' ? 'steer' : 'input' },
-      });
-      // The product endpoint wraps the operator text in coder's revision prompt
-      // before queueing. Keeping that wrapping server-side prevents pasted PR or
-      // issue feedback from gaining operator authority merely because it was
-      // submitted from the console.
-      // A slow acceptance must not erase a new draft typed in the meantime.
-      if (drafts.get(detail.task_id)?.text === prompt) rememberDraft(detail.task_id, '');
-      if (state.selected !== detail.task_id) return;
-      if (state.recoveryDraftTask === detail.task_id) {
-        $('deliveryModeSelect').value = 'input';
-        state.recoveryDraftTask = '';
-      }
-      if ($('revisionPrompt').value === prompt && !state.editingOperatorMessage) {
-        $('revisionPrompt').value = '';
-        $('revisionPrompt').dispatchEvent(new Event('input'));
-      }
-      setMessage(out.run_id ? t('message admitted in durable run {run}', { run: out.run_id }) : t('message saved; it will be sent as the next turn'), false);
+      await revisionReceipts.send(detail, prompt, $('deliveryModeSelect').value, retry);
+      return;
     }
     await refreshDetail(false);
   } catch (err) {
@@ -7276,6 +7283,7 @@ async function submitRevision(event) {
 
 function resetOperationalReadModels() {
   sideQuestion.clear();
+  revisionReceipts.clear();
   drafts.clear();
   try { sessionStorage.removeItem(draftsKey); } catch (_) {}
   state.recoveryDraftTask = '';
@@ -8158,6 +8166,7 @@ function browserSupportIssues() {
   if (typeof window.fetch !== 'function' || typeof window.AbortController !== 'function' || typeof window.TextDecoder !== 'function' || typeof window.ReadableStream !== 'function') {
     issues.push('streaming fetch APIs');
   }
+  if (!window.crypto?.subtle?.digest || !window.crypto?.getRandomValues || !window.TextEncoder) issues.push('Web Crypto');
   if (typeof window.ResizeObserver !== 'function') issues.push('ResizeObserver');
   if (!window.HTMLFormElement || typeof HTMLFormElement.prototype.requestSubmit !== 'function') issues.push('form.requestSubmit');
   if (!window.CSS || typeof CSS.supports !== 'function' || !CSS.supports('color: color-mix(in srgb, red 50%, blue)')) {
@@ -8397,7 +8406,11 @@ function install() {
     updateMobileComposerInset();
   };
   $('revisionPrompt').addEventListener('input', () => {
-    if (state.selected && !state.editingOperatorMessage) rememberDraft(state.selected, $('revisionPrompt').value);
+    if (state.selected && !state.editingOperatorMessage) {
+      rememberDraft(state.selected, $('revisionPrompt').value);
+      const receipt = revisionReceipts.pending(state.selectedDetail);
+      if (receipt) receipt.edited = false;
+    }
     autosizeComposer();
     updateRevisionControls();
   });
@@ -8569,6 +8582,7 @@ function install() {
   $('quickPrompt').addEventListener('input', rememberQuickDraft);
   $('quickSource').addEventListener('input', rememberQuickDraft);
   restoreTabDrafts();
+  revisionReceipts.restore();
   updateQuickSubmit();
   $('quickPrompt').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
@@ -8747,4 +8761,5 @@ function install() {
 
 const studio = createStudio();
 const sideQuestion = createSideQuestion();
+const revisionReceipts = createRevisionReceipts();
 install();

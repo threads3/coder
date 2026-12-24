@@ -4248,3 +4248,33 @@ button.launcher-item {
 
 .studio-update { padding: 10px 12px; background: var(--accent-soft); border: 1px solid var(--border); border-radius: 10px; }
 .studio-update span { flex: 1 1 160px; color: var(--text-strong); line-height: 1.5; }
+
+/* A lost receipt lives beside the active draft until its owner resolves it. */
+.revision-receipt {
+  margin: 0 0 7px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  color: var(--text-strong);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.revision-receipt[hidden], .revision-receipt button[hidden] { display: none; }
+.revision-receipt p { font-size: 12px; margin-top: 4px; }
+.receipt-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 9px; }
+.revision-receipt .receipt-actions button {
+  min-height: 32px;
+  padding: 5px 10px;
+  height: auto;
+  font-size: 12px;
+  white-space: normal;
+  border-radius: 8px;
+}
+@media (max-width: 760px) {
+  .revision-receipt { max-height: 32dvh; overflow-y: auto; }
+  .revision-receipt .receipt-actions button { min-height: 44px; }
+}
+
+.stored-input summary { cursor: pointer; font-size: 13px; }
+.stored-input pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 15rem; overflow: auto; }

@@ -13,6 +13,7 @@
   <script src="./console_bundle.js" defer></script>
   <script src="./console_question.js" defer></script>
   <script src="./console_branches.js" defer></script>
+  <script src="./console_receipts.js" defer></script>
   <script src="./console_review.js" defer></script>
   <script src="./console_cloud.js" defer></script>
   <script src="./console_terminal.js" defer></script>
@@ -363,6 +364,17 @@
                     <button id="openDeliveryButton" type="button" class="secondary">Review and publish</button>
                   </div>
                   <form id="revisionForm" class="chat-composer">
+                    <div id="revisionReceipt" class="revision-receipt" hidden>
+                      <div role="status">
+                        <strong id="receiptTitle"></strong>
+                        <p id="receiptHelp"></p>
+                      </div>
+                      <div class="receipt-actions">
+                        <button type="button" id="receiptCheck" class="secondary">Check status</button>
+                        <button type="button" id="receiptRetry" class="secondary">Retry same message</button>
+                        <button type="button" id="receiptDismiss" class="ghost">Stop checking</button>
+                      </div>
+                    </div>
                     <label class="composer-label">Message coder
                       <textarea id="revisionPrompt" rows="1" placeholder="Message coder…"></textarea>
                     </label>

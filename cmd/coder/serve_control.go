@@ -210,6 +210,8 @@ type serviceScanResponse struct {
 type serviceReviseRequest struct {
 	Prompt   string `json:"prompt"`
 	Delivery string `json:"delivery,omitempty"`
+	Thread   string `json:"thread_id,omitempty"`
+	Key      string `json:"idempotency_key,omitempty"`
 }
 
 type serviceReviseResponse struct {
@@ -333,6 +335,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("POST /coder/v1/tasks/{id}/archive", operatorAuth(token, http.HandlerFunc(c.archiveTask)))
 	mux.Handle("POST /coder/v1/tasks/{id}/unarchive", operatorAuth(token, http.HandlerFunc(c.unarchiveTask)))
 	mux.Handle("POST /coder/v1/tasks/{id}/revise", operatorAuth(token, http.HandlerFunc(c.revise)))
+	mux.Handle("POST /coder/v1/tasks/{id}/revise/receipt", operatorAuth(token, http.HandlerFunc(c.revisionReceipt)))
 	mux.Handle("POST /coder/v1/tasks/{id}/branch", operatorAuth(token, http.HandlerFunc(c.branch)))
 	mux.Handle("POST /coder/v1/tasks/{id}/approval-mode", operatorAuth(token, http.HandlerFunc(c.approvalMode)))
 	mux.Handle("GET /coder/v1/tasks/{id}/publication", operatorAuth(token, http.HandlerFunc(c.publication)))
@@ -1122,6 +1125,10 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, http.StatusBadRequest, errors.New("prompt is required"))
 		return
 	}
+	if request.Key != "" && !validRevisionKey(request.Key, request.Thread) {
+		writeServiceError(w, http.StatusBadRequest, errors.New("a keyed revision requires thread_id and a 32-character lowercase hex idempotency_key"))
+		return
+	}
 	delivery := request.Delivery
 	if delivery == "" {
 		delivery = t3.ServiceOperatorMessageKindInput
@@ -1181,6 +1188,10 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if request.Thread != "" && request.Thread != thread {
+		writeServiceError(w, http.StatusConflict, errors.New("task thread changed before submission"))
+		return
+	}
 	// Retired/decommissioned routing authority is a synchronous product error,
 	// not a durable chat failure that the user has to notice asynchronously.
 	// This precheck is non-reserving; the framework queue transaction remains
@@ -1208,9 +1219,13 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 	if delivery == t3.ServiceOperatorMessageKindSteer {
 		wrapped = steeringPrompt(prompt)
 	}
-	message, err := c.service.QueueOperatorMessageKind(r.Context(), id, thread, wrapped, prompt, delivery)
+	if err := t3.ValidateServiceOperatorPrompt(wrapped); err != nil {
+		writeServiceError(w, http.StatusBadRequest, err)
+		return
+	}
+	message, err := c.service.QueueOperatorMessageWithKey(r.Context(), id, thread, wrapped, prompt, delivery, request.Key)
 	if err != nil {
-		if errors.Is(err, t3.ErrServiceWorkerAssignmentRevoked) {
+		if errors.Is(err, t3.ErrServiceWorkerAssignmentRevoked) || errors.Is(err, t3.ErrRevisionKeyConflict) {
 			writeServiceError(w, http.StatusConflict, err)
 		} else {
 			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("queue operator message: %w", err))
