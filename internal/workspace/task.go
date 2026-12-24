@@ -279,23 +279,45 @@ func ReadMetadata(state, id string) (Workspace, error) {
 	return record(state, id)
 }
 
+// checkoutPaths asks the same Git process about the worktree and its common
+// directory. These checks run on every open, including read-only task views.
+// Paths may contain line breaks, so only split an unambiguous two-line result.
+func checkoutPaths(ctx context.Context, path string) (string, string, error) {
+	out, err := git(ctx, path, "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", "", err
+	}
+	root, common, ok := strings.Cut(out, "\n")
+	if ok && !strings.Contains(common, "\n") && filepath.IsAbs(root) && filepath.IsAbs(common) {
+		return root, common, nil
+	}
+	// Preserve Git's exact spelling on unusual filesystems without assuming
+	// the stored paths are still accurate.
+	root, err = git(ctx, path, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", "", err
+	}
+	common, err = git(ctx, path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	return root, common, err
+}
+
 func Open(ctx context.Context, state, id string) (Workspace, error) {
 	w, err := record(state, id)
 	if err != nil {
 		return Workspace{}, err
 	}
-	for _, path := range []string{w.Repository, w.Path} {
-		root, err := git(ctx, path, "rev-parse", "--show-toplevel")
+	paths := []string{w.Repository}
+	if w.Path != w.Repository {
+		paths = append(paths, w.Path)
+	}
+	for _, path := range paths {
+		root, common, err := checkoutPaths(ctx, path)
 		if err != nil {
 			return Workspace{}, err
 		}
 		root, err = resolvePath(root)
 		if err != nil || root != path {
 			return Workspace{}, fmt.Errorf("task checkout %q no longer matches its recorded path", path)
-		}
-		common, err := git(ctx, path, "rev-parse", "--path-format=absolute", "--git-common-dir")
-		if err != nil {
-			return Workspace{}, err
 		}
 		common, err = resolvePath(common)
 		if err != nil || (w.GitCommonDir != "" && common != w.GitCommonDir) {

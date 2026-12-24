@@ -146,10 +146,8 @@ func createServiceBranchWorkspaceWithCreationLock(ctx context.Context, state str
 		return workspace.Workspace{}, "", "", fmt.Errorf("invalid turn snapshot checkpoint: %w", err)
 	}
 	refs := []string{commitRef, indexRef, metaRef}
-	for _, ref := range refs {
-		if err := workspace.MigrationObjectExists(ctx, item.Path, ref); err != nil {
-			return workspace.Workspace{}, "", "", fmt.Errorf("turn snapshot checkpoint is not present in the local workspace object store: %w", err)
-		}
+	if err := workspace.VerifyCheckpointRefs(ctx, item.Path, refs); err != nil {
+		return workspace.Workspace{}, "", "", fmt.Errorf("turn snapshot checkpoint is not present in the local workspace object store: %w", err)
 	}
 	newThread := t3.ServiceThreadID(newID)
 	if existing, openErr := workspace.Open(ctx, state, newID); openErr == nil {
@@ -406,11 +404,9 @@ func (c serviceControl) branch(w http.ResponseWriter, r *http.Request) {
 	}
 	refs := []string{commitRef, indexRef, metaRef}
 	if !remoteControl {
-		for _, ref := range refs {
-			if err := workspace.MigrationObjectExists(r.Context(), item.Path, ref); err != nil {
-				writeServiceError(w, http.StatusConflict, fmt.Errorf("turn snapshot checkpoint is not present in the local workspace object store: %w", err))
-				return
-			}
+		if err := workspace.VerifyCheckpointRefs(r.Context(), item.Path, refs); err != nil {
+			writeServiceError(w, http.StatusConflict, fmt.Errorf("turn snapshot checkpoint is not present in the local workspace object store: %w", err))
+			return
 		}
 	}
 	// Branch creation is deliberately cancellation-independent once mutation

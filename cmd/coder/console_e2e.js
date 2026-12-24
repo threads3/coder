@@ -4213,12 +4213,24 @@ async function main() {
     assert.deepEqual(branchConfirmation.actions, ['Create branch', 'Cancel'], 'branch action requires an explicit confirmation');
     assert.equal(branchConfirmation.focus, 'Create branch', 'branch confirmation keeps keyboard focus inside the inline choice');
     await runAccessibilityScan(cdp, 'branch confirmation');
+    const branchStarted = Date.now();
     await cdp.evaluate(`(() => {
+      performance.clearResourceTimings();
       const card = [...document.querySelectorAll('#transcriptList .transcript-message.assistant')].find((node) => node.textContent.includes('Tool path complete.'));
       [...card.querySelectorAll('.branch-actions button')].find((node) => node.textContent === 'Create branch').click();
     })()`);
-    await waitFor(async () => await cdp.evaluate(`state.selected && state.selected !== ${JSON.stringify(intake.task_id)} && !!state.selectedDetail && state.selectedDetail.task_id === state.selected`), 'branch task selection', 10000, 250);
-    const branchTaskID = await cdp.evaluate('state.selected');
+    // An isolated checkout can take longer than an ordinary detail read.
+    // Stop on a completed failure instead of timing out on the original task.
+    const branchSelection = await waitFor(() => cdp.evaluate(`(() => {
+      const ready = state.selected && state.selected !== ${JSON.stringify(intake.task_id)} && state.selectedDetail?.task_id === state.selected;
+      if (!ready && state.creatingBranchEntry) return null;
+      const request = performance.getEntriesByType('resource').find((entry) => new URL(entry.name).pathname.endsWith('/branch'));
+      return { taskID: ready ? state.selected : '', requestMs: request ? Math.round(request.duration) : null,
+        message: document.getElementById('message').textContent };
+    })()`), 'branch task selection', 30000, 250);
+    log('branch request ' + (branchSelection.requestMs ?? 'unmeasured') + ' ms, selection ' + (Date.now() - branchStarted) + ' ms');
+    assert.ok(branchSelection.taskID, 'branch ended without selecting its detail: ' + branchSelection.message);
+    const branchTaskID = branchSelection.taskID;
     const branchDetail = await apiRequest(baseURL, token, '/coder/v1/tasks/' + branchTaskID);
     const branchThread = await apiRequest(baseURL, token, '/v1/threads/' + encodeURIComponent(branchDetail.thread_id));
     const branchRuns = await apiRequest(baseURL, token, '/v1/threads/' + encodeURIComponent(branchDetail.thread_id) + '/runs');
