@@ -2194,15 +2194,15 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   overflow: hidden;
 }
 .markdown-table-tools {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  z-index: 1;
-  opacity: 0;
-  transition: opacity .15s ease;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px 5px 11px;
+  color: var(--muted);
+  font-size: 11px;
 }
-.markdown-table-wrap:hover .markdown-table-tools,
-.markdown-table-wrap:focus-within .markdown-table-tools { opacity: 1; }
+.markdown-table-tools button.copy-button { min-height: 28px; font-size: 11px; }
 .markdown-table-scroll { overflow-x: auto; }
 .markdown-table {
   border-collapse: collapse;
@@ -2225,6 +2225,57 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   vertical-align: top;
 }
 .markdown-table tbody tr:last-child td { border-bottom: none; }
+/* Data in a reply must not inherit list-style ellipses, regardless of
+   whether Studio is open. Leave the interactive file viewer unchanged. */
+.answer-table .markdown-table { table-layout: auto; font-variant-numeric: tabular-nums; }
+.answer-table .markdown-table :is(th,td) {
+  position: static;
+  min-width: 4.5em;
+  padding: 8px;
+  text-transform: none;
+  text-overflow: clip;
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  letter-spacing: normal;
+  font-size: 13px;
+}
+.answer-table .markdown-table tr { cursor: auto; }
+.answer-table .markdown-table-scroll:focus-visible { outline-offset: -3px; }
+.transcript-message.assistant .answer-table { container: reply / inline-size; }
+@container reply (max-width: 480px) {
+  .answer-table .answer-records { display: block; position: relative; }
+  .answer-table .answer-records thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+  .answer-table .answer-records th { padding: 0; min-width: 0; font-size: 0; line-height: 0; height: 0; border: 0; }
+  .answer-table .answer-records tbody { display: block; }
+  .answer-table .answer-records tbody tr {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(116px,100%), 1fr));
+    gap: 10px 14px;
+    padding: 12px;
+    border-top: 1px solid var(--border);
+  }
+  .answer-table .answer-records td {
+    display: block;
+    padding: 0;
+    min-width: 0;
+    text-align: left !important;
+    font-size: 14px;
+    border: 0;
+  }
+  .answer-table .answer-records td::before {
+    content: attr(data-label);
+    content: attr(data-label) / "";
+    display: block;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
+  .answer-table .answer-records td:first-child { font-weight: 650; }
+  .answer-table .answer-records td.long-answer-cell { grid-column: 1/-1; }
+  .markdown-table-tools button.copy-button { min-height: 36px; padding: 0 12px; font-size: 12px; }
+}
 .markdown-inline-code {
   padding: 1px 4px;
   border: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
