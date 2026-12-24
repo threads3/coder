@@ -256,27 +256,3 @@ func MigrationObjectExists(ctx context.Context, dir, rev string) error {
 	_, err := gitOffline(ctx, dir, "cat-file", "-e", rev+"^{object}")
 	return err
 }
-
-// CopyGitRefs copies exact fixed Git refs between two worktrees that share an
-// object database. It is used for local branch creation: checkpoint refs are
-// per-workspace recovery anchors, while their commit objects already live in
-// the common repository. The function deliberately does not rewrite refs or
-// fetch anything; a missing object/ref fails closed.
-func CopyGitRefs(ctx context.Context, sourceDir, targetDir string, refs []string) error {
-	if len(refs) == 0 {
-		return errors.New("copy Git refs requires at least one ref")
-	}
-	for _, ref := range refs {
-		if strings.TrimSpace(ref) == "" || strings.ContainsAny(ref, " \t\r\n") {
-			return fmt.Errorf("invalid Git ref %q", ref)
-		}
-		commit, err := gitOffline(ctx, sourceDir, "rev-parse", "--verify", ref+"^{commit}")
-		if err != nil {
-			return fmt.Errorf("resolve Git ref %s: %w", ref, err)
-		}
-		if _, err := gitOffline(ctx, targetDir, "update-ref", ref, commit); err != nil {
-			return fmt.Errorf("copy Git ref %s: %w", ref, err)
-		}
-	}
-	return nil
-}
