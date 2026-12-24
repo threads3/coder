@@ -7,6 +7,18 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Browser observations": "浏览器实测",
+    "Viewport {width} px · widest page {widest} px · {count} actions": "视口 {width} 像素 · 页面最宽 {widest} 像素 · 操作 {count} 次",
+    "The page was wider than the viewport.": "页面宽度超过视口，可能需要横向滚动。",
+    "{file} · {count} bytes": "{file} · {count} 字节",
+    "These measurements alone do not verify the contents.": "这些记录只反映页面行为，内容是否正确还需核对。",
+    "Browser check": "浏览器检查",
+    "Create report": "生成报告",
+    "{width} px · downloads {count}": "{width} 像素 · 下载 {count} 次",
+    "Actions and observed data": "操作步骤与实测数据",
+    "Open {path} offline at {width} px and run {count} actions": "离线打开 {path}，视口宽度 {width} 像素，执行 {count} 步操作",
+    "Runs scripts from the listed files in a fresh browser profile. Page text and download samples may be sent to the model.": "使用独立的临时浏览器运行所列文件里的脚本。页面文字和下载文件的部分内容可能发送给模型。",
+    "Checking {path} in an offline browser": "正在离线浏览器中检查 {path}",
     "Continue the unfinished work using the results already gathered. Prioritize missing deliverables. Preserve existing work and ask before repeating any action with an uncertain outcome.": "沿用已核实的结果，优先补齐缺少的交付物，只继续未完成的工作。保留已有成果，结果不确定的操作请先问我再重复执行。",
     "model calls": "模型调用次数",
     "input tokens": "输入 token 数",

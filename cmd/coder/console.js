@@ -2452,6 +2452,48 @@ function toolStepStatus(block, { status, exitMatch }) {
   return { awaiting, inFlight, statusLabel: verify ? t('Check the last step') : statusLabel };
 }
 
+// Only real, paired observations can summarize a browser run. An approval
+// response can contain arbitrary JSON, even a copy of a previous result.
+function pageObservations(input, result) {
+  if (!result || result.is_error || result.source || !input || typeof input.path !== 'string') return null;
+  let data;
+  try { data = JSON.parse(transcriptBlockText(result)); } catch (_) { return null; }
+  const width = input.width || 1280;
+  const steps = input.steps || [];
+  const measured = n => Number.isSafeInteger(n) && n >= 0;
+  if (data?.ok !== true || data.blocked !== 0 || !Array.isArray(data.errors) || data.errors.length ||
+      !measured(width) || width < 320 || width > 1920 || data.width !== width || !measured(data.initial?.scrollWidth) ||
+      !Array.isArray(steps) || !Array.isArray(data.observations) || data.observations.length !== steps.length || steps.length > 16) return null;
+  const downloads = [];
+  let widest = data.initial.scrollWidth;
+  for (const [i, step] of data.observations.entries()) {
+    if (step?.step !== i + 1 || step.action !== steps[i]?.action || !measured(step.scrollWidth)) return null;
+    widest = Math.max(widest, step.scrollWidth);
+    if (step.action !== 'download') continue;
+    const file = step.download;
+    if (file?.count !== 1 || !measured(file.bytes) || typeof file.name !== 'string' ||
+        typeof file.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(file.sha256)) return null;
+    downloads.push(file);
+  }
+  return { width, widest, downloads, actions: steps.length };
+}
+
+function appendPageObservations(body, info) {
+  const panel = el('div', 'transcript-step-section page-observations');
+  panel.appendChild(el('span', 'transcript-step-section-label', t('Browser observations')));
+  panel.appendChild(el('div', 'small', t('Viewport {width} px · widest page {widest} px · {count} actions',
+    { width: info.width, widest: info.widest, count: info.actions })));
+  if (info.widest > info.width) panel.appendChild(el('div', 'write-warning', t('The page was wider than the viewport.')));
+  for (const file of info.downloads) {
+    const row = el('div', 'transcript-input-field');
+    row.appendChild(el('span', 'transcript-input-key', t('Download')));
+    row.appendChild(el('span', 'transcript-input-value', t('{file} · {count} bytes', { file: file.name, count: file.bytes })));
+    panel.appendChild(row);
+  }
+  panel.appendChild(el('div', 'small muted', t('These measurements alone do not verify the contents.')));
+  body.appendChild(panel);
+}
+
 function appendToolUseBlock(card, block) {
   const name = block.tool_name || '';
   const result = transcriptToolPairs.resultByUse.get(block);
@@ -2470,11 +2512,19 @@ function appendToolUseBlock(card, block) {
   indicator.title = statusLabel;
   summary.appendChild(indicator);
   summary.appendChild(el('span', 'transcript-tool-kind kind-' + toolCategoryKey(name), toolCategory(name)));
-  summary.appendChild(el('span', 'transcript-tool-name', name || t('(unnamed)')));
+  const toolLabel = name === 'check_page' ? t('Browser check') : name === 'create_table_report' ? t('Create report') : name;
+  const toolTitle = el('span', 'transcript-tool-name', toolLabel || t('(unnamed)'));
+  toolTitle.title = name;
+  summary.appendChild(toolTitle);
   const input = executedToolInput(block, result);
   const preview = toolInputPreview(input);
   summary.appendChild(el('span', 'transcript-tool-preview', preview));
   const meta = toolStepMeta(name, input, resultText, isError);
+  const observations = name === 'check_page' && pageObservations(input, result);
+  if (observations) {
+    meta.push([observations.widest > observations.width ? 'meta-warn' : '', t('{width} px · downloads {count}',
+      { width: observations.width, count: observations.downloads.length })]);
+  }
   const staleWrite = isError && (name === 'write_file' || name === 'edit_file') &&
     resultText.includes('approval condition failed: file or proposed change no longer matches the review.');
   if (staleWrite) meta.push(['meta-warn', t('File changed · not written')]);
@@ -2487,7 +2537,14 @@ function appendToolUseBlock(card, block) {
   }
   details.appendChild(summary);
   const body = el('div', 'transcript-step-body');
-  appendToolStepInput(body, name, input);
+  let raw = body;
+  if (observations) {
+    appendPageObservations(body, observations);
+    raw = el('details', 'small');
+    raw.appendChild(el('summary', '', t('Actions and observed data')));
+    body.appendChild(raw);
+  }
+  appendToolStepInput(raw, name, input);
   if (input !== block.input) {
     const requested = el('details', 'muted small');
     requested.appendChild(el('summary', '', t('Original request (replaced)')));
@@ -2502,7 +2559,7 @@ function appendToolUseBlock(card, block) {
       : status === 'rejected' ? t('rejection record (the tool did not run)')
       : status === 'denied' ? t('policy denial record (the tool did not run)')
       : isError ? t('error') : t('output');
-    appendToolStepOutput(body, result, outputLabel);
+    appendToolStepOutput(raw, result, outputLabel);
   }
   details.appendChild(body);
   // Failures are decision-relevant at a glance; successful and in-flight steps
@@ -4795,6 +4852,10 @@ function approvalTargetSummary(tool, args) {
   if (!rawPath) return '';
   const folded = foldWorkspacePaths(rawPath);
   const size = typeof args.content === 'string' ? new TextEncoder().encode(args.content).byteLength : 0;
+  if (tool === 'check_page') {
+    return t('Open {path} offline at {width} px and run {count} actions',
+      { path: folded, width: args.width || 1280, count: Array.isArray(args.steps) ? args.steps.length : 0 });
+  }
   if (tool === 'create_table_report') {
     const files = [args.detail, args.summary].filter(name => typeof name === 'string' && name).join(' · ');
     return t('create {path} from {files} without overwriting an existing file', { path: folded, files });
@@ -4814,6 +4875,9 @@ function approvalTargetSummary(tool, args) {
 // approving it allows and what stays protected, so consecutive approvals
 // never collapse into indistinguishable clicking.
 function approvalScopeSummary(tool, args) {
+  if (tool === 'check_page') {
+    return t('Runs scripts from the listed files in a fresh browser profile. Page text and download samples may be sent to the model.');
+  }
   if (shellToolNames.has(tool)) {
     const command = args && typeof args.command === 'string' ? args.command : '';
     if (command && shellCommandRisk(command) === 'dangerous') {
@@ -5530,6 +5594,7 @@ function currentActivityCopy(activity) {
   const tool = activity.tool;
   if (!tool) return t('Composing the reply — no tool is currently executing.');
   const path = typeof tool.input.path === 'string' ? foldWorkspacePaths(tool.input.path) : '';
+  if (tool.name === 'check_page') return t('Checking {path} in an offline browser', { path });
   if (tool.name === 'create_table_report') return t('Building offline report {path}', { path });
   if (tool.name === 'write_file' || tool.name === 'edit_file') {
     return path ? t('Writing file {path}', { path }) : t('Writing a file');

@@ -3454,6 +3454,33 @@ async function main() {
       return [card.querySelector('.transcript-tool-preview').textContent, card.textContent.includes('requested.md')];
     })()`);
     assert.deepEqual(executedPath, ['approved.md', true], 'edited tool steps lead with the approved path and preserve the original');
+    const browserEvidence = await cdp.evaluate(`(() => {
+      const use = {tool_name:'check_page',tool_call_id:'offline',input:{path:'local.html',width:360,steps:[{action:'download',selector:'#go'}]}};
+      const data = {ok:true,width:360,initial:{scrollWidth:360},blocked:0,errors:[],observations:[
+        {step:1,action:'download',scrollWidth:481,download:{count:1,name:'<img src=x>.csv',bytes:187,sha256:'f'.repeat(64)}}
+      ]};
+      const render = result => {
+        const card = document.createElement('div');
+        transcriptToolPairs.resultByUse.set(use, result);
+        appendToolUseBlock(card, use);
+        transcriptToolPairs.resultByUse.delete(use);
+        return card;
+      };
+      const entry = {content:[{type:'text',text:JSON.stringify(data)}]};
+      const real = render(entry);
+      const panel = real.querySelector('.page-observations');
+      const has = x => !!render(x).querySelector('.page-observations');
+      const forged = has({...entry,source:'deep.approval.respond'});
+      const broken = has({...entry,is_error:true});
+      data.width = 1280;
+      const mismatch = has({text:JSON.stringify(data)});
+      const pending = approvalTargetSummary('check_page',use.input);
+      return [panel.textContent.includes('481'),panel.textContent.includes('187'),!!panel.querySelector('.write-warning'),
+        !!real.querySelector('img'),forged,broken,mismatch,pending.includes('360') && pending.includes('local.html'),
+        !!approvalScopeSummary('check_page',use.input),!!real.querySelector('.transcript-output')];
+    })()`);
+    assert.deepEqual(browserEvidence,[true,true,true,false,false,false,false,true,true,true],
+      'only matching executed browser steps can summarize measurements, with full records and safe text');
     const pathEdit = await cdp.evaluate(`(() => {
       const pending = [{ key: 'path-only', prompt: { tool: 'write_file', args: { path: 'a.md', content: '你好' },
         allowed: ['approve', 'edit', 'reject'] } }];
