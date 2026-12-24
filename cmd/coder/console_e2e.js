@@ -3302,8 +3302,15 @@ async function main() {
     log('separate model question, opt-in context and task draft preservation verified');
     await waitFor(async () => {
       await cdp.evaluate('refreshDetail(false)');
-      return cdp.evaluate(`state.selectedDetail.artifacts?.patch?.files > 0`);
-    }, 'worker saved a real CSV patch', 20000, 250);
+      return cdp.evaluate(`(() => {
+        const detail = state.selectedDetail;
+        const runs = state.runs.get(detail.task_id);
+        return detail.artifacts?.patch?.files > 0 && detail.branch_snapshots?.length > 0 &&
+          latestTaskRun(detail, runs?.items)?.status === 'done' &&
+          state.statuses.get(detail.task_id)?.status === 'ready' &&
+          !(detail.operator_messages || []).some(row => ['queued', 'admitting'].includes(row.state));
+      })()`);
+    }, 'worker completed queued turns and saved a real CSV patch', 20000, 250);
     await cdp.evaluate(`(() => {
       setDetailTab('chat');
       if (document.querySelector('#studioPane').hidden) document.querySelector('#studioToggle').click();
@@ -3378,6 +3385,20 @@ async function main() {
       })()`);
       await waitFor(async () => cdp.evaluate(`document.querySelector('#studioBody .cell-change del')?.textContent === '175' &&
         document.querySelector('#studioBody .cell-change ins')?.textContent === '195'`), 'the changed cell is paired with its old value');
+      // Simulate a fresh artifact receipt while the operator is reading
+      // two versions. Retain both the chosen baseline and the inspected bytes.
+      assert.deepEqual(await cdp.evaluate(`(() => {
+        const original = state.selectedDetail;
+        const update = structuredClone(original);
+        update.artifacts.patch.generated_at = '2099-01-01T00:00:00Z';
+        const selected = document.querySelector('#studioBody .compare-version').value;
+        studio.sync(update);
+        studio.sync(original);
+        return [!!document.querySelector('#studioBody .studio-update'),
+          document.querySelector('#studioBody .compare-version')?.value === selected,
+          document.querySelector('#studioBody .cell-change del')?.textContent,
+          document.querySelector('#studioBody .cell-change ins')?.textContent];
+      })()`), [true, true, '175', '195']);
       await runAccessibilityScan(cdp, 'studio comparison');
       await cdp.evaluate(`(() => {
         const choice = document.querySelector('#studioBody .file-version');

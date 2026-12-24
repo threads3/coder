@@ -96,6 +96,8 @@ function createSideQuestion() {
       source.hidden = false;
       controls();
       quote.focus();
+      quote.setSelectionRange(0, 0);
+      quote.scrollTop = 0;
     }
     const latest = makeButton('secondary small question-latest', t('Include latest reply'), () => include(excerpt()));
     const draft = makeButton('secondary small question-draft', t('Include task draft'), () => include($('revisionPrompt').value));
@@ -131,7 +133,10 @@ function createSideQuestion() {
       add.hidden = busy || !source.hidden || (latest.hidden && draft.hidden && previous.hidden);
       caption.textContent = busy ? t('Asking…') : t('Ask only');
     }
-    question.addEventListener('input', () => { send.disabled = !question.value.trim() || !!pending; });
+    question.addEventListener('input', () => {
+      send.disabled = !question.value.trim() || !!pending;
+      if (!pending) status.textContent = '';
+    });
 
     function renderAnswer(prompt, answer) {
       lastAnswer = answer.text;

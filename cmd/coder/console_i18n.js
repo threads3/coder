@@ -7,6 +7,7 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Task files updated. You are still viewing the earlier copy.": "任务文件有更新，当前仍显示上次读取的内容。",
     "Ask only": "只提问",
     "Get an explanation without sending instructions to the task. No tools or files are available to this request.": "单独问模型，当前任务照常进行。这次提问不能调用工具或读取文件。",
     "Your question": "你的问题",

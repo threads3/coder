@@ -23,9 +23,17 @@ Use **⌘ K** on macOS or **Ctrl K** on Windows and Linux to search sessions, fi
 
 The Models page identifies the default for new tasks and whether it came from the startup flag, a saved setting or automatic selection. A model chosen for an individual task takes priority.
 
+## Ask a question while work continues
+
+Use **Ask only** for a separate explanation, for example “Why is the overall rate different from the mean of three daily rates?” Add the latest reply, your draft or the last explanation if helpful. Review the reference text before sending. Only your question and the reference shown go to the task's model as user input. There are no tools, file access or automatic instructions to the task. This is a separate request and may incur a charge even if you stop waiting.
+
+Close the window and reopen it on the same task to see the last answer. Switching away or reloading clears it. **Quote in task draft** appends the explanation for you to review and send. This feature is available for tasks backed by the connected service's shared SQL store.
+
+API clients can send an authenticated `POST /coder/v1/tasks/{id}/question` with the current `thread_id`, `model`, `question` (up to 4,000 characters) and optional `quoted_context` (up to 8,000 characters). A stale task or model returns a conflict. A timeout does not tell you whether the provider processed the request.
+
 ## Continue a task and compare versions
 
-- In **Studio → Preview**, pick the current copy or a saved turn. **Compare** shows changes against the turn you choose. For complete CSV and TSV tables with matching headers and row labels, changed cells show both values. Other text uses a bounded line comparison. The format check covers structure only. Verify totals separately.
+- In **Studio → Preview**, pick the current copy or a saved turn. **Compare** shows changes against the turn you choose. For complete CSV and TSV tables with matching headers and row labels, changed cells show both values. Other text uses a bounded line comparison. If task files change during a comparison, the console keeps both displayed versions until you leave the view or refresh them. The format check covers structure only. Verify totals separately.
 - In a complete, format-checked CSV or TSV preview (up to 200 rows including the header and 40 columns), select a header to sum that column. Select another total as the divisor to calculate a percentage. The first record is treated as a header. Rows starting with Total, Subtotal, Grand Total or their supported Chinese equivalents are initially excluded. Check the row count and include them if appropriate. Empty cells, identifiers with leading zeros, formulas and formatted values block a sum. Review the data and the chosen columns separately.
 - Use arrow keys inside the table and press Enter to select a cell. **Quote in chat** adds the file, cell, header, value and first-column label to your draft, with long values shortened. Check the content before sending. Switch to the current file or branch from a historical turn to make a change.
 - **Download** takes the exact bytes shown in a preview. Text previews are limited to 512 KiB. A larger file can be downloaded separately. The file list marks attachments supplied at intake and shows other files first. **Open results** automatically previews one standalone CSV, TSV, Markdown or plain text output.

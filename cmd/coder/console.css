@@ -4187,3 +4187,6 @@ button.launcher-item {
 @media(max-width:360px) {
   #askOnly svg, #studioToggle svg { display: none; }
 }
+
+.studio-update { padding: 10px 12px; background: var(--accent-soft); border: 1px solid var(--border); border-radius: 10px; }
+.studio-update span { flex: 1 1 160px; color: var(--text-strong); line-height: 1.5; }
