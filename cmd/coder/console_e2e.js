@@ -269,8 +269,7 @@ async function apiRequest(baseURL, token, pathName, body) {
 }
 
 let completionID = 0;
-function writeChatCompletion(response, delta, finish) {
-  const id = 'console-e2e-model-' + (++completionID);
+function writeChatCompletion(response, delta, finish, id = 'console-e2e-model-' + (++completionID)) {
   response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
   const chunk = (part, finishReason) => {
     response.write('data: ' + JSON.stringify({
@@ -610,15 +609,18 @@ async function startModelFixture() {
         // Keep the actual worker inside the request while the browser submits.
         // The first call returns a tool, the second a final answer. Both
         // receive guidance, but only the former has another in-turn step.
+        // A compatible provider can reuse a response ID. The third request
+        // must still contain one paired tool call/result from the first.
+        const repeatedID = 'guidance-response';
         if (guidance.calls.length === 1) {
           guidance.respond = () => writeChatCompletion(response, {
             role: 'assistant', tool_calls: [{
               index: 0, id: 'guidance-first', type: 'function',
               function: { name: 'bash', arguments: JSON.stringify({ command: 'printf guidance-output' }) },
             }],
-          }, 'tool_calls');
+          }, 'tool_calls', repeatedID);
         } else if (guidance.calls.length === 2) {
-          guidance.respond = () => writeChatCompletion(response, { role: 'assistant', content: 'Live step complete.' }, 'stop');
+          guidance.respond = () => writeChatCompletion(response, { role: 'assistant', content: 'Live step complete.' }, 'stop', repeatedID);
         } else {
           writeChatCompletion(response, { role: 'assistant', content: 'Next turn received.' }, 'stop');
         }

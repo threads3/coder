@@ -6,7 +6,7 @@ require (
 	charm.land/bubbletea/v2 v2.2.0
 	github.com/go-sql-driver/mysql v1.10.1
 	github.com/jackc/pgx/v5 v5.9.2
-	github.com/threads3/threads3 v0.4.1-0.20261224071517-f9a5b546433f
+	github.com/threads3/threads3 v0.4.1-0.20261224074829-0a8a433f4b1a
 	github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212202710-8ef776a7eb89
 	github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212202710-8ef776a7eb89
 	mvdan.cc/sh/v3 v3.14.1

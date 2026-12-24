@@ -90,8 +90,8 @@ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UV
 github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
-github.com/threads3/threads3 v0.4.1-0.20261224071517-f9a5b546433f h1:6bQNMvD30WDvgbmfqzN8w3gzgzfgMCZE15dEU02Tl5Y=
-github.com/threads3/threads3 v0.4.1-0.20261224071517-f9a5b546433f/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
+github.com/threads3/threads3 v0.4.1-0.20261224074829-0a8a433f4b1a h1:RIgqTReNUSeVSKJe/psi4XHEGWbkzyvIR3fmvCoPTrs=
+github.com/threads3/threads3 v0.4.1-0.20261224074829-0a8a433f4b1a/go.mod h1:ZdmYwQnSlsNAtI0pjYx4wlI2CwZ7ZXke3JCPRXuMyJs=
 github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212202710-8ef776a7eb89 h1:IHkGIUcdVnZSpY7KopKkpKFNFXzeCw+g5IY3hl7x9vI=
 github.com/threads3/threads3/integrations/store/mysql v0.4.1-0.20261212202710-8ef776a7eb89/go.mod h1:QweSY4Lg7MRC1g8pzHnHFITGSwGSs2XmENoqHB2x+k8=
 github.com/threads3/threads3/integrations/store/postgres v0.4.1-0.20261212202710-8ef776a7eb89 h1:eqUPo5FCzntBOzETxNS7xCbWk4R3kpJO3iQj3Gt8EVc=
