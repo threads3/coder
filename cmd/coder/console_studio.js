@@ -126,11 +126,16 @@ function createStudio() {
     sync(state.selectedDetail, tab === 'terminal' || (!tab && (!patch?.available || patch.empty)));
   }
 
-  function revealDraft(text) {
+  function revealDraft(text, source) {
+    if (source && (state.selectedDetail?.task_id !== source.task_id || state.selectedDetail?.thread_id !== source.thread_id)) {
+      setMessage(t('Open the current task again before quoting this cell.'));
+      return;
+    }
     if (state.editingOperatorMessage || state.queueingRevision) {
       setMessage(t('Finish editing or sending your current message before adding a reference.'));
       return;
     }
+    if (source && !document.querySelector('[data-detail-tab="chat"].active')) setDetailTab('chat');
     if (!wide && !pane.hidden) toggle.click();
     const prompt = $('revisionPrompt');
     if (!prompt.value.includes(text)) {
@@ -240,7 +245,7 @@ function createStudio() {
     view.append(hint(t('loading…')));
     filePreview.read(detail.task_id, path, selected, request.signal).then(data => {
       if (request.signal.aborted || !view.isConnected) return;
-      filePreview.render(view, path, data, detail, selected, request.signal);
+      filePreview.render(view, path, data, detail, selected, request.signal, revealDraft);
       copy = data;
       download.disabled = false;
       compare.disabled = !copy.bytes;
@@ -383,5 +388,5 @@ function createStudio() {
       sync(state.selectedDetail);
     }).observe(content);
   }
-  return { sync, transcript, install };
+  return { sync, transcript, install, revealDraft };
 }

@@ -5989,7 +5989,7 @@ function appendDeliveredFilesSection(view, files) {
         try {
           const data = await filePreview.read(taskID, file.path, turn, request.signal);
           if (request.signal.aborted || !content.isConnected) return;
-          filePreview.render(content, file.path, data, detail, turn, request.signal);
+          filePreview.render(content, file.path, data, detail, turn, request.signal, studio.revealDraft);
           preview = data.blob;
           delete download.dataset.pendingRead;
           download.disabled = false;

@@ -136,7 +136,7 @@ const filePreview = (() => {
     return wrap;
   }
 
-  function render(container, path, data, detail, turn, signal) {
+  function render(container, path, data, detail, turn, signal, revealDraft) {
     container.replaceChildren(facts(data));
     if (!data.blob) {
       container.append(el('p', 'muted small', staticPreview.raster.test(path)
@@ -160,7 +160,14 @@ const filePreview = (() => {
     }
     const table = tabular(path, data);
     if (table?.rows.length) {
-      container.append(renderTable(table.rows));
+      const wrap = renderTable(table.rows);
+      if (tableInspect.eligible(table, data.check)) {
+        const quote = !turn && revealDraft ? text => {
+          if (!signal?.aborted && wrap.isConnected) revealDraft(text, detail);
+        } : null;
+        tableInspect.mount(wrap, table.rows, path, quote);
+      }
+      container.append(wrap);
       if (table.cropped) container.append(el('p', 'muted small', t('Showing up to 200 rows and 40 columns. Download for all values.')));
       return;
     }

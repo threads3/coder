@@ -4073,3 +4073,35 @@ button.launcher-item {
 .studio-command mark { background: #fce078; color: #28220f; border-radius: 3px; }
 .studio-command pre.studio-input { max-height: 11em; overflow: auto; }
 .command-results .studio-hint { margin-bottom: 6px; }
+
+/* Inspect the exact CSV/TSV currently displayed. Keep the toolbar outside
+   the table scroller so totals remain visible across long or wide tables. */
+.table-inspector { padding: 10px 12px; color: var(--muted); font-size: 12px; line-height: 1.5; border-bottom: 1px solid var(--border); }
+.table-inspector :is(.table-result, .table-options):not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; overflow-wrap: anywhere; }
+.table-field { color: var(--text-strong); font-weight: 600; }
+.table-value { margin-inline-start: auto; color: var(--accent); font-size: 15px; font-weight: 660; white-space: pre-wrap; }
+.table-options { margin-top: 6px; }
+.table-options .table-divisor { width: auto; max-width: 100%; min-width: 0; font-size: 12px; }
+.table-options .table-summary { display: flex; align-items: center; color: var(--text); font-size: 12px; font-weight: 450; }
+.table-options .table-clear { margin-inline-start: auto; }
+.inspect-table .markdown-table-scroll { max-height: min(54vh, 540px); scroll-padding-top: 55px; }
+.inspect-table .markdown-table { border-spacing: 0; border-collapse: separate; }
+.delivered-file-preview .inspect-table .markdown-table :is(td, th) { padding: 0; }
+.inspect-table th { position: sticky; top: 0; z-index: 1; background: var(--panel-muted); }
+.inspect-table .table-cell {
+  display: block; width: 100%; height: auto; min-height: 38px; padding: 9px clamp(6px, 1.6cqw, 12px);
+  color: inherit; text-align: inherit; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: transparent; box-shadow: none; border: none; border-radius: 0; outline-offset: -2px;
+}
+.inspect-table th .table-cell { max-height: min(8em, 15vh); overflow: auto; }
+.inspect-table .table-cell:hover, .inspect-table .selected-column .table-cell {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+.inspect-table .table-cell[aria-pressed=true] {
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent);
+  box-shadow: inset 0 -2px var(--accent);
+}
+@media (max-width: 760px) {
+  .inspect-table .table-cell, .table-options :is(button,select,label) { min-height: 44px; }
+  .inspect-table .markdown-table-scroll { max-height: 42dvh; }
+}

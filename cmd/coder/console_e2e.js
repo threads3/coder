@@ -3272,7 +3272,35 @@ async function main() {
       document.querySelector('[data-studio="preview"]').click();
     })()`);
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#studioBody .file-preview-table')?.textContent.includes('North175')`), 'real CSV preview');
+    const checkedColumn = await cdp.evaluate(`(() => {
+      const header = document.querySelector('#studioBody [data-cell="B1"]');
+      header.focus();
+      header.click();
+      return document.querySelector('#studioBody .table-value').textContent;
+    })()`);
+    assert.equal(checkedColumn, 'Sum 295');
     await runAccessibilityScan(cdp, 'studio preview');
+    const cellDraft = await cdp.evaluate(`(() => {
+      const prompt = document.querySelector('#revisionPrompt');
+      const previous = prompt.value;
+      const requests = state.queueingRevision;
+      prompt.value = 'keep my draft';
+      prompt.dispatchEvent(new Event('input', { bubbles: true }));
+      const header = document.querySelector('#studioBody [data-cell="B1"]');
+      header.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      const cell = document.activeElement;
+      cell.click();
+      document.querySelector('#studioBody .table-cite').click();
+      const actual = [cell.dataset.cell, prompt.value, document.activeElement === prompt, requests === state.queueingRevision];
+      prompt.value = previous;
+      prompt.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#studioBody .table-clear').click();
+      return actual;
+    })()`);
+    assert.equal(cellDraft[0], 'B2');
+    assert.ok(cellDraft[1].startsWith('keep my draft\n'));
+    assert.ok(cellDraft[1].includes('"report.csv" · B2 · "total" · "175" · A2 = "North"'));
+    assert.deepEqual(cellDraft.slice(2), [true, true]);
     await verifyVisualPreview(cdp);
     assert.equal(await cdp.evaluate(`(() => {
       const pane = document.querySelector('#studioPane');
@@ -3320,6 +3348,10 @@ async function main() {
       })()`);
       await waitFor(async () => cdp.evaluate(`document.querySelector('#studioBody table')?.textContent.includes('North175') &&
         !!document.querySelector('#studioBody .file-facts .valid')`), 'checked historical preview');
+      assert.equal(await cdp.evaluate(`(() => {
+        document.querySelector('#studioBody [data-cell="B2"]').click();
+        return !!document.querySelector('#studioBody .table-cite');
+      })()`), false, 'historical cells cannot be cited as if they were current');
       const number = await cdp.evaluate(`document.querySelector('#studioBody .download-file').dataset.version`);
       await cdp.evaluate(`document.querySelector('#studioBody .download-file').click()`);
       const past = path.join(downloads, 'report-v' + number + '.csv');
