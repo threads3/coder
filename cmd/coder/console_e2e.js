@@ -1711,7 +1711,7 @@ async function main() {
     assert.equal(chineseHome.newButton, '新建');
     assert.equal(chineseHome.permissionOption, '每次询问');
     assert.equal(chineseHome.languageButton, 'English', 'language control offers the other language');
-    assert.equal(chineseHome.runTitle, 'coder 正在工作');
+    assert.equal(chineseHome.runTitle, '处理中…');
     assert.equal(chineseHome.stopText, '停止');
     assert.equal(chineseHome.userEvidence, 'Cancel', 'user evidence must never be dictionary-translated even when it matches UI text');
     assert.equal(chineseHome.evidenceVerdict, '已记录精确的成功测试证据');
@@ -2136,61 +2136,48 @@ async function main() {
     }, 'session filter must match the exact issue reference displayed in the row');
 
     const chatRunStrip = await cdp.evaluate(`(() => {
-      renderChatRunStatus({ items: [{ id: 'run-chat-fixture', status: 'running' }] });
-      const result = {
-        visible: !document.querySelector('#chatRunStatus').classList.contains('hidden'),
-        title: document.querySelector('#chatRunStatusTitle')?.textContent || '',
-        copy: document.querySelector('#chatRunStatusCopy')?.textContent || '',
-        stripTitle: document.querySelector('#chatRunStatus')?.getAttribute('title') || '',
-        stopEnabled: !document.querySelector('#chatCancelRunButton')?.disabled,
+      const strip = $('chatRunStatus');
+      const fakeFinal = document.createElement('div');
+      const show = status => {
+        renderChatRunStatus({items: [{id: 'run-chat-fixture', status}]});
+        if ($('transcriptList').querySelector('.transcript-thinking')) throw new Error('Duplicate run status in chat');
+        return [!strip.classList.contains('hidden'), $('chatRunStatusTitle').textContent, !$('chatCancelRunButton').disabled];
       };
-      renderChatRunStatus(state.runs.get(state.selected) || { items: [] });
-      return result;
-    })()`);
-    assert.equal(chatRunStrip.visible, true);
-    assert.equal(chatRunStrip.title, 'coder is working');
-    assert.equal(chatRunStrip.copy.includes('run-chat-fixture'), false, 'near-composer run copy must not lead with routing/debug identifiers');
-    assert.equal(chatRunStrip.copy, 'You can keep typing. Stop takes effect at the next safe point.');
-    assert.equal(chatRunStrip.stripTitle, 'run run-chat-fixture', 'exact run id remains inspectable without dominating chat copy');
-    assert.equal(chatRunStrip.stopEnabled, true);
-    const thinking = await cdp.evaluate(`(() => {
-      const previousRuns = state.runs;
       try {
-        const taskID = state.selectedDetail.task_id;
-        state.runs = new Map([[taskID, { items: [{ id: 'run-thinking-fixture', status: 'running' }] }]]);
-        updateThinkingIndicator();
-        const running = document.querySelector('#transcriptList > .transcript-thinking');
-        const runningInfo = { last: document.querySelector('#transcriptList').lastElementChild === running, role: running?.getAttribute('role') || '', text: running?.textContent || '' };
-        // A trailing plain-text assistant message is the finished final
-        // answer: the run is finalizing the workspace, not thinking, and the
-        // heartbeat must say so instead of contradicting the visible answer.
-        const fakeFinal = document.createElement('div');
+        const running = show('running');
+        const role = strip.getAttribute('role');
+        const copy = $('chatRunStatusCopy').textContent;
+        const stripTitle = strip.title;
+        // A visible final answer means the worker is wrapping up the workspace.
         fakeFinal.className = 'transcript-message assistant';
         fakeFinal.textContent = 'final answer fixture';
-        document.querySelector('#transcriptList').appendChild(fakeFinal);
-        state.runs = new Map([[taskID, { items: [{ id: 'run-thinking-fixture', status: 'running' }] }]]);
-        updateThinkingIndicator();
-        const wrappingText = document.querySelector('#transcriptList > .transcript-thinking')?.textContent || '';
+        $('transcriptList').appendChild(fakeFinal);
+        const wrapping = show('running');
+        const previous = state.selectedDetail.operator_messages;
+        let next;
+        try {
+          state.selectedDetail.operator_messages = [{id:'waiting', run_id:'run-chat-fixture'}];
+          next = show('running');
+        } finally {
+          state.selectedDetail.operator_messages = previous;
+        }
         fakeFinal.remove();
-        state.runs = new Map([[taskID, { items: [{ id: 'run-thinking-fixture', status: 'queued' }] }]]);
-        updateThinkingIndicator();
-        const queuedText = document.querySelector('#transcriptList > .transcript-thinking')?.textContent || '';
-        state.runs = new Map([[taskID, { items: [{ id: 'run-thinking-fixture', status: 'done' }] }]]);
-        updateThinkingIndicator();
-        return { ...runningInfo, wrappingText, queuedText, removed: !document.querySelector('#transcriptList > .transcript-thinking') };
+        const queued = show('queued');
+        const hiddenWhenDone = !show('done')[0];
+        return {role, running, wrapping, next, queued, hiddenWhenDone, copy, stripTitle};
       } finally {
-        state.runs = previousRuns;
-        updateThinkingIndicator();
+        fakeFinal.remove();
+        renderChatRunStatus(state.runs.get(state.selected) || {items: []});
       }
     })()`);
-    assert.deepEqual(thinking, {
-      last: true,
-      role: 'status',
-      text: 'coder is thinking…',
-      wrappingText: 'coder is wrapping up…',
-      queuedText: 'Waiting for a worker to start…',
-      removed: true,
-    }, 'live run shows a heartbeat row at the end of the conversation and removes it when the run ends');
+    assert.equal(chatRunStrip.role, 'status');
+    assert.deepEqual(chatRunStrip.running, [true, 'Working…', true]);
+    assert.deepEqual(chatRunStrip.wrapping, [true, 'Wrapping up…', true]);
+    assert.deepEqual(chatRunStrip.next, [true, 'Working…', true], 'prior reply does not describe the next run');
+    assert.deepEqual(chatRunStrip.queued, [true, 'Waiting for a worker…', true]);
+    assert.equal(chatRunStrip.hiddenWhenDone, true);
+    assert.equal(chatRunStrip.copy.includes('run-chat-fixture'), false, 'the near-composer copy omits routing identifiers');
+    assert.equal(chatRunStrip.stripTitle, 'run run-chat-fixture', 'the exact run id remains inspectable');
     const resultsDefault = await cdp.evaluate(`(() => {
       const original = loadArtifact;
       const previousArtifacts = state.selectedDetail.artifacts;
@@ -2755,9 +2742,8 @@ async function main() {
     const toolRender = await cdp.evaluate(`(() => {
       const host = document.createElement('div');
       document.body.appendChild(host);
-      const names = new Map([['call-1', 'bash']]);
-      renderTranscriptBlock(host, { type: 'tool_use', tool_call_id: 'call-1', tool_name: 'bash', input: { command: 'go test ./...' } }, names);
-      renderTranscriptBlock(host, { type: 'tool_result', tool_call_id: 'call-1', is_error: true, content: [{ type: 'text', text: 'failure output' }] }, names);
+      renderTranscriptBlock(host, { type: 'tool_use', tool_call_id: 'call-1', tool_name: 'bash', input: { command: 'go test ./...' } });
+      renderTranscriptBlock(host, { type: 'tool_result', tool_call_id: 'call-1', tool_name: 'bash', is_error: true, content: [{ type: 'text', text: 'failure output' }] });
       const result = {
         useDetails: !!host.querySelector('details.transcript-tool'),
         resultDetails: !!host.querySelector('details.transcript-tool-result'),
@@ -2771,7 +2757,7 @@ async function main() {
     assert.deepEqual(toolRender, {
       useDetails: true,
       resultDetails: true,
-      resultOpen: true,
+      resultOpen: false,
       correlatedName: 'bash',
       preview: 'go test ./...',
     });
@@ -2795,7 +2781,7 @@ async function main() {
           message('assistant', [editUse]), message('user', [editResult]),
           message('assistant', [patchUse, pendingUse]),
         ]);
-        for (const block of [failUse, failResult, warnUse, warnResult, editUse, editResult, patchUse, pendingUse]) renderTranscriptBlock(host, block, new Map());
+        for (const block of [failUse, failResult, warnUse, warnResult, editUse, editResult, patchUse, pendingUse]) renderTranscriptBlock(host, block);
         const steps = [...host.querySelectorAll('details.transcript-step')];
         const stepInfo = (step) => ({
           status: step.querySelector('.transcript-step-status').getAttribute('aria-label'),
@@ -2825,7 +2811,7 @@ async function main() {
     assert.deepEqual(pairedSteps, {
       steps: 5,
       separateResults: 0,
-      fail: { status: 'failed', open: true, meta: '', preview: 'go test ./...' },
+      fail: { status: 'failed', open: false, meta: '', preview: 'go test ./...' },
       failOutput: 'FAIL pkg',
       command: 'go test ./...',
       warn: { status: 'exit 1', open: false, meta: 'exit 1', preview: 'grep -q missing file' },
@@ -2887,7 +2873,8 @@ async function main() {
           const stepID = prefix + '-step-' + (index + 1);
           entries.push({ id: stepID, seq: entries.length + 1, parent, time: '2026-12-14T12:00:00Z', type: 'step', data: {} });
           const messageID = prefix + '-' + (index + 1);
-          entries.push(entry(messageID, entries.length + 1, stepID, block.type === 'tool_result' ? 'user' : 'assistant', [block]));
+          const content = Array.isArray(block) ? block : [block];
+          entries.push(entry(messageID, entries.length + 1, stepID, block.type === 'tool_result' ? 'user' : 'assistant', content));
           parent = messageID;
         });
         return { loaded: true, items: entries, truncated: false, headInputKeys: [] };
@@ -2913,14 +2900,27 @@ async function main() {
         { type: 'text', text: 'intermediate assistant text' },
         use('call-j', 'after text'), result('call-j', 'after output', false),
       ]);
+      // A private thinking block, blank text and durable bookkeeping can all
+      // arrive in different wire messages without adding any visible prose.
+      const thought = {type:'thinking', text:'private fixture'};
+      const mixed = chain('activity-mixed', [
+        use('time', 'date -u'), result('time', 'today', false),
+        thought, {type:'text', text:'  '},
+        [thought, {type:'text', text:''}, {type:'tool_use', tool_call_id:'web', tool_name:'web_fetch',
+          input:{url:'https://example.org/forecast?limit=7'}}],
+        result('web', 'tool call denied by policy: web_fetch', true),
+        use('shell', 'curl https://example.org/forecast'), result('shell', '[exit code: 1]', false),
+      ]);
       const liveUseE = use('call-live-e', 'live first command');
       const liveResultE = result('call-live-e', 'live first output', false);
       const liveUseF = use('call-live-f', 'live second command');
       const liveUseG = use('call-live-g', 'live third command');
-      const liveResultF = result('call-live-f', 'live second output', false);
+      const liveResultF = result('call-live-f', 'failure while still expanded', true);
       const liveResultG = result('call-live-g', 'live third output', false);
-      const liveIncomplete = chain('activity-live', [liveUseE, liveResultE, liveUseF, liveUseG]);
-      const liveComplete = chain('activity-live', [liveUseE, liveResultE, liveUseF, liveResultF, liveUseG, liveResultG]);
+      const liveStart = [liveUseE, liveResultE, liveUseF, liveUseG];
+      const liveIncomplete = chain('activity-live', liveStart);
+      const liveFailed = chain('activity-live', [...liveStart, liveResultF]);
+      const liveComplete = chain('activity-live', [...liveStart, liveResultF, liveResultG]);
       const reusedComplete = chain('activity-reused', [
         use('call-reused', 'first repeated command'), result('call-reused', 'first repeated output', false),
         use('call-reused', 'second repeated command'), result('call-reused', 'second repeated output', false),
@@ -2929,88 +2929,139 @@ async function main() {
         use('call-open-reused', 'first open repeated command'), result('call-open-reused', 'first open repeated output', false),
         use('call-open-reused', 'second open repeated command'), use('call-open-reused', 'third open repeated command'),
       ]);
+      const group = () => $('transcriptList').querySelector('.transcript-activity-group');
+      const count = kind => group()?.querySelector('summary .transcript-activity-' + kind)?.textContent || '';
+      const toggle = node => new Promise(resolve => {
+        node.addEventListener('toggle', resolve, {once:true});
+        node.querySelector('summary').click();
+      });
       try {
         renderTranscript(successful);
         const firstGroup = document.querySelector('.transcript-activity-group');
         const initial = {
+          logsOnly: $('detailContent').classList.contains('studio-wide') && $('studioPane').hidden,
           groups: document.querySelectorAll('.transcript-activity-group').length,
           open: !!(firstGroup && firstGroup.open),
-          summary: firstGroup ? firstGroup.querySelector('summary').textContent : '',
+          summary: [count('state'), count('count')],
           nestedMessages: firstGroup ? firstGroup.querySelectorAll('.transcript-activity-items > .transcript-message').length : -1,
           nestedOutputs: firstGroup ? firstGroup.querySelectorAll('.transcript-output').length : -1,
         };
-        firstGroup.open = true;
-        firstGroup.dispatchEvent(new Event('toggle'));
+        await toggle(firstGroup);
+        initial.visibleToolHeaders = [...firstGroup.querySelectorAll('.transcript-role-name')]
+          .filter(node => node.getBoundingClientRect().width > 1).length;
         renderTranscript(successful);
         const reopened = document.querySelector('.transcript-activity-group');
         initial.openStatePreserved = !!(reopened && reopened.open);
         renderTranscript(failed);
         const errorGroup = document.querySelector('.transcript-activity-group');
         initial.errorOpen = !!(errorGroup && errorGroup.open);
-        initial.errorClass = !!(errorGroup && errorGroup.classList.contains('error'));
+        initial.failureCount = count('errors');
         initial.errorResultOpen = !!(errorGroup && errorGroup.querySelector('.transcript-step.error') && errorGroup.querySelector('.transcript-step.error').open);
         initial.errorStepCount = errorGroup ? errorGroup.querySelectorAll('.transcript-step.error').length : -1;
         renderTranscript(incomplete);
         const incompleteGroup = document.querySelector('.transcript-activity-group');
         initial.incompleteOpen = !!(incompleteGroup && incompleteGroup.open);
-        // Let the browser consume the queued programmatic toggle first, just
-        // as it would before a real operator can click the live summary.
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        incompleteGroup.querySelector('summary').click();
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await toggle(incompleteGroup);
+        await toggle(incompleteGroup);
         renderTranscript(incomplete);
         const collapsedIncomplete = document.querySelector('.transcript-activity-group');
         initial.incompleteCollapsePreserved = !!(collapsedIncomplete && !collapsedIncomplete.open);
         renderTranscript(singlePair);
         initial.singlePairGroups = document.querySelectorAll('.transcript-activity-group').length;
+        const one = $('transcriptList').querySelector('.transcript-step');
+        initial.singleStep = [one.open, !!one.querySelector('summary .transcript-step-label')?.textContent.trim()];
+        const first = chain('growing', [liveUseE]);
+        renderTranscript(first);
+        const firstSummary = $('transcriptList').querySelector('.transcript-step > summary');
+        firstSummary.focus();
+        firstSummary.click();
+        const next = chain('growing', [liveUseE, liveResultE, liveUseF]);
+        renderTranscript(next);
+        const promoted = group().querySelector('.transcript-step');
+        initial.promoted = [group().open, promoted.open, document.activeElement === promoted.querySelector('summary')];
+        group().querySelector('summary').click();
+        renderTranscript(next);
+        initial.respectsCollapse = !group().open;
+        const orphan = chain('tail', [result('same', 'earlier result'), use('same', 'other')]);
+        renderTranscript(orphan);
+        initial.orphan = !group().querySelector('.transcript-tool-result .transcript-tool-name');
+        const parallel = [entry('request',1,'','user',[{type:'text',text:'test'}]),
+          entry('parallel',2,'request','assistant',[liveUseE,liveUseF]),
+          entry('result',3,'parallel','user',[{type:'text',text:'  '},liveResultF])];
+        const activity = deriveCurrentActivity(parallel, pairTranscriptTools(parallel));
+        initial.parallel = activity.tool === liveUseE && activity.turnStart === parallel[0].time;
         renderTranscript(brokenByText);
         initial.brokenGroups = document.querySelectorAll('.transcript-activity-group').length;
         initial.brokenTextVisible = document.querySelector('#transcriptList').textContent.includes('intermediate assistant text');
+        renderTranscript(mixed);
+        const steps = [...group().querySelectorAll('.transcript-step')];
+        initial.mixed = {
+          counts: [count('count'), count('notrun'), count('warning'), count('errors')],
+          statuses: steps.map(step => step.querySelector('.transcript-step-status').getAttribute('aria-label')),
+          folded: !group().open && steps.every(step => !step.open),
+          privateText: $('transcriptList').textContent.includes('private fixture'),
+          concise: steps.every(step => {
+            const summary = step.querySelector('summary');
+            return !!summary.querySelector('.transcript-step-label')?.textContent.trim() &&
+              !summary.querySelector('.transcript-tool-preview, .transcript-tool-name, .transcript-step-meta') &&
+              !summary.textContent.includes('https://');
+          }),
+        };
+        await toggle(group());
+        await toggle(steps[1]);
+        initial.mixed.evidence = steps[1].innerText.includes('https://example.org/forecast?limit=7') &&
+          steps[1].textContent.includes('tool call denied by policy: web_fetch');
         renderTranscript(liveIncomplete);
-        // Chrome queues details toggle events as tasks. Wait for that queue so
-        // the regression proves programmatic live-work expansion is not being
-        // remembered as an explicit operator choice.
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        const liveKey = state.selectedDetail.task_id + ':activity:activity-live-1';
-        initial.incompleteAutoOpenMemory = state.toolDisclosure.get(liveKey) === true;
+        initial.defaultPending = [group().open, count('pending')];
+        await toggle(group());
+        await toggle(group().querySelectorAll('.transcript-step')[1]);
+        renderTranscript(liveFailed);
+        initial.afterFailure = [group().open, group().querySelector('.transcript-step.error').open,
+          count('errors'), count('pending')];
         renderTranscript(liveComplete);
-        const completedLive = document.querySelector('.transcript-activity-group');
-        initial.completedLiveOpen = !!(completedLive && completedLive.open);
+        initial.afterCompletion = [group().open, group().querySelectorAll('.transcript-step')[1].open,
+          count('errors'), count('pending')];
         renderTranscript(reusedComplete);
-        const reusedGroup = document.querySelector('.transcript-activity-group');
-        initial.reusedCountsSeparate = !!(reusedGroup && reusedGroup.querySelector('summary').textContent.includes('2 tool steps'));
+        initial.reusedCount = count('count');
         renderTranscript(reusedIncomplete);
-        const reusedOpenGroup = document.querySelector('.transcript-activity-group');
-        initial.reusedIncompleteCountsSeparate = !!(reusedOpenGroup && reusedOpenGroup.querySelector('summary').textContent.includes('3 tool steps'));
-        initial.reusedIncompleteOpen = !!(reusedOpenGroup && reusedOpenGroup.open);
+        initial.reusedIncomplete = [group().open, count('count')];
         return initial;
       } finally {
         renderTranscript(previousRecord);
       }
     })()`);
     assert.deepEqual(activityGrouping, {
+      logsOnly: true,
       groups: 1,
       open: false,
-      summary: 'work activity2 tool stepsbash ×2',
+      summary: ['Task activity', '2 steps'],
       // Result-only wire messages are absorbed into their use step, so a
       // two-step run nests two agent messages, each owning one output.
       nestedMessages: 2,
       nestedOutputs: 2,
       openStatePreserved: true,
-      errorOpen: true,
-      errorClass: true,
-      errorResultOpen: true,
+      visibleToolHeaders: 0,
+      errorOpen: false,
+      failureCount: '1 failed',
+      errorResultOpen: false,
       errorStepCount: 1,
-      incompleteOpen: true,
+      incompleteOpen: false,
       incompleteCollapsePreserved: true,
       singlePairGroups: 0,
+      singleStep: [false, true],
+      promoted: [true, true, true], respectsCollapse: true, orphan: true, parallel: true,
       brokenGroups: 0,
       brokenTextVisible: true,
-      incompleteAutoOpenMemory: false,
-      completedLiveOpen: false,
-      reusedCountsSeparate: true,
-      reusedIncompleteCountsSeparate: true,
-      reusedIncompleteOpen: true,
+      mixed: {
+        counts: ['3 steps', '1 not run', '1 warning', ''],
+        statuses: ['succeeded', 'denied by policy · not run', 'exit 1'],
+        folded: true, privateText: false, concise: true, evidence: true,
+      },
+      defaultPending: [false, '2 pending'],
+      afterFailure: [true, true, '1 failed', '1 pending'],
+      afterCompletion: [true, true, '1 failed', ''],
+      reusedCount: '2 steps',
+      reusedIncomplete: [false, '3 steps'],
     });
     await cdp.evaluate(`(() => {
       // Freeze live detail polling while this DOM fixture is scanned. The
@@ -4423,12 +4474,12 @@ async function main() {
     assert.equal(liveTranscript.resultRole, 'coder', 'tool output is part of the agent work step and must not be attributed to the operator');
     assert.equal(liveTranscript.separateResultCards, 0, 'results correlated across durable messages render inside their use step, not as separate cards');
     assert.equal(liveTranscript.stepStatus, 'succeeded', 'completed step exposes an accessible outcome');
-    assert.ok(liveTranscript.stepMeta.includes('exit 0'), 'shell step surfaces its exit code in the summary');
+    assert.ok(liveTranscript.stepMeta.includes('exit 0'), 'shell step retains its exit code in the expanded details');
     assert.equal(liveTranscript.resultOpen, false, 'long successful tool output starts collapsed');
     assert.equal(liveTranscript.activityGroups, 1, 'real use/result/use/result transcript forms one activity group');
     assert.equal(liveTranscript.activityOpen, false, 'completed successful real activity starts collapsed');
-    assert.ok(liveTranscript.activitySummary.includes('2 tool steps'), 'real activity group counts tool calls rather than wire messages');
-    assert.ok(liveTranscript.activitySummary.includes('bash ×2'), 'real activity group summarizes repeated tool names');
+    assert.ok(liveTranscript.activitySummary.includes('2 steps'), 'real activity group counts tool calls rather than wire messages');
+    assert.ok(!liveTranscript.activitySummary.includes('bash'), 'tool names stay inside their individual details');
     assert.ok(liveTranscript.resultText.includes('fixture-tool-output'), 'real tool result renders output');
     assert.equal(liveTranscript.assistantComplete, true, 'assistant completion renders after the real tool result');
     const beforeQuestion = await cdp.evaluate(`(() => {

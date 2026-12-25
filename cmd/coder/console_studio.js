@@ -61,8 +61,9 @@ function createStudio() {
     const chat = !!task && currentDetailTab() === 'chat';
     const patch = detail?.artifacts?.patch;
     const changed = !!(patch?.available && !patch.empty);
-    const hasActivity = changed || commands.length || (detail?.repository && !detail.empty_workspace);
-    const open = chat && (preference ?? (wide && !!hasActivity));
+    // Command logs alone shouldn't resize a conversation when a result arrives.
+    // Keep them available on demand, and surface file changes for review.
+    const open = chat && (preference ?? (wide && changed));
     const opening = open && pane.hidden;
     pane.hidden = !open;
     toggle.hidden = !chat;

@@ -1054,19 +1054,6 @@ td button { margin: 0 3px 3px 0; }
 }
 .rail-tooltip.visible { opacity: 1; transform: translate(0, -50%); }
 
-.transcript-thinking {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  justify-self: start;
-  margin-top: 2px;
-  padding: 6px 12px 6px 10px;
-  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--accent-soft) 60%, transparent);
-  color: var(--text);
-  font-size: 12px;
-}
 .thinking-dots { display: inline-flex; gap: 3px; }
 .thinking-dots span {
   width: 5px;
@@ -1292,7 +1279,7 @@ body:has(dialog[open]) { overflow: hidden; }
 .decision-heading p { flex: 1; font-size: 12px; }
 .decision-heading { flex-wrap: wrap; }
 #expandDecision { height: 30px; font-size: 12px; }
-.chat-delivery-nudge, .chat-run-status {
+.chat-delivery-nudge {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
@@ -1307,92 +1294,133 @@ body:has(dialog[open]) { overflow: hidden; }
   box-shadow: var(--shadow-1);
 }
 .delivery-icon { width: 35px; height: 35px; padding: 7px; color: var(--accent); background: var(--accent-soft); border-radius: 10px; stroke: currentColor; fill: none; stroke-width: 1.65; stroke-linejoin: round; }
+.chat-delivery-copy { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.chat-delivery-copy strong { color: var(--text-strong); font-size: 12px; }
+.chat-delivery-copy span { overflow-wrap: anywhere; }
+.chat-delivery-nudge button { flex: none; }
 .chat-run-status {
-  /* Runtime state is part of the conversation, not another dashboard card. Keep
-     it slim and quiet while still placing the durable Stop control next to the
-     composer where the operator expects it. */
-  padding: 4px 4px 4px 10px;
-  border-color: transparent;
-  border-radius: 12px;
-  background: transparent;
-  box-shadow: none;
+  flex: none;
+  display: flex;
+  align-items: center;
+  width: min(780px, calc(100% - 28px));
+  margin: 6px auto 0;
+  gap: 10px;
+  padding-left: 6px;
 }
-.chat-delivery-copy, .chat-run-copy {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
+.chat-run-copy { display: flex; gap: 4px 10px; align-items: baseline; flex: 1; min-width: 0; }
+#chatRunStatusTitle { color: var(--text); font-size: 13px; font-weight: 540; overflow-wrap: anywhere; }
+#chatRunStatusCopy { font-size: 12px; font-variant-numeric: tabular-nums; }
+.chat-run-status.run-notice .chat-run-copy { flex-wrap: wrap; }
+.chat-run-status.run-notice #chatRunStatusTitle { color: var(--warning); }
+#chatCancelRunButton {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  height: 34px;
+  padding: 0 10px;
+  color: var(--text);
+  font-weight: 540;
+  font-size: 13px;
+  border-radius: 10px;
 }
-.chat-delivery-copy strong, .chat-run-copy strong { color: var(--text-strong); font-size: 12px; }
-.chat-delivery-copy span, .chat-run-copy span { overflow-wrap: anywhere; }
-.chat-delivery-nudge button, .chat-run-status button { flex: 0 0 auto; }
-.chat-run-status button { height: 28px; padding-block: 0; font-size: 11px; }
+#chatCancelRunButton .work-icon { width: 13px; height: 13px; fill: currentColor; }
+#chatCancelRunButton:hover { background: color-mix(in srgb, var(--danger) 10%, transparent); color: var(--danger); }
+@media (max-width: 760px) {
+  .chat-run-status {
+    position: fixed;
+    inset-inline: 10px;
+    bottom: calc(var(--mobile-composer-height, 132px) + max(14px, env(safe-area-inset-bottom) + 4px));
+    z-index: 25;
+    width: auto;
+    margin: 0;
+    padding-left: 10px;
+    border-radius: 14px;
+    background: var(--panel-strong);
+    box-shadow: var(--shadow-1);
+  }
+  .chat-run-copy { flex-wrap: wrap; }
+  #chatCancelRunButton { height: 44px; }
+}
+/* Keep the reply field and controls together even in a split workspace. */
 .chat-composer {
   flex: 0 0 auto;
   display: grid;
-  gap: 5px;
+  grid-template-columns: minmax(0, 1fr);
   width: min(780px, calc(100% - 28px));
-  margin: 11px auto 20px;
-  padding: 11px 12px 10px;
-  border: 1px solid var(--border);
+  margin: 9px auto 20px;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--border-strong);
   border-radius: 20px;
-  background: color-mix(in srgb, var(--panel-strong) 94%, transparent);
-  border-color: var(--border-strong);
-  box-shadow: 0 3px 18px #121b3912;
+  background: var(--panel-strong);
+  box-shadow: 0 2px 5px #121b3909, 0 8px 26px #1727510c;
+  transition: border-color .16s, box-shadow .16s;
 }
 .chat-composer:focus-within {
-  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
-  box-shadow: var(--shadow-float), 0 0 0 3px var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--border));
+  box-shadow: 0 5px 22px #4455d614, 0 0 0 3px var(--accent-soft);
 }
 .chat-composer.editing-queued-message {
-  border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
-  background: color-mix(in srgb, var(--accent-soft) 18%, var(--panel-strong));
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--border));
 }
-/* The visible composer should read as a message surface rather than a form.
-   The label remains in the accessibility tree while its text is visually
-   folded away; placeholder copy and footer status carry the visible affordance. */
-.composer-label { gap: 2px; font-size: 0; }
+.composer-feedback {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 7px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.composer-feedback:has(#revisionHint:empty):has(button[hidden]) { display: none; }
+#revisionHint { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#cancelRevisionEdit { flex: none; padding: 0 6px; color: var(--accent); font-size: 12px; }
+.composer-label { display: block; min-width: 0; }
 .chat-composer textarea {
-  min-height: 28px;
+  display: block;
+  min-height: 42px;
   max-height: 160px;
-  padding: 2px 3px;
+  padding: 4px 7px;
   border: 0;
   background: transparent;
   color: var(--text-strong);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 430;
-  line-height: 1.5;
+  line-height: 1.55;
   resize: none;
 }
 .chat-composer textarea:focus { box-shadow: none; }
 .composer-footer {
+  container: mode-controls / inline-size;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px 10px;
-  min-height: 30px;
+  gap: 4px;
 }
-.composer-footer .muted { flex: 1; min-width: 0; font-size: 10.5px; }
-.permission-control {
+.permission-control, #briefOpen {
   position: relative;
-  /* C16/C18 user-language mode labels are far wider than the raw tokens they
-     replaced; the footer wraps and the controls shrink instead of pushing the
-     Send button out of narrow detail panes. The full label stays available in
-     the control tooltip and the opened dropdown. */
-  flex: 0 1 auto;
-  min-width: 0;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 20px 0 8px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--panel-muted);
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  border: 0;
+  border-radius: 10px;
+  padding: 0 8px;
+  background: transparent;
   color: var(--muted);
-  font-size: 10.5px;
-  line-height: 1;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.permission-control { padding-right: 23px; }
+.permission-control:hover:not(.disabled), #briefOpen:hover {
+  color: var(--text-strong);
+  background: var(--panel-muted);
+  box-shadow: none;
 }
 .permission-control::after {
   content: "";
@@ -1401,30 +1429,21 @@ body:has(dialog[open]) { overflow: hidden; }
   top: 50%;
   width: 5px;
   height: 5px;
-  border-right: 1px solid currentColor;
-  border-bottom: 1px solid currentColor;
+  border-right: 1.4px solid currentColor;
+  border-bottom: 1.4px solid currentColor;
   transform: translateY(-70%) rotate(45deg);
   pointer-events: none;
 }
-.permission-value {
-  min-width: 26px;
-  max-width: 132px;
-  overflow: hidden;
-  color: var(--text);
-  font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.permission-control .permission-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .permission-control:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+  box-shadow: 0 0 0 2px var(--accent);
 }
-.permission-control.disabled { opacity: .48; }
+.permission-control.disabled:not(.no-confirmation) { color: var(--faint); }
+.permission-control.disabled::after { display: none; }
+.permission-control.disabled { padding-right: 8px; }
+.permission-control.no-confirmation .guarded-mark, .permission-control:not(.no-confirmation) .unguarded-mark { display: none; }
+.permission-control.no-confirmation :is(.control-icon, .permission-value) { color: var(--danger); }
+.permission-control.is-steering .control-icon { transform: rotate(180deg); }
+.permission-control.is-steering :is(.control-icon, .permission-value) { color: var(--accent); }
 .permission-control select {
   /* Linux Chrome can keep a dark native widget inside a light-themed select even
      with appearance:none. Keep the keyboard/screen-reader select semantics but
@@ -1441,10 +1460,19 @@ body:has(dialog[open]) { overflow: hidden; }
   cursor: pointer;
 }
 .permission-control select:disabled { cursor: not-allowed; }
-.chat-composer button {
-  min-width: 64px;
+#revisionForm #revisionSubmit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 44px;
+  height: 44px;
   border-radius: 999px;
+  padding: 0;
+  margin-inline-start: auto;
+  font-size: 0;
+  gap: 0;
 }
+#revisionForm #revisionSubmit .work-icon { width: 20px; height: 20px; stroke-width: 2.1; }
 .scroll-panel {
   overflow: auto;
   padding: 12px 14px 26px;
@@ -1966,7 +1994,7 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
    left half the panel empty while the diff was clipped. */
 .output.artifact-view { max-height: none; }
 
-.transcript-list { display: grid; gap: 22px; }
+.transcript-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 .transcript-entry {
   display: grid;
   gap: 3px;
@@ -2353,222 +2381,151 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   text-underline-offset: 2px;
 }
 .markdown-link:hover { text-decoration-thickness: 2px; }
+.transcript-work > .transcript-role { display: none; }
 .transcript-collapsible {
   padding: 0;
-  overflow: hidden;
+  min-width: 0;
+  width: 100%;
+  border-radius: 12px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
 }
-.transcript-collapsible summary {
-  min-height: 27px;
+.transcript-collapsible > summary {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 5px 7px;
+  gap: 10px;
+  min-height: 40px;
+  padding: 7px 12px;
+  border-radius: 10px;
   cursor: pointer;
-  user-select: none;
   list-style: none;
+  user-select: none;
 }
-.transcript-collapsible summary::-webkit-details-marker { display: none; }
-.transcript-collapsible summary::before {
+.transcript-collapsible > summary::-webkit-details-marker { display: none; }
+.transcript-collapsible > summary::after {
   content: "";
-  flex: 0 0 auto;
-  width: 5px;
-  height: 5px;
-  border-right: 1.5px solid var(--faint);
-  border-bottom: 1.5px solid var(--faint);
-  transform: rotate(-45deg);
-  transition: transform .12s ease;
-}
-.transcript-collapsible[open] summary::before { transform: rotate(45deg); }
-.transcript-collapsible summary:hover { background: color-mix(in srgb, var(--panel) 64%, transparent); }
-.transcript-collapsible .transcript-json, .transcript-collapsible .transcript-output {
-  margin: 0 7px 7px 22px;
-}
-.transcript-tool-kind {
   flex: none;
-  padding: 1px 6px 2px;
-  border-radius: 5px;
-  font-size: 9.5px;
-  font-weight: 700;
-  letter-spacing: .02em;
-  color: var(--muted);
-  background: color-mix(in srgb, var(--muted) 12%, transparent);
+  width: 6px;
+  height: 6px;
+  margin: 0 3px 3px 5px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(45deg);
+  transition: transform .14s ease;
 }
-/* Category hues let the eye parse a long step list by color before reading:
-   shell is the accent blue, edits are green, reads stay neutral, web is cyan,
-   delegated agents are violet. Saturation is capped so the row still reads as
-   evidence chrome rather than decoration. */
-.transcript-tool-kind.kind-shell {
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 13%, transparent);
+.transcript-collapsible[open] > summary::after { transform: rotate(225deg); margin-block: 3px 0; }
+.transcript-collapsible > summary:hover { background: var(--panel-muted); }
+.transcript-collapsible > summary:focus-visible { outline-offset: -2px; }
+.transcript-activity-group, .transcript-step {
+  justify-self: start;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-soft) 65%, var(--panel));
 }
-.transcript-tool-kind.kind-edit {
-  color: var(--success);
-  background: color-mix(in srgb, var(--success) 12%, transparent);
-}
-.transcript-tool-kind.kind-web {
-  color: #4db8c9;
-  background: color-mix(in srgb, #4db8c9 13%, transparent);
-}
-.transcript-tool-kind.kind-agent {
-  color: #a98be0;
-  background: color-mix(in srgb, #a98be0 13%, transparent);
-}
-:root[data-theme="light"] .transcript-tool-kind.kind-web { color: #1f7a8c; }
-:root[data-theme="light"] .transcript-tool-kind.kind-agent { color: #6d4fae; }
-.transcript-tool-name {
+.transcript-activity-group > summary { min-height: 44px; gap: 13px; }
+.transcript-activity-state {
+  display: inline-flex;
+  flex: none;
+  gap: 9px;
+  align-items: center;
   color: var(--text-strong);
-  font-family: var(--mono);
-  font-size: 11px;
-  font-weight: 700;
+  font-weight: 560;
 }
+.transcript-activity-state .work-icon { color: var(--muted); width: 17px; height: 17px; }
+.transcript-activity-totals {
+  flex: 1;
+  display: flex;
+  gap: 3px 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.transcript-activity-totals > span { white-space: nowrap; }
+.transcript-activity-count { padding-right: 1px; }
+.transcript-activity-errors, .transcript-step-outcome.error, .transcript-step-status.error { color: var(--danger); }
+.transcript-activity-notrun, .transcript-activity-warning,
+.transcript-step-outcome:is(.warning, .rejected, .denied, .awaiting),
+.transcript-step-status:is(.warning, .rejected, .denied, .awaiting),
+.transcript-step-meta .meta-warn { color: var(--warning); }
+.transcript-activity-pending, .transcript-step-status.pending { color: var(--accent); }
+.transcript-activity-items {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 4px 0;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 12px 12px;
+}
+.transcript-activity-items .transcript-message {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  padding: 0;
+}
+.transcript-activity-items .transcript-step { border: none; background: none; }
+.transcript-step-status {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  color: var(--muted);
+}
+.transcript-step-status .work-icon { width: 16px; height: 16px; stroke-width: 1.9; }
+.transcript-step-status.done { color: var(--success); }
+.transcript-step-label { flex: none; color: var(--text); font-weight: 520; }
+.transcript-step-target {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
+  font-size: 12px;
+}
+.transcript-step-outcome { flex: none; margin-left: auto; font-size: 12px; text-align: end; max-width: 42%; }
+.transcript-step-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 10px;
+  padding: 6px 14px 16px 38px;
+}
+.transcript-step-technical {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  line-height: 1.6;
+  font: 12px var(--mono);
+}
+.transcript-tool-name { color: var(--text-strong); font-weight: 600; overflow-wrap: anywhere; }
 .transcript-tool-preview {
   min-width: 0;
   flex: 1;
   overflow: hidden;
-  color: var(--muted);
-  font-family: var(--mono);
-  font-size: 10.5px;
-  font-weight: 400;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.transcript-tool, .transcript-tool-result {
-  margin-top: 4px;
-  border: 1px solid color-mix(in srgb, var(--border) 76%, transparent);
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--panel) 70%, transparent);
-}
-.transcript-activity-group {
-  width: 100%;
-  max-width: 840px;
-  justify-self: start;
-  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--panel-muted) 34%, transparent);
-}
-.transcript-activity-group.error {
-  border-color: color-mix(in srgb, var(--danger) 38%, var(--border));
-}
-.transcript-activity-summary {
-  min-height: 34px;
-  padding: 6px 10px;
-}
-.transcript-activity-state {
-  flex: 0 0 auto;
-  color: var(--faint);
-  font-size: 9.5px;
-  font-weight: 720;
-  letter-spacing: .045em;
-  text-transform: uppercase;
-}
-.transcript-activity-count {
-  flex: 0 0 auto;
-  color: var(--text-strong);
-  font-size: 11px;
-  font-weight: 680;
-}
-.transcript-activity-tools {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  color: var(--muted);
-  font-size: 10.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.transcript-activity-items {
-  display: grid;
-  gap: 7px;
-  padding: 7px 8px 8px 22px;
-}
-.transcript-activity-items .transcript-message {
-  gap: 4px;
-  padding: 0;
-}
-/* Nested audit metadata intentionally inherits the ungrouped transcript's
-   size and contrast; shrinking or fading it would make expanded raw evidence
-   less readable and fall below the console's WCAG baseline. */
-.transcript-activity-items .transcript-tool,
-.transcript-activity-items .transcript-tool-result {
-  margin-top: 0;
-}
-.transcript-collapsible[open] summary { border-bottom: 1px solid color-mix(in srgb, var(--border) 72%, transparent); }
-.transcript-tool-result.error { border-color: color-mix(in srgb, var(--danger) 42%, var(--border)); }
-.transcript-tool-title {
-  color: var(--muted);
-  font-family: var(--mono);
-  font-size: 10px;
-  font-weight: 650;
-  overflow-wrap: anywhere;
-}
-/* A work step is one tool invocation together with its outcome. The status
-   indicator carries the outcome at a glance; the body keeps exact input and
-   output evidence one click away. */
-.transcript-step.error { border-color: color-mix(in srgb, var(--danger) 42%, var(--border)); }
-.transcript-step-status {
-  flex: 0 0 auto;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--faint);
-}
-.transcript-step-status.done { background: var(--success); }
-.transcript-step-status.warning { background: var(--warning); }
-.transcript-step-status.awaiting { background: var(--warning); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 22%, transparent); }
-.transcript-step.awaiting { border-color: color-mix(in srgb, var(--warning) 40%, var(--border)); }
-.transcript-step-meta .meta-warn { color: var(--warning); }
-/* Inside a collapsed run of work, each step's author and minute are the same
-   repeated "coder hh:mm" header; the step summary already identifies it. */
-.transcript-activity-items .transcript-message.assistant > .transcript-role { display: none; }
-.transcript-step-status.error { background: var(--danger); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 18%, transparent); }
-/* skipped / rejected / denied all mean the tool never executed: a hollow
-   neutral marker rather than success green or failure red, so a scan down the
-   transcript cannot mistake a decision for an outcome. Rejection keeps a
-   warning tint because it is operator-authored context worth noticing;
-   denial and skips stay neutral gray. */
-.transcript-step-status.skipped,
-.transcript-step-status.denied {
-  background: transparent;
-  border: 1.5px solid var(--faint);
-  width: 7px;
-  height: 7px;
-}
-.transcript-step-status.rejected {
-  background: transparent;
-  border: 1.5px solid var(--warning);
-  width: 7px;
-  height: 7px;
-}
-.transcript-step.skipped, .transcript-step.denied { opacity: .88; }
-.transcript-activity-notrun {
-  color: var(--muted);
-  font-size: 10.5px;
-  font-weight: 600;
-}
-.transcript-step-status.pending {
-  background: transparent;
-  border: 1.5px solid color-mix(in srgb, var(--accent) 30%, transparent);
-  border-top-color: var(--accent);
-  width: 10px;
-  height: 10px;
-  animation: step-spin .8s linear infinite;
-}
-@keyframes step-spin { to { transform: rotate(360deg); } }
-.transcript-step-meta {
-  flex: 0 0 auto;
-  display: inline-flex;
-  gap: 6px;
-  margin-left: auto;
-  color: var(--muted);
-  font-weight: 600;
-}
+.transcript-step-meta { display: inline-flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
 .transcript-step-meta .meta-add { color: var(--success); }
 .transcript-step-meta .meta-del { color: var(--danger); }
-.transcript-step-meta .meta-ok { color: var(--muted); }
-.transcript-step-body {
-  display: grid;
-  gap: 8px;
-  padding: 8px 10px 10px 22px;
+.transcript-step-body pre:is(.transcript-target,.transcript-json,.transcript-output,.transcript-command,.transcript-code) {
+  font-size: 12px;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+  color: var(--text);
+  border: 0;
+  background: var(--bg-soft);
+}
+@media (max-width: 760px) {
+  .transcript-collapsible > summary { min-height: 44px; padding: 8px; gap: 6px; }
+  .transcript-activity-totals { gap: 3px 8px; }
+  .transcript-activity-state { gap: 5px; }
+  .transcript-step-body { padding-inline: 9px; }
+  .transcript-step-technical { flex-wrap: wrap; }
 }
 .transcript-step-section { display: grid; gap: 4px; min-width: 0; }
 .transcript-step-section-head {
@@ -2586,8 +2543,7 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   letter-spacing: .05em;
   text-transform: uppercase;
 }
-.transcript-step-output.error .transcript-step-section-label { color: var(--danger); }
-.transcript-step-output.error .transcript-output { border-color: color-mix(in srgb, var(--danger) 38%, var(--border)); }
+.transcript-step.error .transcript-step-output .transcript-step-section-label { color: var(--danger); }
 .transcript-step-empty { color: var(--muted); font-size: 11px; font-style: italic; }
 .transcript-step-body .transcript-json,
 .transcript-step-body .transcript-output { margin: 0; }
@@ -2676,10 +2632,6 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   color: var(--bg);
   font-size: 10px;
   font-weight: 800;
-}
-.transcript-step-output.error .transcript-output {
-  font-size: 10.5px;
-  color: var(--muted);
 }
 .transcript-command::before { content: "$ "; color: var(--accent); font-weight: 700; }
 .transcript-code { color: var(--text); white-space: pre; overflow-wrap: normal; }
@@ -3148,7 +3100,6 @@ button.copy-button.copied { color: var(--success); border-color: color-mix(in sr
   border-bottom: 1px solid color-mix(in srgb, var(--warning) 20%, transparent);
 }
 
-#revisionForm { display: grid; gap: 8px; }
 #revisionForm button, .control-row button { justify-self: start; width: auto; }
 .control-row { margin-bottom: 7px !important; }
 .control-row input { flex: 1 1 190px; width: auto; }
@@ -3312,7 +3263,7 @@ body.browser-unverified .header-actions {
     left: 12px;
     right: 12px;
     top: auto;
-    bottom: calc(var(--mobile-composer-height, 132px) + var(--decision-inset, 0px) + 22px);
+    bottom: calc(var(--mobile-composer-height, 132px) + var(--mobile-dock-inset, 0px) + max(22px, env(safe-area-inset-bottom) + 12px));
     z-index: 100;
     width: auto;
     max-width: none;
@@ -3330,12 +3281,8 @@ body.browser-unverified .header-actions {
     border: 1px solid var(--border-strong);
     border-radius: 18px;
     background: var(--panel-strong);
-    box-shadow: 0 12px 34px rgba(0, 0, 0, .28);
+    box-shadow: var(--shadow-float);
   }
-  /* A narrow composer cannot fit both pill controls, the status hint and Send
-     on one row; squeezing the hint produced a one-character-wide column. Give
-     the hint its own full-width line under the controls instead. */
-  .composer-footer { flex-wrap: wrap; row-gap: 6px; }
   .home-hero h2 { font-size: 21px; }
   .home-empty { padding: 32px 12px; }
   .home-hero > p { font-size: 14px; }
@@ -3343,9 +3290,6 @@ body.browser-unverified .header-actions {
   .home-brand .coder-glyph { width: 36px; height: 36px; }
   .nav-group .nav-link, .sidebar-tools > :is(.nav-link, .nav-group-toggle) { min-height: 44px; }
   .home-hero .empty-actions { flex-wrap: wrap; }
-  .composer-footer #revisionHint { order: 10; flex: 1 0 100%; }
-  .composer-footer #revisionSubmit { margin-left: auto; }
-
   .view:not(#view-tasks) { padding: 10px; }
   .form-grid, #detailMeta { grid-template-columns: 1fr; }
   .span-two { grid-column: auto; }
@@ -3892,12 +3836,6 @@ button.launcher-item {
 #studioToggle[hidden], #studioPane[hidden], #cloudDialog [hidden] { display: none; }
 .studio-open.studio-wide { grid-template-columns: minmax(0, 42fr) minmax(0, 58fr); }
 .studio-open.studio-wide #detailPanelChat { grid-column: 1; }
-.studio-open.studio-wide .composer-footer { flex-wrap: wrap; row-gap: 6px; }
-.studio-open.studio-wide #revisionHint:not(:empty) { order: 10; flex: 1 0 100%; }
-.studio-open.studio-wide #revisionSubmit { margin-left: auto; }
-.studio-open.studio-wide .permission-control { max-width: calc(50% - 44px); }
-.studio-open.studio-wide .permission-label { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden; }
-.studio-open.studio-wide .permission-value { max-width: 100%; }
 .studio-open.studio-wide .docked-decisions { max-width: 100%; }
 .studio-open.studio-wide .chat-composer { border-radius: 15px; }
 .studio-open:not(.studio-wide) #detailPanelChat { display: none; }
@@ -4455,8 +4393,6 @@ button.launcher-item {
 
 /* Pinned requirements stay visible at the same point as message delivery. */
 #briefOpen[hidden], #briefBar[hidden], #briefSkip[hidden], .brief-dialog [hidden] { display: none; }
-#briefOpen { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 4px 7px; }
-#briefOpen svg { flex: none; }
 .brief-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0;
   padding: 1px 6px; border-radius: 10px; background: var(--accent-soft); color: var(--accent);
@@ -4499,17 +4435,9 @@ button.launcher-item {
   .brief-dialog { padding: 15px; }
   .brief-dialog button, .brief-dialog input { min-height: 44px; }
   .brief-dialog :is(.brief-text,.brief-find) { font-size: 16px; }
-  #briefOpen { min-width: 44px; min-height: 44px; }
   .brief-bar button { min-height: 44px; }
   .brief-actions { position: static; }
 }
-@media (max-width: 480px) {
-  #briefOpen span { display: none; }
-  .composer-footer:has(#briefOpen:not([hidden])) { column-gap: 6px; }
-  .composer-footer:has(#briefOpen:not([hidden])) .permission-control { max-width: calc(50% - 60px); }
-}
-.studio-open.studio-wide #briefOpen span { display: none; }
-
 /* Keep the last correction visible and isolate long original text from the chat layout. */
 .message-excerpt { max-width: 100%; min-width: 0; }
 .reader-open {
@@ -4679,32 +4607,13 @@ button.launcher-item {
   vertical-align: middle;
   pointer-events: none;
 }
-.reply-actions button.small-button:not(.danger), #revisionSubmit {
+.reply-actions button.small-button:not(.danger) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
 }
 .reply-actions .work-icon { width: 14px; height: 14px; }
-#revisionSubmit .work-icon { width: 16px; height: 16px; stroke-width: 2; }
-.transcript-step .transcript-step-status {
-  display: inline-grid;
-  place-items: center;
-  width: 16px;
-  height: 16px;
-  border: 0;
-  border-radius: 0;
-  box-shadow: none;
-  background: none;
-  animation: none;
-  color: var(--muted);
-}
-.transcript-step-status .work-icon { width: 16px; height: 16px; stroke-width: 2; }
-.transcript-step-status.done { color: var(--success); }
-.transcript-step-status.error { color: var(--danger); }
-.transcript-step-status:is(.warning,.rejected,.awaiting) { color: var(--warning); }
-.transcript-step-status.pending { color: var(--accent); }
-
 button.secondary.acceptance-notice[hidden] { display: none; }
 button.secondary.acceptance-notice {
   width: min(780px, calc(100% - 28px));
@@ -4887,30 +4796,25 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 }
 
 
-/* The compact form keeps native selects, their complete accessible names
-   and all four permission levels distinct. No ellipses on mode labels. */
-.permission-control .control-icon { width: 15px; height: 15px; color: var(--muted); }
-.permission-control.no-confirmation :is(.control-icon, .permission-value) { color: var(--danger); }
-.permission-control.is-steering .control-icon { transform: rotate(180deg); color: var(--accent); }
-.composer-footer { container: mode-controls / inline-size; }
-@container mode-controls (max-width: 650px) {
-  .composer-footer .permission-control { height: 32px; padding-left: 9px; }
-  .composer-footer .permission-label { display: none; }
-  .composer-footer .permission-value { max-width: none; font-size: 0; overflow: visible; }
-  .composer-footer .permission-value::after { content: attr(data-compact); font-size: 11.5px; }
-  #revisionHint { order: 10; flex: 1 0 100%; }
-  #revisionSubmit { margin-left: auto; }
+/* The full mode names stay in the native selects at all widths. */
+@container mode-controls (max-width: 590px) {
+  .permission-value { font-size: 0; }
+  .permission-value::after { content: attr(data-compact); font-size: 12px; }
+  #briefOpen span { display: none; }
+  #briefOpen { min-width: 40px; }
+}
+@container mode-controls (max-width: 365px) {
+  .permission-control { gap: 4px; padding-inline: 4px 16px; }
+  .permission-control::after { right: 5px; }
+  .permission-value::after { font-size: 11.5px; }
+}
+@container mode-controls (max-width: 327px) {
+  .permission-control .control-icon { display: none; }
 }
 @media (max-width: 760px) {
+  .composer-footer { gap: 2px; }
+  .permission-control, #briefOpen, #cancelRevisionEdit { min-height: 44px; }
+  #briefOpen { min-width: 44px; }
   button.acceptance-card { position: sticky; top: 56px; z-index: 12; margin-top: 0; margin-bottom: 6px; box-shadow: var(--shadow-1); }
-  #revisionForm .composer-footer { gap: 5px; }
-  #revisionForm .composer-footer .permission-control { max-width: none; height: 40px; padding-inline: 8px 18px; gap: 4px; }
-  #revisionForm .permission-control::after { right: 7px; }
-  #revisionForm #revisionSubmit { min-height: 42px; padding-inline: 11px; min-width: 44px; }
   .chat-panel:has(.acceptance-card:not([hidden])) .transcript-message { scroll-margin-top: 110px; }
-}
-@media (max-width: 370px) {
-  #revisionForm .permission-control .control-icon { display: none; }
-  #revisionForm #revisionSubmit { font-size: 0; gap: 0; }
-  #revisionForm #revisionSubmit .work-icon { width: 20px; height: 20px; }
 }
