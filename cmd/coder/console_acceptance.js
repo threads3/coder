@@ -163,7 +163,11 @@ const acceptanceUI = (() => {
     });
     const passed = snapshot.rows.filter(r => r.status === 'passed').length;
     const status = ['failed','stale','blocked','missing','pending'].find(s => snapshot.rows.some(r => r.status === s)) || 'passed';
-    return { ...snapshot, passed, status, attempts, failures, finalReply,
+    // A complete checklist can still rely on a sample. Surface that
+    // distinction next to the final answer without changing its verdict.
+    const sampleIds = snapshot.rows.flatMap((row, i) => row.status === 'passed' &&
+      row.method === 'page' && row.download && !row.evidence.some(item => item.exactFile) ? [i + 1] : []);
+    return { ...snapshot, passed, status, attempts, failures, finalReply, sampleIds,
       pageUnconfirmed:laterChange && snapshot.rows.some(r => r.method === 'page' && r.status !== 'passed') };
   }
 
@@ -274,7 +278,8 @@ const acceptanceUI = (() => {
         scope.append(workIcon('download'), body);
         node.append(scope);
       }
-      if (row.status === 'passed' && row.download && !row.evidence.some(item => item.exactFile)) {
+      if (view.sampleIds.includes(index + 1)) {
+        node.dataset.sample = 'true';
         const limit = el('div', 'acceptance-comparison');
         limit.append(workIcon('warning'), el('span', '', t('No full-file comparison recorded')));
         node.append(limit);
@@ -329,7 +334,9 @@ const acceptanceUI = (() => {
     }
     scroll.scrollTop = at;
     const draft = dialog.querySelector('.acceptance-continue');
-    draft.hidden = view.status === 'passed' || view.active;
+    const scope = view.status === 'passed';
+    draft.hidden = view.active || scope && (!view.sampleIds.length || !view.finalReply || view.recoverable);
+    draft.replaceChildren(scope ? t('Draft an export review') : t('Draft a recheck'), workIcon('arrow'));
     draft.disabled = !!state.editingOperatorMessage || state.queueingRevision || !!revisionReceipts.pending(state.selectedDetail);
   }
 
@@ -357,16 +364,20 @@ const acceptanceUI = (() => {
     body.setAttribute('role', 'region');
     body.setAttribute('aria-label', t('Check details'));
     const footer = el('div', 'acceptance-footer');
-    const draft = el('button', 'acceptance-continue', t('Draft a recheck'));
+    const draft = el('button', 'acceptance-continue');
     draft.type = 'button';
-    draft.append(workIcon('arrow'));
     draft.onclick = () => {
-      if (!view || view.active || taskID !== state.selected || state.editingOperatorMessage ||
+      if (!view || view.active || draft.hidden || draft.disabled || taskID !== state.selected || state.editingOperatorMessage ||
           state.queueingRevision || revisionReceipts.pending(state.selectedDetail)) return;
       const editor = $('revisionPrompt');
       if (!editor.value.trim()) {
-        const ids = view.rows.flatMap((row, i) => row.status === 'passed' ? [] : [i + 1]);
-        editor.value = t('Revisit checks {ids} from the last request. Inspect the saved work, fix outstanding issues and verify the current version. Keep my changes. Ask before retrying anything declined or uncertain.', { ids:ids.join(', ') });
+        // Keep model-provided goals and scope text out of the composer.
+        if (view.status === 'passed') {
+          editor.value = t('Review the export scope in checks {ids}. Compare all rows and columns with the requirements and source data where possible. Tell me what you checked. If the scope is ambiguous, ask before changing files. Do not repeat declined or uncertain actions.', { ids:view.sampleIds.join(', ') });
+        } else {
+          const ids = view.rows.flatMap((row, i) => row.status === 'passed' ? [] : [i + 1]);
+          editor.value = t('Revisit checks {ids} from the last request. Inspect the saved work, fix outstanding issues and verify the current version. Keep my changes. Ask before retrying anything declined or uncertain.', { ids:ids.join(', ') });
+        }
         $('deliveryModeSelect').value = view.recoverable && !state.selectedDetail.remote ? 'steer' : 'input';
         if (view.recoverable && !state.selectedDetail.remote) state.recoveryDraftTask = taskID;
         editor.dispatchEvent(new Event('input'));
@@ -388,7 +399,8 @@ const acceptanceUI = (() => {
     renderDialog();
     panel.showModal();
     close.focus({ preventScroll:true });
-    const firstGap = body.querySelector('.acceptance-item:not([data-state="passed"])');
+    const firstGap = body.querySelector('.acceptance-item:not([data-state="passed"])') ||
+      body.querySelector('.acceptance-item[data-sample]');
     if (firstGap && firstGap.getBoundingClientRect().bottom > body.getBoundingClientRect().bottom) {
       body.scrollTop = firstGap.getBoundingClientRect().top - body.getBoundingClientRect().top;
     }
@@ -445,15 +457,26 @@ const acceptanceUI = (() => {
     resultsBar.dataset.state = view.status;
     bar.title = resultsBar.title = t('Check details');
     bar.onclick = resultsBar.onclick = notice.onclick = show;
-    notice.hidden = !!view.active || !view.finalReply || view.status === 'passed';
+    const scope = view.status === 'passed' && view.sampleIds.length > 0;
+    notice.hidden = !!view.active || !view.finalReply || view.status === 'passed' && !scope;
     notice.replaceChildren();
     if (!notice.hidden) {
       const body = el('span', 'acceptance-notice-body');
-      body.append(el('strong', '', t('Checks incomplete · {score}', {score:score(view)})));
-      body.append(el('span', '', view.pageUnconfirmed ?
-        t('More commands ran after the browser check. The current page is unverified.') :
-        t('Check the outstanding items before relying on this answer.')));
-      notice.append(workIcon('warning'), body, workIcon('next'));
+      if (scope) {
+        body.append(el('strong', '', t('No full-file comparison in checks {ids}', {ids:view.sampleIds.join(', ')})));
+        for (const id of view.sampleIds) {
+          const row = view.rows[id - 1];
+          const line = el('span', 'acceptance-scope-line', '#' + id + ' · ' + (row.export_scope || row.goal));
+          line.dir = 'auto';
+          body.append(line);
+        }
+      } else {
+        body.append(el('strong', '', t('Checks incomplete · {score}', {score:score(view)})));
+        body.append(el('span', '', view.pageUnconfirmed ?
+          t('More commands ran after the browser check. The current page is unverified.') :
+          t('Check the outstanding items before relying on this answer.')));
+      }
+      notice.append(workIcon(scope ? 'download' : 'warning'), body, workIcon('next'));
     }
     renderDialog();
     return view;
