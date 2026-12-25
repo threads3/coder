@@ -29,7 +29,15 @@ func TestAcceptanceRepairsBeforeDelivery(t *testing.T) {
 	}
 	var n atomic.Int32
 	s := interactiveFixtureAt(t, workdir, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
-		switch n.Add(1) {
+		step := n.Add(1)
+		hasPlan := false
+		for _, offered := range req.Tools {
+			hasPlan = hasPlan || offered.Function.Name == planAcceptance
+		}
+		if hasPlan != (step == 1 || step == 10) {
+			t.Errorf("plan offer on call %d: %v", step, hasPlan)
+		}
+		switch step {
 		case 1:
 			sseTool(w, "plan", planAcceptance, filePlan)
 		case 2:
@@ -435,6 +443,12 @@ func TestAcceptanceEnforcesPlannedDownloadAndWidth(t *testing.T) {
 	run(plan, raw, button, "download_required")
 	run(plan, raw, assertion{ID: 1, Step: 3, Width: 360}, "download_required")
 	run(plan, raw, assertion{ID: 1, Step: 2, Match: "id"}, "")
+	bom := strings.ReplaceAll(raw, `"sample":"id"`, `"sample":"id","utf8_bom":true`)
+	run(plan, bom, assertion{ID: 1, Step: 2, BOM: true}, "")
+	plan.ExportScope = "Rows selected in the app. No separate saved CSV."
+	run(plan, bom, assertion{ID: 1, Step: 2, BOM: true}, "download_required")
+	run(plan, bom, assertion{ID: 1, Step: 2, BOM: true, Match: "id"}, "")
+	run(plan, bom, assertion{ID: 1, Step: 3, ExactFile: name}, "")
 	for _, bad := range []string{"../x.csv", "/x.csv", "file.txt", ".hidden.csv", "x\n.csv"} {
 		if csvName(bad) {
 			t.Errorf("invalid comparison file name: %q", bad)
@@ -679,5 +693,141 @@ func TestAcceptanceMatchedLines(t *testing.T) {
 		if row.Status != "passed" || len(row.Receipts) != 1 || row.Receipts[0].Line != 2 {
 			t.Errorf("matched line: %+v", row)
 		}
+	}
+}
+
+func TestAcceptanceReserveTheFinalComparison(t *testing.T) {
+	s := acceptanceState{
+		rows: []checkRow{
+			{criterion: criterion{Goal: "Amounts", Method: "test"}, Status: "pending"},
+			{criterion: criterion{Goal: "Download", Method: "page"}, Status: "pending"},
+		},
+		evidence: []observation{{method: "test"}, {method: "page"}},
+		batches:  7,
+	}
+	req := &agent.ModelRequest{Tools: []model.ToolDef{{Name: "check_page"}, {Name: checkAcceptance}}}
+	limits := Budget{MaxInputTokens: 460000}
+	usage := deep.BudgetUsage{Turns: 11, InputTokens: 440631}
+	if note := s.finishHint(req, limits, usage); !strings.Contains(note, "19369 cumulative input tokens") || !strings.Contains(note, "NOW with check_acceptance") || !strings.Contains(note, "unsupported ids open") {
+		t.Errorf("no actionable handoff to the comparison: %q", note)
+	}
+	s.evidence[1].problem = "changed"
+	s.evidence[1].digests = map[string]string{"index.html": "digest"}
+	s.evidence = append(s.evidence, observation{method: "test"})
+	s.retired = 2
+	if note := s.finishHint(req, limits, usage); strings.Contains(note, "NOW with check_acceptance") || !strings.Contains(note, "final version") {
+		t.Errorf("steered past a stale browser check: %q", note)
+	}
+	req.ToolChoice = "none"
+	if note := s.finishHint(req, limits, usage); note != "" {
+		t.Error("requested an action after budget exhaustion")
+	}
+}
+
+func TestAcceptanceShowsOnlyMissingBrowserObservations(t *testing.T) {
+	req := &agent.ModelRequest{Tools: []model.ToolDef{{Name: "check_page"}, {Name: checkAcceptance}}}
+	s := acceptanceState{
+		rows: []checkRow{
+			{criterion: criterion{Goal: "Desktop", Method: "page", Width: 1280}, Status: "pending"},
+			{criterion: criterion{Goal: "Mobile", Method: "page", Width: 360, Download: true}, Status: "pending"},
+			{criterion: criterion{Goal: "Report", Method: "page", Width: 360, ExportFile: "rows.csv"}, Status: "pending"},
+			{criterion: criterion{Goal: "Blocked", Method: "page", Width: 412}, Status: "blocked"},
+			{criterion: criterion{Goal: "Done", Method: "page", Width: 430}, Status: "passed"},
+		},
+		evidence: []observation{{method: "page", text: `{"ok":true,"width":1280,"observations":[{"step":1,"action":"download","download":{"count":1,"bytes":21}}]}`, comparisons: []downloadComparison{{ID: 3, Status: "no_match"}}}},
+	}
+	hint := s.focusChecks(req, "generic")
+	if !strings.Contains(hint, "[360] px") || !strings.Contains(hint, "ids [3]") || strings.Contains(hint, "1280") || strings.Contains(hint, "412") || strings.Contains(hint, "430") || strings.Contains(hint, "generic") {
+		t.Errorf("wrong gap list: %s", hint)
+	}
+	// Suppressed or unreadable comparisons are not proof of a mismatch.
+	s.evidence[0].comparisons[0].Status = "unavailable"
+	if strings.Contains(s.pageGaps(), "export") {
+		t.Error("suggested repeating a restricted comparison")
+	}
+	s.evidence[0].comparisons[0].Status = "no_match"
+	page := observation{method: "page", text: `{"ok":true,"width":1280,"observations":[{"step":1,"action":"resize","viewportWidth":360},{"step":2,"action":"download","download":{"count":1,"bytes":77}}]}`, comparisons: []downloadComparison{{ID: 3, Status: "matched"}}}
+	s.evidence = append(s.evidence, page)
+	if s.pageGaps() != "" || s.focusChecks(req, "") != "" || !s.unfinished() {
+		t.Error("observations are hints only and must not mark a pass")
+	}
+	for _, why := range []string{"concurrent", "tool_error", "changed"} {
+		s.evidence[1].problem = why
+		if !strings.Contains(s.pageGaps(), "[360] px") {
+			t.Errorf("counted %s observation", why)
+		}
+	}
+	s.retired = 2
+	if gaps := s.pageGaps(); !strings.Contains(gaps, "[1280 360] px") || !strings.Contains(gaps, "did not change") {
+		t.Errorf("forgot stale evidence: %s", gaps)
+	}
+	for _, choice := range []string{"none", "required", "another_tool"} {
+		req.ToolChoice = choice
+		if s.focusChecks(req, "generic") != "" {
+			t.Errorf("interfered with forced choice %s", choice)
+		}
+	}
+	req.ToolChoice = ""
+	s.declined = true
+	if s.focusChecks(req, "generic") != "" {
+		t.Error("encouraged a declined observation")
+	}
+	s.declined = false
+	s.supervising = true
+	if s.focusChecks(req, "generic") != "" {
+		t.Error("interrupted process supervision")
+	}
+}
+
+func TestAcceptancePlanStatesExportCoverage(t *testing.T) {
+	const scope = "Filtered customers and dates. No saved CSV requested."
+	var n atomic.Int32
+	s := interactiveFixtureAt(t, t.TempDir(), "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		switch n.Add(1) {
+		case 1:
+			sseTool(w, "scope", planAcceptance, `{"criteria":[{"goal":"Download matching rows","method":"page","download":true}]}`)
+		case 2:
+			if !strings.Contains(requestToolText(req), "export_scope") {
+				t.Error("missing explanation of how to plan a download")
+			}
+			sseTool(w, "scope", planAcceptance, `{"criteria":[{"goal":"Download matching rows","method":"page","export_scope":"`+scope+`"},{"goal":"All archive rows","method":"page","export_file":"archive.csv"}]}`)
+		case 3:
+			if !strings.Contains(requestToolText(req), scope) {
+				t.Error("saved scope is not visible")
+			}
+			sseTool(w, "stop", checkAcceptance, `{"checks":[{"id":1,"blocked":"Browser unavailable"},{"id":2,"blocked":"Browser unavailable"}]}`)
+		default:
+			sseReply(w, map[string]any{"content": "Cannot verify the downloads."}, "stop")
+		}
+	})
+	got, err := s.Run(t.Context(), "coverage", "Check both exports", func(Event) error { return nil })
+	if err != nil || got.Status != Blocked || n.Load() != 4 {
+		t.Fatalf("run %+v error %v calls %d", got, err, n.Load())
+	}
+	entries, err := s.a.Entries(t.Context(), "coverage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := projectAcceptance(entries)
+	if err != nil || len(p.rows) != 2 || !p.rows[0].Download || p.rows[0].ExportScope != scope || p.rows[1].ExportFile != "archive.csv" {
+		t.Fatalf("missing export details %+v %v", p.rows, err)
+	}
+}
+
+func TestAcceptanceAdviceSeparatesEvidenceFromDataErrors(t *testing.T) {
+	s := acceptanceState{rows: []checkRow{
+		{criterion: criterion{Method: "test"}, Status: "stale", Reason: "changed"},
+		{criterion: criterion{Method: "test"}, Status: "failed", Reason: "no_test"},
+		{criterion: criterion{Method: "page"}, Status: "failed", Reason: "step"},
+		{criterion: criterion{Method: "page"}, Status: "blocked", Reason: "different_file"},
+	}}
+	note := s.repairAdvice()
+	if strings.Count(note, "ONE bash") != 1 || !strings.Contains(note, "&&") || !strings.Contains(note, "1-based step") || strings.Contains(note, "unfiltered") {
+		t.Errorf("misdirected recovery: %s", note)
+	}
+	s.rows = s.rows[3:]
+	s.rows[0].Status = "failed"
+	if note = s.repairAdvice(); !strings.Contains(note, "unfiltered") || strings.Contains(note, "ONE bash") || strings.Contains(note, "1-based step") {
+		t.Errorf("wrong advice on file mismatch: %s", note)
 	}
 }

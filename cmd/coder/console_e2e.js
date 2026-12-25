@@ -304,7 +304,9 @@ async function checkAcceptancePanel(cdp) {
     const missing = [failed,skipped,'unknown'].map(entry => probe({...goodResult,receipts:[receipt(entry)]}).status);
     const changed = project([...messages,{type:'coder.acceptance',data:{kind:'check',rows:[goodResult]}},
       {type:'coder.acceptance',data:{kind:'change'}}]);
-    snapshot('check',[goodResult,exportRow,{...row('CSV should contain every page','page'),status:'failed',reason:'partial'}]);
+    const sample = {...row('Filtered export','page'),download:true,export_scope:'All visible rooms <img src=x>',
+      status:'passed',receipts:[receipt(page,{step:1,text:true})]};
+    snapshot('check',[goodResult,exportRow,{...row('CSV should contain every page','page'),status:'failed',reason:'partial'},sample]);
     put('message',{role:'assistant',content:[text('Finished')]});
     const next = project([...messages,{type:'agent/input',data:{key:'input'}}]);
     const editor = $('revisionPrompt');
@@ -336,14 +338,16 @@ async function checkAcceptancePanel(cdp) {
     const proof = panel.querySelector('.acceptance-details');
     proof.open = true;
     return {complete:complete.passed, rechecked:complete.rows[0].rechecked, missing, changed:changed.status, next, passed:view.passed, alertShown,
-      icon:bar.querySelectorAll('svg[aria-hidden="true"]').length, escaped:!panel.querySelector('img'),
+      icon:bar.querySelectorAll('svg[aria-hidden="true"]').length, escaped:!panel.querySelector('img') && panel.textContent.includes('All visible rooms <img src=x>'),
+      sampleOnly:panel.textContent.split(t('No full-file comparison recorded')).length === 2 &&
+        !!panel.querySelector('.acceptance-scope svg[aria-hidden="true"]') && panel.querySelector('.acceptance-scope strong')?.textContent === t('Expected export'),
       evidence:proof.querySelector('pre').textContent === 'correct total\ncorrect order' && !proof.textContent.includes('wrong total'),
       download:panel.textContent.includes('report.csv') && panel.textContent.includes('UTF-8 BOM') && panel.querySelector('.acceptance-comparison')?.textContent.includes('819'),
       focus:document.activeElement === panel.querySelector('.acceptance-close')};
   })()`);
   try {
-    assert.deepEqual(first,{complete:2,rechecked:true,missing:['missing','missing','missing'],changed:'stale',next:null,passed:2,alertShown:true,
-      icon:2,escaped:true,evidence:true,download:true,focus:true});
+    assert.deepEqual(first,{complete:2,rechecked:true,missing:['missing','missing','missing'],changed:'stale',next:null,passed:3,alertShown:true,
+      icon:2,escaped:true,sampleOnly:true,evidence:true,download:true,focus:true});
     await runAccessibilityScan(cdp, 'acceptance checks with evidence');
     const theme = await cdp.evaluate("document.documentElement.dataset.theme || ''");
     try {

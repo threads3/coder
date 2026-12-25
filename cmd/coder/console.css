@@ -4779,7 +4779,10 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 .acceptance-requirements, .acceptance-reason { line-height: 1.6; }
 .acceptance-requirements { font-variant-numeric: tabular-nums; }
 .acceptance-comparison { display: flex; align-items: start; gap: 6px; line-height: 1.6; color: var(--text); }
-.acceptance-comparison .work-icon { width: 15px; height: 15px; margin-top: 2px; color: var(--muted); }
+.acceptance-comparison .work-icon { flex: none; width: 15px; height: 15px; margin-top: 2px; color: var(--muted); }
+.acceptance-scope { margin-top: 7px; margin-bottom: 6px; padding: 8px 10px; background: var(--bg-soft); border-radius: 8px; }
+.acceptance-scope > div { min-width: 0; }
+.acceptance-scope strong { display: block; margin-bottom: 2px; color: var(--text-strong); font-weight: 600; }
 .acceptance-details > summary, .acceptance-method, .acceptance-draft > summary {
   display: flex;
   align-items: center;

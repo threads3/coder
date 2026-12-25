@@ -19,6 +19,8 @@
     "{width} px screen": "{width} 像素宽度",
     "Compare download with {file}": "下载后核对 {file}",
     "Check downloaded file": "检查下载内容",
+    "Expected export": "预计导出范围",
+    "No full-file comparison recorded": "没有整份文件的比对记录",
     "The recheck left out earlier assertions. Repeat them together before delivery.": "这次复验漏掉了之前的检查，请补齐后一起验证。",
     "Checks failed": "验收未通过",
     "Checks blocked": "验收受阻",

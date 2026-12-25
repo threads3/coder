@@ -16,10 +16,10 @@ import (
 )
 
 const acceptanceGuidance = `
-For multi-step deliverables, behavior changes, explicit verification or revisions, use plan_acceptance once early, alone, after reading the requirements. Derive a small set of concrete outcomes from this user's request, covering boundary cases. Only plan checks of the finished result. Keep reproduction before edits, process restrictions, and initial diagnoses separate. Never check a pre-edit failure against the final version. Each goal should describe what must be true, in the user's language. Choose test for code or data assertions (including file formats), page for browser behavior, file for literal content only. Use plan_acceptance in place of todo_write. On a page goal set width for a requested phone size, download:true for export checks. When a report mirrors a saved CSV, put export_file on the page goal now. Name the companion detail CSV. For existing work, derive the expected scope from the user's requirements and other outputs independently of the current design. Check discrepancies across artifacts first. Reset filters, download all rows and compare to that independent reference. Do not take expected rows from the page under test. Never silently add rows or columns. Clarify or flag a genuine scope ambiguity. Skip it for simple chat, a tiny single edit, planning only, or a request to stop.
+For multi-step deliverables, behavior changes, explicit verification or revisions, use plan_acceptance once early, alone, after reading the requirements. Derive a small set of concrete outcomes from this user's request, covering boundary cases. Only plan checks of the finished result. Keep reproduction before edits, process restrictions, and initial diagnoses separate. Never check a pre-edit failure against the final version. Each goal should describe what must be true, in the user's language. Choose test for code or data assertions (including file formats), page for browser behavior, file for literal content only. Use plan_acceptance in place of todo_write. On a page goal set width for a requested phone size, download:true for export checks. When a report mirrors a saved CSV, put export_file on the page goal now. Name the companion detail CSV. Otherwise state export_scope: expected rows, columns and why no companion applies. Check actual sample content and say what was not covered. For existing work, derive the expected scope from the user's requirements and other outputs independently of the current design. Check discrepancies across artifacts first. Reset filters, download all rows and compare to that independent reference. Do not take expected rows from the page under test. Never silently add rows or columns. Clarify or flag a genuine scope ambiguity. Skip it for simple chat, a tiny single edit, planning only, or a request to stop.
 After saving the work, run one focused validation command alone. Use real assertions against the saved results, print a short distinctive result line per outcome only after checking it, and propagate failures (use &&, not ; echo). Never print a success claim in place of a test. Then do readbacks and check_page as needed. Run check_page alone. After editing a page, check the saved page in the browser before any further command. Reuse your checks and avoid brittle scripts that parse a template's implementation when you can inspect its rendered text, rows and real export. A new shell command retires earlier test and file evidence, even a git command. Finish validation commands before comparing; after all checks pass, deliver directly. Page evidence can be used again if the HTML and assets still match. Use git_status and git_diff for final inspection. Never batch a check with edits.
-When results arrive use check_acceptance alone to compare them to the planned goals. Omit evidence to use the sole current result of that method. When there are several use the number shown on the tool result. Use exact output lines for test, literal excerpts for file. For page match/count, give the exact 1-based check_page step. Use match or count on inspect. On download use literal text from sample (never a copied hash), bom or exact_file. Width checks layout. Example: {"checks":[{"id":1,"match":"8 tests passed"},{"id":2,"step":5,"count":2},{"id":2,"width":360}]}. A width by itself (step optional) checks layout; it does not check download bytes. Keep every assertion for an id when you retry it. Use exact_file on the unfiltered download step to check the entire exported CSV against its companion file (including BOM and CRLF). Coder also enforces any planned width or export_file against the referenced page results even when not repeated. For test goals you may include page assertions. For file goals a parser assertion line from test also works. Use the actual evidence, never this example. Prefer 1-3 decisive assertions per goal. Group all assertions for the same goal in one call. Use page evidence for page goals; shell output alone cannot verify page behavior. After a failed comparison, update only the affected ids. For a mismatch, use the exact recorded observation and diagnose the cause before editing.
-When a check fails, diagnose, correct the underlying work and repeat the affected check on the new version before delivery. Do not weaken tests or criteria to obtain a pass. If a real blocker remains supply id and blocked reason. Do not repeat a declined or uncertain action. Explicitly identify remaining gaps. Cross-check each figure in the final answer against observed results. Omit unverified details. State only conclusions supported by the checks actually performed.`
+When results arrive use check_acceptance alone to compare them to the planned goals. Omit evidence to use the sole current result of that method. When there are several use the number shown on the tool result. Use exact output lines for test, literal excerpts for file. For page match/count, give the exact 1-based check_page step. Use match or count on inspect. On download use literal text from sample (never a copied hash) or exact_file. Add bom when requested. Width checks layout. Example: {"checks":[{"id":1,"match":"8 tests passed"},{"id":2,"step":5,"count":2},{"id":2,"width":360}]}. A width by itself (step optional) checks layout; it does not check download bytes. Keep every assertion for an id when you retry it. Use exact_file on the unfiltered download step to check the entire exported CSV against its companion file (including BOM and CRLF). Coder also enforces any planned width or export_file against the referenced page results even when not repeated. For test goals you may include page assertions. For file goals a parser assertion line from test also works. Use the actual evidence, never this example. Prefer 1-3 decisive assertions per goal. Group all assertions for the same goal in one call. Use page evidence for page goals; shell output alone cannot verify page behavior. After a failed comparison, update only the affected ids. For a mismatch, use the exact recorded observation and diagnose the cause before editing.
+When a check fails, diagnose, correct the underlying work and repeat the affected check on the new version before delivery. Do not weaken tests or criteria to obtain a pass. Submit partial comparisons for supported goals before pursuing additional checks near a limit. A new command may invalidate them. If a real blocker remains supply id and blocked reason. Do not repeat a declined or uncertain action. Explicitly identify remaining gaps. Cross-check each figure in the final answer against observed results. Omit unverified details. State only conclusions supported by the checks actually performed.`
 
 const repairGuidance = `The preceding answer is provisional. Some planned outcomes are unverified. Use current evidence with check_acceptance now, or inspect the failure, fix the cause and rerun the affected tests. Respect the user's latest instructions. Do not repeat a declined, completed or uncertain side effect. If further work is unsafe, unavailable or the user wants to stop, report the specific gap and finish.`
 
@@ -67,7 +67,7 @@ func (s acceptanceState) offerPlan(req *agent.ModelRequest) *agent.ModelRequest 
 			cp.Tools = slices.Clone(req.Tools)
 			cp.Tools[0] = t
 			cp.Tools = cp.Tools[:1]
-			const reminder = "Planning checkpoint. You have inspected the workspace. For multi-step work call plan_acceptance NOW, by itself, with 2-5 short observable FINAL outcomes in the user's language. Keep reproduction, planning and restrictions out of the final-state checklist. Use test for executable assertions, page for browser outcomes and file for literal text. The host assigns ids. If asked to check a report alongside a detail CSV, use that filename as export_file on a page goal unless the user wants a different export. Verify the full download after reset. Include requested width. If a requested check is blocked, still plan that outcome, then mark it blocked without attempting it. Base expectations on the request and independent inputs. Keep using relative paths in the task directory. The full tool set returns on the next step. If the user's request is already satisfied or calls for stopping, answer directly."
+			const reminder = "Planning checkpoint. You have inspected the workspace. For multi-step work call plan_acceptance NOW, by itself, with 2-5 short observable FINAL outcomes in the user's language. Keep reproduction, planning and restrictions out of the final-state checklist. Use test for executable assertions, page for browser outcomes and file for literal text. The host assigns ids. If asked to check a report alongside a detail CSV, use that filename as export_file on a page goal unless the user wants a different export. Verify the full download after reset. For other downloads state export_scope: expected rows, columns and why no saved detail CSV is applicable. Include requested width. If a requested check is blocked, still plan that outcome, then mark it blocked without attempting it. Base expectations on the request and independent inputs. Keep using relative paths in the task directory. The full tool set returns on the next step. If the user's request is already satisfied or calls for stopping, answer directly."
 			cp.Messages = append(slices.Clone(req.Messages), schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockText, Text: reminder}}})
 			return &cp
 		}
@@ -162,6 +162,12 @@ func (s acceptanceState) finishHint(req *agent.ModelRequest, limits Budget, usag
 		return ""
 	}
 	note := "Reserve the remaining calls for the requested outputs and verification. Reuse your existing validation script. Avoid exploratory shell commands. "
+	if maxInput := int64(limits.MaxInputTokens); maxInput > usage.InputTokens && usage.InputTokens >= maxInput-maxInput/4 {
+		note = fmt.Sprintf("Only %d cumulative input tokens remain before the limit. Each further request counts the full context again. ", maxInput-usage.InputTokens) + note
+	}
+	if s.readyForChecks() && !s.previousPageOnly() {
+		return note + "Compare supported outcomes NOW with check_acceptance, alone. Leave unsupported ids open. Do not start another script or repeat a successful observation to summarize it. Fix any failure and recheck the changed version." + s.summary()
+	}
 	if s.pendingPage() && hasAcceptanceTool(req, "check_page") {
 		i := s.lastPage()
 		switch {
@@ -172,6 +178,26 @@ func (s acceptanceState) finishHint(req *agent.ModelRequest, limits Budget, usag
 		}
 	}
 	return note + "Use check_acceptance for supported goals now. Keep any remaining gaps explicit." + s.summary()
+}
+
+func (s acceptanceState) focusChecks(req *agent.ModelRequest, note string) string {
+	if s.declined || s.retrying || s.supervising || req.ToolChoice != "" && req.ToolChoice != "auto" {
+		return ""
+	}
+	if hasAcceptanceTool(req, "check_page") && (note != "" || s.lastPage() >= s.retired) {
+		if gaps := s.pageGaps(); gaps != "" {
+			if s.lastPage() >= s.retired {
+				// Prioritize the missing observations over a generic
+				// suggestion to submit a comparison immediately.
+				note = "Complete missing browser checks on the saved version. Keep actions focused. Use check_acceptance for supported items. Do not repeat side effects."
+			}
+			note += gaps
+		}
+	}
+	if note == "" {
+		return ""
+	}
+	return "Acceptance plan already saved. Keep its ids. Do not re-plan. " + note
 }
 
 func acceptanceLoop(limits Budget, enabled bool) agent.Middleware {
@@ -205,12 +231,19 @@ func acceptanceLoop(limits Budget, enabled bool) agent.Middleware {
 				}
 				cp := *req
 				cp.Messages = s.labelEvidence(req.Messages)
+				// A saved plan cannot be replaced in the same turn. Omit its
+				// schema on subsequent automatic calls, without mutating the
+				// original request or overriding explicit tool choice.
+				if req.ToolChoice == "" || req.ToolChoice == "auto" {
+					cp.Tools = slices.DeleteFunc(slices.Clone(req.Tools), func(t model.ToolDef) bool { return t.Name == planAcceptance })
+				}
 				note := s.verificationHint(req)
 				if u, ok := deep.BudgetUsageOf(ctx); ok {
-					if finish := s.finishHint(req, limits, u); finish != "" && (note == "" || s.readyForChecks()) {
+					if finish := s.finishHint(req, limits, u); finish != "" && (note == "" || s.readyForChecks() && !s.previousPageOnly()) {
 						note = finish
 					}
 				}
+				note = s.focusChecks(req, note)
 				if note != "" {
 					cp.Messages = append(slices.Clone(cp.Messages), schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockText, Text: note}}})
 				}

@@ -53,7 +53,7 @@ func withTablePreviews(req *agent.ModelRequest) *agent.ModelRequest {
 	// Keep the terminal evidence intact but do not replay that entire line
 	// on every later decision. In a follow-up, also bound long successful
 	// command and browser transcripts from earlier planned work.
-	boundary, planned := 0, false
+	boundary, lastShell, planned := 0, -1, false
 	for i, m := range req.Messages {
 		if isSemanticReviewUserBoundary(m) && planned {
 			boundary = i
@@ -61,6 +61,11 @@ func withTablePreviews(req *agent.ModelRequest) *agent.ModelRequest {
 		for _, b := range m.Content {
 			if b.Type == schema.BlockToolUse && b.ToolName == planAcceptance {
 				planned = true
+			}
+			if planned && b.Type == schema.BlockToolResult && b.ToolName == "bash" && !b.IsError && b.Source == "" &&
+				len(b.Input) == 0 && len(b.Content) == 1 && b.Content[0].Type == schema.BlockText &&
+				strings.HasSuffix(strings.TrimSpace(b.Content[0].Text), "[exit code: 0]") {
+				lastShell = i
 			}
 		}
 	}
@@ -95,10 +100,16 @@ func withTablePreviews(req *agent.ModelRequest) *agent.ModelRequest {
 				sample = tableSample(text)
 			case b.ToolName == "bash" && strings.HasSuffix(strings.TrimSpace(text), "[exit code: 0]"):
 				sample = reportOutputPreview(text)
-				if i < boundary && len(sample) > 2400 {
+				if i < boundary && len(sample) > 2400 && !testFailure.MatchString(text) {
 					sample = priorExcerpt(sample)
-				} else if activePlan && len(sample) > 8192 && !testFailure.MatchString(sample) {
-					sample = plannedExcerpt(sample)
+				} else if activePlan && !testFailure.MatchString(text) {
+					// A later command has already retired this result for
+					// acceptance. Keep the latest result and recent context.
+					if i < lastShell && i+4 < len(req.Messages) && len(sample) > 2400 {
+						sample = commandExcerpt(sample, 800, 550, "Earlier command excerpt. Do not repeat side effects. Use fresh evidence after changes.")
+					} else if len(sample) > 8192 {
+						sample = plannedExcerpt(sample)
+					}
 				}
 			case activePlan && i+4 < len(req.Messages) && b.ToolName == "read_file" && len(text) > 10000 &&
 				strings.Contains(text, `<table id="detail"`) && strings.Contains(text, `const data = {"Columns":`):
@@ -107,6 +118,8 @@ func withTablePreviews(req *agent.ModelRequest) *agent.ModelRequest {
 				sample = commandExcerpt(text, 1400, 1500, "Earlier report source excerpt. Use read_file for exact lines. Inspect the live page with check_page.")
 			case b.ToolName == "check_page" && i < boundary && len(text) > 2400:
 				sample = priorExcerpt(text)
+			case activePlan && b.ToolName == "check_page" && i+4 < len(req.Messages) && len(text) > 4096:
+				sample = earlierPagePreview(text)
 			}
 			if sample == "" || sample == text {
 				continue
@@ -181,4 +194,41 @@ func reportOutputPreview(text string) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// Do not replay the full body and the same table on every later call.
+// Keep the step numbers, selectors, counts, dimensions, download metadata
+// and short observations. Assertions are always resolved against the
+// original tool result in the run history, never against these excerpts.
+func earlierPagePreview(text string) string {
+	var page map[string]any
+	if !utf8.ValidString(text) || json.Unmarshal([]byte(text), &page) != nil || page["ok"] != true || page["blocked"] != float64(0) {
+		return text
+	}
+	errs, valid := page["errors"].([]any)
+	if !valid || len(errs) != 0 {
+		return text
+	}
+	shortened := false
+	clip := func(item map[string]any, key string) {
+		if value, ok := item[key].(string); ok && utf8.RuneCountInString(value) > 360 {
+			item[key] = string([]rune(value)[:320]) + "… [earlier sample shortened]"
+			shortened = true
+		}
+	}
+	initial, _ := page["initial"].(map[string]any)
+	clip(initial, "text")
+	steps, _ := page["observations"].([]any)
+	for _, raw := range steps {
+		step, _ := raw.(map[string]any)
+		clip(step, "text")
+		download, _ := step["download"].(map[string]any)
+		clip(download, "sample")
+	}
+	if shortened {
+		if data, err := json.Marshal(page); err == nil && len(data) < len(text) {
+			return string(data)
+		}
+	}
+	return text
 }
