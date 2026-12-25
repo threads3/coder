@@ -252,7 +252,13 @@ func TestReportInteraction(t *testing.T) {
 		Observations []struct {
 			Visible, ScrollWidth int
 			Text                 string
-			Download             struct{ SHA256 string }
+			Download             struct {
+				SHA256 string
+				CSV    *struct {
+					Rows    int `json:"data_rows"`
+					Columns int
+				}
+			}
 		}
 	}
 	if err := json.Unmarshal([]byte(raw), &result); err != nil {
@@ -276,6 +282,12 @@ func TestReportInteraction(t *testing.T) {
 	}
 	for step, expected := range map[int]string{5: header + west, 10: header + all + west} {
 		digest := sha256.Sum256([]byte(expected))
+		// The larger download exceeds the sample and contains a quoted
+		// newline as well as an escaped quote and a quoted comma.
+		size := obs[step].Download.CSV
+		if size == nil || size.Columns != 3 || size.Rows != map[int]int{5: 2, 10: 59}[step] {
+			t.Fatalf("wrong CSV dimensions on step %d: %+v", step+1, size)
+		}
 		if obs[step].Download.SHA256 != hex.EncodeToString(digest[:]) {
 			t.Fatalf("CSV mismatch on step %d", step+1)
 		}
@@ -434,5 +446,63 @@ func TestInspectRecognizesClippedCellsAndPrivateValues(t *testing.T) {
 	cells := result.Observations[1].FirstRow.Cells
 	if len(cells) != 2 || !cells[0].FitsWidth || cells[1].FitsWidth {
 		t.Fatal(raw)
+	}
+}
+
+func TestBrowserCountsCompleteCSVOnly(t *testing.T) {
+	r := testBrowser(t)
+	in := Input{Path: "test.html"}
+	for range 5 {
+		in.Steps = append(in.Steps, Step{Action: "download", Selector: "#save"})
+	}
+	raw, err := r.Run(t.Context(), in, map[string][]byte{"test.html": []byte(`<!doctype html><button id=save>Save</button>
+	<script>
+	 const examples = [
+	   ["header.CSV", "\ufeffa,b,c\r\n"],
+	   ["wrong.csv", "a,b\n1,2\n3"],
+	   ["more.csv", "a,b\n" + "1,2\n".repeat(800) + '"last,record","value\nvalue"'],
+	   ["quotes.csv", 'a,b\n1,"two'],
+	   ["other.txt", "a,b\n1,2"]
+	 ];
+	 document.querySelector('#save').onclick = () => {
+	   const [name,text]=examples.shift();
+	   const a=document.createElement('a'); a.download=name;
+	   a.href=URL.createObjectURL(new Blob([text]));a.click();
+	 };
+	</script>`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Observations []struct {
+			Download struct {
+				CSV *struct {
+					Rows        *int `json:"data_rows"`
+					Columns     int
+					Unavailable bool
+				}
+				Sample string
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(raw), &got); err != nil || len(got.Observations) != 5 {
+		t.Fatal(err, raw)
+	}
+	for j, rows := range []int{0, -1, 801, -1, -1} {
+		d := got.Observations[j].Download
+		if j == 4 {
+			if d.CSV != nil {
+				t.Error("unexpected CSV metadata on plain text")
+			}
+		} else if rows < 0 {
+			if d.CSV == nil || !d.CSV.Unavailable || d.CSV.Rows != nil {
+				t.Errorf("unsupported file %d: %+v", j, d.CSV)
+			}
+		} else if d.CSV == nil || d.CSV.Unavailable || d.CSV.Rows == nil || *d.CSV.Rows != rows || d.CSV.Columns != []int{3, 0, 2, 0, 0}[j] {
+			t.Errorf("file %d: %+v", j, d.CSV)
+		}
+		if strings.Contains(d.Sample, "last,record") {
+			t.Error("full file exposed in limited sample")
+		}
 	}
 }

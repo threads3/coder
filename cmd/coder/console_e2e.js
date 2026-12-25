@@ -296,7 +296,7 @@ async function checkAcceptancePanel(cdp) {
     const good = result('bash','setup detail\ncorrect total\ncorrect order\n[exit code: 0]');
     const goodResult = {...tests,status:'passed',receipts:[receipt(good,{line:3}),receipt(good,{line:2}),receipt(good,{line:3})]};
     const data = JSON.stringify({ok:true,width:360,observations:[{step:1,action:'download',viewportWidth:360,scrollWidth:360,
-      download:{name:'report.csv',sample:'number,price',utf8_bom:true}}]});
+      download:{name:'report.csv',sample:'number,price',utf8_bom:true,csv:{data_rows:0,columns:2}}}]});
     const page = result('check_page',data,undefined,[{id:2,file:'report.csv',status:'matched',step:1,bytes:819}]);
     const exportRow = {...mobile,status:'passed',receipts:[receipt(page,{step:1,width:360,bom:true,exact_file:'report.csv'})]};
     const probe = (...rows) => project([...messages,{type:'coder.acceptance',data:{kind:'check',rows}}]);
@@ -305,17 +305,21 @@ async function checkAcceptancePanel(cdp) {
     const changed = project([...messages,{type:'coder.acceptance',data:{kind:'check',rows:[goodResult]}},
       {type:'coder.acceptance',data:{kind:'change'}}]);
     const sample = {...row('Filtered export','page'),download:true,export_scope:'All visible rooms <img src=x>',
-      status:'passed',receipts:[receipt(page,{step:1,text:true})]};
+      status:'passed',receipts:[receipt(page,{step:1,text:true,csv_rows:0,csv_columns:2})]};
     snapshot('check',[goodResult,exportRow,{...row('CSV should contain every page','page'),status:'failed',reason:'partial'},sample]);
     put('message',{role:'assistant',content:[text('Finished')]});
     const next = project([...messages,{type:'agent/input',data:{key:'input'}}]);
     const editor = $('revisionPrompt');
     const old = {run:state.runs.get(id),status:state.statuses.get(id),detail:state.selectedDetail,transcript:state.transcripts.get(id),
       value:editor.value,mode:$('deliveryModeSelect').value,recovery:state.recoveryDraftTask};
-    window.__showExportFixture = (exact, status) => {
+    window.__showExportFixture = (exact, status, legacy=false) => {
       state.runs.set(id,{items:[{id:'checks',status:'done'}]});
       state.statuses.set(id,{status,pending:[]});
       const scoped = {...sample,export_scope:sample.export_scope + ' ' + '0'.repeat(150)};
+      if (legacy) {
+        const earlier = result('check_page',JSON.stringify({ok:true,observations:[{step:1,action:'download',download:{sample:'number,price'}}]}));
+        scoped.receipts = [receipt(earlier,{step:1,text:true})];
+      }
       snapshot('check',[goodResult,exact ? {...exportRow,download:true} : scoped]);
       put('message',{role:'assistant',content:[text('Done')]});
       const view = acceptanceUI.sync(detail);
@@ -353,12 +357,14 @@ async function checkAcceptancePanel(cdp) {
       sampleOnly:panel.textContent.split(t('No full-file comparison recorded')).length === 2 &&
         !!panel.querySelector('.acceptance-scope svg[aria-hidden="true"]') && panel.querySelector('.acceptance-scope strong')?.textContent === t('Expected export'),
       evidence:proof.querySelector('pre').textContent === 'correct total\ncorrect order' && !proof.textContent.includes('wrong total'),
-      download:panel.textContent.includes('report.csv') && panel.textContent.includes('UTF-8 BOM') && panel.querySelector('.acceptance-comparison')?.textContent.includes('819'),
+      download:panel.textContent.includes('report.csv') && panel.textContent.includes('UTF-8 BOM') && Array.from(panel.querySelectorAll('.acceptance-comparison')).some(n => n.textContent.includes('819')),
+      size:panel.querySelectorAll('.acceptance-csv svg[aria-hidden="true"]').length === 2 && panel.textContent.includes(t('CSV · {rows} data rows (first record as header) · {cols} columns',{rows:0,cols:2})) &&
+        panel.textContent.includes(t('Expected {rows} data rows · {cols} columns',{rows:0,cols:2})),
       focus:document.activeElement === panel.querySelector('.acceptance-close')};
   })()`);
   try {
     assert.deepEqual(first,{complete:2,rechecked:true,missing:['missing','missing','missing'],changed:'stale',next:null,passed:3,alertShown:true,
-      icon:2,escaped:true,sampleOnly:true,evidence:true,download:true,focus:true});
+      icon:2,escaped:true,sampleOnly:true,evidence:true,download:true,size:true,focus:true});
     await runAccessibilityScan(cdp, 'acceptance checks with evidence');
     const theme = await cdp.evaluate("document.documentElement.dataset.theme || ''");
     try {
@@ -443,10 +449,17 @@ async function checkAcceptancePanel(cdp) {
     await cdp.send('Emulation.setDeviceMetricsOverride', {width:320,height:680,deviceScaleFactor:1,mobile:true});
     assert.ok(await cdp.evaluate(`(() => {
       const notice = $('acceptanceNotice');
-      return notice.textContent.includes('All visible rooms <img src=x>') &&
+      return notice.textContent.includes(t('{width} px · {rows} data rows × {cols} columns',{width:360,rows:0,cols:2})) &&
+        !notice.textContent.includes('All visible rooms') &&
         notice.clientWidth > 0 && notice.scrollWidth <= notice.clientWidth + 1 && notice.getBoundingClientRect().right <= innerWidth;
     })()`), 'visible download scope without overflow');
     await runAccessibilityScan(cdp, 'sample check scope on phone');
+    assert.deepEqual(await cdp.evaluate("window.__showExportFixture(false, 'ready', true)"), ['passed',false,0]);
+    assert.ok(await cdp.evaluate(`(() => {
+      const notice = $('acceptanceNotice');
+      return notice.textContent.includes('All visible rooms <img src=x>') &&
+        notice.clientWidth > 0 && notice.scrollWidth <= notice.clientWidth + 1 && notice.getBoundingClientRect().right <= innerWidth;
+    })()`), 'earlier scope text is still available without CSV counts');
     for (const text of ['Keep this draft','']) {
       const label = await cdp.evaluate(`(() => {
         $('revisionPrompt').value = ${JSON.stringify(text)};

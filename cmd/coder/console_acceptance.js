@@ -14,6 +14,7 @@ function workIcon(name) {
     test: 'M4 4.5h16a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1ZM7 9l3 3-3 3m6 0h4',
     page: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM3 9h18M7 6.5h.1m2.9 0h.1',
     file: 'M6 3h8l5 5v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Zm8 0v5h5M9 12h6m-6 4h4',
+    table: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM3 9h18M3 14h18M10 9v11',
     download: 'M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4',
     close: 'M6 6l12 12M18 6 6 18',
     next: 'M9 5l7 7-7 7',
@@ -55,6 +56,7 @@ const acceptanceUI = (() => {
       exit: t('The command did not finish with a successful exit code.'),
       no_test: t('A successful test could not be confirmed from this command.'),
       download_required: t('Check the actual download, including its contents, before marking this complete.'),
+      csv_size: t('Check the CSV row and column counts against independent data. A sample alone is insufficient.'),
       different_file: t('The download and the saved CSV could not be matched byte for byte.'),
       evidence: t('Select the recorded result that matches this check.'),
       match: t('The expected text did not match the observed result.'),
@@ -143,7 +145,7 @@ const acceptanceUI = (() => {
           if (!item || !(methods[r.method].includes(item.use.tool_name) ||
               r.method === 'test' && item.use.tool_name === 'check_page' || r.method === 'file' && methods.test.includes(item.use.tool_name))) return null;
           return { ...item, step:ref.step, width:ref.width, bom:ref.bom, count:ref.count,
-            exactFile:ref.exact_file, line:ref.line, status:ref.status };
+            csvRows:ref.csv_rows, csvColumns:ref.csv_columns, exactFile:ref.exact_file, line:ref.line, status:ref.status };
         });
         let status = r.status;
         if (status === 'passed' && (!evidence.length || evidence.some((item, i) =>
@@ -183,6 +185,32 @@ const acceptanceUI = (() => {
     return project(branch, pairTranscriptTools(branch));
   }
 
+  function csvSizeLabel(csv) {
+    if (csv?.unavailable) return t('Could not determine the CSV row and column counts.');
+    if (!Number.isSafeInteger(csv?.data_rows) || csv.data_rows < 0 ||
+        !Number.isSafeInteger(csv.columns) || csv.columns < 1) return '';
+    return t('CSV · {rows} data rows (first record as header) · {cols} columns', {rows:csv.data_rows, cols:csv.columns});
+  }
+
+  function csvObservations(row) {
+    const cited = new Set();
+    const facts = [];
+    for (const item of row.evidence) {
+      if (!item.step || item.use.tool_name !== 'check_page' || item.outcome.status !== 'done' || item.result.source) continue;
+      const key = JSON.stringify([item.entry,item.result.tool_call_id,item.step]);
+      if (cited.has(key)) continue;
+      cited.add(key);
+      try {
+        const result = JSON.parse(transcriptBlockText(item.result));
+        const observed = result.observations?.find(step => step.step === item.step && step.action === 'download');
+        const csv = observed?.download?.csv;
+        const label = csvSizeLabel(csv);
+        if (result.ok && label) facts.push({ step:item.step, width:observed.viewportWidth, csv, label });
+      } catch { /* Older and incomplete results have no CSV size. */ }
+    }
+    return facts;
+  }
+
   function evidenceBlock(item) {
     const { use, input, result, step, outcome, width } = item;
     const text = transcriptBlockText(result);
@@ -217,7 +245,10 @@ const acceptanceUI = (() => {
           if (item.count != null) values.push(t('Expected {count}', {count:item.count}));
           if (observed.matches != null) values.push(t('{count} matched', { count:observed.matches }));
           if (observed.download) {
-            values.push(observed.download.name);
+            values.push(observed.download.name, csvSizeLabel(observed.download.csv));
+            if (Number.isSafeInteger(item.csvRows) && Number.isSafeInteger(item.csvColumns)) {
+              values.push(t('Expected {rows} data rows · {cols} columns', {rows:item.csvRows, cols:item.csvColumns}));
+            }
             if (item.bom) values.push(observed.download.utf8_bom ? t('UTF-8 BOM present') : t('UTF-8 BOM missing'));
             values.push(observed.download.sample);
           } else if (observed.text) values.push(observed.text);
@@ -278,6 +309,11 @@ const acceptanceUI = (() => {
         scope.append(workIcon('download'), body);
         node.append(scope);
       }
+      for (const {step, label} of csvObservations(row)) {
+        const fact = el('div', 'acceptance-comparison acceptance-csv');
+        fact.append(workIcon('table'), el('span', '', t('Step {step} · {size}', {step, size:label})));
+        node.append(fact);
+      }
       if (view.sampleIds.includes(index + 1)) {
         node.dataset.sample = 'true';
         const limit = el('div', 'acceptance-comparison');
@@ -306,7 +342,7 @@ const acceptanceUI = (() => {
         const proofs = new Map();
         for (const item of row.evidence) {
           const key = JSON.stringify([item.entry, item.result.tool_call_id, item.step, item.width, item.count,
-            item.exactFile, item.bom, item.status]);
+            item.exactFile, item.bom, item.csvRows, item.csvColumns, item.status]);
           if (!proofs.has(key)) proofs.set(key, { ...item, lines:new Set() });
           if (Number.isSafeInteger(item.line) && item.line > 0) proofs.get(key).lines.add(item.line);
         }
@@ -463,13 +499,22 @@ const acceptanceUI = (() => {
     if (!notice.hidden) {
       const body = el('span', 'acceptance-notice-body');
       if (scope) {
-        body.append(el('strong', '', t('No full-file comparison in checks {ids}', {ids:view.sampleIds.join(', ')})));
+        const ids = view.sampleIds.join(document.documentElement.lang === 'zh-CN' ? '、' : ', ');
+        body.append(el('strong', '', t('No full-file comparison in checks {ids}', {ids})));
+        let measured = false;
         for (const id of view.sampleIds) {
           const row = view.rows[id - 1];
-          const line = el('span', 'acceptance-scope-line', '#' + id + ' · ' + (row.export_scope || row.goal));
+          const sizes = csvObservations(row).map(({width,csv,label}) => {
+            if (!Number.isSafeInteger(width) || csv.unavailable) return label;
+            measured = true;
+            return t('{width} px · {rows} data rows × {cols} columns', {width, rows:csv.data_rows, cols:csv.columns});
+          });
+          const line = el('span', 'acceptance-scope-line', '#' + id + ' · ' +
+            (sizes.length ? [...new Set(sizes)].join(' / ') : row.export_scope || row.goal));
           line.dir = 'auto';
           body.append(line);
         }
+        if (measured) body.append(el('span', 'acceptance-notice-help', t('Counts exclude the header. Open to check the scope.')));
       } else {
         body.append(el('strong', '', t('Checks incomplete · {score}', {score:score(view)})));
         body.append(el('span', '', view.pageUnconfirmed ?

@@ -831,3 +831,98 @@ func TestAcceptanceAdviceSeparatesEvidenceFromDataErrors(t *testing.T) {
 		t.Errorf("wrong advice on file mismatch: %s", note)
 	}
 }
+
+// A current, rectangular CSV carries full record counts even when its
+// sample is only the header. A row count is not proof of cell contents.
+func TestScopedDownloadRequiresContentAndCSVSize(t *testing.T) {
+	const observed = `{"ok":true,"width":1280,"initial":{"scrollWidth":1280},"observations":[{"action":"inspect","step":1,"viewportWidth":1280,"scrollWidth":1280,"text":"ID,Type"},{"action":"download","step":2,"viewportWidth":1280,"scrollWidth":1280,"download":{"count":1,"bytes":6000,"sample":"ID,Type","utf8_bom":true,"csv":{"data_rows":107,"columns":2}}}]}`
+	newState := func(data string) acceptanceState {
+		return acceptanceState{
+			rows:     []checkRow{{criterion: criterion{Goal: "All rows", Method: "page", Download: true, ExportScope: "Eligible rows in two columns."}}},
+			evidence: []observation{{entry: "e", call: "p", method: "page", text: data}},
+		}
+	}
+	rows, cols, wrongRows, wrongCols, zero := 107, 2, 108, 3, 0
+	fresh := assertion{ID: 1, Step: 2, Match: "ID,Type", CSVRows: &rows, CSVColumns: &cols}
+	prefix := assertion{ID: 1, Step: 2, Match: "ID,Type"}
+	for _, tc := range []struct {
+		name      string
+		assertion assertion
+		reason    string
+	}{
+		{"prefix", prefix, "csv_size"},
+		{"missing columns", assertion{ID: 1, Step: 2, Match: "ID", CSVRows: &rows}, "csv_size"},
+		{"wrong rows", assertion{ID: 1, Step: 2, Match: "ID", CSVRows: &wrongRows, CSVColumns: &cols}, "csv_size"},
+		{"wrong columns", assertion{ID: 1, Step: 2, Match: "ID", CSVRows: &rows, CSVColumns: &wrongCols}, "csv_size"},
+		{"no content", assertion{ID: 1, Step: 2, BOM: true, CSVRows: &rows, CSVColumns: &cols}, "download_required"},
+		{"wrong sample", assertion{ID: 1, Step: 2, Match: "Missing", CSVRows: &rows, CSVColumns: &cols}, "download"},
+		{"inspect", assertion{ID: 1, Step: 1, Match: "ID", CSVRows: &rows, CSVColumns: &cols}, "match"},
+		{"width alone", assertion{ID: 1, Width: 1280, CSVRows: &rows, CSVColumns: &cols}, "step"},
+		{"all", fresh, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newState(observed)
+			if err := s.evaluate([]assertion{tc.assertion}); err != nil {
+				t.Fatal(err)
+			}
+			r := s.rows[0]
+			if r.Reason != tc.reason || (r.Status == "passed") != (tc.reason == "") {
+				t.Fatal(r)
+			}
+			if tc.reason == "" && (len(r.Receipts) != 1 || r.Receipts[0].CSVRows == nil || *r.Receipts[0].CSVRows != rows || r.Receipts[0].CSVColumns == nil || *r.Receipts[0].CSVColumns != cols) {
+				t.Fatal(r)
+			}
+		})
+	}
+	empty := newState(strings.Replace(observed, `"data_rows":107`, `"data_rows":0`, 1))
+	check := fresh
+	check.CSVRows = &zero
+	if err := empty.evaluate([]assertion{check}); err != nil || empty.unfinished() {
+		t.Fatal(err, empty.rows)
+	}
+	malformed := newState(strings.Replace(observed, `"data_rows":107`, `"unavailable":true`, 1))
+	if err := malformed.evaluate([]assertion{check}); err != nil || malformed.rows[0].Reason != "csv_size" {
+		t.Fatal(err, malformed.rows)
+	}
+	if err := malformed.evaluate([]assertion{prefix}); err != nil || malformed.rows[0].Reason != "csv_size" {
+		t.Fatal(err, malformed.rows)
+	}
+	multi := newState(observed)
+	multi.evidence = append(multi.evidence, observation{entry: "e2", call: "p2", method: "page", text: observed})
+	full, sample := fresh, prefix
+	full.Evidence, sample.Evidence = 1, 2
+	if err := multi.evaluate([]assertion{full, sample}); err != nil || multi.rows[0].Reason != "csv_size" {
+		t.Fatal(err, multi.rows)
+	}
+	history := newState(strings.Replace(observed, `,"csv":{"data_rows":107,"columns":2}`, "", 1))
+	if err := history.evaluate([]assertion{prefix}); err != nil || history.unfinished() {
+		t.Fatal(err, history.rows)
+	}
+	if err := history.evaluate([]assertion{fresh}); err != nil || history.rows[0].Reason != "csv_size" {
+		t.Fatal(err, history.rows)
+	}
+	if err := history.evaluate([]assertion{prefix}); err != nil || history.rows[0].Reason != "partial" {
+		t.Fatal(err, history.rows)
+	}
+	legacy := newState(observed)
+	legacy.rows[0].ExportScope = ""
+	if err := legacy.evaluate([]assertion{prefix}); err != nil || legacy.unfinished() {
+		t.Fatal(err, legacy.rows)
+	}
+	s := newState(observed)
+	if err := s.evaluate([]assertion{{ID: 1, Blocked: "declined", CSVColumns: &cols}}); err == nil {
+		t.Fatal("mixed comparison and blocker")
+	}
+	check = fresh
+	check.CSVRows = &wrongRows
+	if err := s.evaluate([]assertion{check}); err != nil || s.rows[0].Reason != "csv_size" {
+		t.Fatal(err, s.rows)
+	}
+	if err := s.evaluate([]assertion{fresh}); err != nil || s.unfinished() {
+		t.Fatal(err, s.rows)
+	}
+	s.evidence[0].problem = "changed"
+	if err := s.evaluate([]assertion{fresh}); err != nil || s.rows[0].Status != "stale" {
+		t.Fatal(err, s.rows)
+	}
+}

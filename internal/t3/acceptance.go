@@ -29,7 +29,7 @@ type criterion struct {
 	Width       int    `json:"width,omitempty" desc:"Page goal only. Required viewport width if requested (320 to 1920)."`
 	Download    bool   `json:"download,omitempty" desc:"Page goal only. Require an actual checked download, not just a visible button."`
 	ExportFile  string `json:"export_file,omitempty" desc:"Page goal only. For download:true alongside a detail CSV, give its workspace-root filename. Compare the full download after reset, every byte."`
-	ExportScope string `json:"export_scope,omitempty" desc:"For download:true without a companion file, explain the expected rows and columns and why no saved CSV applies, in the user's language. A sample cannot prove full equivalence."`
+	ExportScope string `json:"export_scope,omitempty" desc:"For download:true without a companion file, describe the row selection, columns and why no saved CSV applies, in the user's language. Do not guess counts before computing them."`
 }
 
 type acceptancePlan struct {
@@ -37,15 +37,21 @@ type acceptancePlan struct {
 }
 
 type assertion struct {
-	ID        int    `json:"id" desc:"Criterion id, starting at 1. Repeat the id to require several assertions together."`
-	Evidence  int    `json:"evidence,omitempty" desc:"Omit for automatic matching to the only current result of this method. Otherwise use the exact number from the result, e.g. 7 for E7."`
-	Match     string `json:"match,omitempty" desc:"Exact trimmed test output line, literal file text, or literal inspect text/download sample at step. Never copy a hash."`
-	Step      int    `json:"step,omitempty" desc:"1-based check_page step for inspect or download."`
-	Count     *int   `json:"count,omitempty" desc:"Expected number of matched elements in an inspect step."`
-	Width     int    `json:"width,omitempty" desc:"Require a page that fits this observed viewport width in CSS pixels."`
-	ExactFile string `json:"exact_file,omitempty" desc:"For a download step only. Compare all bytes with a saved workspace-root CSV, including BOM and line endings."`
-	BOM       bool   `json:"bom,omitempty" desc:"Require a single nonempty download with UTF-8 BOM at the specified step."`
-	Blocked   string `json:"blocked,omitempty" desc:"Only for a genuine blocker. State why verification cannot run safely. Never a pass."`
+	ID         int    `json:"id" desc:"Criterion id, starting at 1. Repeat the id to require several assertions together."`
+	Evidence   int    `json:"evidence,omitempty" desc:"Omit for automatic matching to the only current result of this method. Otherwise use the exact number from the result, e.g. 7 for E7."`
+	Match      string `json:"match,omitempty" desc:"Exact trimmed test output line, literal file text, or literal inspect text/download sample at step. Never copy a hash."`
+	Step       int    `json:"step,omitempty" desc:"1-based check_page step for inspect or download."`
+	Count      *int   `json:"count,omitempty" desc:"Expected number of matched elements in an inspect step."`
+	CSVRows    *int   `json:"csv_rows,omitempty" desc:"Expected CSV data records after the header. Use with csv_columns and match on the same download step. Derive from independent inputs."`
+	CSVColumns *int   `json:"csv_columns,omitempty" desc:"Expected number of fields in each CSV record, including the header. Supply with csv_rows."`
+	Width      int    `json:"width,omitempty" desc:"Require a page that fits this observed viewport width in CSS pixels."`
+	ExactFile  string `json:"exact_file,omitempty" desc:"For a download step only. Compare all bytes with a saved workspace-root CSV, including BOM and line endings."`
+	BOM        bool   `json:"bom,omitempty" desc:"Require a single nonempty download with UTF-8 BOM at the specified step."`
+	Blocked    string `json:"blocked,omitempty" desc:"Only for a genuine blocker. State why verification cannot run safely. Never a pass."`
+}
+
+func (a assertion) checksCSVSize() bool {
+	return a.CSVRows != nil || a.CSVColumns != nil
 }
 
 type acceptanceCheck struct {
@@ -55,17 +61,19 @@ type acceptanceCheck struct {
 // A receipt links to the immutable result occurrence, not just a provider
 // call id (which can be reused). Never copy raw tool output into a new log.
 type receipt struct {
-	Entry     string `json:"entry"`
-	Call      string `json:"call"`
-	Step      int    `json:"step,omitempty"`
-	Width     int    `json:"width,omitempty"`
-	Count     *int   `json:"count,omitempty"`
-	BOM       bool   `json:"bom,omitempty"`
-	ExactFile string `json:"exact_file,omitempty"`
-	Status    string `json:"status"`
-	Issue     string `json:"issue,omitempty"`
-	Line      int    `json:"line,omitempty"` // 1-based line in the trimmed tool output.
-	Text      bool   `json:"text,omitempty"`
+	Entry      string `json:"entry"`
+	Call       string `json:"call"`
+	Step       int    `json:"step,omitempty"`
+	Width      int    `json:"width,omitempty"`
+	Count      *int   `json:"count,omitempty"`
+	CSVRows    *int   `json:"csv_rows,omitempty"`
+	CSVColumns *int   `json:"csv_columns,omitempty"`
+	BOM        bool   `json:"bom,omitempty"`
+	ExactFile  string `json:"exact_file,omitempty"`
+	Status     string `json:"status"`
+	Issue      string `json:"issue,omitempty"`
+	Line       int    `json:"line,omitempty"` // 1-based line in the trimmed tool output.
+	Text       bool   `json:"text,omitempty"`
 }
 
 type checkRow struct {
@@ -213,14 +221,14 @@ func (s *acceptanceState) evaluate(checks []assertion) error {
 		}
 		if a.Blocked != "" {
 			reason := strings.TrimSpace(a.Blocked)
-			if !shortLabel(reason) || len(row.Receipts) > 0 || row.Status == "blocked" || a.Evidence != 0 || a.Step != 0 || a.Match != "" || a.Width != 0 || a.ExactFile != "" || a.BOM || a.Count != nil {
+			if !shortLabel(reason) || len(row.Receipts) > 0 || row.Status == "blocked" || a.Evidence != 0 || a.Step != 0 || a.Match != "" || a.checksCSVSize() || a.Width != 0 || a.ExactFile != "" || a.BOM || a.Count != nil {
 				return fmt.Errorf("for a blocked criterion give just id and a short reason")
 			}
 			row.Status, row.Reason = "blocked", reason
 			continue
 		}
 		method := row.Method
-		if method == "test" && (a.Step > 0 || a.Count != nil || a.BOM || a.Width > 0 || a.ExactFile != "") {
+		if method == "test" && (a.Step > 0 || a.Count != nil || a.checksCSVSize() || a.BOM || a.Width > 0 || a.ExactFile != "") {
 			method = "page"
 		}
 		if method == "file" && a.Evidence > 0 && a.Evidence <= len(s.evidence) && s.evidence[a.Evidence-1].method == "test" {
@@ -256,9 +264,10 @@ func (s *acceptanceState) evaluate(checks []assertion) error {
 			}
 		}
 		ev.verifyPage = s.verifyPage
+		ev.scoped = row.ExportScope != ""
 		if ev.method == "page" && ev.problem == "" {
 			pages[a.ID] = append(pages[a.ID], ev)
-			if a.Step == 0 && a.Count == nil && a.Match == "" && a.Width == 0 && !a.BOM && a.ExactFile == "" {
+			if a.Step == 0 && a.Count == nil && !a.checksCSVSize() && a.Match == "" && a.Width == 0 && !a.BOM && a.ExactFile == "" {
 				// A bare reference can satisfy a concrete, predeclared check.
 				// Without an explicit comparison it is never a pass.
 				if row.Width != 0 || row.ExportFile != "" {
@@ -269,9 +278,10 @@ func (s *acceptanceState) evaluate(checks []assertion) error {
 		status, reason, line := ev.evaluate(a)
 		row.Receipts = append(row.Receipts, receipt{
 			Entry: ev.entry, Call: ev.call, Step: a.Step, Width: a.Width, Count: a.Count, Line: line,
+			CSVRows: a.CSVRows, CSVColumns: a.CSVColumns,
 			BOM: a.BOM, Text: strings.TrimSpace(a.Match) != "", ExactFile: a.ExactFile, Status: status, Issue: reason,
 		})
-		if status == "passed" || reason == "different_file" || reason == "overflow" || reason == "match" || reason == "count" || reason == "download" {
+		if status == "passed" || reason == "different_file" || reason == "overflow" || reason == "match" || reason == "count" || reason == "download" || reason == "csv_size" {
 			a.coverage(method, seen[a.ID])
 		}
 		if status != "passed" && row.Status == "passed" {
@@ -309,6 +319,9 @@ func (a assertion) coverage(method string, counts map[string]int) {
 	}
 	if a.Count != nil {
 		counts["count"]++
+	}
+	if a.checksCSVSize() {
+		counts["CSV size"]++
 	}
 	if strings.TrimSpace(a.Match) != "" {
 		if method == "page" {
@@ -357,11 +370,14 @@ func (s acceptanceState) commit(ctx context.Context, kind string) (tool.Result, 
 			if row.ExportFile != "" {
 				fmt.Fprintf(&b, " full download identical to %q after reset", row.ExportFile)
 			} else if row.ExportScope != "" {
-				fmt.Fprintf(&b, " scope %q. Match literal content from the download sample or use exact_file. BOM alone does not cover content. State the limits of a sample.", row.ExportScope)
+				fmt.Fprintf(&b, " scope %q. Use exact_file or match sample content. For a download with csv metadata include expected csv_rows (excluding header) and csv_columns in that match. State the limits of a sample.", row.ExportScope)
 			} else if row.Download {
 				b.WriteString(" check a download step with match or bom. For companion files, use exact_file on the unfiltered download and compare scope to the independent saved detail file, even if the page currently shows more")
 			}
 			b.WriteByte('\n')
+		}
+		if row.Reason == "csv_size" {
+			b.WriteString("  Check the expected data rows (exclude header) and columns against independent inputs for this filter. Supply csv_rows and csv_columns together with match on the download step. Correct the work or the reference if needed. A sample cannot prove the size.\n")
 		}
 		if row.Reason == "partial" {
 			fmt.Fprintln(&b, "  Recheck all previous assertions for this id together. Required:", row.Required)
