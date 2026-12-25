@@ -237,3 +237,36 @@ func TestPlannedPagePreviewKeepsStepsAndOriginalDownload(t *testing.T) {
 		}
 	}
 }
+
+func TestReportPreviewKeepsLegacySettingsOutsideTableJSON(t *testing.T) {
+	// The marker text in a cell must not be mistaken for the end of a
+	// declaration. Both old and new reports can include a large summary.
+	row := `["escaped \" } , summary = text , zh = false, 订单"]`
+	big := `{"Columns":["id"],"Rows":[` + strings.Repeat(row+",", 320) + row + `]}`
+	small := `{"Columns":["total"],"Rows":[["37"]]}`
+	const prefix = "const data = "
+	const tail = ", index = 1 , zh = true ;"
+	const exit = "\n[exit code: 0]"
+	for _, tc := range []struct{ name, text, keep string }{
+		{"legacy", prefix + big + ", summary = " + small + tail, ", summary = " + small + tail},
+		{"large summary", prefix + small + ", summary = " + big + tail, prefix + small + ", summary = [table omitted]" + tail},
+		{"both", prefix + big + ", summary = " + big + tail, "const data = [table omitted], summary = [table omitted]" + tail},
+		{"separate", "const index = 1;\nconst zh = true;\nconst summary = " + big + ";\n" + prefix + big + ";", "const index = 1;\nconst zh = true;\nconst summary = [table omitted];\nconst data = [table omitted];"},
+		{"truncated", prefix + big[:len(big)-5], "trailing code unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := reportOutputPreview(tc.text + exit)
+			if len(out) > 650 || !strings.Contains(out, tc.keep) || !strings.Contains(out, "never the whole line") || strings.Contains(out, "escaped") || !strings.HasSuffix(out, exit) {
+				t.Fatalf("unexpected preview (%d bytes): %.410s", len(out), out)
+			}
+		})
+	}
+	long := strings.Repeat("text\n", 1700) + prefix + big + ", summary = " + small + tail + "\n" + strings.Repeat("text\n", 1300) + exit
+	if out := plannedExcerpt(reportOutputPreview(long)); !strings.Contains(out, "index and zh") || !strings.HasSuffix(out, exit) {
+		t.Fatal("lost legacy warning during head/tail clipping")
+	}
+	ordinary := prefix + small + ";\n" + strings.Repeat("hello", 2100) + exit
+	if reportOutputPreview(ordinary) != ordinary {
+		t.Fatal("changed a small table")
+	}
+}
