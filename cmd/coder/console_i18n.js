@@ -1271,6 +1271,8 @@
     '{count} file': '{count} 个文件',
     '{count} files': '{count} 个文件',
     'exit {code}': '退出码 {code}',
+    'Input': '输入',
+    'Copy input': '复制输入',
     'command': '命令',
     'command · background': '命令 · 后台',
     'content': '内容',
