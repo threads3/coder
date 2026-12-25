@@ -1094,10 +1094,118 @@ async function testUncertainAction(cdp) {
   log('unfinished tools, stale decisions and exact recovery verdicts validated');
 }
 
+// Use the long brief conversation and the completed weather task. Hold an
+// actual detail response past a second click, even if the tab aborts its GET.
+// A final-state assertion alone would miss a single paint of the home form.
+async function testSessionSwitch(cdp, weatherID) {
+  const briefID = await cdp.evaluate('state.selected');
+  const row = async id => {
+    const selector = '#taskRows .task-row[data-session=' + JSON.stringify(id) + ']';
+    await cdp.evaluate(`document.querySelector(${JSON.stringify(selector)}).scrollIntoView({block: 'nearest'})`);
+    await clickControl(cdp, selector);
+  };
+  const loaded = (id, text) => waitFor(async () => cdp.evaluate(`state.selectedDetail?.task_id === ${JSON.stringify(id)} &&
+    !state.detailRefreshInFlight && $('transcriptList').innerText.includes(${JSON.stringify(text)})`), 'selected conversation ' + text);
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 670, deviceScaleFactor: 1, mobile: false });
+  await cdp.evaluate('refreshDetail(false)');
+  await loaded(briefID, 'PIN_TEST');
+  const stable = await cdp.evaluate(`(async () => {
+    const field = $('revisionPrompt'), scroller = $('chatScroll');
+    field.focus({preventScroll: true});
+    field.value = 'Draft for the long conversation';
+    field.dispatchEvent(new Event('input', {bubbles: true}));
+    field.setSelectionRange(2, 7);
+    scroller.scrollTop = 40;
+    const position = scroller.scrollTop;
+    const body = $('transcriptList').querySelector('.reader-open');
+    const frame = () => new Promise(requestAnimationFrame);
+    await frame();
+    await refreshDetail(false);
+    await frame();
+    return [position > 0 && scroller.scrollHeight - scroller.clientHeight - position > 80,
+      body.isConnected, document.activeElement === field, field.selectionStart, field.selectionEnd,
+      Math.abs(scroller.scrollTop - position) <= 1];
+  })()`);
+  assert.deepEqual(stable, [true, true, true, 2, 7, true], 'an unchanged poll preserves the message node, caret and reading position');
+
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 754, deviceScaleFactor: 1, mobile: true });
+  await cdp.evaluate('window.scrollTo(0, 0)');
+  await waitFor(async () => cdp.evaluate(`!$('scrollToBottomButton').classList.contains('hidden')`), 'phone jump to latest');
+  await clickControl(cdp, '#scrollToBottomButton');
+  await waitFor(async () => cdp.evaluate(`(() => {
+    const doc = document.scrollingElement;
+    return doc.scrollTop > 0 && doc.scrollHeight - doc.clientHeight - doc.scrollTop < 4;
+  })()`), 'phone reaches latest message');
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 670, deviceScaleFactor: 1, mobile: false });
+
+  await cdp.evaluate(`(async () => {
+    const path = '/coder/v1/tasks/' + encodeURIComponent(${JSON.stringify(weatherID)});
+    const snapshot = JSON.stringify(await api(path));
+    const probe = window.sessionProbe = { original: window.fetch, phase: 'hold', home: 0, held: 0 };
+    const gate = new Promise(resolve => { probe.release = resolve; });
+    window.fetch = async (url, options) => {
+      if (url !== path || probe.phase === 'live') return probe.original.call(window, url, options);
+      if (probe.phase === 'fail') return new Response('{"error":"Temporary detail failure"}', {status: 503});
+      probe.waiting = true;
+      await gate;
+      probe.returned = true;
+      return new Response(snapshot);
+    };
+    function sample() {
+      if ($('quickPrompt').getClientRects().length) probe.home++;
+      if (probe.waiting && !probe.returned && $('detailLoading').getClientRects().length) probe.held++;
+      probe.frame = requestAnimationFrame(sample);
+    }
+    sample();
+  })()`);
+  try {
+    await row(briefID);
+    await loaded(briefID, 'PIN_TEST');
+    await row(weatherID);
+    await waitFor(async () => cdp.evaluate('sessionProbe.held >= 2'), 'loading the next session without the home form');
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      const field = $('revisionPrompt');
+      const empty = !field.value;
+      field.value = 'Weather draft';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      return [!!field.getClientRects().length, empty, $('revisionSubmit').disabled,
+        !$('approvalModeSelect').closest('label').getClientRects().length];
+    })()`), [true, true, true, true], 'the next draft is available but stale task controls are not');
+    await row(briefID);
+    await loaded(briefID, 'PIN_TEST');
+    await cdp.evaluate('sessionProbe.release()');
+    await waitFor(async () => cdp.evaluate('sessionProbe.returned'), 'late weather detail returned');
+    await cdp.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+    assert.deepEqual(await cdp.evaluate(`[state.selectedDetail?.task_id, $('revisionPrompt').value]`),
+      [briefID, 'Draft for the long conversation'], 'a stale detail cannot replace the latest task or draft');
+    await cdp.evaluate("sessionProbe.phase = 'fail'");
+    await row(weatherID);
+    await waitFor(async () => cdp.evaluate(`!!$('retryConversation')?.getClientRects().length`), 'retry after a failed switch');
+    await cdp.evaluate("sessionProbe.phase = 'live'");
+    await clickControl(cdp, '#retryConversation');
+    await loaded(weatherID, 'Weather summary complete.');
+    assert.equal(await cdp.evaluate(`$('revisionPrompt').value`), 'Weather draft', 'a draft typed while loading survives a retry');
+    await cdp.evaluate(`$('revisionPrompt').value = ''; $('revisionPrompt').dispatchEvent(new Event('input', {bubbles:true}))`);
+    await row(briefID);
+    await loaded(briefID, 'PIN_TEST');
+    assert.deepEqual(await cdp.evaluate(`[sessionProbe.home, $('revisionPrompt').value]`),
+      [0, 'Draft for the long conversation'], 'no frame of the home composer during selection, failure or retry');
+  } finally {
+    await cdp.evaluate(`(() => {
+      cancelAnimationFrame(sessionProbe.frame);
+      sessionProbe.release();
+      window.fetch = sessionProbe.original;
+      delete window.sessionProbe;
+    })()`);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+  }
+  log('real session switches, delayed and failed reads, isolated drafts and stable background refresh validated');
+}
+
 // Exercise ordering with held responses instead of wall-clock thresholds.
 // Only older rows and the slow worker request are synthetic. Task detail,
 // transcript and the new connection use the real authenticated service.
-async function testFocusedLoading(cdp) {
+async function testFocusedLoading(cdp, weatherID) {
   await cdp.evaluate(`(() => {
     clearInterval(state.refreshTimer);
     clearInterval(state.transcriptTimer);
@@ -1105,6 +1213,7 @@ async function testFocusedLoading(cdp) {
   })()`);
   await waitFor(async () => cdp.evaluate(`!state.refreshing && !state.refreshingOperations &&
     !state.pollingSessions && !state.detailRefreshInFlight`), 'idle refresh queues');
+  await testSessionSwitch(cdp, weatherID);
   await cdp.evaluate(`(async () => {
     const original = window.fetch;
     const id = state.selected;
@@ -2220,7 +2329,7 @@ async function main() {
     assert.equal(tasksAfterIntake.tasks[0].opening_title, 'Initial goal', 'task list derives a compact title from the durable opening prompt');
     const intake = { task_id: tasksAfterIntake.tasks[0].task_id };
     assert.ok(intake.task_id, 'quick intake returns a selectable task');
-    await waitFor(async () => await cdp.evaluate(`!document.querySelector('#detailContent').classList.contains('hidden') && !!document.querySelector('#revisionPrompt')`), 'task detail');
+    await waitFor(async () => await cdp.evaluate(`state.selectedDetail?.task_id === state.selected && !!document.querySelector('#revisionPrompt').getClientRects().length`), 'task detail');
     await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.markdown-text .markdown-heading')].some((node) => node.textContent === 'Initial goal')`), 'opening prompt projection');
     const openingState = await cdp.evaluate(`(() => ({
       missingError: document.querySelector('#transcriptList')?.textContent.includes('Transcript unavailable') || false,
@@ -2424,7 +2533,7 @@ async function main() {
     }))()`);
     assert.deepEqual(homeAfterSelection, { detailHeaderDisplay: 'none', selectedRows: 0, quickVisible: true });
     await cdp.evaluate(`document.querySelector('.task-row').click()`);
-    await waitFor(async () => await cdp.evaluate(`!document.querySelector('#detailContent').classList.contains('hidden') && !!document.querySelector('#revisionPrompt')`), 'task detail reopened');
+    await waitFor(async () => await cdp.evaluate(`state.selectedDetail?.task_id === state.selected && !!document.querySelector('#revisionPrompt').getClientRects().length`), 'task detail reopened');
 
     // Claude Code and Manus keep permission control near the composer rather
     // than in a remote settings page. This exercises the real durable API in
@@ -5432,7 +5541,7 @@ async function main() {
     await testLiveSteering(cdp, modelFixture.guidance);
     await testSourceSearch(cdp);
     await testTaskBrief(cdp, modelFixture.briefRequests);
-    await testFocusedLoading(cdp);
+    await testFocusedLoading(cdp, emptyTask.task_id);
 
     // Browser compatibility is enforced as a fail-closed product boundary, not
     // as a best-effort user-agent sniff. Remove one required capability before

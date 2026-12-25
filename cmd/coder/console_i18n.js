@@ -1245,6 +1245,7 @@
     '{count} tool steps': '{count} 个工具步骤',
     'Transcript unavailable: {error}': '无法加载对话记录：{error}',
     'Loading transcript…': '正在加载对话记录…',
+    'Could not open this conversation.': '未能打开这个会话。',
     'transcript refresh failed; showing the last successful entries: {error}': '对话记录刷新失败；正在显示最近一次成功的内容：{error}',
     'Showing the bounded recent tail of the durable thread; use CLI/API entries for earlier history.': '只显示持久线程的有限近期尾部；更早历史请使用 CLI/API entries。',
     'Earlier ancestors of this branch are outside the bounded console tail.': '这个分支更早的祖先内容不在控制台的有限尾部中。',

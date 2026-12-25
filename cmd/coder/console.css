@@ -1078,6 +1078,45 @@ td button { margin: 0 3px 3px 0; }
 }
 .empty-actions button { height: 27px; font-size: 11px; }
 
+/* Keep the title and draft field in place while the new thread is in flight.
+   The previous thread's actions must disappear before the next paint. */
+.detail-content.is-loading .chat-panel > :not(.chat-scroll-wrap, .chat-composer),
+.detail-content.is-loading :is(.studio-toolbar, .detail-tabs, #scrollToBottomButton, #acceptanceNotice),
+.detail-content.is-loading .chat-composer > :not(.composer-label, .composer-footer),
+.detail-content.is-loading .composer-footer > :not(#revisionSubmit) { display: none !important; }
+.conversation-notice, .conversation-placeholder {
+  width: min(780px, 100%);
+  margin-inline: auto;
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+}
+.conversation-placeholder { margin-top: 56px; }
+.conversation-placeholder span {
+  border-radius: 8px;
+  height: 11px;
+  width: 74%;
+  background: color-mix(in srgb, var(--muted) 12%, transparent);
+}
+.conversation-placeholder span:first-child {
+  justify-self: end;
+  height: 42px;
+  margin-bottom: 28px;
+  border-radius: 18px 18px 5px 18px;
+  width: 40%;
+  background: var(--accent-soft);
+}
+.conversation-placeholder span:last-child { width: 46%; }
+.conversation-notice { margin-top: 20px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.conversation-loading.failed .conversation-placeholder, #retryConversation[hidden] { display: none; }
+.conversation-loading.failed .conversation-notice { margin-top: 54px; }
+@media (prefers-reduced-motion: no-preference) {
+  /* A fast switch only paints the new title. Delay the placeholder, never the data. */
+  .conversation-loading:not(.failed) :is(.conversation-placeholder, .conversation-notice) {
+    animation: reveal-conversation 120ms ease-out 140ms backwards;
+  }
+}
+@keyframes reveal-conversation { from { opacity: 0; } to { opacity: 1; } }
 .detail-content {
   flex: 1;
   min-height: 0;
@@ -1367,7 +1406,10 @@ body:has(dialog[open]) { overflow: hidden; }
 .composer-label { display: block; min-width: 0; }
 .chat-composer textarea {
   display: block;
-  min-height: 42px;
+  field-sizing: content;
+  width: 100%;
+  min-width: 0;
+  min-height: 46px;
   max-height: 160px;
   padding: 4px 7px;
   border: 0;
@@ -3457,7 +3499,7 @@ body.browser-unverified .header-actions {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     scroll-behavior: auto !important;
-    transition-duration: .01ms !important;
+    transition: none !important;
     animation-duration: .01ms !important;
     animation-iteration-count: 1 !important;
   }
@@ -3556,6 +3598,11 @@ body.browser-unverified .header-actions {
   .approval-node .respond-presets button { height: auto; min-height: 40px; white-space: normal; }
 
   .chat-scroll-wrap { flex: auto; }
+  .scroll-to-bottom {
+    position: fixed;
+    right: 16px;
+    bottom: calc(var(--mobile-composer-inset, 132px) + env(safe-area-inset-bottom));
+  }
   .transcript-message.user { max-width: 96%; }
   .chat-composer textarea { font-size: 16px; }
   .chat-panel { scroll-margin-top: 54px; }
