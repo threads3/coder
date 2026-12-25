@@ -4692,6 +4692,7 @@ button.secondary.acceptance-notice:hover { border-color: var(--warning); }
 .acceptance-notice-body { flex: 1; min-width: 0; overflow-wrap: anywhere; display: grid; gap: 2px; font-size: 12px; color: var(--text); font-weight: 430; }
 .acceptance-notice-body strong { font-size: 13px; color: var(--text-strong); }
 .acceptance-notice-help { margin-top: 2px; color: var(--text); }
+.acceptance-notice-body > * { text-wrap: balance; }
 .acceptance-csv, .acceptance-scope-line { font-variant-numeric: tabular-nums; }
 .acceptance-scope-line { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 .acceptance-notice > .work-icon { flex: none; width: 17px; height: 17px; color: var(--muted); }

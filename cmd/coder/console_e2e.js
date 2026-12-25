@@ -449,8 +449,10 @@ async function checkAcceptancePanel(cdp) {
     await cdp.send('Emulation.setDeviceMetricsOverride', {width:320,height:680,deviceScaleFactor:1,mobile:true});
     assert.ok(await cdp.evaluate(`(() => {
       const notice = $('acceptanceNotice');
+      const metric = notice.querySelector('.acceptance-scope-line');
       return notice.textContent.includes(t('{width} px · {rows} data rows × {cols} columns',{width:360,rows:0,cols:2})) &&
         !notice.textContent.includes('All visible rooms') &&
+        metric?.clientHeight > 0 && metric.clientHeight <= 2 * parseFloat(getComputedStyle(metric).lineHeight) + 1 &&
         notice.clientWidth > 0 && notice.scrollWidth <= notice.clientWidth + 1 && notice.getBoundingClientRect().right <= innerWidth;
     })()`), 'visible download scope without overflow');
     await runAccessibilityScan(cdp, 'sample check scope on phone');
