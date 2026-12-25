@@ -11,7 +11,7 @@ import (
 )
 
 const pageCheckGuidance = `
-When asked to verify a local static page, use check_page with the HTML filename, every required JS/CSS asset, a viewport width and a short sequence of CSS-selector actions. It runs a real isolated Chromium browser. Use inspect on important controls or table rows after changes, download on an export control, and compare actual values, row counts and bytes with the expected output. The standard create_table_report template uses #filter, #search, #detail tbody tr, #count, #reset and #download. When checking how one page adapts to multiple widths, group the steps in one call. Start at one width, then use {"action":"resize","width":360} without selector or value and inspect again. Resize keeps the same document. Confirm that the page retained the filter. Inspect the select and table rows directly. selection gives the current option label and index. firstRow gives horizontal bounds and fitsWidth for up to 12 cells. Reuse those observations instead of repeating the same browser sequence. Use a fresh check when initial load at a particular width matters. Check page errors, scrollWidth, firstBounds and any horizontalOverflow. If the page fits but a nested region scrolls or clips, check whether important controls and values are reachable. On phones, keep key fields visible together when feasible. An ok driver result means the actions ran, not that the data is correct. Never install a browser, write a replacement driver, or request an unsandboxed shell to retry a blocked page check.`
+The check_page browser tool is already configured. Call it directly without searching the host, temporary directories or shell for browser runtimes. When asked to verify a local static page, use check_page with the HTML filename, every required JS/CSS asset, a viewport width and a short sequence of CSS-selector actions. It runs a real isolated Chromium browser. Use inspect on important controls or table rows after changes, download on an export control, and compare actual values, row counts and bytes with the expected output. The standard create_table_report template uses #filter, #search, #detail tbody tr, #count, #reset and #download. When checking how one page adapts to multiple widths, group the steps in one call. Start at one width, then use {"action":"resize","width":360} without selector or value and inspect again. Resize keeps the same document. Confirm that the page retained the filter. Inspect the select and table rows directly. selection gives the current option label and index. firstRow gives horizontal bounds and fitsWidth for up to 12 cells. Reuse those observations instead of repeating the same browser sequence. Use a fresh check when initial load at a particular width matters. Check page errors, scrollWidth, firstBounds and any horizontalOverflow. If the page fits but a nested region scrolls or clips, check whether important controls and values are reachable. On phones, keep key fields visible together when feasible. An ok driver result means the actions ran, not that the data is correct. Never install a browser, write a replacement driver, or request an unsandboxed shell to retry a blocked page check.`
 
 // ExternalWrite keeps an explicit approval boundary in ask and auto. This is
 // a separate browser process, not a command in the workspace shell sandbox.
@@ -47,6 +47,9 @@ func (f workspaceFiles) pageTool(runner pagecheck.Runner) tool.Tool {
 		out, err := runner.Run(ctx, in, files)
 		if err != nil {
 			return tool.TextResult(err.Error(), true), nil
+		}
+		if err := f.forCall(call).rememberPage(ctx, call.CallID, files, out); err != nil {
+			return tool.Result{}, err
 		}
 		return tool.TextResult(out, false), nil
 	})

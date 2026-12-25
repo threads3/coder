@@ -17,7 +17,7 @@ import (
 type tableReportInput struct {
 	Title    string          `json:"title" desc:"Short report title"`
 	Path     string          `json:"path" desc:"New .html file in the workspace root. Never overwrites."`
-	Detail   string          `json:"detail" desc:"Existing UTF-8 detail .csv or .tsv in the workspace root with headers"`
+	Detail   string          `json:"detail" desc:"The requested detail file itself, a workspace-root UTF-8 CSV/TSV with headers. Its rows and columns are exported."`
 	FilterBy string          `json:"filter_by,omitempty" desc:"Exact detail column name for a drop-down filter"`
 	Summary  string          `json:"summary,omitempty" desc:"Optional overall summary .csv or .tsv in the workspace root"`
 	Metrics  []report.Metric `json:"metrics,omitempty" desc:"Up to 8 verified overall values, unaffected by filters"`
@@ -79,7 +79,7 @@ func (f workspaceFiles) create(ctx context.Context, in tableReportInput) (string
 	if err = errors.Join(err, out.Close()); err != nil {
 		return "", fmt.Errorf("incomplete report, inspect the file before retrying: %w", err)
 	}
-	return fmt.Sprintf("Created %q (%d bytes) with %d detail rows and %d columns. Filtering, search and filtered CSV export are built in. Browser interactions and calculations were not tested by this tool.", in.Path, len(data), len(page.Detail.Rows), len(page.Detail.Columns)), nil
+	return fmt.Sprintf("Created %q (%d bytes) with %d detail rows and %d columns. Details and exports use %q. Confirm that this matches the requested table and scope. Browser interactions and calculations were not tested by this tool. Use check_page (#filter, #search, #count, #detail tbody tr, #reset, #download) without printing the embedded dataset. The CSV uses BOM and CRLF. For identical exports compare the unfiltered download with exact_file in check_acceptance.", in.Path, len(data), len(page.Detail.Rows), len(page.Detail.Columns), in.Detail), nil
 }
 
 func (f workspaceFiles) reportTool() tool.Tool {

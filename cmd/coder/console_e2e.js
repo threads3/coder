@@ -229,6 +229,204 @@ async function targetWebSocket(browserWS) {
   }, 'Chrome page target');
 }
 
+async function checkCompactTableValues(cdp) {
+  const result = await cdp.evaluate(String.raw`(() => {
+    const host = el('div', 'delivered-file-preview');
+    document.body.append(host);
+    try {
+      const text = ['供应商,全年含上线费人民币,工单,占比,依据', '青禾,62390.00,000070,61.28%,' + '涉及多个月份的逐项说明'.repeat(30),
+        '苏川,"￥56,750.85",000001,100%,待确认'].join('\n');
+      const data = {size:text.length, blob:new Blob([text]), text, check:{type:'csv', valid:true, rows:3, columns:5}};
+      filePreview.render(host, 'checks.csv', data, {task_id:'test'});
+      const intact = selector => {
+        const b = host.querySelector('[data-cell="'+selector+'"]');
+        const range = document.createRange();
+        range.selectNodeContents(b);
+        return [b.textContent,range.getClientRects().length,b.scrollWidth <= b.clientWidth+1];
+      };
+      return [600,300].map(width => {
+        host.style.width = width+'px';
+        const table = host.querySelector('.markdown-table-scroll');
+        return [host.scrollWidth <= width+1,table.clientWidth <= width,
+          ...['A1','B2','C2','D2','B3'].map(intact)];
+      });
+    } finally {
+      host.remove();
+    }
+  })()`);
+  for (const row of result) {
+    assert.deepEqual(row,[true,true,...['供应商','62390.00','000070','61.28%','￥56,750.85'].map(text=>[text,1,true])]);
+  }
+  log('compact CSV values and column labels validated in wide and narrow previews');
+}
+
+// Only the input history is synthetic. Exercise the production projection,
+// native modal, keyboard interaction, composer and live accessibility tree.
+async function checkAcceptancePanel(cdp) {
+  const first = await cdp.evaluate(String.raw`(() => {
+    const id = state.selected;
+    const detail = {...state.selectedDetail, latest_run_id:'checks', operator_messages:[]};
+    const messages = [];
+    function put(type, data) {
+      const entry = {type,data,id:'ac-' + messages.length,seq:messages.length+1,parent:messages.at(-1)?.id};
+      messages.push(entry);
+      return entry.id;
+    }
+    const text = value => ({type:'text', text:value});
+    const request = () => put('message',{role:'user', content:[text('Check this report')]});
+    const result = (name, value, source, comparisons) => {
+      const call = {tool_name:name,tool_call_id:'reused'};
+      put('message',{role:'assistant',content:[{...call,type:'tool_use',input:{command:'node check.js',path:'result.html'}}]});
+      if (comparisons) put('coder.page_inputs',{call:call.tool_call_id,comparisons});
+      return put('message',{role:'user',content:[{...call,source,type:'tool_result',content:[text(value)]}]});
+    };
+    const project = (entries = messages) => acceptanceUI.project(entries, pairTranscriptTools(entries));
+    const snapshot = (kind, rows) => put('coder.acceptance',{kind,rows});
+    const row = (goal, method) => ({goal,method,status:'pending'});
+    const receipt = (entry, extra={}) => ({entry,call:'reused',status:'passed',...extra});
+    const tests = row('Total matches <img src=x onerror=alert(1)>','test');
+    const mobile = {...row('Phone export','page'),width:360,export_file:'report.csv'};
+    request();
+    snapshot('plan',[tests,mobile]);
+    const failed = result('bash','wrong total\n[exit code: 1]');
+    snapshot('check',[{...tests,status:'failed',reason:'exit',receipts:[{...receipt(failed),status:'failed'}]},mobile]);
+    put('coder.acceptance',{kind:'retry'});
+    put('coder.acceptance',{kind:'change',call:'edit'});
+    const skipped = result('bash','OK\n[exit code: 0]','deep.approval.respond');
+    const good = result('bash','setup detail\ncorrect total\ncorrect order\n[exit code: 0]');
+    const goodResult = {...tests,status:'passed',receipts:[receipt(good,{line:3}),receipt(good,{line:2}),receipt(good,{line:3})]};
+    const data = JSON.stringify({ok:true,width:360,observations:[{step:1,action:'download',viewportWidth:360,scrollWidth:360,
+      download:{name:'report.csv',sample:'number,price',utf8_bom:true}}]});
+    const page = result('check_page',data,undefined,[{id:2,file:'report.csv',status:'matched',step:1,bytes:819}]);
+    const exportRow = {...mobile,status:'passed',receipts:[receipt(page,{step:1,width:360,bom:true,exact_file:'report.csv'})]};
+    const probe = (...rows) => project([...messages,{type:'coder.acceptance',data:{kind:'check',rows}}]);
+    const complete = probe(goodResult,exportRow);
+    const missing = [failed,skipped,'unknown'].map(entry => probe({...goodResult,receipts:[receipt(entry)]}).status);
+    const changed = project([...messages,{type:'coder.acceptance',data:{kind:'check',rows:[goodResult]}},
+      {type:'coder.acceptance',data:{kind:'change'}}]);
+    snapshot('check',[goodResult,exportRow,{...row('CSV should contain every page','page'),status:'failed',reason:'partial'}]);
+    put('message',{role:'assistant',content:[text('Finished')]});
+    const next = project([...messages,{type:'agent/input',data:{key:'input'}}]);
+    const editor = $('revisionPrompt');
+    const old = {run:state.runs.get(id),status:state.statuses.get(id),detail:state.selectedDetail,transcript:state.transcripts.get(id),
+      value:editor.value,mode:$('deliveryModeSelect').value,recovery:state.recoveryDraftTask};
+    window.__endCheckFixture = () => {
+      document.querySelector('.acceptance-dialog[open]')?.close();
+      state.runs.set(id,old.run);
+      state.statuses.set(id,old.status);
+      state.transcripts.set(id,old.transcript);
+      state.selectedDetail = old.detail;
+      editor.value = old.value;
+      $('deliveryModeSelect').value = old.mode;
+      state.recoveryDraftTask = old.recovery;
+      editor.dispatchEvent(new Event('input'));
+      acceptanceUI.sync(old.detail);
+      delete window.__endCheckFixture;
+    };
+    state.selectedDetail = detail;
+    state.runs.set(id,{items:[{id:'checks',status:'done'}]});
+    state.statuses.set(id,{status:'ready',pending:[]});
+    state.transcripts.set(id,{loaded:true,threadID:detail.thread_id,items:messages});
+    const view = acceptanceUI.sync(detail);
+    const bar = $('acceptanceBar');
+    const alertShown = $('acceptanceNotice').getClientRects().length > 0;
+    bar.focus();
+    bar.click();
+    const panel = document.querySelector('.acceptance-dialog[open]');
+    const proof = panel.querySelector('.acceptance-details');
+    proof.open = true;
+    return {complete:complete.passed, rechecked:complete.rows[0].rechecked, missing, changed:changed.status, next, passed:view.passed, alertShown,
+      icon:bar.querySelectorAll('svg[aria-hidden="true"]').length, escaped:!panel.querySelector('img'),
+      evidence:proof.querySelector('pre').textContent === 'correct total\ncorrect order' && !proof.textContent.includes('wrong total'),
+      download:panel.textContent.includes('report.csv') && panel.textContent.includes('UTF-8 BOM') && panel.querySelector('.acceptance-comparison')?.textContent.includes('819'),
+      focus:document.activeElement === panel.querySelector('.acceptance-close')};
+  })()`);
+  try {
+    assert.deepEqual(first,{complete:2,rechecked:true,missing:['missing','missing','missing'],changed:'stale',next:null,passed:2,alertShown:true,
+      icon:2,escaped:true,evidence:true,download:true,focus:true});
+    await runAccessibilityScan(cdp, 'acceptance checks with evidence');
+    const theme = await cdp.evaluate("document.documentElement.dataset.theme || ''");
+    try {
+      await cdp.evaluate("document.documentElement.dataset.theme = 'light'");
+      await runAccessibilityScan(cdp, 'acceptance checks in light mode');
+    } finally {
+      await cdp.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+    }
+    for (const width of [390,320]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {width,height:680,deviceScaleFactor:1,mobile:true});
+      const problems = await cdp.evaluate(`(() => {
+        const panel = document.querySelector('.acceptance-dialog[open]');
+        const title = panel.querySelector('h2');
+        const measure = () => {
+          const nodes = [panel, ...panel.querySelectorAll('.acceptance-body,.acceptance-item,.acceptance-head')];
+          const overflow = nodes.filter(n => !n.clientWidth || n.scrollWidth > n.clientWidth + 1)
+            .map(n => [n.className,n.clientWidth,n.scrollWidth]);
+          const small = [...panel.querySelectorAll('button')].filter(n => n.offsetHeight < 44 || n.offsetWidth < 44)
+            .map(n => [n.className,n.offsetWidth,n.offsetHeight]);
+          return [...overflow,...small];
+        };
+        const normal = measure();
+        // Wider system fonts must wrap the heading without shrinking the close target.
+        title.style.fontSize = '22px';
+        const large = measure();
+        title.style.removeProperty('font-size');
+        return {normal,large};
+      })()`);
+      assert.deepEqual(problems,{normal:[],large:[]}, 'checks do not fit ' + width + ' ' + JSON.stringify(problems));
+    }
+    await cdp.send('Emulation.setDeviceMetricsOverride', {width:1440,height:960,deviceScaleFactor:1,mobile:false});
+    await cdp.send('Input.dispatchKeyEvent', {type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+    await cdp.send('Input.dispatchKeyEvent', {type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+    await waitFor(() => cdp.evaluate(`document.activeElement === $('acceptanceBar') && !document.querySelector('.acceptance-dialog')`), 'return focus from checks');
+    await runAccessibilityScan(cdp, 'incomplete checks next to a final answer');
+    for (const value of ['Preserve my draft','']) {
+      await cdp.evaluate(`(() => {
+        $('revisionPrompt').value = ${JSON.stringify(value)};
+        if (!$('revisionPrompt').value) {
+          setDetailTab('artifacts');
+          const item = $('artifactAcceptanceBar');
+          if (item.hidden || !item.offsetWidth) throw new Error('missing checks in results');
+          item.click();
+        } else {
+          $('acceptanceNotice').click();
+        }
+        document.querySelector('.acceptance-continue').click();
+      })()`);
+      await waitFor(() => cdp.evaluate(`currentDetailTab() === 'chat' && document.activeElement === $('revisionPrompt') && !document.querySelector('.acceptance-dialog')`), 'return to recheck draft');
+      const draft = await cdp.evaluate(`$('revisionPrompt').value`);
+      if (value) assert.equal(draft,value);
+      else assert.ok(draft.includes('3') && !draft.includes('img') && !draft.includes('CSV'));
+    }
+    const recovery = await cdp.evaluate(`(async () => {
+      const id = state.selected;
+      const preview = async (status,pending = [],error = '') => {
+        state.statuses.set(id,{status,pending});
+        state.runs.set(id,{items:[{id:'checks',status}],error});
+        acceptanceUI.sync(state.selectedDetail);
+        $('acceptanceBar').click();
+        const action = document.querySelector('.acceptance-continue');
+        const enabled = !action.hidden && !action.disabled;
+        const panel = document.querySelector('.acceptance-dialog[open]');
+        await new Promise(resolve => {
+          panel.addEventListener('close', resolve, {once:true});
+          panel.close();
+        });
+        return enabled;
+      };
+      const states = [await preview('running'),await preview('failed',[{unknown:true}]),await preview('failed',[],'refresh failed'),
+        await preview('outcome_unknown'),await preview('cancelled'),await preview('failed')];
+      $('revisionPrompt').value = '';
+      $('acceptanceBar').click();
+      document.querySelector('.acceptance-continue').click();
+      return {states,draft:$('revisionPrompt').value.includes('3'),mode:$('deliveryModeSelect').value};
+    })()`);
+    assert.deepEqual(recovery,{states:[false,false,false,false,true,true],draft:true,mode:'steer'});
+  } finally {
+    await cdp.evaluate('window.__endCheckFixture?.()');
+  }
+  log('acceptance history, modal, touch targets and recheck drafts validated');
+}
+
 async function runAccessibilityScan(cdp, label) {
   const axePath = path.join(repoRoot, 'desktop', 'node_modules', 'axe-core', 'axe.min.js');
   if (!fs.existsSync(axePath)) throw new Error('axe-core not found; run npm ci --prefix desktop before console E2E');
@@ -1677,6 +1875,7 @@ async function main() {
     assert.ok(sessionRowPresentation.tooltip.includes(intake.task_id), 'exact task id remains available without dominating the row');
     assert.ok(sessionRowPresentation.tooltip.includes(fixtureRepo), 'full repository path remains available in the tooltip');
     log('task detail, readable session title, and opening prompt visible');
+    assert.ok(await cdp.evaluate("$('acceptanceNotice').hidden && !$('acceptanceNotice').getClientRects().length"), 'no empty checks notice without a plan');
     await runAccessibilityScan(cdp, 'task chat detail');
 
     const repositoryFilter = await cdp.evaluate(`(() => {
@@ -2656,6 +2855,8 @@ async function main() {
       state.detailRefreshInFlight = state.selected;
       return true;
     })()`), 'idle task detail before synthetic panel checks');
+    await checkCompactTableValues(cdp);
+    await checkAcceptancePanel(cdp);
 
     const accessibilityContracts = await cdp.evaluate(`(() => ({
       tabsLinked: [...document.querySelectorAll('[data-detail-tab]')].every((tab) => document.getElementById(tab.getAttribute('aria-controls'))),

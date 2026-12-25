@@ -84,3 +84,88 @@ func TestTablePreviewBoundsVeryWideLines(t *testing.T) {
 		t.Fatalf("invalid or oversized preview of %d bytes", len(got))
 	}
 }
+
+func TestTablePreviewEmbeddedReportAndFollowUp(t *testing.T) {
+	dataset := `const data = {"Columns":["number"],"Rows":[` + strings.Repeat(`["0123"],`, 1200) + `["1201"]]};`
+	const exit = "\n[exit code: 0]"
+	user := func(text string) schema.Message {
+		return schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockText, Text: text}}}
+	}
+	result := func(tool, text string) schema.Message {
+		return schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockToolResult, ToolName: tool, ToolCallID: "c", Content: []schema.Block{{Type: schema.BlockText, Text: text, Taint: schema.TaintUntrusted}}}}}
+	}
+	data := strings.Repeat("订单", 1000)
+	script := "<script>\n" + dataset + "\n</script>" + exit
+	req := &agent.ModelRequest{Messages: []schema.Message{
+		user("Report"), {Role: schema.RoleAssistant, Content: []schema.Block{{Type: schema.BlockToolUse, ToolName: planAcceptance}}},
+		result("bash", data+exit), result("check_page", data),
+		result("bash", data+"\n[exit code: 1]"), user("Revise"),
+		result("check_page", data), result("bash", script), result("bash", data+exit),
+	}}
+	got := withTablePreviews(req)
+	for _, i := range []int{2, 3, 4, 6, 7, 8} {
+		v := got.Messages[i].Content[0].Content[0]
+		orig := req.Messages[i].Content[0].Content[0].Text
+		if !utf8.ValidString(v.Text) || v.Taint != schema.TaintUntrusted || len(orig) < 5000 {
+			t.Fatalf("unexpected data or taint in %d", i)
+		}
+		switch i {
+		case 2, 3:
+			if len(v.Text) > 1500 || !strings.Contains(v.Text, "Earlier turn excerpt") {
+				t.Fatalf("missing earlier excerpt at %d", i)
+			}
+		case 7:
+			if !strings.Contains(v.Text, "embedded report dataset omitted") || !strings.HasSuffix(v.Text, "</script>"+exit) || len(v.Text) > 300 {
+				t.Fatal("lost script context")
+			}
+		default:
+			if v.Text != orig {
+				t.Fatalf("clipped failure or current tool at %d", i)
+			}
+		}
+	}
+}
+
+func TestTablePreviewRepeatedRowsDuringPlannedTasks(t *testing.T) {
+	const exit = "\n[exit code: 0]"
+	table := `<table id="detail"><tbody>` + strings.Repeat("<tr><td>123456 会议室</td></tr>", 300) + "</tbody></table>"
+	raw := "first header\n" + strings.Repeat("row 访客\n", 5300) + "last" + exit
+	if got := reportOutputPreview("header\n" + table + exit); len(got) > 1500 || !strings.Contains(got, "Partial HTML preview") || !strings.HasSuffix(got, exit) {
+		t.Fatalf("preview has %d bytes", len(got))
+	}
+	plan := schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{{Type: schema.BlockToolUse, ToolCallID: "p", ToolName: planAcceptance}}}
+	output := schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockToolResult, ToolCallID: "a", ToolName: "bash", Content: []schema.Block{{Type: schema.BlockText, Text: raw}}}}}
+	prompt := schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockText, Text: "next"}}}
+	req := &agent.ModelRequest{Messages: []schema.Message{plan, output}}
+	got := withTablePreviews(req).Messages[1].Content[0].Content[0].Text
+	if !utf8.ValidString(got) || len(got) > 4800 || !strings.HasPrefix(got, "first header") || !strings.Contains(got, "Partial successful") || !strings.HasSuffix(got, "last"+exit) || output.Content[0].Content[0].Text != raw {
+		t.Errorf("preview length %d", len(got))
+	}
+	for _, messages := range [][]schema.Message{{output}, {plan, prompt, output}} {
+		if v := withTablePreviews(&agent.ModelRequest{Messages: messages}); v.Messages[len(messages)-1].Content[0].Content[0].Text != raw {
+			t.Error("clipped unplanned turn")
+		}
+	}
+	output.Content[0].Content[0].Text = "FAIL suite\n" + raw
+	if withTablePreviews(req) != req {
+		t.Error("clipped hidden failure")
+	}
+}
+
+func TestTablePreviewKeepsNewExplicitReportRead(t *testing.T) {
+	const reportHeader = `<table id="detail">`
+	long := reportHeader + strings.Repeat("data", 3700) + `const data = {"Columns":[]}`
+	req := &agent.ModelRequest{Messages: []schema.Message{
+		{Role: schema.RoleAssistant, Content: []schema.Block{{Type: schema.BlockToolUse, ToolName: planAcceptance, ToolCallID: "p"}}},
+		{Role: schema.RoleAssistant, Content: []schema.Block{{Type: schema.BlockToolUse, ToolName: "read_file", ToolCallID: "a", Input: json.RawMessage(`{"path":"result.html","limit":320}`)}}},
+		{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockToolResult, ToolName: "read_file", ToolCallID: "a", Content: []schema.Block{{Type: schema.BlockText, Text: long}}}}},
+	}}
+	if withTablePreviews(req) != req {
+		t.Error("clipped a fresh explicit read")
+	}
+	req.Messages = append(req.Messages, make([]schema.Message, 4)...)
+	got := withTablePreviews(req)
+	if !strings.Contains(got.Messages[2].Content[0].Content[0].Text, "Earlier report source excerpt") || req.Messages[2].Content[0].Content[0].Text != long {
+		t.Error("previous report excerpt lost original data")
+	}
+}

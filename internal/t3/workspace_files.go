@@ -27,12 +27,16 @@ func (f workspaceFiles) forCall(c tool.Call) workspaceFiles {
 	return f
 }
 
+func workspaceBaseName(name string) bool {
+	return filepath.IsLocal(name) && filepath.Base(name) == name && !strings.HasPrefix(name, ".") &&
+		!strings.ContainsAny(name, "/\\:\x00\r\n") && !safety.SensitiveWorkspaceFile(name)
+}
+
 // File permissions can pause a single ordinary file tool. A composite tool
 // cannot assume that approval for one operation also covers the others. Fail
 // closed when a constituent file operation has a separate ask or deny rule.
 func (f workspaceFiles) allowed(name string, op deep.Operation) bool {
-	if !filepath.IsLocal(name) || filepath.Base(name) != name || strings.HasPrefix(name, ".") ||
-		strings.ContainsAny(name, "/\\:\x00\r\n") || safety.SensitiveWorkspaceFile(name) {
+	if !workspaceBaseName(name) {
 		return false
 	}
 	full := filepath.ToSlash(filepath.Join(f.workdir, name))

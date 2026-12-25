@@ -116,6 +116,15 @@ const filePreview = (() => {
     return tableRows(data.text, /\.tsv$/i.test(path) ? '\t' : ',');
   }
 
+  // Presentation only. Keep short values intact without parsing, rounding
+  // or changing leading zeros. Long fields still wrap within the viewer.
+  function compactCell(value) {
+    return value.length > 0 && value.length <= 22 && (
+      /^[^\s]{1,4}$/u.test(value) ||
+      /^(?:[+\-−]?[¥￥$€£]?|[¥￥$€£][+\-−]?)\d[\d.,:/\-]*(?:[%％]|元)?$/.test(value)
+    );
+  }
+
   function renderTable(rows, highlights) {
     const wrap = el('div', 'markdown-table-wrap file-preview-table');
     const scroll = el('div', 'markdown-table-scroll');
@@ -125,8 +134,9 @@ const filePreview = (() => {
       for (const [j, cell] of row.entries()) {
         const td = el(i ? 'td' : 'th');
         if (i === 0) td.scope = 'col';
+        if (compactCell(cell) && (!highlights || compactCell(highlights[i][j]))) td.classList.add('table-compact');
         if (highlights && highlights[i][j] !== cell) {
-          td.className = 'cell-change';
+          td.classList.add('cell-change');
           td.append(el('del', '', highlights[i][j] || t('(empty)')), el('ins', '', cell || t('(empty)')));
         } else td.textContent = cell;
         tr.append(td);

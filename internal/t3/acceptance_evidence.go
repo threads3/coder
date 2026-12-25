@@ -1,0 +1,435 @@
+package t3
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/threads3/threads3/agent"
+	"github.com/threads3/threads3/durable"
+	"github.com/threads3/threads3/log"
+	"github.com/threads3/threads3/schema"
+	"github.com/threads3/threads3/tool"
+)
+
+type acceptanceState struct {
+	rows                  []checkRow
+	pages                 map[string]pageInputs
+	verifyPage            func(map[string]string) bool
+	evidence              []observation
+	calls                 []schema.Block
+	changes               []string
+	retired               int
+	retries               int
+	declined              bool
+	retrying              bool
+	batches, edits, reads int
+	deferred, compared    bool
+	complex, supervising  bool
+}
+
+type observation struct {
+	entry, call, method, text, problem string
+	verifyPage                         func(map[string]string) bool
+	digests                            map[string]string
+	comparisons                        []downloadComparison
+}
+
+// Project only the active path of the current user turn. Model-visible
+// compaction, repeated provider IDs, resume and branch forks cannot turn a
+// receipt from another tool occurrence into fresh evidence.
+func projectAcceptance(entries []log.Entry) (acceptanceState, error) {
+	var s acceptanceState
+	start := 0
+	for i := len(entries) - 1; i >= 0; i-- {
+		if !log.Message.Is(entries[i]) {
+			continue
+		}
+		m, err := log.Message.Decode(entries[i])
+		if err != nil {
+			return s, err
+		}
+		if isSemanticReviewUserBoundary(m) {
+			start = i + 1
+			break
+		}
+	}
+	for _, e := range entries[start:] {
+		switch e.Type {
+		case pageInputLog.Name():
+			snapshot, err := pageInputLog.Decode(e)
+			if err != nil {
+				return s, err
+			}
+			if s.pages == nil {
+				s.pages = map[string]pageInputs{}
+			}
+			s.pages[snapshot.Call] = snapshot
+		case acceptanceLog.Name():
+			event, err := acceptanceLog.Decode(e)
+			if err != nil {
+				return s, err
+			}
+			switch event.Kind {
+			case "plan", "check":
+				s.rows = event.Rows
+				s.compared = event.Kind == "check"
+			case "retry":
+				s.retries++
+				s.retrying = true
+			case "change":
+				for i := range s.rows {
+					row := &s.rows[i]
+					if row.Status == "passed" || row.Status == "failed" {
+						row.Status, row.Reason = "stale", "changed"
+					}
+				}
+				s.changes = append(s.changes, event.Call)
+				s.retired = len(s.evidence)
+				s.compared = false
+			}
+		case log.Message.Name():
+			m, err := log.Message.Decode(e)
+			if err != nil {
+				return s, err
+			}
+			if m.Role == schema.RoleAssistant {
+				s.calls = nil
+				for _, b := range m.Content {
+					if b.Type == schema.BlockToolUse {
+						s.calls = append(s.calls, b)
+					}
+				}
+				if len(s.calls) > 0 {
+					s.retrying = false
+				}
+			} else if m.Role == schema.RoleUser {
+				s.results(e.ID, m.Content)
+				if len(s.calls) > 0 {
+					s.batches++
+				}
+				s.calls = nil
+				s.changes = nil
+				s.pages = nil
+			}
+		}
+	}
+	for i := 0; i < s.retired; i++ {
+		if s.evidence[i].problem == "" {
+			s.evidence[i].problem = "changed"
+		}
+	}
+	return s, nil
+}
+
+func (s *acceptanceState) results(entry string, blocks []schema.Block) {
+	for i, b := range blocks {
+		if b.Type != schema.BlockToolResult {
+			continue
+		}
+		if b.Source == deferredSource {
+			s.deferred = true
+			continue
+		}
+		switch b.ToolName {
+		case "bash", "execute", "check_page", "create_table_report", "apply_patch":
+			s.complex = true
+			if b.ToolName == "bash" && i < len(s.calls) {
+				var args struct {
+					Background bool `json:"run_in_background"`
+				}
+				input := s.calls[i].Input
+				if len(b.Input) > 0 {
+					input = b.Input
+				}
+				if json.Unmarshal(input, &args) == nil && args.Background {
+					s.supervising = true
+				}
+			}
+		case "write_file", "edit_file", "delete":
+			s.edits++
+		case "read_file":
+			s.reads++
+		case planAcceptance:
+			// A plan submitted in a batch may fail before it is saved.
+			// Keep the normal early checkpoint available in that case.
+			s.complex = true
+		case "bash_output", "kill_process", "list_processes":
+			// Never interrupt supervision or termination of an active process.
+			s.supervising = true
+		}
+		output := strings.TrimSpace(schema.Text(b.Content))
+		declined := b.Source != "" || b.IsError && (strings.HasPrefix(output, "tool call rejected") || strings.HasPrefix(output, "tool call denied by policy"))
+		if declined {
+			s.declined = true
+		}
+		if len(s.rows) == 0 || i >= len(s.calls) {
+			continue
+		}
+		call := s.calls[i]
+		if call.ToolCallID == "" || call.ToolCallID != b.ToolCallID || call.ToolName != b.ToolName {
+			continue
+		}
+		ev := observation{entry: entry, call: b.ToolCallID, text: output}
+		switch b.ToolName {
+		case "bash", "execute":
+			ev.method = "test"
+		case "read_file":
+			ev.method = "file"
+		case "check_page":
+			ev.method = "page"
+			ev.digests = s.pages[b.ToolCallID].Digests
+			ev.comparisons = s.pages[b.ToolCallID].Comparisons
+		default:
+			continue
+		}
+		switch {
+		case declined:
+			ev.problem = "not_run"
+		case b.IsError:
+			ev.problem = "tool_error"
+		case len(s.changes) > 1 || len(s.changes) == 1 && s.changes[0] != b.ToolCallID:
+			ev.problem = "concurrent"
+		case ev.method == "test":
+			// The last line is appended by the actual shell tool. An earlier
+			// user-printed exit marker cannot replace the host's exit status.
+			const success = "[exit code: 0]"
+			if !strings.HasSuffix(output, "\n"+success) {
+				ev.problem = "exit"
+			} else {
+				ev.text = strings.TrimSuffix(output, "\n"+success)
+				input := call.Input
+				if len(b.Input) > 0 {
+					input = b.Input
+				}
+				var in struct {
+					Command string `json:"command"`
+				}
+				if json.Unmarshal(input, &in) != nil || !testCommand(in.Command, ev.text) {
+					ev.problem = "no_test"
+				}
+			}
+		}
+		s.evidence = append(s.evidence, ev)
+	}
+}
+
+// Record potential mutations at the actual execution boundary. Decisions
+// that stop before execution (including approval notes) never get here.
+// Shell commands can edit arbitrary files, even on nonzero exit. Keep the
+// last isolated shell result and observations collected after it.
+func observeChanges(next agent.ToolHandler) agent.ToolHandler {
+	return func(c durable.Ctx, call *agent.ToolCall) (agent.ToolOutcome, error) {
+		out, err := next(c, call)
+		if err != nil || out.ResultSource != "" || !mayChange(call) {
+			return out, err
+		}
+		rt := agent.RuntimeOf(c)
+		if rt == nil {
+			return out, nil
+		}
+		for i := len(rt.Entries) - 1; i >= 0; i-- {
+			e := rt.Entries[i]
+			if log.Message.Is(e) {
+				m, err := log.Message.Decode(e)
+				if err != nil {
+					return out, err
+				}
+				if isSemanticReviewUserBoundary(m) {
+					break
+				}
+			}
+			if acceptanceLog.Is(e) {
+				event, err := acceptanceLog.Decode(e)
+				if err != nil {
+					return out, err
+				}
+				if event.Kind == "defer" {
+					break
+				}
+				out.Entries = append(out.Entries, acceptanceLog.MustNew(acceptanceEvent{Kind: "change", Call: call.ID}))
+				break
+			}
+		}
+		return out, nil
+	}
+}
+
+func mayChange(call *agent.ToolCall) bool {
+	switch call.Name {
+	case "check_page", "git_status", "git_diff", "git_log", "todo_write":
+		return false
+	case "task":
+		var in semanticReviewTaskInput
+		if json.Unmarshal(call.Input, &in) == nil && (in.SubagentType == SemanticReviewSubagent || in.SubagentType == "explore") {
+			return false
+		}
+		return true
+	}
+	return call.Tool != nil && call.Tool.Spec().Effect != tool.EffectReadOnly
+}
+
+func (ev observation) evaluate(a assertion) (string, string, int) {
+	switch ev.problem {
+	case "changed", "concurrent":
+		return "stale", ev.problem, 0
+	case "not_run":
+		return "blocked", ev.problem, 0
+	case "":
+	default:
+		return "failed", ev.problem, 0
+	}
+	match := strings.TrimSpace(a.Match)
+	if utf8.RuneCountInString(match) > 300 {
+		return "failed", "match", 0
+	}
+	if ev.method == "page" {
+		status, issue := ev.pageAssertion(a, match)
+		return status, issue, 0
+	}
+	if a.Step != 0 || a.Width != 0 || a.BOM || a.ExactFile != "" || a.Count != nil || match == "" || strings.ContainsAny(match, "\n\r") {
+		return "failed", "match", 0
+	}
+	n := 0
+	for line := range strings.SplitSeq(ev.text, "\n") {
+		n++
+		if ev.method == "file" {
+			// read_file numbers lines. The line number is not file content.
+			if _, value, ok := strings.Cut(line, "\t"); ok && strings.Contains(value, match) {
+				return "passed", "", n
+			}
+		} else if strings.TrimSpace(line) == match && !strings.HasPrefix(match, "[exit code:") {
+			return "passed", "", n
+		}
+	}
+	return "failed", "match", 0
+}
+
+type pageObservation struct {
+	Step, ViewportWidth, ScrollWidth int
+	Action, Text                     string
+	Matches                          *int
+	Download                         *struct {
+		Count, Bytes   int
+		BOM            bool `json:"utf8_bom"`
+		Sample, SHA256 string
+	}
+}
+
+type pageResult struct {
+	OK             bool
+	Width, Blocked int
+	Initial        pageObservation
+	Observations   []pageObservation
+	Errors         []string
+}
+
+func (ev observation) pageResult() (pageResult, bool) {
+	var page pageResult
+	err := json.Unmarshal([]byte(ev.text), &page)
+	return page, err == nil && page.OK && page.Blocked == 0 && len(page.Errors) == 0
+}
+
+func (ev observation) pageAssertion(a assertion, match string) (string, string) {
+	page, ok := ev.pageResult()
+	if !ok {
+		return "failed", "tool_error"
+	}
+	if a.Width < 0 {
+		return "failed", "width"
+	}
+	if a.Width != 0 {
+		seen := false
+		fits := func(width, scroll int) bool {
+			if width != a.Width {
+				return true
+			}
+			seen = true
+			return scroll > 0 && scroll <= width
+		}
+		if !fits(page.Width, page.Initial.ScrollWidth) {
+			return "failed", "overflow"
+		}
+		for _, o := range page.Observations {
+			if !fits(o.ViewportWidth, o.ScrollWidth) {
+				return "failed", "overflow"
+			}
+		}
+		if !seen {
+			return "failed", "width"
+		}
+		if a.Step == 0 && match == "" && a.Count == nil && !a.BOM && a.ExactFile == "" {
+			return "passed", ""
+		}
+	}
+	if a.Step < 1 || a.Step > len(page.Observations) {
+		return "failed", "step"
+	}
+	step := page.Observations[a.Step-1]
+	if step.Step != a.Step || a.Width != 0 && step.ViewportWidth != a.Width {
+		return "failed", "step"
+	}
+	// A width-only assertion can name the action after which layout matters.
+	// It checks the measured viewport, not the text or bytes of that action.
+	if a.Width > 0 && match == "" && a.Count == nil && !a.BOM && a.ExactFile == "" {
+		return "passed", ""
+	}
+	switch step.Action {
+	case "inspect":
+		if a.BOM || a.ExactFile != "" || match == "" && a.Count == nil {
+			return "failed", "match"
+		}
+		if a.Count != nil && (step.Matches == nil || *step.Matches != *a.Count) {
+			return "failed", "count"
+		}
+		if !strings.Contains(step.Text, match) {
+			return "failed", "match"
+		}
+	case "download":
+		d := step.Download
+		if d == nil || d.Count != 1 || d.Bytes <= 0 || a.Count != nil || a.BOM && !d.BOM || match == "" && !a.BOM && a.ExactFile == "" || !strings.Contains(d.Sample, match) {
+			return "failed", "download"
+		}
+		if a.ExactFile != "" && (!csvName(a.ExactFile) || len(d.SHA256) != 64 || ev.verifyPage == nil || !ev.verifyPage(map[string]string{a.ExactFile: d.SHA256})) {
+			return "failed", "different_file"
+		}
+	default:
+		return "failed", "step"
+	}
+	return "passed", ""
+}
+
+func (s acceptanceState) unfinished() bool {
+	for _, r := range s.rows {
+		if r.Status != "passed" && r.Status != "blocked" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s acceptanceState) summary() string {
+	var b strings.Builder
+	b.WriteString("\nCurrent acceptance ids:")
+	for i, r := range s.rows {
+		fmt.Fprintf(&b, " %d=%s/%s", i+1, r.Method, r.Status)
+		if r.Reason != "" && r.Status != "blocked" {
+			fmt.Fprintf(&b, "(%s)", r.Reason)
+		}
+	}
+	b.WriteString(". Evidence numbers since the last possible edit:")
+	for i := 0; i < len(s.evidence); i++ {
+		if i < s.retired && s.evidence[i].method == "page" && s.evidence[i].problem == "changed" && len(s.evidence[i].digests) > 0 {
+			fmt.Fprintf(&b, " E%d=page(if unchanged)", i+1)
+		}
+	}
+	for i := s.retired; i < len(s.evidence); i++ {
+		ev := s.evidence[i]
+		fmt.Fprintf(&b, " E%d=%s", i+1, ev.method)
+		if ev.problem != "" {
+			fmt.Fprintf(&b, "(%s)", ev.problem)
+		}
+	}
+	return b.String()
+}
