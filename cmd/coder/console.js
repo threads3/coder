@@ -2334,18 +2334,17 @@ function stepCopy(getText, label) {
   return copyButton(getText, label, t('Copy'), true);
 }
 
-function appendBreakableText(parent, text, boundary) {
+function appendBreakableText(parent, text, delimiters) {
   // Soft break opportunities keep fields and path segments intact. Unlike
   // inserted spaces or newlines, wbr adds nothing to selection or textContent.
-  const parts = text.split(boundary);
-  if (parts.length > 96) {
-    parent.append(text);
-    return;
+  let start = 0, breaks = 0;
+  for (let i = 0; i < text.length - 1 && breaks < 96; i++) {
+    if (!delimiters.includes(text[i])) continue;
+    parent.append(text.slice(start, i + 1), el('wbr'));
+    start = i + 1;
+    breaks++;
   }
-  parts.forEach((part, i) => {
-    if (i) parent.append(el('wbr'));
-    parent.append(part);
-  });
+  parent.append(text.slice(start));
 }
 
 function commandPreview(command) {
@@ -2353,18 +2352,21 @@ function commandPreview(command) {
   const text = transcriptText(command, 3000);
   // Small, bounded visual accents for common shell tokens. Unmatched input
   // stays plain, including arbitrary markup and incomplete shell fragments.
-  const tokens = /"[^"\n]*"|'[^'\n]*'|https?:\/\/[^\s"']+|(?:^|(?<=[\s;|&]))(?:--?[\w-]+|\d+(?:\.\d+)?\b)|(?:^|(?<=[;|&\n]))[ \t]*[\w./+-]+(?=$|[\s;|&])/g;
+  const tokens = /"[^"\n]*"|'[^'\n]*'|https?:\/\/[^\s"']+|(?:^|[\s;|&])(--?[\w-]+|\d+(?:\.\d+)?\b)|(?:^|[;|&\n])[ \t]*([\w./+-]+)(?=$|[\s;|&])/g;
   let end = 0;
   for (const match of text.matchAll(tokens)) {
-    const word = match[0];
-    if (match.index > end) pre.append(text.slice(end, match.index));
+    // Capture the word without the preceding separator. Keep this expression
+    // free of lookbehind for browsers at the console's Safari baseline.
+    const word = match[1] || match[2] || match[0];
+    const start = match.index + match[0].length - word.length;
+    if (start > end) pre.append(text.slice(end, start));
     const kind = /^["']|^https?:/.test(word) ? 'string' : word.startsWith('-') ? 'flag'
       : /^\d/.test(word) ? 'number' : 'program';
     const token = el('span', 'command-' + kind);
-    if (/^["']?https?:\/\//.test(word)) appendBreakableText(token, word, /(?<=[?&,])/);
+    if (/^["']?https?:\/\//.test(word)) appendBreakableText(token, word, '?&,');
     else token.textContent = word;
     pre.append(token);
-    end = match.index + word.length;
+    end = start + word.length;
     if (pre.childNodes.length >= 160) break;
   }
   pre.append(text.slice(end));
@@ -2446,7 +2448,7 @@ function appendToolInputFields(body, input) {
     const target = el('pre', isLong ? 'transcript-code' : 'transcript-target');
     const value = transcriptText(raw, 3000);
     if (inStep && targetKey === 'url') {
-      appendBreakableText(target, value, /(?<=[?&,])/);
+      appendBreakableText(target, value, '?&,');
     } else target.textContent = value;
     block.appendChild(target);
     body.appendChild(block);
@@ -2514,7 +2516,7 @@ function foldWorkspacePaths(text) {
 function diagnosticPreview(text) {
   const pre = el('pre', 'transcript-output');
   let end = 0;
-  const appendText = fragment => appendBreakableText(pre, fragment, /(?<=\/)/);
+  const appendText = fragment => appendBreakableText(pre, fragment, '/');
   for (const match of text.matchAll(/^[\w.-]{1,32}:(?=\s)/gm)) {
     if (match.index > end) appendText(text.slice(end, match.index));
     pre.append(el('span', 'diagnostic-source', match[0]));
