@@ -139,6 +139,12 @@ restore 还保留任务目录内的 artifact 历史：safety checkpoint 创建�
 
 控制台详情页还提供实时 transcript：它先通过认证后的 `GET /v1/threads/{id}/entries` 读取有界 recent tail（首屏最多 400 条），随后优先连接 `GET /v1/threads/{id}/entries/stream`。该 SSE 是服务端对 authoritative durable log 的 follower，可以观察独立 worker 正在执行的 durable background run；coder 使用的 SQLite SQL store 支持 ranged entries，长连接只按批读取当前范围，不为每个控制台订阅复制完整线程。浏览器 `EventSource` 不能携带 Authorization header，因此控制台使用自定义 fetch stream 解析 SSE，并用 immutable entry `Seq` 作为断线恢复 cursor。控制台仍按不可变 entry 的 parent 链重建 active branch，并渲染 user/assistant/injected 消息、tool use 和 tool result；它有意不直接读 SQLite，也不把 execution entries 解释成另一个状态机。若旧部署没有该端点、连接失败或首次 tail 尚未建立，有界 entries polling 作为兼容/故障回退；较慢的详情刷新仍用于 reconcile run/artifact 等非 entry 投影。fork/branch 通过 parent 链重新投影；大文本和 tool input/output 只在视觉上截断；浏览器 JSON 投影不是字节级 forensic export，完整精确内容仍以 durable entries API/CLI 为准。transcript 可包含敏感命令和输出，只保存在当前浏览器内存和当前任务选择中，切换任务或清除 token 会丢弃缓存并关闭流。
 
+运行中的任务另有只读的 `GET /coder/v1/tasks/{id}/reply-stream?thread_id=…`。控制台只在选中且有排队或执行中任务时用 operator token 订阅。模型回调仅转发正文增量，不转发思考内容、工具参数或重放事件。执行器在共享 SQL 表 `coder_service_live_replies` 中为每次模型调用暂存最多 256 KiB 的正文前缀，便于独立部署的控制面读取。首帧与重连返回当前前缀，后续 SSE `reply` 帧发送新增文字。断开这个连接不会停止任务，也不会再次请求模型。
+
+临时前缀可能包含敏感信息，应按会话数据保护共享数据库。正常结束、取消或出错时执行器会尝试删除记录。执行器意外退出后，记录在最后一次更新的 12 秒后不再可见，过期行会在后续发布时清理。预览不会写入对话历史，也不参与引用、分支或验收。正式消息仍通过 entries 流或分页刷新获取，旧版执行器或没有增量的模型也能显示最终结果。
+
+本地任务的 `POST /coder/v1/tasks/{id}/question?stream=1` 支持独立提问。流式响应采用 NDJSON，`delta` 为临时文字，只有 `answer` 表示完整结果。收到 `error` 或提前断流时保留问题，不自动重试。没有增量或未请求流式输出时仍可返回单个 JSON 对象。
+
 任务详情页还用 `GET /v1/threads/{id}/runs` 展示有界 operational run 摘要，并对 `queued`/`running` run 提供显式确认的 Cancel 按钮。按钮只调用框架原生 `DELETE /v1/threads/{id}/runs/{run}`：服务端先验证 run 属于该 thread，再同时处理本地执行取消和 SQL queue 的 durable cancel 记录；控制台不读取数据库、不猜测 run ID，也不把取消伪装成撤销。这个列表在 service 重启后仍能发现早前 admission 留下的 SQL queued/running 工作，包括 thread log 尚未创建的 queue-first intake。取消是协作式的：已经开始的 durable side effect 不会被杀掉或回滚，而是在执行边界停止；terminal run 不提供取消按钮。
 
 ## 线程和主体模型

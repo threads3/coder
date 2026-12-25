@@ -62,6 +62,10 @@ Changing the search or version starts a new selection. Search reads the copies a
 
 ## Ask a question while work continues
 
+The conversation and **Ask only** show incoming text as the model writes it. Scroll up to read earlier messages without following the draft. Once the conversation reply is saved you can copy it or start a branch. Very short replies and models that send all their text at once can appear in full.
+
+Open the delivery and permission menus for an explanation of each choice. Use the arrow keys to browse, Enter to select or Escape to close without changing the setting.
+
 Use **Ask only** for a separate explanation, for example “Why is the overall rate different from the mean of three daily rates?” Add the latest reply, your draft or the last explanation if helpful. Review the reference text before sending. Only your question and the reference shown go to the task's model as user input. There are no tools, file access or automatic instructions to the task. This is a separate request and may incur a charge even if you stop waiting.
 
 Close the window and reopen it on the same task to see the last answer. Switching away or reloading clears it. **Quote in task draft** appends the explanation for you to review and send. This feature is available for tasks backed by the connected service's shared SQL store.

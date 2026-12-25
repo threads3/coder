@@ -338,6 +338,7 @@ type workspaceAgentFactory struct {
 	store     log.Store
 	snapshots *ServiceTurnSnapshotStore
 	steering  agent.Middleware
+	replies   agent.Middleware
 
 	mu      sync.Mutex
 	key     string
@@ -410,7 +411,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	if err != nil {
 		return nil, err
 	}
-	built, err := buildCodingAgent(cfg, cfg.Model, mode, f.steering)
+	built, err := buildCodingAgent(cfg, cfg.Model, mode, f.steering, f.replies)
 	if err != nil {
 		return nil, err
 	}
@@ -2161,7 +2162,14 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	// its fail-closed validation for untagged threads rather than treating
 	// missing workspace metadata as legacy terminal state.
 	agentCfg.SessionStore = s.store.Threads
-	factory := &workspaceAgentFactory{cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload, observe: workspace.ObserveRun, store: s.store.Threads, snapshots: s.store.turnSnapshots, steering: s.activeSteering(workspace.Name)}
+	factory := &workspaceAgentFactory{
+		cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload,
+		observe: workspace.ObserveRun, store: s.store.Threads, snapshots: s.store.turnSnapshots,
+		steering: s.activeSteering(workspace.Name),
+	}
+	if s.LiveRepliesEnabled() {
+		factory.replies = agent.WithCallbacks(replyObserver{task: workspace.Name, store: s.store})
+	}
 
 	s.bindingsMu.Lock()
 	if _, exists := s.bindings[workspace.Name]; exists {

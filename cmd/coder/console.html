@@ -25,6 +25,7 @@
   <script src="./console_studio.js" defer></script>
   <script src="./console_acceptance.js" defer></script>
   <script src="./console.js" defer></script>
+  <script src="./console_select.js" defer></script>
 </head>
 <body class="browser-unverified" data-view="tasks">
   <div class="app-shell">
@@ -251,7 +252,7 @@
                         <div class="muted" id="placementHint">For a remote task, select a target and add a project.</div>
                         <label>Approval
                           <select name="approval_mode">
-                            <option value="">service default</option>
+                            <option value="">Service default</option>
                             <option value="plan">Plan first</option>
                             <option value="ask">Ask every time</option>
                             <option value="auto">Auto-approve by policy</option>
@@ -626,7 +627,7 @@
                   <label>Model <input name="model" list="modelSpecOptions" placeholder="service default"></label>
                   <label>Approval mode
                     <select name="approval_mode">
-                      <option value="">service default</option>
+                      <option value="">Service default</option>
                       <option value="plan">plan</option>
                       <option value="ask">ask</option>
                       <option value="auto">auto</option>
@@ -697,7 +698,7 @@
                 <label>Model <input name="model" list="modelSpecOptions" placeholder="service default"></label>
                 <label>Approval mode
                   <select name="approval_mode">
-                    <option value="">service default</option>
+                    <option value="">Service default</option>
                     <option value="plan">plan</option>
                     <option value="ask">ask</option>
                     <option value="auto">auto</option>

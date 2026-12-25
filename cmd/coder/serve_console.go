@@ -34,7 +34,7 @@ import (
 // navigation. Every data endpoint behind the UI still requires the operator
 // token explicitly.
 //
-//go:embed console.html console.js console_table.js console_table_review.js console_files.js console_sources.js console_bundle.js console_question.js console_branches.js console_brief.js console_reader.js console_attachments.js console_receipts.js console_review.js console_terminal.js console_preview.js console_cloud.js console_studio.js console_acceptance.js console_markdown.js console_i18n.js console.css
+//go:embed console.html console.js console_select.js console_table.js console_table_review.js console_files.js console_sources.js console_bundle.js console_question.js console_branches.js console_brief.js console_reader.js console_attachments.js console_receipts.js console_review.js console_terminal.js console_preview.js console_cloud.js console_studio.js console_acceptance.js console_markdown.js console_i18n.js console.css
 var consoleAssets embed.FS
 
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -208,6 +208,7 @@ func (c serviceControl) installConsole(mux *http.ServeMux, token string) {
 	mux.Handle("GET /coder/v1/workers", operatorAuth(token, http.HandlerFunc(c.workers)))
 	mux.Handle("GET /coder/v1/tasks/{id}", operatorAuth(token, http.HandlerFunc(c.taskDetail)))
 	mux.Handle("GET /coder/v1/tasks/{id}/artifacts/{name}", operatorAuth(token, http.HandlerFunc(c.taskArtifact)))
+	mux.Handle("GET /coder/v1/tasks/{id}/reply-stream", operatorAuth(token, http.HandlerFunc(c.replyStream)))
 	mux.Handle("POST /coder/v1/tasks/{id}/question", operatorAuth(token, http.HandlerFunc(c.askQuestion)))
 	mux.Handle("POST /coder/v1/tasks/{id}/write-preview", operatorAuth(token, http.HandlerFunc(c.taskWritePreview)))
 	mux.Handle("GET /coder/v1/tasks/{id}/bundle", operatorAuth(token, http.HandlerFunc(c.outputBundle)))
@@ -263,7 +264,7 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "console.html":
 		contentType = "text/html; charset=utf-8"
-	case "console.js", "console_table.js", "console_table_review.js", "console_files.js", "console_sources.js", "console_bundle.js", "console_question.js", "console_branches.js", "console_brief.js", "console_reader.js", "console_attachments.js", "console_receipts.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_studio.js", "console_acceptance.js", "console_markdown.js", "console_i18n.js":
+	case "console.js", "console_select.js", "console_table.js", "console_table_review.js", "console_files.js", "console_sources.js", "console_bundle.js", "console_question.js", "console_branches.js", "console_brief.js", "console_reader.js", "console_attachments.js", "console_receipts.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_studio.js", "console_acceptance.js", "console_markdown.js", "console_i18n.js":
 		contentType = "text/javascript; charset=utf-8"
 	case "console.css":
 		contentType = "text/css; charset=utf-8"
