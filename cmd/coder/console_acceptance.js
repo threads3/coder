@@ -55,6 +55,7 @@ const acceptanceUI = (() => {
       exit: t('The command did not finish with a successful exit code.'),
       no_test: t('A successful test could not be confirmed from this command.'),
       download_required: t('Check the actual download, including its contents, before marking this complete.'),
+      csv_size: t('Check the CSV row and column counts against independent data. A sample alone is insufficient.'),
       different_file: t('The download and the saved CSV could not be matched byte for byte.'),
       evidence: t('Select the recorded result that matches this check.'),
       match: t('The expected text did not match the observed result.'),
@@ -143,7 +144,7 @@ const acceptanceUI = (() => {
           if (!item || !(methods[r.method].includes(item.use.tool_name) ||
               r.method === 'test' && item.use.tool_name === 'check_page' || r.method === 'file' && methods.test.includes(item.use.tool_name))) return null;
           return { ...item, step:ref.step, width:ref.width, bom:ref.bom, count:ref.count,
-            exactFile:ref.exact_file, line:ref.line, status:ref.status };
+            csvRows:ref.csv_rows, csvColumns:ref.csv_columns, exactFile:ref.exact_file, line:ref.line, status:ref.status };
         });
         let status = r.status;
         if (status === 'passed' && (!evidence.length || evidence.some((item, i) =>
@@ -183,6 +184,13 @@ const acceptanceUI = (() => {
     return project(branch, pairTranscriptTools(branch));
   }
 
+  function csvSizeLabel(csv) {
+    if (csv?.unavailable) return t('Could not determine the CSV row and column counts.');
+    if (!Number.isSafeInteger(csv?.data_rows) || csv.data_rows < 0 ||
+        !Number.isSafeInteger(csv.columns) || csv.columns < 1) return '';
+    return t('CSV · {rows} data rows (first record as header) · {cols} columns', {rows:csv.data_rows, cols:csv.columns});
+  }
+
   function evidenceBlock(item) {
     const { use, input, result, step, outcome, width } = item;
     const text = transcriptBlockText(result);
@@ -217,7 +225,10 @@ const acceptanceUI = (() => {
           if (item.count != null) values.push(t('Expected {count}', {count:item.count}));
           if (observed.matches != null) values.push(t('{count} matched', { count:observed.matches }));
           if (observed.download) {
-            values.push(observed.download.name);
+            values.push(observed.download.name, csvSizeLabel(observed.download.csv));
+            if (Number.isSafeInteger(item.csvRows) && Number.isSafeInteger(item.csvColumns)) {
+              values.push(t('Expected {rows} data rows · {cols} columns', {rows:item.csvRows, cols:item.csvColumns}));
+            }
             if (item.bom) values.push(observed.download.utf8_bom ? t('UTF-8 BOM present') : t('UTF-8 BOM missing'));
             values.push(observed.download.sample);
           } else if (observed.text) values.push(observed.text);
@@ -278,6 +289,23 @@ const acceptanceUI = (() => {
         scope.append(workIcon('download'), body);
         node.append(scope);
       }
+      const cited = new Set();
+      for (const item of row.evidence) {
+        if (!item.step || item.use.tool_name !== 'check_page' || item.outcome.status !== 'done' || item.result.source) continue;
+        const key = JSON.stringify([item.entry,item.result.tool_call_id,item.step]);
+        if (cited.has(key)) continue;
+        cited.add(key);
+        try {
+          const result = JSON.parse(transcriptBlockText(item.result));
+          const observed = result.observations?.find(step => step.step === item.step && step.action === 'download');
+          const label = csvSizeLabel(observed?.download?.csv);
+          if (result.ok && label) {
+            const fact = el('div', 'acceptance-comparison');
+            fact.append(workIcon('download'), el('span', '', t('Step {step} · {size}', {step:item.step, size:label})));
+            node.append(fact);
+          }
+        } catch { /* Older and incomplete results have no CSV size. */ }
+      }
       if (view.sampleIds.includes(index + 1)) {
         node.dataset.sample = 'true';
         const limit = el('div', 'acceptance-comparison');
@@ -306,7 +334,7 @@ const acceptanceUI = (() => {
         const proofs = new Map();
         for (const item of row.evidence) {
           const key = JSON.stringify([item.entry, item.result.tool_call_id, item.step, item.width, item.count,
-            item.exactFile, item.bom, item.status]);
+            item.exactFile, item.bom, item.csvRows, item.csvColumns, item.status]);
           if (!proofs.has(key)) proofs.set(key, { ...item, lines:new Set() });
           if (Number.isSafeInteger(item.line) && item.line > 0) proofs.get(key).lines.add(item.line);
         }

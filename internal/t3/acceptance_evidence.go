@@ -31,6 +31,7 @@ type acceptanceState struct {
 
 type observation struct {
 	entry, call, method, text, problem string
+	scoped                             bool
 	verifyPage                         func(map[string]string) bool
 	digests                            map[string]string
 	comparisons                        []downloadComparison
@@ -288,7 +289,7 @@ func (ev observation) evaluate(a assertion) (string, string, int) {
 		status, issue := ev.pageAssertion(a, match)
 		return status, issue, 0
 	}
-	if a.Step != 0 || a.Width != 0 || a.BOM || a.ExactFile != "" || a.Count != nil || match == "" || strings.ContainsAny(match, "\n\r") {
+	if a.Step != 0 || a.Width != 0 || a.BOM || a.ExactFile != "" || a.Count != nil || a.checksCSVSize() || match == "" || strings.ContainsAny(match, "\n\r") {
 		return "failed", "match", 0
 	}
 	n := 0
@@ -314,6 +315,10 @@ type pageObservation struct {
 		Count, Bytes   int
 		BOM            bool `json:"utf8_bom"`
 		Sample, SHA256 string
+		CSV            *struct {
+			Rows    *int `json:"data_rows"`
+			Columns int
+		}
 	}
 }
 
@@ -359,7 +364,7 @@ func (ev observation) pageAssertion(a assertion, match string) (string, string) 
 		if !seen {
 			return "failed", "width"
 		}
-		if a.Step == 0 && match == "" && a.Count == nil && !a.BOM && a.ExactFile == "" {
+		if a.Step == 0 && match == "" && a.Count == nil && !a.checksCSVSize() && !a.BOM && a.ExactFile == "" {
 			return "passed", ""
 		}
 	}
@@ -372,12 +377,12 @@ func (ev observation) pageAssertion(a assertion, match string) (string, string) 
 	}
 	// A width-only assertion can name the action after which layout matters.
 	// It checks the measured viewport, not the text or bytes of that action.
-	if a.Width > 0 && match == "" && a.Count == nil && !a.BOM && a.ExactFile == "" {
+	if a.Width > 0 && match == "" && a.Count == nil && !a.checksCSVSize() && !a.BOM && a.ExactFile == "" {
 		return "passed", ""
 	}
 	switch step.Action {
 	case "inspect":
-		if a.BOM || a.ExactFile != "" || match == "" && a.Count == nil {
+		if a.BOM || a.checksCSVSize() || a.ExactFile != "" || match == "" && a.Count == nil {
 			return "failed", "match"
 		}
 		if a.Count != nil && (step.Matches == nil || *step.Matches != *a.Count) {
@@ -390,6 +395,14 @@ func (ev observation) pageAssertion(a assertion, match string) (string, string) 
 		d := step.Download
 		if d == nil || d.Count != 1 || d.Bytes <= 0 || a.Count != nil || a.BOM && !d.BOM || match == "" && !a.BOM && a.ExactFile == "" || !strings.Contains(d.Sample, match) {
 			return "failed", "download"
+		}
+		// A sample and its totals must refer to the same download. Never
+		// infer zero rows from an unparseable CSV or an older observation.
+		scopedSample := ev.scoped && d.CSV != nil && match != "" && a.ExactFile == ""
+		if (scopedSample || a.checksCSVSize()) && (d.CSV == nil || d.CSV.Rows == nil ||
+			a.CSVRows == nil || a.CSVColumns == nil || *d.CSV.Rows < 0 || d.CSV.Columns < 1 ||
+			*a.CSVRows != *d.CSV.Rows || *a.CSVColumns != d.CSV.Columns) {
+			return "failed", "csv_size"
 		}
 		if a.ExactFile != "" && (!csvName(a.ExactFile) || len(d.SHA256) != 64 || ev.verifyPage == nil || !ev.verifyPage(map[string]string{a.ExactFile: d.SHA256})) {
 			return "failed", "different_file"

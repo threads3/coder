@@ -18,7 +18,7 @@ The check_page browser tool is already configured. Call it directly without sear
 func (f workspaceFiles) pageTool(runner pagecheck.Runner) tool.Tool {
 	return tool.Typed(tool.Spec{
 		Name: "check_page", Version: "1", Effect: tool.EffectExternalWrite,
-		Description: "Use isolated, offline Chromium on the listed local HTML, JS and CSS files. Resize the same page, measure layout, inspect visible text, interact and observe actual downloads (count, BOM, byte length, hash and sample). No shell, URLs, server or arbitrary evaluation. Workspace-root files only, 2 MiB total.",
+		Description: "Use isolated, offline Chromium on the listed local HTML, JS and CSS files. Resize the same page, measure layout, inspect visible text, interact and observe actual downloads (count, BOM, byte length, hash, sample, and data rows after the header and columns for rectangular UTF-8 CSV). No shell, URLs, server or arbitrary evaluation. Workspace-root files only, 2 MiB total.",
 	}, func(ctx context.Context, call tool.Call, in pagecheck.Input) (tool.Result, error) {
 		if err := ctx.Err(); err != nil {
 			return tool.TextResult(err.Error(), true), nil

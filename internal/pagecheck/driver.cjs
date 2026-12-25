@@ -31,6 +31,49 @@ function clip(text, n) {
   remaining -= sample.length;
   return sample.length === text.length ? sample : sample + '…';
 }
+// Count complete records, not physical lines or the clipped preview. Accept
+// rectangular UTF-8 comma-separated files with a first record as header.
+// Return no counts on ambiguous blanks, invalid quoting or unsupported encodings.
+function csvSize(bytes) {
+  let text;
+  try {
+    text = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
+  } catch { return; }
+  if (!text || text.includes('\0')) return;
+  let records = 0, columns = 0, i = 0;
+  while (i < text.length) {
+    if (text[i] === '\r' || text[i] === '\n') return;
+    let fields = 0;
+    for (;;) {
+      fields++;
+      if (text[i] === '"') {
+        i++;
+        for (;;) {
+          i = text.indexOf('"', i);
+          if (i < 0) return;
+          i++;
+          if (text[i] !== '"') break;
+          i++;
+        }
+      } else {
+        while (i < text.length && text[i] !== ',' && text[i] !== '\r' && text[i] !== '\n') {
+          if (text[i] === '"') return;
+          i++;
+        }
+      }
+      if (text[i] !== ',') break;
+      i++;
+    }
+    if (records === 0) columns = fields;
+    if (fields !== columns) return;
+    records++;
+    if (i === text.length) break;
+    if (text[i] === '\r') i++;
+    if (text[i] !== '\n') return;
+    i++;
+  }
+  return {data_rows: records - 1, columns};
+}
 function problem(value) {
   if (errors.length < 4) errors.push(clip(value, 200));
 }
@@ -198,8 +241,10 @@ async function run() {
           if (!saved || fs.statSync(saved).size > 2097152) throw new Error('missing or large download');
           const bytes = fs.readFileSync(saved);
           const bom = bytes.length >= 3 && bytes[0] === 239 && bytes[1] === 187 && bytes[2] === 191;
+          const name = download.suggestedFilename();
           entry.download = {
-            count: downloads.length - before, name: clip(download.suggestedFilename(), 120),
+            count: downloads.length - before, name: clip(name, 120),
+            csv: /\.csv$/i.test(name) ? csvSize(bytes) ?? {unavailable: true} : undefined,
             bytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex'), utf8_bom: bom,
             sample: clip(bytes.subarray(0, 2600).toString('utf8'), 1250),
           };
