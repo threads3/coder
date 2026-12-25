@@ -638,3 +638,46 @@ func TestAcceptanceSavedTestStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestAcceptanceMalformedPlanKeepsCheckpoint(t *testing.T) {
+	var n atomic.Int32
+	s := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		switch n.Add(1) {
+		case 1:
+			sseTool(w, "plan", planAcceptance, `{"criteria":[]}`)
+		case 2:
+			sseTool(w, "list", "list_dir", `{"path":"."}`)
+		case 3:
+			if len(req.Tools) != 1 || req.Tools[0].Function.Name != planAcceptance {
+				t.Error("invalid planning attempt suppressed the early checkpoint")
+			}
+			sseTool(w, "retry", planAcceptance, filePlan)
+		case 4:
+			if len(req.Tools) < 2 {
+				t.Error("ordinary tools were not restored")
+			}
+			sseTool(w, "gap", checkAcceptance, `{"checks":[{"id":1,"blocked":"Need the source"}]}`)
+		default:
+			sseReply(w, map[string]any{"content": "Missing source"}, "stop")
+		}
+	})
+	got, err := s.Run(t.Context(), "plan-retry", "Verify the supplied report", func(Event) error { return nil })
+	if err != nil || got.Reason != "acceptance_incomplete" || n.Load() != 5 {
+		t.Fatalf("plan retry: %+v %v calls=%d", got, err, n.Load())
+	}
+}
+
+func TestAcceptanceMatchedLines(t *testing.T) {
+	s := acceptanceState{
+		rows:     []checkRow{{criterion: criterion{Method: "test"}}, {criterion: criterion{Method: "file"}}},
+		evidence: []observation{{method: "test", text: "setup\n3 checks passed\ncleanup"}, {method: "file", text: "48\tHeading\n49\tMonthly total 44"}},
+	}
+	if err := s.evaluate([]assertion{{ID: 1, Match: "3 checks passed"}, {ID: 2, Match: "total 44"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range s.rows {
+		if row.Status != "passed" || len(row.Receipts) != 1 || row.Receipts[0].Line != 2 {
+			t.Errorf("matched line: %+v", row)
+		}
+	}
+}

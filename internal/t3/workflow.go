@@ -15,7 +15,7 @@ For multi-step work, keep track of completed changes, remaining work and unresol
 
 const workflowPlan = `
 3. Plan the smallest complete outcome and choose checks that would distinguish it from the previous state.
-4. Modify, create, or organize only what the task requires. Follow local conventions and preserve unrelated changes. Use a temporary directory for one-off scripts and expected files. Keep only requested artifacts and intentional project tests in the workspace.
+4. Modify, create, or organize only what the task requires. Follow local conventions and preserve unrelated changes. Use a dedicated temporary directory under TMPDIR for one-off scripts and expected files. Do not list or inspect unrelated temporary files, system directories, or user profiles. Keep only requested artifacts and intentional project tests in the workspace.
 5. Verify in a way appropriate to the task: use relevant tests, builds, or lints for code; for documents, data, or file organization, reread the resulting artifacts and use task-appropriate validation commands when available. Inspect actual output and exit status rather than assuming success.
 6. Review the final workspace state, including the diff and working-tree status for coding tasks, for missed requirements, regressions, and unrelated changes.`
 

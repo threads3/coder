@@ -48,7 +48,7 @@ func TestWorkflowPromptReachesModel(t *testing.T) {
 				prompt += text
 			}
 		}
-		for _, want := range []string{"general-purpose workspace agent", "coding, writing, file organization, analysis", "Respond in the language of the user", "1. Understand", "Keep the edited destination", "Skip Git history", "Do not invent deadlines", "Do not retry a declined action", "Keep previous corrections", "2. Locate", "3. Plan", "4. Modify", "one-off scripts and expected files", "5. Verify", "6. Review", "7. Report", "passed, failed, blocked, and not run", "unless you ran it and observed success"} {
+		for _, want := range []string{"general-purpose workspace agent", "coding, writing, file organization, analysis", "Respond in the language of the user", "1. Understand", "Keep the edited destination", "Skip Git history", "Do not invent deadlines", "Do not retry a declined action", "Keep previous corrections", "2. Locate", "3. Plan", "4. Modify", "one-off scripts and expected files", "unrelated temporary files", "5. Verify", "6. Review", "7. Report", "passed, failed, blocked, and not run", "unless you ran it and observed success"} {
 			if !strings.Contains(prompt, want) {
 				t.Errorf("model system prompt missing %q", want)
 			}

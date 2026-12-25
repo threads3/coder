@@ -26,7 +26,7 @@ type acceptanceState struct {
 	retrying              bool
 	batches, edits, reads int
 	deferred, compared    bool
-	complex, asked        bool
+	complex, supervising  bool
 }
 
 type observation struct {
@@ -144,16 +144,20 @@ func (s *acceptanceState) results(entry string, blocks []schema.Block) {
 					input = b.Input
 				}
 				if json.Unmarshal(input, &args) == nil && args.Background {
-					s.asked = true
+					s.supervising = true
 				}
 			}
 		case "write_file", "edit_file", "delete":
 			s.edits++
 		case "read_file":
 			s.reads++
-		case planAcceptance, "bash_output", "kill_process", "list_processes":
+		case planAcceptance:
+			// A plan submitted in a batch may fail before it is saved.
+			// Keep the normal early checkpoint available in that case.
+			s.complex = true
+		case "bash_output", "kill_process", "list_processes":
 			// Never interrupt supervision or termination of an active process.
-			s.asked = true
+			s.supervising = true
 		}
 		output := strings.TrimSpace(schema.Text(b.Content))
 		declined := b.Source != "" || b.IsError && (strings.HasPrefix(output, "tool call rejected") || strings.HasPrefix(output, "tool call denied by policy"))
@@ -266,37 +270,40 @@ func mayChange(call *agent.ToolCall) bool {
 	return call.Tool != nil && call.Tool.Spec().Effect != tool.EffectReadOnly
 }
 
-func (ev observation) evaluate(a assertion) (string, string) {
+func (ev observation) evaluate(a assertion) (string, string, int) {
 	switch ev.problem {
 	case "changed", "concurrent":
-		return "stale", ev.problem
+		return "stale", ev.problem, 0
 	case "not_run":
-		return "blocked", ev.problem
+		return "blocked", ev.problem, 0
 	case "":
 	default:
-		return "failed", ev.problem
+		return "failed", ev.problem, 0
 	}
 	match := strings.TrimSpace(a.Match)
 	if utf8.RuneCountInString(match) > 300 {
-		return "failed", "match"
+		return "failed", "match", 0
 	}
 	if ev.method == "page" {
-		return ev.pageAssertion(a, match)
+		status, issue := ev.pageAssertion(a, match)
+		return status, issue, 0
 	}
 	if a.Step != 0 || a.Width != 0 || a.BOM || a.ExactFile != "" || a.Count != nil || match == "" || strings.ContainsAny(match, "\n\r") {
-		return "failed", "match"
+		return "failed", "match", 0
 	}
+	n := 0
 	for line := range strings.SplitSeq(ev.text, "\n") {
+		n++
 		if ev.method == "file" {
 			// read_file numbers lines. The line number is not file content.
 			if _, value, ok := strings.Cut(line, "\t"); ok && strings.Contains(value, match) {
-				return "passed", ""
+				return "passed", "", n
 			}
 		} else if strings.TrimSpace(line) == match && !strings.HasPrefix(match, "[exit code:") {
-			return "passed", ""
+			return "passed", "", n
 		}
 	}
-	return "failed", "match"
+	return "failed", "match", 0
 }
 
 type pageObservation struct {

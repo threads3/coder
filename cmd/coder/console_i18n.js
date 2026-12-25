@@ -7,6 +7,8 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Matched lines · {n}": "匹配到的内容 · {n} 行",
+    "{n} awaiting verification": "{n} 项待核对",
     "Checks incomplete · {score}": "验收未完成 · {score}",
     "More commands ran after the browser check. The current page is unverified.": "浏览器检查后又执行了其他命令，当前页面版本尚未确认。",
     "Check the outstanding items before relying on this answer.": "请先查看未通过或尚未验证的项目，再使用这份结果。",

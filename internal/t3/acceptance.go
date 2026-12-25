@@ -63,6 +63,7 @@ type receipt struct {
 	ExactFile string `json:"exact_file,omitempty"`
 	Status    string `json:"status"`
 	Issue     string `json:"issue,omitempty"`
+	Line      int    `json:"line,omitempty"` // 1-based line in the trimmed tool output.
 	Text      bool   `json:"text,omitempty"`
 }
 
@@ -156,6 +157,11 @@ func stateForCheck(ctx context.Context, c tool.Call) (acceptanceState, error) {
 		return s, err
 	}
 	if len(s.calls) != 1 || s.calls[0].ToolCallID != c.CallID {
+		for _, call := range s.calls {
+			if call.ToolCallID == c.CallID && call.ToolName == planAcceptance {
+				return s, fmt.Errorf("this plan was not saved. Read the requirements first, then send plan_acceptance alone before editing")
+			}
+		}
 		return s, fmt.Errorf("call the acceptance tool alone, after all other tool results return")
 	}
 	return s, nil
@@ -249,9 +255,9 @@ func (s *acceptanceState) evaluate(checks []assertion) error {
 				}
 			}
 		}
-		status, reason := ev.evaluate(a)
+		status, reason, line := ev.evaluate(a)
 		row.Receipts = append(row.Receipts, receipt{
-			Entry: ev.entry, Call: ev.call, Step: a.Step, Width: a.Width, Count: a.Count,
+			Entry: ev.entry, Call: ev.call, Step: a.Step, Width: a.Width, Count: a.Count, Line: line,
 			BOM: a.BOM, Text: strings.TrimSpace(a.Match) != "", ExactFile: a.ExactFile, Status: status, Issue: reason,
 		})
 		if status == "passed" || reason == "different_file" || reason == "overflow" || reason == "match" || reason == "count" || reason == "download" {

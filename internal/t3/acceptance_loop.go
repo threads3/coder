@@ -58,7 +58,7 @@ func planDeferred(entries []log.Entry) bool {
 // first exploration batches, offer a single planning checkpoint. A direct
 // answer remains possible. Never override a requested tool or a final wrap-up.
 func (s acceptanceState) offerPlan(req *agent.ModelRequest) *agent.ModelRequest {
-	if s.asked || s.declined || (s.batches != 2 && !(s.deferred && s.batches == 3)) || (!s.complex && s.edits < 2 && s.reads < 2) || req.ToolChoice != "" && req.ToolChoice != "auto" {
+	if len(s.rows) != 0 || s.supervising || s.declined || (s.batches != 2 && !(s.deferred && s.batches == 3)) || (!s.complex && s.edits < 2 && s.reads < 2) || req.ToolChoice != "" && req.ToolChoice != "auto" {
 		return req
 	}
 	for _, t := range req.Tools {

@@ -4212,7 +4212,18 @@ button.launcher-item {
   color: inherit; text-align: inherit; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere;
   background: transparent; box-shadow: none; border: none; border-radius: 0; outline-offset: -2px;
 }
-.inspect-table th .table-cell { max-height: min(8em, 15vh); overflow: auto; }
+.inspect-table th .table-cell { max-height: min(8em, 15vh); overflow: auto; text-wrap: balance; }
+.delivered-file-preview .file-preview-table .markdown-table .table-compact,
+.file-preview-table .table-compact .table-cell {
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+  font-variant-numeric: tabular-nums;
+}
+.delivered-file-preview .file-preview-table .markdown-table th:not(.table-compact) {
+  min-width: 6.4em;
+  text-wrap: balance;
+}
 .inspect-table .table-cell:hover, .inspect-table .selected-column .table-cell {
   background: color-mix(in srgb, var(--accent) 9%, transparent);
 }

@@ -229,6 +229,37 @@ async function targetWebSocket(browserWS) {
   }, 'Chrome page target');
 }
 
+async function checkCompactTableValues(cdp) {
+  const result = await cdp.evaluate(String.raw`(() => {
+    const host = el('div', 'delivered-file-preview');
+    document.body.append(host);
+    try {
+      const text = ['供应商,全年含上线费人民币,工单,占比,依据', '青禾,62390.00,000070,61.28%,' + '涉及多个月份的逐项说明'.repeat(30),
+        '苏川,"￥56,750.85",000001,100%,待确认'].join('\n');
+      const data = {size:text.length, blob:new Blob([text]), text, check:{type:'csv', valid:true, rows:3, columns:5}};
+      filePreview.render(host, 'checks.csv', data, {task_id:'test'});
+      const intact = selector => {
+        const b = host.querySelector('[data-cell="'+selector+'"]');
+        const range = document.createRange();
+        range.selectNodeContents(b);
+        return [b.textContent,range.getClientRects().length,b.scrollWidth <= b.clientWidth+1];
+      };
+      return [600,300].map(width => {
+        host.style.width = width+'px';
+        const table = host.querySelector('.markdown-table-scroll');
+        return [host.scrollWidth <= width+1,table.clientWidth <= width,
+          ...['A1','B2','C2','D2','B3'].map(intact)];
+      });
+    } finally {
+      host.remove();
+    }
+  })()`);
+  for (const row of result) {
+    assert.deepEqual(row,[true,true,...['供应商','62390.00','000070','61.28%','￥56,750.85'].map(text=>[text,1,true])]);
+  }
+  log('compact CSV values and column labels validated in wide and narrow previews');
+}
+
 // Only the input history is synthetic. Exercise the production projection,
 // native modal, keyboard interaction, composer and live accessibility tree.
 async function checkAcceptancePanel(cdp) {
@@ -262,8 +293,8 @@ async function checkAcceptancePanel(cdp) {
     put('coder.acceptance',{kind:'retry'});
     put('coder.acceptance',{kind:'change',call:'edit'});
     const skipped = result('bash','OK\n[exit code: 0]','deep.approval.respond');
-    const good = result('bash','correct total\n[exit code: 0]');
-    const goodResult = {...tests,status:'passed',receipts:[receipt(good)]};
+    const good = result('bash','setup detail\ncorrect total\ncorrect order\n[exit code: 0]');
+    const goodResult = {...tests,status:'passed',receipts:[receipt(good,{line:3}),receipt(good,{line:2}),receipt(good,{line:3})]};
     const data = JSON.stringify({ok:true,width:360,observations:[{step:1,action:'download',viewportWidth:360,scrollWidth:360,
       download:{name:'report.csv',sample:'number,price',utf8_bom:true}}]});
     const page = result('check_page',data,undefined,[{id:2,file:'report.csv',status:'matched',step:1,bytes:819}]);
@@ -306,7 +337,7 @@ async function checkAcceptancePanel(cdp) {
     proof.open = true;
     return {complete:complete.passed, rechecked:complete.rows[0].rechecked, missing, changed:changed.status, next, passed:view.passed, alertShown,
       icon:bar.querySelectorAll('svg[aria-hidden="true"]').length, escaped:!panel.querySelector('img'),
-      evidence:proof.textContent.includes('correct total') && !proof.textContent.includes('wrong total'),
+      evidence:proof.querySelector('pre').textContent === 'correct total\ncorrect order' && !proof.textContent.includes('wrong total'),
       download:panel.textContent.includes('report.csv') && panel.textContent.includes('UTF-8 BOM') && panel.querySelector('.acceptance-comparison')?.textContent.includes('819'),
       focus:document.activeElement === panel.querySelector('.acceptance-close')};
   })()`);
@@ -2812,6 +2843,7 @@ async function main() {
       state.detailRefreshInFlight = state.selected;
       return true;
     })()`), 'idle task detail before synthetic panel checks');
+    await checkCompactTableValues(cdp);
     await checkAcceptancePanel(cdp);
 
     const accessibilityContracts = await cdp.evaluate(`(() => ({

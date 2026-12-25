@@ -142,7 +142,7 @@ const acceptanceUI = (() => {
           if (!item || !(methods[r.method].includes(item.use.tool_name) ||
               r.method === 'test' && item.use.tool_name === 'check_page' || r.method === 'file' && methods.test.includes(item.use.tool_name))) return null;
           return { ...item, step:ref.step, width:ref.width, bom:ref.bom, count:ref.count,
-            exactFile:ref.exact_file, status:ref.status };
+            exactFile:ref.exact_file, line:ref.line, status:ref.status };
         });
         let status = r.status;
         if (status === 'passed' && (!evidence.length || evidence.some((item, i) =>
@@ -190,6 +190,14 @@ const acceptanceUI = (() => {
     if (exit !== undefined) title.append(el('span', 'acceptance-exit', t('Exit {code}', {code:exit})));
     box.append(title);
     let output = text;
+    if (item.lines?.size && method !== 'page') {
+      const lines = text.trim().split('\n');
+      const values = [...item.lines].sort((a,b) => a-b).map(n => lines[n - 1]);
+      if (values.every(line => typeof line === 'string')) {
+        box.append(el('div', 'acceptance-target', t('Matched lines · {n}', { n:values.length })));
+        output = values.join('\n');
+      }
+    }
     if (method === 'page') {
       try {
         const data = JSON.parse(text);
@@ -225,7 +233,9 @@ const acceptanceUI = (() => {
     return box;
   }
 
-  const score = view => t('{n} of {total} passed', { n:view.passed, total:view.rows.length });
+  const score = view => view.status === 'pending' && !view.passed ?
+    t('{n} awaiting verification', { n:view.rows.length }) :
+    t('{n} of {total} passed', { n:view.passed, total:view.rows.length });
   const icon = status => workIcon(status === 'missing' ? 'warning' : status);
   let view = null;
   let taskID = '';
@@ -275,13 +285,14 @@ const acceptanceUI = (() => {
         const sources = new Set(row.evidence.map(item => item.use.tool_name === 'check_page' ? 'page' : item.use.tool_name === 'read_file' ? 'file' : 'test'));
         summary.append(workIcon('next'), el('span', '', [...sources].map(methodLabel).join(' · ')));
         details.append(summary);
-        const seen = new Set();
+        const proofs = new Map();
         for (const item of row.evidence) {
           const key = JSON.stringify([item.entry, item.result.tool_call_id, item.step, item.width, item.count,
             item.exactFile, item.bom, item.status]);
-          if (!seen.has(key)) details.append(evidenceBlock(item));
-          seen.add(key);
+          if (!proofs.has(key)) proofs.set(key, { ...item, lines:new Set() });
+          if (Number.isSafeInteger(item.line) && item.line > 0) proofs.get(key).lines.add(item.line);
         }
+        for (const proof of proofs.values()) details.append(evidenceBlock(proof));
         node.append(details);
       } else {
         const method = el('div', 'acceptance-method');
