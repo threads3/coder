@@ -420,6 +420,25 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 	task := tool.Spec{Name: "task", Effect: tool.EffectReadOnly}
 	delegate := policy.Evaluate(toolPolicy, task, nil, policy.Env{}) != policy.DecisionDeny
 	deepOptions := []deep.Option{deep.WithFileTools(fileTools...)}
+	// A plan, a real observation, and a separate comparison require at
+	// least three tool-bearing calls. Leave smaller runs to their task.
+	acceptanceEnabled := mode != code.ModePlan && (cfg.Budget.MaxTurns == 0 || cfg.Budget.MaxTurns >= 3)
+	for _, toolName := range []string{planAcceptance, checkAcceptance} {
+		if policy.Evaluate(toolPolicy, tool.Spec{Name: toolName, Effect: tool.EffectReadOnly}, nil, policy.Env{}) == policy.DecisionDeny {
+			acceptanceEnabled = false
+		}
+	}
+	if acceptanceEnabled {
+		// Keep existing todo calls replayable without injecting two competing
+		// planning instructions into every request. Only the parent changes.
+		todos := deep.TodoList()
+		middleware = append(middleware, agent.MiddlewareFuncs(deep.NameTodoList, agent.MiddlewareOptions{
+			Tools: todos.(agent.ToolProvider).Tools, WrapTool: func(next agent.ToolHandler) agent.ToolHandler {
+				return planGuard(todos.(agent.ToolWrapper).WrapTool(next))
+			},
+		}))
+	}
+	middleware = append(middleware, acceptanceLoop(cfg.Budget, acceptanceEnabled))
 	if !delegate {
 		deepOptions = append(deepOptions, deep.WithoutGeneralPurpose())
 	} else {
@@ -515,7 +534,16 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 	}
 	files := workspaceFiles{workdir: env.Workdir, permissions: permissions, rules: toolRules}
 	coding.ExtraTools = []tool.Tool{files.reportTool()}
-	if browser, enabled := pagecheck.FromEnvironment(env.Workdir); enabled {
+	if acceptanceEnabled {
+		coding.ExtraTools = append(coding.ExtraTools, planTool(), files.checkTool())
+		coding.SystemPrompt += acceptanceGuidance
+	}
+	// Do not offer a browser that is known to be forbidden. Even asking for
+	// fewer steps cannot make a policy-denied browser check permissible.
+	page := tool.Spec{Name: "check_page", Effect: tool.EffectExternalWrite}
+	if mode == code.ModePlan || policy.Evaluate(toolPolicy, page, nil, policy.Env{}) == policy.DecisionDeny {
+		coding.SystemPrompt += "\nBrowser checks are blocked by policy. Do not call check_page or attempt an alternative launch. When requested, mark browser verification blocked, distinguish source inspection from actual execution, and state what remains unverified."
+	} else if browser, enabled := pagecheck.FromEnvironment(env.Workdir); enabled {
 		coding.ExtraTools = append(coding.ExtraTools, files.pageTool(browser))
 		coding.SystemPrompt += pageCheckGuidance
 	} else {
@@ -759,14 +787,18 @@ func (s *session) consume(ctx context.Context, emit func(Event) error, stream fu
 					result.Usage = &usage
 				}
 				result.ToolCalls = append([]ToolCall(nil), transcript.calls...)
-				if _, enabled := s.cfg.Budget.framework(); enabled && result.Status == Completed && ev.Result.Message != nil {
+				if result.Status == Completed && ev.Result.Message != nil {
 					// A tool-free wrap-up is a normal provider reply, but a
 					// headless caller must not treat a forced stop as success.
 					entries, readErr := s.a.Entries(ctx, ev.Result.Thread)
 					if readErr != nil {
-						return result, fmt.Errorf("check run limits: %w", readErr)
+						return result, fmt.Errorf("check run completion: %w", readErr)
 					}
 					if reason := budgetStopReason(entries, ev.Result.Message.ID); reason != "" {
+						result.Status, result.Reason = Blocked, reason
+					} else if reason, err := acceptanceStopReason(entries); err != nil {
+						return result, fmt.Errorf("check acceptance: %w", err)
+					} else if reason != "" {
 						result.Status, result.Reason = Blocked, reason
 					}
 				}

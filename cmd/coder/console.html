@@ -23,6 +23,7 @@
   <script src="./console_cloud.js" defer></script>
   <script src="./console_terminal.js" defer></script>
   <script src="./console_studio.js" defer></script>
+  <script src="./console_acceptance.js" defer></script>
   <script src="./console.js" defer></script>
 </head>
 <body class="browser-unverified" data-view="tasks">
@@ -317,6 +318,7 @@
                       <button id="chatRetireButton" type="button" class="danger secondary" hidden>Retire task</button>
                     </div>
                   </details>
+                  <button type="button" id="acceptanceBar" class="acceptance-card" aria-haspopup="dialog" hidden></button>
                   <div class="chat-scroll-wrap">
                     <div class="chat-scroll" id="chatScroll">
                       <div class="conversation-heading">
@@ -324,6 +326,7 @@
                         <p class="muted small">Live durable messages; tool details are folded until needed.</p>
                       </div>
                       <div id="transcriptList" class="transcript-list"></div>
+                      <button id="acceptanceNotice" class="secondary acceptance-notice" type="button" aria-haspopup="dialog" hidden></button>
                     </div>
                     <button id="scrollToBottomButton" class="scroll-to-bottom hidden" type="button" aria-label="Scroll to the latest message" title="Scroll to the latest message"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M4.5 9 8 12.5 11.5 9"/></svg></button>
                   </div>
@@ -390,6 +393,7 @@
                     <div class="composer-footer">
                       <label class="permission-control delivery-control" for="deliveryModeSelect">
                         <span class="permission-label">Send mode</span>
+                        <svg class="work-icon control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h12M4 12h7M4 18h7M17 11v9m-4-4 4 4 4-4"/></svg>
                         <span id="deliveryModeValue" class="permission-value" aria-hidden="true"></span>
                         <select id="deliveryModeSelect" aria-label="Message delivery mode">
                           <option value="input">queue</option>
@@ -398,6 +402,7 @@
                       </label>
                       <label class="permission-control" for="approvalModeSelect">
                         <span class="permission-label">Permission</span>
+                        <svg class="work-icon control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6q0 5 8 9 8-4 8-9V6zM9 12l2 2 4-4"/></svg>
                         <span id="approvalModeValue" class="permission-value" aria-hidden="true"></span>
                         <select id="approvalModeSelect" aria-label="Permission mode for future input">
                           <option value="plan">plan</option>
@@ -439,6 +444,7 @@
                     <h3>Results</h3>
                     <p class="muted small">What coder changed and how it checked the work. Raw files are available below.</p>
                   </div>
+                  <button type="button" id="artifactAcceptanceBar" class="acceptance-card" aria-haspopup="dialog" hidden></button>
                   <div id="artifactSummary"></div>
                   <div class="row artifact-actions artifact-switcher" role="group" aria-label="Artifact viewer">
                     <button id="loadPatchButton" type="button" class="secondary artifact-switch" data-artifact="patch.diff" aria-pressed="false"><span class="artifact-switch-label">File changes</span><span class="artifact-switch-file">patch.diff</span></button>

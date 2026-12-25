@@ -1,0 +1,324 @@
+package t3
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/threads3/threads3/agent"
+	"github.com/threads3/threads3/deep"
+	"github.com/threads3/threads3/durable"
+	"github.com/threads3/threads3/log"
+	"github.com/threads3/threads3/model"
+	"github.com/threads3/threads3/schema"
+	"github.com/threads3/threads3/tool"
+)
+
+const acceptanceGuidance = `
+For multi-step deliverables, behavior changes, explicit verification or revisions, use plan_acceptance once early, alone, after reading the requirements. Derive a small set of concrete outcomes from this user's request, covering boundary cases. Only plan checks of the finished result. Keep reproduction before edits, process restrictions, and initial diagnoses separate. Never check a pre-edit failure against the final version. Each goal should describe what must be true, in the user's language. Choose test for code or data assertions (including file formats), page for browser behavior, file for literal content only. Use plan_acceptance in place of todo_write. On a page goal set width for a requested phone size, download:true for export checks. When a report mirrors a saved CSV, put export_file on the page goal now. Name the companion detail CSV. For existing work, derive the expected scope from the user's requirements and other outputs independently of the current design. Check discrepancies across artifacts first. Reset filters, download all rows and compare to that independent reference. Do not take expected rows from the page under test. Never silently add rows or columns. Clarify or flag a genuine scope ambiguity. Skip it for simple chat, a tiny single edit, planning only, or a request to stop.
+After saving the work, run one focused validation command alone. Use real assertions against the saved results, print a short distinctive result line per outcome only after checking it, and propagate failures (use &&, not ; echo). Never print a success claim in place of a test. Then do readbacks and check_page as needed. Run check_page alone. After editing a page, check the saved page in the browser before any further command. Reuse your checks and avoid brittle scripts that parse a template's implementation when you can inspect its rendered text, rows and real export. A new shell command retires earlier test and file evidence, even a git command. Finish validation commands before comparing; after all checks pass, deliver directly. Page evidence can be used again if the HTML and assets still match. Use git_status and git_diff for final inspection. Never batch a check with edits.
+When results arrive use check_acceptance alone to compare them to the planned goals. Omit evidence to use the sole current result of that method. When there are several use the number shown on the tool result. Use exact output lines for test, literal excerpts for file. For page match/count, give the exact 1-based check_page step. Use match or count on inspect. On download use literal text from sample (never a copied hash), bom or exact_file. Width checks layout. Example: {"checks":[{"id":1,"match":"8 tests passed"},{"id":2,"step":5,"count":2},{"id":2,"width":360}]}. A width by itself (step optional) checks layout; it does not check download bytes. Keep every assertion for an id when you retry it. Use exact_file on the unfiltered download step to check the entire exported CSV against its companion file (including BOM and CRLF). Coder also enforces any planned width or export_file against the referenced page results even when not repeated. For test goals you may include page assertions. For file goals a parser assertion line from test also works. Use the actual evidence, never this example. Prefer 1-3 decisive assertions per goal. Group all assertions for the same goal in one call. Use page evidence for page goals; shell output alone cannot verify page behavior. After a failed comparison, update only the affected ids. For a mismatch, use the exact recorded observation and diagnose the cause before editing.
+When a check fails, diagnose, correct the underlying work and repeat the affected check on the new version before delivery. Do not weaken tests or criteria to obtain a pass. If a real blocker remains supply id and blocked reason. Do not repeat a declined or uncertain action. Explicitly identify remaining gaps. Cross-check each figure in the final answer against observed results. Omit unverified details. State only conclusions supported by the checks actually performed.`
+
+const repairGuidance = `The preceding answer is provisional. Some planned outcomes are unverified. Use current evidence with check_acceptance now, or inspect the failure, fix the cause and rerun the affected tests. Respect the user's latest instructions. Do not repeat a declined, completed or uncertain side effect. If further work is unsafe, unavailable or the user wants to stop, report the specific gap and finish.`
+
+const deferredSource = "coder.acceptance.deferred"
+
+// A provider may reuse an earlier tool name even when that tool no longer
+// appears in its request. Stop that specific batch before approval or any
+// side effects. Preserve the original request in the audit trail.
+func planGuard(next agent.ToolHandler) agent.ToolHandler {
+	return func(c durable.Ctx, call *agent.ToolCall) (agent.ToolOutcome, error) {
+		if rt := agent.RuntimeOf(c); rt != nil && planDeferred(rt.Entries) {
+			return agent.ToolOutcome{ResultSource: deferredSource, Result: tool.TextResult("This action did not run. Call plan_acceptance alone to define the final checks before proceeding.", true)}, nil
+		}
+		return next(c, call)
+	}
+}
+
+func planDeferred(entries []log.Entry) bool {
+	found := false
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		if log.Message.Is(e) {
+			if found {
+				return false
+			}
+			found = true
+		} else if found && acceptanceLog.Is(e) {
+			d, err := acceptanceLog.Decode(e)
+			return err == nil && d.Kind == "defer"
+		}
+	}
+	return false
+}
+
+// Use the observed work, not keywords in the user's language. After the
+// first exploration batches, offer a single planning checkpoint. A direct
+// answer remains possible. Never override a requested tool or a final wrap-up.
+func (s acceptanceState) offerPlan(req *agent.ModelRequest) *agent.ModelRequest {
+	if s.asked || s.declined || (s.batches != 2 && !(s.deferred && s.batches == 3)) || (!s.complex && s.edits < 2 && s.reads < 2) || req.ToolChoice != "" && req.ToolChoice != "auto" {
+		return req
+	}
+	for _, t := range req.Tools {
+		if t.Name == planAcceptance {
+			cp := *req
+			cp.Tools = slices.Clone(req.Tools)
+			cp.Tools[0] = t
+			cp.Tools = cp.Tools[:1]
+			const reminder = "Planning checkpoint. You have inspected the workspace. For multi-step work call plan_acceptance NOW, by itself, with 2-5 short observable FINAL outcomes in the user's language. Keep reproduction, planning and restrictions out of the final-state checklist. Use test for executable assertions, page for browser outcomes and file for literal text. The host assigns ids. If asked to check a report alongside a detail CSV, use that filename as export_file on a page goal unless the user wants a different export. Verify the full download after reset. Include requested width. If a requested check is blocked, still plan that outcome, then mark it blocked without attempting it. Base expectations on the request and independent inputs. Keep using relative paths in the task directory. The full tool set returns on the next step. If the user's request is already satisfied or calls for stopping, answer directly."
+			cp.Messages = append(slices.Clone(req.Messages), schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockText, Text: reminder}}})
+			return &cp
+		}
+	}
+	return req
+}
+
+// Reserve a chance to compare the existing evidence before a tool-free
+// wrap-up. This is a request hint, not another limit or a success signal.
+func (s acceptanceState) readyForChecks() bool {
+	if s.compared || s.declined || len(s.rows) == 0 || s.batches < 3 {
+		return false
+	}
+	available := map[string]bool{}
+	for _, ev := range s.evidence {
+		if ev.problem == "" || ev.method == "page" && ev.problem == "changed" && len(ev.digests) > 0 {
+			available[ev.method] = true
+		}
+	}
+	for _, row := range s.rows {
+		if !available[row.Method] && !(row.Method == "file" && available["test"]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s acceptanceState) pendingPage() bool {
+	return slices.ContainsFunc(s.rows, func(r checkRow) bool {
+		return r.Method == "page" && r.Status != "passed" && r.Status != "blocked"
+	})
+}
+
+func (s acceptanceState) lastPage() int {
+	for i := len(s.evidence) - 1; i >= 0; i-- {
+		if s.evidence[i].method == "page" {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s acceptanceState) previousPageOnly() bool {
+	i := s.lastPage()
+	return s.pendingPage() && i >= 0 && i < s.retired
+}
+
+func hasAcceptanceTool(req *agent.ModelRequest, name string) bool {
+	return slices.ContainsFunc(req.Tools, func(t model.ToolDef) bool { return t.Name == name })
+}
+
+// The hint is attached only to this request. A check of a previous page
+// never implies a browser ran against later edits. Prefer a new observation
+// when the previous export failed, even if the agent is still exploring.
+func (s acceptanceState) verificationHint(req *agent.ModelRequest) string {
+	if s.retrying || s.declined || req.ToolChoice != "" && req.ToolChoice != "auto" || len(req.Tools) == 0 {
+		return ""
+	}
+	if s.pendingPage() && hasAcceptanceTool(req, "check_page") {
+		i := s.lastPage()
+		if i < 0 && len(s.evidence) >= 3 && !s.compared {
+			return "Your planned browser checks have no observations yet. If the page exists, use check_page now instead of more source dumps. Inspect, interact, reset and capture the full download when planned. Avoid repeating effects or a denied action."
+		}
+		if i >= 0 && i < s.retired {
+			for _, comparison := range s.evidence[i].comparisons {
+				if comparison.Status == "no_match" {
+					return "The last observed download did not match the planned file. If you have corrected the page, immediately use check_page on the saved version with reset and full download. After that compare the current observations. Skip extra scripts or Git inspections. Never claim the earlier download was made after an edit."
+				}
+			}
+		}
+	}
+	if s.readyForChecks() && hasAcceptanceTool(req, checkAcceptance) {
+		note := "Compare your current evidence with check_acceptance now. Keep successful checks. Leave unsupported checks pending and verify those next. Avoid duplicate actions or Git in bash."
+		if s.pendingPage() {
+			note += " If you changed the page, test it again first. Use the step and literal observed text, never a copied hash. For a CSV-backed report compare the full download with the saved table using exact_file."
+		}
+		return note + s.summary()
+	}
+	return ""
+}
+
+// In a long run each new request carries the accumulated context again.
+// Leave room for the fix, a fresh observation and the actual comparison.
+// This hint grants no actions, changes no limits and never records a pass.
+func (s acceptanceState) finishHint(req *agent.ModelRequest, limits Budget, usage deep.BudgetUsage) string {
+	if s.retrying || s.declined || !s.unfinished() || req.ToolChoice != "" && req.ToolChoice != "auto" || !hasAcceptanceTool(req, checkAcceptance) {
+		return ""
+	}
+	if !(limits.MaxInputTokens > 0 && usage.InputTokens >= int64(limits.MaxInputTokens)/2 ||
+		limits.MaxOutputTokens > 0 && usage.OutputTokens >= int64(limits.MaxOutputTokens)/2 ||
+		limits.MaxTurns > 0 && limits.MaxTurns-usage.Turns <= 5) {
+		return ""
+	}
+	note := "Reserve the remaining calls for the requested outputs and verification. Reuse your existing validation script. Avoid exploratory shell commands. "
+	if s.pendingPage() && hasAcceptanceTool(req, "check_page") {
+		i := s.lastPage()
+		switch {
+		case i < 0:
+			note += "Use check_page alone as soon as the page is saved. "
+		case i < s.retired || s.evidence[i].problem == "concurrent":
+			note += "Earlier browser checks preceded or shared a batch with workspace commands. If the page was changed, run check_page ALONE on the final version next. Include every requested width, reset and capture the full export when requested. Only reference an earlier page if the inputs are unchanged and the check ran alone. "
+		}
+	}
+	return note + "Use check_acceptance for supported goals now. Keep any remaining gaps explicit." + s.summary()
+}
+
+func acceptanceLoop(limits Budget, enabled bool) agent.Middleware {
+	return agent.MiddlewareFuncs("coder_acceptance", agent.MiddlewareOptions{
+		WrapTool: observeChanges,
+		WrapModel: func(next agent.ModelHandler) agent.ModelHandler {
+			return func(ctx context.Context, req *agent.ModelRequest) (*agent.ModelResponse, error) {
+				rt := agent.RuntimeOf(ctx)
+				if !enabled || rt == nil {
+					return next(ctx, req)
+				}
+				s, err := projectAcceptance(rt.Entries)
+				if err != nil {
+					return nil, err
+				}
+				if len(s.rows) == 0 {
+					if u, ok := deep.BudgetUsageOf(ctx); ok {
+						if _, near := closestLimit(limits, u, time.Now()); near || limits.MaxTurns > 0 && limits.MaxTurns-u.Turns < 4 {
+							return next(ctx, req)
+						}
+					}
+					planned := s.offerPlan(req)
+					resp, err := next(ctx, planned)
+					if err == nil && resp != nil && planned != req && !resp.End && !resp.Retry {
+						calls := resp.ToolCalls()
+						if len(calls) > 0 && (len(calls) != 1 || calls[0].Name != planAcceptance) {
+							resp.Entries = append(resp.Entries, acceptanceLog.MustNew(acceptanceEvent{Kind: "defer"}))
+						}
+					}
+					return resp, err
+				}
+				cp := *req
+				cp.Messages = s.labelEvidence(req.Messages)
+				note := s.verificationHint(req)
+				if u, ok := deep.BudgetUsageOf(ctx); ok {
+					if finish := s.finishHint(req, limits, u); finish != "" && (note == "" || s.readyForChecks()) {
+						note = finish
+					}
+				}
+				if note != "" {
+					cp.Messages = append(slices.Clone(cp.Messages), schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockText, Text: note}}})
+				}
+				if s.compared && !s.unfinished() && !s.declined && req.ToolChoice != "none" {
+					cp.System += "\nPlanned comparisons finished. Unless the user requested further work, deliver now. Another shell command invalidates earlier checks. Describe any blockers explicitly."
+				}
+				if req.ToolChoice == "none" && s.unfinished() {
+					cp.System += "\nAcceptance is incomplete. Disclose outstanding checks in the final answer. Do not claim full verification."
+					if s.previousPageOnly() {
+						cp.System += "\nThe browser ran before later workspace commands. Label its results as observations of an earlier version only. State that you did not confirm the final page or its downloads. Never describe an expected result as a measurement."
+					}
+				}
+				if s.retrying || req.ToolChoice == "none" {
+					cp.System += s.summary()
+				}
+				if s.retrying {
+					// Request-only guidance. Persisting a user message would reset the
+					// run budget and make an interrupted repair lose its original criteria.
+					cp.Messages = append(slices.Clone(cp.Messages), schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockText, Text: repairGuidance}}})
+				}
+				resp, err := next(ctx, &cp)
+				if err != nil || ctx.Err() != nil || !s.shouldRetry(req, resp) {
+					return resp, err
+				}
+				if u, ok := deep.BudgetUsageOf(ctx); ok {
+					if _, near := closestLimit(limits, u, time.Now()); near {
+						return resp, nil
+					}
+				}
+				// Keep the actual model response and its usage. The durable retry
+				// entry identifies it as a draft to the console and bounds recovery.
+				resp.Retry, resp.End = true, false
+				resp.Entries = append(resp.Entries, acceptanceLog.MustNew(acceptanceEvent{Kind: "retry"}))
+				return resp, nil
+			}
+		},
+	})
+}
+
+func (s acceptanceState) shouldRetry(req *agent.ModelRequest, resp *agent.ModelResponse) bool {
+	if resp == nil || !resp.End || resp.Retry || resp.Message.StopReason != schema.StopEndTurn || len(resp.ToolCalls()) != 0 || req.ToolChoice == "none" || s.retrying || s.declined || s.retries >= 2 || !s.unfinished() {
+		return false
+	}
+	for _, t := range req.Tools {
+		if t.Name == checkAcceptance {
+			return true
+		}
+	}
+	return false
+}
+
+// Tag the final model-visible result, not the immutable audit output. This
+// keeps the evidence ID next to the observation even on providers that do
+// not show call IDs. Nothing in the tool's text can create a receipt.
+func (s acceptanceState) labelEvidence(messages []schema.Message) []schema.Message {
+	i := len(messages) - 1
+	if i < 0 || len(s.evidence) <= s.retired || messages[i].Role != schema.RoleUser {
+		return messages
+	}
+	m := messages[i]
+	n := len(s.evidence)
+	changed := false
+	for j := len(m.Content) - 1; j >= 0 && n > s.retired; j-- {
+		b := m.Content[j]
+		if b.Type != schema.BlockToolResult || b.ToolCallID != s.evidence[n-1].call || b.Source != "" || !slices.Contains([]string{"bash", "execute", "read_file", "check_page"}, b.ToolName) {
+			continue
+		}
+		if !changed {
+			m.Content = slices.Clone(m.Content)
+			changed = true
+		}
+		ev := s.evidence[n-1]
+		note := fmt.Sprintf("\n[Coder evidence E%d, method %s. For check_acceptance use evidence:%d.", n, ev.method, n)
+		if ev.problem != "" {
+			note += " Cannot pass: " + ev.problem + "."
+		} else {
+			for _, ref := range ev.comparisons {
+				switch ref.Status {
+				case "matched":
+					note += fmt.Sprintf(" For goal %d the full download at step %d matched the planned CSV byte for byte (%d bytes). No need to compute hashes again. Submit check_acceptance.", ref.ID, ref.Step, ref.Bytes)
+				case "no_match":
+					note += fmt.Sprintf(" No download here matched the full CSV planned for goal %d. If filtered, reset and download all. Otherwise verify and fix the scope, order, columns or encoding then check again.", ref.ID)
+				case "unavailable":
+					note += fmt.Sprintf(" The CSV for goal %d could not be read for comparison.", ref.ID)
+				}
+			}
+		}
+		note += "]"
+		m.Content[j].Content = append(slices.Clone(b.Content), schema.Block{Type: schema.BlockText, Taint: schema.TaintUntrusted, Text: note})
+		n--
+	}
+	if !changed {
+		return messages
+	}
+	out := slices.Clone(messages)
+	out[i] = m
+	return out
+}
+
+func acceptanceStopReason(entries []log.Entry) (string, error) {
+	s, err := projectAcceptance(entries)
+	if err != nil {
+		return "", err
+	}
+	for _, row := range s.rows {
+		if row.Status != "passed" {
+			return "acceptance_incomplete", nil
+		}
+	}
+	return "", nil
+}

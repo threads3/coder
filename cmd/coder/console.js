@@ -2196,14 +2196,18 @@ function copyButton(getText, label, visibleLabel) {
   const button = el('button', 'copy-button', restingLabel);
   button.type = 'button';
   button.setAttribute('aria-label', label || restingLabel);
+  const isReply = visibleLabel === t('Copy reply');
+  if (isReply) button.prepend(workIcon('copy'));
   button.addEventListener('click', async (event) => {
     event.preventDefault();
     event.stopPropagation();
     const ok = await copyText(getText());
     button.textContent = ok ? t('Copied') : t('Copy failed');
+    if (isReply) button.prepend(workIcon(ok ? 'passed' : 'failed'));
     button.classList.toggle('copied', ok);
     setTimeout(() => {
       button.textContent = restingLabel;
+      if (isReply) button.prepend(workIcon('copy'));
       button.classList.remove('copied');
     }, 1400);
   });
@@ -2483,6 +2487,7 @@ function appendToolStepOutput(body, block, label) {
 function toolOutcomeState(result) {
   if (!result) return { status: 'pending' };
   const source = typeof result.source === 'string' ? result.source : '';
+  if (source === 'coder.acceptance.deferred') return { status: 'deferred', synthetic: true };
   if (source === 'deep.approval.respond' || source.indexOf('deep.approval.') === 0) {
     return { status: 'skipped', synthetic: true };
   }
@@ -2518,6 +2523,7 @@ function toolStepStatus(block, { status, exitMatch }) {
     done: t('succeeded'),
     error: t('failed'),
     warning: exitMatch ? t('exit {code}', { code: exitMatch[1] }) : t('succeeded'),
+    deferred: t('Waiting for acceptance criteria'),
     skipped: t('skipped · operator note'),
     rejected: t('rejected · not run'),
     denied: t('denied by policy · not run'),
@@ -2616,12 +2622,13 @@ function appendToolUseBlock(card, block) {
   const details = el('details', 'transcript-tool transcript-step transcript-collapsible ' + status + (awaiting ? ' awaiting' : '') + (isError ? ' error' : ''));
   const summary = el('summary', 'transcript-tool-title');
   const indicator = el('span', 'transcript-step-status ' + (awaiting ? 'awaiting' : status));
+  indicator.append(workIcon(({ done:'passed', pending:'pending', awaiting:'pending', error:'failed', warning:'warning' })[awaiting ? 'awaiting' : status] || 'blocked'));
   indicator.setAttribute('role', 'img');
   indicator.setAttribute('aria-label', statusLabel);
   indicator.title = statusLabel;
   summary.appendChild(indicator);
   summary.appendChild(el('span', 'transcript-tool-kind kind-' + toolCategoryKey(name), toolCategory(name)));
-  const toolLabel = name === 'check_page' ? t('Browser check') : name === 'create_table_report' ? t('Create report') : name;
+  const toolLabel = name === 'plan_acceptance' ? t('Define checks') : name === 'check_acceptance' ? t('Compare evidence') : name === 'check_page' ? t('Browser check') : name === 'create_table_report' ? t('Create report') : name;
   const toolTitle = el('span', 'transcript-tool-name', toolLabel || t('(unnamed)'));
   toolTitle.title = name;
   summary.appendChild(toolTitle);
@@ -2664,7 +2671,7 @@ function appendToolUseBlock(card, block) {
   }
   if (staleWrite) body.appendChild(el('div', 'write-warning', t('The file changed after approval. This write was skipped. Review the latest file before trying again.')));
   if (result) {
-    const outputLabel = status === 'skipped' ? t('operator-supplied note (the tool did not run)')
+    const outputLabel = status === 'deferred' ? t('Planning first · this action did not run') : status === 'skipped' ? t('operator-supplied note (the tool did not run)')
       : status === 'rejected' ? t('rejection record (the tool did not run)')
       : status === 'denied' ? t('policy denial record (the tool did not run)')
       : isError ? t('error') : t('output');
@@ -3352,6 +3359,7 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
     } else {
       const branch = el('button', 'secondary small-button', t('Branch'));
       branch.type = 'button';
+      branch.prepend(workIcon('branch'));
       branch.dataset.branchReply = entry.id;
       branch.title = t('Create a new independent task from this completed reply. The original task is unchanged.');
       branch.disabled = !!state.creatingBranchEntry;
@@ -3595,7 +3603,7 @@ function summarizeActivityGroup(items, transcriptToolNames) {
           name: block.tool_name || '',
           preview: toolInputPreview(executedToolInput(block, result)),
           error: outcome.status === 'error',
-          notRun: outcome.status === 'skipped' || outcome.status === 'rejected' || outcome.status === 'denied',
+          notRun: outcome.status === 'deferred' || outcome.status === 'skipped' || outcome.status === 'rejected' || outcome.status === 'denied',
           hasUse: true,
           hasResult: !!result,
         };
@@ -3721,6 +3729,7 @@ function renderTranscript(record) {
   // clamp scrollTop and make a user halfway through the transcript look
   // indistinguishable from someone already following the bottom.
   const wasNearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+  renderChatDeliveryNudge(state.selectedDetail);
   box.textContent = '';
   if (!record || !record.loaded) {
     studio.transcript([], null, record);
@@ -3776,7 +3785,27 @@ function renderTranscript(record) {
   for (const key of collectConsumedSteeringKeys(record.items || [])) record.steeringConsumedKeys.add(key);
   for (const key of record.steeringConsumedKeys) inputKeys.add(key);
   const branchableReplies = branchableReplyEntries(active.branch);
+  const provisional = new Set();
+  let retry = false;
+  for (const entry of active.branch) {
+    if (entry.type === 'coder.acceptance' && entry.data?.kind === 'retry') retry = true;
+    if (transcriptMessage(entry)) {
+      if (retry && transcriptMessage(entry).role === 'assistant') provisional.add(entry);
+      retry = false;
+    }
+  }
   for (const unit of transcriptRenderUnits(active.branch)) {
+    if (provisional.has(unit.entry)) {
+      const draft = el('details', 'acceptance-draft');
+      const header = el('summary', '', t('Earlier draft · checking the remaining requirements'));
+      header.prepend(workIcon('stale'));
+      draft.append(header);
+      if (appendTranscriptEntryCard(draft, unit.entry, transcriptToolNames, operatorPromptByEntry)) {
+        box.append(draft);
+        rendered++;
+      }
+      continue;
+    }
     if (unit.type === 'activity') {
       if (appendTranscriptActivityGroup(box, unit.items, transcriptToolNames, operatorPromptByEntry)) rendered++;
       continue;
@@ -4234,6 +4263,7 @@ function renderChatDeliveryNudge(detail) {
   const nudge = $('chatDeliveryNudge');
   nudge.classList.remove('interim');
   const button = $('openDeliveryButton');
+  const checks = acceptanceUI.sync(detail);
   if (!detail) {
     nudge.classList.add('hidden');
     return;
@@ -4274,8 +4304,11 @@ function renderChatDeliveryNudge(detail) {
   if (canDeliver && (published || (patchAvailable && (!artifacts.patch.empty || artifacts.patch.excluded_files > 0)))) {
     nudge.classList.remove('hidden');
     button.dataset.targetTab = 'delivery';
-    $('chatDeliveryTitle').textContent = published ? t('Pull request published') : t('Patch ready for review');
-    $('chatDeliveryCopy').textContent = published ? t('Inspect head, checks, reviews, or publish a reviewed update.') : t('Review the exact patch and evidence before publishing to GitHub.');
+    const incomplete = checks && checks.status !== 'passed';
+    nudge.classList.toggle('interim', !!incomplete);
+    $('chatDeliveryTitle').textContent = published ? t('Pull request published') : incomplete ? t('Files saved · checks incomplete') : t('Patch ready for review');
+    $('chatDeliveryCopy').textContent = incomplete ? t('Review the remaining checks before using these files.') :
+      published ? t('Inspect head, checks, reviews, or publish a reviewed update.') : t('Review the exact patch and evidence before publishing to GitHub.');
     button.textContent = published ? t('Open publishing') : t('Review and publish');
     return;
   }
@@ -4314,6 +4347,11 @@ function renderChatDeliveryNudge(detail) {
         ? t('{artifacts} reflect the workspace so far. The task is paused for your decision; final output may differ.', { artifacts: parts.join(t(' and ')) })
         : t('{artifacts} reflect the workspace so far and may still change before completion.', { artifacts: parts.join(t(' and ')) });
       button.textContent = t('Preview interim results');
+    } else if (completed && checks && checks.status !== 'passed') {
+      nudge.classList.add('interim');
+      $('chatDeliveryTitle').textContent = t('Files saved · checks incomplete');
+      $('chatDeliveryCopy').textContent = t('Review the remaining checks before using these files.');
+      button.textContent = t('Open results');
     } else if (!completed) {
       nudge.classList.add('interim');
       $('chatDeliveryTitle').textContent = t('Review available files');
@@ -5822,6 +5860,7 @@ function renderChatRunStatus(runsState) {
   if (dialog && (dialog.threadID !== detail.thread_id || (!runsState.error &&
       !runsState.items?.some((run) => run.id === dialog.runID && cancelableRun(run))))) dialog.close();
   renderRecovery(detail, thread, runsState);
+  renderChatDeliveryNudge(detail);
   const activeItems = (runsState.items || []).filter(cancelableRun);
   // The runs API does not promise workflow chronology. When several durable
   // rows are cancellable, prefer the one actually executing over queued retry
@@ -7644,6 +7683,8 @@ function updateRevisionControls() {
     ? t('Steering is unavailable for remote workspaces in v0; messages are queued for the next turn instead.')
     : t('Send next turn queues the message until the current reply finishes; Steer into the current reply tries to reach the agent mid-turn and becomes the next input if the turn already ended.');
   $('deliveryModeValue').textContent = delivery.value === 'steer' ? t('Steer into the current reply') : t('Send next turn');
+  $('deliveryModeValue').dataset.compact = delivery.value === 'steer' ? t('Steer') : t('Queue');
+  deliveryControl.classList.toggle('is-steering', delivery.value === 'steer');
   const permissionControl = document.querySelector('.permission-control:not(.delivery-control)');
   const permission = $('approvalModeSelect');
   const permissionSupported = !!(detail.task_id && detail.approval_mode && detail.session_backend === 'shared-sql' && !detail.remote);
@@ -7659,12 +7700,15 @@ function updateRevisionControls() {
   if (displayedPermission && displayedPermission !== permission.value) permission.value = displayedPermission;
   const permissionDisplay = permission.value || detail.approval_mode || '';
   $('approvalModeValue').textContent = permissionDisplay ? approvalModeLabel(permissionDisplay) : '';
+  $('approvalModeValue').dataset.compact = ({plan:t('Read only'), auto:t('By policy'), ask:t('Always ask'), yolo:t('No confirmation')})[permissionDisplay] || '';
+  permissionControl.classList.toggle('no-confirmation', permissionDisplay === 'yolo');
   const editing = state.editingOperatorMessage;
   const editingRow = editing ? editingOperatorMessageRow() : null;
   const editingBaseCurrent = !!(editing && editingRow && String(editingRow.operator_prompt || '') === editing.baseOperatorPrompt);
   const editingStillSafe = !!(editing && editingRow && recallableOperatorMessage(editingRow) && editingBaseCurrent);
   const hasText = !!$('revisionPrompt').value.trim();
   submit.textContent = editing ? t('Update') : receipt?.sending ? t('Sending…') : t('Send');
+  submit.append(workIcon(editing ? 'passed' : receipt?.sending ? 'pending' : 'send'));
   form.classList.toggle('editing-queued-message', !!editing);
   const unresolved = revisionReceipts.sync(detail, editing);
   const briefChanged = taskBrief.sync(detail, receipt);

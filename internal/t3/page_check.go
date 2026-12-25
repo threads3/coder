@@ -48,6 +48,9 @@ func (f workspaceFiles) pageTool(runner pagecheck.Runner) tool.Tool {
 		if err != nil {
 			return tool.TextResult(err.Error(), true), nil
 		}
+		if err := f.forCall(call).rememberPage(ctx, call.CallID, files, out); err != nil {
+			return tool.Result{}, err
+		}
 		return tool.TextResult(out, false), nil
 	})
 }
