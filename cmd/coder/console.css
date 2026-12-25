@@ -1205,7 +1205,7 @@ td button { margin: 0 3px 3px 0; }
   display: none;
 }
 .docked-decisions {
-  width: min(820px, 100%);
+  width: min(812px, 100%);
   margin-inline: auto;
   max-height: min(52%, 470px);
   overflow: auto;
@@ -1251,34 +1251,21 @@ body:has(dialog[open]) { overflow: hidden; }
   gap: 12px;
   margin-bottom: 8px;
 }
-.decision-heading h3 {
-  display: flex;
+.decision-heading h3 { margin: 0; color: var(--text-strong); font-size: 13px; }
+.single-approval .decision-heading, #decisionDialog #expandDecision { display: none; }
+#expandDecision {
+  display: inline-flex;
+  gap: 5px;
   align-items: center;
-  gap: 7px;
-  margin: 0;
-  color: var(--text-strong);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: .01em;
+  margin-left: auto;
+  flex: none;
+  padding-inline: 8px;
+  height: 30px;
+  border-radius: 8px;
+  font: 500 12px var(--font);
 }
-/* The pulse marks a live wait, not a static notice: it stops drawing the eye
-     once the decision is answered because the whole dock disappears then. */
-.decision-heading h3::before {
-  content: "";
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--warning);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 20%, transparent);
-  animation: decision-pulse 2.2s ease-in-out infinite;
-}
-@keyframes decision-pulse {
-  0%, 100% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 20%, transparent); }
-  50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--warning) 10%, transparent); }
-}
-.decision-heading p { flex: 1; font-size: 12px; }
-.decision-heading { flex-wrap: wrap; }
-#expandDecision { height: 30px; font-size: 12px; }
+.approval-head #expandDecision { margin-right: -6px; }
+
 .chat-delivery-nudge {
   flex: 0 0 auto;
   display: flex;
@@ -2790,37 +2777,154 @@ button.copy-button.copied { color: var(--success); border-color: color-mix(in sr
 .restore-entry.failed { border-color: color-mix(in srgb, var(--danger) 42%, var(--border)); }
 .approval-inputs { display: grid; gap: 7px; }
 .approval-actions { display: flex; gap: 6px; flex-wrap: wrap; }
-/* Decision card: question first, exact preview second, choices third. */
+/* Pending tool decisions share the transcript's width and command vocabulary.
+   Give only the two one-time choices button weight in the default view. */
 #pendingList > .pending > .approval-node {
-  gap: 10px;
-  padding: 14px 16px;
-  border: 1px solid color-mix(in srgb, var(--warning) 30%, var(--border));
-  border-radius: 14px;
+  gap: 12px;
+  margin: 0;
+  padding: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
   background: var(--panel-strong);
-  box-shadow: var(--shadow-2);
+  box-shadow: var(--shadow-1), 0 3px 14px #151d4c08;
 }
+#pendingList .pending + .pending { margin-top: 12px; }
 .approval-node .approval-node { padding: 10px; border-radius: 10px; }
-.approval-head { display: flex; align-items: flex-start; gap: 10px; }
+.approval-head { display: flex; align-items: flex-start; gap: 11px; }
 .approval-icon {
-  flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+  flex: none;
   display: grid;
   place-items: center;
+  width: 34px;
+  height: 34px;
+  margin-top: 2px;
+  border-radius: 11px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.approval-icon .work-icon { width: 20px; height: 20px; }
+.approval-head-copy { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.approval-node .approval-title { font-size: 15px; font-weight: 630; line-height: 1.45; }
+.approval-subtitle { color: var(--muted); font: 12px/1.5 var(--mono); }
+.approval-node .approval-scope-line { font-size: 12.5px; line-height: 1.55; }
+.approval-dangerous .approval-icon {
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  color: var(--warning);
+}
+.approval-risk { color: var(--warning); font-size: 12.5px; }
+.approval-node[data-mode] [hidden] { display: none !important; }
+.approval-node:is([data-mode="respond"], [data-mode="details"]) .approval-scope-line { display: none; }
+.approval-node:is([data-mode="respond"], [data-mode="details"]) .approval-head { align-items: center; }
+.approval-compare { min-width: 0; }
+.approval-compare summary { width: fit-content; cursor: pointer; font-size: 12px; color: var(--muted); }
+.approval-compare[open] summary { margin-bottom: 7px; }
+#decisionDock .approval-preview .transcript-command.show-all { max-height: none; }
+#decisionDialog .approval-full { display: none; }
+.approval-preview .approval-full {
+  font: 530 12px/1.5 var(--font);
+  border-radius: 7px;
+  height: 28px;
+  padding-inline: 6px;
+  color: var(--accent);
+}
+.approval-preview.transcript-step-record {
+  margin: 0;
+  border: 0;
+  border-radius: 11px;
+  --io-inset: 13px;
+}
+.approval-preview.transcript-step-record > .transcript-step-input {
+  gap: 3px;
+  padding-block: 6px 11px;
+}
+.approval-preview .transcript-command {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+  min-width: 0;
+}
+.approval-node[data-mode] > .approval-footer {
+  padding: 0;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+  position: static;
+  box-shadow: none;
+  background: transparent;
+}
+.approval-tools, .approval-choices {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.approval-tools { margin-inline: -7px auto; gap: 2px; }
+.approval-choices { justify-content: flex-end; margin-left: auto; }
+.approval-node[data-mode] .approval-footer button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  font: 570 13px/1.45 var(--font);
+  padding: 5px 16px;
+  overflow-wrap: anywhere;
+}
+.approval-node[data-mode] .approval-tools button {
+  padding-inline: 8px;
+  min-height: 32px;
+  font: 500 12.5px/1.5 var(--font);
   border-radius: 8px;
-  background: color-mix(in srgb, var(--warning) 14%, transparent);
 }
-.approval-icon::before {
-  content: "";
-  width: 15px;
-  height: 15px;
-  background: var(--warning);
-  -webkit-mask: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M8 1.6c.5 0 .95.27 1.2.7l5.6 9.7c.53.9-.13 2-1.2 2H2.4c-1.07 0-1.73-1.1-1.2-2l5.6-9.7c.25-.43.7-.7 1.2-.7zm0 4.6c-.5 0-.9.4-.9.9v2.7c0 .5.4.9.9.9s.9-.4.9-.9V7.1c0-.5-.4-.9-.9-.9zm0 5.5a1.05 1.05 0 1 0 0 2.1 1.05 1.05 0 0 0 0-2.1z"/></svg>') center/contain no-repeat;
-  mask: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M8 1.6c.5 0 .95.27 1.2.7l5.6 9.7c.53.9-.13 2-1.2 2H2.4c-1.07 0-1.73-1.1-1.2-2l5.6-9.7c.25-.43.7-.7 1.2-.7zm0 4.6c-.5 0-.9.4-.9.9v2.7c0 .5.4.9.9.9s.9-.4.9-.9V7.1c0-.5-.4-.9-.9-.9zm0 5.5a1.05 1.05 0 1 0 0 2.1 1.05 1.05 0 0 0 0-2.1z"/></svg>') center/contain no-repeat;
+.approval-footer .work-icon, #expandDecision .work-icon { width: 15px; height: 15px; }
+.approval-choices .work-icon { stroke-width: 2.2; }
+.approval-node .approval-choices button.approval-approve {
+  border-color: transparent;
+  font-weight: 600;
 }
-.approval-head-copy { display: grid; gap: 3px; min-width: 0; }
-.approval-node .approval-title { font-size: 13.5px; font-weight: 650; }
-.approval-subtitle { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.approval-node .approval-choices .approval-approve:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, var(--text-strong));
+}
+.approval-node .approval-reject:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 7%, var(--panel));
+  color: color-mix(in srgb, var(--danger) 78%, var(--text-strong));
+}
+.approval-node[data-mode] .approval-inputs {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.approval-edit textarea { font: 13px/1.6 var(--mono); }
+.approval-node[data-mode] textarea { min-height: 78px; max-height: 28vh; padding: 10px 12px; }
+.approval-node[data-mode] label { font-size: 12.5px; color: var(--muted); font-weight: 480; }
+.approval-node[data-mode] textarea { font-weight: 400; line-height: 1.6; }
+.approval-node[data-mode] .edit-validation-hint:empty { display: none; }
+.approval-node[data-mode] .approval-raw, .approval-repeat {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  background: var(--bg-soft);
+  border: none;
+  border-radius: 11px;
+  font-size: 13px;
+  padding: 12px;
+}
+.approval-node[data-mode] .approval-raw pre {
+  max-height: 40dvh;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  font: 12px/1.6 var(--mono);
+}
+#decisionDock .approval-node[data-mode] .approval-raw pre { max-height: clamp(80px, 16vh, 200px); }
+#decisionDialog .approval-node[data-mode] textarea { max-height: 50dvh; }
 
 /* The reviewer's first question — what object, which action — answered in one
    prominent line above the raw arguments (C14). */
@@ -2843,7 +2947,7 @@ button.copy-button.copied { color: var(--success); border-color: color-mix(in sr
   padding-block: 9px;
   background: var(--panel-strong);
 }
-.pending > .approval-node:not(:has(.approval-more[open])) > .approval-actions {
+.pending > .approval-node:not([data-mode]):not(:has(.approval-more[open])) > .approval-actions {
   position: sticky;
   bottom: 0;
   z-index: 2;
@@ -2851,12 +2955,10 @@ button.copy-button.copied { color: var(--success); border-color: color-mix(in sr
 }
 .approval-node .approval-actions button { height: auto; min-height: 34px; border-radius: 10px; white-space: normal; }
 .approval-node .approval-actions .approval-approve { background: var(--accent); color: var(--bg); }
-.approval-node .approval-actions .approval-grant { order: 1; font-size: 12px; font-weight: 500; }
 .approval-node .approval-more summary, .approval-node .approval-raw summary { font-size: 12px; }
-.approval-node .approval-scope-line { font-size: 12px; }
 #pendingList .approval-preview pre { font-size: 12px; }
 
-.approval-node > .approval-actions button {
+.approval-node:not([data-mode]) > .approval-actions button {
   height: auto;
   padding-inline: 20px;
   font-size: 12.5px;
@@ -3324,15 +3426,39 @@ body.browser-unverified .header-actions {
     color: var(--text-strong);
     bottom: calc(var(--mobile-composer-height, 132px) + max(20px, env(safe-area-inset-bottom) + 10px));
     inset-inline: 10px;
-    border-color: color-mix(in srgb, var(--warning) 58%, var(--border));
+    border-color: var(--border-strong);
     box-shadow: var(--shadow-2);
     z-index: 25;
   }
-  #reviewPending > span { color: var(--warning); }
+  #reviewPending > span {
+    color: var(--text-strong);
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
+  }
+  #reviewPending .work-icon { color: var(--accent); }
+  #reviewPending strong { color: var(--accent); flex: none; margin-left: auto; }
   #reviewPending strong::after { content: " ›"; }
   #decisionDialog { padding-inline: 10px; }
-  #decisionDialog .approval-node .approval-actions button { min-height: 42px; }
+  #decisionDialog .approval-node .approval-actions button { min-height: 44px; }
   #decisionDialog .approval-more summary, #decisionDialog .approval-raw summary { padding-block: 9px; }
+  #decisionDialog .review-header { padding-block: 10px; }
+  #closeDecision { min-height: 40px; flex: none; }
+  #pendingList > .pending > .approval-node[data-mode] { padding: 12px; gap: 10px; border-radius: 15px; }
+  .approval-head { gap: 8px; }
+  .approval-icon { width: 28px; height: 28px; border-radius: 9px; }
+  .approval-icon .work-icon { width: 17px; height: 17px; }
+  .approval-node .approval-title { font-size: 14px; }
+  .approval-node .approval-preview button.copy-button { height: 40px; }
+  .approval-preview.transcript-step-record { --io-inset: 10px; }
+  .approval-tools { width: 100%; margin: 0; justify-content: space-between; gap: 0; }
+  .approval-node[data-mode] .approval-tools button { padding-inline: 4px; font-size: 12px; gap: 4px; }
+  .approval-tools:has([data-approval-panel="repeat"]) { display: grid; grid-template-columns: 1fr 1fr; }
+  .approval-choices { width: 100%; }
+  .approval-choices button { flex: 1 1 auto; }
+  .approval-node[data-mode] textarea, .approval-node[data-mode] input { font-size: 16px; }
+  .approval-node .respond-presets button { height: auto; min-height: 40px; white-space: normal; }
+
   .chat-scroll-wrap { flex: auto; }
   .transcript-message.user { max-width: 96%; }
   .chat-composer textarea { font-size: 16px; }

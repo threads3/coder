@@ -800,6 +800,123 @@ async function verifyWriteReview(cdp, home) {
   log('reviewed writes detect stale proposals, preserve other lines and block unsafe paths');
 }
 
+// Keep real click handlers and their serialized decisions, but intercept
+// admission so none of these synthetic requests reach the service.
+async function testApprovalModes(cdp) {
+  const result = await cdp.evaluate(`(async () => {
+    const saved = { queueResumeAnswers, copyText, confirm: window.confirm };
+    const thread = state.selectedDetail.thread_id;
+    const command = "TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M %Z (%A)'";
+    const long = command + "\\nprintf '" + 'x'.repeat(3100) + "<img src=x>'";
+    const simple = 'printf review-fixture';
+    const args = { command: simple, timeout_seconds: 7 };
+    const grant = approvalGrantKey('bash', args, thread);
+    const observed = { sent: [], modes: [] };
+    const node = () => document.querySelector('#pendingList .approval-node');
+    const show = (key, command = simple) => renderPending([{ key, prompt: {
+      tool: 'bash', args: { ...args, command }, allowed: ['approve', 'reject', 'edit', 'respond'],
+    } }]);
+    const open = mode => {
+      const button = [...node().querySelectorAll('button[data-approval-panel]')].find(b => b.dataset.approvalPanel === mode && b.offsetHeight);
+      if (!button || button.disabled) throw new Error('Unavailable approval panel: ' + mode);
+      button.click();
+    };
+    const submit = type => {
+      const visible = [...node().querySelectorAll('button[data-decision]')].filter(b => b.offsetHeight);
+      observed.modes.push([node().dataset.mode, ...visible.map(b => b.dataset.decision).sort()]);
+      const button = visible.find(b => b.dataset.decision === type);
+      if (!button || button.disabled) throw new Error('Unavailable approval decision: ' + type);
+      button.click();
+    };
+    try {
+      let copied;
+      copyText = async text => { copied = text; return true; };
+      window.confirm = () => true;
+      queueResumeAnswers = async (id, _, label, text) => {
+        const body = JSON.parse(text);
+        if (id === thread && body.background) observed.sent.push(body.answers);
+        return true;
+      };
+      show('inspection', long);
+      await new Promise(requestAnimationFrame);
+      const preview = node().querySelector('.approval-preview');
+      const reveal = preview.querySelector('.approval-full');
+      const code = preview.querySelector('.transcript-command');
+      if (code.scrollHeight > code.clientHeight + 1) {
+        if (!reveal.offsetHeight) throw new Error('Long command needs a visible disclosure');
+        reveal.click();
+        if (code.scrollHeight > code.clientHeight + 1) throw new Error('Full approval command was clipped');
+      }
+      preview.querySelector('button[aria-label="Copy command"]').click();
+      observed.command = [stepDescription('bash', {command}).target, !preview.querySelector('img'),
+        preview.querySelector('.transcript-command').textContent === long, copied === long];
+      open('details');
+      observed.raw = node().querySelector('.approval-raw .key').offsetHeight > 0
+        && JSON.parse(node().querySelector('.approval-raw .json-preview').textContent).args.command === long;
+      const detail = state.selectedDetail;
+      try {
+        state.selectedDetail = { ...detail, in_place: true };
+        show('original-folder', 'git push origin main');
+        observed.locationAndRisk = node().querySelector('.approval-scope-line').textContent.includes('original folder')
+          && !!node().querySelector('.approval-risk')?.offsetHeight;
+      } finally { state.selectedDetail = detail; }
+      show('once');
+      submit('approve');
+      observed.onceGranted = state.approvalGrants.has(grant);
+      show('revision');
+      open('edit');
+      const editor = node().querySelector('[data-inline-kind=command]');
+      observed.editReady = document.activeElement === editor && node().querySelector('[data-decision=edit]').disabled;
+      editor.value = 'printf revised';
+      editor.dispatchEvent(new Event('input', {bubbles:true}));
+      // Even a stale reference to the original action cannot run it in edit mode.
+      node().querySelector('[data-decision=approve]').click();
+      submit('edit');
+      show('reply');
+      open('respond');
+      const reply = node().querySelector('.approval-response textarea');
+      const send = node().querySelector('[data-decision=respond]');
+      setApprovalButtonsDisabled(true);
+      setApprovalButtonsDisabled(false);
+      observed.emptyBlocked = send.disabled;
+      node().querySelector('.respond-presets button').click();
+      observed.prefilled = document.activeElement === reply && !!reply.value && !send.disabled;
+      reply.value = 'Use the existing results';
+      reply.dispatchEvent(new Event('input', {bubbles:true}));
+      submit('respond');
+      show('repeat');
+      open('repeat');
+      open('review');
+      observed.cancelled = node().dataset.mode === 'review' && !state.approvalGrants.has(grant)
+        && document.activeElement === node().querySelector('[data-approval-panel=repeat]');
+      open('repeat');
+      submit('approve-session');
+      await new Promise(requestAnimationFrame);
+      observed.granted = state.approvalGrants.has(grant);
+      return observed;
+    } finally {
+      queueResumeAnswers = saved.queueResumeAnswers;
+      copyText = saved.copyText;
+      window.confirm = saved.confirm;
+      state.approvalGrants.delete(grant);
+      state.autoSubmittedApprovals.delete(approvalDraftKey(thread, ['repeat']));
+      renderPending([]);
+    }
+  })()`);
+  assert.deepEqual(result.command, ['date', true, true, true], 'the step names the executable and exposes the full, literal command for review and copy');
+  assert.ok(result.locationAndRisk, 'high-risk operations still show the original folder warning');
+  assert.ok(result.editReady, 'editing focuses the command and requires a change before submission');
+  assert.ok(result.emptyBlocked && result.prefilled, 'an unrelated queue response cannot enable a blank reply, and the preset fills without sending');
+  assert.deepEqual(result.modes, [['review', 'approve', 'reject'], ['edit', 'edit'], ['respond', 'respond'], ['repeat', 'approve-session']]);
+  assert.deepEqual(result.sent, [
+    {once: {type: 'approve'}}, {revision: {type: 'edit', args: {command: 'printf revised', timeout_seconds: 7}}},
+    {reply: {type: 'respond', message: 'Use the existing results'}}, {repeat: {type: 'approve'}},
+  ], 'reading details and cancelling a repeat grant submit nothing, and each decision carries only its own payload');
+  assert.ok(result.raw, 'technical details expose the complete request and key');
+  assert.ok(!result.onceGranted && result.cancelled && result.granted, 'only the explicit repeat action grants permission');
+  log('full approval preview, exact edits, operator replies and explicit repeat decisions validated');
+}
+
 // Use the existing frozen projection window. All run/attempt transitions
 // below are simulated, including admissions. No command is sent to a worker.
 async function testUncertainAction(cdp) {
@@ -3927,38 +4044,38 @@ async function main() {
     await runAccessibilityScan(cdp, 'pending approval decision');
     const approvalCard = await cdp.evaluate(`(() => {
       const node = document.querySelector('#pendingList .approval-node');
+      const visible = selector => [...node.querySelectorAll(selector)].filter(button => button.offsetHeight);
       return {
-        title: node?.querySelector('.approval-title')?.textContent || '',
-        command: node?.querySelector('.approval-preview .transcript-command')?.textContent || '',
-        primary: [...(node?.querySelectorAll(':scope > .approval-actions button[data-decision]') || [])].map((button) => button.dataset.decision),
-        moreOpen: !!node?.querySelector('.approval-more')?.open,
-        expert: [...(node?.querySelectorAll('.approval-more button[data-decision]') || [])].map((button) => button.dataset.decision),
-        rawOpen: !!node?.querySelector('.approval-raw')?.open,
-        rawKey: node?.querySelector('.approval-raw .key')?.textContent || '',
+        title: node.querySelector('.approval-title').textContent,
+        command: node.querySelector('.approval-preview .transcript-command').textContent,
+        mode: node.dataset.mode,
+        primary: visible('.approval-actions button[data-decision]').map(button => button.dataset.decision).sort(),
+        once: node.querySelector('[data-decision=approve]').textContent.trim(),
+        panels: visible('[data-approval-panel]').map(button => button.dataset.approvalPanel).sort(),
+        expertVisible: visible('.approval-raw, textarea').length,
+        rawKey: node.querySelector('.approval-raw .key').textContent,
       };
     })()`);
     assert.deepEqual(approvalCard, {
-      title: 'coder wants to run a command',
+      title: 'Allow coder to run this command?',
       command: 'printf accessibility-fixture',
-      // Routine commands offer the session-scoped grant next to one-shot
-      // approval (C15); the destructive fixture below must not.
-      primary: ['approve', 'approve-session', 'reject'],
-      moreOpen: false,
-      expert: ['edit', 'respond'],
-      rawOpen: false,
+      mode: 'review',
+      primary: ['approve', 'reject'],
+      once: 'Allow once',
+      panels: ['details', 'edit', 'repeat', 'respond'],
+      expertVisible: 0,
       rawKey: 'approval-accessibility-fixture',
-    }, 'approval leads with a plain question, the exact command and two primary choices; expert answers and audit JSON stay one click away');
-    log('approval card offers session grant for routine commands');
+    }, 'only a one-time decision is directly available, with separate options for editing, replying, repeats and audit');
 
     await cdp.evaluate(`document.querySelector('#expandDecision').click()`);
     await runAccessibilityScan(cdp, 'expanded approval dialog');
     assert.equal(await cdp.evaluate(`(() => {
       const dialog = document.querySelector('#decisionDialog');
       if (!dialog.open || !dialog.querySelector('button[data-decision=approve]')) return false;
-      dialog.querySelector('.approval-more').open = true;
+      dialog.querySelector('[data-approval-panel=edit]').click();
       const editor = dialog.querySelector('[data-inline-kind=command]');
       editor.value = 'printf revised-command';
-      editor.dispatchEvent(new Event('input'));
+      editor.dispatchEvent(new Event('input', {bubbles: true}));
       dialog.querySelector('#closeDecision').click();
       return !dialog.open;
     })()`), true, 'review can be closed without a decision');
@@ -3972,8 +4089,11 @@ async function main() {
       const button = document.querySelector('#reviewPending');
       const reachable = button.getBoundingClientRect().bottom <= innerHeight && !document.querySelector('#decisionDock').offsetHeight;
       button.click();
-      const editor = document.querySelector('#decisionDialog[open] [data-inline-kind=command]');
-      return reachable && editor?.value === 'printf revised-command';
+      const dialog = document.querySelector('#decisionDialog[open]');
+      const editor = dialog.querySelector('[data-inline-kind=command]');
+      const submit = dialog.querySelector('[data-decision=edit]');
+      return reachable && editor.value === 'printf revised-command' && editor.offsetHeight > 0
+        && submit.offsetHeight > 0 && !submit.disabled && dialog.scrollWidth <= dialog.clientWidth + 1;
     })()`), true, 'phone review opens the existing draft without taking over chat');
     await runAccessibilityScan(cdp, 'phone approval dialog');
     await cdp.evaluate(`document.querySelector('#closeDecision').click()`);
@@ -3999,10 +4119,12 @@ async function main() {
     const dangerousCard = await cdp.evaluate(`(() => {
       const node = document.querySelector('#pendingList .approval-node');
       return {
-        primary: [...(node?.querySelectorAll(':scope > .approval-actions button[data-decision]') || [])].map((button) => button.dataset.decision),
+        primary: [...node.querySelectorAll('button[data-decision]')].filter(button => button.offsetHeight)
+          .map(button => button.dataset.decision).sort(),
+        repeat: !!node.querySelector('[data-approval-panel=repeat], [data-decision=approve-session]'),
       };
     })()`);
-    assert.deepEqual(dangerousCard.primary, ['approve', 'reject'], 'dangerous commands never offer session grants');
+    assert.deepEqual(dangerousCard, {primary: ['approve', 'reject'], repeat: false}, 'dangerous commands never offer session grants');
     log('dangerous commands are excluded from session grants');
     const grantScope = await cdp.evaluate(`(() => {
       const key = (command, thread = 'local') => approvalGrantKey('bash', { command }, thread);
@@ -4011,6 +4133,7 @@ async function main() {
         approvalGrantKey('write_file', { path: 'report.csv', content: 'sample' }, 'local')];
     })()`);
     assert.deepEqual(grantScope, [true, true, true, '', '', ''], 'grants are bound to an exact simple command and thread');
+    await testApprovalModes(cdp);
     const executedPath = await cdp.evaluate(`(() => {
       const use = {tool_name: 'write_file', tool_call_id: 'edited-example', input: {path: 'requested.md', content: 'sample'}};
       const result = {input: {path: 'approved.md', content: 'sample'}, content: [{type: 'text', text: 'ok'}]};
@@ -4116,16 +4239,18 @@ async function main() {
       const pending = [{ key: 'path-only', prompt: { tool: 'write_file', args: { path: 'a.md', content: '你好' },
         allowed: ['approve', 'edit', 'reject'] } }];
       renderPending(pending);
+      document.querySelector('#pendingList [data-approval-panel=edit]').click();
       const path = document.querySelector('#pendingList [data-inline-kind="path"]');
       path.value = 'b.md';
       path.dispatchEvent(new Event('input', { bubbles: true }));
       state.pendingRenderKey = '';
       renderPending(pending);
       const value = (kind) => document.querySelector('#pendingList [data-inline-kind="' + kind + '"]').value;
-      return [value('path'), value('content'), document.querySelector('#pendingList [data-decision="approve"]').hidden,
+      return [value('path'), value('content'), document.querySelector('#pendingList .approval-node').dataset.mode,
+        !!document.querySelector('#pendingList [data-decision="approve"]').offsetHeight,
         document.querySelector('#pendingList [data-decision="edit"]').disabled];
     })()`);
-    assert.deepEqual(pathEdit, ['b.md', '你好', true, false], 'a path-only edit survives polling and hides the original approval');
+    assert.deepEqual(pathEdit, ['b.md', '你好', 'edit', false, false], 'a path-only edit survives polling and hides the original approval');
 
 
     await verifyWriteReview(cdp, home);
@@ -4143,8 +4268,7 @@ async function main() {
           allowed: ['approve', 'reject', 'edit'],
         },
       }]);
-      const more = document.querySelector('#pendingList .approval-more');
-      if (more) more.open = true;
+      document.querySelector('#pendingList [data-approval-panel=edit]').click();
     })()`);
     const inlineEdit = await cdp.evaluate(`(() => {
       const input = document.querySelector('#pendingList textarea[data-inline-kind]');
