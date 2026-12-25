@@ -60,7 +60,7 @@ function createStudio() {
     }
     const chat = !!task && currentDetailTab() === 'chat';
     const patch = detail?.artifacts?.patch;
-    const changed = !!(patch?.available && !patch.empty);
+    const changed = !!(patch?.available && !patch.empty && !onlyAttachmentPaths(detail));
     // Command logs alone shouldn't resize a conversation when a result arrives.
     // Keep them available on demand, and surface file changes for review.
     const open = chat && (preference ?? (wide && changed));
@@ -83,7 +83,7 @@ function createStudio() {
     const identity = JSON.stringify([task, detail.thread_id, detail.workspace, detail.remote]);
     if (next !== version || identity !== source) {
       const reviewing = identity === source && !force && open && !opening &&
-        body.querySelector('.compare-file[aria-pressed=true], .bundle-dialog[open], .visual-dialog[open], .table-review[open] .check-mode');
+        body.querySelector('.compare-file[aria-pressed=true], .bundle-dialog[open], .visual-dialog[open], .table-review[open]');
       version = next;
       source = identity;
       cached = null;
@@ -216,7 +216,8 @@ function createStudio() {
     if (!present || (!choseFile && !turn)) {
       const report = detail.empty_workspace && choices.find(entry =>
         !detail.input_files?.includes(entry.path) && /\.html?$/i.test(entry.path));
-      file = report?.path || choices[0].path;
+      const output = choices.find(entry => !detail.input_files?.includes(entry.path));
+      file = report?.path || output?.path || choices[0].path;
     }
     const path = file;
     const header = el('div', 'studio-line file-head');
@@ -342,7 +343,7 @@ function createStudio() {
       const header = el('div', 'studio-line');
       header.append(el('strong', '', t('File changes')), action(t('Open results'), () => $('detailTabArtifacts').click()));
       body.append(header);
-      if (!renderPatchArtifact(body, text, true)) body.append(el('pre', 'file-preview-text', text));
+      if (!renderPatchArtifact(body, text, 'studio')) body.append(el('pre', 'file-preview-text', text));
     } else if (selected === 'files') {
       appendDeliveredFilesSection(body, files);
       if (!body.querySelector('.delivered-files')) body.append(hint(t('No current files to show. Open Changes to review removed files.')));
@@ -435,7 +436,7 @@ function createStudio() {
       // except when the operator has a pending decision to review.
       if (!wide) {
         const reviewing = !pane.hidden && (turn || body.contains(document.activeElement) ||
-          body.querySelector('dialog[open], .table-review[open] .check-mode'));
+          body.querySelector('dialog[open], .table-review[open]'));
         if (reviewing && $('reviewPending').classList.contains('hidden')) preference = true;
         else if (preference === true) preference = null;
       }

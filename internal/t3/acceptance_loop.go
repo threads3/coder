@@ -320,7 +320,7 @@ func (s acceptanceState) labelEvidence(messages []schema.Message) []schema.Messa
 		if ev.problem != "" {
 			note += " Cannot pass: " + ev.problem + "."
 			if ev.problem == "no_test" {
-				note += " Do not cite this as a passing test. Only if safe, run the validation itself alone, or join safe tests with && so all must succeed."
+				note += " Do not cite this as a passing test. The shell already supplies the exit status. If safe, run just the existing validator once with no setup, pipes or trailing commands (even echo). Do not repeat generation or other side effects. Join independent safe tests with && so all must succeed."
 			}
 		} else {
 			if ev.method == "page" {

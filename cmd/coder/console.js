@@ -131,7 +131,23 @@ function loopbackHost() {
   return h === 'localhost' || h === '::1' || h === '[::1]' || /^127\./.test(h);
 }
 
+// Routine acknowledgements fit in the existing context row. Keep errors
+// and decisions requiring action in the full, persistent message area.
+let chatNoticeTimer;
+function showChatNotice(text) {
+  if (document.body.dataset.view !== 'tasks' || currentDetailTab() !== 'chat' ||
+      $('detailPanelChat').inert) return setMessage(text, false);
+  setMessage('');
+  const notice = $('chatNotice');
+  notice.textContent = notice.title = text;
+  chatNoticeTimer = window.setTimeout(() => {
+    notice.textContent = notice.title = '';
+  }, 3600);
+}
+
 function setMessage(text, isError = true) {
+  window.clearTimeout(chatNoticeTimer);
+  $('chatNotice').textContent = $('chatNotice').title = '';
   const el = $('message');
   el.textContent = text || '';
   el.classList.toggle('success', !!text && !isError);
@@ -1374,6 +1390,8 @@ function cancelSelectionReads() {
 }
 
 function clearConversation() {
+  window.clearTimeout(chatNoticeTimer);
+  $('chatNotice').textContent = $('chatNotice').title = '';
   state.transcripts.clear();
   transcriptToolPairs = { resultByUse: new Map(), consumed: new Set() };
   $('transcriptList').replaceChildren();
@@ -1753,8 +1771,10 @@ function scheduleTranscriptMetadataRefresh(stream) {
     const detail = state.selectedDetail;
     if (!detail || detail.task_id !== stream.taskID || detail.thread_id !== stream.threadID) return;
     const { signal } = stream.controller;
-    await Promise.all([refreshThreadStatus(detail, false, signal), refreshRuns(detail, signal)]);
-    if (state.transcriptStream === stream && !stream.aborted && state.selected === stream.taskID) renderDetail(true);
+    const [changed] = await Promise.all([refreshThreadStatus(detail, false, signal), refreshRuns(detail, signal)]);
+    if (state.transcriptStream !== stream || stream.aborted || state.selected !== stream.taskID) return;
+    if (changed) renderTasks(state.taskWarnings);
+    renderDetail(true);
   }, 250);
 }
 
@@ -1826,7 +1846,9 @@ function ingestReplyFrame(follower, frame) {
     follower.preview = { id: frame.id, from: frame.from, text: '' };
   }
   follower.preview.text += frame.delta;
+  const first = !follower.card;
   renderLiveReply(state.transcripts.get(owner.taskID));
+  if (first && follower.card) updateRunHeadline(state.runs.get(owner.taskID) || { items: [] });
   if (follow) scroller.scrollTop = scroller.scrollHeight;
   updateScrollToBottomButton();
 }
@@ -2040,7 +2062,9 @@ async function refreshDetail(showErrors) {
     state.selectedDetail = detail;
     state.selectionError = '';
     ensureTranscriptStream(detail);
-    if (opening) renderDetail(true);
+    // An approval or a follow-up deserves the same fast path as opening a
+    // task. Reconcile slower panels independently when their data arrives.
+    renderDetail(true);
     await Promise.all([runs, publication]);
     if (current()) renderDetail(true);
   } catch (err) {
@@ -2952,7 +2976,7 @@ function stepDescription(name, input) {
 function commandName(command) {
   // Ignore leading environment assignments for the visual label only. If a
   // prefix needs shell interpretation, leave the label out of the timeline.
-  const words = command.trim().split(/[ \t]+/);
+  const words = command.trim().replace(/^cd[ \t]+"\$PWD"[ \t]*&&[ \t]*/, '').split(/[ \t]+/);
   let index = 0;
   while (/^[A-Za-z_]\w*=[\w./:+%-]*$/.test(words[index])) index++;
   const first = (words[index] || '').split(/[\r\n;|&]/, 1)[0];
@@ -3985,13 +4009,14 @@ function transcriptRenderUnits(branch) {
 
 function appendTranscriptActivityGroup(parent, unit, prompts) {
   const { entries, steps } = unit;
-  const counts = { error: 0, notRun: 0, warning: 0, pending: 0 };
+  const counts = { error: 0, notRun: 0, warning: 0, pending: 0, awaiting: 0 };
   for (const step of steps) {
     // A result from outside the visible history is a standalone record.
     // Only an actual use/result pair (or an orphan result) has an outcome.
     const result = step.type === 'tool_result' ? step : transcriptToolPairs.resultByUse.get(step);
     const { status } = toolOutcomeState(result);
     if (['denied', 'rejected', 'skipped', 'deferred'].includes(status)) counts.notRun++;
+    else if (status === 'pending' && toolStepStatus(step, { status }).awaiting) counts.awaiting++;
     else if (status !== 'done') counts[status]++;
   }
   const details = el('details', 'transcript-activity-group transcript-collapsible');
@@ -4005,6 +4030,7 @@ function appendTranscriptActivityGroup(parent, unit, prompts) {
   if (counts.notRun) totals.append(el('span', 'transcript-activity-notrun', t('{count} not run', { count: counts.notRun })));
   if (counts.warning) totals.append(el('span', 'transcript-activity-warning',
     t(counts.warning === 1 ? '{count} warning' : '{count} warnings', { count: counts.warning })));
+  if (counts.awaiting) totals.append(el('span', 'transcript-activity-awaiting', t('{count} awaiting review', { count: counts.awaiting })));
   if (counts.pending) totals.append(el('span', 'transcript-activity-pending', t('{count} pending', { count: counts.pending })));
   summary.append(label, totals);
   const body = el('div', 'transcript-activity-items');
@@ -4520,6 +4546,16 @@ function evidenceHasValidationSignals(evidence) {
     .some((key) => Number((evidence || {})[key] || 0) > 0);
 }
 
+// The patch also contains files uploaded at intake. A complete list of
+// those paths alone is not evidence of a new deliverable. Leave them
+// accessible in Results, including when a task edits an input in place.
+function onlyAttachmentPaths(detail) {
+  const patch = detail?.artifacts?.patch;
+  const paths = patch?.file_names;
+  return !!(paths?.length && !patch.excluded_files && paths.length === patch.files &&
+    paths.every(path => detail.input_files?.includes(path)));
+}
+
 function detailArtifactsRelevant(detail) {
   const artifacts = (detail && detail.artifacts) || {};
   const patch = artifacts.patch || {};
@@ -4660,6 +4696,11 @@ function renderChatDeliveryNudge(detail) {
     // Only a successful run confirms the previous turn actually finished.
     const completed = !runs.error && latest?.status === 'done' && thread.status === 'ready';
     if (waitingApproval || inFlight) {
+      if (onlyAttachmentPaths(detail) && !artifacts.artifact_errors) {
+        nudge.classList.add('hidden');
+        delete button.dataset.targetTab;
+        return;
+      }
       nudge.classList.add('interim');
       $('chatDeliveryTitle').textContent = waitingApproval
         ? t('Interim results · waiting for your approval')
@@ -5167,10 +5208,14 @@ function renderDetail(refresh = false) {
   ]);
   // Run completion can update artifacts and timestamps after the final
   // message. Such panel-only changes must not replace selected chat text.
+  const threadState = state.statuses.get(id);
   const conversation = record && JSON.stringify([
     operator_messages, branch_snapshots, detail.input_files, detail.inherited_prompts_unavailable,
     detail.remote, detail.in_place, detail.session_backend, detail.migration?.state,
-    detail.thread_status, state.statuses.get(id)?.status, detail.branch_source_task_id,
+    detail.thread_status, threadState?.status, detail.branch_source_task_id,
+    // Approval metadata can arrive after the pending tool entry without a status change.
+    threadState?.pending?.map(item => [item.unknown, item.effect?.call_id, item.prompt?.call_id, item.prompt?.tool]),
+    threadState?.inFlight,
     state.provisions.find(p => p.task === id), state.creatingBranchEntry,
     record.loaded, record.error, record.truncated, record.headInputKeysLoaded,
     record.headInputKeysError, record.headInputKeys?.size,
@@ -5445,7 +5490,7 @@ function approvalResponseInput(inputs, previous, rememberDraft) {
 // A clipped command can hide a second operation. Give it a visible way to
 // reveal the remainder even on systems that hide scrollbars.
 function updateApprovalOverflow() {
-  for (const command of document.querySelectorAll('#decisionDock .approval-preview .transcript-command')) {
+  for (const command of document.querySelectorAll('#pendingList .approval-preview .transcript-command')) {
     const toggle = command.parentElement.querySelector('.approval-full');
     if (toggle) toggle.hidden = !command.classList.contains('show-all') && command.scrollHeight <= command.clientHeight + 1;
   }
@@ -5497,7 +5542,9 @@ function renderApprovalNode(container, key, request, path, threadID) {
         toggle.textContent = open ? t('Collapse') : t('Show full command');
         code.scrollTop = 0;
       });
-      heading.append(el('span', 'transcript-tool-name', request.tool), toggle, stepCopy(() => command, t('Copy command')));
+      const lines = command.trimEnd().split(/\r?\n/).length;
+      const toolLabel = lines > 1 ? t('{tool} · {count} lines', { tool: request.tool, count: lines }) : request.tool;
+      heading.append(el('span', 'transcript-tool-name', toolLabel), toggle, stepCopy(() => command, t('Copy command')));
       section.append(heading, code);
       preview.classList.add('transcript-step-record');
       preview.append(section);
@@ -5902,7 +5949,7 @@ async function queueResumeAnswers(threadID, answers, label, bodyText) {
     // the answer and continuing the workflow. Refreshing or closing this tab
     // therefore cannot strand execution halfway through the decision.
     state.pendingRenderKey = '';
-    if (state.selectedDetail?.thread_id === threadID) setMessage(t('Decision submitted · {label}. Progress updates automatically.', { label: t(label) }), false);
+    if (state.selectedDetail?.thread_id === threadID) showChatNotice(t('Decision submitted · {label}. Progress updates automatically.', { label: t(label) }));
     await refreshDetail(false);
     return true;
   } catch (err) {
@@ -6223,9 +6270,10 @@ function updateRunHeadline(runsState) {
     (record?.loaded && hasCurrentInput(detail, active, record, activeTranscriptBranch(record.items).branch));
   const activity = current && state.currentActivity;
   const last = current ? $('transcriptList').lastElementChild : null;
-  const wrapping = !activity?.tool && last?.classList.contains('assistant') && !last.querySelector('.transcript-step');
+  const writing = last?.classList.contains('live-reply');
+  const wrapping = !writing && !activity?.tool && last?.classList.contains('assistant') && !last.querySelector('.transcript-step');
   const notice = runsState.error ? t('Run status may be out of date') : liveBudgetNotice(detail, active);
-  const title = notice || (!running ? t('Waiting for a worker…') : wrapping ? t('Wrapping up…')
+  const title = notice || (!running ? t('Waiting for a worker…') : writing ? t('Writing a reply…') : wrapping ? t('Wrapping up…')
     : activity?.tool ? currentActivityCopy(activity.tool) : t('Working…'));
   if ($('chatRunStatusTitle').textContent !== title) $('chatRunStatusTitle').textContent = title;
   const strip = $('chatRunStatus');
@@ -6606,11 +6654,15 @@ function renderArtifactSummary(artifacts) {
   const patch = artifacts.patch || {};
   const evidence = artifacts.evidence || {};
   if (patch.available) {
-    const copy = patch.empty ? t('No file changes') : t(patch.files === 1 ? '{count} changed file' : '{count} changed files', { count: patch.files });
+    const detail = state.selectedDetail;
+    const inputs = detail?.empty_workspace && !patch.empty && !patch.excluded_files &&
+      patch.file_names?.length === patch.files && patch.file_names?.filter(name => detail.input_files?.includes(name)).length;
+    const copy = inputs ? t('{count} total · {inputs} attached at start', {count: patch.files, inputs})
+      : patch.empty ? t('No file changes') : t(patch.files === 1 ? '{count} changed file' : '{count} changed files', { count: patch.files });
     appendArtifactSummaryCard(
       box,
       'patch',
-      t('File changes'),
+      inputs ? t('Workspace files') : t('File changes'),
       { tone: patch.empty ? 'neutral' : 'success', label: patch.empty ? t('empty') : t('ready') },
       copy,
       state.selectedDetail?.empty_workspace && !patch.excluded_files ? ''
@@ -6624,16 +6676,16 @@ function renderArtifactSummary(artifacts) {
     const noTests = !evidence.attempted_commands && !evidence.pending_commands;
     const allPassed = !noTests && !evidence.pending_commands && evidence.successful_commands === evidence.attempted_commands;
     const status = falseClaims ? {tone: 'danger', label: t('false claim')}
-      : noTests ? {tone: 'neutral', label: t('No tests recorded')}
+      : noTests ? {tone: 'neutral', label: t('Not detected')}
       : allPassed ? {tone: 'success', label: t('Tests passed')}
       : {tone: 'warning', label: t('incomplete')};
     const copy = noTests
-      ? t('Review the output before using it.')
+      ? t('Task checks are tracked separately.')
       : t('{passed} passed / {attempted} attempted / {pending} pending', { passed: evidence.successful_commands, attempted: evidence.attempted_commands, pending: evidence.pending_commands });
     appendArtifactSummaryCard(
       box,
       'evidence',
-      t('Verification'),
+      noTests && !falseClaims ? t('Test suite') : t('Verification'),
       status,
       copy,
       falseClaims ? t('false claims {count}', { count: falseClaims }) : ''
@@ -6962,6 +7014,8 @@ function appendDeliveredFilesSection(view, files) {
       const previewContainer = el('div', 'delivered-file-preview hidden');
       const previewButton = el('button', 'secondary small-button preview-file', t('Preview'));
       const download = el('button', 'secondary small-button download-file', t('Download'));
+      const revise = detail.input_files?.includes(file.path) ? null :
+        el('button', 'secondary small-button revise-file', t('Continue editing'));
       previewButton.type = download.type = 'button';
       let controller;
       let preview;
@@ -6995,6 +7049,7 @@ function appendDeliveredFilesSection(view, files) {
           turn = versions.value;
           row.dataset.turn = turn;
           download.dataset.version = versions.selectedOptions[0].dataset.version || '';
+          if (revise) revise.classList.toggle('hidden', !!turn);
           preview = null;
           for (const node of row.querySelectorAll('.delivered-file-validation,.delivered-file-size,.delivered-file-status,.copy-workspace-path')) {
             node.classList.toggle('hidden', !!turn);
@@ -7017,6 +7072,13 @@ function appendDeliveredFilesSection(view, files) {
       actions.appendChild(previewButton);
       download.addEventListener('click', () => downloadWorkspaceFile(taskID, file.path, download, turn, preview));
       actions.appendChild(download);
+      if (revise) {
+        revise.type = 'button';
+        revise.addEventListener('click', () => {
+          if (!turn && row.isConnected) studio.revealDraft(t('Please update {file}', { file: JSON.stringify(file.path) }), detail);
+        });
+        actions.appendChild(revise);
+      }
       const copyPath = copyButton(() => file.path, t('Copy path'), t('Copy path'));
       copyPath.title = t('Copy workspace-relative path');
       copyPath.classList.add('copy-workspace-path');
@@ -7032,11 +7094,12 @@ function appendDeliveredFilesSection(view, files) {
   view.appendChild(section);
 }
 
-function renderPatchArtifact(view, text, studioView = false) {
+function renderPatchArtifact(view, text, surface = 'results') {
   const files = mergePatchDuplicateSections(parsePatchArtifactFiles(text));
   if (files.length === 0) return false;
 
-  if (!studioView) appendDeliveredFilesSection(view, files);
+  // Restore records are copies of a diff, not copies of the workspace.
+  if (surface === 'results') appendDeliveredFilesSection(view, files);
 
   const totals = files.reduce((acc, file) => {
     acc.additions += file.additions;
@@ -7054,7 +7117,7 @@ function renderPatchArtifact(view, text, studioView = false) {
 
   const panes = el('div', 'patch-file-panes');
   files.forEach((file, index) => {
-    const targetID = (studioView ? 'studio-file-' : 'patch-file-') + index;
+    const targetID = (surface === 'studio' ? 'studio-file-' : 'patch-file-') + index;
     const navButton = el('button', 'patch-file-nav');
     navButton.type = 'button';
     const navPath = el('span', 'patch-file-nav-path', file.path);
@@ -7132,7 +7195,7 @@ function renderPatchArtifact(view, text, studioView = false) {
   const task = state.selectedDetail;
   const documentsOnly = task && !task.issue_url && !task.remote && !task.in_place
     && files.every((file) => file.status === 'added' && !file.binary && /\.(csv|tsv|md|txt)$/i.test(file.path));
-  if (documentsOnly && !studioView) {
+  if (documentsOnly && surface === 'results') {
     const changes = el('details', 'document-changes');
     changes.append(el('summary', '', t('View line-by-line changes')), workspace);
     view.appendChild(changes);
@@ -7270,8 +7333,8 @@ function renderEvidenceArtifact(view, text) {
   const nonTestSuccess = evidenceCount(data.non_test_successful_commands);
   const falseClaims = data.false_claims || 0;
   let verdictTone = 'neutral';
-  let verdict = t('No successful test evidence yet');
-  let verdictCopy = t('The artifact records the durable command trajectory; review it before trusting completion claims.');
+  let verdict = t('No test suite detected');
+  let verdictCopy = t('Only recognized test commands count here. Review individual steps and task checks in the conversation.');
   if (!successful && !failed && !pending && nonTestSuccess) {
     // C02: commands really executed and exited zero, but none is a recognized
     // test invocation. Say exactly that instead of the bare "no test evidence"
@@ -7412,10 +7475,25 @@ function renderChunkedArtifact(view, text, onFullReview) {
   update();
 }
 
-function renderArtifact(name, text, truncated, onFullReview) {
+function renderArtifact(name, text, truncated, onFullReview, openKey = name) {
   const view = $('artifactView');
   view.textContent = '';
+  const historical = openKey.startsWith('restore:');
+  if (historical && name === 'patch.diff') {
+    appendArtifactNotice(view, t('Saved changes from a restore point. Select File changes to see current files.'));
+  }
   if (truncated) {
+    // A large diff can still have downloadable outputs. Use the bounded
+    // manifest and only paths the service confirmed are regular files.
+    const detail = state.selectedDetail;
+    const patch = detail?.artifacts?.patch;
+    if (openKey === 'patch.diff' && !detail?.remote && patch?.file_names?.length) {
+      const paths = patch.file_names.filter(path => Number.isSafeInteger(patch.file_sizes?.[path]));
+      appendDeliveredFilesSection(view, paths.map(path => ({ path })));
+      if (patch.files > patch.file_names.length) {
+        appendArtifactNotice(view, t('File actions cover the first {count} paths. Review the full changes below.', { count: patch.file_names.length }));
+      }
+    }
     // A hidden tail cannot count as reviewed merely because the browser hashed
     // the complete response. Large artifacts therefore use explicit progressive
     // disclosure: the review digest is recorded only after the operator mounts
@@ -7430,7 +7508,7 @@ function renderArtifact(name, text, truncated, onFullReview) {
     if (onFullReview) onFullReview();
   };
   try {
-    if (name === 'patch.diff' && renderPatchArtifact(view, text)) {
+    if (name === 'patch.diff' && renderPatchArtifact(view, text, historical ? 'history' : 'results')) {
       markFullReview();
       return;
     }
@@ -7572,7 +7650,7 @@ async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = t
     } : null;
     state.openArtifact = openKey;
     state.openArtifactTask = taskID;
-    renderArtifact(artifactName, text, truncated, markReviewed);
+    renderArtifact(artifactName, text, truncated, markReviewed, openKey);
     // Auto-open one output in a standalone task. Do not count the
     // materials supplied by the operator as additional outputs.
     if (reviewIntent && openKey === 'patch.diff' && detail.empty_workspace && !detail.remote && !detail.issue_url && !truncated) {
@@ -7628,55 +7706,85 @@ async function scanTasks() {
   }
 }
 
-// carryQuickDraftToAdvanced and carryAdvancedDraftToQuick keep one logical
-// new-task draft across the quick composer and the advanced intake form
-// (C22). Each direction copies only into an empty target: the moment both
-// hold text they are independent operator drafts and merging silently would
-// be worse than leaving them alone.
+// Keep one draft across both editors. A populated destination is safe to
+// replace only if it still matches the last copy. Never combine permissions
+// or a host from one draft with a different draft's prompt.
+let mirroredIntake = '';
+const intakeDraft = form => intakeFields(new FormData(form), form.id === 'quickIntakeForm');
+
 function carryQuickDraftToAdvanced() {
-  const form = $('intakeForm');
-  const quick = $('quickPrompt');
-  if (!form || !quick || !quick.value.trim()) return;
-  const prompt = form.querySelector('textarea[name="prompt"]');
-  if (prompt && !prompt.value.trim()) prompt.value = quick.value;
-  const repo = form.querySelector('input[name="repo"]');
-  const source = $('quickSource');
-  if (repo && source && !repo.value.trim() && source.value.trim() && !/^(https?|ssh|file):\/\//.test(source.value.trim()) && !source.value.trim().startsWith('git@')) {
-    repo.value = source.value.trim();
+  const advanced = $('intakeForm');
+  transferIntakeDraft($('quickIntakeForm'), advanced);
+  const { placement, approval_mode, model, issue_url } = advanced.elements;
+  if (placement.value || approval_mode.value || model.value || issue_url.value) {
+    advanced.querySelector('.advanced-options').open = true;
   }
 }
 
-function carryAdvancedDraftToQuick() {
-  const form = $('intakeForm');
-  const quick = $('quickPrompt');
-  if (!form || !quick || quick.value.trim()) return;
-  const prompt = form.querySelector('textarea[name="prompt"]');
-  if (prompt && prompt.value.trim()) {
-    quick.value = prompt.value;
-    quick.dispatchEvent(new Event('input'));
+function transferIntakeDraft(from, to) {
+  if (from.dataset.intakeSubmitting || to.dataset.intakeSubmitting) return;
+  const home = to.id === 'quickIntakeForm';
+  const source = intakeDraft(from);
+  const target = intakeDraft(to);
+  const project = source.clone_url || source.repo || '';
+  // A single project field cannot represent two paths or an issue, and must
+  // never silently reinterpret a repo as a clone URL (or vice versa).
+  const unsupported = home && (source.issue_url || (source.repo && source.clone_url) ||
+    (project && isCloneSource(project) !== !!source.clone_url));
+  const conflict = Object.keys(target).length && JSON.stringify(target) !== mirroredIntake;
+  if (unsupported || conflict || quickAttachments().length || state.missingAttachments?.length) {
+    mirroredIntake = '';
+    setMessage(t('Home and More task options have separate drafts. Check the project and settings before starting.'), false);
+    return;
   }
+  for (const key of ['prompt', 'placement', 'approval_mode', 'model']) to.elements[key].value = source[key] || '';
+  if (home) {
+    to.elements.source.value = project;
+    setProjectOpen(false);
+    rememberQuickDraft();
+    updateQuickSubmit();
+  } else {
+    to.elements.repo.value = source.repo || '';
+    to.elements.clone_url.value = source.clone_url || '';
+  }
+  mirroredIntake = JSON.stringify(source);
+  updateCreateFormPreviews();
 }
 
-function clearIntakeDrafts() {
-  state.missingAttachments = [];
-  rememberDraft('', '');
-  $('attachmentReminder').classList.add('hidden');
-  // The two forms are one logical draft (C22): once either submission is
-  // accepted, the sibling copy is stale duplicate state, not a backup.
-  const quick = $('quickPrompt');
-  if (quick) quick.value = '';
-  const source = $('quickSource');
-  if (source) source.value = '';
-  $('quickIntakeForm').reset();
-  updateQuickModel();
-  setProjectOpen(false);
-  closeQuickPanels();
-  const form = $('intakeForm');
-  if (form) form.reset();
-  updateQuickSubmit();
+function clearIntakeDrafts(submitted, sentDraft) {
+  const quick = $('quickIntakeForm');
+  const advanced = $('intakeForm');
+  // A successful submission consumes only its own draft and any unchanged
+  // mirror. Disconnecting clears both, including independent drafts.
+  const clear = form => {
+    if (!submitted) return true;
+    if (form === submitted) return !sentDraft || form === quick || JSON.stringify(intakeDraft(form)) === sentDraft;
+    // An attachment can be added to the home copy while the advanced
+    // request is pending. It is local state and absent from FormData.
+    if (form === quick && (state.readingAttachments || quickAttachments().length || state.missingAttachments?.length)) return false;
+    return JSON.stringify(intakeDraft(form)) === mirroredIntake;
+  };
+  if (clear(advanced)) advanced.reset();
+  if (clear(quick)) {
+    state.missingAttachments = [];
+    state.quickAttachments = [];
+    rememberDraft('', '');
+    $('attachmentReminder').classList.add('hidden');
+    quick.reset();
+    quick.elements.model.value = '';
+    setProjectOpen(false);
+    closeQuickPanels();
+    renderAttachChips();
+  }
+  mirroredIntake = '';
+  updateCreateFormPreviews();
 }
 
-function intakePayloadFromForm(data, useCombinedSource) {
+function isCloneSource(source) {
+  return /^(https?|ssh|file):\/\//.test(source) || source.startsWith('git@');
+}
+
+function intakeFields(data, useCombinedSource) {
   const body = {
     repo: String(data.get('repo') || '').trim(),
     clone_url: String(data.get('clone_url') || '').trim(),
@@ -7694,12 +7802,17 @@ function intakePayloadFromForm(data, useCombinedSource) {
     // operators think in terms of "the checkout" rather than the transport.
     // Remote-looking values become clone URLs; everything else remains the
     // safer local absolute-path interpretation and is validated server-side.
-    if (/^(https?|ssh|file):\/\//.test(source) || source.startsWith('git@')) body.clone_url = source;
+    if (isCloneSource(source)) body.clone_url = source;
     else body.repo = source;
   }
   for (const key of Object.keys(body)) {
     if (typeof body[key] === 'string' && !body[key].trim()) delete body[key];
   }
+  return body;
+}
+
+function intakePayloadFromForm(data, useCombinedSource) {
+  const body = intakeFields(data, useCombinedSource);
   if (!body.prompt && !body.issue_url) return { error: t('describe the task or provide an issue URL before starting coder') };
   if (body.prompt && body.issue_url) return { error: t('pass either a task prompt or an issue URL, not both') };
   if (!body.placement && body.clone_url) return { error: t('clone intake requires a target execution-domain placement') };
@@ -7965,6 +8078,10 @@ function installQuickControls() {
   }
 }
 
+function intakeSubmitting() {
+  return $('quickIntakeForm').dataset.intakeSubmitting === 'true' || $('intakeForm').dataset.intakeSubmitting === 'true';
+}
+
 function updateQuickSubmit(event) {
   const form = $('quickIntakeForm');
   const prompt = $('quickPrompt');
@@ -7972,11 +8089,12 @@ function updateQuickSubmit(event) {
   if (!form || !prompt || !submit) return;
   const sending = form.dataset.intakeSubmitting === 'true';
   const reading = !!state.readingAttachments;
-  const disabled = sending || reading || !prompt.value.trim();
+  const busy = intakeSubmitting();
+  const disabled = busy || reading || !prompt.value.trim();
   if (submit.disabled !== disabled) submit.disabled = disabled;
   if (event?.target === prompt) return;
   form.setAttribute('aria-busy', String(sending || reading));
-  $('quickFeedback').textContent = sending ? t('Starting task…') : reading ? t('Reading attachments…') : '';
+  $('quickFeedback').textContent = busy ? t('Starting task…') : reading ? t('Reading attachments…') : '';
   $('quickAttachButton').disabled = sending || reading;
   $('emptyIntakeButton').disabled = sending || reading || !!quickAttachments().length;
   $('emptyIntakeButton').title = quickAttachments().length ? t('Remove attachments before switching to advanced options.') : '';
@@ -8038,34 +8156,35 @@ function showIntakeFieldError(form, err) {
 }
 
 async function postIntake(form, body, result) {
-  if (form.dataset.intakeSubmitting === 'true' || state.readingAttachments) return;
+  if (intakeSubmitting() || state.readingAttachments) return;
   const warning = $('attachmentReminder');
   if (!warning.classList.contains('hidden') &&
       !window.confirm(warning.textContent + '\n' + t('Send without the missing attachments?'))) return;
+  const sentDraft = JSON.stringify(intakeDraft(form));
   form.dataset.intakeSubmitting = 'true';
-  const submit = form.querySelector('button[type="submit"]');
+  const advancedSubmit = $('intakeForm').querySelector('button[type="submit"]');
   // Intake creates durable workspace state before it returns, so there is no
   // client-side idempotency key that can make a second concurrent POST cheap
   // or invisible. Key-repeat can re-enter requestSubmit even while the submit
-  // control is disabled, so the form-level in-flight guard is the authority;
-  // the disabled button is only the visible affordance.
-  if (form.id === 'quickIntakeForm') updateQuickSubmit();
-  else submit.disabled = true;
+  // control is disabled. Both editors can show the same pending draft.
+  advancedSubmit.disabled = true;
+  updateQuickSubmit();
   try {
     form.querySelectorAll('.field-error-note').forEach((note) => note.remove());
     form.querySelectorAll('.field-invalid').forEach((node) => node.classList.remove('field-invalid'));
     if (form.id === 'quickIntakeForm' && quickAttachments().length) {
       body.upload_ids = await stageQuickAttachments();
+      $('quickFeedback').textContent = t('Starting task…');
     }
     const out = await api('/coder/v1/tasks/intake', { method: 'POST', body });
     if (result) {
       result.classList.remove('hidden');
       result.textContent = JSON.stringify(out, null, 2);
     }
-    clearIntakeDrafts();
-    state.quickAttachments = [];
-    renderAttachChips();
-    setMessage(out.status === 'pending' ? t('remote intake queued') : t('task queued'), false);
+    clearIntakeDrafts(form, sentDraft);
+    if (out.target_placement || !out.task_id) {
+      setMessage(out.status === 'pending' ? t('remote intake queued') : t('task queued'), false);
+    }
     if (out.target_placement) {
       // Remote intake is accepted before the target worker clones and
       // registers a workspace. Selecting the task immediately would ask the
@@ -8075,6 +8194,7 @@ async function postIntake(form, body, result) {
       refreshTasks();
     } else if (out.task_id) {
       openCreatedTask(out.task_id);
+      showChatNotice(t('task queued'));
     } else refreshTasks();
   } catch (err) {
     if (!showIntakeFieldError(form, err)) {
@@ -8082,8 +8202,8 @@ async function postIntake(form, body, result) {
     }
   } finally {
     delete form.dataset.intakeSubmitting;
-    if (form.id === 'quickIntakeForm') updateQuickSubmit();
-    else submit.disabled = false;
+    advancedSubmit.disabled = false;
+    updateQuickSubmit();
   }
 }
 
@@ -8203,6 +8323,7 @@ async function stageQuickAttachments() {
   const files = quickAttachments();
   const ids = [];
   for (const file of files) {
+    $('quickFeedback').textContent = t('Uploading attachment {index} of {total}…', { index: ids.length + 1, total: files.length });
     const out = await api('/coder/v1/uploads', { method: 'POST', body: { name: file.name, content_base64: file.contentBase64 } });
     ids.push(out.id);
   }
@@ -8212,7 +8333,7 @@ async function stageQuickAttachments() {
 async function submitQuickIntake(event) {
   event.preventDefault();
   const form = event.currentTarget;
-  if (form.dataset.intakeSubmitting === 'true' || state.readingAttachments) return;
+  if (intakeSubmitting() || state.readingAttachments) return;
   const parsed = intakePayloadFromForm(new FormData(form), true);
   if (parsed.error) {
     setMessage(parsed.error);
@@ -8580,9 +8701,7 @@ function resetOperationalReadModels() {
   drafts.clear();
   try { sessionStorage.removeItem(draftsKey); } catch (_) {}
   state.recoveryDraftTask = '';
-  state.quickAttachments = [];
   clearIntakeDrafts();
-  renderAttachChips();
   $('revisionPrompt').value = '';
   $('artifactView').textContent = '';
   state.artifactSeq++;
@@ -9242,6 +9361,10 @@ function setView(view, updateHash = true) {
   }
   showNavigation(false);
   const normalized = VIEW_TITLES[view] ? view : 'tasks';
+  if (normalized !== document.body.dataset.view) {
+    if (normalized === 'intake') carryQuickDraftToAdvanced();
+    else if (document.body.dataset.view === 'intake') transferIntakeDraft($('intakeForm'), $('quickIntakeForm'));
+  }
   hideQuoteSelectionButton();
   document.querySelectorAll('[data-view-section]').forEach((section) => {
     section.classList.toggle('hidden', section.dataset.viewSection !== normalized);
@@ -9261,7 +9384,6 @@ function setView(view, updateHash = true) {
     $('navOpsToggle').setAttribute('aria-expanded', 'true');
   }
   if (normalized === 'models') loadModelsConfig();
-  if (normalized === 'tasks') carryAdvancedDraftToQuick();
 }
 
 function updateMobileComposerInset() {
@@ -9840,10 +9962,7 @@ function install() {
   $('refreshButton').addEventListener('click', refreshTasks);
   $('scanButton').addEventListener('click', scanTasks);
   $('emptyScanButton').addEventListener('click', scanTasks);
-  $('emptyIntakeButton').addEventListener('click', () => {
-    carryQuickDraftToAdvanced();
-    setView('intake');
-  });
+  $('emptyIntakeButton').addEventListener('click', () => setView('intake'));
   const compose = (event) => {
     event.preventDefault();
     selectTask('');
@@ -10010,6 +10129,7 @@ function install() {
     review.appendChild($('pendingList'));
     review.showModal();
     review.scrollTop = 0;
+    updateApprovalOverflow();
   };
   $('closeDecision').onclick = () => review.close();
   review.addEventListener('close', () => {
