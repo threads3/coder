@@ -4745,6 +4745,7 @@ dialog.acceptance-dialog {
 .acceptance-dialog::backdrop { background: rgb(10 15 30 / 36%); backdrop-filter: blur(3px); }
 .acceptance-head, .acceptance-footer { display: flex; align-items: center; flex: 0 0 auto; gap: 12px; }
 .acceptance-head { padding: 20px 20px 17px 24px; border-bottom: 1px solid var(--border); }
+.acceptance-head > div { min-width: 0; overflow-wrap: anywhere; }
 .acceptance-head h2 { margin: 0; line-height: 1.4; font-size: 18px; font-weight: 660; color: var(--text-strong); }
 .acceptance-head p, .acceptance-footer p, .acceptance-earlier p {
   margin: 2px 0 0;
@@ -4752,9 +4753,9 @@ dialog.acceptance-dialog {
   font-size: 12px;
   line-height: 1.55;
 }
-.acceptance-badge { display: grid; place-items: center; color: var(--accent); background: var(--accent-soft); width: 42px; height: 42px; border-radius: 13px; }
+.acceptance-badge { flex: none; display: grid; place-items: center; color: var(--accent); background: var(--accent-soft); width: 42px; height: 42px; border-radius: 13px; }
 .acceptance-badge .work-icon { width: 24px; height: 24px; }
-button.ghost.acceptance-close { margin-left: auto; padding: 0; width: 36px; height: 36px; display: grid; place-items: center; }
+button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width: 36px; height: 36px; display: grid; place-items: center; }
 .acceptance-close .work-icon { width: 20px; height: 20px; }
 .acceptance-body { min-height: 0; padding: 0 24px; overflow: auto; overscroll-behavior: contain; }
 .acceptance-body:focus-visible, .acceptance-proof pre:focus-visible { outline-offset: -3px; }
@@ -4839,7 +4840,7 @@ button.ghost.acceptance-close { margin-left: auto; padding: 0; width: 36px; heig
   .acceptance-label { grid-column: 2; justify-self: start; }
   .acceptance-details, .acceptance-method, .acceptance-comparison, .acceptance-requirements, .acceptance-reason { margin-left: 26px; }
   .acceptance-earlier, .acceptance-item:has(.acceptance-proof) .acceptance-details[open] { margin-left: 0; }
-  .acceptance-item .acceptance-details[open] summary { margin-left: 26px; }
+  .acceptance-item .acceptance-details[open] summary { margin-left: 26px; max-width: calc(100% - 26px); }
   .acceptance-details > summary { min-height: 44px; }
   button.ghost.acceptance-close { width: 44px; height: 44px; }
   .acceptance-continue { width: 100%; min-height: 44px; justify-content: center; }

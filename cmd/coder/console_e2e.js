@@ -354,13 +354,25 @@ async function checkAcceptancePanel(cdp) {
     }
     for (const width of [390,320]) {
       await cdp.send('Emulation.setDeviceMetricsOverride', {width,height:680,deviceScaleFactor:1,mobile:true});
-      const fits = await cdp.evaluate(`(() => {
+      const problems = await cdp.evaluate(`(() => {
         const panel = document.querySelector('.acceptance-dialog[open]');
-        return [panel, panel.querySelector('.acceptance-body'),...panel.querySelectorAll('.acceptance-item')].every(n =>
-          n.clientWidth > 0 && n.scrollWidth <= n.clientWidth + 1) &&
-          [...panel.querySelectorAll('button')].every(n => n.offsetHeight >= 44 && n.offsetWidth >= 44);
+        const title = panel.querySelector('h2');
+        const measure = () => {
+          const nodes = [panel, ...panel.querySelectorAll('.acceptance-body,.acceptance-item,.acceptance-head')];
+          const overflow = nodes.filter(n => !n.clientWidth || n.scrollWidth > n.clientWidth + 1)
+            .map(n => [n.className,n.clientWidth,n.scrollWidth]);
+          const small = [...panel.querySelectorAll('button')].filter(n => n.offsetHeight < 44 || n.offsetWidth < 44)
+            .map(n => [n.className,n.offsetWidth,n.offsetHeight]);
+          return [...overflow,...small];
+        };
+        const normal = measure();
+        // Wider system fonts must wrap the heading without shrinking the close target.
+        title.style.fontSize = '22px';
+        const large = measure();
+        title.style.removeProperty('font-size');
+        return {normal,large};
       })()`);
-      assert.ok(fits, 'checks do not fit ' + width);
+      assert.deepEqual(problems,{normal:[],large:[]}, 'checks do not fit ' + width + ' ' + JSON.stringify(problems));
     }
     await cdp.send('Emulation.setDeviceMetricsOverride', {width:1440,height:960,deviceScaleFactor:1,mobile:false});
     await cdp.send('Input.dispatchKeyEvent', {type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
