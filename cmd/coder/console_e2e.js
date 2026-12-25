@@ -624,6 +624,11 @@ async function checkComposerControls(cdp) {
     assert.deepEqual(await cdp.evaluate(`[$('navOpsToggle').getAttribute('aria-expanded'),
       !!$('navOpsGroup').querySelector('[data-view-link=workers]').getClientRects().length]`),
       [String(open), open], 'administration disclosure matches its visible navigation');
+    if (open) {
+      assert.equal(await cdp.evaluate(`[$('navModelName'), ...$('navOpsGroup').querySelectorAll('small')].every(node =>
+        node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().right <= $('navigation').getBoundingClientRect().right)`),
+      true, 'the default fixture model and admin descriptions fit the normal sidebar');
+    }
   }
   log('project, task model, options, keyboard submission guards and administration disclosure validated');
 }

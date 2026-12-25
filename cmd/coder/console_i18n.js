@@ -9,9 +9,9 @@
   const zh = {
     "Use once": "仅本次指定",
     "Shift+Enter for a new line": "Shift+Enter 换行",
-    "Availability and execution targets": "查看在线状态和执行位置",
-    "Track remote task setup": "跟踪远程任务的准备进度",
-    "Watch repositories for issues": "设置仓库和触发条件",
+    "Status and targets": "查看在线状态和执行位置",
+    "Task setup progress": "跟踪远程任务的准备进度",
+    "Repository triggers": "设置仓库和触发条件",
     "Project folder or Git URL": "项目路径或 Git 地址",
     "Clear project": "清除项目",
     "Done": "完成",
