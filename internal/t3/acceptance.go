@@ -24,11 +24,12 @@ const (
 )
 
 type criterion struct {
-	Goal       string `json:"goal" desc:"A concise, observable final outcome in the user's language, not a process step."`
-	Method     string `json:"method" desc:"test (shell assertion or test suite), page (check_page), or file (read_file)."`
-	Width      int    `json:"width,omitempty" desc:"Page goal only. Required viewport width if requested (320 to 1920)."`
-	Download   bool   `json:"download,omitempty" desc:"Page goal only. Require an actual checked download, not just a visible button."`
-	ExportFile string `json:"export_file,omitempty" desc:"Page goal only. When a report mirrors a CSV, name that workspace-root CSV. The unfiltered download must match every byte."`
+	Goal        string `json:"goal" desc:"A concise, observable final outcome in the user's language, not a process step."`
+	Method      string `json:"method" desc:"test (shell assertion or test suite), page (check_page), or file (read_file)."`
+	Width       int    `json:"width,omitempty" desc:"Page goal only. Required viewport width if requested (320 to 1920)."`
+	Download    bool   `json:"download,omitempty" desc:"Page goal only. Require an actual checked download, not just a visible button."`
+	ExportFile  string `json:"export_file,omitempty" desc:"Page goal only. For download:true alongside a detail CSV, give its workspace-root filename. Compare the full download after reset, every byte."`
+	ExportScope string `json:"export_scope,omitempty" desc:"For download:true without a companion file, explain the expected rows and columns and why no saved CSV applies, in the user's language. A sample cannot prove full equivalence."`
 }
 
 type acceptancePlan struct {
@@ -110,13 +111,23 @@ func planTool() tool.Tool {
 		seen := map[string]bool{}
 		for _, row := range in.Criteria {
 			row.Goal = strings.TrimSpace(row.Goal)
+			row.ExportScope = strings.TrimSpace(row.ExportScope)
+			if row.ExportScope != "" {
+				if !shortLabel(row.ExportScope) {
+					return tool.TextResult("Use a single line of at most 200 characters for export_scope.", true), nil
+				}
+				row.Download = true
+			}
 			if !shortLabel(row.Goal) || seen[row.Goal] || !slices.Contains([]string{"test", "page", "file"}, row.Method) {
 				return tool.TextResult("Use distinct single-line goals up to 200 characters and a method of test, page or file.", true), nil
 			}
 			if row.Width != 0 && (row.Width < 320 || row.Width > 1920) ||
 				row.ExportFile != "" && !csvName(row.ExportFile) ||
 				row.Method != "page" && (row.Download || row.ExportFile != "" || row.Width != 0) {
-				return tool.TextResult("Use width (320 to 1920), download and export_file (a workspace-root CSV) only on page goals.", true), nil
+				return tool.TextResult("Use width (320 to 1920), download and export_file (a workspace-root CSV) or export_scope only on page goals.", true), nil
+			}
+			if row.Download && row.ExportFile == "" && row.ExportScope == "" {
+				return tool.TextResult("Plan not saved. Define the export coverage for every download. When a companion detail CSV is part of the deliverables, use its name as export_file and test the full export after reset. Otherwise supply export_scope with the intended rows, columns and why the scope differs. Derive this from the request and independent inputs. Resend the full plan alone.", true), nil
 			}
 			seen[row.Goal] = true
 			s.rows = append(s.rows, checkRow{criterion: row, Status: "pending"})
@@ -345,23 +356,48 @@ func (s acceptanceState) commit(ctx context.Context, kind string) (tool.Result, 
 			}
 			if row.ExportFile != "" {
 				fmt.Fprintf(&b, " full download identical to %q after reset", row.ExportFile)
+			} else if row.ExportScope != "" {
+				fmt.Fprintf(&b, " scope %q. Match literal content from the download sample or use exact_file. BOM alone does not cover content. State the limits of a sample.", row.ExportScope)
 			} else if row.Download {
 				b.WriteString(" check a download step with match or bom. For companion files, use exact_file on the unfiltered download and compare scope to the independent saved detail file, even if the page currently shows more")
 			}
 			b.WriteByte('\n')
-		}
-		if row.Reason == "no_test" {
-			fmt.Fprintln(&b, "  Could not verify the test exit. Run an assertion script or test suite as a single command with no trailing ls, pipe, or echo. Use available tools, no new dependency is needed. Compare its exact final output line.")
 		}
 		if row.Reason == "partial" {
 			fmt.Fprintln(&b, "  Recheck all previous assertions for this id together. Required:", row.Required)
 		}
 	}
 	if kind == "check" && s.unfinished() {
-		b.WriteString(s.summary() + "\nUse the correct E number for each item. A changed result requires a fresh check. For different_file compare the complete unfiltered download against the named file. Diagnose scope, columns, order and encoding. Check again after fixing. A failed evidence lookup needs the correct number, not new work. Omit evidence to use the only current result of the method. Inspect the mismatch. Fix the cause and repeat the affected check. Do not weaken requirements. If unsafe or impossible give a blocked reason.")
+		b.WriteString(s.summary() + s.repairAdvice())
 	}
 	if kind == "plan" {
-		b.WriteString("Perform the work now. Do one combined assertion run at the end, before page checks. Use git_status/git_diff for inspection. Every bash retires test and file evidence. Page results can be rechecked if unchanged.")
+		b.WriteString("Perform the work now. Run all final tests in ONE command joined by && before page checks. Cite their separate output lines from that same E number. Use git_status/git_diff for inspection. Every bash retires test and file evidence. Page results can be rechecked if unchanged.")
 	}
 	return tool.TextResult(strings.TrimSpace(b.String()), false), nil
+}
+
+// Distinguish an invalid comparison from a failed deliverable. In
+// particular, running each missing test separately retires the last one.
+func (s acceptanceState) repairAdvice() string {
+	var tests, step, file bool
+	for _, row := range s.rows {
+		switch row.Status {
+		case "failed", "stale":
+			tests = tests || row.Reason == "no_test" || row.Method == "test" && row.Status == "stale"
+			step = step || row.Reason == "step"
+			file = file || row.Reason == "different_file"
+		}
+	}
+	var b strings.Builder
+	if tests {
+		b.WriteString("\nRun all safe final tests in ONE bash call, e.g. suiteA && suiteB. Separate calls invalidate one another. No trailing listing, hash command, pipe or echo. Cite each actual output line using the SAME new evidence number. Do not repeat side effects.")
+	}
+	if step {
+		b.WriteString("\nSpecify the exact 1-based step within the recorded browser result for each inspect or download assertion. A missing step alone does not require another browser run.")
+	}
+	if file {
+		b.WriteString("\nCompare the unfiltered download after reset against the named file. Check scope, columns, order and encoding.")
+	}
+	b.WriteString("\nFix the cause and recheck affected ids without weakening requirements. If only a reference was wrong, correct it using existing evidence. For unchanged browser inputs reuse the page evidence number. The host will check the files. If unsafe or impossible, give a blocked reason.")
+	return b.String()
 }

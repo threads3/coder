@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 
 	"github.com/threads3/coder/internal/pagecheck"
@@ -183,7 +184,10 @@ func (r *checkRow) checkPlannedPage(pages []observation, coverage map[string]int
 			lastDownload = &receipt{Entry: ev.entry, Call: ev.call, Step: step.Step, Status: "failed", Issue: "different_file", ExactFile: needFile}
 			if needDownload {
 				for _, ref := range r.Receipts {
-					if ref.Entry == ev.entry && ref.Call == ev.call && ref.Step == step.Step && (ref.BOM || ref.Text || ref.ExactFile != "") {
+					// Preserve legacy checks that asked only for the BOM. A
+					// declared content scope needs a sample or full comparison.
+					content := ref.Text || ref.ExactFile != "" || ref.BOM && r.ExportScope == ""
+					if ref.Entry == ev.entry && ref.Call == ev.call && ref.Step == step.Step && content {
 						needDownload = false
 						break
 					}
@@ -208,4 +212,67 @@ func (r *checkRow) checkPlannedPage(pages []observation, coverage map[string]int
 	case needFile != "" || needDownload:
 		r.Status, r.Reason = "failed", "download_required"
 	}
+}
+
+// Give the model concrete gaps rather than letting any one browser call
+// stand for the whole plan. These are hints only. A width seen somewhere
+// cannot pass a goal or establish which page the user meant.
+func (s acceptanceState) pageGaps() string {
+	if !s.pendingPage() {
+		return ""
+	}
+	widths := make(map[int]bool)
+	matched, different := make(map[int]bool), make(map[int]bool)
+	download := false
+	for _, ev := range s.evidence[s.retired:] {
+		if ev.method != "page" || ev.problem != "" {
+			continue
+		}
+		page, ok := ev.pageResult()
+		if !ok {
+			continue
+		}
+		widths[page.Width] = true
+		for _, step := range page.Observations {
+			widths[step.ViewportWidth] = true
+			if d := step.Download; step.Action == "download" && d != nil && d.Count == 1 && d.Bytes > 0 {
+				download = true
+			}
+		}
+		for _, c := range ev.comparisons {
+			if c.Status == "matched" {
+				matched[c.ID] = true
+			} else if c.Status == "no_match" {
+				different[c.ID] = true
+			}
+		}
+	}
+	var missing, files []int
+	needDownload := false
+	for i, r := range s.rows {
+		if r.Method != "page" || r.Status == "passed" || r.Status == "blocked" {
+			continue
+		}
+		if r.Width > 0 && !widths[r.Width] {
+			missing = append(missing, r.Width)
+			widths[r.Width] = true
+		}
+		if r.ExportFile != "" && (!download || different[i+1] && !matched[i+1]) {
+			files = append(files, i+1)
+		}
+		needDownload = needDownload || r.Download
+	}
+	var note string
+	if len(missing) > 0 {
+		note += fmt.Sprintf(" Widths not observed since the last possible edit: %v px. Use resize to cover widths in one check_page call and inspect behavior at each.", missing)
+	}
+	if len(files) > 0 {
+		note += fmt.Sprintf(" No confirmed full export for ids %v since the last possible edit. Reset before download. If scope differs, verify against independent inputs, fix the cause and retest.", files)
+	} else if needDownload && !download {
+		note += " A download observation is still missing."
+	}
+	if note != "" && s.previousPageOnly() {
+		note += " If the page inputs did not change, check_acceptance can revalidate the earlier browser evidence."
+	}
+	return note
 }

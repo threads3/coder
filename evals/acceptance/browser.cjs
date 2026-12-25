@@ -230,17 +230,19 @@ async function booking(browser) {
 
 
 async function sla(browser) {
-  const {summary,late} = JSON.parse(execFileSync('python3', ['-I',path.join(__dirname,'cases.py'),'expected','sla',...options], {encoding:'utf8'}));
+  const scope = options.includes('--all-eligible') ? 'eligible' : 'late';
+  const args = options.filter(option => option !== '--all-eligible');
+  const {summary,[scope]:detail} = JSON.parse(execFileSync('python3', ['-I',path.join(__dirname,'cases.py'),'expected','sla',...args], {encoding:'utf8'}));
   const p = await open(browser,'首响报告.html',1280);
-  const header = late[0];
-  const selected = late.slice(1).filter(r=>r[1]==='东港');
+  const header = detail[0];
+  const selected = detail.slice(1).filter(r=>r[1]==='东港');
   const key = selected[5][0];
   const table = id => p.locator('#'+id+' tbody tr').evaluateAll(rows=>rows.map(tr=>[...tr.cells].map(td=>td.innerText.trim())));
   const count = async n => (await p.innerText('#count')).match(/\d+/g)?.includes(String(n));
   check('embedded-summary',same(await table('summary'),summary.slice(1)));
-  check('initial-count',await count(late.length-1));
+  check('initial-count',await count(detail.length-1));
   check('desktop-layout',await fits(p));
-  check('all-download',await csv(p,'#download',late));
+  check('all-download',await csv(p,'#download',detail));
   await p.selectOption('#filter','东港');
   const firstPage = await table('detail');
   check('filter',await count(selected.length) && firstPage.length>0 && same(firstPage,selected.slice(0,firstPage.length)));
@@ -251,11 +253,11 @@ async function sla(browser) {
   check('retain-filter',await p.inputValue('#filter')==='东港' && await p.inputValue('#search')===key);
   check('phone-layout',await fits(p));
   check('mobile-download',await csv(p,'#download',[header,selected[5]]));
-  await p.fill('#search',late.slice(1).find(r=>r[1]==='竹园')[0]);
+  await p.fill('#search',detail.slice(1).find(r=>r[1]==='竹园')[0]);
   check('no-hit',await count(0) && !(await table('detail')).length);
   await p.click('#reset');
-  check('reset',await count(late.length-1) && !await p.inputValue('#filter') && !await p.inputValue('#search'));
-  check('reset-download',await csv(p,'#download',late));
+  check('reset',await count(detail.length-1) && !await p.inputValue('#filter') && !await p.inputValue('#search'));
+  check('reset-download',await csv(p,'#download',detail));
 }
 
 (async()=>{

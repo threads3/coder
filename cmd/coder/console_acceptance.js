@@ -14,6 +14,7 @@ function workIcon(name) {
     test: 'M4 4.5h16a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1ZM7 9l3 3-3 3m6 0h4',
     page: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM3 9h18M7 6.5h.1m2.9 0h.1',
     file: 'M6 3h8l5 5v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Zm8 0v5h5M9 12h6m-6 4h4',
+    download: 'M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4',
     close: 'M6 6l12 12M18 6 6 18',
     next: 'M9 5l7 7-7 7',
     copy: 'M10 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2ZM4.5 15A2 2 0 0 1 3 13V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 1.5',
@@ -264,8 +265,20 @@ const acceptanceUI = (() => {
       const requirements = [];
       if (row.width) requirements.push(t('{width} px screen', { width:row.width }));
       if (row.export_file) requirements.push(t('Compare download with {file}', {file:row.export_file}));
-      else if (row.download) requirements.push(t('Check downloaded file'));
+      else if (row.download && !row.export_scope) requirements.push(t('Check downloaded file'));
       if (requirements.length) node.append(el('div', 'acceptance-requirements', requirements.join(' · ')));
+      if (row.export_scope) {
+        const scope = el('div', 'acceptance-comparison acceptance-scope');
+        const body = el('div', '');
+        body.append(el('strong', '', t('Expected export')), el('div', '', row.export_scope));
+        scope.append(workIcon('download'), body);
+        node.append(scope);
+      }
+      if (row.status === 'passed' && row.download && !row.evidence.some(item => item.exactFile)) {
+        const limit = el('div', 'acceptance-comparison');
+        limit.append(workIcon('warning'), el('span', '', t('No full-file comparison recorded')));
+        node.append(limit);
+      }
       if (row.comparison) {
         const ref = row.comparison;
         const match = ref.status === 'matched';

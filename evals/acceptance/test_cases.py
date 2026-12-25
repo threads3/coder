@@ -13,6 +13,9 @@ class Fixtures(unittest.TestCase):
         summary, late, eligible = cases.tables(42)
         updated_summary, updated = cases.answer(42, revised=True)
         self.assertEqual(len(eligible), 329)
+        self.assertEqual(eligible[0], late[0] + ["时限分钟", "是否超时"])
+        self.assertEqual([row[:5] for row in eligible[1:] if row[-1] == "超时"], late[1:])
+        self.assertEqual(sum(row[-1] == "达标" for row in eligible[1:]), 201)
         self.assertEqual(summary[1:], [
             ["东港", "109", "56", "48.62%", "28400"],
             ["松林", "110", "22", "80.00%", "12164"],

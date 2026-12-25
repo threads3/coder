@@ -233,8 +233,8 @@ def main():
     if opts.case not in ("sla", "handoff"):
         parser.error("Use browser.cjs for the JS projects")
     if opts.mode == "expected":
-        summary, late = answer(opts.seed, opts.revised)
-        print(json.dumps({"summary": summary, "late": late}, ensure_ascii=False))
+        summary, late, eligible = tables(opts.seed, opts.revised)
+        print(json.dumps({"summary": summary, "late": late, "eligible": eligible}, ensure_ascii=False))
         return 0
     checks = evaluate(opts.folder, opts.seed, opts.revised)
     print(json.dumps(checks, ensure_ascii=False, indent=2))

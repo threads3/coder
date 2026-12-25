@@ -169,3 +169,71 @@ func TestTablePreviewKeepsNewExplicitReportRead(t *testing.T) {
 		t.Error("previous report excerpt lost original data")
 	}
 }
+
+func TestPlannedPreviewsKeepFreshAndFailedEvidence(t *testing.T) {
+	const exit = "\n[exit code: 0]"
+	raw := "headers\n" + strings.Repeat("0123456789,商品\n", 235) + "final value" + exit
+	result := func(id string, text string) schema.Message {
+		return schema.Message{Role: schema.RoleUser, Content: []schema.Block{{
+			Type: schema.BlockToolResult, ToolName: "bash", ToolCallID: id,
+			Content: []schema.Block{{Type: schema.BlockText, Text: text, Taint: schema.TaintUntrusted}},
+		}}}
+	}
+	plan := schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{{Type: schema.BlockToolUse, ToolCallID: "p", ToolName: planAcceptance}}}
+	edited := result("edited", raw)
+	edited.Content[0].Input = json.RawMessage(`{"command":"user command"}`)
+	messages := []schema.Message{
+		plan, result("old", raw), result("failure", "FAIL suite\n"+raw), result("nonzero", raw+"\n[exit code: 1]"),
+		edited, result("last", raw), {}, {}, {}, {},
+	}
+	req := &agent.ModelRequest{Messages: messages}
+	got := withTablePreviews(req)
+	for i, original := range messages {
+		if len(original.Content) == 0 || i == 0 {
+			continue
+		}
+		if text := got.Messages[i].Content[0].Content[0].Text; i == 1 {
+			b := got.Messages[i].Content[0].Content[0]
+			if len(b.Text) > 1650 || !utf8.ValidString(b.Text) || !strings.HasPrefix(b.Text, "headers") || !strings.Contains(b.Text, "Earlier command excerpt") || !strings.HasSuffix(b.Text, "final value"+exit) || b.Taint != schema.TaintUntrusted {
+				t.Errorf("unexpected previous command preview (%d bytes)", len(b.Text))
+			}
+		} else if text != original.Content[0].Content[0].Text {
+			t.Errorf("changed %d", i)
+		}
+	}
+	if messages[1].Content[0].Content[0].Text != raw {
+		t.Fatal("changed original command output")
+	}
+	recent := &agent.ModelRequest{Messages: []schema.Message{plan, result("a", raw), {}, result("b", raw)}}
+	if withTablePreviews(recent) != recent {
+		t.Error("shortened recent command output")
+	}
+}
+
+func TestPlannedPagePreviewKeepsStepsAndOriginalDownload(t *testing.T) {
+	large := strings.Repeat("明细", 450)
+	page := `{"ok":true,"width":360,"blocked":0,"errors":[],"initial":{"scrollWidth":360,"text":"` + large + `"},"observations":[{"action":"inspect","step":1,"matches":12,"text":"12 rows"},{"action":"download","step":2,"download":{"count":1,"sha256":"abc","bytes":7123,"utf8_bom":true,"sample":"` + large + `"}}]}`
+	plan := schema.Message{Role: schema.RoleAssistant, Content: []schema.Block{{Type: schema.BlockToolUse, ToolCallID: "p", ToolName: planAcceptance}}}
+	result := schema.Message{Role: schema.RoleUser, Content: []schema.Block{{
+		Type: schema.BlockToolResult, ToolName: "check_page", ToolCallID: "browser", Content: []schema.Block{{Type: schema.BlockText, Text: page, Taint: schema.TaintUntrusted}},
+	}}}
+	req := &agent.ModelRequest{Messages: []schema.Message{plan, result}}
+	if withTablePreviews(req) != req {
+		t.Error("shortened a fresh browser result")
+	}
+	req.Messages = append(req.Messages, make([]schema.Message, 4)...)
+	got := withTablePreviews(req).Messages[1].Content[0].Content[0]
+	if !json.Valid([]byte(got.Text)) || len(got.Text)*2 > len(page) || got.Taint != schema.TaintUntrusted || !strings.Contains(got.Text, "earlier sample shortened") || result.Content[0].Content[0].Text != page {
+		t.Fatalf("unexpected page preview (%d bytes)", len(got.Text))
+	}
+	for _, literal := range []string{`"matches":12`, `"text":"12 rows"`, `"scrollWidth":360`, `"step":2`, `"bytes":7123`, `"sha256":"abc"`, `"utf8_bom":true`} {
+		if !strings.Contains(got.Text, literal) {
+			t.Errorf("lost %s", literal)
+		}
+	}
+	for _, input := range []string{page + "?", strings.Replace(page, "true", "false", 1), strings.Replace(page, `"blocked":0`, `"blocked":1`, 1), strings.Replace(page, "[]", `["failure"]`, 1)} {
+		if earlierPagePreview(input) != input {
+			t.Error("changed failed or incomplete page result")
+		}
+	}
+}
