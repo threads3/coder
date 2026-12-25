@@ -2860,6 +2860,18 @@ async function main() {
       same:true,safeLabel:true,linksKept:true}, 'reply tables fit Studio and phones while keeping header links, safe labels and original TSV');
     log('markdown, tool rendering, responsive reply tables and XSS boundaries validated');
 
+    // Pause real task refreshes before the first synthetic transcript. Every
+    // awaited toggle yields to the live stream and the fallback poll, either
+    // of which could replace the fixture before the next interaction.
+    // Keep the same guard for the following synthetic panels and axe scans.
+    await waitFor(async () => cdp.evaluate(`(() => {
+      if (!state.selected || state.refreshing || state.detailRefreshInFlight) return false;
+      abortTranscriptStream();
+      state.refreshing = true;
+      state.detailRefreshInFlight = state.selected;
+      return true;
+    })()`), 'idle task detail before synthetic panel checks');
+
     const activityGrouping = await cdp.evaluate(`(async () => {
       const previousRecord = state.transcripts.get(state.selected);
       const use = (id, command) => ({ type: 'tool_use', tool_call_id: id, tool_name: 'bash', input: { command } });
@@ -3095,13 +3107,6 @@ async function main() {
       reusedIncomplete: [false, '3 steps'],
     });
     await cdp.evaluate(`(() => {
-      // Freeze live detail polling while this DOM fixture is scanned. The
-      // production three-second fallback refresh is otherwise free to replace
-      // the fixture with the real transcript between the collapsed scan and the
-      // expanded scan, making the test depend on browser timing rather than the
-      // interaction contract.
-      window.__coderSelectedBeforeActivityFixture = state.selected;
-      state.selected = '';
       if (state.selectedDetail && state.selectedDetail.task_id) state.toolDisclosure.delete(state.selectedDetail.task_id + ':activity:activity-success-1');
       renderTranscript(window.__coderActivityFixture);
       const scroller = document.querySelector('#chatScroll');
@@ -3120,26 +3125,12 @@ async function main() {
       await runAccessibilityScan(cdp, 'expanded transcript activity group');
     } finally {
       await cdp.evaluate(`(() => {
-        state.selected = window.__coderSelectedBeforeActivityFixture;
-        delete window.__coderSelectedBeforeActivityFixture;
         renderTranscript(state.transcripts.get(state.selected));
         delete window.__coderActivityFixture;
       })()`);
     }
     log('activity grouping interactions validated');
 
-    // The following panels use synthetic artifacts, publication state and
-    // pending approvals. A live refresh of the actual task (which has no PR
-    // or pending approval) would replace those panels during an axe scan.
-    // Pause both refresh timers when idle and disconnect the independent
-    // transcript stream, which can also trigger a full detail render.
-    await waitFor(async () => cdp.evaluate(`(() => {
-      if (!state.selected || state.refreshing || state.detailRefreshInFlight) return false;
-      abortTranscriptStream();
-      state.refreshing = true;
-      state.detailRefreshInFlight = state.selected;
-      return true;
-    })()`), 'idle task detail before synthetic panel checks');
     await checkCompactTableValues(cdp);
     await checkAcceptancePanel(cdp);
 
