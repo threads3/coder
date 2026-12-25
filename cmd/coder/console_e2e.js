@@ -1109,6 +1109,19 @@ async function testSessionSwitch(cdp, weatherID) {
   await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 670, deviceScaleFactor: 1, mobile: false });
   await cdp.evaluate('refreshDetail(false)');
   await loaded(briefID, 'PIN_TEST');
+  // The previous test finishes when the third reply is ready. Its worker
+  // can still be committing final receipts or run metadata. Compare actual
+  // server data across reads before measuring a no-op refresh.
+  await waitFor(async () => cdp.evaluate(`(async () => {
+    const id = state.selected;
+    const snapshot = () => JSON.stringify([state.selectedDetail, state.statuses.get(id),
+      state.runs.get(id), state.transcripts.get(id)?.nextFrom]);
+    const before = snapshot();
+    await refreshDetail(false);
+    const runs = state.runs.get(id)?.items || [];
+    return latestTaskRun(state.selectedDetail, runs)?.status === 'done' &&
+      !state.detailRefreshInFlight && before === snapshot();
+  })()`), 'settled task, run and transcript projections');
   const stable = await cdp.evaluate(`(async () => {
     const field = $('revisionPrompt'), scroller = $('chatScroll');
     field.focus({preventScroll: true});

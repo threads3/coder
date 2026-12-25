@@ -5159,34 +5159,41 @@ function renderDetail(refresh = false) {
   const record = state.transcripts.get(id);
   // Snapshot mutable metadata by value. Commands can update individual fields
   // in place, so keeping the response objects would miss those changes.
+  const { operator_messages, branch_snapshots, ...metadata } = detail || {};
   const inputs = record && JSON.stringify([
-    detail, state.statuses.get(id), state.provisions.find(p => p.task === id),
+    metadata, state.statuses.get(id),
     detail.branch_source_task_id && state.tasks.find(row => row.task_id === id)?.opening_title,
+    state.answeringApproval, state.reconcilingEffect,
+  ]);
+  // Run completion can update artifacts and timestamps after the final
+  // message. Such panel-only changes must not replace selected chat text.
+  const conversation = record && JSON.stringify([
+    operator_messages, branch_snapshots, detail.input_files, detail.inherited_prompts_unavailable,
+    detail.remote, detail.in_place, detail.session_backend, detail.migration?.state,
+    detail.thread_status, state.statuses.get(id)?.status, detail.branch_source_task_id,
+    state.provisions.find(p => p.task === id), state.creatingBranchEntry,
     record.loaded, record.error, record.truncated, record.headInputKeysLoaded,
     record.headInputKeysError, record.headInputKeys?.size,
-    state.answeringApproval, state.reconcilingEffect, state.creatingBranchEntry,
   ]);
   const runs = state.runs.get(id);
   const runsKey = record && JSON.stringify(runs);
   const publicationKey = record && JSON.stringify(state.publications.get(id));
-  if (refresh && record && record.painted === inputs) {
-    // A slow panel may finish after the chat. Only unresolved input receipts
-    // and remote provisioning depend on the execution status of a run.
-    const runsChanged = record.paintedRuns !== runsKey;
+  const runsChanged = record && record.paintedRuns !== runsKey;
+  const redrawChat = !refresh || !record || record.paintedConversation !== conversation ||
+    record.paintedItems !== record.items ||
+    (runsChanged && (detail.remote || !record.loaded || record.awaitingRunReceipt));
+  if (refresh && record && record.painted === inputs && record.paintedConversation === conversation) {
     const publicationChanged = record.paintedPublication !== publicationKey;
-    const entriesChanged = record.paintedItems !== record.items;
     if (runsChanged || publicationChanged) {
       renderDetailTabs(detail);
       renderPublication(detail);
       record.paintedPublication = publicationKey;
     }
-    if (entriesChanged || (runsChanged && (detail.remote || !record.loaded || record.awaitingRunReceipt))) {
-      renderTranscript(record);
-    }
+    if (redrawChat) renderTranscript(record);
     if (runsChanged) {
       renderRuns(runs || { items: [] });
       record.paintedRuns = runsKey;
-    } else if (entriesChanged) {
+    } else if (redrawChat) {
       renderChatRunStatus(runs || { items: [] });
     }
     return;
@@ -5247,8 +5254,8 @@ function renderDetail(refresh = false) {
   }
   if (detail.remote_limitation) metaRow(dl, 'remote limitation', detail.remote_limitation);
 
-  renderTranscript(record);
-  renderRuns(state.runs.get(detail.task_id) || { items: [] });
+  if (redrawChat) renderTranscript(record);
+  renderRuns(runs || { items: [] });
   renderPending(thread.pending || []);
   renderArtifactSummary(detail.artifacts || {});
   refreshOpenArtifact(detail);
@@ -5257,6 +5264,7 @@ function renderDetail(refresh = false) {
   updateRestoreControls();
   if (record) {
     record.painted = inputs;
+    record.paintedConversation = conversation;
     record.paintedRuns = runsKey;
     record.paintedPublication = publicationKey;
   }
