@@ -2347,12 +2347,13 @@ function appendBreakableText(parent, text, delimiters) {
   parent.append(text.slice(start));
 }
 
-function commandPreview(command) {
+function commandPreview(command, { full = false } = {}) {
   const pre = el('pre', 'transcript-command');
-  const text = transcriptText(command, 3000);
+  // Approval must expose every character, even after the highlighting budget.
+  const text = full ? command.slice(0, 3000) : transcriptText(command, 3000);
   // Small, bounded visual accents for common shell tokens. Unmatched input
   // stays plain, including arbitrary markup and incomplete shell fragments.
-  const tokens = /"[^"\n]*"|'[^'\n]*'|https?:\/\/[^\s"']+|(?:^|[\s;|&])(--?[\w-]+|\d+(?:\.\d+)?\b)|(?:^|[;|&\n])[ \t]*([\w./+-]+)(?=$|[\s;|&])/g;
+  const tokens = /"[^"\n]*"|'[^'\n]*'|https?:\/\/[^\s"']+|(?:^|[\s;|&])(--?[\w-]+|\d+(?:\.\d+)?\b)|(?:^|[;|&\n])[ \t]*(?:[A-Za-z_]\w*=[\w./:+%-]*[ \t]+)*([\w./+-]+)(?=$|[\s;|&])/g;
   let end = 0;
   for (const match of text.matchAll(tokens)) {
     // Capture the word without the preceding separator. Keep this expression
@@ -2370,6 +2371,7 @@ function commandPreview(command) {
     if (pre.childNodes.length >= 160) break;
   }
   pre.append(text.slice(end));
+  if (full && command.length > text.length) pre.append(command.slice(text.length));
   return pre;
 }
 
@@ -2713,7 +2715,14 @@ function stepDescription(name, input) {
 }
 
 function commandName(command) {
-  const word = command.trim().split(/[\s;|&]/, 1)[0].split('/').pop();
+  // Ignore leading environment assignments for the visual label only. If a
+  // prefix needs shell interpretation, leave the label out of the timeline.
+  const words = command.trim().split(/[ \t]+/);
+  let index = 0;
+  while (/^[A-Za-z_]\w*=[\w./:+%-]*$/.test(words[index])) index++;
+  const first = (words[index] || '').split(/[\r\n;|&]/, 1)[0];
+  if (first.includes('=')) return '';
+  const word = first.split('/').pop();
   return /^[A-Za-z0-9._+-]{1,32}$/.test(word) ? word : '';
 }
 
@@ -5043,7 +5052,7 @@ function sortedKeys(object) {
 function approvalHeadline(tool) {
   if (tool === 'check_page') return t('Allow an offline browser check?');
   if (tool === 'create_table_report') return t('Create an offline report?');
-  if (shellToolNames.has(tool)) return t('coder wants to run a command');
+  if (shellToolNames.has(tool)) return t('Allow coder to run this command?');
   if (editToolNames.has(tool)) return t('coder wants to change files');
   if (readToolNames.has(tool)) return t('coder wants to read files');
   return t('coder wants to use {tool}', { tool: tool || t('(unnamed)') });
@@ -5094,16 +5103,14 @@ function approvalTargetSummary(tool, args) {
 // not narrate why a step is needed, the card still states plainly what
 // approving it allows and what stays protected, so consecutive approvals
 // never collapse into indistinguishable clicking.
-function approvalScopeSummary(tool, args) {
+function approvalScopeSummary(tool) {
   if (tool === 'check_page') {
     return t('Runs scripts from the listed files in a fresh browser profile. Page text and download samples may be sent to the model.');
   }
   if (shellToolNames.has(tool)) {
-    const command = args && typeof args.command === 'string' ? args.command : '';
-    if (command && shellCommandRisk(command) === 'dangerous') {
-      return t('Approving runs this shell command in the task workspace. This one matches the dangerous-command rules, so it can never be pre-authorized.');
-    }
-    return t('Approving runs this shell command in the task workspace sandbox. It cannot modify files outside the workspace.');
+    return state.selectedDetail?.in_place
+      ? t('This command will run in your original folder with the current task permissions.')
+      : t('This command will run in the task workspace with its current permissions.');
   }
   if (tool === 'write_file' || tool === 'edit_file' || tool === 'create_table_report') {
     if (state.selectedDetail?.in_place) return t('This task writes directly to your original folder.');
@@ -5119,26 +5126,34 @@ function approvalScopeSummary(tool, args) {
 }
 
 function approvalResponseInput(inputs, previous, rememberDraft) {
-  const label = el('label', '', t('Respond message (returned as a successful tool result without running the tool)'));
+  const label = el('label', '', t('The tool will not run. Your reply will be sent to coder as a successful tool result.'));
   const respondInput = el('textarea');
   respondInput.rows = 3;
-  respondInput.placeholder = t('Operator-authored tool result text. Use only when the tool must not execute.');
+  respondInput.placeholder = t('Enter the result or tell coder to finish with what it has.');
   const presetRow = el('div', 'respond-presets');
   const finishPreset = el('button', 'ghost small', t('Ask coder to finish with current results'));
   finishPreset.type = 'button';
   finishPreset.title = t('Fills a reply that skips this optional step and asks coder to finish with what it already has.');
   finishPreset.addEventListener('click', () => {
     respondInput.value = t('This step was skipped by the operator. Give the final answer now using existing results. Preserve operator edits. Do not request further tools.');
-    rememberDraft();
+    respondInput.dispatchEvent(new Event('input', { bubbles: true }));
     respondInput.focus();
   });
   presetRow.appendChild(finishPreset);
-  inputs.appendChild(presetRow);
   respondInput.value = previous || '';
   respondInput.addEventListener('input', rememberDraft);
   label.appendChild(respondInput);
-  inputs.appendChild(label);
+  inputs.append(label, presetRow);
   return respondInput;
+}
+
+// A clipped command can hide a second operation. Give it a visible way to
+// reveal the remainder even on systems that hide scrollbars.
+function updateApprovalOverflow() {
+  for (const command of document.querySelectorAll('#decisionDock .approval-preview .transcript-command')) {
+    const toggle = command.parentElement.querySelector('.approval-full');
+    if (toggle) toggle.hidden = !command.classList.contains('show-all') && command.scrollHeight <= command.clientHeight + 1;
+  }
 }
 
 function renderApprovalNode(container, key, request, path, threadID) {
@@ -5147,6 +5162,10 @@ function renderApprovalNode(container, key, request, path, threadID) {
   const head = el('div', 'approval-head');
   const icon = el('span', 'approval-icon');
   icon.setAttribute('aria-hidden', 'true');
+  const shell = shellToolNames.has(request.tool) && typeof request.args?.command === 'string';
+  const dangerous = shell && shellCommandRisk(request.args.command) === 'dangerous';
+  if (dangerous) node.classList.add('approval-dangerous');
+  icon.append(workIcon(dangerous ? 'warning' : 'shield'));
   head.appendChild(icon);
   const headCopy = el('div', 'approval-head-copy');
   headCopy.appendChild(el('div', 'approval-title', nestedKeys.length ? t('A delegated agent needs approval') : approvalHeadline(request.tool)));
@@ -5154,7 +5173,7 @@ function renderApprovalNode(container, key, request, path, threadID) {
   // approval for bash"); the friendly localized headline already carries that
   // meaning, so the raw string stays as audit evidence inside Technical
   // details instead of confronting a first-time operator in the subtitle.
-  const subtitle = [request.tool, request.agent ? t('delegated to {agent}', { agent: request.agent }) : ''].filter(Boolean).join(' · ');
+  const subtitle = [shell && !nestedKeys.length ? '' : request.tool, request.agent ? t('delegated to {agent}', { agent: request.agent }) : ''].filter(Boolean).join(' · ');
   if (subtitle) headCopy.appendChild(el('div', 'approval-subtitle', subtitle));
   head.appendChild(headCopy);
   node.appendChild(head);
@@ -5162,17 +5181,40 @@ function renderApprovalNode(container, key, request, path, threadID) {
   if (!nestedKeys.length && !reviewed) {
     const targetLine = approvalTargetSummary(request.tool, request.args);
     if (targetLine) node.appendChild(el('div', 'approval-target-line', targetLine));
-    const scopeLine = approvalScopeSummary(request.tool, request.args);
-    if (scopeLine) node.appendChild(el('div', 'approval-scope-line muted small', scopeLine));
+    const scope = approvalScopeSummary(request.tool);
+    if (scope) headCopy.appendChild(el('div', 'approval-scope-line muted small', scope));
+    if (dangerous) headCopy.appendChild(el('div', 'approval-risk small',
+      t('The requested command matches a high-risk rule. Repeat permission is unavailable.')));
     const preview = el('div', 'approval-preview');
-    appendToolStepInput(preview, request.tool, request.args);
+    if (shell) {
+      const { command, run_in_background } = request.args;
+      const label = run_in_background ? t('command · background') : t('command');
+      const section = el('div', 'transcript-step-input transcript-step-section');
+      const heading = stepHeading('terminal', label);
+      const code = commandPreview(command, { full: true });
+      const toggle = el('button', 'ghost approval-full', t('Show full command'));
+      toggle.type = 'button';
+      toggle.hidden = true;
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.addEventListener('click', () => {
+        const open = code.classList.toggle('show-all');
+        toggle.setAttribute('aria-expanded', String(open));
+        toggle.textContent = open ? t('Collapse') : t('Show full command');
+        code.scrollTop = 0;
+      });
+      heading.append(el('span', 'transcript-tool-name', request.tool), toggle, stepCopy(() => command, t('Copy command')));
+      section.append(heading, code);
+      preview.classList.add('transcript-step-record');
+      preview.append(section);
+    } else appendToolStepInput(preview, request.tool, request.args);
     if (!preview.childNodes.length && toolInputPreview(request.args)) preview.appendChild(el('pre', 'transcript-code', toolInputPreview(request.args)));
-    // Long commands and file previews scroll independently inside the approval card.
+    // Allow keyboard users to scroll long previews.
     for (const block of preview.querySelectorAll('pre')) block.tabIndex = 0;
     if (preview.childNodes.length) node.appendChild(preview);
   }
-  const raw = el('details', 'approval-raw');
-  raw.appendChild(el('summary', '', t('Technical details')));
+  const standard = !nestedKeys.length && !reviewed;
+  const raw = el(standard ? 'div' : 'details', 'approval-raw');
+  if (!standard) raw.appendChild(el('summary', '', t('Technical details')));
   raw.appendChild(el('div', 'key', key));
   const rawRequest = el('pre', 'json-preview', approvalPreview(request));
   rawRequest.tabIndex = 0;
@@ -5197,6 +5239,7 @@ function renderApprovalNode(container, key, request, path, threadID) {
     const grantKey = approvalGrantKey(request.tool, request.args, threadID);
     const autoKey = approvalDraftKey(threadID, path);
     if (grantKey && state.approvalGrants.has(grantKey) && !state.autoSubmittedApprovals.has(autoKey)
+        && !state.approvalDrafts.has(autoKey)
         && allowed.includes('approve') && !state.answeringApproval && path.length === 1) {
       state.autoSubmittedApprovals.add(autoKey);
       // Submission is not execution evidence.
@@ -5210,215 +5253,276 @@ function renderApprovalNode(container, key, request, path, threadID) {
       });
       return;
     }
-    const draftKey = approvalDraftKey(threadID, path);
-    const draft = state.approvalDrafts.get(draftKey) || { args: '', response: '' };
-    let editInput = null;
-    let respondInput = null;
-    let pathInput = null;
-    const rememberDraft = () => {
-      const next = {
-        args: editInput ? editInput.value : '',
-        response: respondInput ? respondInput.value : '',
-        path: pathInput?.value,
-      };
-      if (!next.args && !next.response && !editInput?.dataset.inlineKind) state.approvalDrafts.delete(draftKey);
-      else state.approvalDrafts.set(draftKey, next);
-    };
-
-    const actions = el('div', 'row approval-actions');
-    const addDecision = (type, label, className) => {
-      if (!allowed.includes(type)) return;
-      const button = el('button', className, label);
-      button.type = 'button';
-      button.dataset.decision = type;
-      button.addEventListener('click', () => queueApprovalDecision(threadID, path, type));
-      actions.appendChild(button);
-    };
-    addDecision('approve', t('Approve'), 'approval-approve');
-    if (allowed.includes('approve') && grantKey && path.length === 1) {
-      const sessionButton = el('button', 'secondary approval-grant', t('Allow repeats of this exact command in this task'));
-      sessionButton.type = 'button';
-      sessionButton.dataset.decision = 'approve-session';
-      sessionButton.addEventListener('click', async () => {
-        state.autoSubmittedApprovals.add(autoKey);
-        const accepted = await queueApprovalDecision(threadID, path, 'approve');
-        if (accepted && state.selectedDetail?.thread_id === threadID) state.approvalGrants.add(grantKey);
-      });
-      actions.appendChild(sessionButton);
-    }
-    addDecision('reject', t('Reject'), 'danger');
-    if (actions.childNodes.length) node.appendChild(actions);
-
-    if (allowed.includes('edit') || allowed.includes('respond')) {
-      // Editing arguments or answering in place of the tool are expert
-      // escape hatches. Keep them one click away, and open automatically when
-      // the operator already has a draft so a refresh never hides their text.
-      const more = el('details', 'approval-more');
-      more.appendChild(el('summary', '', t('More options')));
-      more.open = state.approvalDrafts.has(draftKey);
-      const inputs = el('div', 'approval-inputs');
-      if (allowed.includes('edit')) {
-        // Industry-standard editable approvals (Devin: "press e to edit the
-        // command") never make the operator hand-write tool-args JSON. Shell
-        // commands and file writes get purpose-built fields that produce the
-        // replacement JSON structurally; only exotic argument shapes fall
-        // back to raw JSON.
-        const commandValue = request.args && typeof request.args.command === 'string' ? request.args.command : '';
-        const contentValue = request.args && typeof request.args.content === 'string' ? request.args.content : '';
-        const pathValue = request.args && typeof request.args.path === 'string' ? request.args.path : '';
-        if (shellToolNames.has(request.tool) && commandValue) {
-          const label = el('label', '', t('Edit the command before running'));
-          editInput = el('textarea');
-          editInput.dataset.inlineKind = 'command';
-          editInput.rows = 3;
-          editInput.value = state.approvalDrafts.has(draftKey) ? draft.args : commandValue;
-          const commandHint = el('div', 'edit-validation-hint muted small');
-          const validateCommand = () => {
-            // C19: the operator is approving whatever ends up in this field, so
-            // the card must say when the edit emptied the command, changed the
-            // target of the original request, or re-classified the risk.
-            const value = editInput.value.trim();
-            const notes = [];
-            if (!value) notes.push(t('The command is empty; approving runs nothing and looks like an approval mistake.'));
-            if (value && value !== commandValue.trim()) notes.push(t('This no longer matches the original command — approving runs the edited version, not what coder asked for.'));
-            if (value && shellCommandRisk(value) === 'dangerous' && shellCommandRisk(commandValue) !== 'dangerous') {
-              notes.push(t('The edited command matches the dangerous-command rules even though the original did not.'));
-            }
-            commandHint.textContent = notes.join(' ');
-            editInput.classList.toggle('invalid', !value);
-          };
-          editInput.addEventListener('input', () => {
-            rememberDraft();
-            validateCommand();
-          });
-          validateCommand();
-          label.appendChild(editInput);
-          inputs.appendChild(label);
-          inputs.appendChild(el('div', 'muted small', t('The edited command replaces the original exactly; unrelated arguments are preserved.')));
-          inputs.appendChild(commandHint);
-        } else if (request.tool === 'write_file' && pathValue) {
-          const pathLabel = el('label', '', t('Target path'));
-          pathInput = el('input');
-          pathInput.type = 'text';
-          pathInput.dataset.inlineKind = 'path';
-          pathInput.value = draft.path ?? pathValue;
-          pathLabel.appendChild(pathInput);
-          inputs.appendChild(pathLabel);
-          const label = el('label', '', t('File content to write'));
-          editInput = el('textarea');
-          editInput.dataset.inlineKind = 'content';
-          editInput.rows = 6;
-          editInput.value = state.approvalDrafts.has(draftKey) ? draft.args : contentValue;
-          editInput.addEventListener('input', rememberDraft);
-          const pathHint = el('div', 'edit-validation-hint muted small');
-          const validatePath = () => {
-            const value = pathInput.value.trim();
-            const notes = [];
-            if (!value) notes.push(t('The target path is empty; the edit cannot be approved like this.'));
-            else if (value !== pathValue) notes.push(t('The target file changed from {original} — approving writes to the new path.', { original: pathValue }));
-            pathHint.textContent = notes.join(' ');
-            pathInput.classList.toggle('invalid', !value);
-          };
-          pathInput.addEventListener('input', () => {
-            rememberDraft();
-            validatePath();
-          });
-          validatePath();
-          label.appendChild(editInput);
-          inputs.appendChild(label);
-          inputs.appendChild(pathHint);
-        } else {
-          const label = el('label', '', t('Replacement args JSON for Edit (required; sent exactly as entered)'));
-          editInput = el('textarea');
-          editInput.rows = 4;
-          editInput.placeholder = t('Enter the complete replacement tool input as JSON. Approve instead when the original input is already correct.');
-          editInput.value = draft.args;
-          const jsonHint = el('div', 'edit-validation-hint muted small');
-          const validateJson = () => {
-            const value = editInput.value.trim();
-            if (!value) {
-              jsonHint.textContent = '';
-              return;
-            }
-            try {
-              const parsed = JSON.parse(value);
-              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                jsonHint.textContent = t('The replacement must be a JSON object with the tool arguments.');
-              } else {
-                jsonHint.textContent = '';
-              }
-            } catch (err) {
-              jsonHint.textContent = t('Not valid JSON yet: {error}', { error: err.message.slice(0, 80) });
-            }
-          };
-          editInput.addEventListener('input', () => {
-            rememberDraft();
-            validateJson();
-          });
-          validateJson();
-          label.appendChild(editInput);
-          inputs.appendChild(label);
-          inputs.appendChild(jsonHint);
-        }
-      }
-      if (allowed.includes('respond')) {
-        respondInput = approvalResponseInput(inputs, draft.response, rememberDraft);
-      }
-      more.appendChild(inputs);
-      const expertActions = el('div', 'row approval-actions');
-      if (allowed.includes('edit')) {
-        const button = el('button', 'secondary', t('Edit and run'));
-        button.type = 'button';
-        button.dataset.decision = 'edit';
-        button.addEventListener('click', () => {
-          const kind = editInput.dataset.inlineKind || '';
-          if (kind === 'command') {
-            if (!editInput.value.trim()) return editInput.focus();
-            const merged = Object.assign({}, request.args || {}, { command: editInput.value });
-            queueApprovalEdit(threadID, path, JSON.stringify(merged), draftKey);
-          } else if (kind === 'content') {
-            if (!pathInput.value.trim()) return pathInput.focus();
-            const merged = Object.assign({}, request.args || {}, {
-              path: pathInput.value,
-              content: editInput.value,
-            });
-            queueApprovalEdit(threadID, path, JSON.stringify(merged), draftKey);
-          } else {
-            queueApprovalEdit(threadID, path, editInput.value, draftKey);
-          }
-        });
-        expertActions.appendChild(button);
-      }
-      if (allowed.includes('respond')) {
-        const button = el('button', 'danger', t('Respond without running'));
-        button.type = 'button';
-        button.dataset.decision = 'respond';
-        button.addEventListener('click', () => queueApprovalRespond(threadID, path, respondInput.value, draftKey));
-        expertActions.appendChild(button);
-      }
-      // Clicking the original Approve after typing an edit must not execute
-      // the unedited command. Keep the actual decision next to the draft.
-      const syncDecision = () => {
-        const kind = editInput?.dataset.inlineKind;
-        const original = request.args || {};
-        const changed = kind === 'command' ? editInput.value !== original.command
-          : kind === 'content' ? pathInput.value !== original.path || editInput.value !== original.content
-          : !!editInput?.value.trim();
-        for (const button of actions.querySelectorAll('[data-decision^="approve"]')) button.hidden = changed;
-        const edit = expertActions.querySelector('[data-decision="edit"]');
-        if (edit) edit.disabled = state.answeringApproval || (pathInput ? !pathInput.value.trim() : !editInput.value.trim());
-      };
-      inputs.addEventListener('input', syncDecision);
-      syncDecision();
-      more.appendChild(expertActions);
-      node.appendChild(more);
-    }
-    if (!node.querySelector('button[data-decision]')) {
-      node.appendChild(el('div', 'muted small', t('This approval requires a decision type the console does not edit yet; use the CLI/TUI.')));
-    }
+    mountApprovalChoices(node, request, raw, path, threadID, grantKey);
   }
-  node.appendChild(raw);
+  if (!standard) node.appendChild(raw);
   container.appendChild(node);
+}
+
+function approvalEditor(inputs, request, draft, rememberDraft) {
+  let editInput, pathInput;
+  const commandValue = request.args && typeof request.args.command === 'string' ? request.args.command : '';
+  const contentValue = request.args && typeof request.args.content === 'string' ? request.args.content : '';
+  const pathValue = request.args && typeof request.args.path === 'string' ? request.args.path : '';
+  if (shellToolNames.has(request.tool) && commandValue) {
+    const label = el('label');
+    editInput = el('textarea');
+    editInput.setAttribute('aria-label', t('Edit the command before running'));
+    editInput.dataset.inlineKind = 'command';
+    editInput.rows = 3;
+    editInput.defaultValue = commandValue;
+    editInput.value = draft?.args ?? commandValue;
+    editInput.spellcheck = false;
+    const commandHint = el('div', 'edit-validation-hint muted small');
+    const validateCommand = () => {
+      // C19: the operator is approving whatever ends up in this field, so
+      // the card must say when the edit emptied the command, changed the
+      // target of the original request, or re-classified the risk.
+      const value = editInput.value.trim();
+      const notes = [];
+      if (!value) notes.push(t('Enter a command to continue.'));
+      if (value && editInput.value !== commandValue) notes.push(t('Only the edited command will run. Other arguments stay the same.'));
+      if (value && shellCommandRisk(value) === 'dangerous' && shellCommandRisk(commandValue) !== 'dangerous') {
+        notes.push(t('Your changes match a high-risk command rule. Review them before running.'));
+      }
+      commandHint.textContent = notes.join(' ');
+      editInput.classList.toggle('invalid', !value);
+    };
+    editInput.addEventListener('input', () => {
+      rememberDraft();
+      validateCommand();
+    });
+    validateCommand();
+    label.appendChild(editInput);
+    inputs.appendChild(label);
+    inputs.appendChild(commandHint);
+  } else if (request.tool === 'write_file' && pathValue) {
+    const pathLabel = el('label', '', t('Target path'));
+    pathInput = el('input');
+    pathInput.type = 'text';
+    pathInput.dataset.inlineKind = 'path';
+    pathInput.defaultValue = pathValue;
+    pathInput.value = draft?.path ?? pathValue;
+    pathLabel.appendChild(pathInput);
+    inputs.appendChild(pathLabel);
+    const label = el('label', '', t('File content to write'));
+    editInput = el('textarea');
+    editInput.dataset.inlineKind = 'content';
+    editInput.rows = 6;
+    editInput.defaultValue = contentValue;
+    editInput.value = draft?.args ?? contentValue;
+    editInput.addEventListener('input', rememberDraft);
+    const pathHint = el('div', 'edit-validation-hint muted small');
+    const validatePath = () => {
+      const value = pathInput.value.trim();
+      const notes = [];
+      if (!value) notes.push(t('The target path is empty; the edit cannot be approved like this.'));
+      else if (value !== pathValue) notes.push(t('The target file changed from {original} — approving writes to the new path.', { original: pathValue }));
+      pathHint.textContent = notes.join(' ');
+      pathInput.classList.toggle('invalid', !value);
+    };
+    pathInput.addEventListener('input', () => {
+      rememberDraft();
+      validatePath();
+    });
+    validatePath();
+    label.appendChild(editInput);
+    inputs.appendChild(label);
+    inputs.appendChild(pathHint);
+  } else {
+    const label = el('label', '', t('Replacement args JSON for Edit (required; sent exactly as entered)'));
+    editInput = el('textarea');
+    editInput.rows = 4;
+    editInput.placeholder = t('Enter the complete replacement tool input as JSON. Approve instead when the original input is already correct.');
+    editInput.value = draft?.args ?? '';
+    const jsonHint = el('div', 'edit-validation-hint muted small');
+    const validateJson = () => {
+      const value = editInput.value.trim();
+      if (!value) {
+        jsonHint.textContent = '';
+        return;
+      }
+      try {
+        const parsed = JSON.parse(value);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          jsonHint.textContent = t('The replacement must be a JSON object with the tool arguments.');
+        } else {
+          jsonHint.textContent = '';
+        }
+      } catch (err) {
+        jsonHint.textContent = t('Not valid JSON yet: {error}', { error: err.message.slice(0, 80) });
+      }
+    };
+    editInput.addEventListener('input', () => {
+      rememberDraft();
+      validateJson();
+    });
+    validateJson();
+    label.appendChild(editInput);
+    inputs.appendChild(label);
+    inputs.appendChild(jsonHint);
+  }
+  return { editInput, pathInput };
+}
+
+// Each alternative replaces the one-time decision. No action that authorizes
+// the original request should be clickable while an operator edits or replies.
+function mountApprovalChoices(node, request, raw, path, threadID, grantKey) {
+  const allowed = Array.isArray(request.allowed) ? request.allowed : [];
+  const draftKey = approvalDraftKey(threadID, path);
+  const draft = state.approvalDrafts.get(draftKey);
+  const original = request.args || {};
+  const preview = node.querySelector('.approval-preview');
+  const title = node.querySelector('.approval-title');
+  const question = title.textContent;
+  const actions = el('div', 'approval-actions approval-footer');
+  const tools = el('div', 'approval-tools');
+  const choices = el('div', 'approval-choices');
+  actions.append(tools, choices);
+
+  const panels = new Map();
+  const addPanel = (mode, icon, label, pane) => {
+    const button = el('button', 'ghost', label);
+    button.type = 'button';
+    button.prepend(workIcon(icon));
+    button.dataset.approvalPanel = mode;
+    button.addEventListener('click', () => display(mode, true));
+    tools.append(button);
+    panels.set(mode, { pane, button, label });
+    node.append(pane);
+  };
+  const decision = (mode, type, label, className, handler) => {
+    const button = el('button', className, label);
+    button.type = 'button';
+    button.dataset.decision = type;
+    button.dataset.forMode = mode;
+    button.addEventListener('click', async () => {
+      if (!node.isConnected || state.answeringApproval || node.dataset.mode !== mode) return;
+      const contents = [...button.childNodes];
+      button.textContent = t('Submitting…');
+      try { await handler(); }
+      finally { button.replaceChildren(...contents); }
+    });
+    choices.append(button);
+    return button;
+  };
+  const back = el('button', 'secondary');
+  back.type = 'button';
+  back.dataset.approvalPanel = 'review';
+  choices.append(back);
+  if (allowed.includes('reject')) {
+    decision('review', 'reject', t('Reject'), 'secondary approval-reject',
+      () => queueApprovalDecision(threadID, path, 'reject'));
+  }
+  if (allowed.includes('approve')) {
+    const once = decision('review', 'approve', t('Allow once'), 'approval-approve',
+      () => queueApprovalDecision(threadID, path, 'approve'));
+    once.prepend(workIcon('check'));
+  }
+
+  let editInput, pathInput, respondInput, comparison;
+  const rememberDraft = () => {
+    state.approvalDrafts.set(draftKey, {
+      mode: node.dataset.mode, args: editInput?.value, path: pathInput?.value, response: respondInput?.value,
+    });
+  };
+  // Keep validation in force when a different request finishes submitting.
+  const setBlocked = (button, blocked) => {
+    button.dataset.reviewBlocked = String(blocked);
+    button.disabled = blocked || state.answeringApproval;
+  };
+  if (allowed.includes('edit')) {
+    const inputs = el('div', 'approval-inputs approval-edit');
+    ({ editInput, pathInput } = approvalEditor(inputs, request, draft, rememberDraft));
+    const kind = editInput.dataset.inlineKind;
+    if (preview && kind === 'command') {
+      comparison = el('details', 'approval-compare');
+      comparison.append(el('summary', '', t('Original command')));
+      inputs.append(comparison);
+    }
+    addPanel('edit', 'pencil', kind === 'command' ? t('Edit command') : t('Edit input'), inputs);
+    const editedArgs = () => {
+      if (kind === 'command') return JSON.stringify({ ...original, command: editInput.value });
+      if (kind === 'content') return JSON.stringify({ ...original, path: pathInput.value, content: editInput.value });
+      return editInput.value;
+    };
+    const commit = decision('edit', 'edit', t('Edit and run'), 'approval-approve',
+      () => queueApprovalEdit(threadID, path, editedArgs(), draftKey));
+    const validate = () => {
+      let blocked;
+      if (kind === 'command') blocked = !editInput.value.trim() || editInput.value === original.command;
+      else if (kind === 'content') blocked = !pathInput.value.trim() ||
+        (pathInput.value === original.path && editInput.value === original.content);
+      else {
+        try { parseApprovalArgs(editInput.value); blocked = false; }
+        catch { blocked = true; }
+      }
+      setBlocked(commit, blocked);
+    };
+    inputs.addEventListener('input', validate);
+    validate();
+  }
+  if (allowed.includes('respond')) {
+    const response = el('div', 'approval-inputs approval-response');
+    addPanel('respond', 'reply', t('Reply instead'), response);
+    respondInput = approvalResponseInput(response, draft?.response, rememberDraft);
+    const send = decision('respond', 'respond', t('Respond without running'), 'approval-approve',
+      () => queueApprovalRespond(threadID, path, respondInput.value, draftKey));
+    const validate = () => setBlocked(send, !respondInput.value.trim());
+    respondInput.addEventListener('input', validate);
+    validate();
+  }
+  if (grantKey && path.length === 1 && allowed.includes('approve')) {
+    const explanation = el('div', 'approval-repeat', t('Allow this command now and automatically allow identical requests in this task while this tab stays open.'));
+    addPanel('repeat', 'repeat', t('Repeat permission'), explanation);
+    decision('repeat', 'approve-session', t('Allow repeats of this exact command in this task'), 'approval-approve', async () => {
+      state.autoSubmittedApprovals.add(draftKey);
+      const accepted = await queueApprovalDecision(threadID, path, 'approve');
+      if (accepted && state.selectedDetail?.thread_id === threadID) state.approvalGrants.add(grantKey);
+    });
+  }
+  addPanel('details', 'code', t('Technical details'), raw);
+  if (!choices.querySelector('[data-decision]')) {
+    node.append(el('div', 'muted small', t('This approval requires a decision type the console does not edit yet; use the CLI/TUI.')));
+  }
+  node.append(actions);
+
+  function display(mode, focus) {
+    const active = panels.get(mode);
+    const previous = panels.get(node.dataset.mode);
+    node.dataset.mode = mode;
+    title.textContent = active ? active.label : question;
+    if (comparison) {
+      if (mode === 'edit') comparison.append(preview);
+      else if (comparison.contains(preview)) {
+        comparison.open = false;
+        panels.get('edit').pane.before(preview);
+      }
+    }
+    if (preview) preview.hidden = (mode === 'edit' && !comparison) || mode === 'details';
+    tools.hidden = !!active;
+    back.hidden = !active;
+    back.textContent = mode === 'details' ? t('Back to preview') : t('Cancel');
+    for (const [key, panel] of panels) panel.pane.hidden = key !== mode;
+    for (const button of choices.querySelectorAll('[data-decision]')) button.hidden = button.dataset.forMode !== mode;
+    if (!focus) return;
+    const target = mode === 'edit' ? pathInput || editInput : mode === 'respond' ? respondInput
+      : mode === 'details' ? raw.querySelector('pre') : active ? back : previous?.button;
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: 'nearest' });
+  }
+  back.addEventListener('click', () => {
+    if (node.dataset.mode === 'edit' || node.dataset.mode === 'respond') {
+      for (const input of [editInput, pathInput, respondInput]) {
+        if (!input) continue;
+        input.value = input.defaultValue;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      state.approvalDrafts.delete(draftKey);
+    }
+    display('review', true);
+  });
+  display(panels.has(draft?.mode) ? draft.mode : 'review', false);
 }
 
 function approvalDraftKey(threadID, path) {
@@ -5476,7 +5580,8 @@ function discardApprovalDraftDuringQueue(draftKey) {
 }
 
 function setApprovalButtonsDisabled(disabled) {
-  for (const button of document.querySelectorAll('button[data-decision]')) {
+  $('pendingList').setAttribute('aria-busy', String(disabled));
+  for (const button of document.querySelectorAll('button[data-decision], button[data-approval-panel], .approval-inputs .respond-presets button')) {
     button.disabled = disabled || button.dataset.reviewBlocked === 'true';
   }
   // Decision textareas are inputs to the same immutable answer. Leaving them
@@ -6122,7 +6227,10 @@ function renderPending(pending) {
   // changed key/prompt/effect/thread still rebuilds the decision surface.
   const title = pending.length > 1 ? t('Decisions needed ({count})', { count: pending.length })
     : pending[0]?.unknown ? t('Check the last step') : t('Needs your decision');
-  $('pendingTitle').textContent = $('dialogDecisionTitle').textContent = $('pendingNotice').textContent = title;
+  $('pendingTitle').textContent = $('dialogDecisionTitle').textContent = title;
+  const prompt = pending.length === 1 && pending[0].prompt;
+  $('pendingNotice').textContent = shellToolNames.has(prompt?.tool) && typeof prompt.args?.command === 'string'
+    ? [t('Run command'), commandName(prompt.args.command)].filter(Boolean).join(' · ') : title;
   updateMobileComposerInset();
   const renderKey = JSON.stringify({
     task: detail.task_id || '',
@@ -6133,6 +6241,9 @@ function renderPending(pending) {
   });
   if (renderKey === state.pendingRenderKey) return;
   state.pendingRenderKey = renderKey;
+  const expand = $('expandDecision');
+  dock.querySelector('.decision-heading').append(expand);
+  dock.classList.remove('single-approval');
   box.textContent = '';
   if (!pending.length) {
     box.appendChild(el('div', 'empty', t('No pending approvals.')));
@@ -6167,6 +6278,14 @@ function renderPending(pending) {
     }
     box.appendChild(card);
   }
+  // A single request already has its own question. Keep the same expand
+  // control and live form when moving between chat and the full review.
+  const head = pending.length === 1 && box.querySelector('.pending > .approval-node[data-mode] > .approval-head');
+  if (head) {
+    dock.classList.add('single-approval');
+    head.append(expand);
+  }
+  requestAnimationFrame(updateApprovalOverflow);
   // A refresh can replace the controls while queue admission is still in
   // flight. Newly created DOM nodes start enabled even though the original
   // click disabled their predecessors, so reapply the admission state after
@@ -9338,6 +9457,7 @@ function install() {
     const observer = new ResizeObserver(updateMobileComposerInset);
     observer.observe(document.querySelector('.chat-composer'));
     observer.observe($('chatRunStatus'));
+    new ResizeObserver(updateApprovalOverflow).observe($('pendingList'));
   }
   autosizeComposer();
   $('cancelRevisionEdit').addEventListener('click', cancelQueuedMessageEdit);
@@ -9564,6 +9684,8 @@ function install() {
   // Move the live form instead of cloning it. The same decision, draft and
   // disabled state are used before, during and after the enlarged preview.
   const review = $('decisionDialog');
+  $('expandDecision').prepend(workIcon('expand'));
+  $('reviewPending').prepend(workIcon('shield'));
   $('expandDecision').onclick = $('reviewPending').onclick = () => {
     if (review.open || $('reviewPending').classList.contains('hidden')) return;
     $('decisionError').textContent = '';
@@ -9573,7 +9695,12 @@ function install() {
   };
   $('closeDecision').onclick = () => review.close();
   review.addEventListener('close', () => {
-    if (!review.open) $('decisionDock').appendChild($('pendingList'));
+    if (!review.open) {
+      $('decisionDock').appendChild($('pendingList'));
+      if (document.activeElement === document.body && !$('decisionDock').classList.contains('hidden')) {
+        $('expandDecision').focus({ preventScroll: true });
+      }
+    }
   });
   $('openDeliveryButton').addEventListener('click', () => {
     const target = $('openDeliveryButton').dataset.targetTab || 'delivery';
