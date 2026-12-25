@@ -115,7 +115,7 @@ func withTablePreviews(req *agent.ModelRequest) *agent.ModelRequest {
 				strings.Contains(text, `<table id="detail"`) && strings.Contains(text, `const data = {"Columns":`):
 				// First show the requested source normally. Bound the repeated
 				// report dump once the agent has had time to inspect it.
-				sample = commandExcerpt(text, 1400, 1500, "Earlier report source excerpt. Use read_file for exact lines. Inspect the live page with check_page.")
+				sample = commandExcerpt(reportOutputPreview(text), 1400, 1500, "Earlier report source excerpt. Use read_file for exact lines. Inspect the live page with check_page.")
 			case b.ToolName == "check_page" && i < boundary && len(text) > 2400:
 				sample = priorExcerpt(text)
 			case activePlan && b.ToolName == "check_page" && i+4 < len(req.Messages) && len(text) > 4096:
@@ -181,19 +181,55 @@ func commandExcerpt(text string, first, last int, note string) string {
 	return text[:head] + fmt.Sprintf("\n[Coder omitted %d bytes. %s]\n", tail-head, note) + text[tail:]
 }
 
+// Reports created by earlier releases put the detail table, summary,
+// filter index and language flag on one line. A field can itself contain
+// quotes, braces and declaration-like text. Decode exactly one JSON value
+// so that hiding the data never implies the rest of the line is disposable.
+func reportLinePreview(line, assignment string) (string, bool) {
+	before, literal, ok := strings.Cut(line, assignment)
+	if !ok || len(literal) <= 4096 || !strings.HasPrefix(literal, `{"Columns":`) || !strings.Contains(literal, `"Rows":`) {
+		return line, false
+	}
+	dec := json.NewDecoder(strings.NewReader(literal))
+	var table json.RawMessage
+	if dec.Decode(&table) != nil {
+		// A truncated observation does not tell us where the data ends.
+		return before + assignment + "[incomplete table preview, trailing code unknown]", true
+	}
+	if len(table) <= 4096 {
+		return line, false
+	}
+	return before + assignment + "[table omitted]" + literal[dec.InputOffset():], true
+}
+
 func reportOutputPreview(text string) string {
-	if len(text) <= 4096 || !strings.Contains(text, `const data = {"Columns":`) && !strings.Contains(text, `<table id="detail"`) {
+	if len(text) <= 4096 || !strings.Contains(text, `const data = {"Columns":`) && !strings.Contains(text, `const summary = {"Columns":`) && !strings.Contains(text, `<table id="detail"`) {
 		return text
 	}
 	lines := strings.Split(text, "\n")
+	omitted := false
 	for i, line := range lines {
-		if len(line) > 4096 && strings.Contains(line, `const data = {"Columns":`) && strings.Contains(line, `"Rows":`) {
-			lines[i] = "[Coder preview only: embedded report dataset omitted here. The original HTML still contains all rows. Compare its download with the source CSV using check_page.]"
-		} else if len(line) > 4096 && strings.Contains(line, `<table id="detail"`) && strings.Count(line, "<tr>") > 10 {
-			lines[i] = commandExcerpt(line, 660, 240, "Partial HTML preview. The original report is unchanged.")
+		if len(line) <= 4096 {
+			continue
 		}
+		if strings.Contains(line, `<table id="detail"`) && strings.Count(line, "<tr>") > 10 {
+			lines[i] = commandExcerpt(line, 660, 240, "Partial HTML preview. The original report is unchanged.")
+			continue
+		}
+		for _, prefix := range []string{"const data = ", "const summary = ", ", summary = "} {
+			var clipped bool
+			line, clipped = reportLinePreview(line, prefix)
+			omitted = omitted || clipped
+		}
+		lines[i] = line
 	}
-	return strings.Join(lines, "\n")
+	preview := strings.Join(lines, "\n")
+	if omitted {
+		// Keep this warning before any downstream head/tail truncation.
+		const note = "[Coder preview: embedded report dataset omitted. Read the original. Replace only the JSON value, never the whole line. Preserve any trailing summary, index and zh declarations. Verify with check_page.]\n"
+		preview = note + preview
+	}
+	return preview
 }
 
 // Do not replay the full body and the same table on every later call.

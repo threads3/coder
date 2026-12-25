@@ -45,6 +45,9 @@ func TestAcceptanceRepairsBeforeDelivery(t *testing.T) {
 		case 3:
 			sseTool(w, "check", checkAcceptance, evidenceOne)
 		case 4:
+			if strings.Contains(requestToolText(req), "All planned checks have current evidence") {
+				t.Error("delivery suggested after a failed check")
+			}
 			if !bytes.Contains(req.Messages[len(req.Messages)-1].Content, []byte("failed")) {
 				t.Errorf("missing failed check: %s", req.Messages[len(req.Messages)-1].Content)
 			}
@@ -64,6 +67,10 @@ func TestAcceptanceRepairsBeforeDelivery(t *testing.T) {
 		case 8:
 			sseTool(w, "check", checkAcceptance, `{"checks":[{"id":1,"evidence":2,"match":"Total 17"}]}`)
 		case 9:
+			last := string(req.Messages[len(req.Messages)-1].Content)
+			if !strings.Contains(last, "deliver now") || !strings.Contains(last, "invalidates these checks") || !strings.Contains(last, "git_status") {
+				t.Error("missing delivery guidance in successful comparison result")
+			}
 			sseReply(w, map[string]any{"content": "Corrected and verified"}, "stop")
 		case 10:
 			sseReply(w, map[string]any{"content": "Next question"}, "stop")
@@ -107,7 +114,10 @@ func TestAcceptanceBoundedAndHonest(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var n atomic.Int32
-			s := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, _ modelRequest) {
+			s := interactiveFixture(t, func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+				if strings.Contains(requestToolText(req), "All planned checks have current evidence") {
+					t.Error("missing or blocked evidence cannot trigger a successful handoff")
+				}
 				switch i := n.Add(1); {
 				case i == 1:
 					sseTool(w, "plan", planAcceptance, filePlan)

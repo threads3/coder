@@ -385,6 +385,11 @@ func (s acceptanceState) commit(ctx context.Context, kind string) (tool.Result, 
 	}
 	if kind == "check" && s.unfinished() {
 		b.WriteString(s.summary() + s.repairAdvice())
+	} else if kind == "check" && !slices.ContainsFunc(s.rows, func(row checkRow) bool { return row.Status != "passed" }) {
+		// A long run can put the system guidance far from the actual
+		// decision. Explain the cost of another command at the decision
+		// point, without suppressing tools needed for any remaining work.
+		b.WriteString("All planned checks have current evidence. If the request is fulfilled, deliver now and state any limits. A new shell command (even git status or another test) invalidates these checks. For requested Git inspection use git_status or git_diff if available. If further edits are required, verify the saved version again.")
 	}
 	if kind == "plan" {
 		b.WriteString("Perform the work now. Run all final tests in ONE command joined by && before page checks. Cite their separate output lines from that same E number. Use git_status/git_diff for inspection. Every bash retires test and file evidence. Page results can be rechecked if unchanged.")

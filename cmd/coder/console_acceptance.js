@@ -507,10 +507,11 @@ const acceptanceUI = (() => {
           const sizes = csvObservations(row).map(({width,csv,label}) => {
             if (!Number.isSafeInteger(width) || csv.unavailable) return label;
             measured = true;
-            return t('{width} px · {rows} data rows × {cols} columns', {width, rows:csv.data_rows, cols:csv.columns});
+            return t('{width}px · {rows} rows × {cols} columns', {width, rows:csv.data_rows, cols:csv.columns});
           });
           const line = el('span', 'acceptance-scope-line', '#' + id + ' · ' +
             (sizes.length ? [...new Set(sizes)].join(' / ') : row.export_scope || row.goal));
+          if (sizes.length) line.classList.add('acceptance-sizes');
           line.dir = 'auto';
           body.append(line);
         }

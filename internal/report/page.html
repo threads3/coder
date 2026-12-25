@@ -92,7 +92,10 @@ tbody.records td.wide{grid-column:1/-1}
 </main>
 <script>
 'use strict';
-const data = {{.Detail}}, summary = {{.Summary}}, index = {{.Filter}}, zh = {{.Chinese}};
+const index = {{.Filter}};
+const zh = {{.Chinese}};
+const summary = {{.Summary}};
+const data = {{.Detail}};
 const byID = id => document.getElementById(id);
 const number = /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)$/;
 function setup(id, table) {

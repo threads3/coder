@@ -61,3 +61,29 @@ func TestMobileLabelsRespectTextAndBoundedPreviews(t *testing.T) {
 		t.Fatalf("oversized headers need a plain preview: %v", err)
 	}
 }
+
+func TestReportSettingsSurviveReplacingTheDetailLine(t *testing.T) {
+	detail := Table{Columns: []string{"ID", "Region"}, Rows: [][]string{{"01", "North"}}}
+	summary := Table{Columns: []string{"Total"}, Rows: [][]string{{"1"}}}
+	raw, err := Render(Page{Title: "Report", Detail: detail, Summary: &summary, FilterBy: "Region", Chinese: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(raw), "\n")
+	seen := 0
+	for i, line := range lines {
+		if strings.HasPrefix(line, "const data = ") {
+			seen++
+			lines[i] = `const data = {"Columns":["ID","Region"],"Rows":[]};`
+		}
+	}
+	if seen != 1 {
+		t.Fatalf("found %d detail declarations", seen)
+	}
+	compact := strings.Join(strings.Fields(strings.Join(lines, "\n")), "")
+	for _, declaration := range []string{"constindex=1;", "constzh=true;", `constsummary={"Columns":["Total"],"Rows":[["1"]]};`} {
+		if !strings.Contains(compact, declaration) {
+			t.Errorf("lost setting after replacing table: %s", declaration)
+		}
+	}
+}
