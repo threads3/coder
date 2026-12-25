@@ -399,6 +399,9 @@ async function checkAcceptancePanel(cdp) {
     await cdp.send('Input.dispatchKeyEvent', {type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
     await cdp.send('Input.dispatchKeyEvent', {type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
     await waitFor(() => cdp.evaluate(`document.activeElement === $('acceptanceBar') && !document.querySelector('.acceptance-dialog')`), 'return focus from checks');
+    // Allow the restored theme's foreground/background crossfade to finish
+    // before measuring contrast, just as in the light task detail scan.
+    await new Promise(resolve => setTimeout(resolve, 400));
     await runAccessibilityScan(cdp, 'incomplete checks next to a final answer');
     for (const value of ['Preserve my draft','']) {
       await cdp.evaluate(`(() => {
@@ -677,6 +680,54 @@ async function checkComposerControls(cdp) {
     assert.equal(await cdp.evaluate(`document.body.dataset.view`), 'models');
     await click('returnToTask');
     assert.deepEqual(await draft(), chosen, 'model settings round trip preserves task settings and prompt');
+    await click('emptyIntakeButton');
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      const form = $('intakeForm');
+      return [form.querySelector('.advanced-options').open, intakePayloadFromForm(new FormData(form), false).body];
+    })()`), [true, { prompt: chosen[0], repo: chosen[1], placement: chosen[2], approval_mode: chosen[3], model: chosen[4] }],
+    'the advanced editor shows the actual project, host, permission and model');
+    const roundTrip = await cdp.evaluate(`(() => {
+      const quick = $('quickIntakeForm'), advanced = $('intakeForm');
+      const fields = advanced.elements;
+      const enter = () => $('emptyIntakeButton').click();
+      const home = () => $('newConversationButton').click();
+      fields.prompt.value = 'Review without edits';
+      fields.repo.value = '';
+      fields.clone_url.value = 'git@example.org:team/project.git';
+      fields.placement.value = 'cloud-two';
+      fields.approval_mode.value = 'plan';
+      fields.model.value = 'openai:draft';
+      home();
+      const clone = intakePayloadFromForm(new FormData(quick), true).body;
+      const visible = $('quickContext').innerText.includes('cloud-two') && $('quickModelLabel').textContent === 'draft';
+      quick.elements.prompt.value = '';
+      enter();
+      const settingsOnly = [fields.prompt.value, fields.clone_url.value, fields.repo.value, fields.approval_mode.value];
+      fields.issue_url.value = 'https://github.com/example/repo/issues/1';
+      home();
+      quick.elements.prompt.value = 'Independent home draft';
+      enter();
+      const issue = fields.issue_url.value;
+      clearIntakeDrafts(quick);
+      const retainedIssue = fields.issue_url.value === issue && !fields.prompt.value;
+      clearIntakeDrafts();
+      home();
+      const reset = !quick.elements.model.value && !quick.elements.placement.value && !quick.elements.approval_mode.value;
+      setMessage('');
+      return { clone, visible, settingsOnly, issue, retainedIssue, reset };
+    })()`);
+    assert.deepEqual(roundTrip, {
+      clone: { prompt: 'Review without edits', clone_url: 'git@example.org:team/project.git',
+        placement: 'cloud-two', approval_mode: 'plan', model: 'openai:draft' },
+      visible: true, settingsOnly: ['', 'git@example.org:team/project.git', '', 'plan'],
+      issue: 'https://github.com/example/repo/issues/1', retainedIssue: true, reset: true,
+    }, 'URL and explicit settings survive both directions, while an issue draft stays independent');
+    await cdp.evaluate(`(() => {
+      const fields = $('quickIntakeForm').elements;
+      [fields.prompt.value, fields.source.value, fields.placement.value, fields.approval_mode.value, fields.model.value] = ${JSON.stringify(chosen)};
+      fields.prompt.dispatchEvent(new Event('input'));
+      updateCreateFormPreviews();
+    })()`);
     assert.equal(await cdp.evaluate(`state.serviceInfo.default_model`), 'openai:gpt-5-mini');
     await click('quickOptions');
     await escape('quickOptions');
@@ -1157,6 +1208,12 @@ async function testSessionSwitch(cdp, weatherID) {
     const probe = window.sessionProbe = { original: window.fetch, phase: 'hold', home: 0, held: 0 };
     const gate = new Promise(resolve => { probe.release = resolve; });
     window.fetch = async (url, options) => {
+      if (url === path + '/revise') {
+        const body = JSON.parse(options.body);
+        const receipt = { task_id: state.selected, thread: body.thread_id, delivery: body.delivery,
+          message_id: 'session-switch-fixture', status: 'queued' };
+        return new Promise(resolve => { probe.accept = () => resolve(new Response(JSON.stringify(receipt))); });
+      }
       if (url !== path || probe.phase === 'live') return probe.original.call(window, url, options);
       if (probe.phase === 'fail') return new Response('{"error":"Temporary detail failure"}', {status: 503});
       probe.waiting = true;
@@ -1198,11 +1255,21 @@ async function testSessionSwitch(cdp, weatherID) {
     await clickControl(cdp, '#retryConversation');
     await loaded(weatherID, 'Weather summary complete.');
     assert.equal(await cdp.evaluate(`$('revisionPrompt').value`), 'Weather draft', 'a draft typed while loading survives a retry');
-    await cdp.evaluate(`$('revisionPrompt').value = ''; $('revisionPrompt').dispatchEvent(new Event('input', {bubbles:true}))`);
+    await clickControl(cdp, '#revisionSubmit');
+    await waitFor(() => cdp.evaluate('!!sessionProbe.accept'), 'weather message awaiting its receipt');
     await row(briefID);
     await loaded(briefID, 'PIN_TEST');
     assert.deepEqual(await cdp.evaluate(`[sessionProbe.home, $('revisionPrompt').value]`),
       [0, 'Draft for the long conversation'], 'no frame of the home composer during selection, failure or retry');
+    await cdp.evaluate(`(() => {
+      const field = $('revisionPrompt');
+      field.value += ' edited';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      sessionProbe.accept();
+    })()`);
+    await waitFor(() => cdp.evaluate('!state.queueingRevision'), 'weather receipt after editing a different task');
+    assert.deepEqual(await cdp.evaluate(`[drafts.has(${JSON.stringify(weatherID)}), $('revisionPrompt').value]`),
+      [false, 'Draft for the long conversation edited'], 'editing another task cannot leave an accepted message in drafts');
   } finally {
     await cdp.evaluate(`(() => {
       cancelAnimationFrame(sessionProbe.frame);
@@ -2325,6 +2392,36 @@ async function main() {
     })()`);
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#quickIntakeForm').dataset.intakeSubmitting !== 'true'`), 'duplicate guard release', 5000);
 
+    const crossEditor = await cdp.evaluate(`(async () => {
+      const quick = $('quickIntakeForm'), more = $('intakeForm');
+      const fetch = window.fetch;
+      const requests = [];
+      let finish;
+      const response = new Promise(resolve => { finish = resolve; });
+      window.fetch = (url, init) => {
+        if (!String(url).includes('/coder/v1/tasks/intake')) return fetch(url, init);
+        requests.push(init.body);
+        return response;
+      };
+      try {
+        clearIntakeDrafts();
+        quick.elements.prompt.value = 'One submission';
+        carryQuickDraftToAdvanced();
+        const sent = postIntake(more, intakeDraft(more));
+        const disabled = $('quickSubmit').disabled;
+        quick.requestSubmit();
+        await addQuickAttachments([new File(['a,b'], 'draft.csv')]);
+        finish(new Response('{}', {headers: {'Content-Type': 'application/json'}}));
+        await sent;
+        return [requests.length, disabled, quick.elements.prompt.value, quickAttachments()[0]?.name, $('quickSubmit').disabled];
+      } finally {
+        window.fetch = fetch;
+        clearIntakeDrafts();
+      }
+    })()`);
+    assert.deepEqual(crossEditor, [1, true, 'One submission', 'draft.csv', false],
+      'switching editors while starting blocks duplicate intake and preserves attachments added to the other draft');
+
     // The empty home is the primary product entry point, so the first task in
     // this harness is created through the visible composer rather than by
     // bypassing it with a direct control-plane POST.
@@ -2481,6 +2578,9 @@ async function main() {
         fakeFinal.className = 'transcript-message assistant';
         fakeFinal.textContent = 'final answer fixture';
         $('transcriptList').appendChild(fakeFinal);
+        fakeFinal.classList.add('live-reply');
+        const writing = show('running');
+        fakeFinal.classList.remove('live-reply');
         const wrapping = show('running');
         const previous = state.selectedDetail.operator_messages;
         let next;
@@ -2493,7 +2593,7 @@ async function main() {
         fakeFinal.remove();
         const queued = show('queued');
         const hiddenWhenDone = !show('done')[0];
-        return {role, running, wrapping, next, queued, hiddenWhenDone, copy, stripTitle};
+        return {role, running, writing, wrapping, next, queued, hiddenWhenDone, copy, stripTitle};
       } finally {
         fakeFinal.remove();
         renderChatRunStatus(state.runs.get(state.selected) || {items: []});
@@ -2501,6 +2601,7 @@ async function main() {
     })()`);
     assert.equal(chatRunStrip.role, 'status');
     assert.deepEqual(chatRunStrip.running, [true, 'Working…', true]);
+    assert.deepEqual(chatRunStrip.writing, [true, 'Writing a reply…', true]);
     assert.deepEqual(chatRunStrip.wrapping, [true, 'Wrapping up…', true]);
     assert.deepEqual(chatRunStrip.next, [true, 'Working…', true], 'prior reply does not describe the next run');
     assert.deepEqual(chatRunStrip.queued, [true, 'Waiting for a worker…', true]);
@@ -2629,6 +2730,71 @@ async function main() {
     assert.equal(await cdp.evaluate(`document.querySelector('#approvalModeValue').textContent`), 'Auto-approve by policy', 'visible permission value tracks restored auto with the canonical C16 label');
     assert.equal(detailAfterPermission.approval_mode_control, true, 'local service task exposes a real permission control affordance');
     log('composer permission control persists durable future-input policy');
+
+    // Hold publication and three synthetic receipts independently. Exercise
+    // actual Send clicks without adding inputs to the worker queue below.
+    await cdp.evaluate(`(() => {
+      const probe = window.sendProbe = { original: window.fetch, height: $('transcriptList').style.minHeight };
+      const publication = new Promise(resolve => { probe.release = resolve; });
+      window.fetch = async (url, options) => {
+        if (String(url).endsWith('/publication')) {
+          probe.waiting = true;
+          await publication;
+        }
+        if (!String(url).endsWith('/revise')) return probe.original.call(window, url, options);
+        const body = JSON.parse(options.body);
+        const response = new Response(JSON.stringify({task_id:state.selected, thread:body.thread_id,
+          delivery:body.delivery, message_id:'scroll-fixture', status:'queued'}));
+        return new Promise(resolve => { probe.accept = () => resolve(response); });
+      };
+      $('transcriptList').style.minHeight = '2200px';
+    })()`);
+    try {
+      for (const action of ['follow', 'read', 'draft', 'phone']) {
+        if (action === 'phone') {
+          await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 800, deviceScaleFactor: 1, mobile: true });
+        }
+        await cdp.evaluate(`(() => {
+          sendProbe.accept = null;
+          setMessage('');
+          const field = $('revisionPrompt');
+          field.value = 'revision scroll fixture';
+          field.dispatchEvent(new Event('input'));
+          chatScroller().scrollTop = 420;
+        })()`);
+        await clickControl(cdp, '#revisionSubmit');
+        await waitFor(() => cdp.evaluate('!!sendProbe.accept'), 'held revision receipt');
+        await cdp.evaluate(`(() => {
+          const action = ${JSON.stringify(action)};
+          if (action === 'read') chatScroller().scrollTop = 120;
+          if (action === 'draft') {
+            const field = $('revisionPrompt');
+            field.value = 'a new draft';
+            field.dispatchEvent(new Event('input'));
+          }
+          sendProbe.accept();
+        })()`);
+        await waitFor(() => cdp.evaluate('sendProbe.waiting && !state.queueingRevision'), 'send unlocks before publication arrives');
+        const result = await cdp.evaluate(`(() => {
+          const chat = chatScroller();
+          return [chat === document.scrollingElement, chat.scrollHeight - chat.scrollTop - chat.clientHeight < 3,
+            $('revisionPrompt').value, Math.round(chat.scrollTop)];
+        })()`);
+        assert.deepEqual(result.slice(0, 3), [action === 'phone', ['follow', 'phone'].includes(action),
+          action === 'draft' ? 'a new draft' : ''], 'acknowledged Send ' + action);
+        if (action === 'read') assert.equal(result[3], 120, 'a late receipt respects an upward scroll');
+      }
+    } finally {
+      await cdp.evaluate(`(() => {
+        window.fetch = sendProbe.original;
+        sendProbe.release();
+        $('transcriptList').style.minHeight = sendProbe.height;
+        setMessage('');
+        delete window.sendProbe;
+      })()`);
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+    }
+    await waitFor(() => cdp.evaluate('!state.detailRefreshInFlight'), 'publication resumed');
 
     // Devin/Codex-style steering is an explicit composer delivery mode rather
     // than hidden syntax. Exercise the real product path: switching the
@@ -3584,9 +3750,23 @@ async function main() {
     const chunkReview = await cdp.evaluate(`(() => {
       const view = document.querySelector('#artifactView');
       let calls = 0;
-      renderArtifact('patch.diff', 'x'.repeat(200001), true, () => { calls++; });
+      const original = state.selectedDetail;
+      try {
+        state.selectedDetail = {
+          task_id: 'large-report', input_files: ['input.csv'],
+          artifacts: { patch: { file_names: ['input.csv', 'deleted.txt', 'report.csv'],
+            file_sizes: { 'input.csv': 200, 'report.csv': 210000 } } },
+        };
+        renderArtifact('patch.diff', 'x'.repeat(200001), true, () => { calls++; });
+      } finally {
+        state.selectedDetail = original;
+      }
       const initial = {
         calls,
+        files: [...view.querySelectorAll('.delivered-file-row')].map(row => [
+          row.querySelector('.delivered-file-name').textContent, !!row.querySelector('.download-file'),
+          !!row.querySelector('.revise-file'),
+        ]),
         rawLength: document.querySelector('#artifactView .artifact-raw')?.textContent.length || 0,
         nextEnabled: !document.querySelector('.artifact-show-next')?.disabled,
       };
@@ -3599,7 +3779,8 @@ async function main() {
       view.textContent = '';
       return { initial, final };
     })()`);
-    assert.deepEqual(chunkReview.initial, { calls: 0, rawLength: 200000, nextEnabled: true });
+    assert.deepEqual(chunkReview.initial, { calls: 0, rawLength: 200000, nextEnabled: true,
+      files: [['report.csv', true, true], ['input.csv', true, false]] });
     assert.equal(chunkReview.final.calls, 1);
     assert.equal(chunkReview.final.rawLength, 200001);
     assert.ok(chunkReview.final.complete.includes('full artifact bytes'));
@@ -3624,6 +3805,14 @@ async function main() {
       '+',
       '',
     ].join('\n');
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      const view = document.querySelector('#artifactView');
+      renderArtifact('patch.diff', ${JSON.stringify(samplePatch)}, false, null, 'restore:0:before:patch.diff');
+      const saved = [!!view.querySelector('.artifact-notice'), !!view.querySelector('.diff-file[open]'),
+        !!view.querySelector('.delivered-file-row')];
+      view.replaceChildren();
+      return saved;
+    })()`), [true, true, false], 'restore evidence cannot offer the current files as historical downloads');
     const summaries = await cdp.evaluate(`(() => {
       const original = state.selectedDetail;
       try {
@@ -3635,6 +3824,20 @@ async function main() {
         const view = document.createElement('div');
         const patch = ${JSON.stringify(samplePatch.slice(samplePatch.indexOf('diff --git a/docs/new.md')))};
         renderPatchArtifact(view, patch);
+        state.selectedDetail.empty_workspace = true;
+        state.selectedDetail.input_files = ['source.csv'];
+        renderArtifactSummary({
+          patch: {available: true, files: 2, file_names: ['source.csv', 'report.csv']},
+          evidence: {available: true, attempted_commands: 0, successful_commands: 0},
+        });
+        const summary = document.querySelector('#artifactSummary');
+        if (!summary.textContent.includes('2 total · 1 attached at start') ||
+            summary.querySelector('.evidence strong')?.textContent !== 'Test suite' ||
+            summary.querySelector('.evidence .artifact-state')?.textContent !== 'Not detected') {
+          throw new Error('distinguish initial files and recognized test suites from task checks');
+        }
+        delete state.selectedDetail.empty_workspace;
+        delete state.selectedDetail.input_files;
         const documents = !!view.querySelector('.delivered-file-name') && !!view.querySelector('.document-changes:not([open]) .diff-file');
         state.selectedDetail.issue_url = 'https://github.com/owner/repo/issues/1';
         view.replaceChildren();
@@ -3646,7 +3849,7 @@ async function main() {
         renderArtifactSummary(original.artifacts || {});
       }
     })()`);
-    assert.deepEqual(summaries, {documents: true, review: true, labels: ['No tests recorded', 'incomplete', 'incomplete', 'Tests passed']});
+    assert.deepEqual(summaries, {documents: true, review: true, labels: ['Not detected', 'incomplete', 'incomplete', 'Tests passed']});
 
     const reviewWorkspace = await cdp.evaluate(`(() => {
       const view = document.querySelector('#artifactView');
@@ -4124,6 +4327,16 @@ async function main() {
         state.statuses.set(detail.task_id, { pending: [{}] });
         renderChatRunStatus({ items: [{ id: 'waiting', status: 'running' }] });
         if (!$('chatRunStatus').classList.contains('hidden')) throw new Error('pending decisions take precedence over running');
+        const attached = { ...detail, input_files: ['input.csv'], artifacts: {
+          patch: { available: true, files: 1, file_names: ['input.csv'] },
+        }};
+        renderChatDeliveryNudge(attached);
+        if (!$('chatDeliveryNudge').classList.contains('hidden')) throw new Error('an intake attachment is not an interim output');
+        attached.artifacts.patch.files = 2;
+        if (onlyAttachmentPaths(attached)) throw new Error('a partial file list cannot rule out output');
+        if (commandName('cd "$PWD" && python3 check.py') !== 'python3' ||
+            commandName('cd /tmp && python3 check.py') !== 'cd') throw new Error('unexpected command label');
+        renderChatDeliveryNudge(detail);
         const savedLatest = detail.latest_run_id;
         detail.latest_run_id = 'current';
         state.statuses.set(detail.task_id, { status: 'ready', pending: [] });
@@ -5046,6 +5259,12 @@ async function main() {
         picker.dispatchEvent(new Event('change'));
       })()`);
       await waitFor(async () => cdp.evaluate(`!!document.querySelector('#studioBody .table-discrepancy')`), 'stale overall rate');
+      await cdp.evaluate(`(() => {
+        const update = structuredClone(state.selectedDetail);
+        update.artifacts.patch.generated_at = '2099-01-01T00:00:00Z';
+        studio.sync(update);
+        studio.sync(state.selectedDetail);
+      })()`);
       await runAccessibilityScan(cdp, 'table discrepancy');
       const calculation = await cdp.evaluate(`(() => {
         const root = document.querySelector('#studioBody');
@@ -5101,6 +5320,47 @@ async function main() {
       // File persistence and the native dialog close event run independently.
       await waitFor(async () => cdp.evaluate(`!document.querySelector('.bundle-dialog')`), 'ZIP dialog closed and removed');
       assert.ok(await cdp.evaluate(`document.activeElement === document.querySelector('#studioBody .bundle-open')`), 'restores focus after download');
+      // Use the same file in Results. Historical downloads retain the turn
+      // bytes while editing a current file only prepares a chat draft.
+      await cdp.evaluate(`(async () => {
+        setDetailTab('artifacts');
+        await loadArtifact('patch.diff', false);
+      })()`);
+      const resultRow = `[...document.querySelectorAll('#artifactView .delivered-file-row')]
+        .find(row => row.querySelector('.delivered-file-name').textContent === 'report.csv')`;
+      const selectResultVersion = index => cdp.evaluate(`(() => {
+        const choice = ${resultRow}.querySelector('.file-version');
+        choice.selectedIndex = ${index};
+        choice.dispatchEvent(new Event('change'));
+      })()`);
+      await selectResultVersion(1);
+      await waitFor(async () => cdp.evaluate(`${resultRow}.nextElementSibling.textContent.includes('North175')`), 'historical Results preview');
+      assert.deepEqual(await cdp.evaluate(`(() => {
+        const row = ${resultRow};
+        const download = row.querySelector('.download-file');
+        return [!!row.querySelector('.revise-file').getClientRects().length, download.disabled, download.dataset.version];
+      })()`), [false, false, number]);
+      const savedDownloads = path.join(downloads, 'results');
+      fs.mkdirSync(savedDownloads);
+      await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: savedDownloads });
+      await cdp.evaluate(`${resultRow}.querySelector('.download-file').click()`);
+      const saved = path.join(savedDownloads, path.basename(past));
+      await waitFor(async () => fs.existsSync(saved), 'historical Results download');
+      assert.equal(fs.readFileSync(saved, 'utf8'), original);
+      await selectResultVersion(0);
+      await waitFor(async () => cdp.evaluate(`${resultRow}.nextElementSibling.textContent.includes('North195')`), 'current Results preview');
+      const prepared = await cdp.evaluate(`(() => {
+        const prompt = $('revisionPrompt'), draft = prompt.value;
+        prompt.value = 'Please keep the headers.';
+        prompt.dispatchEvent(new Event('input'));
+        ${resultRow}.querySelector('.revise-file').click();
+        const result = [currentDetailTab(), document.activeElement === prompt, prompt.value.trim(), !!state.queueingRevision];
+        prompt.value = draft;
+        prompt.dispatchEvent(new Event('input'));
+        return result;
+      })()`);
+      assert.deepEqual(prepared, ['chat', true, 'Please keep the headers.\nPlease update "report.csv"', false]);
+      await waitFor(async () => cdp.evaluate(`!!document.querySelector('#studioBody .download-file')`), 'return to the existing Studio files');
     } finally {
       fs.writeFileSync(report, original);
       await cdp.send('Browser.setDownloadBehavior', { behavior: 'default' });

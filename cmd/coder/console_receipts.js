@@ -118,7 +118,7 @@ function createRevisionReceipts() {
     }
   }
 
-  async function accept(item, receipt, prompt, recovered) {
+  async function accept(item, receipt, prompt, recovered, position) {
     if (!active(item)) return;
     if (receipt?.task_id !== item.task || receipt.thread !== item.thread || receipt.delivery !== item.delivery ||
         !receipt.message_id || !['queued', 'admitting', 'admitted', 'failed', 'cancelled'].includes(receipt.status)) {
@@ -137,7 +137,7 @@ function createRevisionReceipts() {
     const accepted = same && !cancelled && !failed;
     const current = state.selected === item.task && state.selectedDetail?.thread_id === item.thread;
     forget(item);
-    if (accepted && drafts.get(item.task)?.text === prompt) rememberDraft(item.task, '');
+    if (accepted && !item.draftChanged && drafts.get(item.task)?.text === prompt) rememberDraft(item.task, '');
     if (!current) return;
     if (accepted && state.recoveryDraftTask === item.task) {
       $('deliveryModeSelect').value = 'input';
@@ -147,14 +147,15 @@ function createRevisionReceipts() {
     // Skip once applies to the accepted submission even if the operator
     // already started typing the next message while waiting for a reply.
     if (accepted) taskBrief.accepted();
-    if (accepted && editor.value === prompt && !state.editingOperatorMessage) {
+    const clearEditor = accepted && !item.draftChanged && editor.value === prompt && !state.editingOperatorMessage;
+    // Clicking Send can move focus to the button (or body). Follow the new
+    // message unless the operator has moved away or started another draft.
+    const follow = clearEditor && !recovered && !position.signal.aborted &&
+      position.scroller === chatScroller() && $('detailPanelChat').getClientRects().length &&
+      !$('detailPanelChat').inert && Math.abs(position.scroller.scrollTop - position.top) <= 1;
+    if (clearEditor) {
       editor.value = '';
       editor.dispatchEvent(new Event('input'));
-      if (!recovered && document.activeElement === editor) {
-        const chat = $('chatScroll');
-        chat.scrollTop = chat.scrollHeight;
-        updateScrollToBottomButton();
-      }
     }
     let message;
     if (cancelled) message = t('This message was cancelled. Nothing was sent again.');
@@ -164,9 +165,15 @@ function createRevisionReceipts() {
     else if (receipt.run_id) message = t('Message saved. Follow its progress in the conversation.');
     else if (receipt.delivery === 'steer') message = t('Guidance saved. Check the conversation to see when it takes effect.');
     else message = t('message saved; it will be sent as the next turn');
-    setMessage(message, !accepted);
-    // A subsequent display refresh cannot undo an acknowledged submission.
-    try { await refreshDetail(false); } catch (_) {}
+    if (accepted && !recovered) showChatNotice(message);
+    else setMessage(message, !accepted);
+    if (follow) {
+      position.scroller.scrollTop = position.scroller.scrollHeight;
+      updateScrollToBottomButton();
+    }
+    // Admission is final. Slow secondary panels should not lock the composer
+    // or turn a display error into a second submission attempt.
+    refreshDetail(false).catch(() => {});
   }
 
   async function check(item) {
@@ -187,11 +194,13 @@ function createRevisionReceipts() {
 
   async function send(detail, prompt, delivery, retry) {
     const version = epoch;
+    const scroller = chatScroller();
+    const position = { scroller, top: scroller.scrollTop, signal: state.selectionRead.signal };
     const prepared = taskBrief.prepare(detail, prompt, retry);
     if (!prepared) return;
     const digest = await fingerprint(prepared.text);
     const editorDigest = prepared.revision == null ? undefined : await fingerprint(prompt);
-    if (version !== epoch || !state.token || state.selected !== detail.task_id || pending(detail) !== retry ||
+    if (version !== epoch || position.signal.aborted || !state.token || state.selected !== detail.task_id || pending(detail) !== retry ||
         state.selectedDetail?.thread_id !== detail.thread_id) return;
     if (retry && (retry.thread !== detail.thread_id || retry.checking || retry.confirm)) return;
     if (retry && digest !== retry.digest) {
@@ -208,11 +217,21 @@ function createRevisionReceipts() {
     item.edited = false;
     item.volatile = !persist();
     updateRevisionControls();
+    // Even retyping the same words is a new draft. Do not erase it when
+    // the previous message is acknowledged or its receipt is recovered.
+    item.draftChanged = false;
+    const changed = () => {
+      // The same editor serves every task, including during detail loads.
+      if (state.selected === item.task && (!state.selectedDetail || state.selectedDetail.thread_id === item.thread)) {
+        item.draftChanged = true;
+      }
+    };
+    $('revisionPrompt').addEventListener('input', changed);
     try {
       const receipt = await post(item, '', {
         prompt: prepared.text, delivery: item.delivery, brief_revision: item.briefRevision,
       }, 20000);
-      await accept(item, receipt, prompt, false);
+      await accept(item, receipt, prompt, false, position);
     } catch (err) {
       if (!active(item)) return;
       if (!retry && [400, 403, 404, 409, 413, 422].includes(err.status)) {
@@ -226,6 +245,8 @@ function createRevisionReceipts() {
       }
       item.sending = false;
       await check(item);
+    } finally {
+      $('revisionPrompt').removeEventListener('input', changed);
     }
   }
 
