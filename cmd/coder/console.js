@@ -1255,10 +1255,7 @@ function restoreTabDrafts() {
   if (!home) return;
   $('quickPrompt').value = home.text;
   $('quickSource').value = home.project || '';
-  if (home.project) {
-    setProjectOpen(true);
-    $('projectToggle').disabled = true;
-  }
+  if (home.project) setProjectOpen(false);
   state.missingAttachments = Array.isArray(home.files) ? home.files : [];
   rememberQuickDraft();
   updateQuickSubmit();
@@ -2871,7 +2868,6 @@ async function refreshServiceInfo() {
 
 function updateCreateFormPreviews() {
   const info = state.serviceInfo || {};
-  $('setupNotice').classList.toggle('hidden', !info.model_setup_required);
   updateQuickModel();
   const summary = $('serviceModelPin');
   summary.classList.toggle('hidden', !info.default_model || !!info.model_setup_required);
@@ -7211,7 +7207,7 @@ function clearIntakeDrafts() {
   $('quickIntakeForm').reset();
   updateQuickModel();
   setProjectOpen(false);
-  document.querySelector('.home-advanced').open = false;
+  closeQuickPanels();
   const form = $('intakeForm');
   if (form) form.reset();
   updateQuickSubmit();
@@ -7249,18 +7245,261 @@ function intakePayloadFromForm(data, useCombinedSource) {
 }
 
 function setProjectOpen(open) {
-  $('projectToggle').disabled = !!$('quickSource').value.trim();
   $('projectFields').classList.toggle('hidden', !open);
   $('projectToggle').setAttribute('aria-expanded', String(open));
+  updateQuickContext();
+}
+
+// Keep the actual submission target visible even after its editor closes.
+function updateQuickContext() {
+  const { source, placement, approval_mode: approval } = $('quickIntakeForm').elements;
+  const context = $('quickContext');
+  context.replaceChildren();
+  const chip = (button, text, tone = '') => {
+    const edit = el('button', 'ghost quick-chip ' + tone);
+    edit.type = 'button';
+    edit.title = text;
+    edit.append(button.querySelector('svg').cloneNode(true), el('span', '', text));
+    edit.addEventListener('click', () => {
+      button.focus();
+      button.click();
+    });
+    context.append(edit);
+  };
+  const project = source.value.trim();
+  $('projectToggle').classList.toggle('configured', !!project);
+  if (project && $('projectFields').classList.contains('hidden')) chip($('projectToggle'), project);
+  const target = placement.value.trim();
+  if (target) chip($('quickOptions'), t('Remote target · {name}', { name: target }));
+  const mode = approval.value || state.serviceInfo?.default_approval_mode;
+  const meta = approvalModeMeta(mode);
+  if (approval.value || meta.danger || meta.caution) {
+    chip($('quickOptions'), meta.label, meta.danger ? 'danger' : meta.caution ? 'caution' : '');
+  }
+  $('quickOptions').classList.toggle('configured', !!(target || approval.value));
+}
+
+function shortModel(spec) {
+  return spec.slice(spec.indexOf(':') + 1) || spec;
 }
 
 function updateQuickModel() {
   const button = $('quickModel');
-  const model = $('quickIntakeForm').elements.model.value.trim() || state.serviceInfo?.default_model || '';
+  const override = $('quickIntakeForm').elements.model.value.trim();
+  const info = state.serviceInfo;
+  const base = info?.model_setup_required ? '' : info?.default_model || '';
+  const model = override || base;
+  const name = $('navModelName');
+  name.hidden = !base && !info?.model_setup_required;
+  name.textContent = name.hidden ? '' : base ? shortModel(base) : t('Set up a model');
+  name.title = base ? t('Default model') + ' · ' + base : name.textContent;
+  $('navModelTitle').textContent = base ? t('Default model') : t('Models');
   button.hidden = !model;
-  button.textContent = model.split(':').slice(1).join(':') || model;
-  button.title = t('Choose task model') + ' · ' + model;
-  button.setAttribute('aria-label', button.textContent + ' · ' + t('Choose task model'));
+  $('setupNotice').classList.toggle('hidden', !info?.model_setup_required || !!override);
+  button.classList.toggle('configured', !!override);
+  $('quickModelLabel').textContent = shortModel(model);
+  button.title = (override ? t('Task model') : t('Default model')) + ' · ' + model;
+  button.setAttribute('aria-label', t('Choose task model') + ' · ' + button.title);
+  updateQuickContext();
+}
+
+function chooseQuickModel(spec) {
+  $('quickIntakeForm').elements.model.value = spec;
+  updateQuickModel();
+  closeQuickPanels();
+  ($('quickModel').hidden ? $('quickPrompt') : $('quickModel')).focus();
+}
+
+function renderQuickModels() {
+  const current = $('quickIntakeForm').elements.model.value.trim();
+  const base = state.serviceInfo?.model_setup_required ? '' : state.serviceInfo?.default_model || '';
+  const reset = $('quickDefaultModel');
+  const list = $('quickChoices');
+  list.replaceChildren();
+  const row = (button, spec, label, selected) => {
+    button.setAttribute('aria-pressed', String(selected));
+    button.title = spec;
+    button.replaceChildren(el('span', '', shortModel(spec)), el('small', '', label));
+    if (selected) button.append(workIcon('passed'));
+  };
+  reset.hidden = !base && !current;
+  row(reset, base, t('Default model'), !current);
+  // Presets are suggestions for configured providers, never a live catalog.
+  const specs = new Set();
+  for (const name of Object.keys(state.modelConfig?.providers || {})) {
+    for (const model of MODEL_PROVIDER_PRESETS[name]?.models || []) specs.add(name + ':' + model);
+  }
+  specs.delete(base);
+  if (specs.size) list.append(el('div', 'muted', t('Suggestions · availability depends on your provider')));
+  for (const spec of specs) {
+    const choice = el('button', 'ghost quick-choice');
+    choice.type = 'button';
+    row(choice, spec, MODEL_PROVIDER_PRESETS[spec.split(':')[0]].label, spec === current);
+    choice.addEventListener('click', () => chooseQuickModel(spec));
+    list.append(choice);
+  }
+  $('quickCustomModel').value = current;
+  $('quickCustomModel').removeAttribute('aria-invalid');
+  $('quickModelError').textContent = '';
+}
+
+// Top-layer popovers escape the scrolling task pane. Keep them beside their
+// invoker on desktop and within the visible viewport above a mobile keyboard.
+function positionQuickPanel(panel) {
+  const viewport = window.visualViewport;
+  const y = viewport?.offsetTop || 0;
+  const height = viewport?.height || window.innerHeight;
+  const width = viewport?.width || window.innerWidth;
+  const model = panel.id === 'quickModelPanel';
+  const trigger = model && $('quickModel').hidden
+    ? $('setupNotice').querySelector('[popovertarget]') : $(model ? 'quickModel' : 'quickOptions');
+  const box = trigger.getBoundingClientRect();
+  const left = width < 540 ? (width - panel.offsetWidth) / 2 : model ? box.right - panel.offsetWidth : box.left;
+  panel.style.left = Math.max(10, Math.min(width - panel.offsetWidth - 10, left)) + 'px';
+  const above = box.top - y - 8;
+  const below = height + y - box.bottom - 8;
+  const compact = width < 540 || Math.max(above, below) < 300;
+  const up = above > below;
+  panel.style.maxHeight = (compact ? height - 20 : Math.max(above, below) - 10) + 'px';
+  const top = compact ? y + height - panel.offsetHeight - 10
+    : up ? box.top - panel.offsetHeight - 8 : box.bottom + 8;
+  panel.style.top = Math.max(y + 10, Math.min(top, y + height - panel.offsetHeight - 10)) + 'px';
+}
+
+// Releases predating the Popover API are still supported by the console.
+// In those browsers the same fields open inline in the composer instead.
+const nativeQuickPanels = typeof HTMLElement.prototype.showPopover === 'function';
+
+function closeQuickPanels() {
+  if (nativeQuickPanels) {
+    document.querySelectorAll('.quick-panel:popover-open').forEach(panel => panel.hidePopover());
+    return;
+  }
+  document.querySelectorAll('.quick-panel.inline-open').forEach(panel => panel.classList.remove('inline-open'));
+  document.querySelectorAll('[popovertarget]').forEach(button => button.setAttribute('aria-expanded', 'false'));
+}
+
+function openQuickPanel(panel) {
+  if (nativeQuickPanels) return panel.showPopover();
+  closeQuickPanels();
+  if (panel.id === 'quickModelPanel') renderQuickModels();
+  panel.classList.add('inline-open');
+  document.querySelectorAll('[popovertarget="' + panel.id + '"]').forEach(button => button.setAttribute('aria-expanded', 'true'));
+  panel.scrollIntoView({ block: 'nearest' });
+}
+
+function installInlineQuickPanels() {
+  let opener;
+  document.addEventListener('click', (event) => {
+    const button = event.target.closest('[popovertarget]');
+    if (!button) {
+      if (!event.target.closest('.quick-panel')) closeQuickPanels();
+      return;
+    }
+    const panel = $(button.getAttribute('popovertarget'));
+    if (panel.classList.contains('inline-open')) {
+      closeQuickPanels();
+      opener?.focus();
+    } else {
+      opener = button;
+      openQuickPanel(panel);
+    }
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !document.querySelector('.quick-panel.inline-open')) return;
+    closeQuickPanels();
+    opener?.focus();
+  });
+}
+
+function installQuickControls() {
+  const form = $('quickIntakeForm');
+  const { source, placement, approval_mode: approval } = form.elements;
+  const project = $('projectToggle');
+  const finishProject = () => {
+    setProjectOpen(false);
+    project.focus();
+  };
+  project.addEventListener('click', () => {
+    const open = project.getAttribute('aria-expanded') !== 'true';
+    setProjectOpen(open);
+    if (open) source.focus();
+  });
+  $('quickFinishProject').addEventListener('click', finishProject);
+  $('quickClearProject').addEventListener('click', () => {
+    source.value = '';
+    source.dispatchEvent(new Event('input'));
+    finishProject();
+  });
+  for (const field of [source, placement]) {
+    field.addEventListener('input', () => {
+      field.classList.remove('field-invalid');
+      field.parentElement.querySelector('.field-error-note')?.remove();
+      updateQuickContext();
+    });
+  }
+  $('quickResetOptions').addEventListener('click', () => {
+    placement.value = '';
+    approval.value = '';
+    placement.dispatchEvent(new Event('input'));
+    updateCreateFormPreviews();
+    placement.focus();
+  });
+  const model = $('quickCustomModel');
+  const apply = () => {
+    const spec = model.value.trim();
+    if (!/^[^\s:]+:\S+$/.test(spec)) {
+      $('quickModelError').textContent = t('Enter a provider and model separated by a colon.');
+      model.setAttribute('aria-invalid', 'true');
+      model.focus();
+      return;
+    }
+    chooseQuickModel(spec);
+  };
+  $('quickDefaultModel').addEventListener('click', () => chooseQuickModel(''));
+  $('quickApplyModel').addEventListener('click', apply);
+  model.addEventListener('input', () => {
+    model.removeAttribute('aria-invalid');
+    $('quickModelError').textContent = '';
+  });
+  form.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Escape' && $('projectFields').contains(event.target)) {
+      event.preventDefault();
+      finishProject();
+    }
+    // Never let a text field implicitly submit a half-edited task.
+    if (event.key !== 'Enter' || ![source, placement, model].includes(event.target)) return;
+    event.preventDefault();
+    if (event.repeat) return;
+    if (event.target === source) finishProject();
+    if (event.target === placement) approval.focus();
+    if (event.target === model) apply();
+  });
+  if (!nativeQuickPanels) return installInlineQuickPanels();
+  const reposition = () => {
+    const panel = form.querySelector('.quick-panel:popover-open');
+    if (panel) positionQuickPanel(panel);
+  };
+  for (const panel of form.querySelectorAll('.quick-panel')) {
+    panel.addEventListener('beforetoggle', (event) => {
+      if (event.newState === 'open' && panel.id === 'quickModelPanel') renderQuickModels();
+    });
+    panel.addEventListener('toggle', () => {
+      if (panel.matches(':popover-open')) {
+        positionQuickPanel(panel);
+        panel.scrollTop = 0;
+        document.addEventListener('scroll', reposition, true);
+        window.addEventListener('resize', reposition);
+        window.visualViewport?.addEventListener('resize', reposition);
+      } else if (!form.querySelector('.quick-panel:popover-open')) {
+        document.removeEventListener('scroll', reposition, true);
+        window.removeEventListener('resize', reposition);
+        window.visualViewport?.removeEventListener('resize', reposition);
+      }
+    });
+    new ResizeObserver(reposition).observe(panel);
+  }
 }
 
 function updateQuickSubmit() {
@@ -7276,7 +7515,7 @@ function updateQuickSubmit() {
   $('quickAttachButton').disabled = sending || reading;
   $('emptyIntakeButton').disabled = sending || reading || !!quickAttachments().length;
   $('emptyIntakeButton').title = quickAttachments().length ? t('Remove attachments before switching to advanced options.') : '';
-  for (const control of form.querySelectorAll('textarea, input:not([type=file]), select, .attach-chip-remove, .attach-chip-review')) {
+  for (const control of form.querySelectorAll('textarea, input, select, button:not(#quickSubmit, #quickAttachButton)')) {
     control.disabled = sending;
   }
   for (const button of document.querySelectorAll('[data-suggested-prompt]')) button.disabled = sending;
@@ -7316,6 +7555,11 @@ function showIntakeFieldError(form, err) {
   if (!input && (err.field === 'repo' || err.field === 'clone_url')) input = form.querySelector('[name="source"]');
   if (!input) return false;
   if (input.id === 'quickSource') setProjectOpen(true);
+  if (form.id === 'quickIntakeForm') {
+    if (input.name === 'model') input = $('quickCustomModel');
+    const panel = input.closest('.quick-panel');
+    if (panel) openQuickPanel(panel);
+  }
   const disclosure = input.closest('details');
   if (disclosure) disclosure.open = true;
   const note = el('div', 'field-error-note', copy);
@@ -7411,11 +7655,12 @@ function renderAttachChips() {
     const review = el('button', 'ghost attach-chip-review');
     review.type = 'button';
     review.setAttribute('aria-label', attachmentReview.edited(file) ? t('Review edited copy of {name}', { name: file.name }) : t('Review attachment {name}', { name: file.name }));
-    review.append(el('span', 'attach-chip-name', file.name), el('span', 'muted small', ' ' + Math.ceil(file.size / 1024) + ' KiB'));
+    review.append(workIcon('file'), el('span', 'attach-chip-name', file.name), el('span', 'muted small', ' ' + Math.ceil(file.size / 1024) + ' KiB'));
     review.append(el('span', 'attach-chip-state', attachmentReview.edited(file) ? t('Edited copy') : t('Review locally')));
     review.addEventListener('click', () => attachmentReview.open(file, review));
     chip.append(review);
-    const remove = el('button', 'ghost small attach-chip-remove', '×');
+    const remove = el('button', 'ghost small attach-chip-remove');
+    remove.append(workIcon('close'));
     remove.type = 'button';
     remove.setAttribute('aria-label', t('Remove attachment {name}', { name: file.name }));
     remove.addEventListener('click', () => {
@@ -7507,16 +7752,18 @@ async function submitQuickIntake(event) {
   if (parsed.error) {
     setMessage(parsed.error);
     if (!String(new FormData(form).get('prompt') || '').trim()) $('quickPrompt').focus();
-    else {
+    else if (!form.elements.placement.value.trim()) {
+      openQuickPanel($('quickOptionsPanel'));
+      form.elements.placement.focus();
+    } else {
       setProjectOpen(true);
-      document.querySelector('.home-advanced').open = true;
       $('quickSource').focus();
     }
     return;
   }
   if (parsed.body.placement && quickAttachments().length) {
     setMessage(t('Attachments need a local task. Clear the placement in Options or remove the files.'));
-    document.querySelector('.home-advanced').open = true;
+    openQuickPanel($('quickOptionsPanel'));
     form.elements.placement.focus();
     return;
   }
@@ -7876,6 +8123,11 @@ function resetOperationalReadModels() {
   state.taskWarnings = [];
   state.serviceInfo = null;
   state.modelConfig = null;
+  closeQuickPanels();
+  $('quickChoices').replaceChildren();
+  $('quickDefaultModel').replaceChildren();
+  loadModelDatalist();
+  updateCreateFormPreviews();
   $('modelProviderForm').reset();
   $('modelTestResult').textContent = '';
   $('modelProviderCards').replaceChildren();
@@ -7999,20 +8251,48 @@ const MODEL_PROVIDER_PRESETS = {
 // and edit flows keep working unchanged.
 function renderProviderGrid() {
   const grid = $('providerGrid');
-  // Guard on element children only: the markup carries a HTML comment and
-  // whitespace text nodes, and childNodes counts those.
   if (!grid || grid.querySelector('.provider-tile')) return;
   const select = $('modelProviderSelect');
+  const form = $('modelProviderForm');
+  $('addModelProvider').addEventListener('click', () => fillModelForm());
+  $('cancelModelProvider').addEventListener('click', () => {
+    const name = form.dataset.editing;
+    form.reset();
+    $('savedProviders').hidden = false;
+    focusModelProvider(name);
+  });
+  $('removeModelProvider').addEventListener('click', () => removeModelProvider(form.dataset.editing));
+  $('changeModelDefault').addEventListener('click', () => toggleDefaultEditor($('modelDefaultForm').hidden));
+  $('cancelModelDefault').addEventListener('click', () => toggleDefaultEditor(false));
+  $('view-models').addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+    if (!$('modelDefaultForm').hidden) toggleDefaultEditor(false);
+    else if (!$('modelProviderEditor').hidden && !$('cancelModelProvider').hidden) $('cancelModelProvider').click();
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  // Reset is also used when disconnecting from a service. Never carry an
+  // editing target, test result or unsaved credential into another service.
+  form.addEventListener('reset', () => {
+    delete form.dataset.editing;
+    $('modelProviderEditor').hidden = true;
+    $('modelTestResult').textContent = '';
+    if (!state.modelConfig) {
+      $('savedProviders').hidden = true;
+      $('modelDefaultForm').hidden = true;
+      $('changeModelDefault').setAttribute('aria-expanded', 'false');
+    }
+  });
   for (const option of select.options) {
     const preset = MODEL_PROVIDER_PRESETS[option.value] || {};
     const tile = el('button', 'provider-tile', '');
     tile.type = 'button';
     tile.dataset.provider = option.value;
     tile.setAttribute('role', 'radio');
-    tile.appendChild(el('span', 'provider-tile-name', preset.label || option.textContent));
-    if (preset.hint) tile.appendChild(el('span', 'provider-tile-hint', preset.hint));
+    const label = option.value === 'custom' || option.value === 'ollama' ? option.textContent : preset.label;
+    tile.append(el('span', 'provider-tile-name', label), workIcon('passed'));
     tile.addEventListener('click', () => {
-      const form = $('modelProviderForm');
       if (select.value === option.value) {
         if (!form.model.value) form.model.value = preset.model || '';
         return;
@@ -8021,10 +8301,10 @@ function renderProviderGrid() {
       // A new provider never inherits another provider's pending credential
       // or endpoint. The saved key stays on the service.
       form.api_key.value = '';
-      form.base_url.value = state.modelConfig?.providers?.[option.value]?.base_url || '';
+      form.base_url.value = '';
+      form.make_default.checked = false;
       form.model.value = preset.model || '';
       form.custom_provider.value = '';
-      $('modelFormTitle').textContent = t('Add a provider');
       updateModelFormVisibility();
     });
     grid.appendChild(tile);
@@ -8033,7 +8313,7 @@ function renderProviderGrid() {
     const delta = {ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1}[event.key];
     if (!delta || !event.target.closest('.provider-tile')) return;
     event.preventDefault();
-    const tiles = [...grid.querySelectorAll('.provider-tile')];
+    const tiles = [...grid.querySelectorAll('.provider-tile:not(:disabled)')];
     const current = tiles.indexOf(event.target.closest('.provider-tile'));
     const next = tiles[(current + delta + tiles.length) % tiles.length];
     next.focus();
@@ -8046,7 +8326,10 @@ function syncProviderGrid() {
   const select = $('modelProviderSelect');
   if (!grid || !select) return;
   for (const tile of grid.querySelectorAll('.provider-tile')) {
-    const active = tile.dataset.provider === select.value;
+    const name = tile.dataset.provider;
+    const active = name === select.value;
+    tile.disabled = !active && name !== 'custom' && Object.hasOwn(state.modelConfig?.providers || {}, name);
+    tile.title = tile.disabled ? t('Already configured. Use Edit to change it.') : MODEL_PROVIDER_PRESETS[name].hint;
     tile.classList.toggle('active', active);
     tile.setAttribute('aria-checked', active ? 'true' : 'false');
     tile.tabIndex = active ? 0 : -1;
@@ -8065,15 +8348,18 @@ function updateModelFormVisibility() {
   $('modelTestResult').textContent = '';
   const select = $('modelProviderSelect');
   if (!select) return;
+  const form = $('modelProviderForm');
   const custom = select.value === 'custom';
-  $('modelCustomNameRow').classList.toggle('hidden', !custom);
-  const baseRow = $('modelBaseURLRow');
-  const keyRow = $('modelKeyRow');
   const local = select.value === 'ollama';
-  document.querySelector('#modelProviderForm [name="api_key"]').placeholder =
-    state.modelConfig?.providers?.[select.value] ? t('leave unchanged when editing') : t('paste the provider key');
-  keyRow.classList.toggle('hidden', local);
-  baseRow.classList.toggle('hidden', false);
+  const editing = form.dataset.editing;
+  const saved = editing && state.modelConfig?.providers?.[editing];
+  $('providerGrid').hidden = !!editing;
+  $('modelCustomNameRow').classList.toggle('hidden', !custom || !!editing);
+  $('modelKeyRow').classList.toggle('hidden', local);
+  $('modelKeyHint').hidden = local;
+  form.api_key.placeholder = saved?.key_preview
+    ? t('Leave blank to keep {preview}', {preview: saved.key_preview})
+    : t('paste the provider key');
   const preset = MODEL_PROVIDER_PRESETS[select.value] || {};
   const baseInput = document.querySelector('#modelProviderForm [name="base_url"]');
   baseInput.placeholder = custom
@@ -8096,12 +8382,16 @@ function updateModelFormVisibility() {
 async function loadModelsConfig() {
   if (!state.token) return;
   const connection = state.connection;
+  const previous = state.modelConfig;
+  if (previous && document.body.dataset.view === 'models') renderModelProviders(previous);
   try {
     const data = await api('/coder/v1/config/models');
+    if (connection !== state.connection || previous !== state.modelConfig) return;
     state.modelConfig = data;
     renderModelProviders(data);
+    loadModelDatalist();
   } catch (err) {
-    if (connection !== state.connection) return;
+    if (connection !== state.connection || previous !== state.modelConfig) return;
     // The settings surface reports its own load failure rather than the
     // global toast because the operator may be here exactly to repair state.
     const box = $('modelConfigError');
@@ -8110,13 +8400,39 @@ async function loadModelsConfig() {
   }
 }
 
+function toggleDefaultEditor(open) {
+  $('modelDefaultForm').hidden = !open;
+  $('changeModelDefault').setAttribute('aria-expanded', String(open));
+  const input = $('modelDefaultInput');
+  input.value = state.modelConfig?.default_model || '';
+  if (open) {
+    input.focus();
+    input.select();
+  } else {
+    $('changeModelDefault').focus();
+  }
+}
+
 function updateModelGuidance() {
   const pinned = !!state.serviceInfo?.model_pinned;
-  $('modelDefaultForm').classList.toggle('hidden', pinned);
+  const hasDefault = !!state.modelConfig?.default_model;
+  const missing = !!state.serviceInfo?.model_setup_required;
+  $('changeModelDefault').hidden = pinned;
+  if (pinned) {
+    $('modelDefaultForm').hidden = true;
+    $('changeModelDefault').setAttribute('aria-expanded', 'false');
+  }
+  $('modelDefaultHint').textContent = pinned
+    ? t('This service uses --model. It takes priority over the saved default.')
+    : missing
+      ? t('Choose a default model and check its provider settings before starting a task.')
+      : t('Changing the default affects new sessions only. You can also choose a model per task.');
+  $('modelMakeDefaultRow').hidden = pinned || !hasDefault;
+  $('saveModelProvider').textContent = !hasDefault && !pinned ? t('Save and use as default') : t('Save provider');
   $('modelSetupHint').textContent = pinned
     ? t('Saving a provider will not change the model selected at startup.')
-    : state.modelConfig?.default_model
-      ? t('Saving another provider keeps your current default model.')
+    : hasDefault
+      ? t('The model name is for testing unless you choose to make it the default.')
       : t('The first model you save becomes the default. You can return to your draft afterwards.');
 }
 
@@ -8131,73 +8447,77 @@ function renderModelProviders(data) {
   const cards = $('modelProviderCards');
   cards.textContent = '';
   const names = Object.keys(data.providers || {});
-  const empty = !names.length && !data.default_model;
-  $('savedProviders').hidden = empty;
+  const info = state.serviceInfo;
+  const external = info?.default_model && !info.model_setup_required && info.model_source !== 'saved';
+  const firstRun = !names.length && !data.default_model && !external;
+  // A background config read can finish before the service reports a
+  // launch or environment default. Only open first setup on this page.
+  if (firstRun && $('modelProviderEditor').hidden && document.body.dataset.view === 'models') fillModelForm('', false);
+  $('savedProviders').hidden = !$('modelProviderEditor').hidden;
+  $('cancelModelProvider').hidden = firstRun;
   updateModelGuidance();
-  if (!names.length && !empty) {
-    const empty = el('div', 'model-cards-empty');
-    empty.appendChild(el('strong', '', t('No provider configured yet')));
-    empty.appendChild(el('span', 'muted small', t('Choose a provider below to add its settings.')));
-    cards.appendChild(empty);
-  }
+  if (!names.length) cards.appendChild(el('p', 'muted', t('No provider configured yet')));
   for (const name of names) {
     const provider = data.providers[name];
-    const card = el('div', 'model-card');
-    const main = el('div', 'model-card-main');
-    const titleRow = el('div', 'model-card-title');
     const preset = MODEL_PROVIDER_PRESETS[name];
-    titleRow.appendChild(el('strong', '', preset ? preset.label : name));
-    if (preset) titleRow.appendChild(el('span', 'model-card-id', name));
-    if (data.default_model && data.default_model.startsWith(name + ':')) {
-      titleRow.appendChild(el('span', 'model-card-default-badge', t('default')));
+    const label = preset?.label && name !== 'custom' ? preset.label : name;
+    const card = el('div', 'model-card');
+    const monogram = el('span', 'model-provider-icon', label[0].toUpperCase());
+    monogram.setAttribute('aria-hidden', 'true');
+    const main = el('div', 'model-card-main');
+    const title = el('div', 'model-card-title');
+    title.appendChild(el('strong', '', label));
+    if (data.default_model?.split(':')[0].toLowerCase() === name) {
+      title.appendChild(el('span', 'model-card-default-badge', t('Saved default')));
     }
-    if (provider.env_key_set || provider.env_base_url_set) {
-      const badge = el('span', 'model-env-badge', t('env'));
-      badge.title = t('environment variable overrides the file value');
-      titleRow.appendChild(badge);
-    }
-    main.appendChild(titleRow);
+    main.appendChild(title);
     const facts = el('div', 'model-card-facts');
-    facts.appendChild(el('span', 'model-card-key mono', provider.key_preview || t('not set')));
-    facts.appendChild(el('span', 'muted small', provider.base_url || t('vendor default')));
+    if (name !== 'ollama') {
+      const key = provider.env_key_set ? t('Environment variable') : provider.key_preview || t('not set');
+      facts.appendChild(el('span', '', t('API key · {key}', {key})));
+    }
+    facts.appendChild(el('span', '', provider.env_base_url_set ? t('Base URL from environment') : provider.base_url || t('vendor default')));
     main.appendChild(facts);
-    card.appendChild(main);
-    const actions = el('div', 'model-card-actions');
-    const edit = el('button', 'secondary small', t('Edit'));
+    if (provider.env_key_set || provider.env_base_url_set) {
+      main.appendChild(el('span', 'model-env-note', t('Environment variables take priority over saved values.')));
+    }
+    const edit = el('button', 'secondary', t('Edit'));
     edit.type = 'button';
-    edit.addEventListener('click', () => fillModelForm(name, provider));
-    const remove = el('button', 'danger small', t('Remove'));
-    remove.type = 'button';
-    remove.addEventListener('click', () => removeModelProvider(name));
-    actions.appendChild(edit);
-    actions.appendChild(remove);
-    card.appendChild(actions);
+    edit.dataset.provider = name;
+    edit.setAttribute('aria-label', t('Edit {provider}', {provider: label}));
+    edit.addEventListener('click', () => fillModelForm(name));
+    card.append(monogram, main, edit);
     cards.appendChild(card);
   }
-  const defaultInput = $('modelDefaultInput');
-  if (defaultInput && document.activeElement !== defaultInput) defaultInput.value = data.default_model || '';
 }
 
-function fillModelForm(name, provider) {
+function focusModelProvider(name) {
+  const edit = [...$('modelProviderCards').querySelectorAll('button')].find(button => button.dataset.provider === name);
+  (edit || $('addModelProvider')).focus();
+}
+
+function fillModelForm(name = '', focus = true) {
+  const form = $('modelProviderForm');
+  const providers = state.modelConfig?.providers || {};
   const select = $('modelProviderSelect');
-  if (MODEL_PROVIDER_PRESETS[name]) {
-    select.value = name;
+  if (!$('modelDefaultForm').hidden) toggleDefaultEditor(false);
+  form.reset();
+  if (name) {
+    form.dataset.editing = name;
+    select.value = Object.hasOwn(MODEL_PROVIDER_PRESETS, name) ? name : 'custom';
+    if (select.value === 'custom') form.custom_provider.value = name;
+    form.base_url.value = providers[name]?.base_url || '';
   } else {
-    select.value = 'custom';
-    document.querySelector('#modelProviderForm [name="custom_provider"]').value = name;
+    select.value = [...select.options].find(option => !Object.hasOwn(providers, option.value))?.value || 'custom';
   }
-  updateModelFormVisibility();
   const spec = state.modelConfig?.default_model || '';
-  $('modelNameInput').value = spec.startsWith(name + ':') ? spec.slice(name.length + 1) : MODEL_PROVIDER_PRESETS[name]?.model || '';
-  document.querySelector('#modelProviderForm [name="base_url"]').value = provider.base_url || '';
-  const keyInput = document.querySelector('#modelProviderForm [name="api_key"]');
-  keyInput.value = '';
-  keyInput.placeholder = provider.key_preview
-    ? t('unchanged ({preview}); paste to replace, save empty to keep', { preview: provider.key_preview })
-    : t('paste the provider key');
-  const formTitle = $('modelFormTitle');
-  if (formTitle) formTitle.textContent = t('Edit {provider}', { provider: name });
-  $('modelProviderForm').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  form.model.value = name && spec.startsWith(name + ':') ? spec.slice(name.length + 1) : MODEL_PROVIDER_PRESETS[select.value].model;
+  $('modelFormTitle').textContent = name ? t('Edit {provider}', {provider: name}) : t('Add a provider');
+  $('removeModelProvider').hidden = !name;
+  $('savedProviders').hidden = true;
+  $('modelProviderEditor').hidden = false;
+  updateModelFormVisibility();
+  if (focus) (name ? form.model : $('providerGrid').querySelector('[aria-checked="true"]')).focus();
 }
 
 async function submitModelProvider(event) {
@@ -8208,97 +8528,96 @@ async function submitModelProvider(event) {
     setMessage(t('a custom provider needs a lowercase name'), true);
     return;
   }
-  const modelName = form.model.value.trim();
-  const apiKey = form.api_key.value;
-  const baseURL = form.base_url.value.trim();
-  const existing = (state.modelConfig && state.modelConfig.providers) || {};
-  const providers = {};
-  for (const name of Object.keys(existing)) {
-    providers[name] = { base_url: existing[name].base_url || '' };
-  }
-  // Absent api_key preserves the stored credential; a non-empty field replaces
-  // it. The form never round-trips key material, so this is the only safe
-  // default for edits.
-  providers[provider] = { base_url: baseURL };
-  if (apiKey) providers[provider].api_key = apiKey;
-  // C39: saving a provider must never silently re-point other tasks at it.
-  // The existing default survives untouched; the only exception is the
-  // first-run case, where no default exists at all and leaving it empty
-  // would strand the operator with a saved key and a brainless coder.
-  const currentDefault = ((state.modelConfig && state.modelConfig.default_model) || '').trim();
-  const spec = modelName ? provider + ':' + modelName : '';
-  if (!currentDefault && !spec && !state.serviceInfo?.default_model) {
-    setMessage(t('choose a provider and model first'));
-    $('modelNameInput').focus();
+  if (!form.dataset.editing && Object.hasOwn(state.modelConfig.providers || {}, provider)) {
+    setMessage(t('Already configured. Use Edit to change it.'));
     return;
   }
-  const firstRunDefault = !currentDefault && spec ? spec : '';
-  const body = {
-    default_model: currentDefault || firstRunDefault,
-    providers,
-  };
-  try {
-    const data = await api('/coder/v1/config/models', { method: 'PUT', body });
-    state.modelConfig = data;
-    renderModelProviders(data);
-    form.api_key.value = '';
-    await refreshServiceInfo();
-    if (state.serviceInfo?.model_pinned) {
-      setMessage(t('This service uses --model. It takes priority over the saved default.'), false);
-    } else if (firstRunDefault) {
-      setMessage(t('provider saved and set as the default model ({spec}) because none was configured; change it anytime in the default-model bar above', { spec: firstRunDefault }), false);
-    } else if (spec && currentDefault !== spec) {
-      setMessage(t('provider saved; the default model stays {spec} — use the default-model bar above if you want to switch', { spec: currentDefault || t('(none)') }), false);
-    } else {
-      setMessage(t('model provider saved'), false);
-    }
-    loadModelDatalist();
-  } catch (err) {
-    setMessage(t('save failed: {error}', { error: err.message }), true);
+  const modelName = form.model.value.trim();
+  const apiKey = form.api_key.value.trim();
+  const baseURL = form.base_url.value.trim();
+  const current = state.modelConfig.default_model || '';
+  // Only first setup or an explicit opt-in can change the default on save.
+  const makeDefault = !state.serviceInfo?.model_pinned && (!current || form.make_default.checked);
+  if (makeDefault && !modelName) {
+    setMessage(t('choose a provider and model first'));
+    form.model.focus();
+    return;
   }
+  const next = makeDefault ? provider + ':' + modelName : current;
+  // The service drops empty provider records. Do not claim to have saved
+  // one, or mistake clearing a URL for a request to delete a provider.
+  const hasKey = apiKey || state.modelConfig.providers?.[provider]?.key_preview;
+  if (!hasKey && !baseURL && next.split(':')[0].toLowerCase() !== provider) {
+    setMessage(t('Enter an API key or Base URL to save this provider.'));
+    (provider === 'ollama' ? form.base_url : form.api_key).focus();
+    return;
+  }
+  const providers = savedModelProviders();
+  providers[provider] = {base_url: baseURL};
+  // Omitting the key preserves the stored credential. Masked previews must
+  // never be written back to the service as credentials.
+  if (apiKey) providers[provider].api_key = apiKey;
+  const message = state.serviceInfo?.model_pinned
+    ? t('This service uses --model. It takes priority over the saved default.')
+    : next !== current ? t('model provider saved; default model is {spec}', {spec: next}) : t('model provider saved');
+  await saveModelSettings({default_model: next, providers}, message, provider);
+}
+
+function savedModelProviders() {
+  const providers = {};
+  for (const [name, item] of Object.entries(state.modelConfig.providers || {})) {
+    providers[name] = {base_url: item.base_url || ''};
+  }
+  return providers;
 }
 
 async function submitModelDefault(event) {
   event.preventDefault();
-  const existing = (state.modelConfig && state.modelConfig.providers) || {};
-  const providers = {};
-  for (const name of Object.keys(existing)) providers[name] = { base_url: existing[name].base_url || '' };
-  try {
-    const data = await api('/coder/v1/config/models', {
-      method: 'PUT',
-      body: { default_model: $('modelDefaultInput').value.trim(), providers },
-    });
-    state.modelConfig = data;
-    renderModelProviders(data);
-    await refreshServiceInfo();
-    setMessage(state.serviceInfo?.model_pinned
-      ? t('This service uses --model. It takes priority over the saved default.')
-      : t('default model saved — it applies to new sessions; sessions already created keep the model they started with'), false);
-    loadModelDatalist();
-  } catch (err) {
-    setMessage(t('save failed: {error}', { error: err.message }), true);
-  }
+  if (state.serviceInfo?.model_pinned) return;
+  await saveModelSettings({
+    default_model: $('modelDefaultInput').value.trim(),
+    providers: savedModelProviders(),
+  }, t('default model saved'));
 }
 
 async function removeModelProvider(name) {
-  const existing = (state.modelConfig && state.modelConfig.providers) || {};
-  const providers = {};
-  for (const other of Object.keys(existing)) {
-    if (other !== name) providers[other] = { base_url: existing[other].base_url || '' };
-  }
+  const current = state.modelConfig.default_model || '';
+  const isDefault = current.split(':')[0].toLowerCase() === name;
+  const prompt = isDefault
+    ? t('Remove {name} and clear the saved default? New tasks may need a model.', {name})
+    : t('Remove {name} and its saved credentials?', {name});
+  if (!window.confirm(prompt)) return;
+  const providers = savedModelProviders();
+  delete providers[name];
+  await saveModelSettings({default_model: isDefault ? '' : current, providers}, t('provider {name} removed', {name}), name);
+}
+
+async function saveModelSettings(body, message, provider) {
+  const connection = state.connection;
+  const panel = $('view-models').querySelector('.models-page');
+  if (panel.inert) return;
+  panel.inert = true;
   try {
-    const data = await api('/coder/v1/config/models', {
-      method: 'PUT',
-      body: { default_model: ($('modelDefaultInput') || { value: '' }).value.trim(), providers },
-    });
+    const data = await api('/coder/v1/config/models', {method: 'PUT', body});
+    if (connection !== state.connection) return;
     state.modelConfig = data;
+    if (provider) $('modelProviderForm').reset();
+    else toggleDefaultEditor(false);
     renderModelProviders(data);
-    await refreshServiceInfo();
-    setMessage(t('provider {name} removed', { name }), false);
     loadModelDatalist();
+    await refreshServiceInfo();
+    if (connection !== state.connection) return;
+    setMessage(message, false);
   } catch (err) {
-    setMessage(t('remove failed: {error}', { error: err.message }), true);
+    if (connection === state.connection) setMessage(t('save failed: {error}', { error: err.message }), true);
+    return;
+  } finally {
+    panel.inert = false;
   }
+  if (document.body.dataset.view !== 'models') return;
+  if (!$('modelProviderEditor').hidden) $('providerGrid').querySelector('[aria-checked="true"]')?.focus();
+  else if (provider) focusModelProvider(provider);
+  else $('changeModelDefault').focus();
 }
 
 async function testModelConnection() {
@@ -8307,15 +8626,19 @@ async function testModelConnection() {
   const modelName = form.model.value.trim();
   const result = $('modelTestResult');
   if (!provider || !modelName) {
+    result.className = 'model-test-failed';
     result.textContent = t('choose a provider and model first');
     return;
   }
   if ($('modelTestButton').disabled) return;
   $('modelTestButton').disabled = true;
-  const inputs = [provider, modelName, form.api_key.value, form.base_url.value];
-  const current = () => state.token && inputs.every((value, index) =>
-    value === [modelProviderName(), form.model.value.trim(), form.api_key.value, form.base_url.value][index]);
-  result.textContent = t('testing connection…');
+  const connection = state.connection;
+  const pending = document.createTextNode(t('testing connection…'));
+  result.className = 'muted';
+  result.replaceChildren(pending);
+  // Input, preset changes and cancel/reset all remove this node. A late
+  // result must not be displayed in a new edit of the same provider.
+  const current = () => state.token && connection === state.connection && pending.parentNode === result;
   try {
     // Unsaved form material reaches the probe as explicit overrides: testing
     // before saving is exactly the operator flow this button exists for.
@@ -8328,11 +8651,14 @@ async function testModelConnection() {
       },
     });
     if (!current()) return;
-    result.textContent = data.ok
+    result.className = data.ok ? 'model-test-ok' : 'model-test-failed';
+    result.replaceChildren(workIcon(data.ok ? 'passed' : 'failed'), data.ok
       ? t('connection works; the model answered')
-      : t('connection failed: {error}', { error: data.error || t('unknown error') });
+      : t('connection failed: {error}', { error: data.error || t('unknown error') }));
   } catch (err) {
-    if (current()) result.textContent = t('connection failed: {error}', { error: err.message });
+    if (!current()) return;
+    result.className = 'model-test-failed';
+    result.replaceChildren(workIcon('failed'), t('connection failed: {error}', { error: err.message }));
   } finally {
     $('modelTestButton').disabled = false;
   }
@@ -8357,8 +8683,7 @@ function loadModelDatalist() {
   };
   add(data.default_model);
   for (const name of Object.keys(data.providers || {})) {
-    const preset = MODEL_PROVIDER_PRESETS[name];
-    if (preset && preset.model) add(name + ':' + preset.model);
+    for (const model of MODEL_PROVIDER_PRESETS[name]?.models || []) add(name + ':' + model);
   }
 }
 
@@ -8420,6 +8745,12 @@ async function applyRoute() {
 }
 
 function setView(view, updateHash = true) {
+  closeQuickPanels();
+  if (view !== 'models' && document.body.dataset.view === 'models') {
+    $('modelProviderForm').reset();
+    $('modelDefaultForm').hidden = true;
+    $('changeModelDefault').setAttribute('aria-expanded', 'false');
+  }
   if (view !== 'tasks') {
     $('decisionDialog').close();
     $('branchChoices')?.close();
@@ -8436,7 +8767,10 @@ function setView(view, updateHash = true) {
     section.classList.toggle('hidden', section.dataset.viewSection !== normalized);
   });
   document.querySelectorAll('.nav-link').forEach((link) => {
-    link.classList.toggle('active', link.dataset.viewLink === normalized);
+    const current = link.dataset.viewLink === normalized;
+    link.classList.toggle('active', current);
+    if (current) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
   });
   document.body.dataset.view = normalized;
   const title = $('viewTitle');
@@ -9069,35 +9403,8 @@ function install() {
     setView('tasks');
     if (!state.selected) $('quickPrompt').focus();
   });
-  const options = document.querySelector('.home-advanced');
-  const modelField = $('quickIntakeForm').elements.model;
-  modelField.addEventListener('input', updateQuickModel);
-  $('quickModel').onclick = () => {
-    options.open = true;
-    modelField.focus();
-    modelField.select();
-  };
-  document.addEventListener('click', (event) => {
-    if (options.open && !options.contains(event.target) && !$('quickModel').contains(event.target)) options.open = false;
-  });
-  options.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') {
-      options.open = false;
-      options.querySelector('summary').focus();
-    }
-  });
+  installQuickControls();
   $('newConversationButton').addEventListener('click', compose);
-  $('projectToggle').addEventListener('click', () => {
-    const open = $('projectToggle').getAttribute('aria-expanded') !== 'true';
-    setProjectOpen(open);
-    if (open) $('quickSource').focus();
-  });
-  $('quickSource').addEventListener('input', () => {
-    // A configured project must never become an invisible submission target.
-    $('projectToggle').disabled = !!$('quickSource').value.trim();
-    $('quickSource').classList.remove('field-invalid');
-    $('projectFields').querySelector('.field-error-note')?.remove();
-  });
   const composer = $('quickIntakeForm');
   composer.addEventListener('dragover', (event) => {
     if (!event.dataTransfer.types.includes('Files')) return;
@@ -9161,9 +9468,9 @@ function install() {
   revisionReceipts.restore();
   updateQuickSubmit();
   $('quickPrompt').addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
-      if ($('quickPrompt').value.trim()) $('quickIntakeForm').requestSubmit();
+      if (!event.repeat && $('quickPrompt').value.trim()) $('quickIntakeForm').requestSubmit();
     }
   });
   document.querySelectorAll('[data-suggested-prompt]').forEach((button) => {
@@ -9298,6 +9605,13 @@ function install() {
       const open = opsToggle.getAttribute('aria-expanded') === 'true';
       opsToggle.setAttribute('aria-expanded', open ? 'false' : 'true');
       opsGroup.classList.toggle('nav-group-collapsed', open);
+      if (!open) opsGroup.scrollIntoView({ block: 'nearest' });
+    });
+    opsToggle.parentElement.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || opsToggle.getAttribute('aria-expanded') !== 'true' || !opsToggle.getClientRects().length) return;
+      event.stopPropagation();
+      opsToggle.click();
+      opsToggle.focus();
     });
   }
   $('migrationCancelButton').addEventListener('click', () => mutateMigration('cancel'));

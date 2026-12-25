@@ -53,14 +53,25 @@
         <div id="taskRows" class="task-list" aria-label="Sessions"></div>
       </section>
       <div class="sidebar-tools">
-        <a href="#models" class="nav-link" data-view-link="models" aria-label="Models" title="Models"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8L14 4.7v6.6L8 14.2 2 11.3V4.7z"/><path d="M8 5.4v5.2M5 6.7l6 3.5M11 6.7l-6 3.5"/></svg><span>Models</span></a>
+        <a href="#models" class="nav-link" data-view-link="models" aria-labelledby="navModelTitle navModelName" title="Model settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg><span id="navModelTitle">Models</span> <span id="navModelName" hidden></span><svg class="nav-group-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+        </a>
         <button type="button" class="nav-group-toggle" id="navOpsToggle" aria-expanded="false" aria-controls="navOpsGroup" title="Administration">
-          <svg viewBox="0 0 16 16" aria-hidden="true" class="nav-group-caret"><path d="M5 3l6 5-6 5"/></svg><span>Administration</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.8 2.8h4.4l.8 2.4 1.5.9 2.5-.5 2.2 3.8-1.7 1.9V13l1.7 1.8-2.2 3.8-2.5-.5-1.5.9-.8 2.3H9.8L9 19l-1.5-.9-2.5.5-2.2-3.8L4.5 13v-1.7L2.8 9.4 5 5.6l2.5.5L9 5.2z"/><circle cx="12" cy="12" r="3.2"/></svg><span>Administration</span><svg class="nav-group-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
         </button>
         <div class="nav-group nav-group-collapsed" id="navOpsGroup">
-          <a href="#workers" class="nav-link" data-view-link="workers" aria-label="Workers" title="Workers"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10v4H3zM3 8.5h10v4H3zM5.5 5.5h.01M5.5 10.5h.01"/></svg><span>Workers</span></a>
-          <a href="#remote" class="nav-link" data-view-link="remote" aria-label="Remote intake" title="Remote intake"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 11.5h6a2.5 2.5 0 0 0 .5-4.95A3.7 3.7 0 0 0 3.9 8.1a2.1 2.1 0 0 0 .6 3.4z"/></svg><span>Remote intake</span></a>
-          <a href="#watches" class="nav-link" data-view-link="watches" aria-label="Issue watches" title="Issue watches"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 8s2.3-4 6.2-4 6.2 4 6.2 4-2.3 4-6.2 4-6.2-4-6.2-4z"/><path d="M8 9.8a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6z"/></svg><span>Issue watches</span></a>
+          <a href="#workers" class="nav-link" data-view-link="workers" title="Workers" aria-labelledby="nav-workers">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3.5h16a1 1 0 0 1 1 1V10H3V4.5a1 1 0 0 1 1-1ZM3 14h18v5.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1ZM6.5 6.8H8m-1.5 10.4H8"/></svg>
+            <span id="nav-workers"><span>Workers</span> <small>Availability and execution targets</small></span>
+          </a>
+          <a href="#remote" class="nav-link" data-view-link="remote" title="Remote intake" aria-labelledby="nav-remote">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 16a4.5 4.5 0 0 1-.1-8.5 7.1 7.1 0 0 1 13.3 1.2A4 4 0 0 1 19 16M12 12v9m-3.5-3.5L12 21l3.5-3.5"/></svg>
+            <span id="nav-remote"><span>Remote intake</span> <small>Track remote task setup</small></span>
+          </a>
+          <a href="#watches" class="nav-link" data-view-link="watches" title="Issue watches" aria-labelledby="nav-watches">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9c0-3.6-2.2-6-6-6S6 5.4 6 9c0 5-2.5 5.3-2.5 7.5h17C20.5 14.3 18 14 18 9M10 20a2.4 2.4 0 0 0 4 0"/></svg>
+            <span id="nav-watches"><span>Issue watches</span> <small>Watch repositories for issues</small></span>
+          </a>
         </div>
       </div>
       <div class="sidebar-actions" role="group" aria-label="Console actions">
@@ -205,42 +216,72 @@
                   <div id="setupNotice" class="setup-notice hidden">
                     <span>Choose a model before starting your first local task. Your draft stays here.</span>
                     <button type="button" data-view-link="models">Set up a model</button>
+                    <button type="button" class="secondary" popovertarget="quickModelPanel">Use once</button>
                   </div>
                   <form id="quickIntakeForm" class="home-composer">
                     <label class="sr-only" for="quickPrompt">Describe the task</label>
                     <textarea id="quickPrompt" name="prompt" rows="4" placeholder="What would you like to make, investigate or fix?"></textarea>
                     <div id="attachmentReminder" class="muted small hidden" role="status"></div>
                     <div id="quickAttachChips" class="attach-chips hidden" aria-live="polite"></div>
+                    <div id="quickContext"></div>
                     <div id="projectFields" class="hidden">
-                      <label for="quickSource">Project folder (optional)</label>
+                      <div class="quick-panel-heading">
+                        <label for="quickSource">Project folder or Git URL</label>
+                        <button type="button" class="ghost" id="quickClearProject">Clear project</button>
+                        <button type="button" class="ghost" id="quickFinishProject">Done</button>
+                      </div>
                       <span class="home-source">
                         <input id="quickSource" aria-describedby="projectHint" name="source" autocomplete="off" placeholder="Project folder (optional) — leave empty to start fresh" title="Absolute path to an existing Git project, for example /Users/me/my-app. Leave empty and coder creates a new empty workspace.">
                       </span>
-                      <span class="muted" id="projectHint">Enter a local Git folder, such as /Users/me/app. Leave blank for a new workspace.</span>
+                      <span class="muted" id="projectHint">Use a full folder path. To clone a Git URL, choose a remote target in Options.</span>
                     </div>
                     <div class="home-composer-controls">
-                      <button id="quickAttachButton" type="button" class="ghost attach-button" aria-label="Attach files" title="Attach files — they are copied into the new workspace and named in the opening message"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 4.5v6a2.5 2.5 0 0 1-5 0v-7a1.5 1.5 0 0 1 3 0v6.5a.5.5 0 0 1-1 0v-5.5"/></svg><span>Attach files</span></button>
+                      <button id="quickAttachButton" type="button" class="ghost quick-tool" aria-label="Attach files" title="Attach files — they are copied into the new workspace and named in the opening message"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m20.5 11-9.1 9.1a5.5 5.5 0 0 1-7.8-7.8L13 3a3.8 3.8 0 0 1 5.4 5.4L9 17.7a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg><span>Attach files</span></button>
                       <input id="quickAttachInput" type="file" multiple hidden>
-                      <button type="button" class="ghost" id="projectToggle" title="Project folder (optional)" aria-expanded="false" aria-controls="projectFields"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4a1 1 0 0 1 1-1h4l2 2h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span>Project</span></button>
-                      <details class="home-advanced">
-                        <summary><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5h3m3 0h6M2 11h6m3 0h3"/><circle cx="6.5" cy="5" r="1.5"/><circle cx="9.5" cy="11" r="1.5"/></svg><span>Options</span></summary>
-                        <div class="home-advanced-grid">
-                          <label>Placement <input name="placement" list="placementOptions" placeholder="local or remote domain"></label>
-                          <label>Model <input name="model" list="modelSpecOptions" placeholder="service default"></label>
-                          <button type="button" class="secondary" data-view-link="models">Model settings</button>
-                          <label>Approval
-                            <select name="approval_mode">
-                              <option value="">service default</option>
-                              <option value="plan">plan</option>
-                              <option value="ask">ask</option>
-                              <option value="auto">auto</option>
-                              <option value="yolo">yolo</option>
-                            </select>
-                          </label>
+                      <button type="button" class="ghost quick-tool" id="projectToggle" title="Project folder or Git URL" aria-label="Project" aria-expanded="false" aria-controls="projectFields"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2.5H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"/></svg><span>Project</span></button>
+                      <button type="button" class="ghost quick-tool" id="quickOptions" title="Task options" aria-label="Options" popovertarget="quickOptionsPanel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg><span>Options</span></button>
+                      <div id="quickOptionsPanel" popover class="quick-panel" role="group" aria-labelledby="quickOptionsTitle">
+                        <div class="quick-panel-heading">
+                          <strong id="quickOptionsTitle">Task options</strong>
+                          <button type="button" class="ghost" id="quickResetOptions">Reset options</button>
                         </div>
-                      </details>
-                      <button type="button" class="ghost" id="quickModel" title="Choose task model" hidden></button>
-                      <button id="quickSubmit" type="submit" aria-label="Start task"><span>Start task</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5v-9M4.5 7 8 3.5 11.5 7"/></svg></button>
+                        <label>Placement
+                          <input name="placement" list="placementOptions" autocomplete="off" placeholder="This machine (default)" aria-describedby="placementHint">
+                        </label>
+                        <div class="muted" id="placementHint">For a remote task, select a target and add a project.</div>
+                        <label>Approval
+                          <select name="approval_mode">
+                            <option value="">service default</option>
+                            <option value="plan">Plan first</option>
+                            <option value="ask">Ask every time</option>
+                            <option value="auto">Auto-approve by policy</option>
+                            <option value="yolo">No confirmation</option>
+                          </select>
+                        </label>
+                        <button type="button" class="quick-done" popovertarget="quickOptionsPanel" popovertargetaction="hide">Done</button>
+                      </div>
+                      <span class="quick-key-hint" aria-hidden="true">Shift+Enter for a new line</span>
+                      <input type="hidden" name="model">
+                      <button type="button" class="ghost" id="quickModel" title="Choose task model" popovertarget="quickModelPanel" hidden>
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg><span id="quickModelLabel"></span><svg class="quick-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                      </button>
+                      <div id="quickModelPanel" popover class="quick-panel" role="group" aria-labelledby="quickModelTitle">
+                        <div class="quick-panel-heading">
+                          <strong id="quickModelTitle">Task model</strong>
+                          <button type="button" class="ghost" data-view-link="models"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.8 2.8h4.4l.8 2.4 1.5.9 2.5-.5 2.2 3.8-1.7 1.9V13l1.7 1.8-2.2 3.8-2.5-.5-1.5.9-.8 2.3H9.8L9 19l-1.5-.9-2.5.5-2.2-3.8L4.5 13v-1.7L2.8 9.4 5 5.6l2.5.5L9 5.2z"/><circle cx="12" cy="12" r="3.2"/></svg><span>Model settings</span></button>
+                          <button type="button" class="ghost quick-panel-close" popovertarget="quickModelPanel" popovertargetaction="hide" aria-label="Close" title="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+                        </div>
+                        <p class="muted">Your selection applies only to this task.</p>
+                        <button type="button" id="quickDefaultModel" class="ghost quick-choice"></button>
+                        <div id="quickChoices"></div>
+                        <label for="quickCustomModel">Custom model</label>
+                        <div class="quick-custom">
+                          <input id="quickCustomModel" autocomplete="off" spellcheck="false" placeholder="provider:model" aria-describedby="quickModelError">
+                          <button type="button" class="secondary" id="quickApplyModel">Use model</button>
+                        </div>
+                        <span id="quickModelError" role="alert"></span>
+                      </div>
+                      <button id="quickSubmit" type="submit" aria-label="Start task" title="Enter sends · Shift+Enter inserts a newline"><span>Start task</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
                     </div>
                     <div id="quickFeedback" role="status"></div>
                   </form>
@@ -688,35 +729,55 @@
         <section class="view hidden" id="view-models" data-view-section="models">
           <div class="models-page">
             <header class="models-page-head">
-              <h2>Models</h2>
-              <button id="returnToTask" type="button" class="secondary">Back to tasks</button>
-              <p id="serviceModelPin" class="muted hidden"></p>
-              <p class="muted small">You can choose a different model for each task. API keys are saved on the machine running Coder.</p>
+              <h2>Model settings</h2>
+              <button id="returnToTask" type="button" class="secondary">
+                <svg class="work-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg>
+                Back to tasks
+              </button>
             </header>
             <div id="modelConfigError" class="evidence-warning hidden" role="alert"></div>
 
-            <section class="models-section" id="savedProviders" aria-label="Configured providers">
-              <div class="models-section-head">
-                <h3>Configured providers</h3>
-                <p class="muted small">Environment variables win over file values; an env badge means edits here are overridden.</p>
-              </div>
-              <div id="modelProviderCards" class="model-cards"></div>
-              <form id="modelDefaultForm" class="model-default-bar">
-                <label for="modelDefaultInput">Default model</label>
-                <input name="default_model" id="modelDefaultInput" placeholder="provider:model, e.g. openai:gpt-5-mini">
-                <button type="submit" class="secondary">Save default</button>
-              </form>
-            </section>
+            <div id="savedProviders" hidden>
+              <section class="models-section model-default-section" aria-label="Default model">
+                <div class="models-section-head">
+                  <div class="model-default-icon" aria-hidden="true">
+                    <svg class="work-icon" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8l10-5Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg>
+                  </div>
+                  <div class="model-default-summary">
+                    <p id="serviceModelPin" class="muted hidden"></p>
+                    <p id="modelDefaultHint" class="muted"></p>
+                  </div>
+                  <button type="button" class="secondary" id="changeModelDefault" aria-controls="modelDefaultForm" aria-expanded="false">Change default</button>
+                </div>
+                <form id="modelDefaultForm" class="model-default-bar" hidden>
+                  <label for="modelDefaultInput">Default model</label>
+                  <input name="default_model" id="modelDefaultInput" list="modelSpecOptions" autocomplete="off" spellcheck="false" placeholder="provider:model, e.g. openai:gpt-5-mini">
+                  <div class="model-buttons">
+                    <button type="button" class="ghost" id="cancelModelDefault">Cancel</button>
+                    <button type="submit">Save default</button>
+                  </div>
+                </form>
+              </section>
+              <section class="models-section" aria-labelledby="modelProvidersTitle">
+                <div class="models-section-head">
+                  <h3 id="modelProvidersTitle">Configured providers</h3>
+                  <button type="button" id="addModelProvider">
+                    <svg class="work-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
+                    Add a provider
+                  </button>
+                </div>
+                <div id="modelProviderCards" class="model-cards"></div>
+              </section>
+            </div>
 
-            <section class="models-section" aria-label="Add or edit provider">
+            <section class="models-section" id="modelProviderEditor" aria-labelledby="modelFormTitle" hidden>
               <div class="models-section-head">
                 <h3 id="modelFormTitle">Add a provider</h3>
-                <p class="muted small" id="modelSetupHint">The first model you save becomes the default. You can return to your draft afterwards.</p>
+                <button id="cancelModelProvider" type="button" class="ghost">Cancel</button>
               </div>
+              <p class="muted" id="modelSetupHint"></p>
               <form id="modelProviderForm" class="model-form">
-                <div class="provider-grid" id="providerGrid" role="radiogroup" aria-label="Provider">
-                  <!-- provider tiles render from JS so labels and hints stay in one place -->
-                </div>
+                <div class="provider-grid" id="providerGrid" role="radiogroup" aria-label="Provider"></div>
                 <select name="provider" id="modelProviderSelect" class="hidden" aria-hidden="true" tabindex="-1">
                   <option value="openai">OpenAI</option>
                   <option value="anthropic">Anthropic</option>
@@ -729,20 +790,26 @@
                   <option value="custom">Custom (OpenAI-compatible)</option>
                 </select>
                 <div class="model-form-fields">
-                  <label id="modelCustomNameRow" class="hidden">Provider name <input name="custom_provider" placeholder="lowercase, e.g. myproxy"></label>
-                  <label>Model <input name="model" id="modelNameInput" list="modelNameSuggestions" placeholder="e.g. gpt-5-mini"><datalist id="modelNameSuggestions"></datalist></label>
-                  <label id="modelKeyRow">API key <input name="api_key" type="password" autocomplete="new-password" placeholder="leave unchanged when editing"></label>
-                  <label id="modelBaseURLRow">Base URL <input name="base_url" placeholder="optional; required for custom providers"></label>
+                  <label id="modelCustomNameRow" class="hidden">Provider name <input name="custom_provider" autocomplete="off" spellcheck="false" placeholder="lowercase, e.g. myproxy"></label>
+                  <label>Model <input name="model" id="modelNameInput" list="modelNameSuggestions" autocomplete="off" spellcheck="false" placeholder="e.g. gpt-5-mini"><datalist id="modelNameSuggestions"></datalist></label>
+                  <label id="modelKeyRow">API key <input name="api_key" type="password" autocomplete="new-password" placeholder="paste the provider key" aria-describedby="modelKeyHint"></label>
+                  <label id="modelBaseURLRow">Base URL <input name="base_url" autocomplete="off" spellcheck="false" placeholder="optional; required for custom providers"></label>
                 </div>
+                <p class="muted" id="modelKeyHint">API keys are stored on the machine running Coder.</p>
+                <label id="modelMakeDefaultRow" hidden><input type="checkbox" name="make_default">Use this model by default for new sessions</label>
                 <div class="model-form-footer">
-                  <div class="form-actions">
-                    <button type="submit">Save provider</button>
-                    <button type="button" id="modelTestButton" class="secondary" aria-describedby="modelTestNotice">Test connection</button>
+                  <div class="model-buttons">
+                    <button type="button" id="modelTestButton" class="secondary" aria-describedby="modelTestNotice">
+                      <svg class="work-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
+                      Test connection
+                    </button>
+                    <button type="submit" id="saveModelProvider">Save provider</button>
                   </div>
-                  <p class="muted small" id="modelTestNotice">Testing sends a request to the selected provider and may incur charges.</p>
-                  <p class="muted small" id="modelTestResult" role="status"></p>
+                  <p class="muted" id="modelTestNotice">Testing sends a request to the selected provider and may incur charges.</p>
+                  <p id="modelTestResult" role="status"></p>
                 </div>
               </form>
+              <button type="button" id="removeModelProvider" class="ghost danger" hidden>Remove provider</button>
             </section>
           </div>
         </section>
