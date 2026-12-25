@@ -2612,7 +2612,7 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   border-radius: 50%;
 }
 .transcript-activity-errors, .transcript-step-outcome.error, .transcript-step-status.error { color: var(--danger); }
-.transcript-step-outcome:is(.warning, .awaiting), .transcript-step-status:is(.warning, .awaiting),
+.transcript-activity-awaiting, .transcript-step-outcome:is(.warning, .awaiting), .transcript-step-status:is(.warning, .awaiting),
 .transcript-step-meta .meta-warn { color: var(--warning); }
 .transcript-activity-pending, .transcript-step-status.pending { color: var(--accent); }
 .transcript-activity-items {

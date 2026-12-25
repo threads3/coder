@@ -4009,13 +4009,14 @@ function transcriptRenderUnits(branch) {
 
 function appendTranscriptActivityGroup(parent, unit, prompts) {
   const { entries, steps } = unit;
-  const counts = { error: 0, notRun: 0, warning: 0, pending: 0 };
+  const counts = { error: 0, notRun: 0, warning: 0, pending: 0, awaiting: 0 };
   for (const step of steps) {
     // A result from outside the visible history is a standalone record.
     // Only an actual use/result pair (or an orphan result) has an outcome.
     const result = step.type === 'tool_result' ? step : transcriptToolPairs.resultByUse.get(step);
     const { status } = toolOutcomeState(result);
     if (['denied', 'rejected', 'skipped', 'deferred'].includes(status)) counts.notRun++;
+    else if (status === 'pending' && toolStepStatus(step, { status }).awaiting) counts.awaiting++;
     else if (status !== 'done') counts[status]++;
   }
   const details = el('details', 'transcript-activity-group transcript-collapsible');
@@ -4029,6 +4030,7 @@ function appendTranscriptActivityGroup(parent, unit, prompts) {
   if (counts.notRun) totals.append(el('span', 'transcript-activity-notrun', t('{count} not run', { count: counts.notRun })));
   if (counts.warning) totals.append(el('span', 'transcript-activity-warning',
     t(counts.warning === 1 ? '{count} warning' : '{count} warnings', { count: counts.warning })));
+  if (counts.awaiting) totals.append(el('span', 'transcript-activity-awaiting', t('{count} awaiting review', { count: counts.awaiting })));
   if (counts.pending) totals.append(el('span', 'transcript-activity-pending', t('{count} pending', { count: counts.pending })));
   summary.append(label, totals);
   const body = el('div', 'transcript-activity-items');

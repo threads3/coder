@@ -33,6 +33,7 @@
     "{count} warning": "{count} 个提醒",
     "{count} warnings": "{count} 个提醒",
     "{count} pending": "{count} 步待返回",
+    "{count} awaiting review": "{count} 步待你确认",
     "Run status may be out of date": "运行状态更新失败，正在重试",
     "Use once": "仅本次指定",
     "Shift+Enter for a new line": "Shift+Enter 换行",

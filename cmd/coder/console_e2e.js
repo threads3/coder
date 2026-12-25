@@ -3601,6 +3601,15 @@ async function main() {
         await toggle(raw());
         renderTranscript(mixed);
         initial.mixed.closedAgain = showsExplanationOnly();
+        const previousStatus = state.statuses.get(state.selected);
+        try {
+          state.statuses.set(state.selected, {pending: [{prompt: {call_id: 'call-live-f', tool: 'bash'}}]});
+          renderTranscript(liveIncomplete);
+          initial.approvalPending = [count('awaiting'), count('pending')];
+        } finally {
+          if (previousStatus) state.statuses.set(state.selected, previousStatus);
+          else state.statuses.delete(state.selected);
+        }
         renderTranscript(liveIncomplete);
         initial.defaultPending = [group().open, count('pending')];
         await toggle(group());
@@ -3648,6 +3657,7 @@ async function main() {
         folded: true, privateText: false, concise: true,
         explanationOnly: true, evidence: true, restored: true, closedAgain: true,
       },
+      approvalPending: ['1 awaiting review', '1 pending'],
       defaultPending: [false, '2 pending'],
       afterFailure: [true, true, '1 failed', '1 pending'],
       afterCompletion: [true, true, '1 failed', ''],
