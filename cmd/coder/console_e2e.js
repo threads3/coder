@@ -447,14 +447,22 @@ async function checkAcceptancePanel(cdp) {
     assert.deepEqual(await cdp.evaluate("window.__showExportFixture(false, 'running')"), ['passed',true,0]);
     assert.deepEqual(await cdp.evaluate("window.__showExportFixture(false, 'ready')"), ['passed',false,0]);
     await cdp.send('Emulation.setDeviceMetricsOverride', {width:320,height:680,deviceScaleFactor:1,mobile:true});
-    assert.ok(await cdp.evaluate(`(() => {
+    const scope = await cdp.evaluate(`(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const notice = $('acceptanceNotice');
-      const metric = notice.querySelector('.acceptance-scope-line');
-      return notice.textContent.includes(t('{width} px · {rows} data rows × {cols} columns',{width:360,rows:0,cols:2})) &&
-        !notice.textContent.includes('All visible rooms') &&
-        metric?.clientHeight > 0 && metric.clientHeight <= 2 * parseFloat(getComputedStyle(metric).lineHeight) + 1 &&
-        notice.clientWidth > 0 && notice.scrollWidth <= notice.clientWidth + 1 && notice.getBoundingClientRect().right <= innerWidth;
-    })()`), 'visible download scope without overflow');
+      const metric = notice.querySelector('.acceptance-sizes');
+      return {
+        width:innerWidth, right:notice.getBoundingClientRect().right, visible:notice.clientWidth, total:notice.scrollWidth,
+        counts:metric?.textContent.includes(t('{width}px · {rows} rows × {cols} columns',{width:360,rows:0,cols:2})),
+        fallback:notice.textContent.includes('All visible rooms'),
+        height:metric?.clientHeight, line:metric && parseFloat(getComputedStyle(metric).lineHeight),
+        clipped:metric && (metric.scrollHeight > metric.clientHeight + 1 || metric.scrollWidth > metric.clientWidth + 1),
+      };
+    })()`);
+    assert.ok(scope.width === 320 && scope.visible > 0 && scope.total <= scope.visible + 1 && scope.right <= scope.width &&
+      scope.counts && !scope.fallback && !scope.clipped && scope.height > 0 && scope.height <= 2 * scope.line + 1,
+      'visible download scope without overflow ' + JSON.stringify(scope));
     await runAccessibilityScan(cdp, 'sample check scope on phone');
     assert.deepEqual(await cdp.evaluate("window.__showExportFixture(false, 'ready', true)"), ['passed',false,0]);
     assert.ok(await cdp.evaluate(`(() => {
