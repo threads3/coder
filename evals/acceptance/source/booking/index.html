@@ -1,0 +1,10 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>空间预约台</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>main{width:960px;margin:auto}td{padding:10px}</style></head><body><main>
+<h1>空间预约台</h1>
+<select id="room"><option>A</option><option>B</option></select><input id="name" placeholder="姓名">
+<input type="time" id="start"><input type="time" id="end"><button id="add">新增</button><p id="notice"></p>
+<select id="filter"><option value="">全部</option><option>A</option><option>B</option></select>
+<button id="undo" disabled>回退</button><button id="export">导出</button><p id="count"></p>
+<table><tbody id="rows"></tbody></table>
+</main><script src="data.js"></script><script src="core.js"></script><script src="app.js"></script></body></html>

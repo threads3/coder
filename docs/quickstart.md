@@ -121,6 +121,14 @@ Large CSV, TSV and JSON Lines reads show a sample by default. Coder can use a lo
 
 The preview is static. Open the downloaded report to search and filter details. The download button includes all matching pages. The summary stays fixed. **Sharing the HTML shares all embedded rows**, even when a filter is selected. Check totals and identify any unverified figures before sending it on.
 
+## Review acceptance checks
+
+For multi-step work, describe the outcome and the constraints that matter. Try “Verify the existing report against the source records. On desktop and a 360 px screen, filter by store, reset, and compare the full download with details.csv. Fix discrepancies and repeat the checks. Keep the original records.”
+
+Open **Acceptance checks** in the conversation or results. Expand an item to see the observed test output, file evidence or browser steps. Check the actual criteria as well as the score. Missing evidence, a denied action or a later edit can leave a check open even when a file is available. **Draft a recheck** puts the remaining work in an empty composer for you to review. It never sends automatically.
+
+See [how checks work](acceptance.md) for permissions, browser requirements, limits and headless status.
+
 ## Continue after a run limit
 
 **Run limit reached** shows the resource and the amount used before Coder gave its closing answer. A single call and the final reply can take usage above the configured threshold. Review the files saved so far. **Draft a continuation** fills an empty composer without sending anything. Edit it and send when ready. An existing draft is preserved. A fresh input starts a new budget.
