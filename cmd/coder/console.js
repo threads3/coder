@@ -2422,17 +2422,19 @@ function appendToolInputFields(body, input) {
   }
 }
 
-// friendlyToolError translates well-known framework error verdicts into
-// operator-facing orientation. The exact technical text remains visible
-// underneath: this explains, it never rewrites evidence.
-function friendlyToolError(text) {
-  if (/^tool call denied by policy: .+$/m.test(text)) {
-    return t('the safety policy did not allow this tool call; the agent usually recovers by choosing an allowed alternative.');
+// Describe the recorded outcome without speculating about retries, recovery
+// or whether the task as a whole succeeded. Keep diagnostics opt-in.
+function stepNote(outcome, name) {
+  switch (outcome.status) {
+    case 'denied':
+      return name === 'web_fetch' ? t('The safety policy blocked this web request.')
+        : t('The safety policy blocked this action.');
+    case 'rejected': return t('This action was declined during review.');
+    case 'deferred': return t('The acceptance criteria need to be defined first.');
+    case 'skipped': return t('An operator note took the place of this action.');
+    case 'warning': return t('The command returned exit code {code}.', { code: outcome.exitMatch[1] });
+    default: return '';
   }
-  if (/approval/i.test(text) && /denied|rejected/i.test(text)) {
-    return t('this call was not approved.');
-  }
-  return '';
 }
 
 // foldWorkspacePaths projects machine-absolute worktree paths in tool output
@@ -2460,8 +2462,6 @@ function appendToolStepOutput(body, block, label) {
   if (text.trim()) head.appendChild(copyButton(() => text, t('Copy output')));
   section.appendChild(head);
   if (text.trim()) {
-    const friendly = block.is_error ? friendlyToolError(text.trim()) : '';
-    if (friendly) section.appendChild(el('div', 'transcript-step-friendly-error', friendly));
     section.appendChild(el('pre', 'transcript-output', transcriptText(text, 4000)));
   } else {
     section.appendChild(el('div', 'transcript-step-empty', t('(no output)')));
@@ -2641,17 +2641,21 @@ function appendStepSummary(details, block, outcome, input) {
   const tone = awaiting ? 'awaiting' : status;
   const summary = el('summary', 'transcript-tool-title');
   const indicator = el('span', 'transcript-step-status ' + tone);
-  indicator.append(workIcon(({ done:'passed', pending:'pending', awaiting:'pending', error:'failed', warning:'warning' })[tone] || 'blocked'));
+  indicator.append(workIcon(({ done:'check', pending:'pending', awaiting:'pending', error:'close', warning:'alert' })[tone] || 'minus'));
   indicator.setAttribute('role', 'img');
   indicator.setAttribute('aria-label', statusLabel);
   const { action, target } = block.type === 'tool_result'
     ? { action: t('Tool result'), target: '' } : stepDescription(block.tool_name || '', input);
   const label = el('span', 'transcript-step-label', action);
   summary.append(indicator, label);
-  if (target) summary.append(el('span', 'transcript-step-target', target));
-  const value = el('span', 'transcript-step-outcome ' + tone, tone === 'warning' ? t('With warning') : statusLabel);
-  value.setAttribute('aria-hidden', 'true');
-  summary.append(value);
+  if (target) summary.append(el(shellToolNames.has(block.tool_name) ? 'code' : 'span', 'transcript-step-target', target));
+  if (tone !== 'done') {
+    const shortLabel = { warning: t('Warning'), denied: t('Not run'), rejected: t('Not run'),
+      skipped: t('Not run'), deferred: t('Not run') };
+    const value = el('span', 'transcript-step-outcome ' + tone, shortLabel[tone] || statusLabel);
+    value.setAttribute('aria-hidden', 'true');
+    summary.append(value);
+  }
   details.append(summary);
 }
 
@@ -2669,7 +2673,12 @@ function appendToolUseBlock(card, block) {
   const body = el('div', 'transcript-step-body');
   const header = el('div', 'transcript-step-technical');
   const toolTitle = el('span', 'transcript-tool-name', name || t('(unnamed)'));
-  header.append(toolTitle, el('span', 'transcript-tool-preview', toolInputPreview(input)));
+  header.append(toolTitle);
+  // Commands and URLs already have their own copyable section.
+  if (!input?.url && !input?.command) {
+    const preview = toolInputPreview(input);
+    if (preview) header.append(el('span', 'transcript-tool-preview', preview));
+  }
   const meta = toolStepMeta(name, input, resultText, isError);
   const observations = name === 'check_page' && pageObservations(input, result);
   if (observations) {
@@ -2686,14 +2695,18 @@ function appendToolUseBlock(card, block) {
     for (const [kind, text] of meta) metaBox.appendChild(el('span', kind, text));
     header.appendChild(metaBox);
   }
-  body.append(header);
+  const note = stepNote(outcome, name);
+  if (note) body.append(el('div', 'transcript-step-note', note));
+  if (observations) appendPageObservations(body, observations);
   let raw = body;
-  if (observations) {
-    appendPageObservations(body, observations);
-    raw = el('details', 'small');
-    raw.appendChild(el('summary', '', t('Actions and observed data')));
-    body.appendChild(raw);
+  if (note || observations) {
+    const disclosure = el('details', 'transcript-step-raw transcript-collapsible');
+    raw = el('div', 'transcript-step-record');
+    disclosure.append(el('summary', '', observations ? t('Actions and observed data') : t('Technical details')), raw);
+    installTranscriptDisclosureMemory(disclosure, toolDisclosureKey('raw', block));
+    body.append(disclosure);
   }
+  raw.append(header);
   appendToolStepInput(raw, name, input);
   if (input !== block.input) {
     const requested = el('details', 'muted small');
@@ -2701,7 +2714,7 @@ function appendToolUseBlock(card, block) {
     const originalTarget = block.input?.path || block.input?.file_path;
     if (originalTarget) requested.appendChild(el('code', '', originalTarget));
     appendToolStepInput(requested, name, block.input);
-    body.appendChild(requested);
+    raw.appendChild(requested);
   }
   if (staleWrite) body.appendChild(el('div', 'write-warning', t('The file changed after approval. This write was skipped. Review the latest file before trying again.')));
   if (result) {
@@ -3648,7 +3661,7 @@ function appendTranscriptActivityGroup(parent, unit, prompts) {
   details.classList.toggle('error', counts.error > 0);
   const summary = el('summary', 'transcript-activity-summary');
   const label = el('span', 'transcript-activity-state', t('Task activity'));
-  label.prepend(workIcon('list'));
+  label.prepend(workIcon('activity'));
   const totals = el('span', 'transcript-activity-totals');
   totals.append(el('span', 'transcript-activity-count', t('{count} steps', { count: steps.length })));
   if (counts.error) totals.append(el('span', 'transcript-activity-errors', t('{count} failed', { count: counts.error })));

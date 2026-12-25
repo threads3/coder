@@ -2749,7 +2749,7 @@ async function main() {
         resultDetails: !!host.querySelector('details.transcript-tool-result'),
         resultOpen: !!host.querySelector('details.transcript-tool-result').open,
         correlatedName: host.querySelector('.transcript-tool-result .transcript-tool-name')?.textContent || '',
-        preview: host.querySelector('.transcript-tool .transcript-tool-preview')?.textContent || '',
+        preview: host.querySelector('.transcript-tool .transcript-command')?.textContent || '',
       };
       host.remove();
       return result;
@@ -2787,11 +2787,12 @@ async function main() {
           status: step.querySelector('.transcript-step-status').getAttribute('aria-label'),
           open: step.open,
           meta: step.querySelector('.transcript-step-meta')?.textContent || '',
-          preview: step.querySelector('.transcript-tool-preview').textContent,
+          preview: step.querySelector('.transcript-tool-preview, .transcript-command').textContent,
         });
         return {
           steps: steps.length,
           separateResults: host.querySelectorAll('details.transcript-tool-result').length,
+          commandCopies: steps[0].textContent.split('go test ./...').length - 1,
           fail: stepInfo(steps[0]),
           failOutput: steps[0].querySelector('.transcript-step-output.error .transcript-output')?.textContent || '',
           command: steps[0].querySelector('.transcript-command')?.textContent || '',
@@ -2811,6 +2812,7 @@ async function main() {
     assert.deepEqual(pairedSteps, {
       steps: 5,
       separateResults: 0,
+      commandCopies: 1,
       fail: { status: 'failed', open: false, meta: '', preview: 'go test ./...' },
       failOutput: 'FAIL pkg',
       command: 'go test ./...',
@@ -3009,8 +3011,36 @@ async function main() {
         };
         await toggle(group());
         await toggle(steps[1]);
-        initial.mixed.evidence = steps[1].innerText.includes('https://example.org/forecast?limit=7') &&
-          steps[1].textContent.includes('tool call denied by policy: web_fetch');
+        // Closed <details> still exposes its entire textContent. Check what
+        // can actually be read or clicked at each disclosure level.
+        const url = 'https://example.org/forecast?limit=7';
+        const denial = 'tool call denied by policy: web_fetch';
+        const blocked = () => group().querySelectorAll('.transcript-step')[1];
+        const raw = () => blocked().querySelector('details.transcript-step-raw');
+        const visible = node => !!node && node.checkVisibility({checkOpacity:true, checkVisibilityCSS:true}) &&
+          node.getBoundingClientRect().width > 1 && node.getBoundingClientRect().height > 1;
+        const showsExplanationOnly = () => {
+          const note = blocked().querySelector('.transcript-step-note');
+          return blocked().open && !raw().open && visible(raw().querySelector('summary')) &&
+            visible(note) && !!note.innerText.trim() && !blocked().innerText.includes(url) &&
+            !blocked().innerText.includes(denial) &&
+            ![...blocked().querySelectorAll('.transcript-tool-name, .copy-button, .transcript-output')].some(visible);
+        };
+        initial.mixed.explanationOnly = showsExplanationOnly();
+        raw().querySelector('summary').focus();
+        await toggle(raw());
+        const showsEvidence = () => raw().open && blocked().innerText.split(url).length === 2 &&
+          raw().innerText.includes(url) &&
+          raw().innerText.includes(denial) && visible(raw().querySelector('.transcript-output')) &&
+          visible(raw().querySelector('.transcript-tool-name')) &&
+          raw().querySelector('.transcript-tool-name').innerText === 'web_fetch' &&
+          [...raw().querySelectorAll('button.copy-button:not(:disabled)')].some(visible);
+        initial.mixed.evidence = showsEvidence();
+        renderTranscript(mixed);
+        initial.mixed.restored = showsEvidence() && document.activeElement === raw().querySelector('summary');
+        await toggle(raw());
+        renderTranscript(mixed);
+        initial.mixed.closedAgain = showsExplanationOnly();
         renderTranscript(liveIncomplete);
         initial.defaultPending = [group().open, count('pending')];
         await toggle(group());
@@ -3055,7 +3085,8 @@ async function main() {
       mixed: {
         counts: ['3 steps', '1 not run', '1 warning', ''],
         statuses: ['succeeded', 'denied by policy · not run', 'exit 1'],
-        folded: true, privateText: false, concise: true, evidence: true,
+        folded: true, privateText: false, concise: true,
+        explanationOnly: true, evidence: true, restored: true, closedAgain: true,
       },
       defaultPending: [false, '2 pending'],
       afterFailure: [true, true, '1 failed', '1 pending'],
@@ -4455,7 +4486,7 @@ async function main() {
       })()`);
     }, 'worker completed queued turns and saved a real CSV patch', 20000, 250);
     const liveTranscript = await cdp.evaluate(`(() => ({
-      toolPreview: document.querySelector('#transcriptList .transcript-tool .transcript-tool-preview')?.textContent || '',
+      toolCommand: document.querySelector('#transcriptList .transcript-tool .transcript-command')?.textContent || '',
       resultToolName: document.querySelector('#transcriptList .transcript-step .transcript-tool-name')?.textContent || '',
       resultText: document.querySelector('#transcriptList .transcript-step .transcript-step-output')?.textContent || '',
       resultOpen: !!document.querySelector('#transcriptList .transcript-step')?.open,
@@ -4469,7 +4500,7 @@ async function main() {
       assistantComplete: document.querySelector('#transcriptList')?.textContent.includes('Tool path complete.') || false,
       missingError: document.querySelector('#transcriptList')?.textContent.includes('transcript refresh failed') || false,
     }))()`);
-    assert.equal(liveTranscript.toolPreview, 'printf fixture-tool-output');
+    assert.equal(liveTranscript.toolCommand.split('\n')[0], 'printf fixture-tool-output');
     assert.equal(liveTranscript.resultToolName, 'bash', 'tool step keeps the real tool name');
     assert.equal(liveTranscript.resultRole, 'coder', 'tool output is part of the agent work step and must not be attributed to the operator');
     assert.equal(liveTranscript.separateResultCards, 0, 'results correlated across durable messages render inside their use step, not as separate cards');

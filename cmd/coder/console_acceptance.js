@@ -4,6 +4,10 @@
 // feed user strings to path data, markup, ids or selectors.
 function workIcon(name) {
   const paths = {
+    activity: 'M3 12h4l3-8 4 16 3-8h4',
+    check: 'M5 12.5l4.5 4.4L19 7.3',
+    minus: 'M5 12h14',
+    alert: 'M12 5v8m0 4.5v.1',
     list: 'M9 5h6m-6-2h6v4H9zM9 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3M8 13l2.5 2.5L16 10',
     passed: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM8 12l2.7 2.7L16.4 9',
     failed: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM9 9l6 6m0-6-6 6',

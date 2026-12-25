@@ -2383,10 +2383,11 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 .markdown-link:hover { text-decoration-thickness: 2px; }
 .transcript-work > .transcript-role { display: none; }
 .transcript-collapsible {
-  padding: 0;
   min-width: 0;
   width: 100%;
-  border-radius: 12px;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--muted);
   font-size: 13px;
   line-height: 1.5;
@@ -2394,10 +2395,12 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 .transcript-collapsible > summary {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-height: 40px;
-  padding: 7px 12px;
-  border-radius: 10px;
+  gap: 9px;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 5px 9px 5px 0;
+  border-radius: 8px;
   cursor: pointer;
   list-style: none;
   user-select: none;
@@ -2405,57 +2408,54 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
 .transcript-collapsible > summary::-webkit-details-marker { display: none; }
 .transcript-collapsible > summary::after {
   content: "";
-  flex: none;
   width: 6px;
   height: 6px;
-  margin: 0 3px 3px 5px;
-  border-right: 1.5px solid var(--muted);
-  border-bottom: 1.5px solid var(--muted);
-  transform: rotate(45deg);
+  flex: none;
+  margin: 0 4px 0 1px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
   transition: transform .14s ease;
 }
-.transcript-collapsible[open] > summary::after { transform: rotate(225deg); margin-block: 3px 0; }
-.transcript-collapsible > summary:hover { background: var(--panel-muted); }
-.transcript-collapsible > summary:focus-visible { outline-offset: -2px; }
-.transcript-activity-group, .transcript-step {
-  justify-self: start;
-  border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--bg-soft) 65%, var(--panel));
-}
-.transcript-activity-group > summary { min-height: 44px; gap: 13px; }
+.transcript-collapsible[open] > summary::after { transform: rotate(45deg) translate(-1px, -1px); }
+.transcript-collapsible > summary:hover { color: var(--text-strong); background: var(--bg-soft); }
+.transcript-collapsible > summary:focus-visible { outline-offset: 1px; }
+.transcript-activity-group > summary { gap: 11px; }
 .transcript-activity-state {
   display: inline-flex;
+  align-items: center;
   flex: none;
   gap: 9px;
-  align-items: center;
-  color: var(--text-strong);
   font-weight: 560;
+  color: var(--text);
 }
-.transcript-activity-state .work-icon { color: var(--muted); width: 17px; height: 17px; }
+.transcript-activity-state .work-icon { color: var(--accent); width: 20px; height: 20px; }
 .transcript-activity-totals {
-  flex: 1;
   display: flex;
-  gap: 3px 12px;
   flex-wrap: wrap;
   align-items: center;
+  gap: 2px 10px;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 .transcript-activity-totals > span { white-space: nowrap; }
-.transcript-activity-count { padding-right: 1px; }
+.transcript-activity-totals > span + span::before {
+  content: "";
+  display: inline-block;
+  width: 3px;
+  height: 3px;
+  margin: 0 9px 3px 0;
+  background: var(--border-strong);
+  border-radius: 50%;
+}
 .transcript-activity-errors, .transcript-step-outcome.error, .transcript-step-status.error { color: var(--danger); }
-.transcript-activity-notrun, .transcript-activity-warning,
-.transcript-step-outcome:is(.warning, .rejected, .denied, .awaiting),
-.transcript-step-status:is(.warning, .rejected, .denied, .awaiting),
+.transcript-step-outcome:is(.warning, .awaiting), .transcript-step-status:is(.warning, .awaiting),
 .transcript-step-meta .meta-warn { color: var(--warning); }
 .transcript-activity-pending, .transcript-step-status.pending { color: var(--accent); }
 .transcript-activity-items {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  padding: 4px 0;
-  background: var(--panel);
-  border-top: 1px solid var(--border);
-  border-radius: 0 0 12px 12px;
+  margin-top: 3px;
 }
 .transcript-activity-items .transcript-message {
   min-width: 0;
@@ -2463,19 +2463,36 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   gap: 0;
   padding: 0;
 }
-.transcript-activity-items .transcript-step { border: none; background: none; }
+.transcript-step { --node: 20px; --row: 38px; --indent: 29px; position: relative; }
+.transcript-step > summary { min-height: var(--row); }
 .transcript-step-status {
   flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 17px;
+  display: inline-grid;
+  place-items: center;
+  width: var(--node);
+  height: var(--node);
   color: var(--muted);
+  background: color-mix(in srgb, currentColor 9%, var(--bg));
+  border-radius: 50%;
 }
-.transcript-step-status .work-icon { width: 16px; height: 16px; stroke-width: 1.9; }
+.transcript-step-status .work-icon { width: 14px; height: 14px; stroke-width: 2.3; }
 .transcript-step-status.done { color: var(--success); }
-.transcript-step-label { flex: none; color: var(--text); font-weight: 520; }
+/* Connect adjacent nodes across message boundaries, including multi-call
+   messages. The line grows with the open step and ends before the next icon. */
+.transcript-activity-items .transcript-step:not(:last-child)::before,
+.transcript-activity-items .transcript-message:not(:last-child) > .transcript-step:last-child::before {
+  content: "";
+  position: absolute;
+  left: calc(var(--node) / 2);
+  top: calc((var(--row) + var(--node)) / 2 + 3px);
+  bottom: calc((var(--node) - var(--row)) / 2 + 3px);
+  width: 1px;
+  background: var(--border);
+  pointer-events: none;
+}
+.transcript-step-label { flex: none; max-width: 8.5em; color: var(--text); font-weight: 500; overflow-wrap: anywhere; }
 .transcript-step-target {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
@@ -2483,21 +2500,47 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   unicode-bidi: isolate;
   font-size: 12px;
 }
-.transcript-step-outcome { flex: none; margin-left: auto; font-size: 12px; text-align: end; max-width: 42%; }
-.transcript-step-body {
+code.transcript-step-target {
+  font: 12px/1.5 var(--mono);
+  color: var(--muted);
+  padding-inline: 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--muted) 8%, transparent);
+}
+.transcript-step-outcome { flex: none; font-size: 12px; max-width: 36%; overflow-wrap: anywhere; }
+.transcript-step > summary::after { width: 5px; height: 5px; color: var(--faint); }
+@media (hover: hover) and (pointer: fine) {
+  .transcript-activity-items .transcript-step.done:not([open]) > summary:not(:hover, :focus-visible)::after { visibility: hidden; }
+}
+.transcript-step-body, .transcript-step-record {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   min-width: 0;
-  gap: 10px;
-  padding: 6px 14px 16px 38px;
+  gap: 8px;
+}
+.transcript-step-body { padding: 2px 0 12px var(--indent); }
+.transcript-step-body:has(.transcript-step-note) { gap: 1px; padding-bottom: 6px; }
+.transcript-step-note { line-height: 1.65; overflow-wrap: anywhere; }
+.transcript-step-raw > summary {
+  min-height: 30px;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent);
+}
+.transcript-step-raw > summary::after { width: 5px; height: 5px; }
+.transcript-step-record {
+  margin: 3px 0 7px;
+  padding: 12px 14px;
+  background: var(--bg-soft);
+  border-radius: 12px;
 }
 .transcript-step-technical {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
-  line-height: 1.6;
-  font: 12px var(--mono);
+  font: 12px/1.6 var(--mono);
 }
 .transcript-tool-name { color: var(--text-strong); font-weight: 600; overflow-wrap: anywhere; }
 .transcript-tool-preview {
@@ -2520,12 +2563,20 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   border: 0;
   background: var(--bg-soft);
 }
-@media (max-width: 760px) {
-  .transcript-collapsible > summary { min-height: 44px; padding: 8px; gap: 6px; }
-  .transcript-activity-totals { gap: 3px 8px; }
-  .transcript-activity-state { gap: 5px; }
-  .transcript-step-body { padding-inline: 9px; }
+.transcript-step-body .transcript-step-record pre { padding: 0; border-radius: 0; }
+.transcript-step-record .transcript-input-fields { background: transparent; padding: 0; }
+.transcript-step-record .transcript-input-key { min-width: 0; overflow-wrap: anywhere; max-width: 50%; }
+.transcript-step-record :is(.transcript-input-key,.transcript-input-value) { font-size: 12px; }
+.transcript-step-record .transcript-step-section-label { font: 500 12px var(--font); letter-spacing: 0; text-transform: none; }
+@media (max-width: 760px), (pointer: coarse) {
+  .transcript-collapsible > summary { min-height: 44px; padding-block: 6px; gap: 7px; }
+  .transcript-activity-group > summary { gap: 7px; }
+  .transcript-activity-totals { gap: 2px 7px; }
+  .transcript-activity-totals > span + span::before { margin-right: 6px; }
+  .transcript-activity-state { gap: 7px; }
+  .transcript-step { --indent: 27px; --row: 44px; }
   .transcript-step-technical { flex-wrap: wrap; }
+  .transcript-step-record { padding: 10px; }
 }
 .transcript-step-section { display: grid; gap: 4px; min-width: 0; }
 .transcript-step-section-head {
@@ -2606,32 +2657,6 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   font-size: 10.5px;
   overflow-wrap: anywhere;
   min-width: 0;
-}
-.transcript-step-friendly-error {
-  display: flex;
-  gap: 7px;
-  align-items: flex-start;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--warning) 34%, var(--border));
-  background: color-mix(in srgb, var(--warning) 7%, transparent);
-  color: var(--text);
-  font-size: 11.5px;
-  line-height: 1.55;
-}
-.transcript-step-friendly-error::before {
-  content: "!";
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  width: 15px;
-  height: 15px;
-  margin-top: 1px;
-  border-radius: 50%;
-  background: var(--warning);
-  color: var(--bg);
-  font-size: 10px;
-  font-weight: 800;
 }
 .transcript-command::before { content: "$ "; color: var(--accent); font-weight: 700; }
 .transcript-code { color: var(--text); white-space: pre; overflow-wrap: normal; }
