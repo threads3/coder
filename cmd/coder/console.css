@@ -1447,6 +1447,84 @@ body:has(dialog[open]) { overflow: hidden; }
   cursor: pointer;
 }
 .permission-control select:disabled { cursor: not-allowed; }
+/* Keep native form sizing, labels and focus. Only the popup escapes the
+   control's clipping and scroll context. */
+.custom-selects select:not([multiple], .permission-control select, [size]:not([size="1"])),
+.custom-selects input[data-suggestions] {
+  appearance: none;
+  padding-right: 31px;
+  text-overflow: ellipsis;
+  background-image: linear-gradient(45deg, transparent 41%, var(--muted) 42% 62%, transparent 63%),
+                    linear-gradient(-45deg, transparent 41%, var(--muted) 42% 62%, transparent 63%);
+  background-position: right 15px center, right 11px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+.custom-selects select:not(:disabled) { cursor: pointer; }
+.custom-selects select:not(:disabled):hover { border-color: var(--border-strong); }
+.custom-selects :is(select, input[data-suggestions])[aria-expanded="true"] {
+  border-color: var(--accent);
+  background-position: right 11px center, right 15px center;
+}
+.permission-control:has([aria-expanded="true"]) {
+  color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: none;
+}
+.permission-control:has([aria-expanded="true"])::after { transform: translateY(-25%) rotate(225deg); }
+.console-select-list {
+  position: fixed;
+  inset: auto;
+  z-index: 150;
+  display: block;
+  margin: 0;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel-strong);
+  box-shadow: var(--shadow-2), 0 9px 32px #111c4208;
+  color: var(--text-strong);
+  font: 13px/1.45 var(--font);
+  text-align: start;
+  overflow: auto;
+  overscroll-behavior: contain;
+  user-select: none;
+}
+.console-select-list:focus-visible { outline: none; }
+.console-select-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 35px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+}
+.console-select-row + .console-select-row { margin-top: 2px; }
+.console-select-list.is-rich .console-select-row { padding-block: 9px; }
+.console-select-copy { flex: 1; min-width: 0; display: grid; gap: 2px; overflow-wrap: anywhere; }
+.console-select-label { font-weight: 490; }
+.console-select-list.is-rich .console-select-label { font-weight: 580; }
+.console-select-hint { font-size: 12px; color: var(--muted); }
+.console-select-row .console-select-symbol { width: 18px; height: 18px; color: var(--muted); }
+.console-select-row .console-select-check { width: 16px; height: 16px; stroke-width: 2.3; color: var(--accent); }
+.console-select-row[aria-selected="true"] { background: var(--accent-soft); }
+.console-select-row[aria-selected="true"] :is(.console-select-label, .console-select-symbol) { color: var(--accent); }
+.console-select-row.is-risk :is(.console-select-label, .console-select-symbol) {
+  color: color-mix(in srgb, var(--danger) 76%, var(--text-strong));
+}
+.console-select-row[aria-disabled="true"] { color: var(--faint); cursor: not-allowed; }
+.console-select-row[aria-disabled="true"] .console-select-label { text-decoration: line-through; }
+.console-select-list.by-keyboard .is-active { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: hover) {
+  .console-select-list:not(.by-keyboard) .console-select-row:hover:not([aria-disabled="true"],[aria-selected="true"]) {
+    background: var(--bg-soft);
+  }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .console-select-row { min-height: 44px; font-size: 14px; }
+  .console-select-hint { font-size: 12.5px; }
+}
 #revisionForm #revisionSubmit {
   display: inline-flex;
   align-items: center;
@@ -1891,7 +1969,7 @@ body:has(dialog[open]) { overflow: hidden; }
   padding-top: 16px;
 }
 .model-default-bar label { grid-column: 1/-1; }
-.models-page .model-default-bar input { background: var(--panel); }
+.models-page .model-default-bar input { background-color: var(--panel); }
 .model-card { display: flex; align-items: center; gap: 13px; border-top: 1px solid var(--border); padding: 16px 0; }
 .model-card:last-child { padding-bottom: 0; }
 .model-card-main { flex: 1; min-width: 0; overflow-wrap: anywhere; display: grid; gap: 4px; }
@@ -2201,6 +2279,24 @@ pre.output, .form-page pre { margin: 0 14px 14px; }
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.live-reply .transcript-text:not(.markdown-text)::after,
+.live-reply .markdown-text > :last-child::after,
+.question-preview .transcript-text::after {
+  content: "";
+  display: inline-block;
+  inline-size: 0.42em;
+  block-size: 1em;
+  margin-inline-start: 0.18em;
+  border-radius: 2px;
+  vertical-align: -0.12em;
+  background: var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .live-reply .transcript-text:not(.markdown-text)::after,
+  .live-reply .markdown-text > :last-child::after,
+  .question-preview .transcript-text::after { animation: reply-caret 1s ease-in-out infinite alternate; }
+}
+@keyframes reply-caret { to { opacity: 0.25; } }
 .markdown-text {
   white-space: normal;
   overflow-wrap: break-word;
@@ -5024,7 +5120,7 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 }
 
 
-/* The full mode names stay in the native selects at all widths. */
+/* The menus retain the full mode names at all widths. */
 @container mode-controls (max-width: 590px) {
   .permission-value { font-size: 0; }
   .permission-value::after { content: attr(data-compact); font-size: 12px; }

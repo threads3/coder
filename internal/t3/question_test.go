@@ -1,11 +1,43 @@
 package t3
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/threads3/threads3/model"
 	"github.com/threads3/threads3/schema"
 )
+
+func TestQuestionPreviewOnlyForwardsText(t *testing.T) {
+	for _, interrupted := range []bool{false, true} {
+		stream := model.NewStream(t.Context(), func(_ context.Context, emit func(model.StreamEvent) error) (*schema.Message, error) {
+			for _, ev := range []model.StreamEvent{
+				{Type: model.EventThinkingDelta, Delta: "private reasoning"},
+				{Type: model.EventTextDelta, Delta: "preview"},
+				{Type: model.EventToolCallDelta, Delta: "private tool arguments"},
+			} {
+				if err := emit(ev); err != nil {
+					return nil, err
+				}
+			}
+			if interrupted {
+				return nil, errors.New("provider disconnected")
+			}
+			return &schema.Message{Role: schema.RoleAssistant, StopReason: schema.StopRefusal,
+				Content: []schema.Block{{Type: schema.BlockText, Text: "authoritative answer"}}}, nil
+		})
+		var text strings.Builder
+		answer, err := collectQuestion(stream, func(s string) { text.WriteString(s) })
+		if text.String() != "preview" || (err != nil) != interrupted {
+			t.Fatalf("preview=%q interrupted=%t err=%v", text.String(), interrupted, err)
+		}
+		if interrupted && answer.Text != "" || !interrupted && (answer.Text != "authoritative answer" || !answer.Refused) {
+			t.Fatalf("unexpected final answer %+v", answer)
+		}
+	}
+}
 
 func TestQuestionText(t *testing.T) {
 	usage := &schema.Usage{Known: true, InputTokens: 14, OutputTokens: 8}

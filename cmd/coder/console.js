@@ -1518,6 +1518,7 @@ function abortTranscriptStream() {
   // rejection that the abort causes then sees both the explicit flag and the
   // changed state.transcriptStream owner, so it cannot schedule a retry for a
   // task or token the operator has already left.
+  stopReplyStream(stream);
   stream.aborted = true;
   stream.connected = false;
   stream.connecting = false;
@@ -1559,6 +1560,7 @@ function ensureTranscriptStream(detail) {
   };
   state.transcriptStream = stream;
   connectTranscriptStream(stream);
+  syncReplyStream(state.runs.get(detail.task_id));
 }
 
 function streamFailure(message, status, structured) {
@@ -1605,6 +1607,10 @@ function processTranscriptStreamBlock(stream, block) {
       if (parsed && parsed.error) message = parsed.error;
     } catch (_) {}
     throw streamFailure(message, 0);
+  }
+  if (stream.owner) {
+    if (event === 'reply') ingestReplyFrame(stream, JSON.parse(payload));
+    return;
   }
   if (event !== 'entry') return;
   let entry;
@@ -1657,6 +1663,143 @@ function scheduleTranscriptMetadataRefresh(stream) {
   }, 250);
 }
 
+// Only the selected, running task needs this second connection. Its transport
+// and retry state are independent of the durable entries cursor.
+function stopReplyStream(stream) {
+  const follower = stream?.reply;
+  if (!follower) return;
+  stream.reply = null;
+  window.clearTimeout(follower.retry);
+  window.clearTimeout(follower.expiry);
+  follower.controller.abort();
+  follower.card?.remove();
+}
+
+function syncReplyStream(runs) {
+  const owner = state.transcriptStream;
+  if (!owner || owner.taskID !== state.selected || owner.threadID !== state.selectedDetail?.thread_id) return;
+  if (!runs?.items?.some(cancelableRun)) {
+    stopReplyStream(owner);
+    return;
+  }
+  if (owner.reply) return;
+  owner.reply = { owner, controller: new AbortController() };
+  connectReplyStream(owner.reply);
+}
+
+async function connectReplyStream(follower) {
+  const { owner, controller } = follower;
+  if (controller.signal.aborted) return;
+  try {
+    const path = '/coder/v1/tasks/' + encodeURIComponent(owner.taskID) +
+      '/reply-stream?thread_id=' + encodeURIComponent(owner.threadID);
+    const response = await api(path, { rawResponse: true, signal: controller.signal });
+    await readTranscriptFrames(follower, response);
+  } catch (err) {
+    // A server predating previews still supplies the complete transcript.
+    if (controller.signal.aborted || (err.status >= 400 && err.status < 500)) return;
+  }
+  if (controller.signal.aborted) return;
+  // Each new connection starts with a full prefix, even for the same call.
+  clearReplyPreview(follower);
+  follower.retry = window.setTimeout(() => connectReplyStream(follower), 1000);
+}
+
+function clearReplyPreview(follower) {
+  window.clearTimeout(follower.expiry);
+  follower.card?.remove();
+  follower.card = null;
+  follower.preview = null;
+}
+
+function ingestReplyFrame(follower, frame) {
+  const { owner } = follower;
+  if (state.transcriptStream !== owner || owner.reply !== follower || state.selected !== owner.taskID ||
+      state.selectedDetail?.thread_id !== owner.threadID) return;
+  window.clearTimeout(follower.expiry);
+  if (!frame.id) {
+    // Model completion precedes the durable commit. Keep the text in place
+    // for that handoff, but drop it if the call failed without a message.
+    follower.expiry = window.setTimeout(() => clearReplyPreview(follower), 1200);
+    return;
+  }
+  if (typeof frame.delta !== 'string' || !Number.isSafeInteger(frame.from) || frame.from < 0) return;
+  const scroller = $('chatScroll') || $('transcriptList');
+  const follow = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+  if (follower.preview?.id !== frame.id) {
+    clearReplyPreview(follower);
+    follower.preview = { id: frame.id, from: frame.from, text: '' };
+  }
+  follower.preview.text += frame.delta;
+  renderLiveReply(state.transcripts.get(owner.taskID));
+  if (follow) scroller.scrollTop = scroller.scrollHeight;
+  updateScrollToBottomButton();
+}
+
+// Draft text is untrusted and can still be superseded by a tool step, a
+// retry or verification. Format short replies in a detached tree, removing
+// unfinished links and actions before showing it. Bound repeated parsing.
+function updateReplyText(card, source) {
+  const current = card.lastElementChild;
+  if (source.length > 32768 || !/[\n*`]/.test(source)) {
+    current.classList.remove('markdown-text');
+    current.textContent = source;
+    return;
+  }
+  const fragment = document.createDocumentFragment();
+  appendTranscriptMarkdown(fragment, source);
+  for (const action of fragment.querySelectorAll('button, .markdown-table-tools')) action.remove();
+  for (const link of fragment.querySelectorAll('a')) link.replaceWith(...link.childNodes);
+  const offsets = [...current.querySelectorAll('.markdown-table-scroll')].map(el => el.scrollLeft);
+  current.replaceWith(fragment);
+  card.querySelectorAll('.markdown-table-scroll').forEach((el, i) => { el.scrollLeft = offsets[i] || 0; });
+}
+
+function renderLiveReply(record) {
+  const stream = state.transcriptStream;
+  const follower = stream?.reply;
+  const preview = follower?.preview;
+  if (!preview || !record || stream.taskID !== state.selected || stream.threadID !== record.threadID) return 0;
+  if (record.items.some(entry => entry.seq >= preview.from && transcriptMessage(entry)?.role === 'assistant')) {
+    clearReplyPreview(follower);
+    return 0;
+  }
+  if (!follower.card) {
+    const card = el('div', 'transcript-message assistant live-reply');
+    card.setAttribute('aria-busy', 'true');
+    appendTranscriptRole(card, 'coder').appendChild(el('span', 'transcript-time', t('Writing a reply…')));
+    card.appendChild(el('div', 'transcript-text'));
+    follower.card = card;
+  }
+  const box = $('transcriptList');
+  if (preview.rendered !== preview.text.length) {
+    updateReplyText(follower.card, preview.text);
+    preview.rendered = preview.text.length;
+  }
+  if (follower.card.parentNode !== box) box.appendChild(follower.card);
+  return 1;
+}
+
+async function readTranscriptFrames(stream, response) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      // Heartbeats are comment-only frames, so any decoded chunk proves the
+      // follower is still moving through proxies as well as through the origin.
+      stream.lastChunkAt = Date.now();
+      buffer += decoder.decode(chunk.value, { stream: true });
+      buffer = consumeTranscriptStreamBuffer(stream, buffer);
+    }
+    consumeTranscriptStreamBuffer(stream, buffer + decoder.decode());
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 async function connectTranscriptStream(stream) {
   if (state.transcriptStream !== stream || stream.aborted) return;
   stream.connecting = true;
@@ -1692,20 +1835,7 @@ async function connectTranscriptStream(stream) {
     stream.lastChunkAt = Date.now();
     record.error = '';
     scheduleTranscriptStreamRender(stream);
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      // Heartbeats are comment-only frames, so any decoded chunk proves the
-      // follower is still moving through proxies as well as through the origin.
-      stream.lastChunkAt = Date.now();
-      buffer += decoder.decode(chunk.value, { stream: true });
-      buffer = consumeTranscriptStreamBuffer(stream, buffer);
-    }
-    buffer += decoder.decode();
-    consumeTranscriptStreamBuffer(stream, buffer);
+    await readTranscriptFrames(stream, response);
     throw streamFailure('entries stream closed', 0);
   } catch (err) {
     if (stream.aborted || err.name === 'AbortError' || state.transcriptStream !== stream) return;
@@ -3021,7 +3151,7 @@ function updateCreateFormPreviews() {
     summary.append(t('New tasks use'), el('strong', '', info.default_model));
     if (sources[info.model_source]) summary.append(el('span', 'model-origin', sources[info.model_source]));
   }
-  document.querySelectorAll('input[name="model"][list="modelSpecOptions"]').forEach((input) => {
+  document.querySelectorAll('input[name="model"]:is([list="modelSpecOptions"], [data-suggestions="modelSpecOptions"])').forEach((input) => {
     input.placeholder = info.default_model ? t('Service default: {model}', { model: info.default_model }) : t('service default');
   });
   document.querySelectorAll('select[name="approval_mode"]').forEach((select) => {
@@ -3879,6 +4009,7 @@ function renderTranscript(record) {
     if (appendTranscriptEntryCard(box, unit.entry, operatorPromptByEntry, branchableReplies)) rendered++;
   }
   rendered += appendQueuedOperatorMessages(box, inputKeys);
+  rendered += renderLiveReply(record);
   if (!rendered) box.appendChild(el('div', 'empty', t('No conversation messages in the visible branch tail.')));
   if (state.selectedDetail?.task_id === state.selected && !$('chatRunStatus').classList.contains('hidden')) {
     updateRunHeadline(state.runs.get(state.selected) || { items: [] });
@@ -6060,6 +6191,7 @@ function renderChatRunStatus(runsState) {
 }
 
 function renderRuns(runsState) {
+  syncReplyStream(runsState);
   renderChatRunStatus(runsState);
   const box = $('runList');
   box.textContent = '';

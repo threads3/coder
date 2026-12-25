@@ -144,7 +144,8 @@ type serviceOperatorMessageStore struct {
 // processes. Rows are small lifecycle records only; the user's prompt is
 // copied here solely so a process crash cannot lose it before queue admission.
 type ServiceOperatorMessageStore struct {
-	store *serviceOperatorMessageStore
+	store       *serviceOperatorMessageStore
+	liveReplies bool
 }
 
 func newServiceOperatorMessageStore(ctx context.Context, db *sql.DB, d log.SQLDialect, scope string) (*ServiceOperatorMessageStore, error) {
@@ -194,7 +195,9 @@ func newServiceOperatorMessageStore(ctx context.Context, db *sql.DB, d log.SQLDi
 	if _, err := db.ExecContext(ctx, store.query(insert), scope); err != nil {
 		return nil, fmt.Errorf("initialize service lifecycle lock row: %w", err)
 	}
-	return &ServiceOperatorMessageStore{store: store}, nil
+	// An older database with a restricted schema can still accept messages
+	// and serve the durable transcript when the optional preview is unavailable.
+	return &ServiceOperatorMessageStore{store: store, liveReplies: store.initLiveReplies(ctx) == nil}, nil
 }
 
 // ensureServiceOperatorMessageKindColumn adds the delivery-lane column to

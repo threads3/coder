@@ -29,3 +29,39 @@ test('a tool step, injected text or user input cannot become a reply reference',
   assert.equal(excerpt(noise), '');
   assert.equal(excerpt([reply(text('safe')), ...noise]), 'safe');
 });
+
+const readQuestionAnswer = vm.runInNewContext(source + '\nreadQuestionAnswer;', { TextDecoder });
+const streamed = body => new Response(body, { headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' } });
+
+test('an explanation handles split UTF-8 and replaces the preview with the authoritative answer', async () => {
+  const frames = [
+    { type: 'delta', text: '第一段' },
+    { type: 'delta', text: '\n<example>' },
+    { type: 'answer', answer: { text: '最终回答', truncated: true, usage: { output_tokens: 28 } } },
+  ];
+  const bytes = new TextEncoder().encode(frames.map(f => JSON.stringify(f) + '\n').join(''));
+  const response = streamed(new ReadableStream({
+    start(controller) {
+      for (let i = 0; i < bytes.length; i += 2) controller.enqueue(bytes.subarray(i, i + 2));
+      controller.close();
+    },
+  }));
+  const seen = [];
+  const answer = await readQuestionAnswer(response, part => seen.push(part));
+  assert.deepEqual(seen, ['第一段', '\n<example>']);
+  assert.deepEqual(JSON.parse(JSON.stringify(answer)), frames[2].answer);
+});
+
+test('a JSON-only server still responds to a single question', async () => {
+  const answer = { text: 'complete', refused: true };
+  assert.deepEqual(await readQuestionAnswer(Response.json(answer), () => assert.fail()), answer);
+});
+
+test('an interrupted explanation never promotes partial text to a complete answer', async () => {
+  for (const end of ['', '{"type":"error"}\n', '{"type":"thinking","text":"private"}\n', '{"type":"answer"']) {
+    const seen = [];
+    const response = streamed('{"type":"delta","text":"partial"}\n' + end);
+    await assert.rejects(readQuestionAnswer(response, part => seen.push(part)));
+    assert.deepEqual(seen, ['partial']);
+  }
+});

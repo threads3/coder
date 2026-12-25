@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,10 +12,128 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
+
+func prepareQuestionTask(t *testing.T, endpoint string) (string, workspace.Workspace) {
+	t.Helper()
+	t.Setenv("OPENAI_API_KEY", "fixture")
+	t.Setenv("OPENAI_BASE_URL", endpoint+"/v1")
+	t.Setenv("THREADS3_OPENAI_API", "chat")
+	state := coderTestRoot(t)
+	item, err := workspace.Prepare(t.Context(), provisionTestRepo(t, coderTestRoot(t), "project"), state, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.Thread = t3.ServiceThreadID(item.ID)
+	item.Model = "openai:fixture"
+	item.SessionBackend = workspace.SessionBackendSharedSQL
+	if err := item.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	return state, item
+}
+
+func TestQuestionStreamsBeforeProviderFinishes(t *testing.T) {
+	// Gate completion on receipt of the first decoded frame in the HTTP
+	// client. A buffered implementation must fail rather than pass by timing.
+	release := make(chan struct{})
+	stopped := make(chan struct{})
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var input struct{ Stream bool }
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || !input.Stream {
+			t.Errorf("streaming was not requested: %v", err)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"id":"fixture","choices":[{"index":0,"delta":{"role":"assistant","content":"第一段"}}]}`+"\n\n")
+		w.(http.Flusher).Flush()
+		switch n {
+		case 1:
+			select {
+			case <-release:
+				writeChatCompletionFixture(w, map[string]any{"content": " and second"}, "stop")
+			case <-r.Context().Done():
+			}
+		case 2:
+			_, _ = io.WriteString(w, `data: {"error":{"message":"private provider failure"}}`+"\n\n")
+		case 3:
+			select {
+			case <-r.Context().Done():
+				close(stopped)
+			case <-time.After(10 * time.Second):
+			}
+		}
+	}))
+	defer provider.Close()
+	state, item := prepareQuestionTask(t, provider.URL)
+	api := newServiceControlTestAPI(t, state)
+	url := api.URL + "/coder/v1/tasks/" + item.ID + "/question?stream=1"
+	body, _ := json.Marshal(serviceQuestion{Thread: item.Thread, Model: item.Model, Question: "Explain"})
+	for _, outcome := range []string{"answer", "error", "stop"} {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer control-token")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := api.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/x-ndjson" || resp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("unexpected question response: %s %v", resp.Status, resp.Header)
+		}
+		decoder := json.NewDecoder(resp.Body)
+		var first map[string]string
+		if err := decoder.Decode(&first); err != nil || first["type"] != "delta" || first["text"] != "第一段" {
+			t.Fatalf("missing first increment: %v %v", first, err)
+		}
+		switch outcome {
+		case "answer":
+			close(release)
+			var second map[string]string
+			if err := decoder.Decode(&second); err != nil || second["type"] != "delta" || second["text"] != " and second" {
+				t.Fatalf("missing second increment: %v %v", second, err)
+			}
+			var final struct {
+				Type   string            `json:"type"`
+				Answer t3.QuestionAnswer `json:"answer"`
+			}
+			if err := decoder.Decode(&final); err != nil || final.Type != "answer" || final.Answer.Text != "第一段 and second" {
+				t.Fatalf("missing completed answer: %v %v", final, err)
+			}
+		case "error":
+			var failed map[string]string
+			if err := decoder.Decode(&failed); err != nil || failed["type"] != "error" || len(failed) != 1 {
+				t.Fatalf("expected redacted failure: %v %v", failed, err)
+			}
+		case "stop":
+			cancel()
+			select {
+			case <-stopped:
+				continue
+			case <-time.After(5 * time.Second):
+				t.Fatal("stopping the question did not cancel the provider request")
+			}
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			t.Fatalf("unexpected additional response: %v", err)
+		}
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("unexpected model calls: %d", calls.Load())
+	}
+}
 
 func TestQuestionDoesNotRunTheTask(t *testing.T) {
 	var calls atomic.Int32
@@ -63,20 +183,7 @@ func TestQuestionDoesNotRunTheTask(t *testing.T) {
 		}
 	}))
 	defer provider.Close()
-	t.Setenv("OPENAI_API_KEY", "fixture")
-	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
-	t.Setenv("THREADS3_OPENAI_API", "chat")
-	state := coderTestRoot(t)
-	item, err := workspace.Prepare(t.Context(), provisionTestRepo(t, coderTestRoot(t), "project"), state, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	item.Thread = t3.ServiceThreadID(item.ID)
-	item.Model = "openai:fixture"
-	item.SessionBackend = workspace.SessionBackendSharedSQL
-	if err := item.Save(state); err != nil {
-		t.Fatal(err)
-	}
+	state, item := prepareQuestionTask(t, provider.URL)
 	if err := os.WriteFile(filepath.Join(item.Path, "sample.txt"), []byte("checkout-only marker"), 0600); err != nil {
 		t.Fatal(err)
 	}

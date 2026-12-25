@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -43,8 +44,40 @@ func (c serviceControl) askQuestion(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
-	answer, err := t3.AnswerQuestion(ctx, c.modelConfigDir(), item.Model, input.Question, input.Quote)
-	if err != nil {
+	// Negotiate on the same POST. A previous server ignores the query and
+	// returns its original JSON answer, without a second billable request.
+	var preview func(string)
+	var started bool
+	encoder := json.NewEncoder(w)
+	if r.URL.Query().Get("stream") == "1" {
+		output := http.NewResponseController(w)
+		preview = func(text string) {
+			if ctx.Err() != nil {
+				return
+			}
+			if !started {
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("X-Accel-Buffering", "no")
+				started = true
+			}
+			if encoder.Encode(map[string]string{"type": "delta", "text": text}) != nil || output.Flush() != nil {
+				cancel()
+			}
+		}
+	}
+	answer, err := t3.StreamQuestion(ctx, c.modelConfigDir(), item.Model, input.Question, input.Quote, preview)
+	if started {
+		// Once a delta is on the wire, an error cannot change HTTP status.
+		// EOF without an authoritative answer also means interruption.
+		if err != nil || ctx.Err() != nil {
+			_ = encoder.Encode(map[string]string{"type": "error"})
+		} else {
+			_ = encoder.Encode(map[string]any{"type": "answer", "answer": answer})
+		}
+		return
+	}
+	if err != nil || ctx.Err() != nil {
 		// Do not reflect raw upstream errors, credentials or the quoted text.
 		if ctx.Err() != nil {
 			writeServiceError(w, http.StatusGatewayTimeout, errors.New("question interrupted"))

@@ -523,9 +523,86 @@ async function runAccessibilityScan(cdp, label) {
 // A synthetic KeyboardEvent misses Chromium's implicit form submission when
 // Enter is pressed in a text input. Drive the actual keyboard default action.
 async function composerKey(cdp, key) {
-  const event = { key, code: key, windowsVirtualKeyCode: key === 'Enter' ? 13 : 27 };
+  const codes = { Enter: 13, Escape: 27, ArrowUp: 38, ArrowDown: 40, End: 35 };
+  const event = { key, code: key, windowsVirtualKeyCode: codes[key] };
   await cdp.send('Input.dispatchKeyEvent', { ...event, type: 'keyDown', text: key === 'Enter' ? '\r' : '' });
   await cdp.send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' });
+}
+
+// Exercise hit testing and the browser's native picker default action. Calling
+// select.click() directly would skip pointerdown and modal stacking entirely.
+async function clickControl(cdp, selector) {
+  // Popover toggle, ResizeObserver and viewport changes position both the
+  // panel and its nested list asynchronously. Wait for a stable hit point
+  // before dispatching a single real click.
+  const point = await waitFor(() => cdp.evaluate(`(async () => {
+    const control = document.querySelector(${JSON.stringify(selector)});
+    if (!control) return null;
+    await new Promise(requestAnimationFrame);
+    const rect = control.getBoundingClientRect();
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    await new Promise(requestAnimationFrame);
+    const next = control.getBoundingClientRect();
+    if (x !== next.left + next.width / 2 || y !== next.top + next.height / 2) return null;
+    return control.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+  })()`), 'reachable control ' + selector);
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await cdp.send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+  }
+}
+
+async function checkDialogSelect(cdp) {
+  // Dynamic selectors are common in file review. Keep the form isolated so
+  // that selecting a replacement option never sends a request to the worker.
+  await cdp.evaluate(`(() => {
+    const dialog = el('dialog');
+    dialog.id = 'selectFixture';
+    const form = el('form');
+    const field = el('select');
+    field.name = 'example';
+    field.setAttribute('aria-label', 'Choose a version');
+    field.add(new Option('Original', 'original'));
+    field.add(new Option('Unavailable', 'unavailable'));
+    field.options[1].disabled = true;
+    form.dataset.events = '';
+    for (const type of ['input', 'change', 'submit']) form.addEventListener(type, event => {
+      event.preventDefault();
+      form.dataset.events += type + ' ';
+    });
+    form.append(field);
+    dialog.append(form);
+    document.body.append(dialog);
+    dialog.showModal();
+  })()`);
+  try {
+    await clickControl(cdp, '#selectFixture select');
+    await composerKey(cdp, 'Escape');
+    assert.ok(await cdp.evaluate(`$('selectFixture').open && document.activeElement === $('selectFixture').querySelector('select')`),
+      'Escape closes only the list and returns focus inside the dialog');
+    await cdp.evaluate(`$('selectFixture').querySelector('select').add(new Option('Revision <img src=x>', 'revision'))`);
+    await composerKey(cdp, 'Enter');
+    await composerKey(cdp, 'ArrowDown');
+    const open = await cdp.evaluate(`(() => {
+      const list = $('consoleSelectList');
+      const rect = list.getBoundingClientRect();
+      return [
+        rect.width > 0 && rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight,
+        list.querySelector('[data-value=unavailable]').getAttribute('aria-disabled'),
+        $(list.getAttribute('aria-activedescendant')).dataset.value,
+        list.textContent.includes('<img src=x>') && !list.querySelector('img'),
+        $('selectFixture').querySelector('form').dataset.events,
+      ];
+    })()`);
+    assert.deepEqual(open, [true, 'true', 'revision', true, ''],
+      'phone menu fits, treats dynamic labels literally and skips disabled options without committing');
+    await composerKey(cdp, 'Enter');
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      const form = $('selectFixture').querySelector('form');
+      return [new FormData(form).get('example'), form.dataset.events.trim()];
+    })()`), ['revision', 'input change'], 'one selection updates the form exactly once without submitting it');
+  } finally {
+    await cdp.evaluate(`$('selectFixture').close(); $('selectFixture').remove()`);
+  }
 }
 
 async function checkComposerControls(cdp) {
@@ -578,12 +655,10 @@ async function checkComposerControls(cdp) {
     await click('quickOptions');
     await edit('#quickOptionsPanel [name=placement]', 'e2e-cloud');
     await composerKey(cdp, 'Enter');
-    await cdp.evaluate(`(() => {
-      if (!$('quickOptionsPanel').matches(':popover-open')) $('quickOptions').click();
-      const approval = $('quickIntakeForm').elements.approval_mode;
-      approval.value = 'ask';
-      approval.dispatchEvent(new Event('change', { bubbles: true }));
-    })()`);
+    await clickControl(cdp, '#quickOptionsPanel [name=approval_mode]');
+    await clickControl(cdp, '#consoleSelectList [data-value=ask]');
+    assert.ok(await cdp.evaluate(`$('quickOptionsPanel').matches(':popover-open') &&
+      $('quickIntakeForm').elements.approval_mode.value === 'ask'`), 'selecting a permission preserves its enclosing popover');
     await click('quickModel');
     assert.equal(await cdp.evaluate(`!$('quickOptionsPanel').matches(':popover-open') &&
       $('quickModelPanel').matches(':popover-open')`), true, 'only one composer popover opens at a time');
@@ -645,7 +720,7 @@ async function apiRequest(baseURL, token, pathName, body) {
 }
 
 let completionID = 0;
-function writeChatCompletion(response, delta, finish, id = 'console-e2e-model-' + (++completionID)) {
+function writeChatCompletion(response, delta, finish, id = 'console-e2e-model-' + (++completionID), pause) {
   response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
   const chunk = (part, finishReason) => {
     response.write('data: ' + JSON.stringify({
@@ -655,9 +730,13 @@ function writeChatCompletion(response, delta, finish, id = 'console-e2e-model-' 
     }) + '\n\n');
   };
   chunk(delta, null);
-  chunk({}, finish);
-  response.write('data: [DONE]\n\n');
-  response.end();
+  const end = () => {
+    chunk({}, finish);
+    response.write('data: [DONE]\n\n');
+    response.end();
+  };
+  if (pause) pause(content => chunk({ content }, null), end);
+  else end();
 }
 
 // Exercise untrusted markup in a real browser. The preview may inspect
@@ -1344,6 +1423,10 @@ async function testLiveSteering(cdp, guidance) {
     await waitFor(async () => guidance.calls.length === index && !!guidance.respond &&
       await cdp.evaluate(`state.selectedDetail?.operator_messages?.[0]?.operator_prompt.includes('GUIDANCE_REPORT')`),
     'model is waiting at guidance boundary ' + index, 35000);
+    if (index === 2) {
+      await waitFor(async () => cdp.evaluate(`document.querySelector('.live-reply table')?.textContent.includes('Clear')
+        && !document.querySelector('.live-reply a, .live-reply button')`), 'read-only table streams after a tool step', 15000);
+    }
     await cdp.evaluate(`(() => {
       const textarea = document.querySelector('#revisionPrompt');
       textarea.value = ${JSON.stringify(text)};
@@ -1388,6 +1471,10 @@ async function startModelFixture() {
   // durable execution rather than only DOM-only fixtures.
   let requestCount = 0;
   const guidance = { calls: [], tools: [], respond: null };
+  // Hold the response open until the browser actually paints the prefix.
+  // Buffered answers and simulated typing after completion cannot pass.
+  const pending = {};
+  const gate = key => (append, end) => { pending[key] = { append, end }; };
   const briefRequests = [];
   const server = http.createServer((request, response) => {
     if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
@@ -1437,7 +1524,11 @@ async function startModelFixture() {
             }],
           }, 'tool_calls', repeatedID);
         } else if (guidance.calls.length === 2) {
-          guidance.respond = () => writeChatCompletion(response, { role: 'assistant', content: 'Live step complete.' }, 'stop', repeatedID);
+          writeChatCompletion(response, {
+            role: 'assistant', content: '| Day | Sky |\n| --- | --- |\n| Mon | Clear |\n\n[Source](https://example.org/)\n\nLive step',
+          }, 'stop', repeatedID, (append, end) => {
+            guidance.respond = () => { append(' complete.'); end(); };
+          });
         } else {
           writeChatCompletion(response, { role: 'assistant', content: 'Next turn received.' }, 'stop');
         }
@@ -1445,12 +1536,12 @@ async function startModelFixture() {
         const input = JSON.parse(userText);
         const minimal = !payload.tools?.length && !toolResultCount && input.quoted_context === 'Tool path complete.' &&
           !raw.includes('keep this private draft') && !raw.includes('fixture-tool-output');
-        writeChatCompletion(response, { role: 'assistant', content: minimal ? 'Independent response.' : 'Unexpected context.' }, 'stop');
+        writeChatCompletion(response, { role: 'assistant', content: minimal ? 'Independent' : 'Unexpected context.' }, 'stop', undefined, gate('question'));
       } else if (userText.includes('Summarize the weather in one short sentence.')) {
         // A beginner's simple question must be able to complete without shell
         // commands or file changes. That gives the console a real worker-run
         // empty artifact case instead of a DOM-only pretend state.
-        writeChatCompletion(response, { role: 'assistant', content: 'Weather summary complete.' }, 'stop');
+        writeChatCompletion(response, { role: 'assistant', reasoning_content: 'private-reasoning', content: 'Weather' }, 'stop', undefined, gate('reply'));
       } else if (toolResultCount < 2) {
         const second = toolResultCount === 1;
         writeChatCompletion(response, {
@@ -1475,7 +1566,7 @@ async function startModelFixture() {
     server.listen(0, '127.0.0.1', resolve);
   });
   const address = server.address();
-  return { server, guidance, briefRequests, baseURL: 'http://127.0.0.1:' + address.port + '/v1' };
+  return { server, guidance, pending, briefRequests, baseURL: 'http://127.0.0.1:' + address.port + '/v1' };
 }
 
 function stopChild(child) {
@@ -1681,10 +1772,17 @@ async function main() {
     await waitFor(() => cdp.evaluate(`!$('savedProviders').hidden && $('modelProviderEditor').hidden &&
       !!document.querySelector('.model-card button')`), 'configured models overview');
     await runAccessibilityScan(cdp, 'configured model settings');
+    await cdp.evaluate(`$('changeModelDefault').click()`);
+    assert.ok(await cdp.evaluate(`document.activeElement === $('modelDefaultInput') &&
+      $('modelDefaultInput').value === 'openai:gpt-5-mini'`), 'default model opens on the saved value');
+    await cdp.evaluate(`$('modelDefaultInput').select()`);
+    await cdp.send('Input.insertText', { text: 'gpt-5-mi' });
+    await waitFor(() => cdp.evaluate(`!!document.querySelector('#consoleSelectList [data-value="openai:gpt-5-mini"]')?.offsetHeight`),
+      'saved model suggestion after filtering');
+    await composerKey(cdp, 'Escape');
     assert.equal(await cdp.evaluate(`(() => {
-      $('changeModelDefault').click();
       const field = $('modelDefaultInput');
-      if (field.value !== 'openai:gpt-5-mini' || document.activeElement !== field) return false;
+      if (field.value !== 'gpt-5-mi' || document.activeElement !== field || $('modelDefaultForm').hidden) return false;
       field.value = 'openai:unsaved';
       $('cancelModelDefault').click();
       return field.value === 'openai:gpt-5-mini' && document.activeElement === $('changeModelDefault');
@@ -2015,22 +2113,14 @@ async function main() {
     assert.equal(await cdp.evaluate(`document.documentElement.scrollWidth <= innerWidth && document.querySelector('#quickSubmit').getBoundingClientRect().right <= innerWidth`), true, 'phone home fits the viewport');
     const mobileHome = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-home-phone.png'), Buffer.from(mobileHome.data, 'base64'));
+    await checkDialogSelect(cdp);
     for (const [width, height, trigger, fields] of [
       [390, 844, 'quickModel', ['#quickCustomModel', '#quickApplyModel']],
       [768, 900, 'quickOptions', ['[name=placement]', '[name=approval_mode]']],
     ]) {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 500 });
       await cdp.evaluate(`$('${trigger}').scrollIntoView({ block: 'center', behavior: 'instant' })`);
-      const point = await cdp.evaluate(`(() => {
-        const button = $('${trigger}');
-        const rect = button.getBoundingClientRect();
-        const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
-        return button.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
-      })()`);
-      assert.ok(point, trigger + ' must be reachable at ' + width + 'px');
-      for (const type of ['mousePressed', 'mouseReleased']) {
-        await cdp.send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
-      }
+      await clickControl(cdp, '#' + trigger);
       await waitFor(() => cdp.evaluate(`(() => {
         const panel = $('${trigger}Panel');
         const box = panel.getBoundingClientRect();
@@ -2358,11 +2448,25 @@ async function main() {
       disabled: false,
       title: 'Permission applies when the next agent operation is constructed; tools already executing are not retroactively changed.',
     }, 'permission control starts from the durable task mode near the composer');
-    await cdp.evaluate(`(() => {
-      const select = document.querySelector('#approvalModeSelect');
-      select.value = 'ask';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    })()`);
+    await clickControl(cdp, '#approvalModeSelect');
+    await composerKey(cdp, 'End');
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      const menu = $('consoleSelectList');
+      return [
+        $('approvalModeSelect').getAttribute('aria-expanded'),
+        menu.querySelector('[aria-selected=true]').dataset.value,
+        $(menu.getAttribute('aria-activedescendant')).dataset.value,
+        $('approvalModeSelect').value,
+      ];
+    })()`), ['true', 'auto', 'yolo', 'auto'], 'highlighting no-confirmation does not grant it');
+    await runAccessibilityScan(cdp, 'open permission menu');
+    await composerKey(cdp, 'Escape');
+    assert.ok(await cdp.evaluate(`document.activeElement === $('approvalModeSelect') &&
+      $('approvalModeSelect').value === 'auto' && !$('consoleSelectList')?.offsetHeight`),
+      'Escape leaves the current permission unchanged');
+    await composerKey(cdp, 'Enter');
+    await composerKey(cdp, 'ArrowUp');
+    await composerKey(cdp, 'Enter');
     // The control stays disabled until the post-write detail refresh settles;
     // a second synthetic change dispatched before that is ignored by design,
     // so wait for the whole mutation rather than only the optimistic field.
@@ -2421,11 +2525,8 @@ async function main() {
       };
     })()`);
     assert.deepEqual(deliveryInitial, { visible: true, value: 'input', text: 'Send next turn', steerEnabled: true }, 'delivery control starts in durable queue mode with the C18 user-language label');
-    await cdp.evaluate(`(() => {
-      const select = document.querySelector('#deliveryModeSelect');
-      select.value = 'steer';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    })()`);
+    await clickControl(cdp, '#deliveryModeSelect');
+    await clickControl(cdp, '#consoleSelectList [data-value=steer]');
     assert.equal(await cdp.evaluate(`document.querySelector('#deliveryModeValue').textContent`), 'Steer into the current reply', 'visible delivery value tracks steer selection with the C18 user-language label');
     // Drop a successful admission response. The first recovery is read only.
     // For the following input, lose the lookup too and require an explicit
@@ -4686,6 +4787,10 @@ async function main() {
     assert.equal(beforeQuestion[2], 'Tool path complete.');
     await runAccessibilityScan(cdp, 'independent question');
     await cdp.evaluate(`document.querySelector('.question-send').click()`);
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('.question-preview:not([hidden])')?.textContent === 'Independent'
+      && document.querySelector('.question-result').hidden`), 'question text before provider completion', 10000, 100);
+    modelFixture.pending.question.append(' response.');
+    modelFixture.pending.question.end();
     await waitFor(async () => await cdp.evaluate(`document.querySelector('.question-result')?.textContent.includes('Independent response.')`), 'separate answer with selected context');
     await runAccessibilityScan(cdp, 'independent answer');
     await cdp.evaluate(`document.querySelector('.question-close').click()`);
@@ -5181,10 +5286,29 @@ async function main() {
     assert.ok(emptyDetail.repository.includes('/provision-sources/' + emptyTask.task_id + '/repository'), 'empty workspace uses the worker-owned source repository layout');
     assert.notEqual(emptyDetail.workspace, emptyDetail.repository, 'empty workspace still executes in a detached task worktree');
     await waitFor(async () => await cdp.evaluate(`state.selected === ${JSON.stringify(emptyTask.task_id)}`), 'empty-workspace task selection', 10000, 250);
-    await waitFor(async () => {
-      await cdp.evaluate('refreshDetail(false)');
-      return cdp.evaluate(`document.querySelector('#transcriptList')?.textContent.includes('Weather summary complete.') || false`);
-    }, 'simple empty-workspace completion', 60000, 250);
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('#transcriptList .live-reply .transcript-text')?.textContent === 'Weather'`),
+      'first visible text before the queued worker finishes', 30000, 100);
+    // Recover the prefix on a new subscription without duplicating text.
+    await cdp.evaluate(`(() => {
+      stopReplyStream(state.transcriptStream);
+      syncReplyStream(state.runs.get(state.selected));
+    })()`);
+    modelFixture.pending.reply.append(' summary');
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('.live-reply .transcript-text')?.textContent === 'Weather summary'`),
+      'second delta in the same draft', 10000, 100);
+    await cdp.evaluate('refreshDetail(false)');
+    assert.deepEqual(await cdp.evaluate(`[
+      document.querySelectorAll('#transcriptList .live-reply').length,
+      document.querySelectorAll('.live-reply button, .live-reply a').length,
+      document.querySelector('#transcriptList').textContent.includes('private-reasoning'),
+      state.transcripts.get(state.selected).items.some(e => transcriptMessage(e)?.role === 'assistant')
+    ]`), [1, 0, false, false]);
+    modelFixture.pending.reply.append(' complete.');
+    modelFixture.pending.reply.end();
+    await waitFor(async () => await cdp.evaluate(`!document.querySelector('.live-reply')
+      && document.querySelector('#transcriptList').textContent.split('Weather summary complete.').length === 2`),
+      'one durable answer replaces the preview', 30000, 100);
+    log('two visible reply prefixes, reconnection and a single committed answer validated');
     await cdp.evaluate('refreshDetail(false)');
     // Artifact extraction is part of terminal workspace execution. The model
     // answer can therefore become visible while the operational run row is

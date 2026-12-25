@@ -15,6 +15,38 @@ function questionExcerpt(branch) {
   return '';
 }
 
+// One paid POST, including against an older JSON-only server. Partial output
+// is never a successful answer, even if the last chunk ends on a full line.
+async function readQuestionAnswer(response, onText) {
+  if (response.headers.get('Content-Type')?.split(';')[0].trim() !== 'application/x-ndjson') {
+    return response.json();
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let pending = '', total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error('Question stream ended early');
+      pending += decoder.decode(value, { stream: true });
+      const lines = pending.split('\n');
+      pending = lines.pop();
+      if (pending.length > 512 * 1024) throw new Error('Question frame too large');
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const frame = JSON.parse(line);
+        if (frame?.type === 'answer') return frame.answer;
+        if (frame?.type !== 'delta' || typeof frame.text !== 'string') throw new Error('Question interrupted');
+        total += frame.text.length;
+        if (total > 64 * 1024) throw new Error('Question preview too large');
+        onText(frame.text);
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 function createSideQuestion() {
   const trigger = $('askOnly');
   const caption = trigger.querySelector('span');
@@ -111,15 +143,29 @@ function createSideQuestion() {
     const stop = makeButton('secondary question-stop', t('Stop waiting'), () => {
       pending?.abort();
       pending = null;
+      discardPreview();
       status.textContent = t('Stopped waiting. The provider may still bill this request.');
       controls();
     });
     actions.append(status, stop, send);
+    const preview = el('section', 'question-result question-preview');
+    preview.hidden = true;
+    preview.setAttribute('aria-busy', 'true');
+    const partial = document.createTextNode('');
+    const text = el('div', 'transcript-text');
+    text.append(partial);
+    preview.append(text);
     const result = el('section', 'question-result');
     result.hidden = true;
     const memory = el('p', 'question-retention', t('The last explanation stays here until you leave this task or reload.'));
-    dialog.append(head, lead, field, add, source, notice, actions, result, memory);
+    dialog.append(head, lead, field, add, source, notice, actions, result, preview, memory);
     document.body.append(dialog);
+
+    function discardPreview() {
+      preview.hidden = true;
+      partial.data = '';
+      result.hidden = !lastAnswer;
+    }
 
     function controls() {
       const busy = !!pending;
@@ -167,26 +213,46 @@ function createSideQuestion() {
       const prompt = question.value.trim();
       if (pending || !prompt || key !== scope(state.selectedDetail)) return;
       const request = pending = new AbortController();
+      const connection = state.connection;
+      const current = () => request === pending && !connection.signal.aborted &&
+        state.selected === detail.task_id && key === scope(state.selectedDetail);
       const body = { question: prompt, thread_id: detail.thread_id, model: detail.model };
       if (!source.hidden && quote.value.trim()) body.quoted_context = quote.value;
+      result.hidden = true;
       controls();
       status.textContent = t('Waiting for the model. You can close this window.');
       try {
-        const answer = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/question', {
-          method: 'POST', body, signal: request.signal,
+        const response = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/question?stream=1', {
+          method: 'POST', body, signal: request.signal, rawResponse: true,
         });
-        if (request !== pending || state.selected !== detail.task_id || key !== scope(state.selectedDetail)) return;
-        if (!answer?.text) throw new Error();
+        const answer = await readQuestionAnswer(response, delta => {
+          if (!current()) throw new Error('Question changed');
+          const first = preview.hidden;
+          const follow = dialog.open && (first || dialog.scrollHeight - dialog.scrollTop - dialog.clientHeight < 48);
+          partial.appendData(delta);
+          if (first) {
+            preview.hidden = false;
+            status.textContent = t('Writing an explanation…');
+          }
+          if (follow) dialog.scrollTop = dialog.scrollHeight;
+        });
+        if (!current()) return;
+        if (typeof answer?.text !== 'string' || !answer.text.trim()) throw new Error('Invalid answer');
+        const follow = preview.hidden || dialog.scrollHeight - dialog.scrollTop - dialog.clientHeight < 48;
+        discardPreview();
         renderAnswer(prompt, answer);
         status.textContent = t('Explanation ready');
         trigger.classList.toggle('question-ready', !dialog.open);
         question.value = quote.value = '';
         source.hidden = true;
-        if (dialog.open) result.scrollIntoView({ block: 'nearest' });
+        if (dialog.open && follow) result.scrollIntoView({ block: 'nearest' });
       } catch (error) {
-        if (request === pending) status.textContent = t('No answer received. Check the model connection before trying again. Your question is still here.');
+        if (current()) status.textContent = preview.hidden
+          ? t('No answer received. Check the model connection before trying again. Your question is still here.')
+          : t('The explanation was interrupted. Your question is still here.');
       } finally {
         if (request === pending) {
+          discardPreview();
           pending = null;
           controls();
         }
@@ -199,7 +265,8 @@ function createSideQuestion() {
         controls();
         trigger.classList.remove('question-ready');
         if (!dialog.open) dialog.showModal();
-        if (lastAnswer && !pending && !question.value) result.scrollIntoView({ block: 'nearest' });
+        if (!preview.hidden) preview.scrollIntoView({ block: 'nearest' });
+        else if (lastAnswer && !pending && !question.value) result.scrollIntoView({ block: 'nearest' });
         else if (!pending) question.focus();
       },
       destroy() {
