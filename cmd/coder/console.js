@@ -1274,6 +1274,7 @@ async function selectTask(id) {
   state.selectedDetail = null;
   hideQuoteSelectionButton();
   if (selectionChanged) {
+    state.currentActivity = null;
     sideQuestion.clear();
     sourceReview.clear();
     taskBrief.clear();
@@ -2089,28 +2090,24 @@ function toolInputPreview(input) {
 
 function toolDisclosureKey(kind, block) {
   const detail = state.selectedDetail || {};
-  if (!detail.task_id || !block || !block.tool_call_id) return '';
-  return detail.task_id + ':' + kind + ':' + block.tool_call_id;
+  const id = transcriptToolPairs.disclosures?.get(block) || block?.tool_call_id;
+  return detail.task_id && id ? detail.task_id + ':' + kind + ':' + id : '';
 }
 
-function installTranscriptDisclosureMemory(details, key, defaultOpen) {
-  const wantedOpen = key && state.toolDisclosure.has(key) ? state.toolDisclosure.get(key) : !!defaultOpen;
-  // Browser `toggle` events are queued tasks, not synchronous listener calls.
-  // Without this guard, merely rendering a disclosure whose default state is
-  // open would be indistinguishable from the operator opening it by hand; a
-  // live activity group would then remain expanded after completion even when
-  // the operator never made that choice. Ignore only the one state transition
-  // this function applies itself, then record subsequent transitions as user
-  // intent. If no state transition is needed there is no queued event to eat.
-  let ignoreProgrammaticToggle = details.open !== wantedOpen;
-  details.open = wantedOpen;
+// Preserve an explicit expansion through streaming updates, including when a
+// pending step completes. Never force a diagnostic panel open on a failure.
+function rememberTranscriptDisclosure(details) {
+  const key = details.dataset.disclosureKey;
+  if (details.open) state.toolDisclosure.set(key, true);
+  else state.toolDisclosure.delete(key);
+}
+
+function installTranscriptDisclosureMemory(details, key) {
   if (!key) return;
+  details.dataset.disclosureKey = key;
+  details.open = state.toolDisclosure.has(key);
   details.addEventListener('toggle', () => {
-    if (ignoreProgrammaticToggle) {
-      ignoreProgrammaticToggle = false;
-      return;
-    }
-    state.toolDisclosure.set(key, details.open);
+    if (details.isConnected) rememberTranscriptDisclosure(details);
   });
 }
 
@@ -2130,10 +2127,14 @@ function pairTranscriptTools(branch) {
   const resultByUse = new Map();
   const consumed = new Set();
   const open = new Map();
+  const disclosures = new Map();
   for (const entry of branch || []) {
     const message = transcriptMessage(entry);
-    for (const block of (message && Array.isArray(message.content) ? message.content : [])) {
+    const blocks = Array.isArray(message?.content) ? message.content : [];
+    for (const [index, block] of blocks.entries()) {
       if (!block || !block.tool_call_id) continue;
+      // Providers may reuse call ids. Keep the two disclosure states independent.
+      if (entry.id) disclosures.set(block, entry.id + ':' + index);
       if (block.type === 'tool_use') {
         const queue = open.get(block.tool_call_id) || [];
         queue.push(block);
@@ -2147,7 +2148,7 @@ function pairTranscriptTools(branch) {
       }
     }
   }
-  return { resultByUse, consumed };
+  return { resultByUse, consumed, disclosures };
 }
 
 const shellToolNames = new Set(['bash', 'shell', 'sh', 'exec', 'run_command', 'execute']);
@@ -2161,10 +2162,6 @@ function toolCategoryKey(name) {
   if (name === 'task' || name === 'delegate' || name === 'semantic_review' || name === 'explore') return 'agent';
   if (/^(web_fetch|web_search|fetch|browse|browser|http_request)/.test(name)) return 'web';
   return 'tool';
-}
-
-function toolCategory(name) {
-  return t(toolCategoryKey(name));
 }
 
 async function copyText(text) {
@@ -2606,6 +2603,58 @@ function appendPageObservations(body, info) {
   body.appendChild(panel);
 }
 
+// Match what the operator needs to scan. The exact tool name, arguments,
+// output and exit code remain in the disclosure, never in the headline.
+function stepDescription(name, input) {
+  const labels = {
+    plan_acceptance: t('Define checks'), check_acceptance: t('Compare evidence'),
+    check_page: t('Browser check'), create_table_report: t('Create report'),
+    read_file: t('Read file'), write_file: t('Write file'), edit_file: t('Edit file'),
+    list_dir: t('List files'), apply_patch: t('Apply patch'), web_search: t('Search the web'),
+  };
+  const kind = toolCategoryKey(name);
+  const action = Object.hasOwn(labels, name) ? labels[name] : ({
+    web: t('Visit website'), shell: t('Run command'), agent: t('Delegate work'),
+    read: t('Inspect files'), edit: t('Update files'), tool: t('Use tool'),
+  })[kind];
+  let target = '';
+  if (kind === 'web' && typeof input?.url === 'string') {
+    try { target = new URL(input.url).hostname; } catch (_) { /* Keep malformed input in details. */ }
+  } else if (kind === 'shell' && typeof input?.command === 'string') {
+    target = commandName(input.command);
+  } else if (typeof input?.path === 'string' || typeof input?.file_path === 'string') {
+    target = foldWorkspacePaths(typeof input.path === 'string' ? input.path : input.file_path);
+  } else if (kind === 'tool' && !Object.hasOwn(labels, name)) {
+    target = name;
+  }
+  return { action, target };
+}
+
+function commandName(command) {
+  const word = command.trim().split(/[\s;|&]/, 1)[0].split('/').pop();
+  return /^[A-Za-z0-9._+-]{1,32}$/.test(word) ? word : '';
+}
+
+function appendStepSummary(details, block, outcome, input) {
+  const { status } = outcome;
+  const { awaiting, statusLabel } = toolStepStatus(block, outcome);
+  const tone = awaiting ? 'awaiting' : status;
+  const summary = el('summary', 'transcript-tool-title');
+  const indicator = el('span', 'transcript-step-status ' + tone);
+  indicator.append(workIcon(({ done:'passed', pending:'pending', awaiting:'pending', error:'failed', warning:'warning' })[tone] || 'blocked'));
+  indicator.setAttribute('role', 'img');
+  indicator.setAttribute('aria-label', statusLabel);
+  const { action, target } = block.type === 'tool_result'
+    ? { action: t('Tool result'), target: '' } : stepDescription(block.tool_name || '', input);
+  const label = el('span', 'transcript-step-label', action);
+  summary.append(indicator, label);
+  if (target) summary.append(el('span', 'transcript-step-target', target));
+  const value = el('span', 'transcript-step-outcome ' + tone, tone === 'warning' ? t('With warning') : statusLabel);
+  value.setAttribute('aria-hidden', 'true');
+  summary.append(value);
+  details.append(summary);
+}
+
 function appendToolUseBlock(card, block) {
   const name = block.tool_name || '';
   const result = transcriptToolPairs.resultByUse.get(block);
@@ -2613,25 +2662,14 @@ function appendToolUseBlock(card, block) {
   const outcome = toolOutcomeState(result);
   const status = outcome.status;
   const isError = status === 'error';
-  const exitMatch = outcome.exitMatch || null;
-  const nonZeroExit = status === 'warning';
   const { awaiting, statusLabel } = toolStepStatus(block, outcome);
-  const details = el('details', 'transcript-tool transcript-step transcript-collapsible ' + status + (awaiting ? ' awaiting' : '') + (isError ? ' error' : ''));
-  const summary = el('summary', 'transcript-tool-title');
-  const indicator = el('span', 'transcript-step-status ' + (awaiting ? 'awaiting' : status));
-  indicator.append(workIcon(({ done:'passed', pending:'pending', awaiting:'pending', error:'failed', warning:'warning' })[awaiting ? 'awaiting' : status] || 'blocked'));
-  indicator.setAttribute('role', 'img');
-  indicator.setAttribute('aria-label', statusLabel);
-  indicator.title = statusLabel;
-  summary.appendChild(indicator);
-  summary.appendChild(el('span', 'transcript-tool-kind kind-' + toolCategoryKey(name), toolCategory(name)));
-  const toolLabel = name === 'plan_acceptance' ? t('Define checks') : name === 'check_acceptance' ? t('Compare evidence') : name === 'check_page' ? t('Browser check') : name === 'create_table_report' ? t('Create report') : name;
-  const toolTitle = el('span', 'transcript-tool-name', toolLabel || t('(unnamed)'));
-  toolTitle.title = name;
-  summary.appendChild(toolTitle);
+  const details = el('details', 'transcript-tool transcript-step transcript-collapsible ' + status + (awaiting ? ' awaiting' : ''));
   const input = executedToolInput(block, result);
-  const preview = toolInputPreview(input);
-  summary.appendChild(el('span', 'transcript-tool-preview', preview));
+  appendStepSummary(details, block, outcome, input);
+  const body = el('div', 'transcript-step-body');
+  const header = el('div', 'transcript-step-technical');
+  const toolTitle = el('span', 'transcript-tool-name', name || t('(unnamed)'));
+  header.append(toolTitle, el('span', 'transcript-tool-preview', toolInputPreview(input)));
   const meta = toolStepMeta(name, input, resultText, isError);
   const observations = name === 'check_page' && pageObservations(input, result);
   if (observations) {
@@ -2646,10 +2684,9 @@ function appendToolUseBlock(card, block) {
   if (meta.length) {
     const metaBox = el('span', 'transcript-step-meta');
     for (const [kind, text] of meta) metaBox.appendChild(el('span', kind, text));
-    summary.appendChild(metaBox);
+    header.appendChild(metaBox);
   }
-  details.appendChild(summary);
-  const body = el('div', 'transcript-step-body');
+  body.append(header);
   let raw = body;
   if (observations) {
     appendPageObservations(body, observations);
@@ -2675,35 +2712,28 @@ function appendToolUseBlock(card, block) {
     appendToolStepOutput(raw, result, outputLabel);
   }
   details.appendChild(body);
-  // Failures are decision-relevant at a glance; successful and in-flight steps
-  // start compact so a long session remains scannable. The disclosure key is
-  // scoped by outcome so a step that later fails reopens even if the operator
-  // collapsed it while it was still running.
-  const key = toolDisclosureKey('use', block);
-  const attentionState = isError || status === 'skipped' || status === 'rejected' || status === 'denied';
-  installTranscriptDisclosureMemory(details, key && attentionState ? key + ':' + status : key, attentionState);
+  installTranscriptDisclosureMemory(details, toolDisclosureKey('use', block));
   card.appendChild(details);
 }
 
-function appendToolResultBlock(card, block, toolNames) {
+function appendToolResultBlock(card, block) {
   if (transcriptToolPairs.consumed.has(block)) return;
-  const details = el('details', 'transcript-tool-result transcript-collapsible' + (block.is_error ? ' error' : ''));
-  const summary = el('summary', 'transcript-tool-title');
-  summary.appendChild(el('span', 'transcript-tool-kind', block.is_error ? t('tool error') : t('tool result')));
-  const toolName = toolNames && block.tool_call_id ? toolNames.get(block.tool_call_id) : '';
-  if (toolName) summary.appendChild(el('span', 'transcript-tool-name', toolName));
-  if (block.tool_call_id) summary.appendChild(el('span', 'transcript-tool-preview', block.tool_call_id));
-  details.appendChild(summary);
+  const outcome = toolOutcomeState(block);
+  const details = el('details', 'transcript-tool-result transcript-step transcript-collapsible ' + outcome.status);
+  appendStepSummary(details, block, outcome);
+  const body = el('div', 'transcript-step-body');
+  // An orphan may precede a later, unrelated call using the same provider id.
+  const name = block.tool_name;
+  if (name) body.append(el('span', 'transcript-tool-name', name));
+  if (block.tool_call_id) body.append(el('code', 'transcript-tool-preview', block.tool_call_id));
   const text = transcriptText(transcriptBlockText(block) || JSON.stringify(block.content || [], null, 2), 4000);
-  if (text.trim()) details.appendChild(el('pre', 'transcript-output', text));
-  // Errors are decision-relevant at a glance. Successful output starts as a
-  // compact summary so the conversation remains scannable, while the bounded
-  // content stays one click away and the durable entry remains canonical.
-  installTranscriptDisclosureMemory(details, toolDisclosureKey('result', block), !!block.is_error);
-  card.appendChild(details);
+  if (text.trim()) body.append(el('pre', 'transcript-output', text));
+  details.append(body);
+  installTranscriptDisclosureMemory(details, toolDisclosureKey('result', block));
+  card.append(details);
 }
 
-function renderTranscriptBlock(card, block, toolNames) {
+function renderTranscriptBlock(card, block) {
   if (!block || typeof block !== 'object') return;
   if (block.type === 'text') {
     messageReader.append(card, block.text);
@@ -2714,7 +2744,7 @@ function renderTranscriptBlock(card, block, toolNames) {
     return;
   }
   if (block.type === 'tool_result') {
-    appendToolResultBlock(card, block, toolNames);
+    appendToolResultBlock(card, block);
   }
 }
 
@@ -3249,11 +3279,17 @@ function appendInputMessage(bubble, text) {
   bubble.append(files);
 }
 
-function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorPromptByEntry, branchableReplies) {
+function hasMessageText(block) {
+  return block?.type === 'text' && typeof block.text === 'string' && !!block.text.trim();
+}
+
+function appendTranscriptEntryCard(parent, entry, operatorPromptByEntry, branchableReplies) {
   const message = transcriptMessage(entry);
   if (!message) return false;
   const contentBlocks = Array.isArray(message.content) ? message.content : [];
-  const toolResultOnly = contentBlocks.length > 0 && contentBlocks.every((block) => block && block.type === 'tool_result');
+  const toolOnly = entry.type === 'message' && !contentBlocks.some(hasMessageText);
+  const toolResultOnly = toolOnly && contentBlocks.some(block => block?.type === 'tool_result')
+    && !contentBlocks.some(block => block?.type === 'tool_use');
   // threads3 uses the model-wire user role for tool-result messages. That is
   // the correct serialization boundary, but presenting it as "you" in chat
   // falsely attributes command output to the operator. The console projection
@@ -3261,6 +3297,7 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
   // mixed content attached to its original author.
   const displayRole = toolResultOnly ? 'tool' : (message.role || 'unknown');
   const card = el('div', 'transcript-message ' + displayRole);
+  if (toolOnly) card.classList.add('transcript-work');
   let visibleRole = toolResultOnly ? t('tool') : (message.role === 'user' ? t('You') : (message.role === 'assistant' ? 'coder' : (message.role || 'unknown')));
   if (entry.type === 'injected' && entry.data && entry.data.source) visibleRole += t(' · injected by {source}', { source: entry.data.source });
   // A streamed receipt can arrive before the detail projection. Avoid
@@ -3282,7 +3319,7 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
       disclosure.append(el('summary', '', t('View stored input with system instructions')));
       for (const block of contentBlocks) {
         if (block?.type === 'text') disclosure.append(el('pre', '', block.text));
-        else renderTranscriptBlock(disclosure, block, transcriptToolNames);
+        else renderTranscriptBlock(disclosure, block);
       }
       bubble.append(disclosure);
     } else if (operatorText !== undefined) {
@@ -3290,12 +3327,12 @@ function appendTranscriptEntryCard(parent, entry, transcriptToolNames, operatorP
     } else {
       for (const block of message.content || []) {
         if (block?.type === 'text' && typeof block.text === 'string') appendInputMessage(bubble, block.text);
-        else renderTranscriptBlock(bubble, block, transcriptToolNames);
+        else renderTranscriptBlock(bubble, block);
       }
     }
     if (bubble.childNodes.length) card.appendChild(bubble);
   } else {
-    for (const block of message.content || []) renderTranscriptBlock(card, block, transcriptToolNames);
+    for (const block of message.content || []) renderTranscriptBlock(card, block);
   }
   if (card.childNodes.length <= 1) return false;
   if (displayRole === 'assistant') {
@@ -3564,150 +3601,68 @@ async function createBranchFromReply(entryID) {
   }
 }
 
-// transcriptActivityInfo recognizes model-wire messages made solely of tool
-// activity. Injected messages are deliberately excluded because their source
-// attribution is semantic conversation evidence, not repetitive work activity.
-// Keep the ordered blocks rather than collapsing them here: a provider that
-// reuses a tool-call id must still produce two visible work steps instead of
-// merging the second invocation into the first one's result state.
-function transcriptActivityInfo(entry) {
-  if (!entry || entry.type !== 'message') return null;
-  const message = transcriptMessage(entry);
-  const blocks = message && Array.isArray(message.content) ? message.content : [];
-  if (!blocks.length || !blocks.every((block) => block && (block.type === 'tool_use' || block.type === 'tool_result'))) return null;
-  return {
-    entry,
-    blocks: blocks.map((block) => ({
-      key: typeof block.tool_call_id === 'string' && block.tool_call_id ? block.tool_call_id : '',
-      block,
-    })),
-  };
-}
-
-function summarizeActivityGroup(items, transcriptToolNames) {
-  const occurrences = [];
-  for (const item of items) {
-    for (const part of item.blocks) {
-      const block = part.block;
-      if (block.type === 'tool_use') {
-        // Results are correlated across the whole visible branch, so a step
-        // whose result arrives in a later message (or outside this group) still
-        // counts once with its real outcome.
-        const result = transcriptToolPairs.resultByUse.get(block);
-        const outcome = toolOutcomeState(result);
-        const call = {
-          name: block.tool_name || '',
-          preview: toolInputPreview(executedToolInput(block, result)),
-          error: outcome.status === 'error',
-          notRun: outcome.status === 'deferred' || outcome.status === 'skipped' || outcome.status === 'rejected' || outcome.status === 'denied',
-          hasUse: true,
-          hasResult: !!result,
-        };
-        occurrences.push(call);
-        continue;
-      }
-      // A result already rendered inside its use's step is not another step.
-      if (transcriptToolPairs.consumed.has(block)) continue;
-      // A truncated branch can begin with a result whose use is outside the
-      // visible tail. Keep it as its own step rather than inventing a use or
-      // merging it into an unrelated invocation.
-      occurrences.push({
-        name: part.key && transcriptToolNames.has(part.key) ? transcriptToolNames.get(part.key) : '',
-        preview: '',
-        error: !!block.is_error,
-        hasUse: false,
-        hasResult: true,
-      });
-    }
-  }
-  const toolCounts = new Map();
-  let errors = 0;
-  let incomplete = 0;
-  let notRun = 0;
-  for (const call of occurrences) {
-    if (call.error) errors++;
-    if (call.notRun) notRun++;
-    if (call.hasUse && !call.hasResult) incomplete++;
-    if (call.name) toolCounts.set(call.name, (toolCounts.get(call.name) || 0) + 1);
-  }
-  return { calls: occurrences, toolCounts, errors, incomplete, notRun };
-}
-
-// transcriptRenderUnits groups only a repeated run of at least two pure tool
-// activity steps. Durable execution bookkeeping entries sit between those
-// messages in the real thread log but are not conversation render units, so
-// they must not break visual continuity; any visible non-tool message does
-// break the run. Result-only messages whose results are already shown inside
-// their use's step render nothing and therefore neither count nor break a run.
-// A single step remains inline because wrapping it in another disclosure would
-// add friction without reducing noise; longer runs are exactly the repetitive
-// activity Devin teaches users to collapse.
+// Group the same visible content we render. Some providers include a
+// thinking block alongside every tool call, or a separate empty text entry.
+// Neither is user-visible speech. Injected messages retain their attribution.
 function transcriptRenderUnits(branch) {
   const units = [];
-  let pending = [];
-  let pendingSteps = 0;
+  let entries = [];
+  let steps = [];
   const flush = () => {
-    if (pendingSteps >= 2) units.push({ type: 'activity', items: pending });
-    else for (const item of pending) units.push({ type: 'message', entry: item.entry });
-    pending = [];
-    pendingSteps = 0;
+    if (steps.length > 1) units.push({ type: 'activity', entries, steps });
+    else if (entries.length) units.push({ type: 'message', entry: entries[0] });
+    entries = [];
+    steps = [];
   };
   for (const entry of branch) {
-    if (!transcriptMessage(entry)) continue;
-    const activity = transcriptActivityInfo(entry);
-    if (!activity) {
+    const message = transcriptMessage(entry);
+    if (!message) continue;
+    const blocks = Array.isArray(message.content) ? message.content : [];
+    if (entry.type !== 'message' || blocks.some(hasMessageText)) {
       flush();
       units.push({ type: 'message', entry });
       continue;
     }
-    const steps = activity.blocks.filter((part) => !transcriptToolPairs.consumed.has(part.block)).length;
-    if (!steps) continue;
-    pending.push(activity);
-    pendingSteps += steps;
+    const visible = blocks.filter(block => block?.type === 'tool_use' ||
+      (block?.type === 'tool_result' && !transcriptToolPairs.consumed.has(block)));
+    if (!visible.length) continue;
+    entries.push(entry);
+    steps.push(...visible);
   }
   flush();
   return units;
 }
 
-function activityDisclosureKey(items, errorCount) {
-  const detail = state.selectedDetail || {};
-  if (!detail.task_id || !items.length || !items[0].entry.id) return '';
-  // A newly errored group gets a fresh disclosure-memory scope. This prevents
-  // an earlier manual collapse of successful work from hiding a new failure,
-  // while still letting the operator collapse that error after inspecting it.
-  return detail.task_id + ':activity:' + items[0].entry.id + (errorCount ? ':errors-' + errorCount : '');
-}
-
-function appendTranscriptActivityGroup(parent, items, transcriptToolNames, operatorPromptByEntry) {
-  const summaryInfo = summarizeActivityGroup(items, transcriptToolNames);
-  const stepCount = summaryInfo.calls.length;
-  if (!stepCount) return false;
-  const details = el('details', 'transcript-activity-group transcript-collapsible' + (summaryInfo.errors ? ' error' : ''));
+function appendTranscriptActivityGroup(parent, unit, prompts) {
+  const { entries, steps } = unit;
+  const counts = { error: 0, notRun: 0, warning: 0, pending: 0 };
+  for (const step of steps) {
+    // A result from outside the visible history is a standalone record.
+    // Only an actual use/result pair (or an orphan result) has an outcome.
+    const result = step.type === 'tool_result' ? step : transcriptToolPairs.resultByUse.get(step);
+    const { status } = toolOutcomeState(result);
+    if (['denied', 'rejected', 'skipped', 'deferred'].includes(status)) counts.notRun++;
+    else if (status !== 'done') counts[status]++;
+  }
+  const details = el('details', 'transcript-activity-group transcript-collapsible');
+  details.classList.toggle('error', counts.error > 0);
   const summary = el('summary', 'transcript-activity-summary');
-  const stateLabel = summaryInfo.errors ? t('tool errors') : (summaryInfo.incomplete ? t('working') : t('work activity'));
-  summary.appendChild(el('span', 'transcript-activity-state', stateLabel));
-  summary.appendChild(el('span', 'transcript-activity-count', t(stepCount === 1 ? '{count} tool step' : '{count} tool steps', { count: stepCount })));
-  if (summaryInfo.notRun) summary.appendChild(el('span', 'transcript-activity-notrun', t('{count} not run', { count: summaryInfo.notRun })));
-  const toolEntries = [...summaryInfo.toolCounts.entries()];
-  // The collapsed summary stops at per-kind counts. Tailing it with the last
-  // command preview read as noise in a finished group, and live in-progress
-  // detail is already visible because running groups start expanded.
-  let toolSummary = toolEntries.slice(0, 3).map(([name, count]) => name + (count > 1 ? ' ×' + count : '')).join(' · ');
-  if (toolEntries.length > 3) toolSummary += ' · +' + (toolEntries.length - 3);
-  if (toolSummary) summary.appendChild(el('span', 'transcript-activity-tools', toolSummary));
-  details.appendChild(summary);
+  const label = el('span', 'transcript-activity-state', t('Task activity'));
+  label.prepend(workIcon('list'));
+  const totals = el('span', 'transcript-activity-totals');
+  totals.append(el('span', 'transcript-activity-count', t('{count} steps', { count: steps.length })));
+  if (counts.error) totals.append(el('span', 'transcript-activity-errors', t('{count} failed', { count: counts.error })));
+  if (counts.notRun) totals.append(el('span', 'transcript-activity-notrun', t('{count} not run', { count: counts.notRun })));
+  if (counts.warning) totals.append(el('span', 'transcript-activity-warning',
+    t(counts.warning === 1 ? '{count} warning' : '{count} warnings', { count: counts.warning })));
+  if (counts.pending) totals.append(el('span', 'transcript-activity-pending', t('{count} pending', { count: counts.pending })));
+  summary.append(label, totals);
   const body = el('div', 'transcript-activity-items');
-  for (const item of items) appendTranscriptEntryCard(body, item.entry, transcriptToolNames, operatorPromptByEntry);
-  details.appendChild(body);
-  // Failed and still-running work starts visible because both are decision
-  // relevant. A completed successful run starts collapsed, matching the
-  // chat-first progressive-disclosure model while keeping raw evidence one
-  // click away. The operator's manual collapse is still authoritative: once
-  // they have deliberately compressed noisy live work, a background refresh
-  // must not keep reopening it and fighting that choice.
-  installTranscriptDisclosureMemory(details, activityDisclosureKey(items, summaryInfo.errors), !!(summaryInfo.errors || summaryInfo.incomplete));
-  parent.appendChild(details);
-  return true;
+  for (const entry of entries) appendTranscriptEntryCard(body, entry, prompts);
+  details.append(summary, body);
+  const task = state.selectedDetail?.task_id;
+  installTranscriptDisclosureMemory(details, task && entries[0].id ? task + ':activity:' + entries[0].id : '');
+  parent.append(details);
 }
 
 function renderTranscript(record) {
@@ -3724,6 +3679,17 @@ function renderTranscript(record) {
   // Capture the reading position before replacing children: DOM removal can
   // clamp scrollTop and make a user halfway through the transcript look
   // indistinguishable from someone already following the bottom.
+  const focusedSummary = document.activeElement?.closest('.transcript-collapsible > summary');
+  const focusedKey = focusedSummary?.parentElement.dataset.disclosureKey;
+  const anchor = focusedSummary?.getBoundingClientRect().top;
+  // A stream frame can replace the DOM before the browser fires a queued
+  // toggle event. Read the actual state while the old elements still exist.
+  const standalone = new Set();
+  for (const node of box.querySelectorAll('[data-disclosure-key]')) {
+    rememberTranscriptDisclosure(node);
+    if (node.matches('.transcript-step') && (node.open || node.dataset.disclosureKey === focusedKey) &&
+        !node.closest('.transcript-activity-group')) standalone.add(node.dataset.disclosureKey);
+  }
   const wasNearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   renderChatDeliveryNudge(state.selectedDetail);
   box.textContent = '';
@@ -3754,17 +3720,6 @@ function renderTranscript(record) {
   }
   let rendered = 0;
   const inputKeys = new Set();
-  // Tool use and tool result are separate model-wire messages in the durable
-  // log. Build the correlation index across the visible branch before rendering
-  // so a result can show the operator-meaningful tool name instead of only an
-  // opaque provider call id.
-  const transcriptToolNames = new Map();
-  for (const entry of active.branch) {
-    const message = transcriptMessage(entry);
-    for (const block of (message && Array.isArray(message.content) ? message.content : [])) {
-      if (block && block.type === 'tool_use' && block.tool_call_id && block.tool_name) transcriptToolNames.set(block.tool_call_id, block.tool_name);
-    }
-  }
   transcriptToolPairs = pairTranscriptTools(active.branch);
   studio.transcript(active.branch, transcriptToolPairs, record);
   state.currentActivity = deriveCurrentActivity(active.branch, transcriptToolPairs);
@@ -3796,25 +3751,40 @@ function renderTranscript(record) {
       const header = el('summary', '', t('Earlier draft · checking the remaining requirements'));
       header.prepend(workIcon('stale'));
       draft.append(header);
-      if (appendTranscriptEntryCard(draft, unit.entry, transcriptToolNames, operatorPromptByEntry)) {
+      if (appendTranscriptEntryCard(draft, unit.entry, operatorPromptByEntry)) {
         box.append(draft);
         rendered++;
       }
       continue;
     }
     if (unit.type === 'activity') {
-      if (appendTranscriptActivityGroup(box, unit.items, transcriptToolNames, operatorPromptByEntry)) rendered++;
+      appendTranscriptActivityGroup(box, unit, operatorPromptByEntry);
+      rendered++;
       continue;
     }
-    if (appendTranscriptEntryCard(box, unit.entry, transcriptToolNames, operatorPromptByEntry, branchableReplies)) rendered++;
+    if (appendTranscriptEntryCard(box, unit.entry, operatorPromptByEntry, branchableReplies)) rendered++;
   }
   rendered += appendQueuedOperatorMessages(box, inputKeys);
   if (!rendered) box.appendChild(el('div', 'empty', t('No conversation messages in the visible branch tail.')));
-  updateThinkingIndicator();
+  if (state.selectedDetail?.task_id === state.selected && !$('chatRunStatus').classList.contains('hidden')) {
+    updateRunHeadline(state.runs.get(state.selected) || { items: [] });
+  }
   // Follow new output only when the operator was already near the bottom
   // before this refresh replaced the DOM. An explicit upward scroll is a
   // reading position, not something a background refresh may steal.
-  if (wasNearBottom) scroller.scrollTop = scroller.scrollHeight;
+  // A second step turns a standalone disclosure into a group. Keep a
+  // previously visible step in view without reopening a manually closed group.
+  if (standalone.size) {
+    for (const step of box.querySelectorAll('.transcript-activity-group .transcript-step')) {
+      if (standalone.has(step.dataset.disclosureKey)) step.closest('.transcript-activity-group').open = true;
+    }
+  }
+  const replacement = focusedKey && [...box.querySelectorAll('[data-disclosure-key]')]
+    .find(node => node.dataset.disclosureKey === focusedKey)?.firstElementChild;
+  if (replacement?.getClientRects().length) {
+    replacement.focus({ preventScroll: true });
+    scroller.scrollTop += replacement.getBoundingClientRect().top - anchor;
+  } else if (wasNearBottom) scroller.scrollTop = scroller.scrollHeight;
   updateScrollToBottomButton();
   if (activeBranchAction) {
     const [kind, entryID] = activeBranchAction;
@@ -5694,34 +5664,23 @@ function runCancelKey(threadID, runID) {
 function deriveCurrentActivity(branch, pairs) {
   if (!Array.isArray(branch) || !branch.length) return null;
   let openTool = null;
-  let lastTime = '';
   let turnStart = '';
-  let results = 0;
-  let problems = 0;
   for (const entry of branch) {
-    if (entry && entry.time) lastTime = entry.time;
     const message = transcriptMessage(entry);
     // The runs API carries no timestamps, so "time used" is honestly derived
     // from the transcript: the current reply turn begins at the most recent
     // operator input on this branch.
-    if (message?.role === 'user' && message.content?.some?.((block) => block.type === 'text')) {
+    if (message?.role === 'user' && message.content?.some?.(hasMessageText)) {
       turnStart = entry.time || '';
       openTool = null;
-      results = problems = 0;
     }
     for (const block of (message && Array.isArray(message.content) ? message.content : [])) {
       if (block && block.type === 'tool_use' && block.tool_call_id) {
-        const result = pairs.resultByUse.get(block);
-        if (result) {
-          results++;
-          if (toolOutcomeState(result).status !== 'done') problems++;
-        } else {
-          openTool = { name: block.tool_name || '', input: block.input || {}, time: entry.time || lastTime };
-        }
+        if (!pairs.resultByUse.has(block)) openTool = block;
       }
     }
   }
-  return { tool: openTool, lastTime, turnStart, results, problems };
+  return { tool: openTool, turnStart };
 }
 
 function formatElapsed(ms) {
@@ -5734,24 +5693,43 @@ function formatElapsed(ms) {
   return t('{hours}h {minutes}m', { hours, minutes: minutes % 60 });
 }
 
-function currentActivityCopy(activity) {
-  if (!activity) return '';
-  const tool = activity.tool;
-  if (!tool) return t('Composing the reply — no tool is currently executing.');
-  const path = typeof tool.input.path === 'string' ? foldWorkspacePaths(tool.input.path) : '';
-  if (tool.name === 'check_page') return t('Checking {path} in an offline browser', { path });
-  if (tool.name === 'create_table_report') return t('Building offline report {path}', { path });
-  if (tool.name === 'write_file' || tool.name === 'edit_file') {
-    return path ? t('Writing file {path}', { path }) : t('Writing a file');
-  }
-  if (shellToolNames.has(tool.name)) {
-    const command = typeof tool.input.command === 'string' ? tool.input.command.trim().split(/\s+/)[0] : '';
-    return command ? t('Running command {command}', { command }) : t('Running a command');
-  }
-  if (/task|delegate|subagent/i.test(tool.name)) return t('Waiting for a delegated subtask to finish');
-  if (/read|grep|glob|ls|list/i.test(tool.name)) return t('Reading workspace files');
-  if (/fetch|web|http|search/i.test(tool.name)) return t('Fetching external content');
-  return t('Using tool {tool}', { tool: tool.name });
+function currentActivityCopy(tool) {
+  const name = tool.tool_name || '';
+  const { action, target } = stepDescription(name, tool.input);
+  const kind = toolCategoryKey(name);
+  if (kind === 'web') return t('Fetching external content');
+  if (kind === 'shell') return target ? t('Running command {command}', { command: target }) : t('Running a command');
+  if (kind === 'read') return t('Reading workspace files');
+  if (kind === 'agent') return t('Waiting for a delegated subtask to finish');
+  if (name === 'write_file' || name === 'edit_file') return t('Writing a file');
+  return action;
+}
+
+// Only one live region describes the run. A turn can finish streaming text
+// before the worker has finished saving its results and workspace.
+function updateRunHeadline(runsState) {
+  const activeItems = (runsState.items || []).filter(cancelableRun);
+  const active = activeItems.find(run => run.status === 'running') || activeItems[0];
+  if (!active) return null;
+  const running = active.status === 'running';
+  const detail = state.selectedDetail || {};
+  const record = state.transcripts.get(detail.task_id);
+  const current = !active.id || !detail.operator_messages?.some(m => m.run_id === active.id) ||
+    (record?.loaded && hasCurrentInput(detail, active, record, activeTranscriptBranch(record.items).branch));
+  const activity = current && state.currentActivity;
+  const last = current ? $('transcriptList').lastElementChild : null;
+  const wrapping = !activity?.tool && last?.classList.contains('assistant') && !last.querySelector('.transcript-step');
+  const notice = runsState.error ? t('Run status may be out of date') : liveBudgetNotice(detail, active);
+  const title = notice || (!running ? t('Waiting for a worker…') : wrapping ? t('Wrapping up…')
+    : activity?.tool ? currentActivityCopy(activity.tool) : t('Working…'));
+  if ($('chatRunStatusTitle').textContent !== title) $('chatRunStatusTitle').textContent = title;
+  const strip = $('chatRunStatus');
+  strip.title = active.id ? t('run {id}', { id: active.id }) : '';
+  strip.classList.toggle('run-notice', !!notice);
+  const elapsed = running && activity?.turnStart ? formatElapsed(Date.now() - Date.parse(activity.turnStart)) : '';
+  const copy = [elapsed, activeItems.length > 1 ? t('{count} active runs', { count: activeItems.length }) : ''].filter(Boolean).join(' · ');
+  if ($('chatRunStatusCopy').textContent !== copy) $('chatRunStatusCopy').textContent = copy;
+  return active;
 }
 
 function budgetResource(reason) {
@@ -5857,49 +5835,14 @@ function renderChatRunStatus(runsState) {
       !runsState.items?.some((run) => run.id === dialog.runID && cancelableRun(run))))) dialog.close();
   renderRecovery(detail, thread, runsState);
   renderChatDeliveryNudge(detail);
-  const activeItems = (runsState.items || []).filter(cancelableRun);
-  // The runs API does not promise workflow chronology. When several durable
-  // rows are cancellable, prefer the one actually executing over queued retry
-  // context so the near-composer shortcut labels the work the operator is most
-  // likely watching; the complete set remains visible in the Runs tab.
-  const active = activeItems.find((run) => run.status === 'running') || activeItems[0];
-  updateThinkingIndicator();
-  if (!detail.task_id || !active || thread.pending?.length) {
-    strip.classList.add('hidden');
-    return;
-  }
-  strip.classList.remove('hidden');
-  const status = String(active.status || 'unknown');
-  const normalized = status.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-  const badge = $('chatRunStatusBadge');
-  badge.className = 'status-pill ' + normalized;
-  badge.textContent = t(status);
-  const activeCount = activeItems.length;
-  const notice = runsState.error ? '' : liveBudgetNotice(detail, active);
-  $('chatRunStatusTitle').textContent = notice || (active.status === 'running' ? t('coder is working') : t('coder run queued'));
-  // Run ids are routing/debug identifiers, not conversation content. Keep the
-  // near-composer copy action-oriented and expose the exact id through the
-  // strip tooltip plus the full Runs tab.
-  strip.title = active.id ? t('run {id}', { id: active.id }) : '';
-  const activity = state.currentActivity;
-  const activityCopy = active.status === 'running' && activity?.tool ? currentActivityCopy(activity) : '';
-  const count = activity?.results ? t(' Steps with results: {count}.', { count: activity.results })
-    + (activity.problems ? t(' Review {count} exceptions.', { count: activity.problems }) : '') : '';
-  const lastMove = activity && activity.lastTime ? t(' Last update {time}.', { time: new Date(activity.lastTime).toLocaleTimeString() }) : '';
-  const elapsedMs = activity && activity.turnStart ? Date.now() - new Date(activity.turnStart).getTime() : NaN;
-  const elapsedCopy = active.status === 'running' && Number.isFinite(elapsedMs) && elapsedMs >= 0
-    ? t(' Elapsed {elapsed}.', { elapsed: formatElapsed(elapsedMs) })
-    : '';
-  $('chatRunStatusCopy').textContent = (active.status === 'running'
-    ? (activityCopy || t('You can keep typing. Stop takes effect at the next safe point.'))
-    : t('Waiting for execution capacity; Stop cancels this queued run.'))
-    + (active.status === 'running' ? count + lastMove : '')
-    + elapsedCopy
-    + (activeCount > 1 ? t(' {count} active runs total.', { count: activeCount }) : '');
+  const active = detail.task_id && !thread.pending?.length && updateRunHeadline(runsState);
+  strip.classList.toggle('hidden', !active);
+  if (!active) return;
   const button = $('chatCancelRunButton');
   const canceling = state.cancelingRuns.has(runCancelKey(detail.thread_id || '', active.id || ''));
   button.disabled = !detail.thread_id || canceling;
-  button.textContent = canceling ? t('Stopping…') : t('Stop');
+  const label = canceling ? t('Stopping…') : t('Stop');
+  if ($('chatStopLabel').textContent !== label) $('chatStopLabel').textContent = label;
   // This is intentionally the same x/serve cancellation path as the detailed
   // Runs tab. The chat surface is a shortcut to that authority, not a second
   // client-side queue mutation mechanism with weaker recovery semantics.
@@ -7911,7 +7854,6 @@ async function executeRestoreCheckpoint(detail, target) {
 
 function updateRevisionControls() {
   const detail = state.selectedDetail || {};
-  const thread = detail.task_id ? (state.statuses.get(detail.task_id) || {}) : {};
   const submit = $('revisionSubmit');
   const form = $('revisionForm');
   const hint = $('revisionHint');
@@ -7953,10 +7895,15 @@ function updateRevisionControls() {
   const editingRow = editing ? editingOperatorMessageRow() : null;
   const editingBaseCurrent = !!(editing && editingRow && String(editingRow.operator_prompt || '') === editing.baseOperatorPrompt);
   const editingStillSafe = !!(editing && editingRow && recallableOperatorMessage(editingRow) && editingBaseCurrent);
-  const hasText = !!$('revisionPrompt').value.trim();
-  submit.textContent = editing ? t('Update') : receipt?.sending ? t('Sending…') : t('Send');
+  const prompt = $('revisionPrompt');
+  const hasText = !!prompt.value.trim();
+  const action = editing ? t('Update') : receipt?.sending ? t('Sending…') : t('Send');
+  submit.title = submit.textContent = action;
+  submit.setAttribute('aria-label', action);
   submit.append(workIcon(editing ? 'passed' : receipt?.sending ? 'pending' : 'send'));
   form.classList.toggle('editing-queued-message', !!editing);
+  $('cancelRevisionEdit').hidden = !editing;
+  $('cancelRevisionEdit').disabled = !!state.queueingRevision;
   const unresolved = revisionReceipts.sync(detail, editing);
   const briefChanged = taskBrief.sync(detail, receipt);
   submit.disabled = briefChanged || !detail.task_id || !detail.thread_id || state.queueingRevision || unresolved || !hasText || (!!editing && !editingStillSafe);
@@ -7970,11 +7917,11 @@ function updateRevisionControls() {
         : t('This queued input is no longer editable; Esc restores your previous draft.'));
   } else if (briefChanged) hint.textContent = t('Review the updated task brief before sending.');
   else if (receipt?.sending) hint.textContent = t('Waiting for a receipt from the service…');
-  else if (unresolved) hint.textContent = '';
-  else if (!hasText) hint.textContent = t('Type a message to enable Send') + (latestRecallableOperatorMessage() ? t(' · ↑ edits the latest queued input') : '');
-  else if (thread.status === 'ready') hint.textContent = t('Enter sends · Shift+Enter inserts a newline');
-  else if (delivery.value === 'steer') hint.textContent = t('Coder is {status}; Enter tries to reach the agent during the current step. If the step already passed the point where it can accept input, the message automatically becomes the next turn.', { status: t(thread.status || 'unknown') });
-  else hint.textContent = t('Coder is {status}; Enter queues your message for the next turn. The current step may continue meanwhile.', { status: t(thread.status || 'unknown') });
+  else hint.textContent = '';
+  // Keep the footer stable while typing. The selected mode is always visible,
+  // with detailed delivery semantics on the select and shortcuts on the field.
+  prompt.title = hint.textContent || t('Enter sends · Shift+Enter inserts a newline') +
+    (!hasText && latestRecallableOperatorMessage() ? t(' · ↑ edits the latest queued input') : '');
 }
 
 async function changeApprovalMode() {
@@ -8134,6 +8081,7 @@ function resetOperationalReadModels() {
   $('modelDefaultInput').value = '';
   updateModelFormVisibility();
   state.approvalGrants.clear();
+  state.toolDisclosure.clear();
   state.autoSubmittedApprovals.clear();
   try { sessionStorage.removeItem('coder-console-approval-grants'); } catch (_) {}
   state.statuses.clear();
@@ -8798,8 +8746,10 @@ function updateMobileComposerInset() {
   const feedback = $('message');
   const feedbackHeight = feedback && feedback.textContent ? Math.ceil(feedback.getBoundingClientRect().height + 8) : 0;
   const pendingHeight = $('reviewPending').getBoundingClientRect().height;
-  const inset = Math.max(132, Math.ceil(height + feedbackHeight + (pendingHeight ? pendingHeight + 10 : 0) + 18));
-  document.documentElement.style.setProperty('--decision-inset', (pendingHeight ? pendingHeight + 10 : 0) + 'px');
+  const runHeight = $('chatRunStatus').getBoundingClientRect().height;
+  const dockHeight = (pendingHeight ? pendingHeight + 10 : 0) + (runHeight ? runHeight + 6 : 0);
+  const inset = Math.max(132, Math.ceil(height + feedbackHeight + dockHeight + 18));
+  document.documentElement.style.setProperty('--mobile-dock-inset', dockHeight + 'px');
   document.documentElement.style.setProperty('--mobile-composer-height', Math.ceil(height) + 'px');
   document.documentElement.style.setProperty('--mobile-composer-inset', inset + 'px');
 }
@@ -9135,11 +9085,6 @@ function installRailTooltips() {
   document.querySelector('.sidebar')?.addEventListener('scroll', () => hide(owner), { passive: true });
 }
 
-// The thinking row is the conversation's heartbeat. Between model steps the
-// transcript can be visually static for many seconds; without a live cue a
-// beginner cannot tell a working agent from a stuck one. It is derived only
-// from the selected task's active run and the rendered pending steps, and is
-// rebuilt on every transcript or run refresh, so it never outlives the run.
 // Jump-to-latest is the escape hatch back to live output after reading
 // history. Visibility derives from the real scroll geometry rather than
 // render bookkeeping, so it stays correct across full transcript rebuilds.
@@ -9149,47 +9094,6 @@ function updateScrollToBottomButton() {
   if (!button || !scroller) return;
   const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
   button.classList.toggle('hidden', distance < 160);
-}
-
-function updateThinkingIndicator() {
-  const box = $('transcriptList');
-  if (!box) return;
-  const existing = box.querySelector(':scope > .transcript-thinking');
-  const detail = state.selectedDetail || {};
-  const runsState = (detail.task_id && state.runs.get(detail.task_id)) || { items: [] };
-  const items = (runsState.items || []).filter(cancelableRun);
-  const running = items.some((run) => run.status === 'running');
-  if (!detail.task_id || !items.length || state.selected !== detail.task_id || state.statuses.get(detail.task_id)?.pending?.length) {
-    if (existing) existing.remove();
-    return;
-  }
-  const pending = [...box.querySelectorAll('.transcript-step.pending')].pop();
-  const toolName = pending ? (pending.querySelector('.transcript-tool-name')?.textContent || '') : '';
-  // A trailing assistant message with no tool activity is the finished final
-  // answer: the model turn is over and the run is finalizing the workspace
-  // (patch, evidence, checkpoint), not thinking. Mid-turn speech rides inside
-  // the same message as its tool calls, so a pure-text tail is a reliable
-  // finalization signal rather than a guess. Calling it "thinking" while the
-  // answer already sits on screen taught operators to distrust the indicator.
-  const lastVisible = [...box.querySelectorAll(':scope > .transcript-message, :scope > .transcript-activity-group')].pop();
-  const finalAnswerVisible = !!(lastVisible && lastVisible.classList.contains('assistant') && !lastVisible.querySelector('.transcript-step, .transcript-tool, .transcript-activity-group'));
-  const text = !running
-    ? t('Waiting for a worker to start…')
-    : (toolName
-      ? t('Running {tool}…', { tool: toolName })
-      : (finalAnswerVisible ? t('coder is wrapping up…') : t('coder is thinking…')));
-  const row = existing || el('div', 'transcript-thinking');
-  if (!existing) {
-    row.setAttribute('role', 'status');
-    row.appendChild(el('span', 'thinking-dots', ''));
-    row.firstChild.setAttribute('aria-hidden', 'true');
-    for (let index = 0; index < 3; index++) row.firstChild.appendChild(el('span'));
-    row.appendChild(el('span', 'thinking-text', text));
-  } else if (row.lastChild.textContent !== text) {
-    row.lastChild.textContent = text;
-  }
-  // Keep the heartbeat last even after queued-input rows or a re-render.
-  if (box.lastElementChild !== row) box.appendChild(row);
 }
 
 function install() {
@@ -9326,20 +9230,24 @@ function install() {
   });
   window.addEventListener('resize', updateMobileComposerInset);
   if (typeof ResizeObserver === 'function') {
-    new ResizeObserver(updateMobileComposerInset).observe(document.querySelector('.chat-composer'));
+    const observer = new ResizeObserver(updateMobileComposerInset);
+    observer.observe(document.querySelector('.chat-composer'));
+    observer.observe($('chatRunStatus'));
   }
   autosizeComposer();
+  $('cancelRevisionEdit').addEventListener('click', cancelQueuedMessageEdit);
   $('revisionPrompt').addEventListener('keydown', (event) => {
     // Escape first belongs to an active IME composition: cancelling the
     // composition must not also cancel queued-message edit mode and discard
     // the operator's unsubmitted edit. A non-composing Escape remains the
     // explicit way to leave edit mode and restore the prior draft.
-    if (event.key === 'Escape' && !event.isComposing && state.editingOperatorMessage) {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Escape' && state.editingOperatorMessage) {
       event.preventDefault();
-      cancelQueuedMessageEdit();
+      if (!state.queueingRevision) cancelQueuedMessageEdit();
       return;
     }
-    if (event.key === 'ArrowUp' && !event.isComposing && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !$('revisionPrompt').value) {
+    if (event.key === 'ArrowUp' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !$('revisionPrompt').value) {
       const message = latestRecallableOperatorMessage();
       if (message) {
         event.preventDefault();
@@ -9347,9 +9255,9 @@ function install() {
         return;
       }
     }
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
-      if ($('revisionPrompt').value.trim()) $('revisionForm').requestSubmit();
+      if (!event.repeat && !$('revisionSubmit').disabled) $('revisionForm').requestSubmit();
     }
   });
   // Devin's session interaction starts composing as soon as the operator

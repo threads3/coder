@@ -389,13 +389,13 @@
                     </div>
                     <div id="decisionError" role="alert"></div>
                   </dialog>
-                  <div id="chatRunStatus" class="chat-run-status hidden" aria-live="polite">
-                    <span id="chatRunStatusBadge" class="status-pill running">running</span>
+                  <div id="chatRunStatus" class="chat-run-status hidden" role="status">
+                    <span class="thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span>
                     <div class="chat-run-copy">
-                      <strong id="chatRunStatusTitle">Run in progress</strong>
-                      <span id="chatRunStatusCopy" class="muted small">coder is working; cancellation stops at durable execution boundaries.</span>
+                      <strong id="chatRunStatusTitle"></strong>
+                      <span id="chatRunStatusCopy" class="muted" aria-live="off"></span>
                     </div>
-                    <button id="chatCancelRunButton" type="button" class="danger">Stop</button>
+                    <button id="chatCancelRunButton" type="button" class="ghost" title="Stop at the next safe point"><svg class="work-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3"/></svg><span id="chatStopLabel">Stop</span></button>
                   </div>
                   <div id="recoveryPanel" class="chat-delivery-nudge recovery-panel hidden" role="status">
                     <div class="chat-delivery-copy">
@@ -428,13 +428,17 @@
                       <button id="briefSummary" type="button" class="ghost" aria-haspopup="dialog"></button>
                       <button id="briefSkip" type="button" class="ghost"></button>
                     </div>
-                    <label class="composer-label">Message coder
-                      <textarea id="revisionPrompt" rows="1" placeholder="Message coder…"></textarea>
+                    <div class="composer-feedback">
+                      <div id="revisionHint" class="muted"></div>
+                      <button id="cancelRevisionEdit" type="button" class="ghost" hidden>Cancel edit</button>
+                    </div>
+                    <label class="composer-label">
+                      <span class="sr-only">Message coder</span>
+                      <textarea id="revisionPrompt" rows="1" aria-describedby="revisionHint" placeholder="Message coder…"></textarea>
                     </label>
                     <div class="composer-footer">
                       <label class="permission-control delivery-control" for="deliveryModeSelect">
-                        <span class="permission-label">Send mode</span>
-                        <svg class="work-icon control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h12M4 12h7M4 18h7M17 11v9m-4-4 4 4 4-4"/></svg>
+                        <svg class="work-icon control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h13M3 12h7m-7 6h7m7-8v10m-4-4 4 4 4-4"/></svg>
                         <span id="deliveryModeValue" class="permission-value" aria-hidden="true"></span>
                         <select id="deliveryModeSelect" aria-label="Message delivery mode">
                           <option value="input">queue</option>
@@ -442,8 +446,7 @@
                         </select>
                       </label>
                       <label class="permission-control" for="approvalModeSelect">
-                        <span class="permission-label">Permission</span>
-                        <svg class="work-icon control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6q0 5 8 9 8-4 8-9V6zM9 12l2 2 4-4"/></svg>
+                        <svg class="work-icon control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6q0 5 8 9 8-4 8-9V6z"/><path class="guarded-mark" d="m8.5 12 2.3 2.3 4.7-5"/><path class="unguarded-mark" d="M12 8v4m0 3.5v.1"/></svg>
                         <span id="approvalModeValue" class="permission-value" aria-hidden="true"></span>
                         <select id="approvalModeSelect" aria-label="Permission mode for future input">
                           <option value="plan">plan</option>
@@ -453,10 +456,9 @@
                         </select>
                       </label>
                       <button type="button" id="briefOpen" class="ghost" aria-haspopup="dialog" hidden>
-                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h10l4 4v14H5zM14 3v5h5M9 12h6M9 16h4"/></svg>
+                        <svg class="work-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM14 3v5h5M9 12h6M9 16h4"/></svg>
                         <span></span>
                       </button>
-                      <div id="revisionHint" class="muted small"></div>
                       <button id="revisionSubmit" type="submit">Send</button>
                     </div>
                   </form>
