@@ -2185,23 +2185,23 @@ async function copyText(text) {
   }
 }
 
-function copyButton(getText, label, visibleLabel) {
+function copyButton(getText, label, visibleLabel, withIcon = false) {
   const restingLabel = visibleLabel || t('Copy');
   const button = el('button', 'copy-button', restingLabel);
   button.type = 'button';
   button.setAttribute('aria-label', label || restingLabel);
-  const isReply = visibleLabel === t('Copy reply');
-  if (isReply) button.prepend(workIcon('copy'));
+  const showIcon = withIcon || visibleLabel === t('Copy reply');
+  if (showIcon) button.prepend(workIcon('copy'));
   button.addEventListener('click', async (event) => {
     event.preventDefault();
     event.stopPropagation();
     const ok = await copyText(getText());
     button.textContent = ok ? t('Copied') : t('Copy failed');
-    if (isReply) button.prepend(workIcon(ok ? 'passed' : 'failed'));
+    if (showIcon) button.prepend(workIcon(ok ? 'passed' : 'failed'));
     button.classList.toggle('copied', ok);
     setTimeout(() => {
       button.textContent = restingLabel;
-      if (isReply) button.prepend(workIcon('copy'));
+      if (showIcon) button.prepend(workIcon('copy'));
       button.classList.remove('copied');
     }, 1400);
   });
@@ -2249,7 +2249,7 @@ function patchDiffLines(patch) {
   return { lines, added, removed, files: files.size };
 }
 
-function toolStepMeta(name, input, resultText, isError) {
+function toolStepMeta(name, input) {
   const parts = [];
   if (name === 'edit_file' && input) {
     const removed = countLines(input.old_string);
@@ -2262,8 +2262,6 @@ function toolStepMeta(name, input, resultText, isError) {
     if (patch.files) parts.push(['', t(patch.files === 1 ? '{count} file' : '{count} files', { count: patch.files })]);
     parts.push(['meta-add', '+' + patch.added], ['meta-del', '−' + patch.removed]);
   }
-  const exit = typeof resultText === 'string' ? resultText.match(/\[exit code: (-?\d+)\]\s*$/) : null;
-  if (exit) parts.push([isError ? 'meta-del' : (exit[1] === '0' ? 'meta-ok' : 'meta-warn'), t('exit {code}', { code: exit[1] })]);
   return parts;
 }
 
@@ -2324,13 +2322,67 @@ function appendPageActions(body, input) {
   return true;
 }
 
+// Formatting is display-only. Never interpolate tool text into HTML or use
+// marked-up previews as the source for clipboard, approval or execution.
+function stepHeading(icon, label) {
+  const head = el('div', 'transcript-step-section-head');
+  head.append(workIcon(icon), el('span', 'transcript-step-section-label', label));
+  return head;
+}
+
+function stepCopy(getText, label) {
+  return copyButton(getText, label, t('Copy'), true);
+}
+
+function appendBreakableText(parent, text, boundary) {
+  // Soft break opportunities keep fields and path segments intact. Unlike
+  // inserted spaces or newlines, wbr adds nothing to selection or textContent.
+  const parts = text.split(boundary);
+  if (parts.length > 96) {
+    parent.append(text);
+    return;
+  }
+  parts.forEach((part, i) => {
+    if (i) parent.append(el('wbr'));
+    parent.append(part);
+  });
+}
+
+function commandPreview(command) {
+  const pre = el('pre', 'transcript-command');
+  const text = transcriptText(command, 3000);
+  // Small, bounded visual accents for common shell tokens. Unmatched input
+  // stays plain, including arbitrary markup and incomplete shell fragments.
+  const tokens = /"[^"\n]*"|'[^'\n]*'|https?:\/\/[^\s"']+|(?:^|(?<=[\s;|&]))(?:--?[\w-]+|\d+(?:\.\d+)?\b)|(?:^|(?<=[;|&\n]))[ \t]*[\w./+-]+(?=$|[\s;|&])/g;
+  let end = 0;
+  for (const match of text.matchAll(tokens)) {
+    const word = match[0];
+    if (match.index > end) pre.append(text.slice(end, match.index));
+    const kind = /^["']|^https?:/.test(word) ? 'string' : word.startsWith('-') ? 'flag'
+      : /^\d/.test(word) ? 'number' : 'program';
+    const token = el('span', 'command-' + kind);
+    if (/^["']?https?:\/\//.test(word)) appendBreakableText(token, word, /(?<=[?&,])/);
+    else token.textContent = word;
+    pre.append(token);
+    end = match.index + word.length;
+    if (pre.childNodes.length >= 160) break;
+  }
+  pre.append(text.slice(end));
+  return pre;
+}
+
+function isCommandInput(name, input) {
+  return typeof input?.command === 'string' && (shellToolNames.has(name) ||
+    Object.keys(input).every(key => ['command', 'timeout_seconds', 'run_in_background', 'description'].includes(key)));
+}
+
 function appendToolStepInput(body, name, input) {
   if (!input || typeof input !== 'object') {
     if (input !== undefined && input !== null) body.appendChild(el('pre', 'transcript-json', transcriptText(JSON.stringify(input, null, 2), 3000)));
     return;
   }
   if (name === 'check_page' && appendPageActions(body, input)) return;
-  if (typeof input.command === 'string' && (shellToolNames.has(name) || Object.keys(input).every((key) => ['command', 'timeout_seconds', 'run_in_background', 'description'].includes(key)))) {
+  if (isCommandInput(name, input)) {
     const block = el('div', 'transcript-step-section');
     const head = el('div', 'transcript-step-section-head');
     head.appendChild(el('span', 'transcript-step-section-label', input.run_in_background ? t('command · background') : t('command')));
@@ -2385,12 +2437,18 @@ function appendToolInputFields(body, input) {
     rendered.add(targetKey);
     const block = el('div', 'transcript-step-section');
     const head = el('div', 'transcript-step-section-head');
-    head.appendChild(el('span', 'transcript-step-section-label', targetKey));
+    const inStep = body.classList.contains('transcript-step-input');
+    head.appendChild(el('span', 'transcript-step-section-label', inStep && targetKey === 'url' ? 'URL' : targetKey));
     const raw = String(input[targetKey]);
-    head.appendChild(copyButton(() => raw, t('Copy')));
+    head.appendChild(inStep ? stepCopy(() => raw, t('Copy input')) : copyButton(() => raw, t('Copy')));
     block.appendChild(head);
     const isLong = raw.indexOf('\n') !== -1 || raw.length > 280;
-    block.appendChild(el('pre', isLong ? 'transcript-code' : 'transcript-target', transcriptText(raw, 3000)));
+    const target = el('pre', isLong ? 'transcript-code' : 'transcript-target');
+    const value = transcriptText(raw, 3000);
+    if (inStep && targetKey === 'url') {
+      appendBreakableText(target, value, /(?<=[?&,])/);
+    } else target.textContent = value;
+    block.appendChild(target);
     body.appendChild(block);
   }
   const scalars = [];
@@ -2452,17 +2510,39 @@ function foldWorkspacePaths(text) {
     .replace(new RegExp(esc + '(?![\\w/.-])', 'g'), '.');
 }
 
-function appendToolStepOutput(body, block, label) {
+// Emphasize a diagnostic's source, never infer an outcome from its wording.
+function diagnosticPreview(text) {
+  const pre = el('pre', 'transcript-output');
+  let end = 0;
+  const appendText = fragment => appendBreakableText(pre, fragment, /(?<=\/)/);
+  for (const match of text.matchAll(/^[\w.-]{1,32}:(?=\s)/gm)) {
+    if (match.index > end) appendText(text.slice(end, match.index));
+    pre.append(el('span', 'diagnostic-source', match[0]));
+    end = match.index + match[0].length;
+    if (pre.childNodes.length >= 96) break;
+  }
+  appendText(text.slice(end));
+  return pre;
+}
+
+function appendToolStepOutput(body, block, label, exit) {
   let text = transcriptBlockText(block) || JSON.stringify(block.content || [], null, 2);
   text = text.replace(/\n*\[exit code: -?\d+\]\s*$/, '');
   text = foldWorkspacePaths(text);
   const section = el('div', 'transcript-step-output transcript-step-section' + (block.is_error ? ' error' : ''));
-  const head = el('div', 'transcript-step-section-head');
-  head.appendChild(el('span', 'transcript-step-section-label', label));
-  if (text.trim()) head.appendChild(copyButton(() => text, t('Copy output')));
+  const head = stepHeading('output', label);
+  if (exit) {
+    const tone = block.is_error ? 'meta-del' : exit[1] === '0' ? 'meta-ok' : 'meta-warn';
+    const meta = el('span', 'transcript-step-meta step-exit');
+    meta.append(el('span', tone, t('exit {code}', { code: exit[1] })));
+    head.append(meta);
+  }
+  if (text.trim()) head.append(stepCopy(() => text, t('Copy output')));
   section.appendChild(head);
   if (text.trim()) {
-    section.appendChild(el('pre', 'transcript-output', transcriptText(text, 4000)));
+    const preview = transcriptText(text, 4000);
+    section.append(block.is_error || (exit && exit[1] !== '0')
+      ? diagnosticPreview(preview) : el('pre', 'transcript-output', preview));
   } else {
     section.appendChild(el('div', 'transcript-step-empty', t('(no output)')));
   }
@@ -2671,7 +2751,9 @@ function appendToolUseBlock(card, block) {
   const input = executedToolInput(block, result);
   appendStepSummary(details, block, outcome, input);
   const body = el('div', 'transcript-step-body');
-  const header = el('div', 'transcript-step-technical');
+  const command = isCommandInput(name, input);
+  const title = command ? (input.run_in_background ? t('command · background') : t('command')) : t('Input');
+  const header = stepHeading(command ? 'terminal' : 'input', title);
   const toolTitle = el('span', 'transcript-tool-name', name || t('(unnamed)'));
   header.append(toolTitle);
   // Commands and URLs already have their own copyable section.
@@ -2679,7 +2761,7 @@ function appendToolUseBlock(card, block) {
     const preview = toolInputPreview(input);
     if (preview) header.append(el('span', 'transcript-tool-preview', preview));
   }
-  const meta = toolStepMeta(name, input, resultText, isError);
+  const meta = toolStepMeta(name, input);
   const observations = name === 'check_page' && pageObservations(input, result);
   if (observations) {
     meta.push([observations.tooWide || observations.overflow ? 'meta-warn' : '', t('{width} px · downloads {count}',
@@ -2698,23 +2780,31 @@ function appendToolUseBlock(card, block) {
   const note = stepNote(outcome, name);
   if (note) body.append(el('div', 'transcript-step-note', note));
   if (observations) appendPageObservations(body, observations);
-  let raw = body;
+  const raw = el('div', 'transcript-step-record');
   if (note || observations) {
     const disclosure = el('details', 'transcript-step-raw transcript-collapsible');
-    raw = el('div', 'transcript-step-record');
     disclosure.append(el('summary', '', observations ? t('Actions and observed data') : t('Technical details')), raw);
     installTranscriptDisclosureMemory(disclosure, toolDisclosureKey('raw', block));
     body.append(disclosure);
+  } else {
+    body.append(raw);
   }
-  raw.append(header);
-  appendToolStepInput(raw, name, input);
+  const fields = el('div', 'transcript-step-input transcript-step-section');
+  fields.append(header);
+  raw.append(fields);
+  if (command) {
+    header.append(stepCopy(() => input.command, t('Copy command')));
+    fields.append(commandPreview(input.command));
+  } else {
+    appendToolStepInput(fields, name, input);
+  }
   if (input !== block.input) {
     const requested = el('details', 'muted small');
     requested.appendChild(el('summary', '', t('Original request (replaced)')));
     const originalTarget = block.input?.path || block.input?.file_path;
     if (originalTarget) requested.appendChild(el('code', '', originalTarget));
     appendToolStepInput(requested, name, block.input);
-    raw.appendChild(requested);
+    fields.appendChild(requested);
   }
   if (staleWrite) body.appendChild(el('div', 'write-warning', t('The file changed after approval. This write was skipped. Review the latest file before trying again.')));
   if (result) {
@@ -2722,7 +2812,7 @@ function appendToolUseBlock(card, block) {
       : status === 'rejected' ? t('rejection record (the tool did not run)')
       : status === 'denied' ? t('policy denial record (the tool did not run)')
       : isError ? t('error') : t('output');
-    appendToolStepOutput(raw, result, outputLabel);
+    appendToolStepOutput(raw, result, outputLabel, outcome.exitMatch);
   }
   details.appendChild(body);
   installTranscriptDisclosureMemory(details, toolDisclosureKey('use', block));

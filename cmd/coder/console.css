@@ -2530,18 +2530,82 @@ code.transcript-step-target {
 }
 .transcript-step-raw > summary::after { width: 5px; height: 5px; }
 .transcript-step-record {
-  margin: 3px 0 7px;
-  padding: 12px 14px;
-  background: var(--bg-soft);
-  border-radius: 12px;
+  --io-inset: 15px;
+  --io-string: #83d5c1;
+  --io-flag: #ceb1ff;
+  margin: 3px 0 6px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  gap: 0;
+  overflow: hidden;
 }
-.transcript-step-technical {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+:root[data-theme="light"] .transcript-step-record {
+  --io-string: #116f68;
+  --io-flag: #7144ae;
+}
+.transcript-step-record > .transcript-step-section {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  padding: 9px var(--io-inset) 14px;
+}
+.transcript-step-input { background: var(--bg-soft); }
+.transcript-step-record > .transcript-step-output { border-top: 1px solid var(--border); }
+.transcript-step-record .transcript-step-section-head {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 4px 7px;
   min-width: 0;
-  font: 12px/1.6 var(--mono);
+  min-height: 28px;
 }
+.transcript-step-record .transcript-step-section-head > .work-icon {
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+  stroke-width: 2;
+}
+.transcript-step-input > .transcript-step-section-head > .work-icon { color: var(--accent); }
+.transcript-step-record .transcript-step-section-label {
+  color: var(--text-strong);
+  font: 560 12px/1.5 var(--font);
+  letter-spacing: normal;
+  text-transform: none;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.transcript-step-record .transcript-tool-name {
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 9%, transparent);
+  font: 11px/18px var(--mono);
+  padding-inline: 6px;
+  border-radius: 5px;
+}
+.transcript-step-record button.copy-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  margin-left: auto;
+  margin-right: -6px;
+  border: 0;
+  border-radius: 7px;
+  height: 28px;
+  padding: 0 6px;
+  font: 500 12px var(--font);
+}
+.transcript-step-record button.copy-button .work-icon { width: 14px; height: 14px; }
+.transcript-step-record .step-exit { margin: 0; font: 500 11px/18px var(--font); font-variant-numeric: tabular-nums; }
+.step-exit > span {
+  padding-inline: 7px;
+  border-radius: 6px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+.step-exit .meta-ok { color: var(--success); }
+.transcript-step-record .transcript-command::before { content: none; }
+.transcript-command .command-program { color: var(--accent); font-weight: 600; }
+.transcript-command .command-flag { color: var(--io-flag); }
+.transcript-command .command-number { color: var(--warning); }
+.transcript-command .command-string { color: var(--io-string); }
 .transcript-tool-name { color: var(--text-strong); font-weight: 600; overflow-wrap: anywhere; }
 .transcript-tool-preview {
   min-width: 0;
@@ -2563,11 +2627,22 @@ code.transcript-step-target {
   border: 0;
   background: var(--bg-soft);
 }
-.transcript-step-body .transcript-step-record pre { padding: 0; border-radius: 0; }
+.transcript-step-body .transcript-step-record pre {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  line-height: 1.7;
+  min-width: 0;
+  tab-size: 2;
+}
+.transcript-step-record .diagnostic-source { color: var(--text-strong); font-weight: 650; }
+.transcript-step-input .transcript-step-section .transcript-step-section-label {
+  font: 11px var(--mono);
+  color: var(--muted);
+}
 .transcript-step-record .transcript-input-fields { background: transparent; padding: 0; }
 .transcript-step-record .transcript-input-key { min-width: 0; overflow-wrap: anywhere; max-width: 50%; }
 .transcript-step-record :is(.transcript-input-key,.transcript-input-value) { font-size: 12px; }
-.transcript-step-record .transcript-step-section-label { font: 500 12px var(--font); letter-spacing: 0; text-transform: none; }
 @media (max-width: 760px), (pointer: coarse) {
   .transcript-collapsible > summary { min-height: 44px; padding-block: 6px; gap: 7px; }
   .transcript-activity-group > summary { gap: 7px; }
@@ -2575,8 +2650,10 @@ code.transcript-step-target {
   .transcript-activity-totals > span + span::before { margin-right: 6px; }
   .transcript-activity-state { gap: 7px; }
   .transcript-step { --indent: 27px; --row: 44px; }
-  .transcript-step-technical { flex-wrap: wrap; }
-  .transcript-step-record { padding: 10px; }
+  .transcript-step-record { --io-inset: 11px; }
+  .transcript-step-record .transcript-command { max-height: 360px; }
+  .transcript-step-record > .transcript-step-section { padding-block: 5px 12px; gap: 4px; }
+  .transcript-step-record button.copy-button { min-width: 44px; height: 40px; }
 }
 .transcript-step-section { display: grid; gap: 4px; min-width: 0; }
 .transcript-step-section-head {

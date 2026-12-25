@@ -4,6 +4,9 @@
 // feed user strings to path data, markup, ids or selectors.
 function workIcon(name) {
   const paths = {
+    terminal: 'M4 5l7 7-7 7m9 0h7',
+    input: 'M4 6h16M4 12h10M4 18h6m6-3 3 3-3 3m-3-3h6',
+    output: 'M20 5v7a3 3 0 0 1-3 3H4m5-5-5 5 5 5',
     activity: 'M3 12h4l3-8 4 16 3-8h4',
     check: 'M5 12.5l4.5 4.4L19 7.3',
     minus: 'M5 12h14',

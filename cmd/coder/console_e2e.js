@@ -2872,6 +2872,48 @@ async function main() {
       return true;
     })()`), 'idle task detail before synthetic panel checks');
 
+    const commandEvidence = await cdp.evaluate(`(() => {
+      const host = el('div', 'transcript-message assistant');
+      host.style.cssText = 'position:fixed;left:0;top:0';
+      document.body.appendChild(host);
+      const command = 'curl -H "X-Note: <img src=x>" "https://example.org/forecast?fields=' + 'temperature_'.repeat(28) + '&units=metric"';
+      const output = 'first line & "quotes"\\n<img src=x>\\nlast line';
+      const use = { type: 'tool_use', tool_call_id: 'command-evidence', tool_name: 'bash', input: { command } };
+      const copies = [];
+      const oldCopy = copyText;
+      try {
+        copyText = async text => { copies.push(text); return true; };
+        transcriptToolPairs.resultByUse.set(use, { type: 'tool_result', tool_call_id: use.tool_call_id,
+          content: [{ type: 'text', text: output + '\\n[exit code: 1]' }] });
+        appendToolUseBlock(host, use);
+        host.querySelector('.transcript-step').open = true;
+        const raw = host.querySelector('.transcript-step-raw');
+        raw.open = true;
+        const input = raw.querySelector('.transcript-command');
+        const result = raw.querySelector('.transcript-output');
+        const widths = [780, 320].map(width => {
+          host.style.width = width + 'px';
+          const fits = [host, raw, input, result].every(node => node.clientWidth > 0 && node.scrollWidth <= node.clientWidth + 1);
+          const heads = [input, result].map(node => [...node.closest('.transcript-step-section').querySelectorAll('.transcript-step-section-head')]
+            .filter(head => head.getBoundingClientRect().height > 0).length);
+          return { fits, heads, stacked: input.getBoundingClientRect().bottom <= result.getBoundingClientRect().top };
+        });
+        raw.querySelector('button.copy-button[aria-label="Copy command"]').click();
+        raw.querySelector('button.copy-button[aria-label="Copy output"]').click();
+        return { widths, meta: raw.querySelector('.transcript-step-meta').textContent, markup: !!host.querySelector('img'),
+          exact: input.textContent === command && result.textContent === output,
+          copied: copies.length === 2 && copies[0] === command && copies[1] === output };
+      } finally {
+        copyText = oldCopy;
+        transcriptToolPairs.resultByUse.delete(use);
+        host.remove();
+      }
+    })()`);
+    assert.deepEqual(commandEvidence, {
+      widths: [780, 320].map(() => ({ fits: true, heads: [1, 1], stacked: true })),
+      meta: 'exit 1', markup: false, exact: true, copied: true,
+    }, 'command and output wrap separately, preserve literal text and copy only their own contents');
+
     const activityGrouping = await cdp.evaluate(`(async () => {
       const previousRecord = state.transcripts.get(state.selected);
       const use = (id, command) => ({ type: 'tool_use', tool_call_id: id, tool_name: 'bash', input: { command } });
