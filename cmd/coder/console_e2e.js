@@ -520,6 +520,119 @@ async function runAccessibilityScan(cdp, label) {
   log('accessibility scan passed for ' + label + ' (' + violations.length + ' lower-impact findings)');
 }
 
+// A synthetic KeyboardEvent misses Chromium's implicit form submission when
+// Enter is pressed in a text input. Drive the actual keyboard default action.
+async function composerKey(cdp, key) {
+  const event = { key, code: key, windowsVirtualKeyCode: key === 'Enter' ? 13 : 27 };
+  await cdp.send('Input.dispatchKeyEvent', { ...event, type: 'keyDown', text: key === 'Enter' ? '\r' : '' });
+  await cdp.send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' });
+}
+
+async function checkComposerControls(cdp) {
+  const click = (id) => cdp.evaluate(`(() => {
+    const button = $('${id}');
+    if (!button.getClientRects().length || button.disabled) throw new Error('Unavailable: ' + button.id);
+    button.focus();
+    button.click();
+  })()`);
+  const edit = async (selector, text) => {
+    await cdp.evaluate(`(() => {
+      const field = document.querySelector('${selector}');
+      field.focus();
+      field.select();
+    })()`);
+    await cdp.send('Input.insertText', { text });
+  };
+  const escape = async (button) => {
+    await composerKey(cdp, 'Escape');
+    await waitFor(() => cdp.evaluate(`document.activeElement === $('${button}') &&
+      !$('${button}Panel').matches(':popover-open')`), 'Escape returns to ' + button);
+  };
+  const draft = () => cdp.evaluate(`(() => {
+    const data = new FormData($('quickIntakeForm'));
+    return ['prompt', 'source', 'placement', 'approval_mode', 'model'].map(name => data.get(name));
+  })()`);
+  const initial = await draft();
+  assert.deepEqual(initial, ['Keep this draft', '', '', '', ''], 'service default is not a task override');
+  await cdp.evaluate(`(() => {
+    window.__composerSubmits = 0;
+    window.__guardComposer = (event) => {
+      window.__composerSubmits++;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    $('quickIntakeForm').addEventListener('submit', window.__guardComposer, true);
+  })()`);
+  try {
+    await click('projectToggle');
+    await edit('#quickSource', '/workspace/ui-e2e');
+    await composerKey(cdp, 'Enter');
+    assert.equal(await cdp.evaluate(`$('projectToggle').getAttribute('aria-expanded') === 'false' &&
+      $('quickContext').getClientRects().length && $('quickContext').innerText.includes('ui-e2e')`),
+      true, 'Enter collapses a project into a visible summary');
+    await click('projectToggle');
+    assert.equal(await cdp.evaluate(`document.activeElement === $('quickSource') && $('quickSource').value`),
+      '/workspace/ui-e2e', 'a selected project remains editable');
+    await composerKey(cdp, 'Enter');
+
+    await click('quickOptions');
+    await edit('#quickOptionsPanel [name=placement]', 'e2e-cloud');
+    await composerKey(cdp, 'Enter');
+    await cdp.evaluate(`(() => {
+      if (!$('quickOptionsPanel').matches(':popover-open')) $('quickOptions').click();
+      const approval = $('quickIntakeForm').elements.approval_mode;
+      approval.value = 'ask';
+      approval.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await click('quickModel');
+    assert.equal(await cdp.evaluate(`!$('quickOptionsPanel').matches(':popover-open') &&
+      $('quickModelPanel').matches(':popover-open')`), true, 'only one composer popover opens at a time');
+    await edit('#quickCustomModel', 'openai:task-only');
+    await composerKey(cdp, 'Enter');
+    const chosen = ['Keep this draft', '/workspace/ui-e2e', 'e2e-cloud', 'ask', 'openai:task-only'];
+    assert.deepEqual(await draft(), chosen, 'Enter applies only the task model');
+    assert.equal(await cdp.evaluate(`$('quickModelLabel').textContent.includes('task-only') &&
+      $('navModelName').textContent.includes('gpt-5-mini')`), true, 'sidebar default is independent of the task model');
+    await click('quickModel');
+    await edit('#quickCustomModel', 'openai:unapplied');
+    await escape('quickModel');
+    assert.deepEqual(await draft(), chosen, 'Escape discards an unconfirmed model edit');
+
+    await cdp.evaluate(`document.querySelector('aside [data-view-link=models]').click()`);
+    assert.equal(await cdp.evaluate(`document.body.dataset.view`), 'models');
+    await click('returnToTask');
+    assert.deepEqual(await draft(), chosen, 'model settings round trip preserves task settings and prompt');
+    assert.equal(await cdp.evaluate(`state.serviceInfo.default_model`), 'openai:gpt-5-mini');
+    await click('quickOptions');
+    await escape('quickOptions');
+    await click('quickOptions');
+    await click('quickResetOptions');
+    assert.deepEqual(await draft(), [chosen[0], chosen[1], '', '', chosen[4]], 'resetting options leaves model and project intact');
+    await click('quickModel');
+    await click('quickDefaultModel');
+    await click('projectToggle');
+    await click('quickClearProject');
+    assert.deepEqual(await draft(), initial, 'clear project and follow service default without losing the draft');
+    assert.equal(await cdp.evaluate('window.__composerSubmits'), 0, 'editing settings never starts a task');
+  } finally {
+    await cdp.evaluate(`$('quickIntakeForm').removeEventListener('submit', window.__guardComposer, true);
+      delete window.__composerSubmits; delete window.__guardComposer`);
+  }
+
+  for (const open of [true, false]) {
+    await click('navOpsToggle');
+    assert.deepEqual(await cdp.evaluate(`[$('navOpsToggle').getAttribute('aria-expanded'),
+      !!$('navOpsGroup').querySelector('[data-view-link=workers]').getClientRects().length]`),
+      [String(open), open], 'administration disclosure matches its visible navigation');
+    if (open) {
+      assert.equal(await cdp.evaluate(`[$('navModelName'), ...$('navOpsGroup').querySelectorAll('small')].every(node =>
+        node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().right <= $('navigation').getBoundingClientRect().right)`),
+      true, 'the default fixture model and admin descriptions fit the normal sidebar');
+    }
+  }
+  log('project, task model, options, keyboard submission guards and administration disclosure validated');
+}
+
 async function apiRequest(baseURL, token, pathName, body) {
   const response = await fetch(baseURL + pathName, {
     method: body === undefined ? 'GET' : 'POST',
@@ -1448,8 +1561,26 @@ async function main() {
     })()`);
     await waitFor(async () => await cdp.evaluate(`state.serviceInfo?.default_model === 'openai:gpt-5-mini' && !state.serviceInfo.model_setup_required`), 'saved default applied to live service');
     assert.equal(await cdp.evaluate(`document.querySelector('#serviceModelPin .model-origin')?.textContent`), 'Saved default');
+    await waitFor(() => cdp.evaluate(`!$('savedProviders').hidden && $('modelProviderEditor').hidden &&
+      !!document.querySelector('.model-card button')`), 'configured models overview');
+    await runAccessibilityScan(cdp, 'configured model settings');
+    assert.equal(await cdp.evaluate(`(() => {
+      $('changeModelDefault').click();
+      const field = $('modelDefaultInput');
+      if (field.value !== 'openai:gpt-5-mini' || document.activeElement !== field) return false;
+      field.value = 'openai:unsaved';
+      $('cancelModelDefault').click();
+      return field.value === 'openai:gpt-5-mini' && document.activeElement === $('changeModelDefault');
+    })()`), true, 'cancelling the default restores the saved value and focus');
+    await cdp.evaluate(`document.querySelector('.model-card button').click()`);
+    assert.equal(await cdp.evaluate(`$('modelProviderForm').elements.api_key.value`), '', 'editing never pre-fills a key');
+    await cdp.evaluate(`$('modelProviderForm').elements.api_key.value = 'unsaved-edit'`);
+    await composerKey(cdp, 'Escape');
+    assert.equal(await cdp.evaluate(`$('modelProviderEditor').hidden && !$('modelProviderForm').elements.api_key.value &&
+      document.activeElement === document.querySelector('.model-card button')`), true, 'Escape clears the pending key and returns to its provider');
     await cdp.evaluate(`document.querySelector('#returnToTask').click()`);
     assert.equal(await cdp.evaluate(`document.querySelector('#quickPrompt').value`), 'Keep this draft');
+    await checkComposerControls(cdp);
     await cdp.evaluate(`document.querySelector('#quickPrompt').value = ''; updateQuickSubmit()`);
     log('model setup retained the draft and took effect without restarting');
     const homeContracts = await cdp.evaluate(`(() => ({
@@ -1760,34 +1891,41 @@ async function main() {
       }
     }
 
-    // Both tablet and phone controls must fit inside the composer without
-    // clipping its labels beyond the pane boundary.
+    // A narrow toolbar must keep both settings reachable. Check the rendered
+    // panel and its controls instead of prescribing the popover's CSS width.
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await cdp.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
     assert.equal(await cdp.evaluate(`document.documentElement.scrollWidth <= innerWidth && document.querySelector('#quickSubmit').getBoundingClientRect().right <= innerWidth`), true, 'phone home fits the viewport');
     const mobileHome = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-home-phone.png'), Buffer.from(mobileHome.data, 'base64'));
-    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 768, height: 900, deviceScaleFactor: 1, mobile: false });
-    await cdp.evaluate(`(() => {
-      document.querySelector('.home-advanced').open = true;
-    })()`);
-    await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
-    const narrowOptionsLayout = await cdp.evaluate(`(() => {
-      const composer = document.querySelector('.home-composer').getBoundingClientRect();
-      const grid = document.querySelector('.home-advanced-grid').getBoundingClientRect();
-      const labels = [...document.querySelectorAll('.home-advanced-grid label')].map((node) => node.getBoundingClientRect());
-      return {
-        width: grid.width,
-        insideComposer: grid.left >= composer.left + 1 && grid.right <= composer.right - 1,
-        labelsVisible: labels.length === 3 && labels.every((rect) => rect.left >= grid.left + 1 && rect.right <= grid.right - 1),
-      };
-    })()`);
-    assert.ok(narrowOptionsLayout.width < 300, 'narrow home composer shrinks the options popover');
-    assert.equal(narrowOptionsLayout.insideComposer, true, 'narrow options popover remains inside the composer');
-    assert.equal(narrowOptionsLayout.labelsVisible, true, 'narrow options labels remain visible');
-    await cdp.evaluate(`(() => {
-      document.querySelector('.home-advanced').open = false;
-    })()`);
+    for (const [width, height, trigger, fields] of [
+      [390, 844, 'quickModel', ['#quickCustomModel', '#quickApplyModel']],
+      [768, 900, 'quickOptions', ['[name=placement]', '[name=approval_mode]']],
+    ]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 500 });
+      await cdp.evaluate(`$('${trigger}').scrollIntoView({ block: 'center', behavior: 'instant' })`);
+      const point = await cdp.evaluate(`(() => {
+        const button = $('${trigger}');
+        const rect = button.getBoundingClientRect();
+        const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+        return button.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+      })()`);
+      assert.ok(point, trigger + ' must be reachable at ' + width + 'px');
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        await cdp.send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+      }
+      await waitFor(() => cdp.evaluate(`(() => {
+        const panel = $('${trigger}Panel');
+        const box = panel.getBoundingClientRect();
+        return box.width > 0 && box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight &&
+          ${JSON.stringify(fields)}.every(selector => {
+            const field = panel.querySelector(selector).getBoundingClientRect();
+            return field.width > 0 && field.left >= box.left && field.right <= box.right;
+          });
+      })()`), trigger + ' and fields fit the ' + width + 'px viewport');
+      await runAccessibilityScan(cdp, trigger + ' popover');
+      await composerKey(cdp, 'Escape');
+    }
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
     await cdp.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
 
