@@ -15,6 +15,8 @@
     "Last browser check · step {step} matched every byte ({bytes} bytes)": "上次浏览器检查中，第 {step} 步下载的 {bytes} 字节全部一致",
     "Could not read the reference file for this comparison.": "这次检查无法读取对照文件。",
     "No full-file match in the last browser check. Filtered downloads may differ.": "上次下载未匹配完整文件。请确认是否仍在筛选。",
+    "{width} px · {rows} data rows × {cols} columns": "{width} 像素 · {rows} 行数据 × {cols} 列",
+    "Counts exclude the header. Open to check the scope.": "行数不含表头。点开可核对导出范围。",
     "CSV · {rows} data rows (first record as header) · {cols} columns": "CSV · {rows} 行数据（首行按表头计）· {cols} 列",
     "Expected {rows} data rows · {cols} columns": "预期 {rows} 行数据 · {cols} 列",
     "Could not determine the CSV row and column counts.": "未能确定 CSV 的行数和列数。",
