@@ -637,11 +637,29 @@ func TestAcceptanceReserveTimeForRetest(t *testing.T) {
 	}
 }
 
+func TestAcceptanceRetryAfterMixedShellCheck(t *testing.T) {
+	const validate = `python3 "$TMPDIR/verify.py"`
+	const output = "rows checked"
+	if !testCommand(validate, output) || testCommand(validate+`; echo "exit=$?"`, output) {
+		t.Fatal("validation must propagate its own exit status")
+	}
+	s := acceptanceState{evidence: []observation{{call: "c", method: "test", problem: "no_test"}}}
+	result := schema.Block{Type: schema.BlockToolResult, ToolName: "bash", ToolCallID: "c"}
+	messages := s.labelEvidence([]schema.Message{{Role: schema.RoleUser, Content: []schema.Block{result}}})
+	note := schema.Text(messages[0].Content[0].Content)
+	for _, want := range []string{"Cannot pass: no_test", "existing validator", "trailing commands", "Do not repeat generation"} {
+		if !strings.Contains(note, want) {
+			t.Errorf("missing retry guidance %q in %q", want, note)
+		}
+	}
+}
+
 func TestAcceptanceSavedTestStatus(t *testing.T) {
 	for _, tc := range []struct {
 		cmd string
 		ok  bool
 	}{
+		{"python3 - <<'PY'\nassert check_rows()\nprint('rows checked')\nPY\n", true},
 		{`python3 check.py; rc=$?; exit "$rc"`, true},
 		{`node --test x.mjs; result="$?"; exit ${result}`, true},
 		{"cat > \"$TMPDIR/check.py\" <<'PY'\nassert ok\nPY\n" + `python3 "$TMPDIR/check.py"; rc=$?; rm -f "${TMPDIR:-/tmp}/check.py"; exit $rc`, true},

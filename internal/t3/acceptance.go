@@ -392,7 +392,7 @@ func (s acceptanceState) commit(ctx context.Context, kind string) (tool.Result, 
 		b.WriteString("All planned checks have current evidence. If the request is fulfilled, deliver now and state any limits. A new shell command (even git status or another test) invalidates these checks. For requested Git inspection use git_status or git_diff if available. If further edits are required, verify the saved version again.")
 	}
 	if kind == "plan" {
-		b.WriteString("Perform the work now. Run all final tests in ONE command joined by && before page checks. Cite their separate output lines from that same E number. Use git_status/git_diff for inspection. Every bash retires test and file evidence. Page results can be rechecked if unchanged.")
+		b.WriteString("Perform the work now. For a one-off data check, prefer a single direct interpreter invocation with assertions that read back the saved output (e.g. python3 - with a quoted heredoc). Avoid shell setup, cd, and trailing echo in this check. Run all final tests in ONE command joined by && before page checks. Cite their separate output lines from that same E number. Use git_status/git_diff for inspection. Every bash retires test and file evidence. Page results can be rechecked if unchanged.")
 	}
 	return tool.TextResult(strings.TrimSpace(b.String()), false), nil
 }
