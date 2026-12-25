@@ -312,6 +312,16 @@ async function checkAcceptancePanel(cdp) {
     const editor = $('revisionPrompt');
     const old = {run:state.runs.get(id),status:state.statuses.get(id),detail:state.selectedDetail,transcript:state.transcripts.get(id),
       value:editor.value,mode:$('deliveryModeSelect').value,recovery:state.recoveryDraftTask};
+    window.__showExportFixture = (exact, status) => {
+      state.runs.set(id,{items:[{id:'checks',status:'done'}]});
+      state.statuses.set(id,{status,pending:[]});
+      const scoped = {...sample,export_scope:sample.export_scope + ' ' + '0'.repeat(150)};
+      snapshot('check',[goodResult,exact ? {...exportRow,download:true} : scoped]);
+      put('message',{role:'assistant',content:[text('Done')]});
+      const view = acceptanceUI.sync(detail);
+      const notice = $('acceptanceNotice');
+      return [view.status, notice.hidden, notice.querySelectorAll('img').length];
+    };
     window.__endCheckFixture = () => {
       document.querySelector('.acceptance-dialog[open]')?.close();
       state.runs.set(id,old.run);
@@ -323,6 +333,7 @@ async function checkAcceptancePanel(cdp) {
       state.recoveryDraftTask = old.recovery;
       editor.dispatchEvent(new Event('input'));
       acceptanceUI.sync(old.detail);
+      delete window.__showExportFixture;
       delete window.__endCheckFixture;
     };
     state.selectedDetail = detail;
@@ -425,6 +436,33 @@ async function checkAcceptancePanel(cdp) {
       return {states,draft:$('revisionPrompt').value.includes('3'),mode:$('deliveryModeSelect').value};
     })()`);
     assert.deepEqual(recovery,{states:[false,false,false,false,true,true],draft:true,mode:'steer'});
+    await waitFor(() => cdp.evaluate("!document.querySelector('.acceptance-dialog')"), 'close recheck draft');
+    assert.deepEqual(await cdp.evaluate("window.__showExportFixture(true, 'ready')"), ['passed',true,0]);
+    assert.deepEqual(await cdp.evaluate("window.__showExportFixture(false, 'running')"), ['passed',true,0]);
+    assert.deepEqual(await cdp.evaluate("window.__showExportFixture(false, 'ready')"), ['passed',false,0]);
+    await cdp.send('Emulation.setDeviceMetricsOverride', {width:320,height:680,deviceScaleFactor:1,mobile:true});
+    assert.ok(await cdp.evaluate(`(() => {
+      const notice = $('acceptanceNotice');
+      return notice.textContent.includes('All visible rooms <img src=x>') &&
+        notice.clientWidth > 0 && notice.scrollWidth <= notice.clientWidth + 1 && notice.getBoundingClientRect().right <= innerWidth;
+    })()`), 'visible download scope without overflow');
+    await runAccessibilityScan(cdp, 'sample check scope on phone');
+    for (const text of ['Keep this draft','']) {
+      const label = await cdp.evaluate(`(() => {
+        $('revisionPrompt').value = ${JSON.stringify(text)};
+        $('acceptanceNotice').click();
+        const draft = document.querySelector('.acceptance-continue');
+        const valid = !draft.hidden && !draft.disabled && draft.textContent === t('Draft an export review');
+        draft.click();
+        return valid;
+      })()`);
+      assert.ok(label, 'draft action for partial export evidence');
+      await waitFor(() => cdp.evaluate("document.activeElement === $('revisionPrompt') && !document.querySelector('.acceptance-dialog')"), 'export review draft focus');
+      const draft = await cdp.evaluate("$('revisionPrompt').value");
+      if (text) assert.equal(draft,text);
+      else assert.ok(draft.includes('2') && !draft.includes('img') && !draft.includes('visible rooms'));
+    }
+    await cdp.send('Emulation.setDeviceMetricsOverride', {width:1440,height:960,deviceScaleFactor:1,mobile:false});
   } finally {
     await cdp.evaluate('window.__endCheckFixture?.()');
   }
