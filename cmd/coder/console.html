@@ -367,6 +367,15 @@
                         <h3>Conversation</h3>
                         <p class="muted small">Live durable messages; tool details are folded until needed.</p>
                       </div>
+                      <div class="conversation-loading hidden" id="detailLoading">
+                        <div class="conversation-placeholder" aria-hidden="true">
+                          <span></span><span></span><span></span>
+                        </div>
+                        <div class="conversation-notice" role="status">
+                          <span id="loadingNotice"></span>
+                          <button type="button" id="retryConversation" class="secondary" hidden>Retry</button>
+                        </div>
+                      </div>
                       <div id="transcriptList" class="transcript-list"></div>
                       <button id="acceptanceNotice" class="secondary acceptance-notice" type="button" aria-haspopup="dialog" hidden></button>
                     </div>

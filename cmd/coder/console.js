@@ -33,12 +33,15 @@ const state = {
   transcripts: new Map(),
   cancelingRuns: new Set(),
   cancelingOperatorMessages: new Set(),
-  // Transcript rows are rebuilt on every refresh. Remember disclosure toggles
+  // When the conversation changes, remember disclosure toggles
   // by immutable tool-call id so opening a long output is a stable reading
   // state rather than a one-render DOM accident.
   toolDisclosure: new Map(),
   selected: '',
   selectedDetail: null,
+  selectionRead: null,
+  selectionError: '',
+  taskRowsKey: '',
   refreshTimer: 0,
   transcriptTimer: 0,
   // The console uses a custom authenticated SSE reader because the browser's
@@ -518,17 +521,18 @@ async function resolveUnknownThreadStatus(thread, threadID, read = api) {
   return thread;
 }
 
-async function refreshThreadStatus(task, background = false) {
+async function refreshThreadStatus(task, background = false, signal) {
   if (!task.thread_id) return false;
   const id = task.task_id;
   const request = Symbol();
   state.statusReads.set(id, request);
-  const current = () => state.statusReads.get(id) === request && (!background || state.selected !== id);
+  const current = () => !signal?.aborted && state.statusReads.get(id) === request && (!background || state.selected !== id);
   let next;
   try {
     const path = '/v1/threads/' + encodeURIComponent(task.thread_id);
-    const thread = await (background ? backgroundRead(path) : api(path));
-    if (current()) next = await resolveUnknownThreadStatus(thread, task.thread_id, background ? backgroundRead : api);
+    const read = background ? backgroundRead : url => api(url, { signal, priority: 'high' });
+    const thread = await read(path);
+    if (current()) next = await resolveUnknownThreadStatus(thread, task.thread_id, read);
   } catch (err) {
     // A queued input can exist before the first worker creates a thread log.
     next = threadLogNotFound(err) ? { status: 'queued', entries: 0, pending: [], thread_missing: true } :
@@ -538,7 +542,7 @@ async function refreshThreadStatus(task, background = false) {
   // replace a fresh decision or run status with the older projection.
   if (state.statusReads.get(id) !== request) return false;
   state.statusReads.delete(id);
-  if (!next || (background && (state.selected === id ||
+  if (signal?.aborted || !next || (background && (state.selected === id ||
       !state.tasks.some(row => row.task_id === id && row.thread_id === task.thread_id)))) return false;
   const previous = state.statuses.get(id);
   state.statuses.set(id, next);
@@ -1064,12 +1068,33 @@ async function mutateProvision(taskID, action) {
   }
 }
 
+// Selection changes do not invalidate the list. Keep the same focused
+// element, scroll position and keyboard handlers, including on slow hosts.
+function highlightSession() {
+  const rows = $('taskRows');
+  const previous = rows.querySelector('.task-row.selected');
+  if (previous?.dataset.session === state.selected) return;
+  const current = state.selected && rows.querySelector('[data-session="' + CSS.escape(state.selected) + '"]');
+  for (const row of [previous, current]) {
+    if (!row) continue;
+    row.classList.toggle('selected', row === current);
+    row.setAttribute('aria-selected', String(row === current));
+  }
+}
+
 function renderTasks(warnings) {
   const warningBox = $('taskWarnings');
   warningBox.textContent = warnings.length ? warnings.join('\n') : '';
   // Keep history accessible even when a filter hides every match.
   document.querySelector('.tasks-card').classList.toggle('hidden', !state.tasks.length && !warnings.length && !state.taskFilter);
   const rows = $('taskRows');
+  const key = JSON.stringify([state.taskFilter, state.archivedGroupOpen, state.tasks,
+    state.tasks.map(task => threadListProjectionKey(state.statuses.get(task.task_id)))]);
+  if (key === state.taskRowsKey && rows.firstChild) {
+    highlightSession();
+    return;
+  }
+  state.taskRowsKey = key;
   const focusID = rows.contains(document.activeElement) ? document.activeElement.dataset.session : null;
   rows.textContent = '';
   const filter = state.taskFilter.trim().toLowerCase();
@@ -1263,6 +1288,14 @@ function restoreTabDrafts() {
 
 async function selectTask(id) {
   const selectionChanged = state.selected !== id;
+  if (!selectionChanged && id) {
+    if (document.body.dataset.view !== 'tasks') setView('tasks');
+    else showNavigation(false);
+    if (state.selectionError) return retryConversation();
+    else if (state.selectedDetail) await refreshDetail(true);
+    return;
+  }
+  cancelSelectionReads();
   state.selected = id;
   // Selection is a navigation boundary. Drop the previous detail model and
   // artifact contents before loading the next task; otherwise a slow or
@@ -1319,17 +1352,66 @@ async function selectTask(id) {
     // for the selected task; switching tasks drops that copy rather than
     // accumulating sensitive workspace data for every task visited in this
     // browser tab.
-    state.transcripts.clear();
-    state.pendingRenderKey = '';
+    clearConversation();
   }
   renderDetail();
   setView('tasks');
-  renderTasks(state.taskWarnings);
+  highlightSession();
   await refreshDetail(true);
-  syncRoute();
 }
 
-async function refreshPublication(detail) {
+function cancelSelectionReads() {
+  // Never attach this signal to a mutation. Leaving the view only stops its
+  // reads, including obsolete head pages and the metadata behind an SSE event.
+  state.selectionRead.abort();
+  state.selectionRead = new AbortController();
+  state.selectionError = '';
+  state.runRead = null;
+  state.detailOwner = null;
+  state.detailRefreshSeq++;
+  state.detailRefreshInFlight = '';
+  state.detailRefreshCoalesced = false;
+}
+
+function clearConversation() {
+  state.transcripts.clear();
+  transcriptToolPairs = { resultByUse: new Map(), consumed: new Set() };
+  $('transcriptList').replaceChildren();
+  $('pendingList').replaceChildren();
+  $('revisionSubmit').disabled = true;
+  state.pendingRenderKey = '';
+}
+
+function retryConversation() {
+  if (!state.selected || state.selectedDetail) return;
+  state.selectionError = '';
+  renderConversationLoading();
+  return refreshDetail(true);
+}
+
+function selectedTitle() {
+  const task = state.selectedDetail || state.tasks.find(row => row.task_id === state.selected);
+  return task ? taskLabel(task) : t('Conversation');
+}
+
+function renderConversationLoading() {
+  const waiting = !!state.selected && !state.selectedDetail;
+  $('detailEmpty').classList.toggle('hidden', !!state.selected);
+  $('detailLoading').classList.toggle('hidden', !waiting);
+  $('detailContent').classList.toggle('hidden', !state.selected);
+  $('detailContent').classList.toggle('is-loading', waiting);
+  if (!waiting) {
+    $('loadingNotice').textContent = '';
+    return;
+  }
+  const failed = !!state.selectionError;
+  $('detailLoading').classList.toggle('failed', failed);
+  $('loadingNotice').textContent = failed
+    ? t('Could not open this conversation.') + ' ' + state.selectionError : t('Loading transcript…');
+  $('retryConversation').hidden = !failed;
+}
+
+async function refreshPublication(detail, signal) {
   const connection = state.connection;
   if (!detail || !detail.task_id) return;
   if (detail.remote) {
@@ -1337,23 +1419,23 @@ async function refreshPublication(detail) {
     return;
   }
   try {
-    const publication = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/publication');
-    if (connection === state.connection) state.publications.set(detail.task_id, { data: publication, error: '' });
+    const publication = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/publication', { signal, priority: 'low' });
+    if (!signal?.aborted && connection === state.connection) state.publications.set(detail.task_id, { data: publication, error: '' });
   } catch (err) {
-    if (connection !== state.connection) return;
+    if (signal?.aborted || connection !== state.connection) return;
     const previous = state.publications.get(detail.task_id) || {};
     state.publications.set(detail.task_id, { data: previous.data || null, error: err.message });
   }
 }
 
-async function refreshRuns(detail) {
+async function refreshRuns(detail, signal) {
   if (!detail.thread_id) return;
   const read = state.runRead = Symbol();
   try {
-    const data = await api('/v1/threads/' + encodeURIComponent(detail.thread_id) + '/runs');
-    if (state.runRead === read) state.runs.set(detail.task_id, { items: data.runs || [], error: '' });
+    const data = await api('/v1/threads/' + encodeURIComponent(detail.thread_id) + '/runs', { signal });
+    if (!signal?.aborted && state.runRead === read) state.runs.set(detail.task_id, { items: data.runs || [], error: '' });
   } catch (err) {
-    if (state.runRead !== read) return;
+    if (signal?.aborted || state.runRead !== read) return;
     // Keep the last successful operational view on a transient read failure.
     // Replacing it with an empty list would momentarily hide exactly the active
     // run an operator may need to cancel.
@@ -1386,7 +1468,7 @@ function transcriptRecord(taskID, threadID) {
   return record;
 }
 
-async function refreshTranscript(detail) {
+async function refreshTranscript(detail, signal) {
   if (!detail.thread_id) return;
   const record = transcriptRecord(detail.task_id, detail.thread_id);
   if (record.fetching) return;
@@ -1394,6 +1476,11 @@ async function refreshTranscript(detail) {
   try {
     const thread = state.statuses.get(detail.task_id) || {};
     const total = typeof thread.entries === 'number' ? thread.entries : 0;
+    // A healthy stream with a matching log cursor has already delivered
+    // this page. Keep bounded polling for reconnects, errors and gaps.
+    const stream = state.transcriptStream;
+    if (stream?.connected && stream.threadID === detail.thread_id && stream.taskID === detail.task_id &&
+        record.loaded && record.headInputKeysLoaded && !record.error && total === record.nextFrom) return;
     let from = record.nextFrom;
     let replace = false;
     if (!record.loaded || total < record.nextFrom) {
@@ -1406,7 +1493,8 @@ async function refreshTranscript(detail) {
       replace = true;
     }
     const data = await api('/v1/threads/' + encodeURIComponent(detail.thread_id) +
-      '/entries?from=' + encodeURIComponent(String(from)) + '&limit=' + transcriptBatchLimit);
+      '/entries?from=' + encodeURIComponent(String(from)) + '&limit=' + transcriptBatchLimit, { signal, priority: 'high' });
+    if (signal?.aborted) return;
     const batch = Array.isArray(data.entries) ? data.entries : [];
     mergeTranscriptEntries(record, batch, replace, from);
     if (!record.headInputKeysLoaded) {
@@ -1419,7 +1507,8 @@ async function refreshTranscript(detail) {
           let sawInput = false;
           for (let headFrom = 0; !sawInput;) {
             const headData = await api('/v1/threads/' + encodeURIComponent(detail.thread_id) +
-              '/entries?from=' + headFrom + '&limit=' + transcriptHeadPageEntries);
+              '/entries?from=' + headFrom + '&limit=' + transcriptHeadPageEntries, { signal });
+            if (signal?.aborted) return;
             const headBatch = Array.isArray(headData.entries) ? headData.entries : [];
             for (const entry of headBatch) {
               const data = entry && entry.data;
@@ -1446,6 +1535,7 @@ async function refreshTranscript(detail) {
     record.error = '';
     record.loaded = true;
   } catch (err) {
+    if (signal?.aborted) return;
     if (threadLogNotFound(err) && !record.items.length) {
       // A missing first log is expected between intake/admission and worker
       // startup. Mark the empty projection loaded so queued operator messages
@@ -1487,10 +1577,14 @@ function mergeTranscriptEntries(record, batch, replace, from) {
     for (const entry of valid) {
       if (entry.type === 'agent/input' && entry.data && typeof entry.data.key === 'string') record.headInputKeys.add(entry.data.key);
     }
-    const bySeq = new Map();
-    for (const entry of entries) bySeq.set(entry.seq, entry);
-    for (const entry of valid) bySeq.set(entry.seq, entry);
-    entries = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+    if (!replace && valid.length === 1 && valid[0].seq === record.nextFrom) {
+      entries = entries.concat(valid);
+    } else {
+      const bySeq = new Map();
+      for (const entry of entries) bySeq.set(entry.seq, entry);
+      for (const entry of valid) bySeq.set(entry.seq, entry);
+      entries = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+    }
     let highest = record.nextFrom - 1;
     for (const entry of valid) highest = Math.max(highest, entry.seq);
     record.nextFrom = Math.max(record.nextFrom, highest + 1);
@@ -1642,7 +1736,7 @@ function scheduleTranscriptStreamRender(stream) {
   // making ordinary worker output appear almost immediately.
   window.setTimeout(() => {
     stream.renderQueued = false;
-    if (state.transcriptStream === stream && !stream.aborted && state.selected === stream.taskID) renderDetail();
+    if (state.transcriptStream === stream && !stream.aborted && state.selected === stream.taskID) renderDetail(true);
   }, 30);
 }
 
@@ -1658,8 +1752,9 @@ function scheduleTranscriptMetadataRefresh(stream) {
     if (state.transcriptStream !== stream || stream.aborted || state.selected !== stream.taskID) return;
     const detail = state.selectedDetail;
     if (!detail || detail.task_id !== stream.taskID || detail.thread_id !== stream.threadID) return;
-    await Promise.all([refreshThreadStatus(detail), refreshRuns(detail)]);
-    if (state.transcriptStream === stream && !stream.aborted && state.selected === stream.taskID) renderDetail();
+    const { signal } = stream.controller;
+    await Promise.all([refreshThreadStatus(detail, false, signal), refreshRuns(detail, signal)]);
+    if (state.transcriptStream === stream && !stream.aborted && state.selected === stream.taskID) renderDetail(true);
   }, 250);
 }
 
@@ -1724,7 +1819,7 @@ function ingestReplyFrame(follower, frame) {
     return;
   }
   if (typeof frame.delta !== 'string' || !Number.isSafeInteger(frame.from) || frame.from < 0) return;
-  const scroller = $('chatScroll') || $('transcriptList');
+  const scroller = chatScroller();
   const follow = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   if (follower.preview?.id !== frame.id) {
     clearReplyPreview(follower);
@@ -1833,8 +1928,10 @@ async function connectTranscriptStream(stream) {
     stream.connecting = false;
     stream.retryDelay = 1000;
     stream.lastChunkAt = Date.now();
-    record.error = '';
-    scheduleTranscriptStreamRender(stream);
+    if (record.error) {
+      record.error = '';
+      scheduleTranscriptStreamRender(stream);
+    }
     await readTranscriptFrames(stream, response);
     throw streamFailure('entries stream closed', 0);
   } catch (err) {
@@ -1896,54 +1993,62 @@ async function refreshDetail(showErrors) {
   state.detailRefreshInFlight = taskID;
   const request = state.detailOwner = Symbol();
   const refreshSeq = ++state.detailRefreshSeq;
+  const { signal } = state.selectionRead;
+  const current = () => !signal.aborted && state.selected === taskID && refreshSeq === state.detailRefreshSeq;
   try {
-    const detail = await api('/coder/v1/tasks/' + encodeURIComponent(taskID));
-    // Selection can change while the detail/status/entries requests are in
-    // flight. Only the newest request for the still-selected task may replace
-    // the detail model; otherwise a slow response for the previous task would
-    // reappear under the new selection and point transcript polling at the
-    // wrong durable thread.
-    if (state.selected !== taskID || refreshSeq !== state.detailRefreshSeq) return;
-    // The list endpoint carries the authoritative bounded opening-title
-    // projection. Detail responses intentionally carry only the newest bounded
-    // operator-message window, so after a long conversation that window may no
-    // longer include the first input; preserve the list projection instead of
-    // letting the title regress to a raw task ID.
-    const listedTask = state.tasks.find((task) => task.task_id === detail.task_id);
-    if (listedTask && listedTask.opening_title && !detail.opening_title) detail.opening_title = listedTask.opening_title;
-    state.selectedDetail = detail;
-    // Reflect durable permission changes immediately, even while the other
-    // projections and transcript pages are still loading.
-    updateRevisionControls();
-    // Workspace metadata can move the task to a fork before the entries
-    // request below finishes. Close the old thread's stream at this metadata
-    // boundary so a late frame cannot recreate the old transcript record and
-    // clobber the fork's cache while the first bounded page is still loading.
-    ensureTranscriptStream(detail);
+    const listed = state.tasks.find(row => row.task_id === taskID);
+    const reading = api('/coder/v1/tasks/' + encodeURIComponent(taskID), { signal, priority: 'high' });
+    // Overlap the two reads for a known session. Recheck the thread against
+    // fresh detail before loading entries or exposing any decision controls.
+    const status = !state.selectedDetail && listed?.thread_id && refreshThreadStatus(listed, false, signal);
+    const detail = await reading;
+    if (!current()) return;
+    if (detail.task_id !== taskID) throw new Error(t('Could not open this conversation.'));
+    if (listed?.opening_title && !detail.opening_title) detail.opening_title = listed.opening_title;
+    if (state.selectedDetail && state.selectedDetail.thread_id !== detail.thread_id) {
+      abortTranscriptStream();
+      state.selectedDetail = null;
+      state.currentActivity = null;
+      $('decisionDialog').close();
+      clearConversation();
+      renderDetail();
+    }
+    const opening = !state.selectedDetail;
+    if (opening) {
+      state.runs.delete(taskID);
+      state.publications.delete(taskID);
+    } else {
+      state.selectedDetail = detail;
+      updateRevisionControls();
+    }
+    const runs = detail.thread_id && refreshRuns(detail, signal);
+    const publication = refreshPublication(detail, signal);
     if (detail.thread_id) {
-      // Thread projection and operational run discovery answer different
-      // questions: the thread may not exist yet for queue-first intake, while
-      // the run list is exactly the cancellation surface for that early work.
-      const [threadListChanged] = await Promise.all([refreshThreadStatus(detail), refreshRuns(detail), refreshPublication(detail)]);
-      if (state.selected !== taskID || refreshSeq !== state.detailRefreshSeq) return;
-      if (threadListChanged) renderTasks(state.taskWarnings);
-      // Transcript pagination uses the fresh projection's entry count, so it
-      // intentionally runs after the status read rather than racing it with a
-      // stale tail offset. The entries API is still only a read projection;
-      // rendering never mutates thread or queue state.
-      await refreshTranscript(detail);
-      if (state.selected !== taskID || refreshSeq !== state.detailRefreshSeq) return;
-      ensureTranscriptStream(detail);
+      const changed = await (status && listed.thread_id === detail.thread_id
+        ? status : refreshThreadStatus(detail, false, signal));
+      if (!current()) return;
+      if (changed) renderTasks(state.taskWarnings);
+      // Only the status count is needed to choose a bounded transcript page.
+      // Slow publication and run metadata must not hold up a conversation.
+      await refreshTranscript(detail, signal);
+      if (!current()) return;
     } else {
       abortTranscriptStream();
-      await refreshPublication(detail);
+      state.statusReads.delete(taskID);
+      if (state.statuses.delete(taskID)) renderTasks(state.taskWarnings);
     }
-    // The entries read is another suspension point, so selection freshness
-    // must be checked again immediately before replacing the visible detail.
-    if (state.selected !== taskID || refreshSeq !== state.detailRefreshSeq) return;
-    renderDetail();
+    state.selectedDetail = detail;
+    state.selectionError = '';
+    ensureTranscriptStream(detail);
+    if (opening) renderDetail(true);
+    await Promise.all([runs, publication]);
+    if (current()) renderDetail(true);
   } catch (err) {
-    if (showErrors && state.selected === taskID && refreshSeq === state.detailRefreshSeq) setMessage(err.message);
+    if (!current()) return;
+    if (!state.selectedDetail) {
+      state.selectionError = err.message || t('Could not open this conversation.');
+      renderConversationLoading();
+    } else if (showErrors) setMessage(err.message);
   } finally {
     if (state.detailOwner === request && state.detailRefreshInFlight === taskID) {
       state.detailRefreshInFlight = '';
@@ -3184,7 +3289,8 @@ function latestRecallableOperatorMessage() {
 function composerCanCaptureConversationKey() {
   if (document.body.dataset.view !== 'tasks' || !state.selected) return false;
   const chatPanel = $('detailPanelChat');
-  if (!chatPanel || chatPanel.classList.contains('hidden')) return false;
+  if (!state.selectedDetail || $('detailContent').classList.contains('hidden') ||
+      !chatPanel || chatPanel.inert || chatPanel.classList.contains('hidden')) return false;
   const active = document.activeElement;
   if (active && active !== document.body && active !== document.documentElement) {
     if (!chatPanel.contains(active)) return false;
@@ -3910,8 +4016,9 @@ function appendTranscriptActivityGroup(parent, unit, prompts) {
 }
 
 function renderTranscript(record) {
+  if (record) record.paintedItems = record.items;
   const box = $('transcriptList');
-  const scroller = $('chatScroll') || box;
+  const scroller = chatScroller();
   // Branch confirmation is a two-step inline mutation choice. Re-rendering for
   // a poll/stream refresh must not drop keyboard focus out of that choice when
   // the same authoritative action still exists in the replacement DOM.
@@ -3979,6 +4086,9 @@ function renderTranscript(record) {
   if (!record.steeringConsumedKeys) record.steeringConsumedKeys = new Set();
   for (const key of collectConsumedSteeringKeys(record.items || [])) record.steeringConsumedKeys.add(key);
   for (const key of record.steeringConsumedKeys) inputKeys.add(key);
+  // A later run status cannot change rows already acknowledged in the log.
+  record.awaitingRunReceipt = taskOperatorMessages().some(message =>
+    message.state === 'admitted' && message.run_id && !inputKeys.has('operator-message/' + message.id));
   const branchableReplies = branchableReplyEntries(active.branch);
   const provisional = new Set();
   let retry = false;
@@ -5041,16 +5151,61 @@ async function refreshSelectedPublicationStatus(options = {}) {
   }
 }
 
-function renderDetail() {
+// Compare only API projections. Message bodies (including large tool output)
+// live in immutable log entries, so the items array itself is their revision.
+function renderDetail(refresh = false) {
   const detail = state.selectedDetail;
+  const id = detail?.task_id;
+  const record = state.transcripts.get(id);
+  // Snapshot mutable metadata by value. Commands can update individual fields
+  // in place, so keeping the response objects would miss those changes.
+  const { operator_messages, branch_snapshots, ...metadata } = detail || {};
+  const inputs = record && JSON.stringify([
+    metadata, state.statuses.get(id),
+    detail.branch_source_task_id && state.tasks.find(row => row.task_id === id)?.opening_title,
+    state.answeringApproval, state.reconcilingEffect,
+  ]);
+  // Run completion can update artifacts and timestamps after the final
+  // message. Such panel-only changes must not replace selected chat text.
+  const conversation = record && JSON.stringify([
+    operator_messages, branch_snapshots, detail.input_files, detail.inherited_prompts_unavailable,
+    detail.remote, detail.in_place, detail.session_backend, detail.migration?.state,
+    detail.thread_status, state.statuses.get(id)?.status, detail.branch_source_task_id,
+    state.provisions.find(p => p.task === id), state.creatingBranchEntry,
+    record.loaded, record.error, record.truncated, record.headInputKeysLoaded,
+    record.headInputKeysError, record.headInputKeys?.size,
+  ]);
+  const runs = state.runs.get(id);
+  const runsKey = record && JSON.stringify(runs);
+  const publicationKey = record && JSON.stringify(state.publications.get(id));
+  const runsChanged = record && record.paintedRuns !== runsKey;
+  const redrawChat = !refresh || !record || record.paintedConversation !== conversation ||
+    record.paintedItems !== record.items ||
+    (runsChanged && (detail.remote || !record.loaded || record.awaitingRunReceipt));
+  if (refresh && record && record.painted === inputs && record.paintedConversation === conversation) {
+    const publicationChanged = record.paintedPublication !== publicationKey;
+    if (runsChanged || publicationChanged) {
+      renderDetailTabs(detail);
+      renderPublication(detail);
+      record.paintedPublication = publicationKey;
+    }
+    if (redrawChat) renderTranscript(record);
+    if (runsChanged) {
+      renderRuns(runs || { items: [] });
+      record.paintedRuns = runsKey;
+    } else if (redrawChat) {
+      renderChatRunStatus(runs || { items: [] });
+    }
+    return;
+  }
   // Measure before the studio, recovery and delivery rows resize the chat.
   // A new row can otherwise make a reader who was at the end look scrolled up.
-  const scroller = $('chatScroll');
+  const scroller = chatScroller();
   const following = scroller.clientHeight > 0 &&
     scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-  $('detailEmpty').classList.toggle('hidden', !!detail);
+  renderConversationLoading();
   $('detailPanelArtifacts').classList.toggle('standalone-result', !!detail?.empty_workspace);
-  $('detailContent').classList.toggle('hidden', !detail);
+  if (detail && !record?.painted) autosizeComposer();
   // Toast and mobile scroll spacing both depend on the composer's real height.
   // Toggling the detail panels above can make it visible for the first time,
   // so measure at this layout boundary as well as on input/tab changes.
@@ -5063,7 +5218,10 @@ function renderDetail() {
   renderAssignmentControls(detail);
   renderPublication(detail);
   if (!detail) {
-    $('detailTitle').textContent = t('New conversation');
+    const title = state.selected ? selectedTitle() : t('New conversation');
+    $('detailTitle').textContent = $('detailTitle').title = title;
+    if (document.body.dataset.view === 'tasks') $('viewTitle').textContent = title;
+    if (state.selected) updateRevisionControls();
     $('detailSubtitle').textContent = t('Describe the work; coder keeps the evidence beside the conversation.');
     return;
   }
@@ -5096,14 +5254,20 @@ function renderDetail() {
   }
   if (detail.remote_limitation) metaRow(dl, 'remote limitation', detail.remote_limitation);
 
-  renderTranscript(state.transcripts.get(detail.task_id));
-  renderRuns(state.runs.get(detail.task_id) || { items: [] });
+  if (redrawChat) renderTranscript(record);
+  renderRuns(runs || { items: [] });
   renderPending(thread.pending || []);
   renderArtifactSummary(detail.artifacts || {});
   refreshOpenArtifact(detail);
   renderRestoreHistory(detail.restore_history || [], detail.restore_history_error || '');
   updateRevisionControls();
   updateRestoreControls();
+  if (record) {
+    record.painted = inputs;
+    record.paintedConversation = conversation;
+    record.paintedRuns = runsKey;
+    record.paintedPublication = publicationKey;
+  }
   if (following) {
     scroller.scrollTop = scroller.scrollHeight;
     updateScrollToBottomButton();
@@ -7801,14 +7965,16 @@ function installQuickControls() {
   }
 }
 
-function updateQuickSubmit() {
+function updateQuickSubmit(event) {
   const form = $('quickIntakeForm');
   const prompt = $('quickPrompt');
   const submit = $('quickSubmit');
   if (!form || !prompt || !submit) return;
   const sending = form.dataset.intakeSubmitting === 'true';
   const reading = !!state.readingAttachments;
-  submit.disabled = sending || reading || !prompt.value.trim();
+  const disabled = sending || reading || !prompt.value.trim();
+  if (submit.disabled !== disabled) submit.disabled = disabled;
+  if (event?.target === prompt) return;
   form.setAttribute('aria-busy', String(sending || reading));
   $('quickFeedback').textContent = sending ? t('Starting task…') : reading ? t('Reading attachments…') : '';
   $('quickAttachButton').disabled = sending || reading;
@@ -8208,6 +8374,16 @@ async function executeRestoreCheckpoint(detail, target) {
   }
 }
 
+// Native content sizing avoids synchronous layout on every keystroke.
+// Older engines still need to measure the visible textarea after a switch.
+function autosizeComposer() {
+  if (CSS.supports('field-sizing', 'content')) return;
+  const textarea = $('revisionPrompt');
+  textarea.style.height = 'auto';
+  textarea.style.height = Math.min(Math.max(textarea.scrollHeight, 46), 180) + 'px';
+}
+
+let revisionHasText = false;
 function updateRevisionControls() {
   const detail = state.selectedDetail || {};
   const submit = $('revisionSubmit');
@@ -8227,7 +8403,8 @@ function updateRevisionControls() {
   delivery.title = detail.remote
     ? t('Steering is unavailable for remote workspaces in v0; messages are queued for the next turn instead.')
     : t('Send next turn queues the message until the current reply finishes; Steer into the current reply tries to reach the agent mid-turn and becomes the next input if the turn already ended.');
-  $('deliveryModeValue').textContent = delivery.value === 'steer' ? t('Steer into the current reply') : t('Send next turn');
+  const deliveryText = delivery.value === 'steer' ? t('Steer into the current reply') : t('Send next turn');
+  if ($('deliveryModeValue').textContent !== deliveryText) $('deliveryModeValue').textContent = deliveryText;
   $('deliveryModeValue').dataset.compact = delivery.value === 'steer' ? t('Steer') : t('Queue');
   deliveryControl.classList.toggle('is-steering', delivery.value === 'steer');
   const permissionControl = document.querySelector('.permission-control:not(.delivery-control)');
@@ -8244,7 +8421,8 @@ function updateRevisionControls() {
   const displayedPermission = pendingPermission || detail.approval_mode;
   if (displayedPermission && displayedPermission !== permission.value) permission.value = displayedPermission;
   const permissionDisplay = permission.value || detail.approval_mode || '';
-  $('approvalModeValue').textContent = permissionDisplay ? approvalModeLabel(permissionDisplay) : '';
+  const permissionText = permissionDisplay ? approvalModeLabel(permissionDisplay) : '';
+  if ($('approvalModeValue').textContent !== permissionText) $('approvalModeValue').textContent = permissionText;
   $('approvalModeValue').dataset.compact = ({plan:t('Read only'), auto:t('By policy'), ask:t('Always ask'), yolo:t('No confirmation')})[permissionDisplay] || '';
   permissionControl.classList.toggle('no-confirmation', permissionDisplay === 'yolo');
   const editing = state.editingOperatorMessage;
@@ -8252,11 +8430,13 @@ function updateRevisionControls() {
   const editingBaseCurrent = !!(editing && editingRow && String(editingRow.operator_prompt || '') === editing.baseOperatorPrompt);
   const editingStillSafe = !!(editing && editingRow && recallableOperatorMessage(editingRow) && editingBaseCurrent);
   const prompt = $('revisionPrompt');
-  const hasText = !!prompt.value.trim();
+  const hasText = revisionHasText = !!prompt.value.trim();
   const action = editing ? t('Update') : receipt?.sending ? t('Sending…') : t('Send');
-  submit.title = submit.textContent = action;
-  submit.setAttribute('aria-label', action);
-  submit.append(workIcon(editing ? 'passed' : receipt?.sending ? 'pending' : 'send'));
+  if (submit.title !== action || !submit.querySelector('svg')) {
+    submit.title = action;
+    submit.setAttribute('aria-label', action);
+    submit.replaceChildren(action, workIcon(editing ? 'passed' : receipt?.sending ? 'pending' : 'send'));
+  }
   form.classList.toggle('editing-queued-message', !!editing);
   $('cancelRevisionEdit').hidden = !editing;
   $('cancelRevisionEdit').disabled = !!state.queueingRevision;
@@ -8388,11 +8568,8 @@ function resetOperationalReadModels() {
   state.connection = new AbortController();
   state.refreshing = state.pollingSessions = state.refreshingOperations = state.listChanged = false;
   state.statusReads.clear();
-  state.runRead = null;
-  state.detailRefreshSeq++;
-  state.detailOwner = null;
-  state.detailRefreshInFlight = '';
-  state.detailRefreshCoalesced = false;
+  cancelSelectionReads();
+  clearConversation();
   state.serviceInfoSeq = (state.serviceInfoSeq || 0) + 1;
   sideQuestion.clear();
   sourceReview.clear();
@@ -8442,7 +8619,6 @@ function resetOperationalReadModels() {
   try { sessionStorage.removeItem('coder-console-approval-grants'); } catch (_) {}
   state.statuses.clear();
   state.runs.clear();
-  state.transcripts.clear();
   state.cancelingRuns.clear();
   state.cancelingOperatorMessages.clear();
   state.pendingRenderKey = '';
@@ -9078,7 +9254,7 @@ function setView(view, updateHash = true) {
   });
   document.body.dataset.view = normalized;
   const title = $('viewTitle');
-  if (title) title.textContent = normalized === 'tasks' ? (state.selectedDetail ? taskLabel(state.selectedDetail) : t('New task')) : VIEW_TITLES[normalized];
+  if (title) title.textContent = normalized === 'tasks' ? (state.selected ? selectedTitle() : t('New task')) : VIEW_TITLES[normalized];
   if (updateHash) syncRoute();
   if ($('navOpsGroup').querySelector('.active')) {
     $('navOpsGroup').classList.remove('nav-group-collapsed');
@@ -9089,6 +9265,7 @@ function setView(view, updateHash = true) {
 }
 
 function updateMobileComposerInset() {
+  if (!phoneLayout.matches) return;
   const composer = document.querySelector('.chat-composer');
   if (!composer) return;
   // The fixed mobile composer is removed from document flow. Publish its real
@@ -9441,12 +9618,22 @@ function installRailTooltips() {
   document.querySelector('.sidebar')?.addEventListener('scroll', () => hide(owner), { passive: true });
 }
 
+// The phone layout uses page scrolling. Background task updates must never
+// scroll a different view, the navigation drawer or a non-chat tab.
+function chatScroller() {
+  if (phoneLayout.matches && state.selectedDetail && document.body.dataset.view === 'tasks' &&
+      !$('detailPanelChat').hidden && !document.body.classList.contains('navigation-open')) {
+    return document.scrollingElement;
+  }
+  return $('chatScroll');
+}
+
 // Jump-to-latest is the escape hatch back to live output after reading
 // history. Visibility derives from the real scroll geometry rather than
 // render bookkeeping, so it stays correct across full transcript rebuilds.
 function updateScrollToBottomButton() {
   const button = $('scrollToBottomButton');
-  const scroller = $('chatScroll');
+  const scroller = chatScroller();
   if (!button || !scroller) return;
   const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
   button.classList.toggle('hidden', distance < 160);
@@ -9471,22 +9658,22 @@ function install() {
   // file still shows the compatibility warning with mutation surfaces hidden.
   // Only a successful capability gate may remove that fail-closed state.
   state.connection = new AbortController();
+  state.selectionRead = new AbortController();
   studio.install();
   $('browserSupportNotice').classList.add('hidden');
   document.body.classList.remove('browser-unverified');
   applyTheme(localStorage.getItem('coder-console-theme') || document.documentElement.dataset.theme || 'dark');
   installSplitter();
-  const chatScroller = $('chatScroll');
-  if (chatScroller) {
-    chatScroller.addEventListener('scroll', updateScrollToBottomButton, { passive: true });
-    const jumpButton = $('scrollToBottomButton');
-    if (jumpButton) {
-      jumpButton.addEventListener('click', () => {
-        chatScroller.scrollTo({ top: chatScroller.scrollHeight, behavior: 'smooth' });
-        jumpButton.classList.add('hidden');
-      });
-    }
-  }
+  $('retryConversation').addEventListener('click', retryConversation);
+  $('chatScroll').addEventListener('scroll', updateScrollToBottomButton, { passive: true });
+  document.addEventListener('scroll', () => {
+    if (phoneLayout.matches && state.selectedDetail) updateScrollToBottomButton();
+  }, { passive: true });
+  $('scrollToBottomButton').addEventListener('click', () => {
+    const scroller = chatScroller();
+    const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+    scroller.scrollTo({ top: scroller.scrollHeight, behavior });
+  });
   if (desktopBridge && typeof desktopBridge.onLinkError === 'function') {
     desktopBridge.onLinkError((details) => {
       const rawURL = String(details.url || '');
@@ -9569,22 +9756,21 @@ function install() {
       tabs[next].focus();
     });
   });
-  const autosizeComposer = () => {
-    const textarea = $('revisionPrompt');
-    textarea.style.height = 'auto';
-    textarea.style.height = Math.min(Math.max(textarea.scrollHeight, 46), 180) + 'px';
-    updateMobileComposerInset();
-  };
-  $('revisionPrompt').addEventListener('input', () => {
+  $('revisionPrompt').addEventListener('input', ({ target }) => {
+    const receipt = revisionReceipts.pending(state.selectedDetail);
     if (state.selected && !state.editingOperatorMessage) {
-      rememberDraft(state.selected, $('revisionPrompt').value);
-      const receipt = revisionReceipts.pending(state.selectedDetail);
+      rememberDraft(state.selected, target.value);
       if (receipt) receipt.edited = false;
     }
     autosizeComposer();
-    updateRevisionControls();
+    // Normal typing only changes the send controls at the empty/nonempty boundary.
+    if (receipt || state.editingOperatorMessage || !!target.value.trim() !== revisionHasText) updateRevisionControls();
+    updateMobileComposerInset();
   });
-  window.addEventListener('resize', updateMobileComposerInset);
+  window.addEventListener('resize', () => {
+    updateMobileComposerInset();
+    updateScrollToBottomButton();
+  });
   if (typeof ResizeObserver === 'function') {
     const observer = new ResizeObserver(updateMobileComposerInset);
     observer.observe(document.querySelector('.chat-composer'));
