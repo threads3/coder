@@ -718,3 +718,57 @@ func TestOpenInPlaceWithLineBreakInPath(t *testing.T) {
 		t.Fatalf("open in place: %+v, %v", got, err)
 	}
 }
+
+func TestReviewedBranchPinsCommitWithoutWorkingCopy(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, state := filepath.Join(root, "repo"), filepath.Join(root, "state")
+	mustGit(t, root, "init", "-q", "-b", "main", repo)
+	path := filepath.Join(repo, "source")
+	write := func(text string) {
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("base")
+	mustGit(t, repo, "add", "source")
+	commit(t, repo)
+	mustGit(t, repo, "branch", "release/a")
+	ctx := t.Context()
+	branch, head, err := InspectBranch(ctx, repo, "")
+	if err != nil || branch != "main" || head == "" {
+		t.Fatalf("head %q %q: %v", branch, head, err)
+	}
+	for _, ref := range []string{"--help", "main~1", "main^{}", "../other", "refs/heads/main", "hidden", "bad\x00key"} {
+		if _, _, err := InspectBranch(ctx, repo, ref); err == nil {
+			t.Errorf("accepted ref %q", ref)
+		}
+	}
+	write("moved")
+	mustGit(t, repo, "add", "source")
+	commit(t, repo)
+	write("uncommitted")
+	if _, err := PrepareReviewed(ctx, repo, state, "task-older", "", head); !errors.Is(err, ErrBaseChanged) {
+		t.Fatalf("stale review: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(state, "tasks", "task-older")); !os.IsNotExist(err) {
+		t.Error("stale review created a workspace")
+	}
+	branch, base, err := InspectBranch(ctx, repo, "release/a")
+	if err != nil || branch != "release/a" || base != head {
+		t.Fatalf("branch %s %s: %v", branch, base, err)
+	}
+	item, err := PrepareReviewed(ctx, repo, state, "task-ready", branch, head)
+	if err != nil || item.Base != head || item.InPlace {
+		t.Fatalf("reviewed task: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(item.Path, "source"))
+	if err != nil || string(data) != "base" {
+		t.Fatalf("worktree %q: %v", data, err)
+	}
+	if data, err = os.ReadFile(path); err != nil || string(data) != "uncommitted" {
+		t.Fatal("host checkout changed")
+	}
+}

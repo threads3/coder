@@ -1651,7 +1651,7 @@ func waitServiceRunListStatus(t *testing.T, client *http.Client, baseURL, token,
 }
 
 func TestServiceRestoreTrackerShutdownGate(t *testing.T) {
-	tracker := newServiceRestoreTracker()
+	tracker := newServiceWorkTracker()
 	if !tracker.begin() {
 		t.Fatal("initial restore admission rejected")
 	}

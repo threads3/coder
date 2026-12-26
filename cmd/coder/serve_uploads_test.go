@@ -42,7 +42,7 @@ func TestCopyStagedUploadsIntoWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	names, err := copyStagedUploadsIntoWorkspace(state, workspace, []string{id})
+	names, err := copyStagedUploadsIntoWorkspace(state, workspace, []serviceUploadResponse{{ID: id}})
 	if err != nil {
 		t.Fatalf("copy staged uploads: %v", err)
 	}
@@ -63,7 +63,7 @@ func TestCopyStagedUploadsIntoWorkspace(t *testing.T) {
 
 	// A second intake retry with the same id must fail honestly rather than
 	// silently skipping the operator's materials.
-	if _, err := copyStagedUploadsIntoWorkspace(state, workspace, []string{id}); err == nil {
+	if _, err := copyStagedUploadsIntoWorkspace(state, workspace, []serviceUploadResponse{{ID: id}}); err == nil {
 		t.Fatal("reused upload id must fail after consumption")
 	}
 }
@@ -82,7 +82,7 @@ func TestCopyStagedUploadsRefusesCollision(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "existing.csv"), []byte("replacement"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := copyStagedUploadsIntoWorkspace(state, workspace, []string{id}); err == nil {
+	if _, err := copyStagedUploadsIntoWorkspace(state, workspace, []serviceUploadResponse{{ID: id}}); err == nil {
 		t.Fatal("name collision must fail rather than overwrite workspace content")
 	}
 	// The original file is untouched because the copy failed before writing.
@@ -137,7 +137,7 @@ func TestAttachmentBatchRollsBackOnFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, invalid := range []string{"", ".", "..", strings.Repeat("x", 16), id} {
-		if _, err := copyStagedUploadsIntoWorkspace(state, workspace, []string{id, invalid}); err == nil {
+		if _, err := copyStagedUploadsIntoWorkspace(state, workspace, []serviceUploadResponse{{ID: id}, {ID: invalid}}); err == nil {
 			t.Fatalf("accepted invalid or duplicate attachment %q", invalid)
 		}
 		if _, err := os.Stat(filepath.Join(workspace, "report.csv")); !os.IsNotExist(err) {

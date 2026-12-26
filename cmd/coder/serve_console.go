@@ -169,6 +169,8 @@ type serviceArtifactsSummary struct {
 type serviceTaskDetailResponse struct {
 	Brief       *t3.TaskBrief `json:"brief,omitempty"`
 	InputFiles  []string      `json:"input_files,omitempty"`
+	BaseCommit  string        `json:"base_commit,omitempty"`
+	InputReview []string      `json:"input_review,omitempty"`
 	LatestRunID string        `json:"latest_run_id,omitempty"`
 	serviceTaskSummary
 	// RemoteLimitation is explicit product evidence rather than a hidden empty
@@ -784,6 +786,8 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 		serviceTaskSummary:          summary,
 		Artifacts:                   artifacts,
 		InputFiles:                  item.InputFiles,
+		InputReview:                 serviceInputReview(item),
+		BaseCommit:                  item.Base,
 		RestoreHistory:              history,
 		RestoreHistoryError:         historyError,
 		Migration:                   migration,
