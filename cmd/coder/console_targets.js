@@ -593,6 +593,7 @@ const openingReceipt = (() => {
     else records.delete(target);
     persist();
     render();
+    updateQuickSubmit();
   }
   function render() {
     const bar = $('intakeCheck');
@@ -613,7 +614,10 @@ const openingReceipt = (() => {
     dismiss.onclick = () => {
       if (item.task || window.confirm(t('The original task may already exist. Check the session list before starting another. Dismiss this reminder?'))) clear(item.target);
     };
-    bar.replaceChildren(el('span','',agentHosts.label(item.target) + ' · ' + item.text),check,dismiss);
+    const note = el('span', '', agentHosts.label(item.target) + ' · ' + item.text);
+    note.prepend(workIcon(item.task ? 'passed' : 'pending'));
+    bar.classList.toggle('recovered', !!item.task);
+    bar.replaceChildren(note, check, dismiss);
   }
   // Keep an in-memory comparison for this page only. A later correction or
   // even a new attachment with the same name must survive a late receipt.
@@ -627,6 +631,7 @@ const openingReceipt = (() => {
   function hold(target, form, unchanged) {
     const bytes = crypto.getRandomValues(new Uint8Array(16));
     const request_id = Array.from(bytes,n=>n.toString(16).padStart(2,'0')).join('');
+    if (form.id === 'quickIntakeForm' && unchanged()) rememberQuickDraft({ intakeKey: request_id });
     records.set(target, { target, request_id, form, unchanged });
     persist();
     return request_id;
@@ -668,7 +673,16 @@ const openingReceipt = (() => {
       if (!Array.isArray(saved)) return;
       for (const item of saved.slice(0,13)) {
         if (/^[0-9a-f]{32}$/.test(item?.request_id) && (item.target === '' || /^[0-9a-f]{64}$/.test(item.target))) {
-          records.set(item.target, { target:item.target, request_id:item.request_id });
+          const record = { target:item.target, request_id:item.request_id };
+          const draft = drafts.get('');
+          // Match the original tab, host and submission before clearing a
+          // reloaded draft. An edit made while the lookup runs wins too.
+          if (draft?.intakeKey === record.request_id && draft.target === record.target) {
+            record.form = $('quickIntakeForm');
+            const unchanged = snapshot(record.form);
+            record.unchanged = () => drafts.get('')?.intakeKey === record.request_id && unchanged();
+          }
+          records.set(item.target, record);
         }
       }
       readInPairs([...records.values()], lookup).catch(() => {});

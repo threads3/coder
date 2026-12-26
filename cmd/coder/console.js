@@ -1280,10 +1280,10 @@ function renderTasks(warnings) {
 // Never serialize attachments, provider fields or edited approval payloads.
 const draftsKey = 'coder-console-drafts-v1';
 const drafts = new Map();
-function rememberDraft(id, text, project = '', files = []) {
+function rememberDraft(id, text, project = '', files = [], intakeKey) {
   if (!state.token) return;
   drafts.delete(id);
-  if (text || project || files.length) drafts.set(id, { text, project, files, target: id ? undefined : agentHosts.selected() });
+  if (text || project || files.length) drafts.set(id, { text, project, files, intakeKey, target: id ? undefined : agentHosts.selected() });
   while (drafts.size > 20) drafts.delete(drafts.keys().next().value);
   try {
     sessionStorage.setItem(draftsKey, JSON.stringify([...drafts]));
@@ -1293,13 +1293,15 @@ function rememberDraft(id, text, project = '', files = []) {
   }
 }
 
-function rememberQuickDraft() {
+// Only a submitted, unedited home draft carries its opening key through a
+// reload. Ordinary input and attachment changes drop the association.
+function rememberQuickDraft({ intakeKey } = {}) {
   const files = quickAttachments().map((file) => file.name);
   const missing = (state.missingAttachments || []).filter((name) => !files.includes(name));
   const warning = $('attachmentReminder');
   warning.classList.toggle('hidden', !missing.length);
   warning.textContent = missing.length ? t('After a refresh, attach {files} again and repeat any masking.', { files: missing.join(', ') }) : '';
-  rememberDraft('', $('quickPrompt').value, $('quickSource').value, [...missing, ...files]);
+  rememberDraft('', $('quickPrompt').value, $('quickSource').value, [...missing, ...files], intakeKey);
 }
 
 function restoreTabDrafts() {
@@ -1316,7 +1318,10 @@ function restoreTabDrafts() {
   $('quickSource').value = home.project || '';
   if (home.project) setProjectOpen(false);
   state.missingAttachments = Array.isArray(home.files) ? home.files : [];
-  rememberQuickDraft();
+  rememberQuickDraft(home);
+  // Apply the paired "ask" default before receipt recovery snapshots the
+  // form. A later host probe is a refresh, not an edit by the operator.
+  if (agentHosts.selected()) updateCreateFormPreviews();
   updateQuickSubmit();
 }
 
@@ -8172,9 +8177,11 @@ function updateQuickSubmit(event) {
   const host = agentHosts.current();
   const unavailable = agentHosts.selected() && (!host?.online || !host.info?.has_workers || host.info.paired_intake_paused ||
     (host.info.model_setup_required && !form.elements.model.value.trim()));
-  const disabled = !!unavailable || busy || reading || !prompt.value.trim();
+  const held = openingReceipt.active();
+  const disabled = !!unavailable || busy || held || reading || !prompt.value.trim();
   if (submit.disabled !== disabled) submit.disabled = disabled;
   if (event?.target === prompt) return;
+  $('intakeForm').querySelector('button[type="submit"]').disabled = busy || held;
   form.setAttribute('aria-busy', String(sending || reading));
   $('quickFeedback').textContent = busy ? t('Starting task…') : reading ? t('Reading attachments…') : '';
   $('quickAttachButton').disabled = sending || reading;
@@ -8241,24 +8248,22 @@ function showIntakeFieldError(form, err) {
 
 async function postIntake(form, body, result) {
   if (intakeSubmitting() || state.readingAttachments) return;
-  const warning = $('attachmentReminder');
-  if (!warning.classList.contains('hidden') &&
-      !window.confirm(warning.textContent + '\n' + t('Send without the missing attachments?'))) return;
   if (openingReceipt.active()) {
-    await openingReceipt.lookup();
+    $('intakeCheck').querySelector('button')?.focus();
     setMessage(t('Check the earlier task before submitting again.'), false);
     return;
   }
+  const warning = $('attachmentReminder');
+  if (!warning.classList.contains('hidden') &&
+      !window.confirm(warning.textContent + '\n' + t('Send without the missing attachments?'))) return;
   const target = agentHosts.selected();
   const connection = state.connection;
   const files = form.id === 'quickIntakeForm' ? quickAttachments().map(file => ({...file})) : [];
   const sentDraft = JSON.stringify(intakeDraft(form));
   const unchanged = openingReceipt.snapshot(form);
   form.dataset.intakeSubmitting = 'true';
-  const advancedSubmit = $('intakeForm').querySelector('button[type="submit"]');
   // Lock both editors before the asynchronous confirmation and upload steps.
   // Repeated Enter events must not start another confirmation or submission.
-  advancedSubmit.disabled = true;
   updateQuickSubmit();
   try {
     form.querySelectorAll('.field-error-note').forEach((note) => note.remove());
@@ -8316,7 +8321,6 @@ async function postIntake(form, body, result) {
     }
   } finally {
     delete form.dataset.intakeSubmitting;
-    advancedSubmit.disabled = false;
     updateQuickSubmit();
   }
 }
