@@ -1708,6 +1708,7 @@ async function testPairedHost(cdp, tmp, model) {
       window.fetch = async (url, init) => {
         if (!String(url).endsWith('/api/coder/v1/tasks/intake')) return original(url, init);
         window.pairedWrites++;
+        window.pendingDraft = sessionStorage.getItem(draftsKey);
         const accepted = await original(url, init);
         await accepted.text();
         window.fetch = original;
@@ -1722,6 +1723,20 @@ async function testPairedHost(cdp, tmp, model) {
     const tasks = (await apiRequest(base, token, '/coder/v1/tasks')).tasks;
     assert.equal(tasks.length, 1);
     assert.deepEqual(await cdp.evaluate(`[window.pairedWrites,$('quickPrompt').value,quickAttachments().length]`), [1, '', 0]);
+    // Replay the tab state at the lost acknowledgment. A recovered intake
+    // must consume its original draft even if the host defaults arrive late.
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      const draft = new Map(JSON.parse(window.pendingDraft)).get('');
+      return [draft.text, draft.files, draft.target === agentHosts.selected(), !!draft.intakeKey];
+    })()`), ['PAIRED_REPORT', ['source.csv'], true, true]);
+    await cdp.evaluate(`sessionStorage.setItem(draftsKey, window.pendingDraft)`);
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await waitFor(() => cdp.evaluate(`document.readyState === 'complete' && !window.pairedWrites &&
+      agentHosts.current()?.online && !$('intakeCheck').hidden &&
+      $('intakeCheck').querySelector('button')?.textContent === t('Open task')`), 'original receipt after reload', 25000);
+    assert.deepEqual(await cdp.evaluate(`[$('quickPrompt').value, state.missingAttachments.length,
+      $('attachmentReminder').classList.contains('hidden'), $('quickSubmit').disabled]`), ['', 0, true, true]);
+    await runAccessibilityScan(cdp, 'recovered intake');
     await cdp.evaluate(`$('intakeCheck').querySelector('button').click()`);
     await waitFor(async () => {
       await cdp.evaluate('refreshDetail(false)');

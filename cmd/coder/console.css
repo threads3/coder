@@ -5308,7 +5308,14 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 #cloudPair { padding: 0; background: transparent; color: var(--accent); font-size: 13px; }
 .agent-alert { padding: 10px 14px; background: var(--bg-soft); color: var(--text); border-radius: 12px; font-size: 13px; overflow-wrap: anywhere; text-align: left; }
 #agentBanner { margin: 8px auto; max-width: 780px; flex: none; }
-#intakeCheck { margin-bottom: 14px; }
+#intakeCheck { width: 100%; border: 1px solid var(--border); background: var(--panel-strong); }
+#intakeCheck > span { display: flex; align-items: center; gap: 8px; flex-basis: 258px; min-width: 0; }
+#intakeCheck .work-icon { flex: none; width: 18px; height: 18px; color: var(--warning); }
+#intakeCheck.recovered .work-icon { color: var(--success); }
+#intakeCheck .secondary { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+#intakeCheck .secondary:hover { border-color: currentColor; }
+#intakeCheck:not([hidden]) + .home-composer { margin-top: 0; }
+#intakeCheck:not([hidden]) + #intakeForm { margin-top: 14px; }
 .session-host { font-size: 11.5px; font-weight: 500; color: var(--accent); max-width: 100%; display: block; }
 #advancedHost { align-self: flex-start; margin-block: 6px; }
 .agent-alert[hidden], .agent-sheet [hidden], #agentPlacement[hidden], #advancedHost[hidden], #agentHint[hidden],

@@ -59,7 +59,7 @@
     "Offline": "离线",
     "Online": "在线",
     "Open task": "打开任务",
-    "Original task found. No need to send again.": "已找回原任务，无需再次发送。",
+    "Original task found. No need to send again.": "已找回原任务，无需重发。",
     "Pair my cloud host": "配对我的云主机",
     "Preparing the workspace. Do not resend.": "正在准备工作区，请勿重复提交。",
     "Receipt unconfirmed. Check before resending.": "暂时无法确认任务是否已接收，请先核对。",
