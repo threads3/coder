@@ -22,6 +22,11 @@ import (
 func (c serviceControl) installTargets(mux *http.ServeMux, token string) {
 	register := func(pattern string, handler http.HandlerFunc) { mux.Handle(pattern, operatorAuth(token, handler)) }
 	register("GET /coder/v1/targets", c.targets)
+	handoff := c.handoffHandler()
+	register("POST "+handoffReviewPath, handoff)
+	register("POST "+handoffSendPath, handoff)
+	register("POST "+handoffReadPath, c.handoffRead)
+	register("POST "+handoffReceivePath, c.handoffReceive)
 	register("POST /coder/v1/targets/invite", c.targetInvite)
 	register("POST /coder/v1/targets", c.targetPair)
 	register("PUT /coder/v1/targets/{target}", c.targetPort)
@@ -38,7 +43,12 @@ func (c serviceControl) targets(w http.ResponseWriter, r *http.Request) {
 		writeLinkError(w, err)
 		return
 	}
-	writeServiceJSON(w, 200, map[string]any{"targets": targets, "devices": devices, "independent": c.independent, "has_workers": !c.controlOnly})
+	id, err := c.links.LocalID(r.Context())
+	if err != nil {
+		writeLinkError(w, err)
+		return
+	}
+	writeServiceJSON(w, 200, map[string]any{"service_id": id, "targets": targets, "devices": devices, "independent": c.independent, "has_workers": !c.controlOnly})
 }
 
 func writeIntakePaused(w http.ResponseWriter) {
@@ -193,7 +203,10 @@ type pairedDeviceKey struct{}
 
 func (c serviceControl) agentAccess(next http.Handler, token string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !agentRoute(r.Method, r.URL) {
+		// Only a paired coordinator can use the two direct transfer routes.
+		// Neither is exposed by the browser proxy or permits another hop.
+		direct := r.Method == "POST" && (r.URL.EscapedPath() == handoffReadPath || r.URL.EscapedPath() == handoffReceivePath)
+		if !direct && !agentRoute(r.Method, r.URL) {
 			http.NotFound(w, r)
 			return
 		}

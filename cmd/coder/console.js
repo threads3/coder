@@ -1114,6 +1114,7 @@ function highlightSession() {
 }
 
 function renderTasks(warnings) {
+  if (state.selectedDetail) renderBranchLineage(state.selectedDetail);
   const warningBox = $('taskWarnings');
   warningBox.textContent = warnings.length ? warnings.join('\n') : '';
   // Keep history accessible even when a filter hides every match.
@@ -1336,6 +1337,7 @@ async function selectTask(id) {
   }
   cancelSelectionReads();
   state.selected = id;
+  fileHandoff.switchTask();
   agentHosts.banner();
   // Selection is a navigation boundary. Drop the previous detail model and
   // artifact contents before loading the next task; otherwise a slow or
@@ -3683,7 +3685,9 @@ function appendInputMessage(bubble, text) {
   }
   messageReader.append(bubble, text.slice(0, -suffix.length));
   const files = el('div', 'transcript-input-files');
-  files.append(el('span', 'muted', t('Attached at start')));
+  const origin = state.selectedDetail.file_origin;
+  files.append(el('span', 'muted', origin ? t('Copied from a saved version') : t('Attached at start')));
+  if (origin) files.title = new Date(origin.saved_at).toLocaleString() + ' · SHA-256 ' + origin.sha256;
   for (const name of inputs) files.append(el('span', '', name));
   sourceReview.append(files, state.selectedDetail);
   bubble.append(files);
@@ -7149,6 +7153,7 @@ function appendDeliveredFilesSection(view, files) {
         });
         actions.appendChild(revise);
       }
+      fileHandoff.addAction(actions, detail, file.path, () => ({ turn, blob: preview }));
       const copyPath = copyButton(() => file.path, t('Copy path'), t('Copy path'));
       copyPath.title = t('Copy workspace-relative path');
       copyPath.classList.add('copy-workspace-path');
@@ -8823,6 +8828,7 @@ function resetOperationalReadModels() {
   messageReader.close();
   attachmentReview.close();
   revisionReceipts.clear();
+  fileHandoff.reset();
   agentHosts.reset();
   openingReceipt.clear();
   drafts.clear();
@@ -10166,6 +10172,7 @@ function install() {
   restoreTabDrafts();
   revisionReceipts.restore();
   openingReceipt.restore();
+  fileHandoff.connected();
   updateQuickSubmit();
   $('quickPrompt').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
@@ -10357,6 +10364,7 @@ function install() {
   }, 3000);
 }
 
+const fileHandoff = createFileHandoff();
 const studio = createStudio();
 const sideQuestion = createSideQuestion();
 const taskBrief = createTaskBrief();

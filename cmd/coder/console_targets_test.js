@@ -63,3 +63,28 @@ test('route the complete user flow only to the pinned host, never a host in a fi
   assert.throws(()=>ids.route('/coder/v1/tasks/'+key,right));
   assert.throws(()=>ids.original(right,scoped(left,thread)));
 });
+
+test('a copied file links only the two paired endpoints, even with identical task IDs', () => {
+  scope.agentHosts = { location: id => ids.identity(id) || 'local' };
+  scope.taskLabel = row => row.task_id;
+  const links = vm.runInContext(fs.readFileSync(__dirname + '/console_handoff.js', 'utf8') + '\nfileHandoffLinks', scope);
+  const here = 'c'.repeat(64);
+  const origin = { service_id:here, task_id:task, turn:'v1', name:'one.csv', size:9, sha256:'f'.repeat(64) };
+  const local = { task_id:task };
+  const child = { task_id:scoped(left,task), file_origin:origin };
+  const back = { task_id:'task-456', file_origin:{ ...origin, service_id:left } };
+  const namesake = { task_id:scoped(right,task) };
+  const list = [local, child, back, namesake];
+  const summary = (row, items=list, id=here) => Array.from(links(row,items,id), l => [l.id,l.original]);
+  assert.deepEqual(summary(local), [[child.task_id,false]]);
+  assert.deepEqual(summary(child), [[task,true],[back.task_id,false]]);
+  assert.deepEqual(summary(back), [[child.task_id,true]]);
+  assert.deepEqual(summary(namesake), []);
+  assert.deepEqual(summary(back,[local,back,namesake]), []);
+  assert.deepEqual(summary(child,list,''), []);
+  for (const changes of [{ service_id:right }, { task_id:'task-123/path' }, { size:0 }, { sha256:'' }, { name:'../one.csv' }, { turn:null }]) {
+    const bad = { ...child, file_origin:{ ...origin, ...changes } };
+    assert.deepEqual(summary(bad,[local,namesake]), []);
+    assert.deepEqual(summary(local,[bad]), []);
+  }
+});

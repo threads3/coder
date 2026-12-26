@@ -75,18 +75,24 @@ const filePreview = (() => {
     return { rows, cropped };
   }
 
-  async function read(task, path, turn, signal) {
+  async function read(task, path, turn, signal, expected = null) {
     const response = await fetchWorkspaceFile(task, path, turn, signal, true);
     const raw = response.headers.get('X-Coder-File-Check');
     const check = raw ? JSON.parse(raw) : null;
     const size = Number(response.headers.get('Content-Length'));
     const limit = staticPreview.raster.test(path) ? 4 * 1024 * 1024 : textBytes;
-    if (size > limit) {
+    const mismatch = () => new Error(t('This file no longer matches the copy. Open another saved version or check the original task.'));
+    if (expected && (size !== expected.size || size > 2 * 1024 * 1024)) {
+      await response.body?.cancel();
+      throw mismatch();
+    }
+    if (!expected && size > limit) {
       await response.body?.cancel();
       return { size, check };
     }
     const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.length > limit) return { size: bytes.length, check };
+    if (expected && (bytes.length !== expected.size || await sha256HexBytes(bytes.buffer) !== expected.sha256)) throw mismatch();
+    if (bytes.length > limit) return { size: bytes.length, check, blob: expected ? new Blob([bytes]) : undefined };
     let text = null;
     if (bytes.length <= textBytes && !bytes.includes(0)) {
       try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }

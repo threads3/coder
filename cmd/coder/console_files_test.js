@@ -258,3 +258,25 @@ test('sum checks compare exact scaled amounts even beyond Number safe precision'
   rows[1][1] = '€1';
   assert.equal(inspect.checkValues(rows, formula).unknown, 1);
 });
+
+test('following a handoff verifies the selected bytes, including files too large for text preview', async () => {
+  const digest = data => require('node:crypto').createHash('sha256').update(Buffer.from(data)).digest('hex');
+  let bytes = Buffer.from('one');
+  const files = vm.runInNewContext(js + '\nfilePreview;', {
+    Blob, TextDecoder, t: key => key, sha256HexBytes:digest, staticPreview:{ raster:/\.png$/ },
+    fetchWorkspaceFile: async (task, path, turn) => {
+      assert.equal(turn, 'first');
+      return new Response(bytes, { headers:{ 'Content-Length':String(bytes.length) } });
+    },
+  });
+  const read = origin => files.read('task-123','report.csv','first',undefined,origin);
+  const expected = { size:bytes.length, sha256:digest(bytes) };
+  assert.equal((await read(expected)).text,'one');
+  bytes = Buffer.from('two');
+  await assert.rejects(read(expected), /no longer matches/);
+  bytes = Buffer.alloc(600 * 1024, 97);
+  await assert.rejects(read(expected), /no longer matches/);
+  const copy = await read({ size:bytes.length, sha256:digest(bytes) });
+  assert.equal(copy.text, undefined);
+  assert.equal(digest(await copy.blob.arrayBuffer()), digest(bytes));
+});

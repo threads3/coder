@@ -25,7 +25,13 @@ type intakeReservation struct {
 }
 
 func intakeDigest(req serviceIntakeRequest) string {
-	data, _ := json.Marshal(req)
+	var record any = req
+	if file := req.handoff; file != nil {
+		// The verified content digest in Origin binds the exact bytes without
+		// serializing the attachment a second time.
+		record = []any{req, file.Origin, file.Destination}
+	}
+	data, _ := json.Marshal(record)
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }

@@ -34,30 +34,31 @@ import (
 // navigation. Every data endpoint behind the UI still requires the operator
 // token explicitly.
 //
-//go:embed console.html console.js console_select.js console_table.js console_table_review.js console_files.js console_sources.js console_bundle.js console_question.js console_branches.js console_brief.js console_reader.js console_attachments.js console_receipts.js console_review.js console_terminal.js console_preview.js console_cloud.js console_targets.js console_studio.js console_acceptance.js console_markdown.js console_i18n.js console.css
+//go:embed console.html console.js console_select.js console_table.js console_table_review.js console_files.js console_sources.js console_bundle.js console_question.js console_branches.js console_brief.js console_reader.js console_attachments.js console_receipts.js console_review.js console_terminal.js console_preview.js console_cloud.js console_targets.js console_handoff.js console_studio.js console_acceptance.js console_markdown.js console_i18n.js console.css
 var consoleAssets embed.FS
 
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 type serviceTaskSummary struct {
-	TaskID              string `json:"task_id"`
-	Agent               string `json:"agent"`
-	Thread              string `json:"thread_id,omitempty"`
-	Repository          string `json:"repository"`
-	Workspace           string `json:"workspace"`
-	InPlace             bool   `json:"in_place"`
-	Model               string `json:"model,omitempty"`
-	ApprovalMode        string `json:"approval_mode,omitempty"`
-	SessionBackend      string `json:"session_backend,omitempty"`
-	IssueURL            string `json:"issue_url,omitempty"`
-	IssueRepository     string `json:"issue_repository,omitempty"`
-	IssueNumber         int    `json:"issue_number,omitempty"`
-	IssueTitle          string `json:"issue_title,omitempty"`
-	OpeningTitle        string `json:"opening_title,omitempty"`
-	BranchSourceTaskID  string `json:"branch_source_task_id,omitempty"`
-	BranchBoundaryEntry string `json:"branch_boundary_entry,omitempty"`
-	PublishedURL        string `json:"published_url,omitempty"`
-	Checkpoint          string `json:"checkpoint_id,omitempty"`
+	TaskID              string                `json:"task_id"`
+	Agent               string                `json:"agent"`
+	Thread              string                `json:"thread_id,omitempty"`
+	Repository          string                `json:"repository"`
+	Workspace           string                `json:"workspace"`
+	InPlace             bool                  `json:"in_place"`
+	Model               string                `json:"model,omitempty"`
+	ApprovalMode        string                `json:"approval_mode,omitempty"`
+	SessionBackend      string                `json:"session_backend,omitempty"`
+	IssueURL            string                `json:"issue_url,omitempty"`
+	IssueRepository     string                `json:"issue_repository,omitempty"`
+	IssueNumber         int                   `json:"issue_number,omitempty"`
+	IssueTitle          string                `json:"issue_title,omitempty"`
+	OpeningTitle        string                `json:"opening_title,omitempty"`
+	FileOrigin          *workspace.FileOrigin `json:"file_origin,omitempty"`
+	BranchSourceTaskID  string                `json:"branch_source_task_id,omitempty"`
+	BranchBoundaryEntry string                `json:"branch_boundary_entry,omitempty"`
+	PublishedURL        string                `json:"published_url,omitempty"`
+	Checkpoint          string                `json:"checkpoint_id,omitempty"`
 	// ArtifactFiles is the bounded list-level projection of delivered file
 	// names. It exists for the console's session search (C29): users remember
 	// the file a task produced long after forgetting the opening prompt, and
@@ -266,7 +267,7 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "console.html":
 		contentType = "text/html; charset=utf-8"
-	case "console.js", "console_select.js", "console_table.js", "console_table_review.js", "console_files.js", "console_sources.js", "console_bundle.js", "console_question.js", "console_branches.js", "console_brief.js", "console_reader.js", "console_attachments.js", "console_receipts.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_targets.js", "console_studio.js", "console_acceptance.js", "console_markdown.js", "console_i18n.js":
+	case "console.js", "console_select.js", "console_table.js", "console_table_review.js", "console_files.js", "console_sources.js", "console_bundle.js", "console_question.js", "console_branches.js", "console_brief.js", "console_reader.js", "console_attachments.js", "console_receipts.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_targets.js", "console_handoff.js", "console_studio.js", "console_acceptance.js", "console_markdown.js", "console_i18n.js":
 		contentType = "text/javascript; charset=utf-8"
 	case "console.css":
 		contentType = "text/css; charset=utf-8"
@@ -368,6 +369,7 @@ func summarizeServiceTask(w workspace.Workspace, registered bool) serviceTaskSum
 		IssueNumber:         w.IssueNumber,
 		IssueTitle:          w.IssueTitle,
 		OpeningTitle:        w.OpeningTitle,
+		FileOrigin:          w.FileOrigin,
 		BranchSourceTaskID:  w.BranchSourceTaskID,
 		BranchBoundaryEntry: w.BranchBoundaryEntry,
 		PublishedURL:        w.PublishedURL,

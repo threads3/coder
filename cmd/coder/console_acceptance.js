@@ -4,6 +4,7 @@
 // feed user strings to path data, markup, ids or selectors.
 function workIcon(name) {
   const paths = {
+    handoff: 'M9 15l6-6M9 6H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4M12 3h9v9M21 3l-6 6',
     terminal: 'M4 5l7 7-7 7m9 0h7',
     shield: 'M12 2.5c3 2 5.7 2.9 8 3.5v5.4c0 4.6-3 8-8 10.1-5-2.1-8-5.5-8-10.1V6c2.3-.6 5-1.5 8-3.5zM9 12l2 2 4-4',
     pencil: 'M14 5l5 5M4 20l4.5-1 12-12a1.6 1.6 0 0 0 0-2.3l-1.2-1.2a1.6 1.6 0 0 0-2.3 0l-12 12L4 20z',
