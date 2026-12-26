@@ -201,6 +201,42 @@ func TestRecordRejectsUnknownSessionStoreBackend(t *testing.T) {
 	}
 }
 
+func TestProvisioningLockDuringHeaderPublication(t *testing.T) {
+	state := t.TempDir()
+	key := "intake" + strings.Repeat("a", 32)
+	owner, err := LockProvisioningCache(t.Context(), state, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = owner() }()
+
+	// Reproduce the gap between creating a generation and writing its first
+	// line. The creator already holds the file lock throughout that window.
+	files, err := filepath.Glob(filepath.Join(state, "task-locks", "*", "*.jsonl"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("lock generation: %v, %v", files, err)
+	}
+	if err := os.Truncate(files[0], 0); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := LockProvisioningCache(t.Context(), state, key); !LockInUse(err) {
+		if other != nil {
+			_ = other()
+		}
+		t.Fatalf("expected contention while the creator holds the lock, got %v", err)
+	}
+	if err := owner(); err != nil {
+		t.Fatal(err)
+	}
+	// An abandoned generation with no writer is still real corruption.
+	if other, err := LockProvisioningCache(t.Context(), state, key); !errors.Is(err, log.ErrCorrupt) {
+		if other != nil {
+			_ = other()
+		}
+		t.Fatalf("expected corruption after the creator left, got %v", err)
+	}
+}
+
 func TestInPlaceTasksShareCheckoutLock(t *testing.T) {
 	repo, state := t.TempDir(), t.TempDir()
 	mustGit(t, repo, "init", "-q")

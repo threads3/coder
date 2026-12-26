@@ -549,10 +549,12 @@ func lockWithID(ctx context.Context, state, taskID, lockID string) (func() error
 		// conflict contract used by service admission.
 		deadline := time.Now().Add(2 * time.Second)
 		for {
-			// Stat is read-only and therefore cannot steal the creator's write
-			// lock during initialization. Only after the first generation is
-			// visible do we attempt the non-blocking write open.
-			if _, statErr := store.Stat(ctx, lockID); statErr == nil {
+			// Do not contend for ownership before the generation exists. Its
+			// file can be visible just before the creator writes its header,
+			// so a read-only Stat may report ErrCorrupt. Open takes the writer
+			// lock first, then validates again: a live creator is contention
+			// and an abandoned or damaged header still fails closed.
+			if _, statErr := store.Stat(ctx, lockID); statErr == nil || errors.Is(statErr, log.ErrCorrupt) {
 				h, err = store.Open(ctx, lockID, log.ReadWrite)
 				break
 			} else if !errors.Is(statErr, log.ErrNotFound) {
