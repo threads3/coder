@@ -73,7 +73,7 @@ function createStudio() {
     content.classList.toggle('studio-wide', wide);
     $('detailPanelChat').inert = open && !wide;
     if (!task) return;
-    const location = detail.remote ? detail.remote_placement || t('Remote') : (forwardedConsole ? t('Cloud console over SSH') : t('Current service'));
+    const location = agentIDs.identity(id) ? agentHosts.location(id) : detail.remote ? detail.remote_placement || t('Remote') : (forwardedConsole ? t('Cloud console over SSH') : t('Current service'));
     $('studioLocation').textContent = location;
     $('studioHost').title = location + ' · ' + t('Cloud hosts');
     $('studioPath').textContent = detail.workspace || detail.repository || location;
@@ -342,6 +342,8 @@ function createStudio() {
     if (selected === 'changes') {
       const header = el('div', 'studio-line');
       header.append(el('strong', '', t('File changes')), action(t('Open results'), () => $('detailTabArtifacts').click()));
+      const handoff = patchHandoff(detail, data.bytes);
+      if (handoff) body.append(handoff);
       body.append(header);
       if (!renderPatchArtifact(body, text, 'studio')) body.append(el('pre', 'file-preview-text', text));
     } else if (selected === 'files') {
@@ -386,17 +388,18 @@ function createStudio() {
     pending = request;
     body.append(hint(t('loading…')));
     try {
-      const response = await fetch('/coder/v1/tasks/' + encodeURIComponent(task) + '/artifacts/patch.diff',
+      const response = await fetch(agentIDs.route('/coder/v1/tasks/' + encodeURIComponent(task) + '/artifacts/patch.diff').path,
         { signal: request.signal, cache: 'no-store', headers: authHeaders() });
       if (!response.ok) throw new Error(String(response.status));
       if (Number(response.headers.get('Content-Length')) > 800000) {
         await response.body?.cancel();
         throw new Error(t('Large patch. Open Results to review it in sections.'));
       }
-      const text = await response.text();
+      const bytes = await response.arrayBuffer();
+      const text = new TextDecoder().decode(bytes);
       if (pending !== request || state.selected !== task) return;
       if (text.length > 200000) throw new Error(t('Large patch. Open Results to review it in sections.'));
-      cached = { text, files: mergePatchDuplicateSections(parsePatchArtifactFiles(text)) };
+      cached = { bytes, text, files: mergePatchDuplicateSections(parsePatchArtifactFiles(text)) };
       body.replaceChildren();
       renderFiles(detail, cached, selected);
     } catch (err) {

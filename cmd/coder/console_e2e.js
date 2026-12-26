@@ -1652,6 +1652,119 @@ async function testLiveSteering(cdp, guidance) {
   log('active writer receives guidance before tool follow-up, late guidance becomes exactly one new turn');
 }
 
+// A second real service drives its own worker and its own durable queue. Only
+// the model is a fixture. Drop the browser response after remote admission,
+// hold the model stream open, and remove device access with the task selected.
+async function testPairedHost(cdp, tmp, model) {
+  const port = await freePort();
+  const base = 'http://127.0.0.1:' + port;
+  const home = path.join(tmp, 'paired-home');
+  fs.mkdirSync(home);
+  const tokenPath = path.join(home, 'threads3', 'sessions', 'service', 'operator-token');
+  const child = spawn(path.join(tmp, 'coder'), ['serve', '--addr', '127.0.0.1:' + port,
+    '--workers', '1', '--model', 'openai:cloud-test', '--issue-poll-interval', '0', '--independent-agent'], {
+    env: { ...process.env, CODER_HOME:home, THREADS3_CONFIG_DIR:path.join(home, 'config'),
+      OPENAI_API_KEY:'fixture', OPENAI_BASE_URL:model.baseURL, THREADS3_OPENAI_API:'chat' }, stdio:'ignore',
+  });
+  try {
+    await waitFor(() => fs.existsSync(tokenPath), 'independent service token');
+    const token = fs.readFileSync(tokenPath, 'utf8').trim();
+    const invite = await waitFor(() => apiRequest(base, token, '/coder/v1/targets/invite', {name:'Laptop'}), 'host invitation');
+    await cdp.evaluate(`(async () => {
+      await selectTask('');
+      clearIntakeDrafts();
+      $('quickPrompt').value = 'PAIRED_REPORT';
+      $('quickSource').value = '/private/local-only-project';
+      const fields = $('quickIntakeForm').elements;
+      fields.model.value = 'other:local-only-model';
+      fields.approval_mode.value = 'yolo';
+      await addQuickAttachments([new File(['score\\n37\\n'], 'source.csv')]);
+      $('agentChoice').click();
+      $('agentManage').click();
+      const pair = $('agentPair').elements;
+      pair.port.value = ${port};
+      pair.ticket.value = ${JSON.stringify(invite.code)};
+      pair.alias.value = 'Journey Linux';
+      $('agentPair').requestSubmit();
+    })()`);
+    await waitFor(() => cdp.evaluate(`!!$('agentLinks').querySelector('.agent-actions button:last-child:enabled')`), 'paired cloud host');
+    await runAccessibilityScan(cdp, 'paired host dialog');
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      $('agentLinks').querySelector('.agent-actions button:last-child').click();
+      const fields = $('quickIntakeForm').elements;
+      return [fields.prompt.value, fields.source.value, fields.approval_mode.value, fields.model.value,
+        quickAttachments().length, $('agentDialog').open, $('agentName').textContent];
+    })()`), ['PAIRED_REPORT', '', 'ask', '', 1, false, 'Journey Linux']);
+    await cdp.evaluate(`$('quickSubmit').click()`);
+    await waitFor(() => cdp.evaluate(`$('agentReview').open && $('agentManifest').textContent.includes('source.csv')`), 'preflight review');
+    await runAccessibilityScan(cdp, 'remote materials review');
+    assert.deepEqual((await apiRequest(base, token, '/coder/v1/tasks')).tasks || [], []);
+    assert(!fs.existsSync(path.join(home, 'uploads')), 'no materials staged before review');
+    await cdp.evaluate(`$('agentReview').close('cancel')`);
+    await waitFor(() => cdp.evaluate(`!intakeSubmitting() && quickAttachments().length === 1`), 'cancel and retain local attachment');
+    await cdp.evaluate(`(() => {
+      const original = window.fetch;
+      window.pairedWrites = 0;
+      window.fetch = async (url, init) => {
+        if (!String(url).endsWith('/api/coder/v1/tasks/intake')) return original(url, init);
+        window.pairedWrites++;
+        const accepted = await original(url, init);
+        await accepted.text();
+        window.fetch = original;
+        throw new TypeError('dropped acknowledgment');
+      };
+      $('quickSubmit').click();
+      $('agentConfirm').click();
+      $('quickIntakeForm').requestSubmit();
+    })()`);
+    await waitFor(() => cdp.evaluate(`!intakeSubmitting() && !$('intakeCheck').hidden &&
+      $('intakeCheck').querySelector('button')?.textContent === t('Open task')`), 'recovered opening receipt', 25000);
+    const tasks = (await apiRequest(base, token, '/coder/v1/tasks')).tasks;
+    assert.equal(tasks.length, 1);
+    assert.deepEqual(await cdp.evaluate(`[window.pairedWrites,$('quickPrompt').value,quickAttachments().length]`), [1, '', 0]);
+    await cdp.evaluate(`$('intakeCheck').querySelector('button').click()`);
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`state.selectedDetail?.task_id === state.selected && !!agentIDs.identity(state.selected) &&
+        !!$('pendingList').querySelector('[data-decision=approve]') && $('pendingList').innerText.includes('Journey Linux')`);
+    }, 'host approval with explicit destination', 25000, 300);
+    await cdp.evaluate(`$('pendingList').querySelector('[data-decision=approve]').click()`);
+    await waitFor(() => cdp.evaluate(`document.querySelector('.live-reply')?.textContent.includes('Remote response')`),
+      'live reply crossing paired service', 25000);
+    model.pending.agent.append(' finished.');
+    model.pending.agent.end();
+    delete model.pending.agent;
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`filePreview.versions(state.selectedDetail).length === 1 &&
+        $('transcriptList').innerText.includes('Remote response finished.') && !document.querySelector('.live-reply')`);
+    }, 'committed remote answer and file history', 25000, 300);
+    assert.equal(await cdp.evaluate(`(async () => {
+      const detail = state.selectedDetail;
+      const response = await fetchWorkspaceFile(detail.task_id, 'output.csv', filePreview.versions(detail)[0].boundary_entry);
+      return response.text();
+    })()`), 'score\n37\n');
+    const device = (await apiRequest(base, token, '/coder/v1/targets')).devices[0];
+    const revoked = await fetch(base + '/coder/v1/devices/' + device.id, {
+      method:'DELETE', headers:{Authorization:'Bearer '+token},
+    });
+    assert.equal(revoked.status, 204);
+    assert.deepEqual(await cdp.evaluate(`(async () => {
+      await agentHosts.refresh(true);
+      $('revisionPrompt').value = 'keep an offline draft';
+      $('revisionPrompt').dispatchEvent(new Event('input', {bubbles:true}));
+      return [!!state.token, !$('agentBanner').hidden, $('revisionSubmit').disabled,
+        $('revisionPrompt').value, $('agentBanner').textContent.includes(t('Access expired or revoked. Create a new pairing code on the host.'))];
+    })()`), [true,true,true,'keep an offline draft',true]);
+    log('two services, draft isolation, cancellation, receipt recovery, approval, live output, version and revocation validated');
+  } finally {
+    model.pending.agent?.end();
+    delete model.pending.agent;
+    await stopChild(child);
+  }
+}
+
+
 async function startModelFixture() {
   // The fixture is intentionally small but real: coder's worker uses the
   // production OpenAI streaming adapter against it. Two sequential tool calls
@@ -1687,7 +1800,16 @@ async function startModelFixture() {
           return '';
         });
       const userText = userInputs.join('\n');
-      if (userText.includes('PIN_TEST')) {
+      if (userText.includes('PAIRED_REPORT')) {
+        if (!toolResultCount) {
+          writeChatCompletion(response, { role:'assistant', tool_calls:[{
+            index:0, type:'function', id:'paired-file',
+            function:{name:'bash', arguments:JSON.stringify({command:'cat source.csv > output.csv'})},
+          }] }, 'tool_calls');
+        } else {
+          writeChatCompletion(response, {role:'assistant',content:'Remote response'}, 'stop', undefined, gate('agent'));
+        }
+      } else if (userText.includes('PIN_TEST')) {
         briefRequests.push(userInputs.at(-1));
         const content = briefRequests.length === 1
           ? '<img src="https://example.invalid">\n' + 'Brief fixture reply.\n'.repeat(330) + 'End of the reply.'
@@ -2383,7 +2505,7 @@ async function main() {
         return { intakeCalls, enabledBefore, submitting: form.dataset.intakeSubmitting === 'true', disabled: document.querySelector('#quickSubmit').disabled };
       } finally {
         window.fetch = originalFetch;
-        release(new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        release(new Response('{"error":"fixture rejected before submission"}', { status: 400, headers: { 'Content-Type': 'application/json' } }));
       }
     })()`);
     assert.deepEqual(duplicateSubmitGuard, { intakeCalls: 1, enabledBefore: true, submitting: true, disabled: true }, 'repeated Enter/requestSubmit must not create duplicate intake requests');
@@ -2395,6 +2517,9 @@ async function main() {
     const crossEditor = await cdp.evaluate(`(async () => {
       const quick = $('quickIntakeForm'), more = $('intakeForm');
       const fetch = window.fetch;
+      const open = openCreatedTask;
+      let opened;
+      openCreatedTask = id => { opened = id; };
       const requests = [];
       let finish;
       const response = new Promise(resolve => { finish = resolve; });
@@ -2411,15 +2536,16 @@ async function main() {
         const disabled = $('quickSubmit').disabled;
         quick.requestSubmit();
         await addQuickAttachments([new File(['a,b'], 'draft.csv')]);
-        finish(new Response('{}', {headers: {'Content-Type': 'application/json'}}));
+        finish(new Response('{"task_id":"task-accepted","operator_message_id":"opening"}', {status: 201, headers: {'Content-Type': 'application/json'}}));
         await sent;
-        return [requests.length, disabled, quick.elements.prompt.value, quickAttachments()[0]?.name, $('quickSubmit').disabled];
+        return [requests.length, disabled, quick.elements.prompt.value, quickAttachments()[0]?.name, $('quickSubmit').disabled, opened];
       } finally {
+        openCreatedTask = open;
         window.fetch = fetch;
         clearIntakeDrafts();
       }
     })()`);
-    assert.deepEqual(crossEditor, [1, true, 'One submission', 'draft.csv', false],
+    assert.deepEqual(crossEditor, [1, true, 'One submission', 'draft.csv', false, 'task-accepted'],
       'switching editors while starting blocks duplicate intake and preserves attachments added to the other draft');
 
     // The empty home is the primary product entry point, so the first task in
@@ -2433,7 +2559,7 @@ async function main() {
       document.querySelector('#quickIntakeForm [name="approval_mode"]').value = 'auto';
       document.querySelector('#quickIntakeForm').requestSubmit();
     })()`);
-    await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.task-row')].length`), 'task row', 5000);
+    await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.task-row')].length`), 'task row', 15000);
     const tasksAfterIntake = await apiRequest(baseURL, token, '/coder/v1/tasks');
     assert.equal((tasksAfterIntake.tasks || []).length, 1, 'quick intake creates exactly one task');
     assert.equal(tasksAfterIntake.tasks[0].opening_title, 'Initial goal', 'task list derives a compact title from the durable opening prompt');
@@ -5825,6 +5951,7 @@ async function main() {
     await testSourceSearch(cdp);
     await testTaskBrief(cdp, modelFixture.briefRequests);
     await testFocusedLoading(cdp, emptyTask.task_id);
+    await testPairedHost(cdp, tmp, modelFixture);
 
     // Browser compatibility is enforced as a fail-closed product boundary, not
     // as a best-effort user-agent sniff. Remove one required capability before

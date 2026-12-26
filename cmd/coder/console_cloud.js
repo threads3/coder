@@ -63,7 +63,8 @@ function installCloudDialog() {
     status.textContent = message;
   }
 
-  function showStatus({ phase, target }) {
+  function showStatus({ phase, target, localPort: forwardedPort }) {
+    if (phase === 'connected' && forwardedPort) agentHosts.forward(forwardedPort, target.host);
     active = ['connecting', 'connected'].includes(phase);
     $('cloudActions').hidden = !active;
     form.hidden = active;
@@ -192,6 +193,7 @@ function installCloudDialog() {
   document.querySelectorAll('[data-cloud-open]').forEach(button => button.addEventListener('click', () => {
     if (!state.token) return;
     showNavigation(false);
+    if (button.id === 'studioHost' && agentIDs.identity(state.selected)) return agentHosts.open();
     modal.showModal();
     if (!active) ($('cloudSaved').hidden ? form.elements.host : profiles).focus();
     else (focus.hidden ? disconnect : focus).focus();
@@ -229,6 +231,7 @@ function installCloudDialog() {
       return notice(t('Choose another local port between 1024 and 65535.'), true);
     }
     notice('');
+    agentHosts.forward(local, target.host);
     $('cloudCommand').textContent = 'ssh -F /dev/null -NTax -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -L 127.0.0.1:' +
       local + ':127.0.0.1:' + target.service + ' -p ' + target.port + ' -l ' + target.user + ' ' + target.host;
     $('cloudForwarded').href = 'http://127.0.0.1:' + local + '/coder/console/?via=ssh';
