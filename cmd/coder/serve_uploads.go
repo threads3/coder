@@ -9,15 +9,20 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"unicode"
+
+	"github.com/threads3/coder/internal/safety"
+	"github.com/threads3/coder/internal/workspace"
 )
 
 const (
@@ -32,9 +37,10 @@ type serviceUploadRequest struct {
 }
 
 type serviceUploadResponse struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Size int    `json:"size"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Size   int    `json:"size"`
+	Digest string `json:"sha256"`
 }
 
 // sanitizeUploadName confines the staged file to a bare basename. Anything
@@ -50,6 +56,41 @@ func sanitizeUploadName(name string) (string, error) {
 		return "", fmt.Errorf("file name %q must be a plain name without path separators", trimmed)
 	}
 	return trimmed, nil
+}
+
+// Common credential and browser-profile names should never leave the local
+// service as paired attachments. This is a filename check, not a content scan.
+func allowedAgentFile(name string) bool {
+	clean, err := sanitizeUploadName(name)
+	if err != nil || clean != name || safety.SensitiveWorkspaceFile(name) {
+		return false
+	}
+	switch strings.ToLower(name) {
+	case "credentials", "credentials.json", "cookies", "cookies.sqlite", "login data", "operator-token":
+		return false
+	}
+	return true
+}
+
+func validateUploadManifest(req serviceIntakeRequest, paired bool) error {
+	if len(req.Uploads) > 0 && len(req.UploadIDs) > 0 || len(req.Uploads)+len(req.UploadIDs) > serviceUploadMaxCount {
+		return errors.New("invalid attachment list")
+	}
+	names := make(map[string]bool)
+	ids := make(map[string]bool)
+	for _, entry := range req.Uploads {
+		name, err := sanitizeUploadName(entry.Name)
+		if err != nil || name != entry.Name || names[name] || paired && !allowedAgentFile(name) {
+			return errors.New("invalid or repeated attachment name")
+		}
+		if len(entry.ID) != 16 || strings.Trim(entry.ID, "0123456789abcdef") != "" || ids[entry.ID] ||
+			entry.Size <= 0 || entry.Size > serviceUploadMaxBytes ||
+			len(entry.Digest) != sha256.Size*2 || strings.Trim(entry.Digest, "0123456789abcdef") != "" {
+			return errors.New("invalid attachment metadata")
+		}
+		names[name], ids[entry.ID] = true, true
+	}
+	return nil
 }
 
 func serviceUploadsDir(state string) string {
@@ -71,6 +112,10 @@ func (c serviceControl) uploadIntakeFile(w http.ResponseWriter, r *http.Request)
 	name, err := sanitizeUploadName(request.Name)
 	if err != nil {
 		writeServiceFieldError(w, http.StatusBadRequest, "file", "upload_name_invalid", err.Error())
+		return
+	}
+	if r.Context().Value(pairedDeviceKey{}) == true && !allowedAgentFile(name) {
+		writeServiceFieldError(w, 400, "file", "protected_attachment", "remove the protected attachment before sending")
 		return
 	}
 	content, err := base64.StdEncoding.DecodeString(request.ContentBase64)
@@ -102,7 +147,8 @@ func (c serviceControl) uploadIntakeFile(w http.ResponseWriter, r *http.Request)
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("stage upload bytes: %w", err))
 		return
 	}
-	writeServiceJSON(w, http.StatusOK, serviceUploadResponse{ID: id, Name: name, Size: len(content)})
+	digest := sha256.Sum256(content)
+	writeServiceJSON(w, http.StatusOK, serviceUploadResponse{ID: id, Name: name, Size: len(content), Digest: hex.EncodeToString(digest[:])})
 }
 
 // stagedUpload resolves an upload id back to its staged file, verifying the
@@ -115,6 +161,9 @@ func stagedUpload(state, id string) (string, string, error) {
 		return "", "", errors.New("invalid upload id")
 	}
 	dir := filepath.Join(serviceUploadsDir(state), id)
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return "", "", errors.New("staged attachment unavailable")
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return "", "", fmt.Errorf("staged upload %s is unavailable: %w", id, err)
@@ -122,19 +171,23 @@ func stagedUpload(state, id string) (string, string, error) {
 	if len(entries) != 1 || !entries[0].Type().IsRegular() {
 		return "", "", fmt.Errorf("staged upload %s is corrupt (expected exactly one file)", id)
 	}
-	return filepath.Join(dir, entries[0].Name()), entries[0].Name(), nil
+	name, err := sanitizeUploadName(entries[0].Name())
+	if err != nil || name != entries[0].Name() {
+		return "", "", errors.New("invalid staged filename")
+	}
+	return filepath.Join(dir, name), name, nil
 }
 
 // copyStagedUploadsIntoWorkspace materializes the operator's attachments at
 // the workspace root. Copy-then-clean keeps staging idempotent for retries
 // while ensuring consumed single-use materials do not linger in the state
 // directory beyond the intake that referenced them.
-func copyStagedUploadsIntoWorkspace(state, workspacePath string, uploadIDs []string) (names []string, err error) {
-	if len(uploadIDs) > serviceUploadMaxCount {
+func copyStagedUploadsIntoWorkspace(state, workspacePath string, uploads []serviceUploadResponse) (names []string, err error) {
+	if len(uploads) > serviceUploadMaxCount {
 		return nil, fmt.Errorf("at most %d attachments per task", serviceUploadMaxCount)
 	}
-	names = make([]string, 0, len(uploadIDs))
-	created := make([]string, 0, len(uploadIDs))
+	names = make([]string, 0, len(uploads))
+	created := make([]string, 0, len(uploads))
 	defer func() {
 		if err != nil {
 			for _, target := range created {
@@ -142,14 +195,27 @@ func copyStagedUploadsIntoWorkspace(state, workspacePath string, uploadIDs []str
 			}
 		}
 	}()
-	for _, id := range uploadIDs {
-		source, name, err := stagedUpload(state, id)
+	for _, entry := range uploads {
+		source, name, err := stagedUpload(state, entry.ID)
 		if err != nil {
 			return nil, err
 		}
-		content, err := os.ReadFile(source)
+		fileIn, err := os.Open(source)
 		if err != nil {
+			return nil, fmt.Errorf("open staged upload %s: %w", name, err)
+		}
+		content, readErr := io.ReadAll(io.LimitReader(fileIn, serviceUploadMaxBytes+1))
+		if err := errors.Join(readErr, fileIn.Close()); err != nil {
 			return nil, fmt.Errorf("read staged upload %s: %w", name, err)
+		}
+		if len(content) == 0 || len(content) > serviceUploadMaxBytes {
+			return nil, errors.New("invalid staged attachment size")
+		}
+		if entry.Digest != "" {
+			digest := sha256.Sum256(content)
+			if entry.Name != name || entry.Size != len(content) || hex.EncodeToString(digest[:]) != entry.Digest {
+				return nil, errors.New("attachment changed after upload")
+			}
 		}
 		target := filepath.Join(workspacePath, name)
 		file, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -166,8 +232,44 @@ func copyStagedUploadsIntoWorkspace(state, workspacePath string, uploadIDs []str
 		}
 		names = append(names, name)
 	}
-	for _, id := range uploadIDs {
-		_ = os.RemoveAll(filepath.Join(serviceUploadsDir(state), id))
+	for _, upload := range uploads {
+		_ = os.RemoveAll(filepath.Join(serviceUploadsDir(state), upload.ID))
 	}
 	return names, nil
+}
+
+// Compare only the bounded inputs in the accepted manifest. A missing,
+// unreadable or replaced file needs review, even if the patch is empty.
+// These are the workspace copies, never paths on the submitting computer.
+func serviceInputReview(item workspace.Workspace) []string {
+	if len(item.InputDigests) == 0 {
+		return nil
+	}
+	root, err := os.OpenRoot(item.Path)
+	if err != nil {
+		return item.InputFiles
+	}
+	defer root.Close()
+	var review []string
+	for _, name := range item.InputFiles {
+		if !inputMatches(root, name, item.InputDigests[name]) {
+			review = append(review, name)
+		}
+	}
+	return review
+}
+
+func inputMatches(root *os.Root, name, want string) bool {
+	info, err := root.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > serviceUploadMaxBytes {
+		return false
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	sum := sha256.New()
+	n, err := io.Copy(sum, io.LimitReader(file, serviceUploadMaxBytes+1))
+	return err == nil && n == info.Size() && hex.EncodeToString(sum.Sum(nil)) == want
 }

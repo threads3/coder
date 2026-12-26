@@ -124,6 +124,7 @@ const t = (text, vars, locale) => window.coderI18n ? window.coderI18n.t(text, va
 // replaces it. Keep the initial value so clearing the operator token can
 // remove every piece of authenticated operational data without depending on
 // another successful read from the service.
+const agentHosts = createAgentHosts();
 const defaultWorkerNotice = $('workerNotice').textContent;
 
 function loopbackHost() {
@@ -312,6 +313,14 @@ async function api(path, options = {}) {
     throw new Error(t('refusing to send a bearer token over non-loopback plain HTTP'));
   }
   const connection = state.connection;
+  const routed = agentIDs.route(path, options.target);
+  const peer = routed.target && agentHosts.get(routed.target);
+  if (routed.target && options.method && options.method !== 'GET' && !path.endsWith('/receipt') &&
+      !agentHosts.online(routed.target)) {
+    const offline = new Error(t('Host offline. Check SSH and reconnect. No local fallback.'));
+    offline.status = 409;
+    throw offline;
+  }
   const headers = authHeaders();
   let body;
   if (options.bodyText !== undefined) {
@@ -319,13 +328,15 @@ async function api(path, options = {}) {
     body = options.bodyText;
   } else if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
-    body = JSON.stringify(options.body);
+    const value = options.body;
+    body = JSON.stringify(routed.target && value?.thread_id ?
+      { ...value, thread_id:agentIDs.original(routed.target, value.thread_id) } : value);
   }
   let response;
   try {
     const method = options.method || 'GET';
     const signal = options.signal || (method === 'GET' ? connection.signal : undefined);
-    response = await fetch(path, { method, headers, body, signal, priority: options.priority });
+    response = await fetch(routed.path, { method, headers, body, signal, priority: options.priority });
   } catch (err) {
     // A type error here means the loopback service itself is unreachable —
     // almost always a closed terminal or a crashed coder serve. Raw fetch
@@ -351,6 +362,10 @@ async function api(path, options = {}) {
       fieldError.status = response.status;
       fieldError.field = field;
       fieldError.code = code;
+      if (field === 'target') {
+        fieldError.message = agentHosts.message(fieldError);
+        if (peer && !options.probing) agentHosts.unavailable(peer, fieldError);
+      }
       throw fieldError;
     }
     if (response.status === 401) {
@@ -368,7 +383,7 @@ async function api(path, options = {}) {
   if (response.status === 204) return null;
   const data = await response.json();
   if (connection.signal.aborted) throw new DOMException('Connection changed', 'AbortError');
-  return data;
+  return agentIDs.project(routed.target, path, data);
 }
 
 function el(tag, className, text) {
@@ -649,7 +664,7 @@ async function refreshSessionRows() {
   if (state.pollingSessions) return;
   const connection = state.connection;
   state.pollingSessions = true;
-  const rows = state.tasks.filter(row => row.thread_id).reverse();
+  const rows = state.tasks.filter(row => row.thread_id && !agentHosts.isOffline(row.task_id)).reverse();
   const priority = row => {
     if (row.archived_at) return 2;
     const thread = state.statuses.get(row.task_id);
@@ -689,14 +704,14 @@ async function refreshTasks(options) {
   state.refreshing = true;
   try {
     const list = api('/coder/v1/tasks');
+    if (!options?.listOnly || agentIDs.identity(state.selected)) agentHosts.refresh();
     refreshServiceInfo().catch(report);
     refreshOperations().catch(report);
     const data = await list;
     if (connection !== state.connection) return;
-    state.tasks = data.tasks || [];
     state.taskWarnings = data.warnings || [];
+    agentHosts.local(data.tasks || []);
     updateBranchProvisionRequests();
-    renderTasks(state.taskWarnings);
     // Restore the link before scheduling older sessions. Detail polling
     // fetches the selected status once, independently of worker discovery.
     const restore = !state.routeRestored && !state.selected;
@@ -1105,7 +1120,7 @@ function renderTasks(warnings) {
   document.querySelector('.tasks-card').classList.toggle('hidden', !state.tasks.length && !warnings.length && !state.taskFilter);
   const rows = $('taskRows');
   const key = JSON.stringify([state.taskFilter, state.archivedGroupOpen, state.tasks,
-    state.tasks.map(task => threadListProjectionKey(state.statuses.get(task.task_id)))]);
+    state.tasks.map(task => [threadListProjectionKey(state.statuses.get(task.task_id)), agentHosts.isOffline(task.task_id), agentHosts.location(task.task_id)])]);
   if (key === state.taskRowsKey && rows.firstChild) {
     highlightSession();
     return;
@@ -1125,7 +1140,7 @@ function renderTasks(warnings) {
     // prompt. The list response carries a bounded projection; tasks without
     // recorded deliveries simply contribute nothing.
     const artifactNames = Array.isArray(task.artifact_files) ? task.artifact_files.join(' ') : '';
-    return [task.task_id, taskLabel(task), task.opening_title, taskContextValue(task), task.repository, task.model, task.approval_mode, thread.status, artifactNames, task.remote ? 'remote' : 'local']
+    return [task.task_id, taskLabel(task), task.opening_title, taskContextValue(task), task.repository, task.model, task.approval_mode, thread.status, artifactNames, agentHosts.location(task.task_id), task.remote || agentIDs.identity(task.task_id) ? 'remote' : 'local']
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
@@ -1213,7 +1228,8 @@ function renderTasks(warnings) {
 
     const top = el('div', 'task-row-top');
     const pendingCount = thread && Array.isArray(thread.pending) ? thread.pending.length : 0;
-    top.appendChild(pendingCount ? statusBadge('paused', t('Needs review')) :
+    const host = agentIDs.identity(task.task_id);
+    top.appendChild(agentHosts.isOffline(task.task_id) ? statusBadge('unknown', t('Offline')) : pendingCount ? statusBadge('paused', t('Needs review')) :
       statusBadge(thread?.status || (task.thread_id ? 'loading' : 'queued')));
     top.appendChild(el('div', 'task-row-title', taskLabel(task)));
     if (pendingCount) top.appendChild(el('span', 'pending-count', String(pendingCount)));
@@ -1248,6 +1264,7 @@ function renderTasks(warnings) {
     item.title = task.task_id + '\n' + taskContextValue(task) + (artifactBits ? '\n' + artifactBits : '');
 
     item.append(top, contextLine, meta);
+    if (host) item.append(el('span', 'session-host', agentHosts.location(task.task_id)));
     rows.appendChild(item);
     if (task.task_id === focusID) item.focus({ preventScroll: true });
   }
@@ -1266,7 +1283,7 @@ const drafts = new Map();
 function rememberDraft(id, text, project = '', files = []) {
   if (!state.token) return;
   drafts.delete(id);
-  if (text || project || files.length) drafts.set(id, { text, project, files });
+  if (text || project || files.length) drafts.set(id, { text, project, files, target: id ? undefined : agentHosts.selected() });
   while (drafts.size > 20) drafts.delete(drafts.keys().next().value);
   try {
     sessionStorage.setItem(draftsKey, JSON.stringify([...drafts]));
@@ -1294,6 +1311,7 @@ function restoreTabDrafts() {
   } catch (_) {}
   const home = drafts.get('');
   if (!home) return;
+  agentHosts.restore(home.target);
   $('quickPrompt').value = home.text;
   $('quickSource').value = home.project || '';
   if (home.project) setProjectOpen(false);
@@ -1313,6 +1331,7 @@ async function selectTask(id) {
   }
   cancelSelectionReads();
   state.selected = id;
+  agentHosts.banner();
   // Selection is a navigation boundary. Drop the previous detail model and
   // artifact contents before loading the next task; otherwise a slow or
   // failed detail request would leave artifact controls bound to the prior
@@ -1928,7 +1947,7 @@ async function connectTranscriptStream(stream) {
     }
     const path = '/v1/threads/' + encodeURIComponent(stream.threadID) +
       '/entries/stream?from=' + encodeURIComponent(String(Math.max(0, record.nextFrom)));
-    const response = await fetch(path, {
+    const response = await fetch(agentIDs.route(path).path, {
       headers: authHeaders(),
       signal: stream.controller.signal,
     });
@@ -3280,14 +3299,26 @@ function updateCreateFormPreviews() {
     summary.append(t('New tasks use'), el('strong', '', info.default_model));
     if (sources[info.model_source]) summary.append(el('span', 'model-origin', sources[info.model_source]));
   }
-  document.querySelectorAll('input[name="model"]:is([list="modelSpecOptions"], [data-suggestions="modelSpecOptions"])').forEach((input) => {
-    input.placeholder = info.default_model ? t('Service default: {model}', { model: info.default_model }) : t('service default');
+  const advancedModel = $('intakeForm').elements.model;
+  // Local provider suggestions do not describe a paired service.
+  if (agentHosts.selected()) delete advancedModel.dataset.suggestions;
+  else if (!advancedModel.hasAttribute('list')) advancedModel.dataset.suggestions = 'modelSpecOptions';
+  document.querySelectorAll('input[name="model"]:is([list="modelSpecOptions"], [data-suggestions="modelSpecOptions"]), #intakeForm input[name="model"]').forEach((input) => {
+    const model = input.closest('#quickIntakeForm, #intakeForm') ? agentHosts.info().default_model : info.default_model;
+    input.placeholder = model ? t('Service default: {model}', { model }) : t('service default');
   });
   document.querySelectorAll('select[name="approval_mode"]').forEach((select) => {
     let note = select.parentElement.querySelector('.approval-mode-note');
     if (!note) {
       note = el('div', 'approval-mode-note muted small');
       select.parentElement.appendChild(note);
+    }
+    if (select.closest('#quickIntakeForm, #intakeForm')) {
+      // A paired request never silently inherits "no confirmation" from
+      // another machine, including after a form reset or draft restore.
+      const remote = !!agentHosts.selected();
+      select.options[0].hidden = remote;
+      if (remote && !select.value) select.value = 'ask';
     }
     const chosen = select.value || info.default_approval_mode || 'ask';
     const meta = approvalModeMeta(chosen);
@@ -4504,6 +4535,11 @@ function updatePublishControls() {
   const title = $('publishActionTitle');
   const button = $('publishButton');
   const hint = $('publishHint');
+  if (agentIDs.identity(detail.task_id)) {
+    button.disabled = true;
+    hint.textContent = t('Review the patch here. Publish from the host console.');
+    return;
+  }
   if (!detail.task_id) {
     title.textContent = t('Publish reviewed patch');
     button.disabled = true;
@@ -4552,7 +4588,7 @@ function evidenceHasValidationSignals(evidence) {
 function onlyAttachmentPaths(detail) {
   const patch = detail?.artifacts?.patch;
   const paths = patch?.file_names;
-  return !!(paths?.length && !patch.excluded_files && paths.length === patch.files &&
+  return !!(!detail.input_review?.length && paths?.length && !patch.excluded_files && paths.length === patch.files &&
     paths.every(path => detail.input_files?.includes(path)));
 }
 
@@ -4597,6 +4633,10 @@ function detailTabsRelevant(detail) {
 
 function renderDetailTabs(detail) {
   const relevant = detailTabsRelevant(detail);
+  if (agentIDs.identity(detail?.task_id)) {
+    relevant.operations = false;
+    relevant.delivery = false;
+  }
   let visibleCount = 0;
   document.querySelectorAll('[data-detail-tab]').forEach((button) => {
     const tab = button.dataset.detailTab;
@@ -4631,7 +4671,7 @@ function renderChatDeliveryNudge(detail) {
   const publicationEntry = state.publications.get(detail.task_id) || {};
   const publication = publicationEntry.data || {};
   const published = !!(publication.published_url || detail.published_url);
-  const canDeliver = !detail.remote && !detail.in_place && !!detail.issue_url;
+  const canDeliver = !agentIDs.identity(detail.task_id) && !detail.remote && !detail.in_place && !!detail.issue_url;
   const thread = state.statuses.get(detail.task_id) || {};
   const runs = state.runs.get(detail.task_id) || {};
   if (!published && detail.branch_source_task_id && detail.branch_boundary_entry && !detail.latest_run_id &&
@@ -4709,6 +4749,11 @@ function renderChatDeliveryNudge(detail) {
         ? t('{artifacts} reflect the workspace so far. The task is paused for your decision; final output may differ.', { artifacts: parts.join(t(' and ')) })
         : t('{artifacts} reflect the workspace so far and may still change before completion.', { artifacts: parts.join(t(' and ')) });
       button.textContent = t('Preview interim results');
+    } else if (completed && detail.input_review?.length) {
+      nudge.classList.add('interim');
+      $('chatDeliveryTitle').textContent = t('Check the original attachments');
+      $('chatDeliveryCopy').textContent = t('Changed or unavailable in this workspace: {files}', { files:detail.input_review.join(', ') });
+      button.textContent = t('Open results');
     } else if (completed && checks && checks.status !== 'passed') {
       nudge.classList.add('interim');
       $('chatDeliveryTitle').textContent = t('Files saved · checks incomplete');
@@ -5513,7 +5558,7 @@ function renderApprovalNode(container, key, request, path, threadID) {
   // approval for bash"); the friendly localized headline already carries that
   // meaning, so the raw string stays as audit evidence inside Technical
   // details instead of confronting a first-time operator in the subtitle.
-  const subtitle = [shell && !nestedKeys.length ? '' : request.tool, request.agent ? t('delegated to {agent}', { agent: request.agent }) : ''].filter(Boolean).join(' · ');
+  const subtitle = [agentIDs.identity(threadID) ? agentHosts.label(agentIDs.identity(threadID)) : '', shell && !nestedKeys.length ? '' : request.tool, request.agent ? t('delegated to {agent}', { agent: request.agent }) : ''].filter(Boolean).join(' · ');
   if (subtitle) headCopy.appendChild(el('div', 'approval-subtitle', subtitle));
   head.appendChild(headCopy);
   node.appendChild(head);
@@ -6920,7 +6965,7 @@ function workspaceFileURL(taskID, relPath, turn = '', inspect = false) {
 }
 
 async function fetchWorkspaceFile(taskID, relPath, turn, signal, inspect = false) {
-  const response = await fetch(workspaceFileURL(taskID, relPath, turn, inspect), { headers: authHeaders(), cache: 'no-store', signal });
+  const response = await fetch(agentIDs.route(workspaceFileURL(taskID, relPath, turn, inspect)).path, { headers: authHeaders(), cache: 'no-store', signal });
   if (turn && response.status === 404) throw new Error(t('No copy at this point, or the file exceeds the 8 MiB history limit.'));
   if (!response.ok) {
     let message = response.status + ' ' + response.statusText;
@@ -6931,6 +6976,26 @@ async function fetchWorkspaceFile(taskID, relPath, turn, signal, inspect = false
     throw new Error(message);
   }
   return response;
+}
+
+// Bind the handoff to the actual bytes used to render the diff. A later
+// turn may replace patch.diff while an earlier review is still open.
+function patchHandoff(detail, bytes) {
+  if (!detail?.base_commit || detail.empty_workspace || !bytes?.byteLength) return null;
+  const row = el('div', 'patch-handoff');
+  const source = el('span');
+  const commit = el('code', '', detail.base_commit.slice(0, 12));
+  commit.title = detail.base_commit;
+  source.append(workIcon('branch'), t('Base commit'), commit);
+  const download = el('button', 'secondary download-patch', t('Download patch'));
+  download.prepend(workIcon('download'));
+  download.type = 'button';
+  download.onclick = () => {
+    if (!download.isConnected || state.selected !== detail.task_id) return;
+    downloadBlob(new Blob([bytes], {type:'application/octet-stream'}), 'patch.diff');
+  };
+  row.append(source, download);
+  return row;
 }
 
 function downloadBlob(blob, filename) {
@@ -7603,7 +7668,7 @@ async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = t
   view.textContent = t('loading…');
   try {
     if (!state.token) throw new Error(t('paste the operator token first'));
-    const response = await fetch(url, {
+    const response = await fetch(agentIDs.route(url).path, {
       headers: authHeaders(),
     });
     if (!response.ok) {
@@ -7651,6 +7716,10 @@ async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = t
     state.openArtifact = openKey;
     state.openArtifactTask = taskID;
     renderArtifact(artifactName, text, truncated, markReviewed, openKey);
+    if (openKey === 'patch.diff') {
+      const handoff = patchHandoff(detail, bytes);
+      if (handoff) view.prepend(handoff);
+    }
     // Auto-open one output in a standalone task. Do not count the
     // materials supplied by the operator as additional outputs.
     if (reviewIntent && openKey === 'patch.diff' && detail.empty_workspace && !detail.remote && !detail.issue_url && !truncated) {
@@ -7764,6 +7833,7 @@ function clearIntakeDrafts(submitted, sentDraft) {
     if (form === quick && (state.readingAttachments || quickAttachments().length || state.missingAttachments?.length)) return false;
     return JSON.stringify(intakeDraft(form)) === mirroredIntake;
   };
+  agentHosts.clearPaths();
   if (clear(advanced)) advanced.reset();
   if (clear(quick)) {
     state.missingAttachments = [];
@@ -7815,6 +7885,9 @@ function intakePayloadFromForm(data, useCombinedSource) {
   const body = intakeFields(data, useCombinedSource);
   if (!body.prompt && !body.issue_url) return { error: t('describe the task or provide an issue URL before starting coder') };
   if (body.prompt && body.issue_url) return { error: t('pass either a task prompt or an issue URL, not both') };
+  if (agentHosts.selected() && (body.clone_url || body.placement)) {
+    return { error: t('Choose an existing folder on the host. Worker pools and clone URLs are separate.') };
+  }
   if (!body.placement && body.clone_url) return { error: t('clone intake requires a target execution-domain placement') };
   if (body.placement && Boolean(body.repo) === Boolean(body.clone_url)) return { error: t('remote intake requires exactly one of repository path or clone URL') };
   return { body };
@@ -7847,7 +7920,7 @@ function updateQuickContext() {
   if (project && $('projectFields').classList.contains('hidden')) chip($('projectToggle'), project);
   const target = placement.value.trim();
   if (target) chip($('quickOptions'), t('Remote target · {name}', { name: target }));
-  const mode = approval.value || state.serviceInfo?.default_approval_mode;
+  const mode = approval.value || (agentHosts.selected() ? 'ask' : state.serviceInfo?.default_approval_mode);
   const meta = approvalModeMeta(mode);
   if (approval.value || meta.danger || meta.caution) {
     chip($('quickOptions'), meta.label, meta.danger ? 'danger' : meta.caution ? 'caution' : '');
@@ -7864,14 +7937,17 @@ function updateQuickModel() {
   const override = $('quickIntakeForm').elements.model.value.trim();
   const info = state.serviceInfo;
   const base = info?.model_setup_required ? '' : info?.default_model || '';
-  const model = override || base;
+  const remote = agentHosts.selected();
+  const hostInfo = agentHosts.info();
+  const model = override || (remote ? (hostInfo.model_setup_required ? '' : hostInfo.default_model || '') : base);
   const name = $('navModelName');
   name.hidden = !base && !info?.model_setup_required;
   name.textContent = name.hidden ? '' : base ? shortModel(base) : t('Set up a model');
   name.title = base ? t('Default model') + ' · ' + base : name.textContent;
   $('navModelTitle').textContent = base ? t('Default model') : t('Models');
   button.hidden = !model;
-  $('setupNotice').classList.toggle('hidden', !info?.model_setup_required || !!override);
+  $('quickModelPanel').querySelector('[data-view-link="models"]').hidden = !!remote;
+  $('setupNotice').classList.toggle('hidden', !!remote || !info?.model_setup_required || !!override);
   button.classList.toggle('configured', !!override);
   $('quickModelLabel').textContent = shortModel(model);
   button.title = (override ? t('Task model') : t('Default model')) + ' · ' + model;
@@ -7888,7 +7964,8 @@ function chooseQuickModel(spec) {
 
 function renderQuickModels() {
   const current = $('quickIntakeForm').elements.model.value.trim();
-  const base = state.serviceInfo?.model_setup_required ? '' : state.serviceInfo?.default_model || '';
+  const hostInfo = agentHosts.info();
+  const base = hostInfo.model_setup_required ? '' : hostInfo.default_model || '';
   const reset = $('quickDefaultModel');
   const list = $('quickChoices');
   list.replaceChildren();
@@ -7902,7 +7979,7 @@ function renderQuickModels() {
   row(reset, base, t('Default model'), !current);
   // Presets are suggestions for configured providers, never a live catalog.
   const specs = new Set();
-  for (const name of Object.keys(state.modelConfig?.providers || {})) {
+  for (const name of (agentHosts.selected() ? [base.split(':')[0]] : Object.keys(state.modelConfig?.providers || {}))) {
     for (const model of MODEL_PROVIDER_PRESETS[name]?.models || []) specs.add(name + ':' + model);
   }
   specs.delete(base);
@@ -7927,7 +8004,7 @@ function positionQuickPanel(panel) {
   const height = viewport?.height || window.innerHeight;
   const width = viewport?.width || window.innerWidth;
   const model = panel.id === 'quickModelPanel';
-  const trigger = model && $('quickModel').hidden
+  const trigger = panel.id === 'agentPicker' ? $('agentChoice') : model && $('quickModel').hidden
     ? $('setupNotice').querySelector('[popovertarget]') : $(model ? 'quickModel' : 'quickOptions');
   const box = trigger.getBoundingClientRect();
   const left = width < 540 ? (width - panel.offsetWidth) / 2 : model ? box.right - panel.offsetWidth : box.left;
@@ -7959,6 +8036,7 @@ function openQuickPanel(panel) {
   if (nativeQuickPanels) return panel.showPopover();
   closeQuickPanels();
   if (panel.id === 'quickModelPanel') renderQuickModels();
+  if (panel.id === 'agentPicker') agentHosts.choices();
   panel.classList.add('inline-open');
   document.querySelectorAll('[popovertarget="' + panel.id + '"]').forEach(button => button.setAttribute('aria-expanded', 'true'));
   panel.scrollIntoView({ block: 'nearest' });
@@ -8019,7 +8097,7 @@ function installQuickControls() {
     approval.value = '';
     placement.dispatchEvent(new Event('input'));
     updateCreateFormPreviews();
-    placement.focus();
+    if (!agentHosts.selected()) placement.focus();
   });
   const model = $('quickCustomModel');
   const apply = () => {
@@ -8060,6 +8138,7 @@ function installQuickControls() {
   for (const panel of form.querySelectorAll('.quick-panel')) {
     panel.addEventListener('beforetoggle', (event) => {
       if (event.newState === 'open' && panel.id === 'quickModelPanel') renderQuickModels();
+      if (event.newState === 'open' && panel.id === 'agentPicker') agentHosts.choices();
     });
     panel.addEventListener('toggle', () => {
       if (panel.matches(':popover-open')) {
@@ -8090,7 +8169,10 @@ function updateQuickSubmit(event) {
   const sending = form.dataset.intakeSubmitting === 'true';
   const reading = !!state.readingAttachments;
   const busy = intakeSubmitting();
-  const disabled = busy || reading || !prompt.value.trim();
+  const host = agentHosts.current();
+  const unavailable = agentHosts.selected() && (!host?.online || !host.info?.has_workers || host.info.paired_intake_paused ||
+    (host.info.model_setup_required && !form.elements.model.value.trim()));
+  const disabled = !!unavailable || busy || reading || !prompt.value.trim();
   if (submit.disabled !== disabled) submit.disabled = disabled;
   if (event?.target === prompt) return;
   form.setAttribute('aria-busy', String(sending || reading));
@@ -8110,6 +8192,8 @@ function updateQuickSubmit(event) {
 // "repo" — and the draft survives untouched.
 function intakeFieldErrorCopy(code) {
   switch (code) {
+    case 'base_changed':
+      return t('The branch moved. Check the new commit before sending again.');
     case 'repo_not_absolute':
       return t('Use the full absolute path, for example /Users/me/project — or leave it empty to create a fresh workspace.');
     case 'repo_not_found':
@@ -8160,23 +8244,43 @@ async function postIntake(form, body, result) {
   const warning = $('attachmentReminder');
   if (!warning.classList.contains('hidden') &&
       !window.confirm(warning.textContent + '\n' + t('Send without the missing attachments?'))) return;
+  if (openingReceipt.active()) {
+    await openingReceipt.lookup();
+    setMessage(t('Check the earlier task before submitting again.'), false);
+    return;
+  }
+  const target = agentHosts.selected();
+  const connection = state.connection;
+  const files = form.id === 'quickIntakeForm' ? quickAttachments().map(file => ({...file})) : [];
   const sentDraft = JSON.stringify(intakeDraft(form));
+  const unchanged = openingReceipt.snapshot(form);
   form.dataset.intakeSubmitting = 'true';
   const advancedSubmit = $('intakeForm').querySelector('button[type="submit"]');
-  // Intake creates durable workspace state before it returns, so there is no
-  // client-side idempotency key that can make a second concurrent POST cheap
-  // or invisible. Key-repeat can re-enter requestSubmit even while the submit
-  // control is disabled. Both editors can show the same pending draft.
+  // Lock both editors before the asynchronous confirmation and upload steps.
+  // Repeated Enter events must not start another confirmation or submission.
   advancedSubmit.disabled = true;
   updateQuickSubmit();
   try {
     form.querySelectorAll('.field-error-note').forEach((note) => note.remove());
     form.querySelectorAll('.field-invalid').forEach((node) => node.classList.remove('field-invalid'));
-    if (form.id === 'quickIntakeForm' && quickAttachments().length) {
-      body.upload_ids = await stageQuickAttachments();
+    if (target && !await reviewAgentInput(agentHosts.current(), body, files)) return;
+    if (connection !== state.connection || target !== agentHosts.selected()) return;
+    const receipts = !body.placement && (target || state.serviceInfo?.intake_receipts !== false);
+    if (files.length) {
+      const uploaded = await stageQuickAttachments(files, target, receipts, connection);
+      if (receipts) body.uploads = uploaded;
+      else body.upload_ids = uploaded.map(file => file.id);
       $('quickFeedback').textContent = t('Starting task…');
     }
-    const out = await api('/coder/v1/tasks/intake', { method: 'POST', body });
+    if (connection !== state.connection || target !== agentHosts.selected()) return;
+    if (receipts) body.request_id = openingReceipt.hold(target, form, unchanged);
+    const out = await api('/coder/v1/tasks/intake', { method: 'POST', body, target });
+    if (connection !== state.connection) return;
+    if (receipts && (!out.task_id || !out.operator_message_id)) {
+      await openingReceipt.lookup();
+      return;
+    }
+    if (receipts) openingReceipt.clear(target);
     if (result) {
       result.classList.remove('hidden');
       result.textContent = JSON.stringify(out, null, 2);
@@ -8194,10 +8298,20 @@ async function postIntake(form, body, result) {
       refreshTasks();
     } else if (out.task_id) {
       openCreatedTask(out.task_id);
-      showChatNotice(t('task queued'));
+      showChatNotice(!target ? t('task queued') : agentHosts.current()?.info?.independent_agent
+        ? t('{host} received the task. Its operator confirms it can run independently. Approval pauses work.', {host:agentHosts.label(target)})
+        : t('{host} received the task. Keep this computer online until host dependencies are verified.', {host:agentHosts.label(target)}));
     } else refreshTasks();
   } catch (err) {
-    if (!showIntakeFieldError(form, err)) {
+    if (connection !== state.connection) return;
+    if (body.request_id && (!err.status || err.status >= 500)) {
+      await openingReceipt.lookup();
+      return;
+    }
+    if (body.request_id) openingReceipt.clear(target);
+    if (err.code === 'intake_conflict') {
+      setMessage(t('This receipt belongs to different input. Your draft is unchanged. Check the session list.'));
+    } else if (!showIntakeFieldError(form, err)) {
       setMessage(t('Could not start the task: {error}', { error: err.message }));
     }
   } finally {
@@ -8319,15 +8433,22 @@ async function readQuickAttachments(files) {
   }
 }
 
-async function stageQuickAttachments() {
-  const files = quickAttachments();
-  const ids = [];
+async function stageQuickAttachments(files, target, verify, connection) {
+  const uploads = [];
   for (const file of files) {
-    $('quickFeedback').textContent = t('Uploading attachment {index} of {total}…', { index: ids.length + 1, total: files.length });
-    const out = await api('/coder/v1/uploads', { method: 'POST', body: { name: file.name, content_base64: file.contentBase64 } });
-    ids.push(out.id);
+    if (connection !== state.connection) throw new DOMException('Connection changed', 'AbortError');
+    $('quickFeedback').textContent = t('Uploading attachment {index} of {total}…', { index: uploads.length + 1, total: files.length });
+    const out = await api('/coder/v1/uploads', { method: 'POST', target, body: { name: file.name, content_base64: file.contentBase64 } });
+    if (verify) {
+      const bytes = Uint8Array.from(atob(file.contentBase64), c => c.charCodeAt(0));
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      if (out.name !== file.name || out.size !== bytes.length || out.sha256 !== Array.from(digest,n=>n.toString(16).padStart(2,'0')).join('')) {
+        throw new Error(t('Attachment verification failed. No task was started.'));
+      }
+    }
+    uploads.push({ id:out.id, name:file.name, size:file.size, sha256:out.sha256 });
   }
-  return ids;
+  return uploads;
 }
 
 async function submitQuickIntake(event) {
@@ -8338,7 +8459,7 @@ async function submitQuickIntake(event) {
   if (parsed.error) {
     setMessage(parsed.error);
     if (!String(new FormData(form).get('prompt') || '').trim()) $('quickPrompt').focus();
-    else if (!form.elements.placement.value.trim()) {
+    else if (!agentHosts.selected() && !form.elements.placement.value.trim()) {
       openQuickPanel($('quickOptionsPanel'));
       form.elements.placement.focus();
     } else {
@@ -8353,7 +8474,7 @@ async function submitQuickIntake(event) {
     form.elements.placement.focus();
     return;
   }
-  if (state.serviceInfo?.model_setup_required && !parsed.body.placement && !parsed.body.model) {
+  if (!agentHosts.selected() && state.serviceInfo?.model_setup_required && !parsed.body.placement && !parsed.body.model) {
     $('setupNotice').querySelector('button').click();
     $('modelNameInput').focus();
     return;
@@ -8366,7 +8487,7 @@ function updateRestoreControls() {
   const button = $('restoreButton');
   const hint = $('restoreHint');
   if (!button || !hint) return;
-  const available = !!(detail.task_id && detail.checkpoint_id && !detail.in_place && !detail.remote);
+  const available = !!(detail.task_id && !agentIDs.identity(detail.task_id) && detail.checkpoint_id && !detail.in_place && !detail.remote);
   button.disabled = !available || state.restoringCheckpoint;
   // Audit-entry recovery buttons are rendered independently of the primary
   // restore button, so update them here as well. This prevents a second
@@ -8563,7 +8684,7 @@ function updateRevisionControls() {
   $('cancelRevisionEdit').disabled = !!state.queueingRevision;
   const unresolved = revisionReceipts.sync(detail, editing);
   const briefChanged = taskBrief.sync(detail, receipt);
-  submit.disabled = briefChanged || !detail.task_id || !detail.thread_id || state.queueingRevision || unresolved || !hasText || (!!editing && !editingStillSafe);
+  submit.disabled = agentHosts.isOffline(detail.task_id) || briefChanged || !detail.task_id || !detail.thread_id || state.queueingRevision || unresolved || !hasText || (!!editing && !editingStillSafe);
   if (!detail.task_id) hint.textContent = '';
   else if (!detail.thread_id) hint.textContent = t('This task has no service thread, so chat input cannot be admitted.');
   else if (editing) {
@@ -8630,7 +8751,7 @@ function revisionURL(task) {
 async function submitRevision(event, retry = null) {
   event.preventDefault();
   const detail = state.selectedDetail;
-  if (!detail || state.queueingRevision) return;
+  if (!detail || state.queueingRevision || agentHosts.isOffline(detail.task_id)) return;
   const prompt = $('revisionPrompt').value;
   if (!prompt.trim()) {
     setMessage(t('message text is required'));
@@ -8698,6 +8819,8 @@ function resetOperationalReadModels() {
   messageReader.close();
   attachmentReview.close();
   revisionReceipts.clear();
+  agentHosts.reset();
+  openingReceipt.clear();
   drafts.clear();
   try { sessionStorage.removeItem(draftsKey); } catch (_) {}
   state.recoveryDraftTask = '';
@@ -9376,6 +9499,7 @@ function setView(view, updateHash = true) {
     else link.removeAttribute('aria-current');
   });
   document.body.dataset.view = normalized;
+  openingReceipt.render();
   const title = $('viewTitle');
   if (title) title.textContent = normalized === 'tasks' ? (state.selected ? selectedTitle() : t('New task')) : VIEW_TITLES[normalized];
   if (updateHash) syncRoute();
@@ -9973,6 +10097,7 @@ function install() {
     setView('tasks');
     if (!state.selected) $('quickPrompt').focus();
   });
+  agentHosts.install();
   installQuickControls();
   $('newConversationButton').addEventListener('click', compose);
   const composer = $('quickIntakeForm');
@@ -10036,6 +10161,7 @@ function install() {
   $('quickSource').addEventListener('input', rememberQuickDraft);
   restoreTabDrafts();
   revisionReceipts.restore();
+  openingReceipt.restore();
   updateQuickSubmit();
   $('quickPrompt').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {

@@ -242,7 +242,7 @@ function installCloud({ ipcMain, BrowserWindow, dialog }, owner, origin) {
       await remote.loadURL(url.href + '?via=ssh');
       if (active !== connection) return;
       remote.show();
-      connection.status = { phase: 'connected', target };
+      connection.status = { phase: 'connected', target, localPort: Number(url.port) };
       send(connection.status);
     } catch (err) {
       if (active === connection) stop(['timeout', 'wrong-service'].includes(err.message) ? err.message : 'failed');

@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/threads3/coder/internal/agentlink"
 	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
@@ -31,21 +32,25 @@ import (
 // These endpoints let a local operator register work created after startup and
 // submit one reviewed intake request without restarting the worker process.
 type serviceControl struct {
-	state     string
-	service   *t3.Service
-	launch    taskLaunchSettings
-	tokenFile string
+	links            *agentlink.Links
+	controlOnly      bool
+	independent      bool
+	pauseAgentIntake bool
+	state            string
+	service          *t3.Service
+	launch           taskLaunchSettings
+	tokenFile        string
 	// githubWebhookSecret/Wake configure the unauthenticated-by-operator-token
 	// GitHub ingress edge. The secret remains process memory only; the wake is a
 	// best-effort scheduling hint and is never a durable admission authority.
 	githubWebhookSecret []byte
 	githubWebhookWake   chan<- serviceIssueWebhookWake
-	// restoreOps is shared by pointer because the HTTP handler intentionally
+	// detachedWork is shared by pointer because the HTTP handler intentionally
 	// copies this small configuration struct into method values. Production
 	// shutdown waits on it before closing service stores or exiting; tests that
 	// construct the control plane directly may leave it nil because they never
 	// simulate process shutdown.
-	restoreOps *serviceRestoreTracker
+	detachedWork *serviceWorkTracker
 	// issuePollInterval rides the watches response because the creation form
 	// cannot honestly preview automation cost without it: "every N seconds"
 	// is a fact of the running service, not copy the console may invent (C38).
@@ -54,27 +59,27 @@ type serviceControl struct {
 	issuePollInterval time.Duration
 }
 
-// serviceRestoreTracker separates the destructive rollback lifecycle from the
+// serviceWorkTracker separates durable intake and restore lifecycles from the
 // HTTP server's fixed graceful-shutdown deadline. Closing the gate and then
 // waiting are separate operations so HTTP shutdown can proceed concurrently:
-// handlers already inside restore are counted to completion, while a handler
+// handlers already preparing a workspace are counted to completion. A handler
 // scheduled after the gate closes rejects before touching the workspace. This
 // avoids the Add/Wait race a bare WaitGroup would have when process shutdown
 // starts while a request goroutine has not reached the handler body yet.
-type serviceRestoreTracker struct {
+type serviceWorkTracker struct {
 	mu      sync.Mutex
 	cond    *sync.Cond
 	active  int
 	closing bool
 }
 
-func newServiceRestoreTracker() *serviceRestoreTracker {
-	tracker := &serviceRestoreTracker{}
+func newServiceWorkTracker() *serviceWorkTracker {
+	tracker := &serviceWorkTracker{}
 	tracker.cond = sync.NewCond(&tracker.mu)
 	return tracker
 }
 
-func (t *serviceRestoreTracker) begin() bool {
+func (t *serviceWorkTracker) begin() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closing {
@@ -84,7 +89,7 @@ func (t *serviceRestoreTracker) begin() bool {
 	return true
 }
 
-func (t *serviceRestoreTracker) done() {
+func (t *serviceWorkTracker) done() {
 	t.mu.Lock()
 	t.active--
 	if t.active == 0 {
@@ -93,13 +98,13 @@ func (t *serviceRestoreTracker) done() {
 	t.mu.Unlock()
 }
 
-func (t *serviceRestoreTracker) closeForShutdown() {
+func (t *serviceWorkTracker) closeForShutdown() {
 	t.mu.Lock()
 	t.closing = true
 	t.mu.Unlock()
 }
 
-func (t *serviceRestoreTracker) wait() {
+func (t *serviceWorkTracker) wait() {
 	t.mu.Lock()
 	for t.active != 0 {
 		t.cond.Wait()
@@ -107,44 +112,46 @@ func (t *serviceRestoreTracker) wait() {
 	t.mu.Unlock()
 }
 
-func (c serviceControl) beginRestore() bool {
-	if c.restoreOps == nil {
+func (c serviceControl) beginDetachedWork() bool {
+	if c.detachedWork == nil {
 		return true
 	}
-	return c.restoreOps.begin()
+	return c.detachedWork.begin()
 }
 
-func (c serviceControl) endRestore() {
-	if c.restoreOps != nil {
-		c.restoreOps.done()
+func (c serviceControl) endDetachedWork() {
+	if c.detachedWork != nil {
+		c.detachedWork.done()
 	}
 }
 
-func (c serviceControl) closeRestoresForShutdown() {
-	if c.restoreOps != nil {
-		c.restoreOps.closeForShutdown()
+func (c serviceControl) closeWorkForShutdown() {
+	if c.detachedWork != nil {
+		c.detachedWork.closeForShutdown()
 	}
 }
 
-func (c serviceControl) waitRestores() {
-	if c.restoreOps != nil {
-		c.restoreOps.wait()
+func (c serviceControl) waitForWork() {
+	if c.detachedWork != nil {
+		c.detachedWork.wait()
 	}
 }
 
 type serviceIntakeRequest struct {
-	Repo         string `json:"repo"`
-	CloneURL     string `json:"clone_url,omitempty"`
-	Placement    string `json:"placement,omitempty"`
-	Prompt       string `json:"prompt,omitempty"`
-	IssueURL     string `json:"issue_url,omitempty"`
-	Model        string `json:"model,omitempty"`
-	ApprovalMode string `json:"approval_mode,omitempty"`
-	InPlace      bool   `json:"in_place,omitempty"`
-	// UploadIDs references staged operator attachments (POST /coder/v1/uploads)
-	// copied into the fresh workspace before the first turn. Local intake only:
-	// remote provisioning has no honest byte-transport story in v0 and rejects
-	// them explicitly rather than silently dropping the operator's materials.
+	RequestID    string                  `json:"request_id,omitempty"`
+	BaseCommit   string                  `json:"base_commit,omitempty"`
+	BaseBranch   string                  `json:"base_branch,omitempty"`
+	Uploads      []serviceUploadResponse `json:"uploads,omitempty"`
+	Repo         string                  `json:"repo"`
+	CloneURL     string                  `json:"clone_url,omitempty"`
+	Placement    string                  `json:"placement,omitempty"`
+	Prompt       string                  `json:"prompt,omitempty"`
+	IssueURL     string                  `json:"issue_url,omitempty"`
+	Model        string                  `json:"model,omitempty"`
+	ApprovalMode string                  `json:"approval_mode,omitempty"`
+	InPlace      bool                    `json:"in_place,omitempty"`
+	// Legacy single-service clients can still provide IDs alone. Paired
+	// requests must bind each ID to a reviewed filename, size and digest.
 	UploadIDs []string `json:"upload_ids,omitempty"`
 }
 
@@ -319,7 +326,13 @@ type servicePlacementDecommissionResponse struct {
 // cannot rely on the inner adapter routing accidentally matching first.
 func (c serviceControl) handler(token string, framework http.Handler) http.Handler {
 	mux := http.NewServeMux()
+	if c.links == nil {
+		c.links = agentlink.New(c.state)
+	}
+	c.installTargets(mux, token)
 	c.installConsole(mux, token)
+	mux.Handle("POST /coder/v1/projects/inspect", operatorAuth(token, http.HandlerFunc(c.inspectProject)))
+	mux.Handle("POST /coder/v1/tasks/intake/receipt", operatorAuth(token, http.HandlerFunc(c.intakeReceipt)))
 	mux.Handle("POST /coder/v1/uploads", operatorAuth(token, http.HandlerFunc(c.uploadIntakeFile)))
 	mux.Handle("GET /coder/v1/service", operatorAuth(token, http.HandlerFunc(c.serviceInfo)))
 	mux.Handle("POST /coder/v1/tasks/intake", operatorAuth(token, http.HandlerFunc(c.intake)))
@@ -356,7 +369,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	mux.Handle("GET /coder/v1/placements/decommissioned", operatorAuth(token, http.HandlerFunc(c.decommissionedPlacements)))
 	mux.Handle("POST /coder/v1/placements/decommission", operatorAuth(token, http.HandlerFunc(c.decommissionPlacement)))
 	mux.Handle("/", framework)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Product endpoints routed outside the framework need the same rotation
 		// boundary. Intake/revise admit new durable work; restore is destructive
 		// operational mutation whose safety preflight must inspect one coherent
@@ -375,6 +388,14 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 			}
 		}
 		mux.ServeHTTP(w, r)
+	})
+	paired := c.agentAccess(local, token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			c.links.Channel(w, r, paired)
+			return
+		}
+		local.ServeHTTP(w, r)
 	})
 }
 
@@ -677,11 +698,11 @@ func (c serviceControl) restore(w http.ResponseWriter, r *http.Request) {
 	// critical section. Process shutdown may otherwise finish its fixed HTTP
 	// grace period while preflight or Git I/O is still in progress; serveCommand
 	// waits for this tracker before closing stores or exiting.
-	if !c.beginRestore() {
+	if !c.beginDetachedWork() {
 		writeServiceError(w, http.StatusServiceUnavailable, errors.New("service is shutting down"))
 		return
 	}
-	defer c.endRestore()
+	defer c.endDetachedWork()
 	if r.Method != http.MethodPost {
 		writeServiceError(w, http.StatusMethodNotAllowed, errors.New("restore requires POST"))
 		return
@@ -1324,6 +1345,12 @@ func (c serviceControl) serviceInfo(w http.ResponseWriter, r *http.Request) {
 	writeServiceJSON(w, http.StatusOK, map[string]any{
 		"default_model":         model,
 		"model_source":          source,
+		"paired_intake_paused":  c.pauseAgentIntake,
+		"independent_agent":     c.independent && !c.controlOnly,
+		"has_workers":           !c.controlOnly,
+		"intake_receipts":       true,
+		"max_files":             serviceUploadMaxCount,
+		"max_file_bytes":        serviceUploadMaxBytes,
 		"model_setup_required":  err != nil,
 		"model_pinned":          c.launch.Model != "",
 		"default_approval_mode": c.launch.ApprovalMode,
@@ -1490,6 +1517,35 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	if !decodeServiceJSON(w, r, &request) {
 		return
 	}
+	if (request.BaseBranch != "" || request.BaseCommit != "") && (request.Repo == "" || request.InPlace || request.Placement != "" || request.BaseCommit == "") {
+		writeServiceError(w, 400, errors.New("reviewed revision requires an isolated worktree"))
+		return
+	}
+	if request.RequestID != "" && (!validRevisionKey(request.RequestID, "intake") || request.Placement != "") {
+		writeServiceError(w, http.StatusBadRequest, errors.New("invalid intake request key or placement"))
+		return
+	}
+	paired := r.Context().Value(pairedDeviceKey{}) == true
+	if paired {
+		if c.controlOnly || request.Repo != "" && request.BaseCommit == "" || request.Placement != "" || request.InPlace || request.CloneURL != "" || request.RequestID == "" || len(request.UploadIDs) != 0 {
+			writeServiceError(w, http.StatusBadRequest, errors.New("paired intake requires a dedicated workspace, an active host, a request ID and verified files"))
+			return
+		}
+		if request.ApprovalMode == "" {
+			request.ApprovalMode = "ask"
+		}
+	}
+	if request.RequestID != "" && c.existingIntake(w, r, request) {
+		return
+	}
+	if paired && c.pauseAgentIntake {
+		writeIntakePaused(w)
+		return
+	}
+	if err := validateUploadManifest(request, paired); err != nil {
+		writeServiceFieldError(w, 400, "file", "upload_manifest_invalid", err.Error())
+		return
+	}
 	repo := strings.TrimSpace(request.Repo)
 	cloneURL := strings.TrimSpace(request.CloneURL)
 	placement := strings.TrimSpace(request.Placement)
@@ -1590,7 +1646,7 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if placement != "" && len(request.UploadIDs) > 0 {
+	if placement != "" && (len(request.UploadIDs) > 0 || len(request.Uploads) > 0) {
 		writeServiceFieldError(w, http.StatusBadRequest, "file", "remote_uploads_unsupported", "attachments are supported for local tasks only in v0; remote provisioning has no byte transport yet")
 		return
 	}
@@ -1650,6 +1706,31 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var taskWorkspace workspace.Workspace
+	taskID, idErr := workspace.GenerateTaskID()
+	if idErr != nil {
+		writeServiceError(w, http.StatusInternalServerError, idErr)
+		return
+	}
+	admissionAttempted := false
+	if request.RequestID != "" {
+		if !c.beginDetachedWork() {
+			writeServiceError(w, 503, errors.New("service is shutting down"))
+			return
+		}
+		defer c.endDetachedWork()
+		if !c.reserveIntake(w, r, request, taskID) {
+			return
+		}
+		defer func() {
+			if !admissionAttempted {
+				c.failIntake(request, taskID)
+			}
+		}()
+		// Complete preparation and durable admission even if the tab closes.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
 	if repo == "" {
 		// General-purpose tasks must not require beginners to understand Git or
 		// prepare a coding repository before they can ask for help. Create a
@@ -1659,11 +1740,6 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 		// therefore remains checkpointable and reviewable as a patch even when
 		// the task is writing a document, organizing files, or creating a new
 		// project from scratch.
-		taskID, idErr := workspace.GenerateTaskID()
-		if idErr != nil {
-			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("allocate empty-workspace task ID: %w", idErr))
-			return
-		}
 		source, pathErr := workspace.ProvisionSourceRepositoryPath(c.state, taskID)
 		if pathErr != nil {
 			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("locate empty workspace repository: %w", pathErr))
@@ -1698,19 +1774,37 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 		// review artifact behavior correct for a branch continuation of an empty task.
 		taskWorkspace.EmptyWorkspace = true
 	} else {
-		taskWorkspace, err = workspace.Prepare(r.Context(), repo, c.state, request.InPlace)
+		if request.BaseCommit != "" {
+			taskWorkspace, err = workspace.PrepareReviewed(r.Context(), repo, c.state, taskID, request.BaseBranch, request.BaseCommit)
+		} else {
+			taskWorkspace, err = workspace.PrepareWithID(r.Context(), repo, c.state, request.InPlace, taskID)
+		}
+		if errors.Is(err, workspace.ErrBaseChanged) {
+			writeServiceFieldError(w, 409, "repo", "base_changed", err.Error())
+			return
+		}
 		if err != nil {
 			writeServiceError(w, http.StatusBadRequest, fmt.Errorf("prepare workspace: %w", err))
 			return
 		}
 	}
-	if len(request.UploadIDs) > 0 {
-		attachmentNames, copyErr := copyStagedUploadsIntoWorkspace(c.state, taskWorkspace.Path, request.UploadIDs)
+	if len(request.UploadIDs) > 0 || len(request.Uploads) > 0 {
+		uploads := request.Uploads
+		for _, id := range request.UploadIDs {
+			uploads = append(uploads, serviceUploadResponse{ID: id})
+		}
+		attachmentNames, copyErr := copyStagedUploadsIntoWorkspace(c.state, taskWorkspace.Path, uploads)
 		if copyErr != nil {
 			writeServiceFieldError(w, http.StatusBadRequest, "file", "upload_copy_failed", copyErr.Error())
 			return
 		}
 		taskWorkspace.InputFiles = attachmentNames
+		if len(request.Uploads) != 0 {
+			taskWorkspace.InputDigests = make(map[string]string, len(attachmentNames))
+			for i, name := range attachmentNames {
+				taskWorkspace.InputDigests[name] = request.Uploads[i].Digest
+			}
+		}
 		// The manifest is appended to the operator-visible opening prompt rather
 		// than hidden in a system channel: what the model knows about the
 		// materials must be exactly what the operator can read back (C23).
@@ -1772,7 +1866,8 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	// same stable operator-message/<id> key and outcome-unknown admission
 	// lifecycle as every later chat input. There is no duplication because the
 	// admission controller is the only path that publishes this row.
-	message, err := c.service.QueueOperatorMessage(r.Context(), taskWorkspace.ID, taskWorkspace.Thread, prompt, prompt)
+	admissionAttempted = true
+	message, err := c.service.QueueOperatorMessageWithKey(r.Context(), taskWorkspace.ID, taskWorkspace.Thread, prompt, prompt, t3.ServiceOperatorMessageKindInput, request.RequestID)
 	if err != nil {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("store intake chat for task %s: %w", taskWorkspace.ID, err))
 		return

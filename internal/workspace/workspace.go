@@ -31,7 +31,8 @@ type Workspace struct {
 	Thread       string `json:"thread_id,omitempty"`
 	// InputFiles preserves the names materialized by task intake, even on a
 	// branch. The current content may have changed since the original upload.
-	InputFiles []string `json:"input_files,omitempty"`
+	InputFiles   []string          `json:"input_files,omitempty"`
+	InputDigests map[string]string `json:"input_digests,omitempty"`
 	// SessionBackend records which durable thread backend this task was
 	// launched against. Empty means the original per-project JSONL layout and is
 	// kept for pre-service task records; shared-sql means the service database
@@ -198,6 +199,21 @@ func RepositoryRoot(ctx context.Context, path string) (string, error) {
 // exact task directory is created with no-replace semantics, so a duplicate ID
 // fails rather than merging two independent task records.
 func PrepareWithID(ctx context.Context, dir, state string, inPlace bool, id string) (Workspace, error) {
+	return prepare(ctx, dir, state, inPlace, id, "", "")
+}
+
+// PrepareReviewed uses only a commit on the selected local branch. It neither
+// moves that branch nor includes uncommitted contents from its checkout.
+func PrepareReviewed(ctx context.Context, dir, state, id, branch, commit string) (Workspace, error) {
+	if commit == "" {
+		return Workspace{}, ErrBaseChanged
+	}
+	return prepare(ctx, dir, state, false, id, branch, commit)
+}
+
+var ErrBaseChanged = errors.New("the project revision changed since review")
+
+func prepare(ctx context.Context, dir, state string, inPlace bool, id, branch, expected string) (Workspace, error) {
 	if _, err := taskPath(state, id); err != nil {
 		return Workspace{}, err
 	}
@@ -217,9 +233,12 @@ func PrepareWithID(ctx context.Context, dir, state string, inPlace bool, id stri
 	if cacheLocked {
 		defer func() { _ = cacheUnlock() }()
 	}
-	base, err := git(ctx, root, "rev-parse", "--verify", "HEAD^{commit}")
+	base, err := resolveBranch(ctx, root, branch)
 	if err != nil {
-		return Workspace{}, fmt.Errorf("resolve starting commit: %w", err)
+		return Workspace{}, err
+	}
+	if expected != "" && base != expected {
+		return Workspace{}, ErrBaseChanged
 	}
 	common, err := git(ctx, root, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
@@ -478,7 +497,39 @@ func RepositoryHead(ctx context.Context, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	head, err := git(ctx, root, "rev-parse", "--verify", "HEAD^{commit}")
+	return resolveBranch(ctx, root, "")
+}
+
+// InspectBranch resolves an existing project on this machine. Empty branch
+// means the current checkout, including detached HEAD. No raw revisions,
+// flags, remote URLs or path expressions are accepted as branch names.
+func InspectBranch(ctx context.Context, dir, branch string) (string, string, error) {
+	root, err := RepositoryRoot(ctx, dir)
+	if err != nil {
+		return "", "", err
+	}
+	head, err := resolveBranch(ctx, root, branch)
+	if err != nil {
+		return "", "", err
+	}
+	if branch == "" {
+		branch, _ = git(ctx, root, "symbolic-ref", "--quiet", "--short", "HEAD")
+	}
+	return branch, head, nil
+}
+
+func resolveBranch(ctx context.Context, root, branch string) (string, error) {
+	ref := "HEAD"
+	if branch != "" {
+		if len(branch) > 255 || strings.HasPrefix(branch, "-") || strings.ContainsAny(branch, "\r\n\x00") {
+			return "", errors.New("invalid branch name")
+		}
+		ref = "refs/heads/" + branch
+		if _, err := git(ctx, root, "check-ref-format", ref); err != nil {
+			return "", errors.New("invalid branch name")
+		}
+	}
+	head, err := git(ctx, root, "rev-parse", "--verify", ref+"^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("resolve starting commit: %w", err)
 	}

@@ -21,6 +21,7 @@
   <script src="./console_receipts.js" defer></script>
   <script src="./console_review.js" defer></script>
   <script src="./console_cloud.js" defer></script>
+  <script src="./console_targets.js" defer></script>
   <script src="./console_terminal.js" defer></script>
   <script src="./console_studio.js" defer></script>
   <script src="./console_acceptance.js" defer></script>
@@ -89,10 +90,60 @@
     </aside>
     <div class="splitter" id="taskSplitter" role="separator" aria-orientation="vertical" aria-label="Resize task list" aria-valuemin="270" aria-valuemax="620" aria-valuenow="360" tabindex="0" title="Drag to resize; use arrow keys; double-click to reset"></div>
     <div id="navBackdrop" hidden></div>
+    <dialog id="agentDialog" class="agent-sheet" aria-labelledby="agentHeading">
+      <div class="cloud-title"><h2 id="agentHeading">Agent connections</h2><button type="button" class="ghost" id="agentClose" aria-label="Close">×</button></div>
+      <div id="agentStatus" role="status"></div>
+      <div id="agentClient">
+        <div id="agentLinks"></div>
+        <details id="agentPairSection">
+          <summary>Pair my cloud host</summary>
+          <p>Open the console through SSH. On the host, sign in and choose Allow a device. Paste the one-time code here.</p>
+          <button type="button" class="secondary" id="agentSSH">Set up SSH</button>
+          <form id="agentPair" autocomplete="off">
+            <div class="agent-fields">
+              <label>Host nickname<input name="alias" required maxlength="48" placeholder="My Linux"></label>
+              <label>Forwarded local port<input name="port" type="number" min="1024" max="65535" required value="17788"></label>
+            </div>
+            <label>Pairing code<input type="password" name="ticket" placeholder="One-time code from your host" autocomplete="off" spellcheck="false" maxlength="2300" required></label>
+            <button type="submit">Pair host</button>
+          </form>
+        </details>
+      </div>
+      <details id="agentGrantSection">
+        <summary>Allow a device</summary>
+        <p>Only pair your own trusted device. For 30 days it can read all sessions and files on this service, start tasks, control tools and approve actions. Revoke it here at any time.</p>
+        <form id="agentGrant" autocomplete="off">
+          <label>Device name<input name="device" placeholder="My laptop" required maxlength="48"></label>
+          <button type="submit" class="secondary">Create one-time code</button>
+        </form>
+        <div id="agentTicket" hidden>
+          <p>Valid for 5 minutes. Keep this code private. Creating a new code cancels the previous one.</p>
+          <label>Pairing code<input type="password" id="agentCode" readonly autocomplete="off"></label>
+          <button type="button" class="secondary" id="agentCopy">Copy pairing code</button>
+        </div>
+      </details>
+      <div id="agentDevices"></div>
+    </dialog>
+    <dialog id="agentReview" class="agent-sheet" aria-labelledby="agentReviewTitle">
+      <div class="cloud-title"><h2 id="agentReviewTitle">Review before sending</h2></div>
+      <div id="agentManifest"></div>
+      <div id="agentProject" hidden>
+        <label for="agentBranch">Branch on this host</label>
+        <div class="agent-branch"><input id="agentBranch" autocomplete="off" placeholder="Current checkout" maxlength="255" spellcheck="false"><button type="button" id="agentCheck" class="secondary">Check branch</button></div>
+        <div id="agentBase" role="status"></div>
+        <small>Only this commit will be used. Uncommitted changes stay in the original folder.</small>
+      </div>
+      <p>Only the listed materials go to this host. Local model keys stay here. Model usage and fees depend on the host configuration.</p>
+      <form method="dialog" class="agent-actions">
+        <button value="cancel" class="secondary" autofocus>Back to draft</button>
+        <button value="send" id="agentConfirm">Confirm and send</button>
+      </form>
+    </dialog>
     <dialog id="cloudDialog" aria-labelledby="cloudHeading">
       <div class="cloud-title"><h2 id="cloudHeading">Connect cloud host</h2><button id="cloudClose" type="button" class="ghost" aria-label="Close">×</button></div>
-      <p>Open a separate Coder console over SSH. Existing tasks stay on their original service.</p>
+      <p>Open the host console through SSH. Pair it to run tasks here, or use the separate console directly.</p>
       <div id="cloudStatus" role="status"></div>
+      <button type="button" class="ghost" id="cloudPair">Pair a host or manage devices</button>
       <form id="cloudForm" autocomplete="off">
         <div class="cloud-saved" id="cloudSaved" hidden>
           <select id="cloudProfiles" aria-label="Saved hosts"></select>
@@ -219,6 +270,7 @@
                     <button type="button" data-view-link="models">Set up a model</button>
                     <button type="button" class="secondary" popovertarget="quickModelPanel">Use once</button>
                   </div>
+                  <div id="intakeCheck" class="agent-alert" role="status" hidden></div>
                   <form id="quickIntakeForm" class="home-composer">
                     <label class="sr-only" for="quickPrompt">Describe the task</label>
                     <textarea id="quickPrompt" name="prompt" rows="4" placeholder="What would you like to make, investigate or fix?"></textarea>
@@ -237,6 +289,16 @@
                       <span class="muted" id="projectHint">Use a full folder path. To clone a Git URL, choose a remote target in Options.</span>
                     </div>
                     <div class="home-composer-controls">
+                      <button id="agentChoice" type="button" class="ghost" popovertarget="agentPicker">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path id="agentSymbol" d="M4 4h16v12H4zM2 20h20"/></svg>
+                        <span id="agentName">Local agent</span>
+                        <svg viewBox="0 0 24 24" class="quick-chevron" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
+                      </button>
+                      <div id="agentPicker" popover class="quick-panel" role="group" aria-label="Choose where to run">
+                        <div class="quick-panel-heading"><strong>Choose where to run</strong></div>
+                        <div id="agentChoices"></div>
+                        <button type="button" id="agentManage" class="ghost">Connect or manage hosts</button>
+                      </div>
                       <button id="quickAttachButton" type="button" class="ghost quick-tool" aria-label="Attach files" title="Attach files — they are copied into the new workspace and named in the opening message"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m20.5 11-9.1 9.1a5.5 5.5 0 0 1-7.8-7.8L13 3a3.8 3.8 0 0 1 5.4 5.4L9 17.7a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg><span>Attach files</span></button>
                       <input id="quickAttachInput" type="file" multiple hidden>
                       <button type="button" class="ghost quick-tool" id="projectToggle" title="Project folder or Git URL" aria-label="Project" aria-expanded="false" aria-controls="projectFields"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2.5H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"/></svg><span>Project</span></button>
@@ -246,7 +308,7 @@
                           <strong id="quickOptionsTitle">Task options</strong>
                           <button type="button" class="ghost" id="quickResetOptions">Reset options</button>
                         </div>
-                        <label>Placement
+                        <label id="agentPlacement">Placement
                           <input name="placement" list="placementOptions" autocomplete="off" placeholder="This machine (default)" aria-describedby="placementHint">
                         </label>
                         <div class="muted" id="placementHint">For a remote task, select a target and add a project.</div>
@@ -284,6 +346,7 @@
                       </div>
                       <button id="quickSubmit" type="submit" aria-label="Start task" title="Enter sends · Shift+Enter inserts a newline"><span>Start task</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
                     </div>
+                    <div id="agentHint" class="agent-hint" hidden></div>
                     <div id="quickFeedback" role="status"></div>
                   </form>
                   <div class="starter-heading">
@@ -328,6 +391,7 @@
                   </div>
                 </div>
               </div>
+              <div id="agentBanner" class="agent-alert" role="status" hidden></div>
               <div id="detailContent" class="hidden detail-content">
                 <div class="studio-header">
                 <div class="pane-header detail-header">
@@ -622,6 +686,7 @@
                 <p class="muted small">Start with the conversation. Leave the project folder empty to create something new, or provide a project folder when you want coder to work there.</p>
               </div>
             </div>
+            <button id="advancedHost" type="button" class="secondary" hidden></button>
             <form id="intakeForm" class="form-grid intake-form">
               <label class="span-two intake-primary">Message coder
                 <textarea name="prompt" rows="8" placeholder="Describe what you want done. Coder will work in the workspace, validate it, and continue the conversation here…"></textarea>

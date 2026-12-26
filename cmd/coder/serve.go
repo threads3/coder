@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/threads3/coder/internal/agentlink"
 	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
@@ -63,6 +64,8 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	flags := flag.NewFlagSet("coder serve", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	addr := flags.String("addr", "127.0.0.1:7788", "loopback listen address")
+	pauseAgentIntake := flags.Bool("pause-agent-intake", false, "pause new device grants, uploads and new tasks from paired devices while keeping existing sessions accessible")
+	independent := flags.Bool("independent-agent", false, "host operator confirms service, storage and model access survive client disconnects")
 	workers := flags.Int("workers", 4, "queued run workers in this process (0 makes this a control-plane-only service)")
 	tokenFile := flags.String("token-file", "", "operator bearer token file (default: <state>/threads3/sessions/service/operator-token)")
 	model := flags.String("model", "", "default intake model in provider:name form")
@@ -83,7 +86,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	fail := func(err error) int { return commandError(ctx, stderr, err) }
 	if flags.NArg() != 0 || *workers < 0 || *issuePollInterval < 0 || *issuePollInterval != 0 && *issuePollInterval < 5*time.Second {
-		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--token-file <path>] [--tls-cert-file <path> --tls-key-file <path>] [--tls-client-ca-file <path>] [--model provider:name] [--approve-mode mode] [--issue-poll-interval 30s] [--github-webhook-secret-file <path>] [run governance flags]; issue poll interval must be 0 or at least 5s"))
+		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--independent-agent] [--pause-agent-intake] [--token-file <path>] [--tls-cert-file <path> --tls-key-file <path>] [--tls-client-ca-file <path>] [--model provider:name] [--approve-mode mode] [--issue-poll-interval 30s] [--github-webhook-secret-file <path>] [run governance flags]; issue poll interval must be 0 or at least 5s"))
 	}
 	*mode = t3.CanonicalApprovalMode(*mode)
 	if err := t3.ValidateApprovalMode(*mode); err != nil {
@@ -181,7 +184,14 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return fail(err)
 	}
 	issueWebhookWake := make(chan serviceIssueWebhookWake, githubWebhookWakeDepth)
-	control := serviceControl{state: state, service: service, launch: launch, tokenFile: *tokenFile, restoreOps: newServiceRestoreTracker(), githubWebhookSecret: webhookSecret, githubWebhookWake: issueWebhookWake, issuePollInterval: *issuePollInterval}
+	links := agentlink.New(state)
+	defer links.Close()
+	control := serviceControl{
+		state: state, links: links, service: service, launch: launch, tokenFile: *tokenFile,
+		controlOnly: *workers == 0, independent: *independent, pauseAgentIntake: *pauseAgentIntake,
+		detachedWork: newServiceWorkTracker(), githubWebhookSecret: webhookSecret,
+		githubWebhookWake: issueWebhookWake, issuePollInterval: *issuePollInterval,
+	}
 	// Embedded serve intentionally has no workspace filesystem watcher, but
 	// already admitted migration and provisioning rows cannot wait for a manual
 	// scan on the only process capable of materializing them. Registration and
@@ -311,11 +321,10 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		// in-flight poll is allowed to unwind, but no new GitHub round should keep
 		// admitting work while the control plane is trying to close its stores.
 		stopIssueWatches()
-		// Close the restore gate before HTTP shutdown starts. A request goroutine
-		// that is already inside rollback is counted to completion; one that is
-		// scheduled only after this point rejects before mutation, so waiting
-		// below cannot race a brand-new rollback.
-		control.closeRestoresForShutdown()
+		links.Close()
+		// Close the admission gate before waiting on durable work. No new
+		// restore or keyed intake can start after this point.
+		control.closeWorkForShutdown()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		runErr = server.Shutdown(shutdownCtx)
 		cancel()
@@ -336,19 +345,16 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		// still service shutdown. Stop hosted polling before waiting on its done
 		// channel; otherwise the process can hang forever with no listener.
 		stopIssueWatches()
-		control.closeRestoresForShutdown()
+		links.Close()
+		control.closeWorkForShutdown()
 		if !errors.Is(err, http.ErrServerClosed) {
 			runErr = err
 		}
 	}
-	// The five-second HTTP shutdown deadline protects ordinary long-lived
-	// streaming connections. It is not a safe rollback deadline: after that
-	// timeout server.Close can stop the listener while an already accepted
-	// restore continues on its cancellation-independent context. Wait for those
-	// restorations before closing the SQL service store or returning from main;
-	// process exit in the middle of Git/file restoration is exactly the partial
-	// rollback this endpoint exists to prevent.
-	control.waitRestores()
+	// The HTTP shutdown deadline may expire while an accepted restore or
+	// keyed intake still holds a checkout. Finish these operations before
+	// closing the SQL store, even if the client connection is already gone.
+	control.waitForWork()
 	stopMigrationWork()
 	<-migrationWorkDone
 	stopRetireWatch()

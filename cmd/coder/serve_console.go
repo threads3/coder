@@ -34,7 +34,7 @@ import (
 // navigation. Every data endpoint behind the UI still requires the operator
 // token explicitly.
 //
-//go:embed console.html console.js console_select.js console_table.js console_table_review.js console_files.js console_sources.js console_bundle.js console_question.js console_branches.js console_brief.js console_reader.js console_attachments.js console_receipts.js console_review.js console_terminal.js console_preview.js console_cloud.js console_studio.js console_acceptance.js console_markdown.js console_i18n.js console.css
+//go:embed console.html console.js console_select.js console_table.js console_table_review.js console_files.js console_sources.js console_bundle.js console_question.js console_branches.js console_brief.js console_reader.js console_attachments.js console_receipts.js console_review.js console_terminal.js console_preview.js console_cloud.js console_targets.js console_studio.js console_acceptance.js console_markdown.js console_i18n.js console.css
 var consoleAssets embed.FS
 
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -169,6 +169,8 @@ type serviceArtifactsSummary struct {
 type serviceTaskDetailResponse struct {
 	Brief       *t3.TaskBrief `json:"brief,omitempty"`
 	InputFiles  []string      `json:"input_files,omitempty"`
+	BaseCommit  string        `json:"base_commit,omitempty"`
+	InputReview []string      `json:"input_review,omitempty"`
 	LatestRunID string        `json:"latest_run_id,omitempty"`
 	serviceTaskSummary
 	// RemoteLimitation is explicit product evidence rather than a hidden empty
@@ -264,7 +266,7 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "console.html":
 		contentType = "text/html; charset=utf-8"
-	case "console.js", "console_select.js", "console_table.js", "console_table_review.js", "console_files.js", "console_sources.js", "console_bundle.js", "console_question.js", "console_branches.js", "console_brief.js", "console_reader.js", "console_attachments.js", "console_receipts.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_studio.js", "console_acceptance.js", "console_markdown.js", "console_i18n.js":
+	case "console.js", "console_select.js", "console_table.js", "console_table_review.js", "console_files.js", "console_sources.js", "console_bundle.js", "console_question.js", "console_branches.js", "console_brief.js", "console_reader.js", "console_attachments.js", "console_receipts.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_targets.js", "console_studio.js", "console_acceptance.js", "console_markdown.js", "console_i18n.js":
 		contentType = "text/javascript; charset=utf-8"
 	case "console.css":
 		contentType = "text/css; charset=utf-8"
@@ -784,6 +786,8 @@ func (c serviceControl) taskDetail(w http.ResponseWriter, r *http.Request) {
 		serviceTaskSummary:          summary,
 		Artifacts:                   artifacts,
 		InputFiles:                  item.InputFiles,
+		InputReview:                 serviceInputReview(item),
+		BaseCommit:                  item.Base,
 		RestoreHistory:              history,
 		RestoreHistoryError:         historyError,
 		Migration:                   migration,

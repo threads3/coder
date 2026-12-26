@@ -156,6 +156,10 @@ The console rechecks the run list and the specific attempt before submitting. Th
 3. On macOS or Linux desktop, pick an identity file or use your default identity or SSH agent. Review the destination in the native confirmation. The browser version gives you a command to run in your own terminal. If the local port is busy, change it and run the updated command before opening the forwarded console.
 4. Sign in separately with the host's service token. A forwarded console asks again on reload. After a disconnect, reconnect and inspect the original task before resending anything. Closing the tunnel leaves the remote service running.
 
+To keep using the **same task window**, start the same version of Coder on both machines. Sign in on the forwarded console and choose **Allow a device** from the agent selector. Generate a single-use code, then choose **Local agent → Pair my cloud host** back on your computer. Enter the forwarded local port and the code. Select **Use this host** and review the destination, permissions and attachments before sending. A project is an existing Git path on that host. Recheck its branch and base commit before starting. Continue the task on the original host, download versioned files, or review and apply a patch separately.
+
+Only pair your own trusted devices. For 30 days a device can read all tasks on that service, start work and approve tool calls. Revoke access on the host. Forgetting an address or closing SSH does not revoke access. The host needs its own persistent service, storage and model access to keep working when your computer is offline. The `--independent-agent` flag records your confirmation of those conditions. See the [self-hosted guide and public-host retest steps (Chinese)](self-hosted-agents.md).
+
 The desktop connector uses [OpenSSH host key verification](https://man.openbsd.org/ssh_config.5#StrictHostKeyChecking) and bypasses SSH config aliases. If a host key changes, verify the new fingerprint with the administrator before reconnecting.
 
 ## Work with an existing project
