@@ -7,6 +7,8 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Workspace ready": "工作区已就绪",
+    "Retry the move and import the files again instead of restoring the destination?": "重新导入文件并继续迁移？这将放弃恢复目标工作区。",
     "Scan": "扫描",
     "Task source": "任务来源",
     "Task description": "任务描述",
@@ -51,7 +53,7 @@
     "Add a project folder or Git URL to work on an issue.": "处理 Issue 时，请提供项目路径或 Git 地址。",
     "Cloning {name} on {host}…": "正在「{host}」上克隆 {name}…",
     "Migration status": "迁移状态",
-    "View pending requests and resolve failed tasks.": "查看等待中的请求，处理失败的任务。",
+    "Check workspace setup here. Open the conversation for task results.": "在这里处理工作区准备请求。任务结果请在对应会话中查看。",
     "Automatic issue polling is off.": "已关闭自动检查 Issue。",
     "Checking GitHub every {seconds}s.": "每 {seconds} 秒检查一次 GitHub。",
     "No pending requests.": "暂时没有等待中的请求。",
@@ -1236,7 +1238,7 @@
     'Tasks': '任务',
     'Sessions': '会话',
     'New task': '新任务',
-    "Remote tasks": "远程任务",
+    "Remote task setup": "远程任务准备",
     'Issue watches': 'Issue 监控',
     'Disconnect': '断开连接',
     'Light theme': '浅色主题',
@@ -1489,7 +1491,7 @@
     "Issue watch updated · {action}": "已更新 Issue 监控 · {action}",
     "Delete this watch? Existing tasks and their issue links will be kept.": "删除这条监控？已有任务及关联的 Issue 都会保留。",
     "Issue watch deleted": "已删除 Issue 监控",
-    "Could not load remote tasks. Try refreshing again. {error}": "无法加载远程任务，请刷新重试。{error}",
+    "Could not load setup requests. Try refreshing again. {error}": "无法加载准备请求，请刷新重试。{error}",
     'checkpoint warning: {warning}': '检查点警告：{warning}',
     'Retry': '重试',
     'Cancel': '取消',

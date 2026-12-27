@@ -856,7 +856,7 @@ function renderProvisions() {
   rows.textContent = '';
   const diagnostics = $('provisionDiagnostics');
   if (diagnostics) {
-    diagnostics.textContent = state.provisionFetchError ? t('Could not load remote tasks. Try refreshing again. {error}', { error: state.provisionFetchError }) : '';
+    diagnostics.textContent = state.provisionFetchError ? t('Could not load setup requests. Try refreshing again. {error}', { error: state.provisionFetchError }) : '';
   }
   const active = state.provisions.filter(row => !['completed', 'cancelled'].includes(row.state) || row.warning);
   showActivityLink('remote', active.length, state.provisionFetchError);
@@ -874,7 +874,8 @@ function renderProvisions() {
     const id = el('td', 'key', activityTaskLabel(provision.task, provision.spec));
 
     const status = el('td');
-    status.appendChild(statusBadge(provision.state));
+    // A ready workspace says nothing about the task's outcome.
+    status.appendChild(statusBadge(provision.state, provision.state === 'completed' ? t('Workspace ready') : ''));
     if (provision.error) status.appendChild(el('div', 'muted', provision.error));
     if (provision.warning) status.appendChild(el('div', 'muted', t('checkpoint warning: {warning}', { warning: provision.warning })));
 
@@ -4149,11 +4150,16 @@ function renderTaskOperations(detail) {
       migrationHint.textContent = ['completed', 'cancelled'].includes(step) ? '' : t('You can send messages again when the move finishes.');
     }
   }
-  migrationRetry.disabled = state.mutatingMigration || !migration || (migration.state !== 'failed' && migration.state !== 'unlock' && migration.state !== 'unlock_failed');
-  migrationUnlock.disabled = state.mutatingMigration || !migration || !migration.target_safety_checkpoint || (migration.state !== 'failed' && migration.state !== 'unlock_failed');
-  migrationCancel.disabled = state.mutatingMigration || !migration || migration.state === 'completed' || migration.state === 'cancelled' || migration.state === 'exporting' || migration.state === 'importing' || migration.state === 'imported' || migration.state === 'unlock' || migration.state === 'unlocking' || migration.state === 'unlock_failed' || migration.state === 'cancelling' || !!migration.target_safety_checkpoint;
-  for (const action of [migrationRetry, migrationUnlock, migrationCancel]) {
-    action.hidden = action.disabled && !state.mutatingMigration;
+  // Keep the set of actions stable while the current decision is in flight.
+  const step = migration?.state;
+  const checkpoint = migration?.target_safety_checkpoint;
+  for (const [action, available] of [
+    [migrationRetry, ['failed', 'unlock', 'unlock_failed'].includes(step)],
+    [migrationUnlock, !!checkpoint && ['failed', 'unlock_failed'].includes(step)],
+    [migrationCancel, !checkpoint && ['hold', 'export', 'exported', 'failed'].includes(step)],
+  ]) {
+    action.hidden = !available;
+    action.disabled = !available || state.mutatingMigration;
   }
   const archiveButton = $('chatArchiveButton');
   if (archiveButton) {
@@ -4170,6 +4176,8 @@ function renderTaskOperations(detail) {
 async function mutateMigration(action) {
   const detail = state.selectedDetail;
   if (!detail || state.mutatingMigration) return;
+  if (action === 'retry' && ['unlock', 'unlock_failed'].includes(detail.migration?.state) &&
+      !confirm(t('Retry the move and import the files again instead of restoring the destination?'))) return;
   if (action === 'cancel' && !confirm(t('Cancel the move and keep this task on its original host?'))) return;
   if (action === 'unlock' && !confirm(t('Restore the destination files and workspace settings to the checkpoint before import, then return to the original host?'))) return;
   state.mutatingMigration = true;
@@ -8844,7 +8852,7 @@ function clearToken() {
 const VIEW_TITLES = {
   tasks: t('Sessions'),
   intake: t('New task'),
-  remote: t('Remote tasks'),
+  remote: t('Remote task setup'),
   watches: t('Issue watches'),
   models: t('Models'),
 };

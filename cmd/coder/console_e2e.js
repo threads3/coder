@@ -940,6 +940,26 @@ async function checkActivityLinks(cdp) {
     assert.deepEqual(await cdp.evaluate(visible), ['models'], 'finished work does not leave empty tools in the rail');
     await cdp.evaluate(`state.provisions = [{state:'completed', warning:'Review checkpoint',task:'task'}]; renderProvisions()`);
     assert.deepEqual(await cdp.evaluate(visible), ['models','remote'], 'a warning remains reachable after setup');
+    assert.equal(await cdp.evaluate(`$('provisionRows').querySelector('.status-pill').textContent`),
+      'Workspace ready', 'finishing setup is not a completed task');
+
+    const decisions = await cdp.evaluate(`(() => {
+      const actions = ['migrationRetryButton', 'migrationUnlockButton', 'migrationCancelButton'];
+      const check = (step, checkpoint, busy = false) => {
+        state.mutatingMigration = busy;
+        renderTaskOperations({ migration: { state: step, target_safety_checkpoint: checkpoint } });
+        return actions.map(id => $(id).hidden ? '-' : $(id).disabled ? 'busy' : 'ready');
+      };
+      try {
+        return [check('failed', ''), check('failed', 'backup'), check('unlock_failed', 'backup', true),
+          check('exported', 'backup'), check('completed', '')];
+      } finally {
+        state.mutatingMigration = false;
+        renderTaskOperations(state.selectedDetail);
+      }
+    })()`);
+    assert.deepEqual(decisions, [['ready', '-', 'ready'], ['ready', 'ready', '-'], ['busy', 'busy', '-'],
+      ['-', '-', '-'], ['-', '-', '-']], 'recovery never flashes an unsafe cancellation choice');
   } finally {
     await cdp.evaluate(`state.provisions = []; renderProvisions(); state.refreshingOperations = false; setView('tasks')`);
   }

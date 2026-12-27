@@ -51,10 +51,10 @@ Electron 桌面端使用更强约束的本地注入：
 
 ## UX 信息架构
 
-v0 采用会话中心的信息架构，而不是控制台优先：
+控制台以会话为中心。
 
-- 最左侧是窄图标导航（Sessions、New task、Workers、Remote intake、Issue watches）；它不与会话列表争夺主视觉宽度。
-- 低频全局操作（disconnect、theme、refresh、scan）作为图标放在左侧 rail 底部；Tasks 首页/会话页不再有单独 operations top bar。rail 自身在短窗口中可滚动，保证这些操作仍可到达。辅助运维视图仍保留轻量顶部标题。
+- 左侧提供新任务、快速搜索、任务模板、云主机、会话和默认模型。只有存在待处理的准备请求、警告或 Issue 监控与关联记录时，才显示对应的「远程任务准备」和「Issue 监控」入口。
+- 侧栏底部提供连接状态、语言、主题、刷新和断开连接。通过快速搜索查找已有任务。执行器目录、分配和执行域管理保留在服务 API 中。
 - Sessions 列表作为工作队列；右侧主区聚焦当前会话或新会话入口。普通 prompt 会话的显示标题由服务端从 durable opening operator message 的首个有效行确定性裁剪而来，而不是运行时模型摘要；issue 会话仍优先使用 issue 标题，旧任务和未接入 prompt 的任务保留 repository/task-ID fallback。列表行第二行显示 repository/issue/workspace 上下文，长本地路径压缩为有区分度的尾部两段；metadata 只保留执行形态、模型/模式和异常生命周期，健康行不重复 raw task ID、local/remote registered 或 assignment-active 噪声。exact ID 和完整路径仍可通过 tooltip、搜索和 Advanced 审查。
 - 空状态不是“请选择任务”的 dead end，而是首页式中央 composer：operator 直接描述 coding task，仓库路径/clone URL 作为底部上下文输入，model/approval/placement 折叠到 Options；提交后仍走同一条 durable intake/API，不使用客户端旁路。
 - 选中任务后是 chat-first workspace：transcript 和底部 composer 是主界面，内容列宽收敛到可读的对话宽度；run、result、publish、迁移/恢复等证据与高级控制能力降级为同级辅助标签页。
@@ -162,7 +162,7 @@ POST /coder/v1/tasks/<task>/approval-mode
 
 本里程碑把可访问性从人工观感变成 CI gate：
 
-1. `axe-core` 4.14.1 只作为测试/开发依赖存在，不进入 Go binary、Web runtime 静态资产或桌面安装包运行界面。真实浏览器 harness 在页面加载后注入 axe，并按 WCAG 2.0/2.1 A/AA 规则扫描；serious/critical violation 直接失败。当前覆盖空 chat 首页、advanced intake、Workers/Remote intake/Issue watches、任务 Chat、真实渲染的 pending approval fixture、全部 detail tabs、dark/light 主题、200% 桌面缩放和 mobile chat，而这些 fixture 路径 lower-impact violation 也保持为 0。
+1. `axe-core` 4.14.1 只作为测试/开发依赖存在，不进入 Go binary、Web runtime 静态资产或桌面安装包运行界面。真实浏览器 harness 在页面加载后注入 axe，并按 WCAG 2.0/2.1 A/AA 规则扫描；serious/critical violation 直接失败。当前覆盖空 chat 首页、advanced intake、Remote task setup/Issue watches、任务 Chat、真实渲染的 pending approval fixture、全部 detail tabs、dark/light 主题、200% 桌面缩放和 mobile chat，而这些 fixture 路径 lower-impact violation 也保持为 0。
 2. 结构修复遵循语义优先而不是 hack 扫描器：空 session list 在无 option 时退化为普通说明文字，有真实行时才恢复 listbox；topbar 当前视图使用 h1；主题按钮不再让 aria-label 与可见文字冲突；正文/metadata 的 dark/light faint token 满足 AA 对比度，queued/cancelled 不再通过 opacity 降低可读性；链接始终带下划线。
 3. 浏览器兼容采用能力边界而不是 user-agent 黑名单：coder console 需要 streaming fetch/AbortController/TextDecoder/ReadableStream、ResizeObserver、`form.requestSubmit`、CSS `color-mix()` 和 `:has()`。因此 v0 支持矩阵是 Chrome/Edge 111+、Safari 16.2+、Firefox 121+；Electron 45 shell 的 embedded Chromium 天然满足该矩阵。缺少任一能力的浏览器会显示明确 `role=alert` 提示、隐藏 token/业务界面并禁用全部控件，避免半兼容浏览器把点击变成 outcome-unknown 操作。静态 HTML 还以 `browser-unverified` fail-closed 状态首发并默认显示兼容性提示；只有能力 gate 通过的脚本才能移除该状态，因此 Chrome 79 这类连 modern syntax 都无法解析的浏览器也不会留下看似可用但没有 handler 的 token/composer 表单。
 4. CI 的真实浏览器证据仍是 Chrome + Linux xvfb Electron。Firefox/Safari 是根据上述能力和公开平台支持矩阵声明的 supported target，不是持续实测证据；真实 Firefox/Safari 回归、VoiceOver/NVDA/Orca、触摸设备矩阵仍属于生产缺口，不能把本里程碑说成完整可访问性认证。

@@ -24,7 +24,7 @@ v0 同时建立中英双语界面基础：首先支持 English 和简体中文�
 
 ## v0 覆盖范围
 
-- 覆盖：左侧导航、连接 token、首页 composer、可选空 workspace、Suggestions、Sessions、task detail tabs、chat composer、run/stop、pending decisions、queued input、branch confirmation、artifact/evidence review、Delivery 主操作、intake、Workers/Remote/Issue watches 的静态 chrome 与高频状态。
+- 覆盖：左侧导航、连接 token、首页 composer、可选空 workspace、Suggestions、Sessions、task detail tabs、chat composer、run/stop、pending decisions、queued input、branch confirmation、artifact/evidence review、Delivery 主操作、intake、Remote task setup/Issue watches 的静态 chrome 与高频状态。
 - 不覆盖：model/user/artifact 内容、server exact error、GitHub 外部文本、低频率技术诊断、Go CLI/TUI。CLI/TUI 国际化是后续独立里程碑，因为终端提示、测试 fixture 和机器可读 JSONL 边界不同。
 - 视觉和交互不只换字：中文文案必须保持 composer 不溢出、移动布局不挤压、按钮长度可控；真实浏览器回归覆盖明暗主题、移动宽度和 200% 缩放。
 
