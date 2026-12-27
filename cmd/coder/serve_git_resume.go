@@ -178,7 +178,7 @@ func (c serviceControl) projectResume(w http.ResponseWriter, r *http.Request, se
 		if err != nil {
 			return err
 		}
-		prompt := req.Prompt
+		prompt := t3.ProjectOnlyPreamble + req.Prompt
 		var attached *projectNote
 		if selected != nil {
 			note.Context = *selected

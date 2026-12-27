@@ -11,6 +11,21 @@ import (
 	"github.com/threads3/threads3/model"
 )
 
+func TestLiveReplyCursorChecksSplitClaims(t *testing.T) {
+	var cursor previewCursor
+	var text string
+	s := acceptanceState{rows: []checkRow{{Status: "passed"}}, proof: turnProof{observed: true}}
+	for _, delta := range []string{"Verification passed.\n```text\n", "All tests passed.\n", "```\n", "本次测试"} {
+		text += delta
+		if !cursor.supported(s, text) {
+			t.Fatalf("withheld supported or quoted evidence: %q", text)
+		}
+	}
+	if cursor.supported(s, text+"均已通过。\nAlready done.") {
+		t.Fatal("published a split unsupported claim")
+	}
+}
+
 func TestLiveReplyAcrossWorkers(t *testing.T) {
 	path := ServiceStorePath(serviceTestRoot(t))
 	worker, err := OpenServiceStore(path)
@@ -77,6 +92,30 @@ func TestLiveReplyAcrossWorkers(t *testing.T) {
 	}
 	observer.OnError(active, info, errors.New("interrupted"))
 	await("")
+
+	// Do not publish even a transient unsupported claim. Continue to
+	// stream a supported reply normally, including after a split delta.
+	for _, verified := range []bool{false, true} {
+		stream := observer.OnStart(ctx, info, nil)
+		guardReplyPreview(stream, acceptanceState{proof: turnProof{tested: verified, observed: verified}})
+		observer.OnStream(stream, info, text("All tests "))
+		await("All tests ")
+		observer.OnStream(stream, info, text("passed."))
+		if verified {
+			await("All tests passed.")
+		} else {
+			await("")
+		}
+		observer.OnEnd(stream, info, nil)
+		await("")
+	}
+	unresolved := observer.OnStart(ctx, info, nil)
+	guardReplyPreview(unresolved, acceptanceState{handoff: &handoffChecks{}})
+	observer.OnStream(unresolved, info, text("Draft"))
+	if b := unresolved.Value(replyKey{}).(*replyBuffer); b.cancel != nil || b.text.Len() != 0 {
+		t.Fatal("started a preview before rechecking the handoff")
+	}
+	observer.OnEnd(unresolved, info, nil)
 	next := observer.OnStart(ctx, info, nil)
 	observer.OnStream(next, info, text("retry"))
 	if got := await("retry"); got.ID == first.ID {

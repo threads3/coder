@@ -11,7 +11,7 @@ import (
 )
 
 // Providers normally serialize the original tool request and just the result
-// text. Make an approved destination change visible to the next model call.
+// text. Make an approval edit visible to the next model call.
 // Keep the audit trail intact and never echo file contents or edited commands.
 func approvalContext() agent.Middleware {
 	return agent.MiddlewareFuncs("coder_approval_context", agent.MiddlewareOptions{
@@ -28,12 +28,15 @@ func withApprovedDestinations(req *agent.ModelRequest) *agent.ModelRequest {
 	for i, message := range req.Messages {
 		copied := false
 		for j, b := range message.Content {
-			if b.Type != schema.BlockToolResult || b.ToolName != "write_file" || len(b.Input) == 0 || b.Source != "" || b.IsError {
+			if b.Type != schema.BlockToolResult || len(b.Input) == 0 || b.Source != "" || b.IsError {
 				continue
 			}
-			var dest struct{ Path string }
-			if json.Unmarshal(b.Input, &dest) != nil || dest.Path == "" {
-				continue
+			text := "Approval edit: the operator changed this tool's arguments. Only the edited request reached the tool. The proposed input is not evidence. Do not repeat omitted steps or claim their effects. Verify only the approved scope and explicitly state any gaps."
+			if b.ToolName == "write_file" {
+				var dest struct{ Path string }
+				if json.Unmarshal(b.Input, &dest) == nil && dest.Path != "" {
+					text += fmt.Sprintf(" The approved path was %q. Keep that path and use it for verification. Do not rename it back or recreate the original file.", dest.Path)
+				}
 			}
 			if out == req {
 				cp := *req
@@ -45,7 +48,7 @@ func withApprovedDestinations(req *agent.ModelRequest) *agent.ModelRequest {
 				copied = true
 			}
 			note := schema.Block{Type: schema.BlockText, Taint: schema.TaintUntrusted,
-				Text: fmt.Sprintf("Approval edit: write_file ran with the approved path %q. Keep that path and use it for verification. Do not rename it back or recreate the original file.", dest.Path)}
+				Text: text}
 			out.Messages[i].Content[j].Content = append([]schema.Block{note}, b.Content...)
 		}
 	}

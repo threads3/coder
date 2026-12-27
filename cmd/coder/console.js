@@ -4185,17 +4185,21 @@ function renderTranscript(record) {
   record.awaitingRunReceipt = taskOperatorMessages().some(message =>
     message.state === 'admitted' && message.run_id && !inputKeys.has('operator-message/' + message.id));
   const branchableReplies = branchReplyBoundaryMap(active.branch);
-  const provisional = new Set();
-  let retry = false;
+  const provisional = new Map();
+  let retry = null;
   for (const entry of active.branch) {
-    if (entry.type === 'coder.acceptance' && entry.data?.kind === 'retry') retry = true;
+    if (entry.type === 'coder.acceptance' && entry.data?.kind === 'retry') retry = entry.data;
     if (transcriptMessage(entry)) {
-      if (retry && transcriptMessage(entry).role === 'assistant') provisional.add(entry);
-      retry = false;
+      if (retry && transcriptMessage(entry).role === 'assistant') provisional.set(entry, retry);
+      retry = null;
     }
   }
   for (const unit of transcriptRenderUnits(active.branch)) {
     if (provisional.has(unit.entry)) {
+      // Replaced drafts contain only the guard's temporary explanation.
+      // Keep ordinary drafts accessible, without repeating a warning as
+      // a second assistant answer.
+      if (provisional.get(unit.entry).withheld) continue;
       const draft = el('details', 'acceptance-draft');
       const header = el('summary', '', t('Earlier draft · checking the remaining requirements'));
       header.prepend(workIcon('stale'));
@@ -4741,10 +4745,20 @@ function renderChatDeliveryNudge(detail) {
     button.dataset.targetTab = 'delivery';
     const incomplete = checks && checks.status !== 'passed';
     nudge.classList.toggle('interim', !!incomplete);
-    $('chatDeliveryTitle').textContent = published ? t('Pull request published') : incomplete ? t('Files saved · checks incomplete') : t('Patch ready for review');
+    $('chatDeliveryTitle').textContent = published ? t('Pull request published') : incomplete ? t('Changes available · checks incomplete') : t('Patch ready for review');
     $('chatDeliveryCopy').textContent = incomplete ? t('Review the remaining checks before using these files.') :
       published ? t('Inspect head, checks, reviews, or publish a reviewed update.') : t('Review the exact patch and evidence before publishing to GitHub.');
     button.textContent = published ? t('Open publishing') : t('Review and publish');
+    return;
+  }
+  // An evidence file can contain just a withheld claim. The checklist
+  // already gives access to the proof and the recheck action. Avoid a
+  // second delivery banner claiming files were saved on a failed run.
+  const changed = patchAvailable && (!artifacts.patch.empty || artifacts.patch.excluded_files > 0) &&
+    !onlyAttachmentPaths(detail);
+  if (checks && checks.status !== 'passed' && !changed && !artifacts.artifact_errors && !detail.input_review?.length) {
+    nudge.classList.add('hidden');
+    delete button.dataset.targetTab;
     return;
   }
   if (detailArtifactsRelevant(detail)) {
@@ -4794,8 +4808,8 @@ function renderChatDeliveryNudge(detail) {
       button.textContent = t('Open results');
     } else if (completed && checks && checks.status !== 'passed') {
       nudge.classList.add('interim');
-      $('chatDeliveryTitle').textContent = t('Files saved · checks incomplete');
-      $('chatDeliveryCopy').textContent = t('Review the remaining checks before using these files.');
+      $('chatDeliveryTitle').textContent = changed ? t('Changes available · checks incomplete') : t('Result needs verification');
+      $('chatDeliveryCopy').textContent = changed ? t('Review the remaining checks before using these files.') : t('Check the outstanding items before relying on this answer.');
       button.textContent = t('Open results');
     } else if (!completed) {
       nudge.classList.add('interim');

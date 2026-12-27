@@ -1668,6 +1668,8 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 	operatorPrompt := prompt
 	if projectInput != nil {
 		prompt = projectPrompt(*projectInput, prompt)
+	} else if request.project != nil || request.continuation != nil {
+		prompt = t3.ProjectOnlyPreamble + prompt
 	}
 	// Opening input uses the same durable operator-message store as later chat.
 	// Validate that fixed boundary before workspace/provisioning side effects:
@@ -1939,7 +1941,7 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 	// lifecycle as every later chat input. There is no duplication because the
 	// admission controller is the only path that publishes this row.
 	admissionAttempted = true
-	if projectInput == nil {
+	if request.project == nil && request.continuation == nil {
 		operatorPrompt = prompt
 	}
 	if file := request.handoff; file != nil {
@@ -2138,6 +2140,7 @@ func writeServiceReviewArtifacts(ctx context.Context, state, id, thread string, 
 	// passes from masquerading as evidence produced by the resume while still
 	// recovering messages whose original process crashed before artifact write.
 	result.ToolCalls = transcript.Calls
+	result.WithheldTestClaim = transcript.WithheldTestClaim
 	// The run result text belongs to whichever invocation the framework last
 	// observed; operator-chat answers that make completion claims live in the
 	// durable transcript instead. Prefer the transcript's newest root-thread

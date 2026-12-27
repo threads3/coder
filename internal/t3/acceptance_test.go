@@ -654,6 +654,10 @@ func TestAcceptanceRetryAfterMixedShellCheck(t *testing.T) {
 	}
 }
 
+func testCommand(command, output string) bool {
+	return inspectCommand(command, output).checked
+}
+
 func TestAcceptanceSavedTestStatus(t *testing.T) {
 	for _, tc := range []struct {
 		cmd string

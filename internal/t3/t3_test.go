@@ -594,6 +594,7 @@ func TestNetworkedGitInspectionReadsNonTempRepositoryMetadata(t *testing.T) {
 	}
 
 	var requests atomic.Int32
+	const report = "The direct shell read failed. git_status reported the branch coder-test."
 	var sawBranch, shellDenied atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req modelRequest
@@ -629,7 +630,9 @@ func TestNetworkedGitInspectionReadsNonTempRepositoryMetadata(t *testing.T) {
 			if !sawBranch.Load() {
 				t.Errorf("git_status failed in networked linked worktree: %#v", texts)
 			}
-			sseReply(w, map[string]any{"content": "done"}, "stop")
+			// Report the two distinct outcomes. A generic success claim
+			// after the failed probe requires another model turn.
+			sseReply(w, map[string]any{"content": report}, "stop")
 		default:
 			t.Error("unexpected extra model request")
 			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
@@ -650,6 +653,9 @@ func TestNetworkedGitInspectionReadsNonTempRepositoryMetadata(t *testing.T) {
 	result, err := session.Run(t.Context(), "linked-worktree", "Inspect git status", func(Event) error { return nil })
 	if err != nil || result.Status != Completed {
 		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if result.Text != report {
+		t.Errorf("lost the distinction between shell access and git_status: %q", result.Text)
 	}
 	if requests.Load() != 3 || !sawBranch.Load() || !shellDenied.Load() {
 		t.Fatalf("requests=%d sawBranch=%v shellDenied=%v", requests.Load(), sawBranch.Load(), shellDenied.Load())
@@ -924,20 +930,25 @@ func TestApplyPatchRollback(t *testing.T) {
 				t.Errorf("model did not receive rollback evidence: %+v", req.Messages)
 			}
 			sseReply(w, map[string]any{"content": "Finished."}, "stop")
+		case 3:
+			if !strings.Contains(requestText(req), "provisional") {
+				t.Error("missing repair opportunity")
+			}
+			sseReply(w, map[string]any{"content": "Finished."}, "stop")
 		default:
 			t.Error("unexpected extra model request")
 			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
 		}
 	})
 	result, err := s.Run(t.Context(), "atomic-patch-fixture", "Apply the patch", func(Event) error { return nil })
-	if err != nil || result.Status != Completed {
+	if err != nil || result.Status != Blocked || result.Reason != "result_unverified" || result.Text == "Finished." {
 		t.Fatalf("run: %+v, %v", result, err)
 	}
 	if _, err := os.Stat(filepath.Join(workdir, "created.txt")); !os.IsNotExist(err) {
 		t.Fatalf("successful addition was not rolled back: %v", err)
 	}
-	if requests.Load() != 2 {
-		t.Fatalf("model requests = %d, want 2", requests.Load())
+	if requests.Load() != 3 {
+		t.Fatalf("model requests = %d, want 3", requests.Load())
 	}
 }
 

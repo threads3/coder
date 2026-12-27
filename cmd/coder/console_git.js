@@ -100,7 +100,7 @@ function gitContextCard(note, options = {}) {
     }
     body.append(controls);
   }
-  const statuses = {passed:t('Passed'),failed:t('Failed'),stale:t('Needs recheck'),pending:t('Pending'),blocked:t('Blocked')};
+  const statuses = {passed:t('Passed at source'),failed:t('Failed'),stale:t('Needs recheck'),pending:t('Pending'),blocked:t('Blocked')};
   const planLabels = {pending:t('To do'),in_progress:t('In progress'),completed:t('Completed')};
   const planIcons = {pending:'pending',in_progress:'activity',completed:'passed'};
   for (const [key, name, values] of sections) {
@@ -121,6 +121,9 @@ function gitContextCard(note, options = {}) {
       heading.prepend(check);
     }
     row.append(heading);
+    if (key === 'checks') {
+      row.append(el('div','git-note-tip',t('Source results are for reference. The receiving agent must check the current version.')));
+    }
     if (key === 'progress') {
       row.classList.add('git-reports');
       row.append(el('div','git-note-tip',t('Previous replies are reports from the agent. Recheck the actual files and tests.')));

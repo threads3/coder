@@ -705,8 +705,9 @@ func (a lockedWorkspaceAgent) captureTurnSnapshot(ctx context.Context, thread st
 // the artifact write naturally causes the same entries to be reconstructed
 // again while a successful write is never double-counted as a fresh rerun.
 type ServiceTranscript struct {
-	Calls   []ToolCall
-	Cursors map[string]int64
+	WithheldTestClaim bool
+	Calls             []ToolCall
+	Cursors           map[string]int64
 	// FinalText is the newest assistant answer text visible in the scanned
 	// root-thread portion. Evidence auditing needs it because the run-result
 	// text alone cannot represent operator-chat service runs: the answer that
@@ -770,6 +771,7 @@ func ReadServiceTranscriptWithOptions(ctx context.Context, store log.Store, root
 	ids = append(ids, children...)
 
 	transcript := newTranscript()
+	withheldTestClaim := false
 	finalText := ""
 	// Forks copy already committed entries with their immutable entry IDs. The
 	// artifact cursor for the source thread is sequence-based and therefore does
@@ -855,6 +857,13 @@ func ReadServiceTranscriptWithOptions(ctx context.Context, store log.Store, root
 			if consumedEntries[entry.ID] {
 				continue
 			}
+			if id == rootThread && acceptanceLog.Is(entry) {
+				event, err := acceptanceLog.Decode(entry)
+				if err != nil {
+					return ServiceTranscript{}, err
+				}
+				withheldTestClaim = withheldTestClaim || event.WithheldTestClaim
+			}
 			if entry.Type != log.Message.Name() {
 				continue
 			}
@@ -872,7 +881,7 @@ func ReadServiceTranscriptWithOptions(ctx context.Context, store log.Store, root
 		}
 		next[id] = int64(len(entries))
 	}
-	return ServiceTranscript{Calls: append([]ToolCall(nil), transcript.calls...), Cursors: next, FinalText: finalText}, nil
+	return ServiceTranscript{Calls: append([]ToolCall(nil), transcript.calls...), Cursors: next, FinalText: finalText, WithheldTestClaim: withheldTestClaim}, nil
 }
 
 // serviceAssistantText concatenates the text blocks of one assistant message.
@@ -2583,7 +2592,7 @@ func (s *Service) EnqueueContinuation(ctx context.Context, agentName, thread str
 // identity semantics while still letting the product intake API use the same
 // durable queue as REST-created runs.
 func (s *Service) EnqueuePrompt(ctx context.Context, agentName, thread, prompt string) (string, error) {
-	return s.enqueuePromptWithKey(ctx, agentName, thread, prompt, "")
+	return s.enqueuePrompt(ctx, agentName, thread, prompt, "")
 }
 
 // EnqueuePromptWithKey is the distributed-provisioning variant of prompt
@@ -2593,9 +2602,6 @@ func (s *Service) EnqueuePrompt(ctx context.Context, agentName, thread, prompt s
 // durable replay recognize that logical first prompt instead of executing it as
 // a second user turn when at-least-once queue delivery republishes the row.
 func (s *Service) EnqueuePromptWithKey(ctx context.Context, agentName, thread, prompt, key string) (string, error) {
-	if err := validateServicePromptKey(key); err != nil {
-		return "", err
-	}
 	return s.enqueuePromptWithKey(ctx, agentName, thread, prompt, key)
 }
 
@@ -2648,12 +2654,20 @@ func (s *Service) ValidatePromptAdmission(ctx context.Context, agentName string)
 	return nil
 }
 
-func (s *Service) enqueuePromptWithKey(ctx context.Context, agentName, thread, prompt, key string) (string, error) {
+func (s *Service) enqueuePromptWithKey(ctx context.Context, agentName, thread, prompt, key string, entries ...log.Entry) (string, error) {
+	if err := validateServicePromptKey(key); err != nil {
+		return "", err
+	}
+	return s.enqueuePrompt(ctx, agentName, thread, prompt, key, entries...)
+}
+
+func (s *Service) enqueuePrompt(ctx context.Context, agentName, thread, prompt, key string, entries ...log.Entry) (string, error) {
 	if err := s.ValidatePromptAdmission(ctx, agentName); err != nil {
 		return "", err
 	}
 	input := deep.UserMessages(deep.UserText(prompt))
 	input.Key = key
+	input.Entries = entries
 	return s.server.EnqueueRunAs(ctx, serviceTenant, serviceUser, agentName, thread, input)
 }
 

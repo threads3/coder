@@ -164,8 +164,8 @@ func TestUserToolRuleDeniesCommandWithoutApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Status != Completed {
-		t.Fatalf("status = %s, want completed (reason %q)", result.Status, result.Reason)
+	if result.Status != Blocked || result.Reason != "result_unverified" || result.Text == "finished" {
+		t.Fatalf("status = %s, want unverified (reason %q)", result.Status, result.Reason)
 	}
 	if len(result.ToolCalls) == 0 || !result.ToolCalls[0].IsError {
 		t.Fatalf("bash call was not recorded as a denied tool error: %+v", result.ToolCalls)
@@ -308,7 +308,7 @@ func TestFileDenyOmitsAutomaticRepositoryInstructions(t *testing.T) {
 		if strings.Contains(requestText(req), marker) {
 			t.Errorf("denied repository instructions reached the automatic prompt")
 		}
-		sseReply(w, map[string]any{"content": "finished"}, "stop")
+		sseReply(w, map[string]any{"content": "Answer without reading files"}, "stop")
 	})
 	result, err := s.Run(t.Context(), "safety-context-deny", "answer without reading files", func(Event) error { return nil })
 	if err != nil {

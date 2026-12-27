@@ -216,9 +216,12 @@ type ToolCall struct {
 }
 
 type Result struct {
-	Status Status
-	Text   string
-	Reason string
+	// Audit only. A withheld final test claim must never appear as an
+	// operator-facing answer or disappear from publication checks.
+	WithheldTestClaim bool `json:"-"`
+	Status            Status
+	Text              string
+	Reason            string
 	// TurnLimitKey and MaxTurns describe the framework's durable continuation
 	// checkpoint when Reason is "turn_limit". They are internal adapter metadata
 	// rather than approval requests: the answer is a boolean resume decision,
@@ -794,11 +797,14 @@ func (s *session) consume(ctx context.Context, emit func(Event) error, stream fu
 					if readErr != nil {
 						return result, fmt.Errorf("check run completion: %w", readErr)
 					}
+					checks, err := projectAcceptance(entries)
+					if err != nil {
+						return result, fmt.Errorf("check acceptance: %w", err)
+					}
+					result.WithheldTestClaim = checks.withheldTestClaim
 					if reason := budgetStopReason(entries, ev.Result.Message.ID); reason != "" {
 						result.Status, result.Reason = Blocked, reason
-					} else if reason, err := acceptanceStopReason(entries); err != nil {
-						return result, fmt.Errorf("check acceptance: %w", err)
-					} else if reason != "" {
+					} else if reason := checks.stopReason(); reason != "" {
 						result.Status, result.Reason = Blocked, reason
 					}
 				}

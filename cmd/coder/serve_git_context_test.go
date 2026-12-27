@@ -79,7 +79,7 @@ func TestGitContextAtSourceAndDestination(t *testing.T) {
 	req := projectRequest{projectSelection: projectSelection{Task: local.TaskID, Turn: turn, Model: "openai:fixture", Destination: h.there, WithContext: true}}
 	var plan projectManifest
 	raw := h.call("POST", api+"prepare", req, 200, &plan)
-	if plan.Context == nil || plan.Context.Goal != goal || !strings.Contains(plan.Context.Brief, "keep priority") || !plan.Context.Masked || len(plan.Context.Progress) != 1 || plan.Context.Progress[0] != "Tests passed." || len(plan.Context.Checks) != 0 || bytes.Contains(raw, []byte("hidden-credential")) {
+	if plan.Context == nil || plan.Context.Goal != goal || !strings.Contains(plan.Context.Brief, "keep priority") || !plan.Context.Masked || len(plan.Context.Progress) != 1 || !strings.Contains(plan.Context.Progress[0], "unverified") || strings.Contains(plan.Context.Progress[0], "Tests passed.") || len(plan.Context.Checks) != 0 || bytes.Contains(raw, []byte("hidden-credential")) {
 		t.Fatalf("missing or overstated context %s", raw)
 	}
 	req.Prompt = "inspect sample.txt once more"
@@ -101,7 +101,7 @@ func TestGitContextAtSourceAndDestination(t *testing.T) {
 	if err != nil || len(rows) != 1 {
 		t.Fatal(err)
 	}
-	if rows[0].OperatorPrompt != req.Prompt || !strings.Contains(rows[0].Prompt, goal) || !strings.Contains(rows[0].Prompt, "Tests passed.") || strings.Contains(rows[0].Prompt, "revised requirement") || !strings.HasSuffix(rows[0].Prompt, req.Prompt) {
+	if rows[0].OperatorPrompt != req.Prompt || !strings.Contains(rows[0].Prompt, goal) || !strings.Contains(rows[0].Prompt, "unverified") || strings.Contains(rows[0].Prompt, "Tests passed.") || strings.Contains(rows[0].Prompt, "revised requirement") || !strings.HasSuffix(rows[0].Prompt, req.Prompt) {
 		t.Fatalf("incorrect model input %+v", rows[0])
 	}
 	var detail serviceTaskDetailResponse
@@ -333,7 +333,7 @@ func TestGitContextFromEditor(t *testing.T) {
 		t.Fatal("lost original chat")
 	}
 	submitted, err := h.local.service.OperatorMessagesForTask(t.Context(), applied.TaskID)
-	if err != nil || len(submitted) != 2 || submitted[1].Prompt != nextResume.Prompt || submitted[1].OperatorPrompt != nextResume.Prompt {
+	if err != nil || len(submitted) != 2 || submitted[1].Prompt != t3.ProjectOnlyPreamble+nextResume.Prompt || submitted[1].OperatorPrompt != nextResume.Prompt {
 		t.Fatalf("unexpected history after opt out: %+v, %v", submitted, err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(applied.Workspace, "sample.txt")); string(got) != "approved by console" {
