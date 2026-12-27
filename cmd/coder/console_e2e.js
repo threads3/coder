@@ -1824,6 +1824,8 @@ async function testGitHandoff(cdp, tmp) {
   assert.deepEqual(await cdp.evaluate(`[...$('gitExtras').querySelectorAll('label')].map(el => [el.innerText, el.querySelector('input').checked])`),[['extra.txt',false]]);
   await cdp.evaluate(`$('gitExtras').querySelector('input').click()`);
   await waitFor(() => cdp.evaluate(`!$('gitAction').disabled && $('gitContents').textContent.includes('extra.txt')`),'selected manifest',25000);
+  assert.equal(await cdp.evaluate(`!!$('gitContext').querySelector('input[value="files"]:checked')`),true);
+  await cdp.evaluate(`$('gitContext').querySelector('summary').click()`);
   await runAccessibilityScan(cdp,'Git handoff dialog');
   await cdp.send('Emulation.setDeviceMetricsOverride',{width:375,height:760,deviceScaleFactor:1,mobile:true});
   assert.equal(await cdp.evaluate(`$('gitScroll').scrollWidth <= $('gitScroll').clientWidth+1 && $('gitAction').getBoundingClientRect().bottom < innerHeight`),true);
@@ -1898,8 +1900,39 @@ async function testGitHandoff(cdp, tmp) {
   assert.equal(get('feature.txt'),'continued locally\n');
   assert.equal(git('ls-files','-s'),index);
   assert.equal(git('rev-parse','HEAD'),head);
-  await cdp.evaluate(`$('gitBack').click()`);
-  log('paired Git handoff, mobile review, approval, conflict, local merge, lost receipt, index and later local edits validated');
+  const from = await cdp.evaluate(`state.selected`);
+  await cdp.evaluate(`$('gitReview').querySelector('.git-next').click()`);
+  await waitFor(() => cdp.evaluate(`!$('gitAction').disabled && !!$('gitContext').querySelector('input[value="progress"]')`),'resume after lost merge receipt',30000);
+  assert.equal(await cdp.evaluate(`$('gitContext').textContent.includes('Project changes ready.') && $('gitContext').textContent.includes('PROJECT_ROUND_TRIP')`),true);
+  await cdp.evaluate(`$('gitContext').querySelector('summary').click()`);
+  assert.equal(await cdp.evaluate(`(() => {
+    const group = $('gitContext');
+    const toggle = group.querySelector('.git-note-toggle');
+    toggle.click();
+    if (group.querySelector('input:checked') || !group.querySelector('.git-note-caption').textContent.includes('No history')) return false;
+    toggle.click();
+    const card = gitContextCard({from:'cloud',context:{progress:['**Ready** <img src=x> [click](https://example.invalid/)', 'Rechecked'], progress_from:['local','cloud']}});
+    return !group.querySelector('input:not(:checked)') && !card.querySelector('img, a') &&
+      [...card.querySelectorAll('.git-reply-from')].map(e=>e.textContent).join('|') === 'Local agent · Earlier reply|Cloud agent · Latest reply' &&
+      card.querySelector('.git-reply strong').textContent === 'Ready' && card.textContent.includes('<img src=x>');
+  })()`),true);
+  await runAccessibilityScan(cdp,'Git continuation with context');
+  await cdp.evaluate(`(() => {
+    $('gitPrompt').value = 'LOCAL_CONTEXT_CONFIRM';
+    $('gitAction').click();
+  })()`);
+  await waitFor(async () => {
+    await cdp.evaluate('refreshDetail(false)');
+    return cdp.evaluate(`!$('gitDialog').open && !agentIDs.identity(state.selected) && $('transcriptList').innerText.includes('Verified returned project context.')`);
+  },'local model received prior goal and progress',45000,300);
+  assert.equal(await cdp.evaluate(`!!$('transcriptList').querySelector('.git-note') &&
+    $('transcriptList').querySelector('.transcript-user-bubble')?.innerText.trim()==='LOCAL_CONTEXT_CONFIRM'`),true);
+  const continued = await cdp.evaluate(`state.selectedDetail.workspace`);
+  assert.equal(fs.readFileSync(path.join(continued,'result.txt'),'utf8'),'edited after merge\n');
+  assert.equal(fs.readFileSync(path.join(continued,'extra.txt'),'utf8'),'selected\n');
+  assert.equal(git('ls-files','-s'),index);
+  await cdp.evaluate(`selectTask(${JSON.stringify(from)})`);
+  log('paired Git handoff, review, conflicts, receipt recovery, context and local continuation validated');
 }
 
 async function testPairedHost(cdp, tmp, model) {
@@ -2078,7 +2111,10 @@ async function startModelFixture() {
           return '';
         });
       const userText = userInputs.join('\n');
-      if (userText.includes('PROJECT_ROUND_TRIP')) {
+      if (userText.endsWith('LOCAL_CONTEXT_CONFIRM')) {
+        const ok=userText.includes('PROJECT_ROUND_TRIP') && userText.includes('Project changes ready.') && !userText.includes('cat feature.txt extra.txt');
+        writeChatCompletion(response,{role:'assistant',content:ok ? 'Verified returned project context.' : 'Missing project context.'},'stop');
+      } else if (userText.includes('PROJECT_ROUND_TRIP')) {
         if (!toolResultCount) {
           writeChatCompletion(response,{role:'assistant',tool_calls:[{
             index:0,type:'function',id:'paired-project',
@@ -6168,7 +6204,7 @@ async function main() {
       await cdp.evaluate('refreshDetail(false)');
       await cdp.evaluate('refreshTasks()');
       return cdp.evaluate(`[...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab).join(',') === 'chat' && (document.querySelector('.task-row.selected .status-pill')?.textContent || '') === 'ready'`);
-    }, 'simple task terminal progressive disclosure', 15000, 250).catch(async err => {
+    }, 'simple task terminal progressive disclosure', 30000, 300).catch(async err => {
       const progress = await cdp.evaluate(`(() => {
         const detail = state.selectedDetail;
         return {
@@ -6181,6 +6217,25 @@ async function main() {
       })()`);
       throw new Error(err.message + ' ' + JSON.stringify(progress));
     });
+    // Exercise both orders of arrival even on a fast worker that finalizes
+    // its artifacts before the browser sees the durable reply.
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      const id = state.selected;
+      const original = state.runs.get(id);
+      const badge = () => document.querySelector('.task-row.selected .status-pill')?.textContent;
+      try {
+        const closing = {items:[{id:state.selectedDetail.latest_run_id, status:'running'}]};
+        state.runs.set(id, closing);
+        renderDetail(true);
+        const intermediate = badge();
+        state.runs.set(id, original);
+        renderDetail(true);
+        return [intermediate, badge()];
+      } finally {
+        state.runs.set(id, original);
+        renderDetail(true);
+      }
+    })()`), ['Wrapping up…', 'ready']);
     const tabVisibilityTransition = await cdp.evaluate(`(() => {
       const originalDetail = state.selectedDetail;
       try {

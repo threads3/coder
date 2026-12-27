@@ -21,6 +21,7 @@ type projectReturnRequest struct {
 }
 
 type projectReview struct {
+	Context   *projectContext    `json:"context,omitempty"`
 	Proof     projectProof       `json:"proof"`
 	Root      string             `json:"root"`
 	Branch    string             `json:"branch"`
@@ -56,7 +57,7 @@ func (c serviceControl) fetchProject(ctx context.Context, record projectRecord, 
 		return result, gitproject.ErrChanged
 	}
 	if json.Unmarshal(data, &result) != nil || result.Origin != record.Origin || result.Task != req.Task || result.Turn != req.Turn ||
-		!handoffID(result.Digest) || result.Saved.IsZero() {
+		!handoffID(result.Digest) || result.Saved.IsZero() || !result.Context.validPeer() || (result.Context != nil) != req.WithContext {
 		return result, gitproject.ErrChanged
 	}
 	return result, nil
@@ -70,7 +71,11 @@ func (c serviceControl) planProject(ctx context.Context, record projectRecord, r
 	for _, n := range record.BaseNames {
 		paths[n] = true
 	}
-	base, _, err := gitproject.ReadTree(ctx, root, record.Base, func(n string) bool { return paths[n] && read(n) })
+	ref := record.Base
+	if record.BaseTree != "" {
+		ref = record.BaseTree
+	}
+	base, _, err := gitproject.ReadTree(ctx, root, ref, func(n string) bool { return paths[n] && read(n) })
 	if err != nil || base.Digest() != record.BaseDigest {
 		return empty, gitproject.ErrChanged
 	}
@@ -102,6 +107,7 @@ func (c serviceControl) planProject(ctx context.Context, record projectRecord, r
 
 func mergedProject(w http.ResponseWriter, record projectRecord) {
 	writeServiceJSON(w, 200, map[string]any{"status": "merged", "root": record.Checkout.Root, "branch": record.Checkout.Branch,
+		"context": record.Last.Context, "source_task": record.Origin.Task, "combined": record.Last.Combined,
 		"count": record.Last.Count, "kept_count": record.Last.Kept, "merged_at": record.Last.At, "turn": record.Last.Turn, "task_id": record.Last.Task})
 }
 
@@ -158,7 +164,7 @@ func (c serviceControl) projectReturn(w http.ResponseWriter, r *http.Request, se
 		return
 	}
 	scope := []any{"merge", id, req.projectResultRequest, req.Destination, plan.Checkout, plan.Index,
-		result.Digest, result.Saved, plan.Before.Digest(), plan.After.Digest(), plan.Conflicts}
+		result.Digest, result.Saved, result.Context, plan.Before.Digest(), plan.After.Digest(), plan.Conflicts}
 	// Resolving a conflict is a second read-only review. Bind its choices
 	// to the first preview, then require a fresh proof for the final write.
 	if len(req.Choices) != 0 {
@@ -176,12 +182,12 @@ func (c serviceControl) projectReturn(w http.ResponseWriter, r *http.Request, se
 	if action == "review" {
 		proof := projectProof{Key: req.Key, Expires: time.Now().Add(10 * time.Minute).Unix()}
 		proof.Ticket = proof.sign(secret, scope...)
-		writeServiceJSON(w, 200, projectReview{Proof: proof, Root: plan.Checkout.Root, Branch: plan.Checkout.Branch, Head: plan.Checkout.Head,
+		writeServiceJSON(w, 200, projectReview{Context: result.Context, Proof: proof, Root: plan.Checkout.Root, Branch: plan.Checkout.Branch, Head: plan.Checkout.Head,
 			FromTask: record.Origin.Task != "" && record.Last == nil, Saved: result.Saved, Entries: plan.Entries, Conflicts: plan.Conflicts, Kept: plan.Kept,
 			Preview: plan.Preview, Truncated: plan.Truncated})
 		return
 	}
-	if req.Proof.Key != req.Key || !req.Proof.valid(secret, scope...) || (len(plan.Entries) == 0 && len(plan.Kept) == 0) {
+	if req.Proof.Key != req.Key || !req.Proof.valid(secret, scope...) || (len(plan.Entries) == 0 && len(plan.Kept) == 0 && result.Context == nil) {
 		projectError(w, gitproject.ErrChanged)
 		return
 	}
@@ -203,7 +209,13 @@ func (c serviceControl) projectReturn(w http.ResponseWriter, r *http.Request, se
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
 	next := projectMerge{Task: req.Task, Turn: req.Turn, Digest: result.Digest, Delta: result.Delta, Count: len(plan.Entries), Kept: len(plan.Kept), At: time.Now().UTC()}
-	if len(plan.Entries) == 0 { // Every conflict was explicitly kept local.
+	next.Context = result.Context
+	for _, e := range plan.Entries {
+		if e.Merged {
+			next.Combined++
+		}
+	}
+	if len(plan.Entries) == 0 { // Context only, or all conflicts explicitly kept local.
 		record.Last = &next
 		if err = c.storeProject(record); err != nil {
 			projectError(w, err)

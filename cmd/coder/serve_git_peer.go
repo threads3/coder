@@ -14,6 +14,7 @@ import (
 )
 
 type projectDelivery struct {
+	Context     *projectContext         `json:"context,omitempty"`
 	Origin      workspace.ProjectOrigin `json:"origin"`
 	Destination string                  `json:"destination_id"`
 	Model       string                  `json:"model"`
@@ -52,7 +53,7 @@ func (c serviceControl) receiveProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	o := d.Origin
-	if c.controlOnly || d.Destination != id || o.Service != sender || !validRevisionKey(o.Key, "git") ||
+	if !d.Context.validPeer() || c.controlOnly || d.Destination != id || o.Service != sender || !validRevisionKey(o.Key, "git") ||
 		((o.Task != "" || o.Turn != "") && !handoffRef(o.Task, o.Turn)) ||
 		strings.TrimSpace(d.Prompt) == "" || t3.ValidateServiceOperatorPrompt(d.Prompt) != nil || strings.TrimSpace(d.Model) == "" ||
 		len(d.Files) == 0 || d.Files.Validate() != nil || d.Files.Digest() != o.Digest {
@@ -63,18 +64,20 @@ func (c serviceControl) receiveProject(w http.ResponseWriter, r *http.Request) {
 }
 
 type projectResultRequest struct {
-	Key  string `json:"key"`
-	Task string `json:"task_id"`
-	Turn string `json:"turn"`
+	WithContext bool   `json:"with_context,omitempty"`
+	Key         string `json:"key"`
+	Task        string `json:"task_id"`
+	Turn        string `json:"turn"`
 }
 
 type projectResult struct {
-	Origin workspace.ProjectOrigin `json:"origin"`
-	Task   string                  `json:"task_id"`
-	Turn   string                  `json:"turn"`
-	Saved  time.Time               `json:"saved_at"`
-	Digest string                  `json:"sha256"`
-	Delta  gitproject.Tree         `json:"delta"`
+	Context *projectContext         `json:"context,omitempty"`
+	Origin  workspace.ProjectOrigin `json:"origin"`
+	Task    string                  `json:"task_id"`
+	Turn    string                  `json:"turn"`
+	Saved   time.Time               `json:"saved_at"`
+	Digest  string                  `json:"sha256"`
+	Delta   gitproject.Tree         `json:"delta"`
 }
 
 // Only export the delta from a verified receiving task, not arbitrary files
@@ -115,6 +118,14 @@ func (c serviceControl) exportProject(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		result = projectResult{Origin: *o, Task: item.ID, Turn: req.Turn, Saved: saved, Digest: files.Digest(), Delta: gitproject.Diff(base, files)}
+		if req.WithContext {
+			note, err := c.handoffContext(ctx, item, req.Turn)
+			if err != nil {
+				return err
+			}
+			note.files(base, result.Delta)
+			result.Context = &note
+		}
 		return nil
 	})
 	if err != nil {

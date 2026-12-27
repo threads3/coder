@@ -31,6 +31,135 @@ function gitReviewLines() {
   };
 }
 
+// Text from either agent is always rendered as text, never as markup,
+// links or a new operator message. The same card previews what travels
+// and identifies the context of a historical turn after reconnecting.
+function gitNoteSections(data) {
+  return [
+    ['goal', t('Original goal'), data.goal ? [data.goal] : []],
+    ['brief', t('Saved requirements'), data.brief ? [data.brief] : []],
+    ['local_requirements', t('Current local requirements'), data.local_requirements ? [data.local_requirements] : []],
+    ['requests', t('Recent instructions'), data.requests || []],
+    ['plan', t('Last saved plan'), data.plan || []],
+    ['checks', t('Checks on the source version'), data.checks || []],
+    ['files', t('Changed files · {count}',{count:data.changed || 0}), data.files || []],
+    ['progress', t('Reported progress'), data.progress || []],
+  ].filter(([, , values]) => values.length);
+}
+
+// Preserve all visible text, including addresses and code. Only decorate
+// inline emphasis and code in replies. No HTML, images or live links.
+function gitReplyText(text) {
+  const body = el('span','git-reply');
+  let pos = 0;
+  for (const match of text.matchAll(/\*\*([^*\n]{1,160})\*\*|`([^`\n]{1,320})`/g)) {
+    body.append(text.slice(pos,match.index),el(match[1] ? 'strong':'code','',match[1] || match[2]));
+    pos = match.index + match[0].length;
+  }
+  body.append(text.slice(pos));
+  return body;
+}
+
+function gitContextCard(note, options = {}) {
+  const data = note.context;
+  const sections = gitNoteSections(data);
+  const details = el('details','git-note');
+  const head = el('summary');
+  const title = options.title || (note.from === 'cloud' ? t('Context from the cloud') : t('Context from this computer'));
+  const caption = el('span','git-note-caption');
+  const count = el('span','git-note-count');
+  const body = el('div','git-note-body');
+  const pick = options.omit;
+  const all = pick && sections.length > 1 ? el('button','ghost git-note-toggle') : null;
+  const titleText = el('strong','',title);
+  const label = el('span','git-note-label');
+  label.append(titleText,caption);
+  head.append(workIcon(note.from === 'cloud' ? 'cloudBack':'list'),label,count,workIcon('next'));
+  details.append(head,body);
+  function paint() {
+    const chosen = sections.filter(([key]) => !pick?.has(key));
+    const summary = chosen.find(([key]) => key === (note.from === 'cloud' ? 'progress':'goal')) || chosen[0];
+    const latest = summary?.[2].at(-1);
+    caption.textContent = typeof latest === 'string' ? latest.replace(/\*\*|`/g,'').trim() : latest ? summary[1] : t('No history included');
+    if (all) all.textContent = chosen.length === sections.length ? t('Deselect all') : t('Select all');
+    count.textContent = pick ? t('{n} of {total} included',{n:chosen.length,total:sections.length}) : '';
+  }
+  if (pick && sections.length) {
+    const controls = el('div','git-note-controls');
+    controls.append(el('span','git-note-tip',t('Uncheck sections to leave them out. Review private details before sending.')));
+    if (all) {
+      all.type = 'button';
+      all.onclick = () => {
+        const checked = sections.some(([key]) => pick.has(key));
+        for (const input of body.querySelectorAll('input[type=checkbox]')) {
+          input.checked = checked;
+          input.onchange();
+        }
+      };
+      controls.append(all);
+    }
+    body.append(controls);
+  }
+  const statuses = {passed:t('Passed'),failed:t('Failed'),stale:t('Needs recheck'),pending:t('Pending'),blocked:t('Blocked')};
+  const planLabels = {pending:t('To do'),in_progress:t('In progress'),completed:t('Completed')};
+  const planIcons = {pending:'pending',in_progress:'activity',completed:'passed'};
+  for (const [key, name, values] of sections) {
+    const row = el('div','git-note-section');
+    const heading = el(pick ? 'label':'strong','git-note-name',name);
+    if (pick) {
+      const check = el('input');
+      check.type = 'checkbox';
+      check.checked = !pick.has(key);
+      check.value = key;
+      const toggle = () => {
+        if (check.checked) pick.delete(key); else pick.add(key);
+        row.classList.toggle('excluded', !check.checked);
+        paint();
+      };
+      check.onchange = toggle;
+      row.classList.toggle('excluded',!check.checked);
+      heading.prepend(check);
+    }
+    row.append(heading);
+    if (key === 'progress') {
+      row.classList.add('git-reports');
+      row.append(el('div','git-note-tip',t('Previous replies are reports from the agent. Recheck the actual files and tests.')));
+    }
+    for (const [index, value] of values.entries()) {
+      const line = el('div','git-note-line');
+      if (key === 'checks' || key === 'plan') {
+        const labels = key === 'checks' ? statuses : planLabels;
+        const status = Object.hasOwn(labels,value.status) ? value.status : 'pending';
+        const icon = key === 'checks' ? status : planIcons[status];
+        const badge = el('span','git-note-check ' + icon,labels[status]);
+        badge.prepend(workIcon(icon));
+        line.append(badge,el('span','',value.goal));
+      } else if (key === 'files') {
+        const marks = {added:'+',deleted:'−',modified:'M'};
+        const mark = el('span','git-note-change',marks[value.status] || '·');
+        mark.title = t(value.status);
+        line.append(mark,el('code','',value.path));
+      } else if (key === 'progress') {
+        const reply = gitReplyText(value);
+        const source = data.progress_from?.[index];
+        const label = source === 'cloud' ? t('Cloud agent') : source === 'local' ? t('Local agent') : '';
+        const order = values.length < 2 ? '' : index ? t('Latest reply') : t('Earlier reply');
+        if (label || order) reply.prepend(el('span','git-reply-from',[label,order].filter(Boolean).join(' · ')));
+        line.append(reply);
+      } else line.textContent = value;
+      row.append(line);
+    }
+    body.append(row);
+  }
+  if (note.kept) body.append(el('div','git-note-tip',t('Kept {count} local files.',{count:note.kept})));
+  if (note.combined) body.append(el('div','git-note-tip',t('Combined edits in {count} files.',{count:note.combined})));
+  if (data.masked) body.append(el('div','git-note-tip',t('Some sensitive text or local paths were masked.')));
+  if (data.shortened) body.append(el('div','git-note-tip',t('Long history or file lists have been shortened.')));
+  paint();
+  return details;
+}
+
+
 function createGitProject() {
   const dialog = $('gitDialog');
   const action = $('gitAction');
@@ -40,6 +169,8 @@ function createGitProject() {
   const retry = $('gitRetry');
   const summary = $('gitSummary');
   const review = $('gitReview');
+  const context = $('gitContext');
+  const promptLabel = $('gitInstructions').querySelector('label');
   const download = $('gitDownload');
   const status = $('gitStatus');
   const path = '/coder/v1/git-handoffs/';
@@ -119,9 +250,10 @@ function createGitProject() {
     const item = active;
     if (!item) return;
     const busy = !!item.busy;
-    action.disabled = busy || !item.plan || (item.back
-      ? (item.plan.conflicts ? item.decisions?.size !== item.plan.conflicts : !item.plan.changes?.length && !item.plan.kept?.length)
-      : !prompt.value.trim() || prompt.value.length > prompt.maxLength || !item.selection);
+    action.disabled = busy || !item.plan || (item.back && !item.resume
+      ? (item.plan.conflicts ? item.decisions?.size !== item.plan.conflicts : !item.plan.changes?.length && !item.plan.kept?.length && !item.plan.context)
+      : !prompt.value.trim() || prompt.value.length > prompt.maxLength || (!item.resume && !item.selection));
+    context.inert = busy;
     review.inert = busy;
     for (const field of [input,prompt,$('gitScan'),$('gitUsePrompt'),download,retry]) field.disabled = busy;
     host.disabled = busy || host.options.length < 2;
@@ -136,6 +268,9 @@ function createGitProject() {
     input.value = prompt.value = '';
     host.replaceChildren();
     summary.replaceChildren();
+    context.replaceChildren();
+    context.hidden = true;
+    promptLabel.textContent = t('What should the cloud agent do next?');
     review.replaceChildren();
     review.classList.remove('git-success');
     $('gitHostInfo').textContent = '';
@@ -161,7 +296,7 @@ function createGitProject() {
     if (!remote && !peers.length) return agentHosts.open(true);
     reset();
     const back = !!remote;
-    const item = active = {id, turn, back, remote, connection:state.connection, extra:new Set()};
+    const item = active = {id, turn, back, remote, connection:state.connection, extra:new Set(), omit:new Set()};
     $('gitHeading').textContent = back ? t('Review changes on this computer') : t('Continue a local project in the cloud');
     $('gitOut').hidden = $('gitInstructions').hidden = back;
     $('gitFolder').hidden = !!id;
@@ -169,6 +304,7 @@ function createGitProject() {
     action.replaceChildren(workIcon(back ? 'gitMerge' : 'cloudSend'),back ? t('Merge into local files') : t('Send and start task'));
     if (back) {
       item.request = {key:detail.project_origin.key,destination_id:remote,task_id:agentIDs.original(remote,id),turn};
+      if (agentHosts.get(remote)?.info?.git_context && state.serviceInfo?.git_context) item.request.with_context = true;
     } else {
       host.replaceChildren(...peers.map(p => new Option(p.name + ' · ' + p.id.slice(0,8),p.id)));
       if (peers.some(p => p.id === agentHosts.selected())) host.value = agentHosts.selected();
@@ -177,8 +313,8 @@ function createGitProject() {
       prompt.value = !id ? $('quickPrompt').value : '';
       const messages = id ? taskOperatorMessages(detail).filter(m => m.kind !== 'steer' && m.state === 'admitted') : [];
       item.last = [detail?.brief?.text,messages.at(-1)?.operator_prompt].filter(Boolean).join('\n\n');
-      $('gitUsePrompt').hidden = !item.last;
-      $('gitScope').textContent = t('Only project files and the text above are sent. History, Git settings, approvals and ignored files stay here. Check for secrets in source files.');
+      $('gitUsePrompt').hidden = true;
+      $('gitScope').textContent = t('Only the project files, selected context and your next request are sent. Check for secrets in the code and text.');
       if (!id) {
         item.unchanged = openingReceipt.snapshot($('quickIntakeForm'));
         if (quickAttachments().length || state.missingAttachments?.length) {
@@ -284,6 +420,7 @@ function createGitProject() {
   }
 
   function invalidate(item) {
+    context.hidden = true;
     item.read?.abort();
     item.plan = null;
     clearTimeout(item.timer);
@@ -310,12 +447,23 @@ function createGitProject() {
     if (!item.id && !input.value.trim()) return;
     const source = item.id ? {task_id:item.id,turn:item.turn} : {repo:input.value.trim(),untracked:[...item.extra]};
     const selection = {...source,model:info.default_model,destination_id:peer.id};
+    if (info.git_context && state.serviceInfo.git_context) selection.with_context = true;
+    $('gitUsePrompt').hidden = !!selection.with_context || !item.last;
+    if (!selection.with_context) $('gitHostInfo').textContent += ' · ' + t('Files only. Update both services to include task history.');
     const {signal} = item.read = new AbortController();
     notice(t('Checking local files…'));
     try {
       const plan = await preview('prepare',selection,signal);
       if (!current(item) || signal.aborted) return;
       renderManifest(item,plan);
+      if (plan.context) {
+        context.replaceChildren(gitContextCard({from:'local',context:plan.context},{title:t('Context to send'),omit:item.omit}));
+        context.hidden = false;
+        if (item.id && !item.suggested && !prompt.value) {
+          prompt.value = t('Check existing progress, finish any outstanding work and verify the result. If the task is complete, only report your findings.');
+          item.suggested = true;
+        }
+      }
       item.plan = plan;
       item.selection = selection;
       notice(prompt.value.length > prompt.maxLength ? t('Shorten the instructions before sending.') :
@@ -344,7 +492,7 @@ function createGitProject() {
     notice(t('Sending the reviewed project…'));
     const text = prompt.value.trim();
     try {
-      const result = await post('send',{...selection,prompt:text,proof:plan.proof});
+      const result = await post('send',{...selection,prompt:text,proof:plan.proof,omit:selection.with_context ? [...item.omit] : undefined});
       const created = agentIDs.project(target,'/coder/v1/tasks/intake',result);
       if (created?.task_id && created.operator_message_id) {
         if (!current(item)) return record.found(created);
@@ -375,7 +523,7 @@ function createGitProject() {
     item.done = true;
     item.busy = false;
     action.hidden = retry.hidden = download.hidden = summary.hidden = true;
-    const title = el('h3','',result.count ? t('Merged into local files') : t('Kept the local version'));
+    const title = el('h3','',result.count ? t('Merged into local files') : result.kept_count ? t('Kept the local version') : t('Cloud progress saved'));
     title.prepend(workIcon('passed'));
     const folder = el('code','git-root',result.root);
     const note = t('{count} files · {branch} · {time}',{count:result.count,branch:result.branch,
@@ -383,10 +531,20 @@ function createGitProject() {
     review.classList.add('git-success');
     review.replaceChildren(title,folder,el('p','',note),el('p','',t('The staging area and commits are unchanged. Run your tests here before committing.')));
     if (result.kept_count) review.append(el('p','',t('Kept {count} local files.',{count:result.kept_count})));
+    if (result.context) {
+      const next = el('button','git-next',result.source_task ? t('Continue in the original chat') : t('Continue on this computer'));
+      next.type='button';
+      next.prepend(workIcon('reply'));
+      next.onclick=()=>startResume(item.request);
+      review.append(el('p','',t('Review the local workspace and next instruction before sending.')),next);
+      if (!result.source_task) refreshServiceInfo().catch(()=>{});
+    }
     review.hidden = false;
+    context.hidden = true;
     notice();
     update();
-    $('gitBack').focus();
+    $('gitScroll').scrollTop = 0;
+    (review.querySelector('.git-next') || $('gitBack')).focus();
   }
 
   function resolveFiles(item, conflicts) {
@@ -428,6 +586,10 @@ function createGitProject() {
 
   function present(item, plan) {
     if (plan.status === 'merged') return success(item,plan);
+    if (plan.context) {
+      context.replaceChildren(gitContextCard({from:'cloud',context:plan.context}));
+      context.hidden = false;
+    }
     const entries = plan.changes || [];
     const kept = plan.kept || [];
     const replaced = entries.filter(f => f.replace);
@@ -445,7 +607,7 @@ function createGitProject() {
       toggle.onclick = () => toggle.setAttribute('aria-pressed',String(review.classList.toggle('git-with-meta')));
       title.append(toggle);
     }
-    const explanation = el('p','',plan.from_task ? t('Includes the original local task and the cloud changes. The original task stays separate.') :
+    const explanation = el('p','',plan.from_task ? t('Review both the local task and cloud changes. After merging, you can sync the original chat.') :
       t('Only new changes are shown. Merging updates working files without staging, committing or pushing.'));
     review.replaceChildren(title,explanation);
     if (plan.saved_at && entries.length) {
@@ -470,14 +632,14 @@ function createGitProject() {
     }
     alertFiles(merged.map(f => f.path),t('Local and cloud edits combined automatically. Review these files before merging.'),false);
     if (!entries.length && !kept.length) {
-      review.replaceChildren(el('p','',t('No changes to bring back. Your local project already has this version.')));
+      review.replaceChildren(el('p','',plan.context ? t('No file changes. Save the cloud progress to continue locally.') : t('No changes to bring back. Your local project already has this version.')));
     } else if (entries.length) {
       if (plan.truncated) review.append(el('p','git-warning',t('Partial preview. Download the full patch for review before applying it manually.')));
       if (!renderPatchArtifact(review,plan.diff,'git')) review.append(el('pre','git-raw',plan.diff));
     }
-    action.hidden = !entries.length && !kept.length || !!plan.truncated;
+    action.hidden = !entries.length && !kept.length && !plan.context || !!plan.truncated;
     action.replaceChildren(workIcon(conflicts.length ? 'list' : 'gitMerge'),
-      conflicts.length ? t('Preview merge') : entries.length ? t('Merge into local files') : t('Keep local version'));
+      conflicts.length ? t('Preview merge') : entries.length ? t('Merge into local files') : kept.length ? t('Keep local version') : t('Save progress'));
     download.hidden = !entries.length;
     download.textContent = plan.conflicts ? t('Download incoming patch') : t('Download patch');
     review.hidden = false;
@@ -535,6 +697,147 @@ function createGitProject() {
     }
   }
 
+  const dismissed = new Set();
+  function reminder() {
+    const home = !state.selected;
+    const row = home ? state.serviceInfo : state.selectedDetail?.task_id === state.selected ? state.selectedDetail : null;
+    const ref = row?.project_return;
+    const panel = $(home ? 'gitHomeReturn' : 'gitTaskReturn');
+    $(home ? 'gitTaskReturn' : 'gitHomeReturn').hidden = true;
+    const key = ref && [ref.key,ref.turn].join('/');
+    if (!state.token || !key || forwardedConsole || agentIDs.identity(state.selected) || dismissed.has(key)) {
+      panel.hidden = true;
+      return;
+    }
+    if (panel.dataset.key !== key) {
+      const {key:receipt,task_id,turn,destination_id} = ref;
+      const next = el('button','ghost',home ? t('Continue locally') : t('Sync and continue'));
+      next.type = 'button';
+      next.onclick = () => startResume({key:receipt,task_id,turn,destination_id});
+      const close = el('button','ghost');
+      close.type = 'button';
+      close.append(workIcon('close'));
+      close.setAttribute('aria-label',t('Dismiss reminder'));
+      close.onclick = () => {
+        dismissed.add(key);
+        panel.hidden = true;
+      };
+      const info = el('div');
+      info.append(el('strong','',t('Cloud progress is ready')),el('span','',home ? ref.project : t('This conversation still has its earlier files.')));
+      panel.replaceChildren(workIcon('cloudBack'),info,next,close);
+      panel.dataset.key = key;
+    }
+    panel.hidden = false;
+  }
+
+  function startResume(request) {
+    reset();
+    const item = active = {
+      id:state.selected || '', connection:state.connection, resume:true, request, omit:new Set(),
+    };
+    dialog.classList.add('git-return');
+    $('gitOut').hidden = $('gitUsePrompt').hidden = true;
+    $('gitHeading').textContent = t('Continue on this computer');
+    promptLabel.textContent = t('What should the local agent do next?');
+    prompt.value = t('Pick up from the cloud progress. Recheck the merged files locally and finish any outstanding work. If nothing remains, report the verification result.');
+    $('gitScope').textContent = t('Only the task workspace will be updated. The project folder and earlier saved versions stay unchanged.');
+    if (!dialog.open) dialog.showModal();
+    prepareResume(item);
+  }
+
+  function resumeReceived(item,result) {
+    if (!result?.task_id || !result.operator_message_id) return false;
+    dismissed.add([item.request.key,item.request.turn].join('/'));
+    if (current(item)) {
+      dialog.close();
+      reminder();
+      openCreatedTask(result.task_id);
+    }
+    return true;
+  }
+
+  async function prepareResume(item) {
+    if (!current(item) || item.busy) return;
+    invalidate(item);
+    review.classList.remove('git-success');
+    review.hidden = summary.hidden = action.hidden = $('gitInstructions').hidden = true;
+    const {signal} = item.read = new AbortController();
+    notice(t('Checking the local workspace and saved receipt…'));
+    try {
+      const plan = await preview('resume-preview',item.request,signal);
+      if (signal.aborted || !current(item) || resumeReceived(item,plan)) return;
+      if (!plan.note || !plan.proof) throw new Error();
+      const same = !!plan.target;
+      $('gitHeading').textContent = same ? t('Continue in the original chat') : t('Start a local continuation');
+      renderSummary(plan,t('{count} files · {model} · {mode}',{count:plan.count,model:plan.model,mode:approvalModeLabel(plan.approval_mode)}));
+      context.replaceChildren(gitContextCard(plan.note,{title:t('Context for the local agent'),omit:item.omit}));
+      if (same) context.append(el('div','git-note-tip',t('Selections only affect this handoff. Earlier chat messages remain available.')));
+      const changes = plan.changes || [];
+      review.replaceChildren(el('p','',same ? t('Your original chat and saved versions will remain. Sending syncs the current project into its separate workspace.') :
+        t('Sending creates a local chat with the merged project. The earlier conversation stays separate.')));
+      if (changes.length) {
+        const edits = el('details','git-resume-files');
+        edits.append(el('summary','',t('Review {count} workspace changes',{count:changes.length})));
+        if (plan.diff) {
+          if (!renderPatchArtifact(edits,plan.diff,'git')) edits.append(el('pre','git-raw',plan.diff));
+        } else {
+          const list = el('div');
+          paged(list,changes,row => {
+            const change = el('div','git-line');
+            change.append(el('code','',row.path),el('span','diff-file-status '+row.status,t(row.status)));
+            return change;
+          });
+          edits.append(list);
+        }
+        review.append(edits);
+      }
+      item.plan = plan;
+      context.hidden = review.hidden = action.hidden = $('gitInstructions').hidden = false;
+      action.replaceChildren(workIcon('send'),same ? t('Send in original chat') : t('Start locally'));
+      notice();
+      update();
+      $('gitScroll').scrollTop = 0;
+      prompt.focus({preventScroll:true});
+      prompt.select();
+    } catch (err) {
+      if (signal.aborted || !current(item)) return;
+      if (err.code === 'git_source_changed') {
+        const separate = el('button','secondary',t('Review as a new local task'));
+        separate.type = 'button';
+        separate.onclick = () => {
+          item.request = {...item.request, separate:true};
+          prepareResume(item);
+        };
+        review.replaceChildren(el('p','',t('The original task has changed or is busy. It has not been overwritten. You can retry or continue in a new local chat.')),separate);
+        review.hidden = false;
+        notice();
+      } else notice(err.code ? errorText(err) : t('Local continuation not confirmed. Check the receipt again.'),true);
+      retry.hidden = false;
+      update();
+    }
+  }
+
+  async function submitResume(item) {
+    if (item.busy || !item.plan || !current(item)) return;
+    item.busy = true;
+    const request = {...item.request, proof:item.plan.proof, prompt:prompt.value.trim(), omit:[...item.omit]};
+    notice(t('Updating the task workspace and sending…'));
+    update();
+    try {
+      const result = await post('resume',request);
+      if (resumeReceived(item,result)) return;
+      throw new Error();
+    } catch (err) {
+      if (!current(item)) return;
+      item.busy = false;
+      item.plan = null;
+      action.hidden = true;
+      retry.hidden = false;
+      notice(!err.code || err.code === 'git_verify' ? t('Local continuation not confirmed. Check the receipt again.') : errorText(err),true);
+      update();
+    }
+  }
+
   for (const button of [$('gitStart'),$('gitStartAgent')]) {
     button.hidden = forwardedConsole;
     button.prepend(workIcon('cloudSend'));
@@ -573,7 +876,8 @@ function createGitProject() {
   };
   action.onclick = () => {
     if (!active || action.disabled || action.hidden || !current(active)) return;
-    if (!active.back) send(active);
+    if (active.resume) submitResume(active);
+    else if (!active.back) send(active);
     else if (active.plan.conflicts) loadReturn(active,Object.fromEntries(active.decisions));
     else apply(active,'merge');
   };
@@ -582,6 +886,7 @@ function createGitProject() {
     const item = active;
     if (!item || item.busy) return;
     retry.disabled = true;
+    if (item.resume) return prepareResume(item);
     try {
       await Promise.all([agentHosts.refresh(true),refreshServiceInfo()]);
       if (!current(item)) return;
@@ -594,5 +899,5 @@ function createGitProject() {
   $('gitClose').append(workIcon('close'));
   $('gitClose').onclick = $('gitBack').onclick = () => dialog.close();
   dialog.addEventListener('close',() => {if (!dialog.open) reset();});
-  return {links, addAction, switchTask(){if(dialog.open) dialog.close();}};
+  return {links, addAction, reminder, switchTask(){if(dialog.open) dialog.close(); reminder();}};
 }

@@ -107,6 +107,19 @@ func allowed(name string, allow Allow) bool {
 	return !Protected(name) && (allow == nil || allow(name))
 }
 
+// CheckpointTree resolves a per-worktree checkpoint to an immutable object
+// ID that can also be read from the operator's main checkout.
+func CheckpointTree(ctx context.Context, dir, ref string) (string, error) {
+	if !strings.HasPrefix(ref, "refs/") {
+		return "", ErrChanged
+	}
+	oid, err := git(ctx, dir, "rev-parse", "--verify", ref+"^{tree}")
+	if err != nil || !validOID(oid) {
+		return "", ErrChanged
+	}
+	return oid, nil
+}
+
 // ReadTree accepts an object ID or an internal checkpoint ref. Never pass a
 // caller-selected revision. Cap sizes before asking cat-file for blob data.
 func ReadTree(ctx context.Context, dir, ref string, allow Allow) (Tree, int, error) {

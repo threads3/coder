@@ -42,6 +42,16 @@ type ProjectOrigin struct {
 	Turn    string `json:"turn,omitempty"`
 }
 
+// ProjectSync records the exact, reviewed working tree last imported into
+// this local conversation. It never changes the task's initial Git base or
+// rollback checkpoint. Git worktrees share the immutable tree objects.
+type ProjectSync struct {
+	Head   string `json:"head"`
+	Branch string `json:"branch"`
+	Tree   string `json:"tree"`
+	Digest string `json:"digest"`
+}
+
 // Workspace identifies a task's checkout and its starting revision.
 type Workspace struct {
 	ID           string `json:"task_id"`
@@ -57,6 +67,7 @@ type Workspace struct {
 	InputDigests  map[string]string `json:"input_digests,omitempty"`
 	FileOrigin    *FileOrigin       `json:"file_origin,omitempty"`
 	ProjectOrigin *ProjectOrigin    `json:"project_origin,omitempty"`
+	ProjectSync   *ProjectSync      `json:"project_sync,omitempty"`
 	// SessionBackend records which durable thread backend this task was
 	// launched against. Empty means the original per-project JSONL layout and is
 	// kept for pre-service task records; shared-sql means the service database
@@ -420,6 +431,7 @@ func PrepareBranch(ctx context.Context, state string, source Workspace, id, thre
 	branch.InPlace = false
 	branch.Thread = thread
 	branch.BranchSourceTaskID = source.ID
+	branch.ProjectSync = nil
 	branch.ProjectOrigin = nil // Only the receiving task may return a project.
 	branch.FileOrigin = nil    // Only the first task received the cross-host file.
 	// A branch has not published anything. Copying the source publication

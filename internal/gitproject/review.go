@@ -96,15 +96,24 @@ func combine(ctx context.Context, tmp string, base, local, remote *File) (*File,
 	return &File{data, mode}, nil
 }
 
+// Current only accepts the original checkout, on its reviewed branch.
+func Current(ctx context.Context, original Checkout) (Checkout, error) {
+	co, err := Inspect(ctx, original.Root)
+	if err != nil || co.GitDir != original.GitDir || co.Branch != original.Branch ||
+		(co.Head != original.Head && (co.Branch == "HEAD" || command(ctx, co.Root, "merge-base", "--is-ancestor", original.Head, co.Head).Run() != nil)) {
+		return Checkout{}, ErrChanged
+	}
+	return co, nil
+}
+
 // Review compares the returned work with its starting point, then rebases
 // only those changes onto today's local files. Unrelated local paths are
 // never staged, materialized or restored. A conflict blocks the whole apply.
 func Review(ctx context.Context, original Checkout, base, remote Tree, allow Allow) (Plan, error) {
 	var p Plan
-	co, err := Inspect(ctx, original.Root)
-	if err != nil || co.GitDir != original.GitDir || co.Branch != original.Branch ||
-		(co.Head != original.Head && (co.Branch == "HEAD" || command(ctx, co.Root, "merge-base", "--is-ancestor", original.Head, co.Head).Run() != nil)) {
-		return p, ErrChanged
+	co, err := Current(ctx, original)
+	if err != nil {
+		return p, err
 	}
 	if err = base.Validate(); err != nil {
 		return p, err

@@ -25,6 +25,7 @@ type projectRecord struct {
 	Destination string
 	Checkout    gitproject.Checkout
 	Base        string
+	BaseTree    string
 	BaseDigest  string
 	BaseNames   []string
 	Submission  string
@@ -33,13 +34,16 @@ type projectRecord struct {
 	Pending     *projectIntent
 }
 type projectMerge struct {
-	Task   string
-	Turn   string
-	Digest string
-	Delta  gitproject.Tree
-	Count  int
-	Kept   int
-	At     time.Time
+	Resume   *projectAttempt
+	Context  *projectContext
+	Combined int
+	Task     string
+	Turn     string
+	Digest   string
+	Delta    gitproject.Tree
+	Count    int
+	Kept     int
+	At       time.Time
 }
 type projectIntent struct {
 	Next     projectMerge
@@ -84,7 +88,11 @@ func (c serviceControl) storeProject(data projectRecord) error {
 	if err = archive.Close(); err != nil {
 		return err
 	}
-	return workspace.WriteFileAtomic(path, buffer.Bytes())
+	if err := workspace.WriteFileAtomic(path, buffer.Bytes()); err != nil {
+		return err
+	}
+	c.rememberProject(data)
+	return nil
 }
 
 func (c serviceControl) loadProject(key string) (projectRecord, error) {
@@ -129,7 +137,7 @@ func (c serviceControl) reserveProject(ctx context.Context, data projectRecord) 
 		return c.storeProject(data)
 	}
 	if err != nil || old.Origin != data.Origin || old.Destination != data.Destination || old.Checkout != data.Checkout ||
-		old.Base != data.Base || old.Submission != data.Submission {
+		old.Base != data.Base || old.BaseTree != data.BaseTree || old.BaseDigest != data.BaseDigest || old.Submission != data.Submission {
 		return gitproject.ErrChanged
 	}
 	return nil

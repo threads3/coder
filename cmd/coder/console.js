@@ -1116,6 +1116,18 @@ function highlightSession() {
   }
 }
 
+// The final reply can arrive before the worker finishes saving files.
+// Only the selected session has a live run feed. Never project an old
+// cached run onto a different session or hide an approval request.
+function wrappingTask() {
+  const detail = state.selectedDetail;
+  if (!detail || detail.task_id !== state.selected) return;
+  const thread = state.statuses.get(detail.task_id);
+  if (thread?.status !== 'ready' || thread.pending?.length || thread.answerLookupFailed) return;
+  const runs = state.runs.get(detail.task_id);
+  if (!runs?.error && latestTaskRun(detail, runs?.items)?.status === 'running') return detail.task_id;
+}
+
 function renderTasks(warnings) {
   if (state.selectedDetail) renderBranchLineage(state.selectedDetail);
   const warningBox = $('taskWarnings');
@@ -1123,7 +1135,8 @@ function renderTasks(warnings) {
   // Keep history accessible even when a filter hides every match.
   document.querySelector('.tasks-card').classList.toggle('hidden', !state.tasks.length && !warnings.length && !state.taskFilter);
   const rows = $('taskRows');
-  const key = JSON.stringify([state.taskFilter, state.archivedGroupOpen, state.tasks,
+  const wrapping = state.taskRowsWrapping = wrappingTask();
+  const key = JSON.stringify([state.taskFilter, state.archivedGroupOpen, wrapping, state.tasks,
     state.tasks.map(task => [threadListProjectionKey(state.statuses.get(task.task_id)), agentHosts.isOffline(task.task_id), agentHosts.location(task.task_id)])]);
   if (key === state.taskRowsKey && rows.firstChild) {
     highlightSession();
@@ -1168,7 +1181,7 @@ function renderTasks(warnings) {
     const thread = state.statuses.get(task.task_id) || {};
     const pendingCount = Array.isArray(thread.pending) ? thread.pending.length : 0;
     if (pendingCount > 0) return 'awaiting';
-    if (thread.answerLookupFailed || ['queued', 'admitting', 'admitted', 'running', 'cancelling'].includes(thread.status)) return 'active';
+    if (task.task_id === wrapping || thread.answerLookupFailed || ['queued', 'admitting', 'admitted', 'running', 'cancelling'].includes(thread.status)) return 'active';
     return 'rest';
   };
   const groupOrder = ['awaiting', 'active', 'rest', 'archived'];
@@ -1236,6 +1249,7 @@ function renderTasks(warnings) {
     top.appendChild(agentHosts.isOffline(task.task_id) ? statusBadge('unknown', t('Offline'))
       : pendingCount ? statusBadge('paused', t('Needs review'))
       : thread?.answerLookupFailed ? statusBadge('unknown', t('Check needed'))
+      : task.task_id === wrapping ? statusBadge('running', t('Wrapping up…'))
       : statusBadge(thread?.status || (task.thread_id ? 'loading' : 'queued')));
     top.appendChild(el('div', 'task-row-title', taskLabel(task)));
     if (pendingCount) top.appendChild(el('span', 'pending-count', String(pendingCount)));
@@ -3177,6 +3191,7 @@ function keyedOperatorPrompts(branch) {
     const row = prompts.get(key);
     byEntry.set(entry.id, {
       text: row?.operator_prompt ?? null,
+      note: row && detail.project_notes?.[row.id],
       guidance: row?.kind === 'steer' ? path : '',
     });
   }
@@ -3297,6 +3312,7 @@ async function refreshServiceInfo() {
   const info = await api('/coder/v1/service').catch(() => null);
   if (!state.token || request !== state.serviceInfoSeq || typeof info?.default_approval_mode !== 'string') return;
   state.serviceInfo = info;
+  gitProject.reminder();
   updateCreateFormPreviews();
   updateModelGuidance();
 }
@@ -3749,6 +3765,12 @@ function appendTranscriptEntryCard(parent, entry, operatorPromptByEntry, brancha
         if (block?.type === 'text' && typeof block.text === 'string') appendInputMessage(bubble, block.text);
         else renderTranscriptBlock(bubble, block);
       }
+    }
+    if (source?.note?.context) {
+      const note = gitContextCard(source.note);
+      note.classList.add('transcript-collapsible');
+      installTranscriptDisclosureMemory(note, state.selected + ':git-note:' + entry.id);
+      parent.append(note);
     }
     if (bubble.childNodes.length) card.appendChild(bubble);
   } else {
@@ -5256,6 +5278,8 @@ async function refreshSelectedPublicationStatus(options = {}) {
 // Compare only API projections. Message bodies (including large tool output)
 // live in immutable log entries, so the items array itself is their revision.
 function renderDetail(refresh = false) {
+  gitProject.reminder();
+  if (wrappingTask() !== state.taskRowsWrapping) renderTasks(state.taskWarnings);
   const detail = state.selectedDetail;
   const id = detail?.task_id;
   const record = state.transcripts.get(id);
@@ -5271,7 +5295,7 @@ function renderDetail(refresh = false) {
   // message. Such panel-only changes must not replace selected chat text.
   const threadState = state.statuses.get(id);
   const conversation = record && JSON.stringify([
-    operator_messages, branch_snapshots, detail.input_files, detail.inherited_prompts_unavailable,
+    operator_messages, branch_snapshots, detail.project_notes, detail.input_files, detail.inherited_prompts_unavailable,
     detail.remote, detail.in_place, detail.session_backend, detail.migration?.state,
     detail.thread_status, threadState?.status, detail.branch_source_task_id,
     // Approval metadata can arrive after the pending tool entry without a status change.

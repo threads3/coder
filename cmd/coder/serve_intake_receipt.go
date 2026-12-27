@@ -31,8 +31,14 @@ func intakeDigest(req serviceIntakeRequest) string {
 		// serializing the attachment a second time.
 		record = []any{req, file.Origin, file.Destination}
 	}
+	if p := req.continuation; p != nil {
+		record = []any{req, p.Note, p.Snapshot.Files.Digest()}
+	}
 	if project := req.project; project != nil {
 		record = []any{req, project.Origin, project.Destination}
+		if project.Context != nil {
+			record = []any{record, project.Context}
+		}
 	}
 	data, _ := json.Marshal(record)
 	sum := sha256.Sum256(data)
