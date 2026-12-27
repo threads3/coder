@@ -8398,6 +8398,7 @@ async function postIntake(form, body, result) {
   const connection = state.connection;
   const files = form.id === 'quickIntakeForm' ? quickAttachments().map(file => ({...file})) : [];
   const sentDraft = JSON.stringify(intakeDraft(form));
+  let rejection;
   const unchanged = openingReceipt.snapshot(form);
   form.dataset.intakeSubmitting = 'true';
   // Lock both editors before the asynchronous confirmation and upload steps.
@@ -8456,12 +8457,15 @@ async function postIntake(form, body, result) {
     if (body.request_id) openingReceipt.clear(target);
     if (err.code === 'intake_conflict') {
       setMessage(t('This receipt belongs to different input. Your draft is unchanged. Check the session list.'));
-    } else if (!showIntakeFieldError(form, err)) {
-      setMessage(t('Could not start the task: {error}', { error: err.message }));
-    }
+    } else rejection = err;
   } finally {
     delete form.dataset.intakeSubmitting;
     updateQuickSubmit();
+  }
+  // A fast rejection can arrive before the browser blurs a disabled
+  // button. Unlock the form before opening or focusing its correction UI.
+  if (rejection && !showIntakeFieldError(form, rejection)) {
+    setMessage(t('Could not start the task: {error}', { error: rejection.message }));
   }
 }
 

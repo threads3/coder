@@ -225,9 +225,7 @@ function createProjectPicker() {
     error.textContent = message;
     field.setAttribute('aria-invalid','true');
     updateQuickStart();
-    // A server error can arrive while the form is still locked for send.
-    if (field.disabled) queueMicrotask(() => { if (visible()) field.focus({preventScroll:true}); });
-    else field.focus({preventScroll:true});
+    field.focus({preventScroll:true});
   }
   function close() {
     closeQuickPanels();

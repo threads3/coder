@@ -703,6 +703,23 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
     const originalCommit = run('git', ['-C', browseRepo, 'rev-parse', 'HEAD']);
     assert.equal(await cdp.evaluate(`projectPicker.revision()?.commit`), originalCommit);
     assert.ok(await cdp.evaluate(`document.querySelector('.project-branch')?.innerText`));
+    // Resolve before the first paint. The old sequence attempted to
+    // focus a still-disabled input and left Enter on the previous control.
+    assert.equal(await cdp.evaluate(`(async () => {
+      const original = window.fetch;
+      const form = $('quickIntakeForm');
+      try {
+        window.fetch = (url, options) => String(url).endsWith('/tasks/intake')
+          ? Promise.resolve(new Response(JSON.stringify({field:'repo', code:'repo_not_found', error:'folder not found'}), {status:400}))
+          : original(url, options);
+        $('quickPrompt').focus();
+        await postIntake(form, intakeDraft(form));
+        return document.activeElement === $('projectEntry') && $('projectEntry').getAttribute('aria-invalid') === 'true';
+      } finally {
+        window.fetch = original;
+        closeQuickPanels();
+      }
+    })()`), true, 'even an immediate rejection focuses the field after unlocking');
     run('git', ['-C', browseRepo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
       'commit', '--allow-empty', '-qm', 'New checkout revision']);
     const nextCommit = run('git', ['-C', browseRepo, 'rev-parse', 'HEAD']);
