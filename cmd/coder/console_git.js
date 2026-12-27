@@ -311,7 +311,7 @@ function createGitProject() {
     } else {
       host.replaceChildren(...peers.map(p => new Option(p.name + ' · ' + p.id.slice(0,8),p.id)));
       if (peers.some(p => p.id === agentHosts.selected())) host.value = agentHosts.selected();
-      input.value = !id && !agentHosts.selected() && !$('quickPlacement').value ? folder ?? $('quickSource').value.trim() : '';
+      input.value = !id && !agentHosts.selected() ? folder ?? $('quickSource').value.trim() : '';
       if (isCloneSource(input.value)) input.value = '';
       prompt.value = !id ? $('quickPrompt').value : '';
       const messages = id ? taskOperatorMessages(detail).filter(m => m.kind !== 'steer' && m.state === 'admitted') : [];
@@ -502,7 +502,7 @@ function createGitProject() {
         record.clear();
         if (!id && item.unchanged() && !agentHosts.selected() && !quickAttachments().length &&
             !state.missingAttachments?.length && $('quickPrompt').value.trim() === text &&
-            !$('quickPlacement').value && (!$('quickSource').value || $('quickSource').value.trim() === selection.repo)) clearIntakeDrafts($('quickIntakeForm'));
+            (!$('quickSource').value || $('quickSource').value.trim() === selection.repo)) clearIntakeDrafts($('quickIntakeForm'));
         dialog.close();
         openCreatedTask(created.task_id);
         return;

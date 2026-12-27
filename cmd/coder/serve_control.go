@@ -1354,6 +1354,7 @@ func (c serviceControl) serviceInfo(w http.ResponseWriter, r *http.Request) {
 		"independent_agent":     c.independent && !c.controlOnly,
 		"has_workers":           !c.controlOnly,
 		"intake_receipts":       true,
+		"git_clone":             true,
 		"file_handoff":          true,
 		"git_handoff":           true,
 		"git_context":           true,
@@ -1540,7 +1541,7 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 	}
 	paired := r.Context().Value(pairedDeviceKey{}) == true
 	if paired {
-		if c.controlOnly || request.Repo != "" && request.BaseCommit == "" || request.Placement != "" || request.InPlace || request.CloneURL != "" || request.RequestID == "" || len(request.UploadIDs) != 0 {
+		if c.controlOnly || request.Repo != "" && request.BaseCommit == "" || request.Placement != "" || request.InPlace || request.RequestID == "" || len(request.UploadIDs) != 0 {
 			writeServiceError(w, http.StatusBadRequest, errors.New("paired intake requires a dedicated workspace, an active host, a request ID and verified files"))
 			return
 		}
@@ -1561,21 +1562,22 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 	}
 	repo := strings.TrimSpace(request.Repo)
 	cloneURL := strings.TrimSpace(request.CloneURL)
+	direct, valid := validateDirectClone(w, request, paired)
+	if !valid {
+		return
+	}
 	placement := strings.TrimSpace(request.Placement)
 	prompt := request.Prompt
 	issueURL := strings.TrimSpace(request.IssueURL)
 	switch {
-	case placement == "" && cloneURL != "":
-		writeServiceFieldError(w, http.StatusBadRequest, "placement", "clone_requires_placement", "clone_url requires a target placement")
-		return
 	case placement == "" && repo != "" && !filepath.IsAbs(repo):
 		writeServiceFieldError(w, http.StatusBadRequest, "repo", "repo_not_absolute", "repo must be an absolute path")
 		return
 	case placement == "" && repo == "" && request.InPlace:
 		writeServiceFieldError(w, http.StatusBadRequest, "in_place", "empty_in_place", "a new empty workspace cannot be in-place")
 		return
-	case placement == "" && repo == "" && issueURL != "":
-		writeServiceFieldError(w, http.StatusBadRequest, "issue_url", "issue_needs_repo", "issue intake requires a repository path or remote clone placement")
+	case placement == "" && repo == "" && direct == "" && issueURL != "":
+		writeServiceFieldError(w, http.StatusBadRequest, "issue_url", "issue_needs_repo", "issue intake requires a repository path or Git URL")
 		return
 	case placement != "" && request.InPlace:
 		writeServiceFieldError(w, http.StatusBadRequest, "in_place", "remote_in_place", "remote intake does not support in-place workspaces")
@@ -1762,11 +1764,27 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 			}
 		}()
 		// Complete preparation and durable admission even if the tab closes.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+		r = r.WithContext(context.WithoutCancel(r.Context()))
+	}
+	if request.RequestID != "" || direct != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), intakeTimeout(direct != ""))
 		defer cancel()
 		r = r.WithContext(ctx)
 	}
-	if repo == "" {
+	var published bool
+	if direct != "" {
+		var discard func()
+		taskWorkspace, discard, err = workspace.StageClone(r.Context(), c.state, taskID, direct)
+		if err != nil {
+			writeCloneError(w, r.Context(), err)
+			return
+		}
+		defer func() {
+			if !published {
+				discard()
+			}
+		}()
+	} else if repo == "" {
 		// General-purpose tasks must not require beginners to understand Git or
 		// prepare a coding repository before they can ask for help. Create a
 		// worker-owned empty source repository under the same provision-cache
@@ -1838,7 +1856,6 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 			return
 		}
 	}
-	var published bool
 	if p := request.continuation; p != nil {
 		// Until the shared session metadata is saved this is only a private
 		// checkout. Clean it up on installation or sync checkpoint failure.

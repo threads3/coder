@@ -22,6 +22,16 @@ type intakeReservation struct {
 	Digest  string    `json:"digest"`
 	Created time.Time `json:"created"`
 	Failed  bool      `json:"failed,omitempty"`
+	Cloning bool      `json:"cloning,omitempty"`
+}
+
+// A full Git transfer can take longer than an ordinary folder check.
+// Use the same bound for preparation and receipt recovery across restarts.
+func intakeTimeout(cloning bool) time.Duration {
+	if cloning {
+		return 10 * time.Minute
+	}
+	return 2 * time.Minute
 }
 
 func intakeDigest(req serviceIntakeRequest) string {
@@ -90,7 +100,7 @@ func (c serviceControl) readIntake(w http.ResponseWriter, r *http.Request, key, 
 	row, err := c.service.RevisionReceipt(r.Context(), entry.Task, key)
 	if errors.Is(err, t3.ErrServiceOperatorMessageNotFound) {
 		stage := "preparing"
-		if time.Since(entry.Created) > 3*time.Minute {
+		if time.Since(entry.Created) > intakeTimeout(entry.Cloning)+time.Minute {
 			stage = "unknown"
 		}
 		writeServiceJSON(w, 202, map[string]string{"status": stage, "request_id": key})
@@ -130,7 +140,7 @@ func (c serviceControl) reserveIntake(w http.ResponseWriter, r *http.Request, re
 		return false
 	}
 	path := c.intakePath(req.RequestID)
-	entry := intakeReservation{Task: task, Created: time.Now().UTC(), Digest: intakeDigest(req)}
+	entry := intakeReservation{Task: task, Created: time.Now().UTC(), Digest: intakeDigest(req), Cloning: req.CloneURL != ""}
 	data, _ := json.Marshal(entry)
 	if os.MkdirAll(filepath.Dir(path), 0700) != nil || workspace.WriteFileAtomic(path, data) != nil {
 		writeServiceError(w, 500, errors.New("cannot reserve intake"))

@@ -5,12 +5,18 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-const { projectURL, projectPath, recentProjects, validProjectHead } = vm.runInNewContext(
+const { projectURL, projectPath, recentProjects, validProjectHead, gitProjectName, portableGitURL, cloneProblem } = vm.runInNewContext(
   fs.readFileSync(__dirname + '/console_targets.js', 'utf8') + '\n' +
   fs.readFileSync(__dirname + '/console_projects.js', 'utf8') +
-  '\n({projectURL, projectPath, recentProjects, validProjectHead})', {URL, TextEncoder});
+  '\n({projectURL, projectPath, recentProjects, validProjectHead, gitProjectName, portableGitURL, cloneProblem})', {
+    URL, TextEncoder, t:key => key,
+    agentHosts:{selected:() => peerID, info:() => capabilities},
+  });
 
-test('worker project entries keep paths separate from clone URLs', () => {
+let peerID = '';
+let capabilities = {git_clone:true};
+
+test('agent project entries keep paths separate from clone URLs', () => {
   for (const path of ['/my repo/a', 'C:\\dev\\tools', 'E:/sources', '\\\\server\\shared\\app']) {
     assert.ok(projectPath(path), path);
     assert.equal(projectURL(path), '');
@@ -23,7 +29,9 @@ test('worker project entries keep paths separate from clone URLs', () => {
   for (const value of ['folder', '../test','/one\ntwo', 'https://u:p@host/repo', 'https://token@git.example/test',
     'https://host/repo?token=x', 'https://host/repo#frag', 'ssh://user:password@host/repo', 'file://host/path',
     'ssh://git:@host/repo.git', 'https://example.com/' + 'a'.repeat(4096),
-    'https://host/', 'http://insecure/repo', 'javascript:alert(1)', 'https://host/a\\b', 'https://host/%GG']) {
+    'https://host/', 'ssh://git@-host/group/app.git', 'git@-host:team/app.git',
+    'git@host:group/' + 'a'.repeat(4077) + '.git', 'https://git.example/r%0a', 'ssh://%2duser@host/repo',
+    'http://insecure/repo', 'javascript:alert(1)', 'https://host/a\\b', 'https://host/%GG']) {
     assert.equal(projectURL(value), '', value);
     assert.equal(projectPath(value), false, value);
   }
@@ -74,4 +82,46 @@ test('recents are deduplicated and limited to the selected service on older host
   assert.deepEqual(read(peer), ['/host/folder']);
   assert.deepEqual(read(peer, 'editor'), []);
   assert.deepEqual(read('b'.repeat(64)), []);
+});
+
+test('only reviewed network URLs follow the task between agents', () => {
+  const url = 'https://git.example/team/awesome.git';
+  const ssh = 'ssh://git@git.example:2222/repos/editor.git';
+  assert.equal(gitProjectName(url), 'team/awesome');
+  assert.equal(gitProjectName(ssh), 'repos/editor');
+  assert.equal(gitProjectName('file:///srv/mirror.git'), 'mirror');
+  for (const value of [url, ssh]) assert.equal(portableGitURL(value), value);
+  for (const value of ['file:///local/repo', '/var/code', 'git@host:team/app', 'https://user:p@git.example/repo',
+    'https://example/app#main', 'https://example/app?token=s', 'http://invalid/unsafe']) {
+    assert.equal(portableGitURL(value), '');
+  }
+  assert.equal(cloneProblem('file:///local/repo'), '');
+  try {
+    peerID = 'a'.repeat(64);
+    assert.match(cloneProblem('file:///local/repo'), /HTTPS or SSH/);
+    assert.equal(cloneProblem(ssh), '');
+    capabilities = {};
+    assert.match(cloneProblem(url), /Update Coder/);
+    assert.match(cloneProblem('https://token@example/repo.git'), /without credentials/);
+  } finally {
+    peerID = '';
+    capabilities = {git_clone:true};
+  }
+});
+
+test('recent clones only reuse the address, never a private cache or another machine’s files', () => {
+  const peer = 'a'.repeat(64);
+  const url = 'https://git.example/org/service.git';
+  const rows = [
+    {repository:'/cache/1', clone_url:url, record_updated_ms:42},
+    {repository:'/cache/2', clone_url:url, record_updated_ms:21},
+    {repository:'/cache/3', clone_url:'https://token@git.example/exposed'},
+    {repository:'/cache/4', clone_url:url, task_id:peer+'~task-one'},
+    {repository:'/cache/5', clone_url:'file:///private/project', task_id:peer+'~task-two'},
+    {repository:'/other', clone_url:'ssh://git@server/team/archived', archived_at:'yesterday'},
+    {repository:'/server', clone_url:'ssh://git@server/team/project', remote_placement:'pool'},
+  ];
+  assert.deepEqual(Array.from(recentProjects(rows,'','')), [url]);
+  assert.deepEqual(Array.from(recentProjects(rows,peer,'SERVICE')), [url]);
+  assert.deepEqual(Array.from(recentProjects(rows,'','cache')), []);
 });

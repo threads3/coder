@@ -1,7 +1,11 @@
 'use strict';
 
-// A project and a worker placement form one selection. In particular a path
-// on a worker is not a path on the local agent after a reload or host change.
+// Paths belong to one machine. A Git address is a request to clone on
+// the selected agent only when the operator starts the task.
+function isCloneSource(source) {
+  return /^[a-z][\w+.-]*:\/\//i.test(source) || source.startsWith('git@');
+}
+
 function projectPath(value) {
   return /^(?:\/|[a-z]:[\\/]|\\\\[^\\])/i.test(value) && !/[\x00-\x1f\x7f]/.test(value);
 }
@@ -9,20 +13,48 @@ function projectPath(value) {
 function projectURL(value) {
   // A pasted GitHub SSH URL commonly uses the short scp spelling. Show the
   // actual SSH URI for review before committing it to the form or tab draft.
-  if (value.length > 4096 || new TextEncoder().encode(value).length > 4096) return '';
+  if (typeof value !== 'string' || value.length > 4096) return '';
   const shorthand = /^git@([\w.-]+):([\w.-]+\/[\w./-]+)$/.exec(value);
-  if (shorthand) return 'ssh://git@' + shorthand[1] + '/' + shorthand[2];
+  if (shorthand) value = 'ssh://git@' + shorthand[1] + '/' + shorthand[2];
+  if (new TextEncoder().encode(value).length > 4096) return '';
   if (!/^(https|ssh|file):\/\//.test(value) || /[\\\s?#\x00-\x1f\x7f]/.test(value)) return '';
   try {
     const url = new URL(value);
     if (url.password || url.pathname.length < 2 || /%(?![A-Fa-f0-9]{2})/.test(value)) return '';
-    if (url.protocol === 'file:') return value.startsWith('file:///') ? value : '';
+    const path = decodeURIComponent(url.pathname);
+    if (/[\\\x00-\x1f\x7f]/.test(path)) return '';
+    if (url.protocol === 'file:') return value.startsWith('file:///') && !path.startsWith('//') ? value : '';
+    if (url.hostname.startsWith('-')) return '';
     if (!url.host || !/^\w+:\/\/[^/]+\//.test(value)) return '';
     const authority = value.split('/')[2];
     if (url.protocol === 'https:' && authority.includes('@')) return '';
-    if (url.protocol === 'ssh:' && /:.*@/.test(authority)) return '';
+    if (url.protocol === 'ssh:' && authority.includes('@')) {
+      const user = decodeURIComponent(url.username);
+      if (!user || user.startsWith('-') || /[:\\/@\s\x00-\x1f\x7f]/.test(user) || /:.*@/.test(authority)) return '';
+    }
     return value;
   } catch (_) { return ''; }
+}
+
+function gitProjectName(source) {
+  // Disambiguate two owners' same-named repositories in the closed picker.
+  const path = source.replace(/^[^:]+:\/\/[^/]*\//, '').replace(/\/+$/, '');
+  return path.split('/').slice(source.startsWith('file:') ? -1 : -2).join('/').replace(/\.git$/i, '') || source;
+}
+
+function portableGitURL(value) {
+  return isCloneSource(value) && !value.startsWith('file:') && projectURL(value) === value ? value : '';
+}
+
+function gitProjectHint() {
+  return t('When you start, {host} will clone the default branch into an isolated workspace.', {host:agentHosts.label(agentHosts.selected())});
+}
+
+function cloneProblem(source) {
+  if (!projectURL(source)) return t('Use a Git URL without credentials, query or fragment.');
+  if (agentHosts.selected() && source.startsWith('file:')) return t('For a folder on the host, enter its full path. To clone, use HTTPS or SSH.');
+  if (!agentHosts.info()?.git_clone) return t('Update Coder on the selected machine to clone from a Git URL.');
+  return '';
 }
 
 function validProjectHead(head) {
@@ -46,8 +78,10 @@ function recentProjects(tasks, host, query) {
     const task = tasks[i];
     if (agentIDs.identity(task.task_id) !== host || task.remote || task.remote_placement ||
         task.empty_workspace || task.project_origin || task.file_origin || task.archived_at) continue;
-    const path = task.repository;
-    if (typeof path !== 'string' || !projectPath(path) || !path.toLowerCase().includes(term)) continue;
+    const path = task.clone_url
+      ? (host ? portableGitURL(task.clone_url) : projectURL(task.clone_url))
+      : task.repository;
+    if (typeof path !== 'string' || !path || (!task.clone_url && !projectPath(path)) || !path.toLowerCase().includes(term)) continue;
     const updated = task.record_updated_ms || 0;
     if (!results.has(path) || updated > results.get(path)) results.set(path, updated);
   }
@@ -204,19 +238,18 @@ function createFolderBrowser() {
 function createProjectPicker() {
   const fields = $('quickIntakeForm').elements;
   const panel = $('projectFields'), trigger = $('projectToggle');
-  const entry = $('projectEntry'), worker = $('projectWorker'), use = $('quickFinishProject');
+  const entry = $('projectEntry'), use = $('quickFinishProject');
   const error = $('projectError'), hint = $('projectHint'), matches = $('projectMatches');
   const folders = createFolderBrowser();
   const mayBrowse = loopbackHost() && !forwardedConsole;
-  let remote = false, fromURL = false, check, candidate;
+  let clone = false, fromURL = false, check, candidate;
   const paired = () => !!agentHosts.selected();
   const visible = () => nativeQuickPanels ? panel.matches(':popover-open') : panel.classList.contains('inline-open');
 
   // Light-dismiss cancels edits. A click on Start while editing must
   // never send the task against the previous project or no project.
   function editing() {
-    return visible() && (!!check || !!candidate || !!error.textContent || entry.value.trim() !== fields.source.value ||
-      worker.value.trim() !== fields.placement.value);
+    return visible() && (!!check || !!candidate || !!error.textContent || entry.value.trim() !== fields.source.value);
   }
   function cancelCheck() {
     check?.abort();
@@ -224,13 +257,13 @@ function createProjectPicker() {
     panel.removeAttribute('aria-busy');
     use.textContent = t('Use');
     error.replaceChildren();
-    for (const field of [entry,worker]) field.removeAttribute('aria-invalid');
+    entry.removeAttribute('aria-invalid');
   }
-  function warn(message, field = entry) {
+  function warn(message) {
     error.textContent = message;
-    field.setAttribute('aria-invalid','true');
+    entry.setAttribute('aria-invalid','true');
     updateQuickStart();
-    field.focus({preventScroll:true});
+    entry.focus({preventScroll:true});
   }
   function close() {
     closeQuickPanels();
@@ -243,12 +276,11 @@ function createProjectPicker() {
   function revision(form = fields.source.form) {
     const head = reviews.get(form);
     const path = form.elements.source || form.elements.repo;
-    return head && !paired() && !form.elements.placement.value && !form.elements.clone_url?.value &&
-      head.path === path.value.trim() ? head : undefined;
+    return head && !paired() && head.path === path.value.trim() ? head : undefined;
   }
   function rememberHead(form, head) {
     const path = (form.elements.source || form.elements.repo).value.trim();
-    if (validProjectHead(head) && projectPath(path) && !paired() && !form.elements.placement.value) {
+    if (validProjectHead(head) && projectPath(path) && !paired()) {
       reviews.set(form, {path, branch:head.branch, commit:head.commit});
     } else reviews.delete(form);
     if (form.id === 'intakeForm') {
@@ -256,10 +288,9 @@ function createProjectPicker() {
       $('advancedRevision').textContent = current ? (current.branch || 'HEAD') + ' · ' + current.commit.slice(0,8) : '';
     }
   }
-  function save(source, target = '', head) {
+  function save(source, head) {
     if (intakeSubmitting()) return;
     fields.source.value = source;
-    fields.placement.value = target;
     rememberHead(fields.source.form, head);
     rememberQuickDraft();
     updateQuickContext();
@@ -268,20 +299,20 @@ function createProjectPicker() {
   function apply() {
     if (check || !visible() || intakeSubmitting()) return;
     const value = entry.value.trim();
-    if (candidate?.path === value && !paired() && !remote) return save(value, '', candidate);
+    if (candidate?.path === value && !paired() && !clone) return save(value, candidate);
     cancelCheck();
     if (!value) return warn(t('Choose a project or paste a full path.'));
-    if (remote) {
-      const source = projectPath(value) ? value : projectURL(value);
-      if (!source) return warn(t('Use a full worker path or a Git URL without credentials, query or fragment.'));
+    if (clone) {
+      const problem = cloneProblem(value);
+      if (problem) return warn(problem);
+      const source = projectURL(value);
       if (source !== value) {
         entry.value = source;
         hint.textContent = t('Check the expanded SSH address before using it.');
+        entry.focus();
+        return;
       }
-      if (!worker.value.trim()) return warn(t('Choose the worker that will open this project.'), worker);
-      if (source !== value) return;
-      if (quickAttachments().length) return warn(t('Remove attached files before using a remote worker.'));
-      return save(source, worker.value.trim());
+      return save(source);
     }
     if (!projectPath(value)) {
       if (matches.childElementCount === 1) {
@@ -321,7 +352,7 @@ function createProjectPicker() {
         if (document.activeElement === document.body || panel.contains(document.activeElement)) use.focus({preventScroll:true});
         return;
       }
-      save(value, '', result);
+      save(value, result);
     } catch (err) {
       if (check !== read || !visible()) return;
       cancelCheck();
@@ -331,32 +362,28 @@ function createProjectPicker() {
 
   function render() {
     const value = entry.value.trim();
-    const local = !remote && !paired();
+    const local = !paired();
     const path = projectPath(value);
     updateQuickStart();
-    $('projectTitle').textContent = remote ? t('Remote project') : t('Choose project');
-    $('projectBack').hidden = !remote;
-    $('projectLocation').hidden = remote || !!fields.source.value;
+    $('projectTitle').textContent = clone ? t('Clone from Git URL') : t('Choose project');
+    $('projectBack').hidden = !clone;
+    $('projectLocation').hidden = !!fields.source.value && !clone;
     const label = agentHosts.label(agentHosts.selected());
     if ($('projectLocation').title !== label) {
       $('projectLocation').replaceChildren(workIcon(paired() || forwardedConsole ? 'cloudSend' : 'laptop'), el('span','',label));
       $('projectLocation').title = label;
     }
-    entry.placeholder = remote ? t('Git URL or path on worker') : paired() ? t('Full path on this host')
-      : t('Search or paste a path or Git URL');
-    use.hidden = remote || !value;
-    $('projectWorkerApply').hidden = !remote;
-    if ($('projectPool').hidden === remote) entry.parentElement.querySelector('svg').replaceWith(workIcon(remote ? 'branch' : 'search'));
-    $('projectPool').hidden = !remote;
-    $('projectActions').hidden = remote;
+    entry.placeholder = clone ? 'https://github.com/owner/repo.git' : t('Search or paste a path or Git URL');
+    use.hidden = !value;
+    entry.parentElement.querySelector('svg').replaceWith(workIcon(clone ? 'branch' : 'search'));
+    $('projectActions').hidden = clone;
     $('projectBrowse').hidden = !local || !mayBrowse;
-    $('projectClone').hidden = !local;
-    $('quickClearProject').hidden = !fields.source.value && !fields.placement.value;
-    hint.textContent = remote ? t('Cloning requires a worker pool. For a paired host, use a folder already on that host.')
+    $('quickClearProject').hidden = clone || !fields.source.value;
+    hint.textContent = clone ? gitProjectHint()
       : paired() ? t('This folder stays on the host. You can review the branch before sending.')
       : path && value !== fields.source.value ? t('Starts from the latest commit. Uncommitted changes stay in your checkout.') : '';
     matches.replaceChildren();
-    if (!remote) {
+    if (!clone) {
       const query = value === fields.source.value ? '' : value;
       for (const repo of recentProjects(state.tasks, agentHosts.selected(), query)) {
         if (repo === value) continue;
@@ -364,10 +391,11 @@ function createProjectPicker() {
         row.title = repo;
         row.type = 'button';
         const text = el('span');
-        const name = repo.split(/[\\/]/).filter(Boolean).pop();
-        text.append(el('strong','',name),el('small','',compactPathLabel(repo)));
-        row.append(workIcon('folder'),text);
-        if (repo === fields.source.value && !fields.placement.value) {
+        const url = isCloneSource(repo);
+        const name = url ? gitProjectName(repo) : repo.split(/[\\/]/).filter(Boolean).pop();
+        text.append(el('strong','',name),el('small','',url ? new URL(repo).host || 'file://' : compactPathLabel(repo)));
+        row.append(workIcon(url ? 'branch' : 'folder'),text);
+        if (repo === fields.source.value) {
           row.append(workIcon('check'));
           row.setAttribute('aria-current','true');
         }
@@ -376,7 +404,7 @@ function createProjectPicker() {
       }
     }
     $('projectRecent').hidden = !matches.childElementCount;
-    if (!remote && !path && value && !matches.childElementCount) {
+    if (!clone && !path && value && !matches.childElementCount) {
       hint.textContent = paired() ? t('Use a full folder path on the selected cloud host.')
         : mayBrowse ? t('No recent match. Paste a full path or browse folders.') : t('Paste a full path or select a project from the list.');
     }
@@ -384,18 +412,17 @@ function createProjectPicker() {
 
   function changed() {
     cancelCheck();
-    if (!remote && !paired() && isCloneSource(entry.value.trim())) {
-      remote = fromURL = true;
-    } else if (fromURL && !worker.value.trim() && !entry.value.trim()) {
-      remote = fromURL = false;
+    if (!clone && isCloneSource(entry.value.trim())) {
+      clone = fromURL = true;
+    } else if (clone && (projectPath(entry.value.trim()) || fromURL && !entry.value.trim())) {
+      clone = fromURL = false;
     }
     render();
   }
-  function prepare(pool = false, value = fields.source.value) {
-    fromURL = false;
-    remote = !paired() && (pool || !!fields.placement.value || isCloneSource(value));
-    entry.value = pool && !fields.placement.value ? '' : value;
-    worker.value = remote ? fields.placement.value : '';
+  function prepare(openClone = false) {
+    fromURL = !openClone && isCloneSource(fields.source.value);
+    clone = openClone || fromURL;
+    entry.value = openClone && !isCloneSource(fields.source.value) ? '' : fields.source.value;
     if (entry.value) {
       const initial = entry.value;
       if (!matchMedia('(pointer: coarse)').matches) entry.select();
@@ -414,13 +441,12 @@ function createProjectPicker() {
     // that same click, then recompute from the committed project.
     requestAnimationFrame(updateQuickStart);
     matches.replaceChildren();
-    entry.value = worker.value = '';
+    entry.value = '';
     $('projectLocation').replaceChildren();
     $('projectLocation').removeAttribute('title');
   }
-  function show(pool = false) {
+  function show() {
     if (!visible()) openQuickPanel(panel);
-    if (pool) prepare(true);
     if (visible()) entry.focus({preventScroll:true});
   }
 
@@ -428,27 +454,24 @@ function createProjectPicker() {
     entry.parentElement.prepend(workIcon('search'));
     $('projectClose').append(workIcon('close'));
     $('projectBack').append(workIcon('next'));
-    for (const [id, icon] of [['projectBrowse','folder'],['projectClone','branch'],['gitStart','cloudSend'],['projectWorkerLink','server']]) {
+    for (const [id, icon] of [['projectBrowse','folder'],['projectClone','branch'],['gitStart','cloudSend']]) {
       $(id).prepend(workIcon(icon));
       $(id).append(workIcon('next'));
     }
     $('projectClose').onclick = close;
     $('quickClearProject').onclick = () => save('');
     $('projectClone').onclick = () => { prepare(true); entry.focus(); };
-    $('projectWorkerLink').onclick = () => show(true);
     $('projectBack').onclick = () => {
-      remote = fromURL = false;
-      entry.value = fields.placement.value ? '' : fields.source.value;
-      worker.value = '';
+      clone = fromURL = false;
+      entry.value = isCloneSource(fields.source.value) ? '' : fields.source.value;
       changed();
       entry.focus();
     };
     entry.oninput = changed;
-    worker.oninput = () => { cancelCheck(); updateQuickStart(); };
-    use.onclick = $('projectWorkerApply').onclick = apply;
+    use.onclick = apply;
     panel.onkeydown = event => {
       if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
-      if (event.key === 'Enter' && [entry, worker].includes(event.target)) {
+      if (event.key === 'Enter' && event.target === entry) {
         event.preventDefault();
         if (!event.repeat) apply();
       }
@@ -464,7 +487,7 @@ function createProjectPicker() {
       const draft = entry.value;
       close();
       folders.open((path, head) => {
-        if (path) return save(path, '', head);
+        if (path) return save(path, head);
         show();
         entry.value = draft;
         changed();
@@ -486,9 +509,7 @@ function createProjectPicker() {
       }, id === 'gitBrowse');
     }
     const advanced = $('intakeForm').elements;
-    for (const control of [advanced.repo, advanced.placement, advanced.clone_url]) {
-      control.addEventListener('input', () => { rememberHead(control.form); refresh(); });
-    }
+    advanced.repo.addEventListener('input', () => { rememberHead(advanced.repo.form); refresh(); });
     for (const form of [advanced.repo.form, fields.source.form]) {
       form.addEventListener('reset', () => {
         rememberHead(form);
@@ -499,22 +520,16 @@ function createProjectPicker() {
 
   function refresh() {
     const advanced = $('intakeForm').elements;
-    const placement = advanced.placement.value.trim();
-    const clone = advanced.clone_url.value.trim();
-    $('advancedBrowse').hidden = !mayBrowse || paired() || !!(placement || clone);
-    advanced.repo.placeholder = placement ? t('Full path on the worker') : paired() || forwardedConsole
-      ? t('Full path on this host') : t('Full path to the project on this computer');
-    // Collapsing advanced settings must never hide a change in execution location.
-    const target = placement ? t('Remote target · {name}', {name:placement}) : clone ? t('Choose a remote worker') : '';
-    const repository = projectURL(clone).split('/').filter(Boolean).pop();
-    $('advancedWorkerSelection').textContent = repository ? target + ' · ' + repository : target;
-    $('projectWorkerLink').hidden = paired();
+    const url = isCloneSource(advanced.repo.value.trim());
+    $('advancedBrowse').hidden = !mayBrowse || paired() || url;
+    advanced.repo.placeholder = paired() || forwardedConsole ? t('Folder on this host or Git URL') : t('Local folder or Git URL');
+    $('advancedProjectHint').textContent = url ? gitProjectHint() : '';
   }
-  function fieldError(message, placement, code) {
+  function fieldError(message, code) {
     show();
     const previous = revision();
     if (code === 'base_changed' && previous) return inspect(previous.path, true);
-    warn(message, placement && remote ? worker : entry);
+    warn(message);
   }
   return {install, prepare, dismissed, editing, revision, rememberHead, show, fieldError, refresh, clear:() => save(''), reset:() => folders.reset()};
 }
