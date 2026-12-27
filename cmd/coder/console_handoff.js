@@ -158,7 +158,7 @@ function createFileHandoff() {
     try {
       if (!local || !remote?.online) throw new Error(remote?.error || t('Host offline. Check SSH and reconnect. No local fallback.'));
       if (!info?.file_handoff || !remote.info.file_handoff) throw new Error(t('Update Coder on both machines to copy saved files.'));
-      if (!info.has_workers) throw new Error(t('No worker on this host'));
+      if (!info.has_workers) throw new Error(t('This host cannot run tasks right now'));
       if (to && info.paired_intake_paused) throw new Error(errorText({code:'agent_intake_paused'}));
       if (info.model_setup_required || !info.default_model) throw new Error(errorText({code:'model_configuration'}));
       const model = info.default_model;
@@ -348,7 +348,7 @@ function createFileHandoff() {
         target.value !== (to || 'local') || Date.parse(review.review.expires_at) <= Date.now()) {
       changed = errorText({code:'handoff_changed'});
     } else if (!peer?.online) changed = agentHosts.status(peer);
-    else if (!info?.has_workers) changed = t('No worker on this host');
+    else if (!info?.has_workers) changed = t('This host cannot run tasks right now');
     else if (to && info.paired_intake_paused) changed = errorText({code:'agent_intake_paused'});
     else if (info.default_model !== review.model || info.model_setup_required) changed = errorText({code:'model_configuration'});
     if (changed) {

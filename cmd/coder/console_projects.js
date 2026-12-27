@@ -377,6 +377,7 @@ function createProjectPicker() {
     use.hidden = !value;
     entry.parentElement.querySelector('svg').replaceWith(workIcon(clone ? 'branch' : 'search'));
     $('projectActions').hidden = clone;
+    $('projectIssue').hidden = !!value && value !== fields.source.value;
     $('projectBrowse').hidden = !local || !mayBrowse;
     $('quickClearProject').hidden = clone || !fields.source.value;
     hint.textContent = clone ? gitProjectHint()
@@ -454,7 +455,7 @@ function createProjectPicker() {
     entry.parentElement.prepend(workIcon('search'));
     $('projectClose').append(workIcon('close'));
     $('projectBack').append(workIcon('next'));
-    for (const [id, icon] of [['projectBrowse','folder'],['projectClone','branch'],['gitStart','cloudSend']]) {
+    for (const [id, icon] of [['projectBrowse','folder'],['projectClone','branch'],['projectIssue','file'],['gitStart','cloudSend']]) {
       $(id).prepend(workIcon(icon));
       $(id).append(workIcon('next'));
     }

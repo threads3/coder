@@ -16,11 +16,6 @@ const state = {
   taskWarnings: [],
   messageTimer: 0,
   tasks: [],
-  workers: [],
-  workerDiagnostics: '',
-  workerRemoteSyncError: '',
-  workerFetchError: '',
-  decommissionedPlacements: [],
   provisions: [],
   provisionFetchError: '',
   issueWatches: [],
@@ -119,10 +114,6 @@ const $ = (id) => document.getElementById(id);
 // model, artifact, patch, or GitHub feedback content through it: user evidence
 // must remain byte-for-byte visible and must not be altered by a dictionary.
 const t = (text, vars, locale) => window.coderI18n ? window.coderI18n.t(text, vars, locale) : text;
-// The worker notice is static explanatory copy until authenticated discovery
-// replaces it. Keep the initial value so clearing the operator token can
-// remove every piece of authenticated operational data without depending on
-// another successful read from the service.
 const agentHosts = createAgentHosts();
 
 function loopbackHost() {
@@ -457,12 +448,20 @@ function compactPathLabel(value) {
   return '…/' + parts.slice(-2).join('/');
 }
 
+function taskAvailability(task) {
+  if (task.assignment_state === 'revoked') return t('Task disabled');
+  if (task.assignment_state === 'migrating') return t('Moving task…');
+  if (task.remote_stale) return t('Remote status out of date');
+  if (task.remote ? !task.remote_registered : task.registered === false) return t('Waiting for connection');
+  return '';
+}
+
 function taskContextValue(task) {
   if (task.issue_repository && task.issue_number) return task.issue_repository + '#' + task.issue_number;
   if (task.clone_url) return task.clone_url;
   if (task.repository) return task.repository;
   if (task.workspace) return task.workspace;
-  return task.remote ? t('remote worker task') : t('local task');
+  return task.remote ? t('Remote task') : t('local task');
 }
 
 function taskContextLabel(task) {
@@ -607,7 +606,7 @@ function updateBranchProvisionRequests() {
 }
 
 function backgroundRead(path) {
-  // Keep a hung host or worker lookup from holding a background slot
+  // Keep a hung host or activity lookup from holding a background slot
   // indefinitely. The connection signal also invalidates a whole session.
   const signal = typeof AbortSignal.any === 'function'
     ? AbortSignal.any([state.connection.signal, AbortSignal.timeout(15000)]) : state.connection.signal;
@@ -635,15 +634,10 @@ async function refreshOperations() {
   const connection = state.connection;
   state.refreshingOperations = true;
   try {
-    const [workers, provisions, decommissioned, watches] = await readInPairs([
-      '/coder/v1/workers', '/coder/v1/provisions', '/coder/v1/placements/decommissioned', '/coder/v1/issue-watches',
+    const [provisions, watches] = await readInPairs([
+      '/coder/v1/provisions', '/coder/v1/issue-watches',
     ], path => backgroundRead(path).catch(err => ({ fetch_error: err.message })));
     if (connection !== state.connection) return;
-    state.workers = workers.workers || [];
-    state.workerDiagnostics = workers.heartbeat_error || '';
-    state.workerRemoteSyncError = workers.remote_sync_error || '';
-    state.workerFetchError = workers.fetch_error || '';
-    state.decommissionedPlacements = decommissioned.placements || [];
     state.provisions = provisions.provisions || [];
     state.provisionFetchError = provisions.fetch_error || '';
     updateBranchProvisionRequests();
@@ -651,11 +645,6 @@ async function refreshOperations() {
     state.issueWatchPollSeconds = typeof watches.poll_interval_seconds === 'number' ? watches.poll_interval_seconds : null;
     state.issueIntakes = watches.intakes || [];
     state.issueWatchFetchError = watches.fetch_error || '';
-    // Existing pool jobs and watch management remain accessible without
-    // exposing empty configuration pages to a personal installation.
-    $('nav-remote').closest('a').hidden = !state.provisions.length && !state.provisionFetchError;
-    $('nav-watches').closest('a').hidden = !state.issueWatches.length && !state.issueIntakes.length && !state.issueWatchFetchError;
-    renderWorkers();
     renderProvisions();
     renderIssueWatches();
   } finally {
@@ -719,7 +708,7 @@ async function refreshTasks(options) {
     agentHosts.local(data.tasks || []);
     updateBranchProvisionRequests();
     // Restore the link before scheduling older sessions. Detail polling
-    // fetches the selected status once, independently of worker discovery.
+    // fetches the selected status once, independently of activity lists.
     const restore = !state.routeRestored && !state.selected;
     state.routeRestored = true;
     const focused = restore ? applyRoute() : !options?.listOnly && state.selected && refreshDetail(false);
@@ -746,88 +735,23 @@ function openCreatedTask(id) {
   return focused;
 }
 
-function heartbeatAgeText(seconds) {
-  if (seconds < 2) return t('just now');
-  if (seconds < 90) return t('{seconds}s ago', { seconds });
-  return t('{minutes}m ago', { minutes: Math.floor(seconds / 60) });
+// Keep recovery actions discoverable for existing jobs. A failed refresh
+// must neither advertise an unused feature nor hide a known problem.
+function showActivityLink(view, hasRows, error) {
+  const link = document.querySelector('.sidebar-tools [data-view-link="' + view + '"]');
+  if (!error) link.hidden = !hasRows;
 }
 
-function renderWorkers() {
-  const rows = $('workerRows');
-  rows.textContent = '';
-  const diagnostics = $('workerDiagnostics');
-  const diagnosticParts = [];
-  if (state.workerFetchError) diagnosticParts.push('worker directory refresh failed: ' + state.workerFetchError);
-  if (state.workerDiagnostics) diagnosticParts.push('local worker heartbeat: ' + state.workerDiagnostics);
-  if (state.workerRemoteSyncError) diagnosticParts.push('remote assignment sync: ' + state.workerRemoteSyncError);
-  if (state.decommissionedPlacements.length) diagnosticParts.push('decommissioned placements: ' + state.decommissionedPlacements.map((row) => row.placement).join(', '));
-  diagnostics.textContent = diagnosticParts.join('\n');
-  diagnostics.style.color = diagnosticParts.length ? '#92400e' : '';
-  if (!state.workers.length) {
-    const tr = el('tr');
-    const td = el('td', 'empty', t('No worker heartbeats retained. Independent workers may not be running yet.'));
-    td.colSpan = 5;
-    tr.appendChild(td);
-    rows.appendChild(tr);
-    return;
-  }
-  // C36: operators think in machines, not 40-character heartbeat ids. Each
-  // row leads with a stable friendly alias — the local worker is simply "this
-  // machine" — while the original id stays one click away as copyable
-  // diagnostic evidence. Numbering is deterministic in sorted-id order so a
-  // refresh never reshuffles names.
-  const sortedIDs = state.workers.map((worker) => worker.id || '').sort();
-  state.workers.forEach((worker, workerIndex) => {
-    const tr = el('tr');
-    const id = el('td');
-    // Honest aliasing: heartbeats carry no machine identity, so the console
-    // numbers executors deterministically instead of inventing a "this
-    // machine" label it cannot prove. The sort key is the stable worker id,
-    // never the row order, so a reordered heartbeat response cannot rename a
-    // machine the operator just decommissioned.
-    const alias = t('Executor {number}', { number: sortedIDs.indexOf(worker.id || '') + 1 });
-    id.appendChild(el('div', 'worker-alias', alias));
-    const idLine = el('div', 'muted small worker-id-line');
-    const shortID = (worker.id || '').length > 18 ? (worker.id || '').slice(0, 18) + '…' : (worker.id || t('(missing worker id)'));
-    idLine.appendChild(el('span', 'key', shortID));
-    if (worker.id) idLine.appendChild(copyButton(() => worker.id, t('Copy full worker id'), t('Copy id')));
-    id.appendChild(idLine);
-
-    const stateCell = el('td');
-    stateCell.appendChild(statusBadge(worker.stale ? 'stale' : 'live'));
-    if (worker.stale) stateCell.appendChild(el('div', 'muted small', t('stale is not proof of shutdown')));
-
-    const domains = el('td');
-    const placements = Array.isArray(worker.placements) ? worker.placements : [];
-    domains.appendChild(el('div', 'key', placements.length ? placements.join('\n') : t('(none advertised)')));
-    const capabilities = el('td');
-    const agents = Array.isArray(worker.agents) ? worker.agents : [];
-    capabilities.appendChild(el('div', '', t(agents.length === 1 ? '{count} workspace agent' : '{count} workspace agents', { count: agents.length })));
-    if (agents.length) {
-      const names = agents.slice(0, 4).map((agent) => agent.name).join(', ');
-      capabilities.appendChild(el('div', 'muted small', names + (agents.length > 4 ? ' …' : '')));
-    }
-
-    const heartbeat = el('td', '', heartbeatAgeText(worker.age_seconds || 0));
-    // Raw heartbeat timestamps are UTC machine evidence; the row itself speaks
-    // local time and keeps the exact instant as a tooltip for diagnosis (C36).
-    const heartbeatAt = worker.heartbeat_at ? new Date(worker.heartbeat_at) : null;
-    if (heartbeatAt && !isNaN(heartbeatAt.getTime())) {
-      const local = el('div', 'muted small', heartbeatAt.toLocaleString());
-      local.title = worker.heartbeat_at;
-      heartbeat.appendChild(local);
-    }
-    tr.append(id, stateCell, domains, capabilities, heartbeat);
-    rows.appendChild(tr);
-  });
+function activityTaskLabel(id, spec) {
+  const task = state.tasks.find(item => item.task_id === id);
+  if (task) return taskLabel(task);
+  return spec?.issue_title || compactOpeningTitle(spec?.prompt) || id;
 }
 
 function provisionSourceLabel(spec) {
-  if (!spec) return '(unknown source)';
-  const source = spec.source || '';
-  const compact = source.length > 72 ? source.slice(0, 69) + '...' : source;
-  if (spec.source_kind === 'branch') return 'branch · ' + compact + ' @ ' + (spec.branch_boundary_entry || 'boundary');
-  return (spec.source_kind || 'path') + ' · ' + compact;
+  if (!spec?.source) return '—';
+  if (spec.source_kind === 'branch') return t('Branch from {task}', { task: activityTaskLabel(spec.source) });
+  return spec.source_kind === 'clone' ? gitProjectName(spec.source) : compactPathLabel(spec.source);
 }
 
 function issueWatchSourceLabel(watch) {
@@ -842,14 +766,16 @@ function renderIssueWatches() {
   if (!rows || !intakeRows) return;
   rows.textContent = '';
   intakeRows.textContent = '';
+  showActivityLink('watches', state.issueWatches.length || state.issueIntakes.length, state.issueWatchFetchError);
+  $('issueIntakeTitle').hidden = $('issueIntakeHistory').hidden = !state.issueIntakes.length;
   $('issueWatchPreview').textContent = state.issueWatchPollSeconds === 0
     ? t('Automatic issue polling is off.')
     : state.issueWatchPollSeconds ? t('Checking GitHub every {seconds}s.', {seconds:state.issueWatchPollSeconds}) : '';
   const diagnostics = $('issueWatchDiagnostics');
   if (diagnostics) {
-    diagnostics.textContent = state.issueWatchFetchError ? t('issue watch refresh failed: {error}', { error: state.issueWatchFetchError }) : '';
-    diagnostics.style.color = state.issueWatchFetchError ? '#92400e' : '';
+    diagnostics.textContent = state.issueWatchFetchError ? t('Could not refresh issue watches. Try refreshing again. {error}', { error: state.issueWatchFetchError }) : '';
   }
+  if (state.issueWatchFetchError) return;
   if (!state.issueWatches.length) {
     const tr = el('tr');
     const td = el('td', 'empty', t('No GitHub issue watches configured.'));
@@ -867,9 +793,7 @@ function renderIssueWatches() {
       status.appendChild(statusBadge(watch.state));
       if (watch.error) status.appendChild(el('div', 'muted', watch.error));
 
-      const target = el('td');
-      target.appendChild(el('div', 'key', watch.target_placement));
-      target.appendChild(el('div', 'muted', issueWatchSourceLabel(watch)));
+      const target = el('td', '', issueWatchSourceLabel(watch) || '—');
 
       const poll = el('td');
       poll.appendChild(el('div', '', watch.last_poll_at ? new Date(watch.last_poll_at).toLocaleString() : t('not yet')));
@@ -890,25 +814,17 @@ function renderIssueWatches() {
       rows.appendChild(tr);
     }
   }
-  if (!state.issueIntakes.length) {
-    const tr = el('tr');
-    const td = el('td', 'empty', t('No hosted issue intake rows yet.'));
-    td.colSpan = 4;
-    tr.appendChild(td);
-    intakeRows.appendChild(tr);
-    return;
-  }
   for (const row of state.issueIntakes) {
     const tr = el('tr');
     const issue = el('td');
     issue.appendChild(el('div', 'key', row.owner + '/' + row.repo + ' #' + row.number));
     if (row.issue_title) issue.appendChild(el('div', 'muted', row.issue_title));
     const task = el('td');
-    const open = el('button', 'open-task', row.task);
+    const open = el('button', 'open-task', activityTaskLabel(row.task));
     open.type = 'button';
     open.addEventListener('click', () => selectTask(row.task));
     task.appendChild(open);
-    tr.append(issue, task, el('td', '', row.watch_id || ''), el('td', '', row.created_at ? new Date(row.created_at).toLocaleString() : ''));
+    tr.append(issue, task, el('td', '', row.created_at ? new Date(row.created_at).toLocaleString() : ''));
     intakeRows.appendChild(tr);
   }
 }
@@ -916,7 +832,7 @@ function renderIssueWatches() {
 async function mutateIssueWatch(id, action) {
   try {
     await api('/coder/v1/issue-watches/' + encodeURIComponent(id) + '/' + action, { method: 'POST' });
-    setMessage(t('issue watch {action} accepted', { action: t(action) }), false);
+    setMessage(t('Issue watch updated · {action}', { action: t(action) }), false);
     await refreshTasks();
   } catch (err) {
     setMessage(err.message);
@@ -924,10 +840,10 @@ async function mutateIssueWatch(id, action) {
 }
 
 async function deleteIssueWatch(id) {
-  if (!window.confirm(t('Delete this paused issue watch? Existing issue intake dedupe and tasks are retained.'))) return;
+  if (!window.confirm(t('Delete this watch? Existing tasks and their issue links will be kept.'))) return;
   try {
     await api('/coder/v1/issue-watches/' + encodeURIComponent(id), { method: 'DELETE' });
-    setMessage(t('issue watch deleted'), false);
+    setMessage(t('Issue watch deleted'), false);
     await refreshTasks();
   } catch (err) {
     setMessage(err.message);
@@ -940,10 +856,11 @@ function renderProvisions() {
   rows.textContent = '';
   const diagnostics = $('provisionDiagnostics');
   if (diagnostics) {
-    diagnostics.textContent = state.provisionFetchError ? t('remote intake refresh failed: {error}', { error: state.provisionFetchError }) : '';
-    diagnostics.style.color = state.provisionFetchError ? '#92400e' : '';
+    diagnostics.textContent = state.provisionFetchError ? t('Could not load setup requests. Try refreshing again. {error}', { error: state.provisionFetchError }) : '';
   }
-  const active = state.provisions.filter((row) => row.state !== 'completed' || row.warning);
+  const active = state.provisions.filter(row => !['completed', 'cancelled'].includes(row.state) || row.warning);
+  showActivityLink('remote', active.length, state.provisionFetchError);
+  if (state.provisionFetchError) return;
   if (!active.length) {
     const tr = el('tr');
     const td = el('td', 'empty', t('No pending requests.'));
@@ -954,19 +871,15 @@ function renderProvisions() {
   }
   for (const provision of active) {
     const tr = el('tr');
-    const id = el('td');
-    id.appendChild(el('div', 'key', provision.task));
-    if (provision.run_id) id.appendChild(el('div', 'muted', 'run ' + provision.run_id));
+    const id = el('td', 'key', activityTaskLabel(provision.task, provision.spec));
 
     const status = el('td');
-    status.appendChild(statusBadge(provision.state));
+    // A ready workspace says nothing about the task's outcome.
+    status.appendChild(statusBadge(provision.state, provision.state === 'completed' ? t('Workspace ready') : ''));
     if (provision.error) status.appendChild(el('div', 'muted', provision.error));
     if (provision.warning) status.appendChild(el('div', 'muted', t('checkpoint warning: {warning}', { warning: provision.warning })));
 
-    const source = el('td');
-    source.appendChild(el('div', '', provisionSourceLabel(provision.spec)));
-    source.appendChild(el('div', 'muted', t('target {placement}', { placement: provision.target_placement })));
-    if (provision.worker_id) source.appendChild(el('div', 'muted', t('worker {id}', { id: provision.worker_id })));
+    const source = el('td', '', provisionSourceLabel(provision.spec));
 
     const updated = el('td', '', provision.updated_at ? new Date(provision.updated_at).toLocaleString() : '');
 
@@ -977,7 +890,8 @@ function renderProvisions() {
       retry.addEventListener('click', () => mutateProvision(provision.task, 'retry'));
       actions.appendChild(retry);
     }
-    if (provision.state === 'pending') {
+    // Recovered requests may be pending after work has already started.
+    if (provision.state === 'pending' && provision.claim_count === 0) {
       const cancel = el('button', 'danger', t('Cancel'));
       cancel.type = 'button';
       cancel.addEventListener('click', () => mutateProvision(provision.task, 'cancel'));
@@ -991,7 +905,7 @@ function renderProvisions() {
 async function mutateProvision(taskID, action) {
   try {
     await api('/coder/v1/provisions/' + encodeURIComponent(taskID) + '/' + action, { method: 'POST' });
-    setMessage(t('provision {action} accepted', { action: t(action) }), false);
+    setMessage(t('Remote task request received · {action}', { action: t(action) }), false);
     await refreshTasks();
   } catch (err) {
     setMessage(err.message);
@@ -1067,7 +981,7 @@ function renderTasks(warnings) {
     rows.removeAttribute('role');
     const empty = el('div', 'task-list-empty');
     empty.appendChild(el('strong', '', state.tasks.length ? t('No matching sessions') : t('No sessions yet')));
-    empty.appendChild(el('span', '', state.tasks.length ? t('Adjust or clear the filter.') : t('Start a new conversation, or scan an existing workspace.')));
+    empty.appendChild(el('span', '', state.tasks.length ? t('Adjust or clear the filter.') : t('Your tasks will appear here.')));
     rows.appendChild(empty);
     return;
   }
@@ -1160,24 +1074,16 @@ function renderTasks(warnings) {
     const contextLine = el('div', 'task-row-context', artifactBits || taskContextLabel(task));
     if (!contextLine.textContent) contextLine.hidden = true;
     const meta = el('div', 'task-row-meta');
-    // Healthy routing/registration lifecycle is operational noise in a session
-    // list: every healthy row would repeat local/remote/assignment-active and
-    // leave no room for information that helps a person choose a conversation.
-    // Keep only execution shape, model/mode, and exceptional lifecycle states;
-    // the exact task ID remains searchable and in the tooltip/Operations view.
+    // Keep the exact identifier searchable. The list itself only needs
+    // context that helps someone pick a conversation or act on a problem.
     const parts = [];
     if (task.branch_source_task_id) parts.push(t('branch'));
-    if (task.remote) {
-      parts.push(t('remote worker'));
-      if (!task.remote_registered) parts.push(t('registration pending'));
-      if (task.remote_stale) parts.push(t('stale heartbeat'));
-    } else if (!task.registered) {
-      parts.push(t('unregistered'));
-    }
-    if (task.assignment_state && task.assignment_state !== 'active') parts.push(t('assignment {state}', { state: t(task.assignment_state) }));
-    meta.textContent = parts.filter(Boolean).join(' · ');
+    if (task.remote && !host) parts.push(t('Remote task'));
+    const problem = taskAvailability(task);
+    if (problem) parts.push(problem);
+    meta.textContent = parts.join(' · ');
     if (!meta.textContent) meta.classList.add('hidden');
-    item.title = task.task_id + '\n' + taskContextValue(task) + (artifactBits ? '\n' + artifactBits : '');
+    item.title = [taskLabel(task), !task.empty_workspace && taskContextValue(task), artifactBits].filter(Boolean).join('\n');
 
     item.append(top, contextLine, meta);
     if (host) item.append(el('span', 'session-host', agentHosts.location(task.task_id)));
@@ -3706,11 +3612,11 @@ function appendTranscriptEntryCard(parent, entry, operatorPromptByEntry, brancha
     const branchRequest = state.branchProvisionRequests.get(branchRequestKey(detail.task_id, entry.id));
     if (branchRequest && branchRequest.state !== 'failed') {
       const copy = branchRequest.state === 'completed'
-        ? t('Branch created on the owning worker; it appears in Sessions after synchronization.')
-        : t('Branch creation is {state} on the owning worker. You can leave this page; the durable request continues.', { state: t(branchRequest.state) });
+        ? t('Branch created. It will appear in Sessions after syncing.')
+        : t('Remote branch · {state}. You can leave this page.', { state: t(branchRequest.state) });
       actions.appendChild(el('span', 'branch-confirm-copy', copy));
     } else if (branchRequest && branchRequest.state === 'failed') {
-      actions.appendChild(el('span', 'branch-confirm-copy', t('Branch creation failed on the owning worker: {error}', { error: branchRequest.error || t('unknown error') })));
+      actions.appendChild(el('span', 'branch-confirm-copy', t('Could not create the remote branch. {error}', { error: branchRequest.error || t('unknown error') })));
       const retry = el('button', 'secondary small-button', state.creatingBranchEntry === entry.id ? t('Retrying…') : t('Retry branch'));
       retry.type = 'button';
       retry.disabled = !!state.creatingBranchEntry;
@@ -3930,7 +3836,7 @@ async function createBranchFromReply(entryID) {
       if (created.provision_state === 'completed' || created.provision_state === 'cancelled') {
         clearBranchIdempotencyKey(detail.task_id, entryID);
       }
-      setMessage(created.provision_state === 'completed' ? t('Branch created on the owning worker; synchronizing it into Sessions.') : t('Branch creation queued on the owning worker.'), false);
+      setMessage(created.provision_state === 'completed' ? t('Branch created. Syncing with Sessions…') : t('Remote branch request queued.'), false);
       try { await refreshTasks(); } catch (_) {}
     } else {
       state.branchProvisionRequests.delete(requestKey);
@@ -4221,32 +4127,40 @@ function renderTaskOperations(detail) {
   const migrationUnlock = $('migrationUnlockButton');
   const migrationCancel = $('migrationCancelButton');
   const migration = detail && detail.migration;
-  const migrationActive = !!migration && migration.state !== 'completed' && migration.state !== 'failed' && migration.state !== 'unlock_failed' && migration.state !== 'cancelled';
   $('existingMigration').hidden = !migration;
   if (migration) {
-    const pieces = [migration.state, 'revision ' + migration.revision, 'source ' + migration.source_placement, 'target ' + migration.target_placement];
-    if (migration.checkpoint_id) pieces.push('checkpoint ' + migration.checkpoint_id);
-    if (migration.target_safety_checkpoint) pieces.push('target safety ' + migration.target_safety_checkpoint);
-    if (migration.error) pieces.push('error: ' + migration.error);
-    migrationMeta.textContent = pieces.join(' · ');
-    if (migration.state === 'failed' && migration.target_safety_checkpoint) {
-      migrationHint.textContent = 'Import failed after the target safety checkpoint was recorded. Retry the immutable import, or rollback the target to that checkpoint and unlock routing back to the source.';
-    } else if (migration.state === 'failed') {
-      migrationHint.textContent = 'Migration failed before target mutation could begin; retry it or cancel it before starting another lifecycle operation.';
-    } else if (migration.state === 'unlock_failed') {
-      migrationHint.textContent = 'Target rollback/unlock failed. Inspect the error and fix the target-side obstacle, then retry rollback + unlock; retrying migration instead abandons rollback and reapplies the immutable import package.';
-    } else if (migration.state === 'unlock' || migration.state === 'unlocking') {
-      migrationHint.textContent = 'The target worker is restoring the pre-import checkpoint and workspace metadata; routing remains frozen until cancellation reconciliation finishes.';
+    const step = migration.state;
+    const rollingBack = step === 'unlock' || step === 'unlocking';
+    const phase = step === 'failed' || step === 'unlock_failed' ? t('Failed')
+      : step === 'completed' || step === 'cancelled' ? t(step)
+      : rollingBack ? t('Restoring the original files…')
+      : step === 'cancelling' ? t('Cancelling…')
+      : step === 'importing' || step === 'imported' ? t('Preparing the destination…')
+      : t('Moving task…');
+    migrationMeta.textContent = [phase, migration.error].filter(Boolean).join(' · ');
+    if (step === 'failed' && migration.target_safety_checkpoint) {
+      migrationHint.textContent = t('Retry the import or restore the destination to its earlier state and return to the original host.');
+    } else if (step === 'failed') {
+      migrationHint.textContent = t('The destination has not changed. Retry or cancel the move.');
+    } else if (step === 'unlock_failed') {
+      migrationHint.textContent = t('Restore failed. Resolve the error before trying again. Retrying the move will import the files again.');
+    } else if (rollingBack) {
+      migrationHint.textContent = t('Wait for the destination to be restored before sending more messages.');
     } else {
-      migrationHint.textContent = migrationActive ? 'Checkout migration owns routing until it completes or is cancelled; import begins only after the exported checkpoint package reaches the target.' : 'Migration reached a terminal state.';
+      migrationHint.textContent = ['completed', 'cancelled'].includes(step) ? '' : t('You can send messages again when the move finishes.');
     }
-  } else {
-    migrationMeta.textContent = 'No checkout migration row.';
-    migrationHint.textContent = 'Migration freezes new input, drains admitted work, then transports checkpoint and review artifacts explicitly.';
   }
-  migrationRetry.disabled = state.mutatingMigration || !migration || (migration.state !== 'failed' && migration.state !== 'unlock' && migration.state !== 'unlock_failed');
-  migrationUnlock.disabled = state.mutatingMigration || !migration || !migration.target_safety_checkpoint || (migration.state !== 'failed' && migration.state !== 'unlock_failed');
-  migrationCancel.disabled = state.mutatingMigration || !migration || migration.state === 'completed' || migration.state === 'cancelled' || migration.state === 'exporting' || migration.state === 'importing' || migration.state === 'imported' || migration.state === 'unlock' || migration.state === 'unlocking' || migration.state === 'unlock_failed' || migration.state === 'cancelling' || !!migration.target_safety_checkpoint;
+  // Keep the set of actions stable while the current decision is in flight.
+  const step = migration?.state;
+  const checkpoint = migration?.target_safety_checkpoint;
+  for (const [action, available] of [
+    [migrationRetry, ['failed', 'unlock', 'unlock_failed'].includes(step)],
+    [migrationUnlock, !!checkpoint && ['failed', 'unlock_failed'].includes(step)],
+    [migrationCancel, !checkpoint && ['hold', 'export', 'exported', 'failed'].includes(step)],
+  ]) {
+    action.hidden = !available;
+    action.disabled = !available || state.mutatingMigration;
+  }
   const archiveButton = $('chatArchiveButton');
   if (archiveButton) {
     const archived = !!(detail && detail.archived_at);
@@ -4262,13 +4176,15 @@ function renderTaskOperations(detail) {
 async function mutateMigration(action) {
   const detail = state.selectedDetail;
   if (!detail || state.mutatingMigration) return;
-  if (action === 'cancel' && !confirm('Cancel checkout migration for ' + detail.task_id + ' while no worker owns a package step?')) return;
-  if (action === 'unlock' && !confirm('Rollback the target checkout and workspace metadata for ' + detail.task_id + ' to the recorded pre-import safety checkpoint, then release routing back to the source?')) return;
+  if (action === 'retry' && ['unlock', 'unlock_failed'].includes(detail.migration?.state) &&
+      !confirm(t('Retry the move and import the files again instead of restoring the destination?'))) return;
+  if (action === 'cancel' && !confirm(t('Cancel the move and keep this task on its original host?'))) return;
+  if (action === 'unlock' && !confirm(t('Restore the destination files and workspace settings to the checkpoint before import, then return to the original host?'))) return;
   state.mutatingMigration = true;
   renderTaskOperations(detail);
   try {
-    const result = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/migration/' + action, { method: 'POST' });
-    setMessage(result.notice || 'migration updated', false);
+    await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/migration/' + action, { method: 'POST' });
+    setMessage(t('Request received. Check the move status for progress.'), false);
     await refreshDetail(true);
     refreshTasks();
   } catch (err) {
@@ -4412,7 +4328,7 @@ function updatePublishControls() {
   $('reviewPatchButton').disabled = !patchAvailable || state.publishing;
   $('reviewEvidenceButton').disabled = !evidenceAvailable || state.publishing;
   let unavailable = '';
-  if (detail.remote) unavailable = t('Publishing is local-only because the checkout and workspace lock live on the remote execution domain.');
+  if (detail.remote) unavailable = t('Publish from the host that holds the project files.');
   else if (detail.in_place) unavailable = t('Publishing requires an isolated task worktree.');
   else if (!detail.issue_url) unavailable = t('Publishing requires a task created from a GitHub issue.');
   else if (!patchAvailable) unavailable = t('No patch artifact is available yet; finish and review the task output first.');
@@ -5191,24 +5107,22 @@ function renderDetail(refresh = false) {
   $('detailSubtitle').textContent = t((thread.status || 'loading')) + t(' · conversation-first workspace');
   const dl = $('detailMeta');
   dl.textContent = '';
-  metaRow(dl, 'task', detail.task_id);
-  metaRow(dl, 'status', (thread.status || 'unknown') + (thread.pending && thread.pending.length ? ' · ' + thread.pending.length + ' pending' : ''));
-  metaRow(dl, 'thread', detail.thread_id);
-  metaRow(dl, 'repository', detail.clone_url || detail.repository);
-  if (detail.clone_branch) metaRow(dl, 'branch', detail.clone_branch);
-  metaRow(dl, 'workspace', detail.workspace);
+  const status = [t(thread.status || 'unknown'), taskAvailability(detail)].filter(Boolean).join(' · ');
+  metaRow(dl, 'status', status);
   metaRow(dl, 'model', detail.model);
-  metaRow(dl, 'approval mode', detail.approval_mode ? approvalModeLabel(detail.approval_mode) : detail.approval_mode);
+  metaRow(dl, 'approval mode', detail.approval_mode && approvalModeLabel(detail.approval_mode));
+  if (!detail.empty_workspace) {
+    metaRow(dl, 'repository', detail.clone_url || detail.repository);
+    metaRow(dl, 'Branch', detail.clone_branch);
+    if (detail.workspace !== detail.repository || detail.clone_url) metaRow(dl, 'workspace', detail.workspace);
+  }
   metaRow(dl, 'issue', detail.issue_url);
   metaRow(dl, 'published', detail.published_url);
-  metaRow(dl, 'checkpoint', detail.checkpoint_id);
-  metaRow(dl, 'registered', detail.registered ? 'local' : (detail.remote_registered ? 'remote' : 'no'));
-  if (detail.remote) {
-    metaRow(dl, 'remote placement', detail.remote_placement);
-    metaRow(dl, 'remote workers', (detail.remote_workers || []).join(', '));
-    metaRow(dl, 'heartbeat', detail.remote_stale ? 'stale' : 'live');
+  if (detail.remote_limitation) {
+    metaRow(dl, 'Availability', !detail.thread_id
+      ? t('Task files are unavailable. Check the connection to the original host.')
+      : t('Open the original host to access files or restore a checkpoint.'));
   }
-  if (detail.remote_limitation) metaRow(dl, 'remote limitation', detail.remote_limitation);
 
   if (redrawChat) renderTranscript(record);
   renderRuns(runs || { items: [] });
@@ -6067,7 +5981,7 @@ async function queueReconcileVerdict(threadID, item, applied, note, resultText) 
     state.reconcileDrafts.delete(draftKey);
     state.reconcileRuns.set(draftKey, out.run);
     state.pendingRenderKey = '';
-    setMessage(t('Decision queued. Waiting for the worker to continue.'), false);
+    setMessage(t('Decision queued. Waiting to resume.'), false);
     await refreshDetail(false);
   } catch (err) {
     if (stillHere()) setMessage(err.message);
@@ -6093,7 +6007,7 @@ function renderOutcomeUnknown(card, item, threadID) {
   });
   if (queued || !item.canReconcile) {
     panel.appendChild(el('div', 'approval-scope-line', queued
-      ? t('Decision queued. Waiting for the worker to continue.')
+      ? t('Decision queued. Waiting to resume.')
       : t('Could not verify that this step stopped. You can check its status again without repeating the action.')));
     if (!queued) panel.appendChild(refresh);
     return;
@@ -6220,11 +6134,10 @@ function updateRunHeadline(runsState) {
   const wrapping = !writing && !activity?.tool && last?.classList.contains('assistant') && !last.querySelector('.transcript-step');
   const notice = runsState.error ? t('Run status may be out of date') : active && liveBudgetNotice(detail, active);
   const receipt = submitted ? t('Decision submitted · waiting for processing…') : '';
-  const title = notice || receipt || (!running ? t('Waiting for a worker…') : writing ? t('Writing a reply…') : wrapping ? t('Wrapping up…')
+  const title = notice || receipt || (!running ? t('Queued · waiting to start…') : writing ? t('Writing a reply…') : wrapping ? t('Wrapping up…')
     : activity?.tool ? currentActivityCopy(activity.tool) : t('Working…'));
   if ($('chatRunStatusTitle').textContent !== title) $('chatRunStatusTitle').textContent = title;
   const strip = $('chatRunStatus');
-  strip.title = active?.id ? t('run {id}', { id: active.id }) : '';
   strip.classList.toggle('run-notice', !!notice);
   const elapsed = running && activity?.turnStart ? formatElapsed(Date.now() - Date.parse(activity.turnStart)) : '';
   const copy = [elapsed, activeItems.length > 1 ? t('{count} active runs', { count: activeItems.length }) : ''].filter(Boolean).join(' · ');
@@ -6445,7 +6358,7 @@ function showStopRunDialog(threadID, runID, recallable, queuedDecision = false) 
     body.appendChild(el('p', '', t('There is {count} queued message waiting behind it.', { count: recallable.length })));
   }
   body.appendChild(el('p', 'muted small', queuedDecision
-    ? t('If the worker has not processed the decision, you can choose again after cancellation. Actions already taken cannot be undone.')
+    ? t('If your decision is still pending, you can choose again after cancelling. Actions already taken cannot be undone.')
     : t('Files already saved in the workspace are not rolled back; stopping only ends what is still running.')));
   card.appendChild(body);
   const actions = el('div', 'modal-actions');
@@ -6513,7 +6426,7 @@ async function executeCancelRun(threadID, runID, discardQueued, recallable) {
     // The console does not infer or mutate queue rows itself; x/serve verifies
     // that this run belongs to the selected thread before cancelling it.
     await api('/v1/threads/' + encodeURIComponent(threadID) + '/runs/' + encodeURIComponent(runID), { method: 'DELETE' });
-    if (state.selectedDetail?.thread_id === threadID) setMessage(t('Stop requested. Waiting for confirmation from the worker.'), false);
+    if (state.selectedDetail?.thread_id === threadID) setMessage(t('Stop requested. Waiting for confirmation.'), false);
     await refreshDetail(false);
   } catch (err) {
     setMessage(err.message);
@@ -6989,7 +6902,7 @@ function appendDeliveredFilesSection(view, files) {
   sourceReview.append(head, detail);
   section.appendChild(head);
   if (detail.remote) {
-    section.appendChild(el('div', 'muted small', t('This task ran on a remote execution domain; workspace files are not available from this service.')));
+    section.appendChild(el('div', 'muted small', t('Workspace files are only available on the original host.')));
   }
   const fileSizes = (detail.artifacts && detail.artifacts.patch && detail.artifacts.patch.file_sizes) || {};
   const fileValidations = (detail.artifacts && detail.artifacts.patch && detail.artifacts.patch.file_validations) || {};
@@ -7707,7 +7620,7 @@ async function loadRestoreArtifact(index, side, name) {
 async function scanTasks() {
   try {
     const out = await api('/coder/v1/tasks/scan', { method: 'POST' });
-    setMessage(t('scan completed: {registered} newly registered of {scanned} scanned', { registered: out.registered, scanned: out.scanned }), false);
+    setMessage(t('Found {scanned} tasks and added {registered} to Sessions.', { registered: out.registered, scanned: out.scanned }), false);
     await refreshTasks();
   } catch (err) {
     setMessage(err.message);
@@ -7720,19 +7633,37 @@ async function scanTasks() {
 let mirroredIntake = '';
 const intakeDraft = form => intakeFields(new FormData(form), form.id === 'quickIntakeForm');
 
+// A GitHub issue supplies the prompt. Only the visible source participates
+// in FormData, including when a receipt is recovered after a lost response.
+function chooseIntakeSource(issue, focus = true) {
+  const form = $('intakeForm');
+  const { prompt, issue_url } = form.elements;
+  prompt.disabled = prompt.parentElement.hidden = issue;
+  issue_url.disabled = issue_url.parentElement.hidden = !issue;
+  $('intakePrompt').setAttribute('aria-pressed', String(!issue));
+  $('intakeIssue').setAttribute('aria-pressed', String(issue));
+  $('intakeHeading').textContent = issue ? t('Start from a GitHub issue') : t('New task');
+  $('intakeHint').textContent = issue
+    ? t('Use the issue as the task description. Choose the matching project below.')
+    : t('Describe the task. Add a folder or Git URL only if you need an existing project.');
+  $('intakeProjectLabel').textContent = issue ? t('Project folder or Git URL') : t('Project folder or Git URL (optional)');
+  clearIntakeFieldError(form);
+  if (focus) (issue ? issue_url : prompt).focus();
+}
+
 function carryQuickDraftToAdvanced() {
   const advanced = $('intakeForm');
-  transferIntakeDraft($('quickIntakeForm'), advanced);
   const { approval_mode, model, issue_url } = advanced.elements;
+  chooseIntakeSource(!!issue_url.value, false);
+  if (!issue_url.value) transferIntakeDraft($('quickIntakeForm'), advanced);
   projectPicker.refresh();
-  if (approval_mode.value || model.value || issue_url.value) {
-    advanced.querySelector('.advanced-options').open = true;
-  }
+  advanced.querySelector('.advanced-options').open = !!(approval_mode.value || model.value);
 }
 
 function transferIntakeDraft(from, to) {
   if (from.dataset.intakeSubmitting || to.dataset.intakeSubmitting) return;
   const home = to.id === 'quickIntakeForm';
+  if (home && from.elements.prompt.disabled) return;
   const source = intakeDraft(from);
   const target = intakeDraft(to);
   const project = source.clone_url || source.repo || '';
@@ -7773,9 +7704,18 @@ function clearIntakeDrafts(submitted, sentDraft) {
     if (form === quick && (state.readingAttachments || quickAttachments().length || state.missingAttachments?.length)) return false;
     return JSON.stringify(intakeDraft(form)) === mirroredIntake;
   };
+  const clearingHome = clear(quick) && !(submitted === advanced && advanced.elements.prompt.disabled);
   agentHosts.clearPaths();
-  if (clear(advanced)) advanced.reset();
-  if (clear(quick)) {
+  if (clear(advanced)) {
+    const { prompt, issue_url } = advanced.elements;
+    // The inactive source may contain an independent, unsent draft.
+    const inactive = prompt.disabled ? prompt : issue_url;
+    if (submitted && inactive.value && (inactive === issue_url || inactive.value !== quick.elements.prompt.value)) {
+      (prompt.disabled ? issue_url : prompt).value = '';
+      chooseIntakeSource(inactive === issue_url, false);
+    } else advanced.reset();
+  }
+  if (clearingHome) {
     state.missingAttachments = [];
     state.quickAttachments = [];
     rememberDraft('', '');
@@ -8099,15 +8039,16 @@ function updateQuickSubmit(event) {
   const busy = intakeSubmitting();
   const held = openingReceipt.active();
   $('intakeForm').querySelector('button[type="submit"]').disabled = busy || held;
+  $('intakeIssue').disabled = $('intakePrompt').disabled = busy || held;
   form.setAttribute('aria-busy', String(sending || reading));
   const feedback = form.dataset.progress || t('Starting task…');
   $('quickFeedback').textContent = sending ? feedback : reading ? t('Reading attachments…') : '';
   const advanced = $('intakeForm');
   $('advancedFeedback').textContent = advanced.dataset.intakeSubmitting ? advanced.dataset.progress || t('Starting task…') : '';
   $('quickAttachButton').disabled = sending || reading;
-  $('emptyIntakeButton').disabled = sending || reading || !!quickAttachments().length;
-  $('emptyIntakeButton').title = quickAttachments().length ? t('Remove attachments before switching to advanced options.') : '';
-  for (const control of form.querySelectorAll('textarea, input, select, button:not(#quickSubmit, #quickAttachButton)')) {
+  $('projectIssue').disabled = busy || held || reading || !!quickAttachments().length;
+  $('projectIssue').title = quickAttachments().length ? t('Remove attachments before switching to advanced options.') : '';
+  for (const control of form.querySelectorAll('textarea, input, select, button:not(#quickSubmit, #quickAttachButton, #projectIssue)')) {
     control.disabled = sending;
   }
   for (const button of document.querySelectorAll('[data-suggested-prompt]')) button.disabled = sending;
@@ -8148,7 +8089,7 @@ function intakeFieldErrorCopy(code) {
     case 'issue_needs_repo':
       return t('Add a project folder or Git URL to work on an issue.');
     case 'remote_in_place':
-      return t('Remote intake does not support in-place workspaces.');
+      return t('Remote tasks need a separate workspace.');
     default:
       return '';
   }
@@ -8194,7 +8135,7 @@ function showIntakeFieldError(form, err) {
   return true;
 }
 
-async function postIntake(form, body, result) {
+async function postIntake(form, body) {
   if (intakeSubmitting() || state.readingAttachments) return;
   if (openingReceipt.active()) {
     $('intakeCheck').querySelector('button')?.focus();
@@ -8251,10 +8192,6 @@ async function postIntake(form, body, result) {
       return;
     }
     if (receipts) openingReceipt.clear(target);
-    if (result) {
-      result.classList.remove('hidden');
-      result.textContent = JSON.stringify(out, null, 2);
-    }
     clearIntakeDrafts(form, sentDraft);
     if (out.task_id) {
       openCreatedTask(out.task_id);
@@ -8292,6 +8229,16 @@ async function submitIntake(event) {
   event.preventDefault();
   if (intakeSubmitting() || state.readingAttachments) return;
   const form = event.currentTarget;
+  if (!form.elements.issue_url.disabled) {
+    if (!form.elements.issue_url.value.trim()) {
+      showIntakeFieldError(form, { field: 'issue_url', message: t('Paste a GitHub issue URL.') });
+      return;
+    }
+    if (!form.elements.repo.value.trim()) {
+      showIntakeFieldError(form, { field: 'repo', code: 'issue_needs_repo' });
+      return;
+    }
+  }
   const parsed = intakePayloadFromForm(new FormData(form), false);
   if (parsed.error) {
     if (parsed.expanded) {
@@ -8302,7 +8249,7 @@ async function submitIntake(event) {
     else setMessage(parsed.error);
     return;
   }
-  await postIntake(form, parsed.body, $('intakeResult'));
+  await postIntake(form, parsed.body);
 }
 
 // C23: quick-create attachments. Files are read locally, staged through
@@ -8446,7 +8393,7 @@ async function submitQuickIntake(event) {
     $('modelNameInput').focus();
     return;
   }
-  await postIntake(form, parsed.body, null);
+  await postIntake(form, parsed.body);
 }
 
 function updateRestoreControls() {
@@ -8464,7 +8411,7 @@ function updateRestoreControls() {
     recover.disabled = !detail.task_id || detail.remote || detail.in_place || !detail.checkpoint_id || state.restoringCheckpoint;
   });
   if (!detail.task_id) hint.textContent = '';
-  else if (detail.remote) hint.textContent = t('Restore is disabled because checkout files remain on the remote worker.');
+  else if (detail.remote) hint.textContent = t('Restore this workspace on its original host.');
   else if (detail.in_place) hint.textContent = t('Restore is disabled for in-place tasks.');
   else if (!detail.checkpoint_id) hint.textContent = t('This task has no recorded checkpoint.');
   else if (state.restoringCheckpoint) hint.textContent = t('Restoring checkpoint…');
@@ -8801,14 +8748,10 @@ function resetOperationalReadModels() {
   abortTranscriptStream();
   hideQuoteSelectionButton();
   state.tasks = [];
-  state.workers = [];
-  state.workerDiagnostics = '';
-  state.workerRemoteSyncError = '';
-  state.workerFetchError = '';
-  state.decommissionedPlacements = [];
   state.provisions = [];
   state.provisionFetchError = '';
   state.issueWatches = [];
+  state.issueWatchPollSeconds = null;
   state.issueIntakes = [];
   state.issueWatchFetchError = '';
   state.taskWarnings = [];
@@ -8848,7 +8791,6 @@ function resetOperationalReadModels() {
   state.reviewedEvidenceDigests.clear();
   state.selected = '';
   state.selectedDetail = null;
-  renderWorkers();
   renderProvisions();
   renderIssueWatches();
   renderTasks([]);
@@ -8871,7 +8813,7 @@ function saveToken() {
     return;
   }
   // Rotating credentials is a trust boundary even before the next authenticated
-  // read finishes. Remove the previous token's task/worker projections first so
+  // read finishes. Remove the previous token's session data first so
   // a slow or failed refresh cannot present them under the new credential.
   resetOperationalReadModels();
   state.token = input.value.trim();
@@ -8910,8 +8852,7 @@ function clearToken() {
 const VIEW_TITLES = {
   tasks: t('Sessions'),
   intake: t('New task'),
-  workers: t('Workers'),
-  remote: t('Remote intake'),
+  remote: t('Remote task setup'),
   watches: t('Issue watches'),
   models: t('Models'),
 };
@@ -9384,7 +9325,8 @@ function loadModelDatalist() {
 // of dropping the operator back at the empty intake prompt.
 function parseRoute() {
   const parts = location.hash.replace(/^#/, '').split('/').filter(Boolean);
-  const view = ['tasks', 'intake', 'workers', 'remote', 'watches', 'models'].includes(parts[0]) ? parts[0] : 'tasks';
+  if (parts[0] && !Object.hasOwn(VIEW_TITLES, parts[0])) return {};
+  const view = parts[0] || 'tasks';
   const route = { view };
   if (view === 'tasks' && parts[1]) {
     route.taskID = decodeURIComponent(parts[1]);
@@ -9422,6 +9364,11 @@ function syncRoute() {
 async function applyRoute() {
   if (!state.token) return;
   const route = parseRoute();
+  if (!route.view) {
+    // Retired bookmarks return to the current conversation or its draft.
+    setView('tasks');
+    return;
+  }
   if ((document.body.dataset.view || 'tasks') !== route.view) setView(route.view);
   if (route.view !== 'tasks') return;
   if (route.taskID) {
@@ -9471,10 +9418,6 @@ function setView(view, updateHash = true) {
   const title = $('viewTitle');
   if (title) title.textContent = normalized === 'tasks' ? (state.selected ? selectedTitle() : t('New task')) : VIEW_TITLES[normalized];
   if (updateHash) syncRoute();
-  if ($('navOpsGroup').querySelector('.active')) {
-    $('navOpsGroup').classList.remove('nav-group-collapsed');
-    $('navOpsToggle').setAttribute('aria-expanded', 'true');
-  }
   if (normalized === 'models') loadModelsConfig();
 }
 
@@ -9619,7 +9562,7 @@ function installWorkspaceNavigation() {
     results.replaceChildren();
     field.removeAttribute('aria-activedescendant');
     let count = 0;
-    const add = (kind, name, detail, action, keywords = '') => {
+    const add = (kind, name, detail, action, keywords = '', iconID = 'navCompose') => {
       if (scope !== 'all' && scope !== kind) return;
       if (query && ![name, detail, keywords].join(' ').toLowerCase().includes(query)) return;
       const button = el('button', 'launcher-item');
@@ -9627,7 +9570,7 @@ function installWorkspaceNavigation() {
       button.type = 'button';
       button.tabIndex = -1;
       button.setAttribute('role', 'option');
-      const icon = $(kind === 'templates' ? 'openTemplates' : kind === 'sessions' ? 'openSearch' : 'navCompose').querySelector('svg');
+      const icon = $(kind === 'templates' ? 'openTemplates' : kind === 'sessions' ? 'openSearch' : iconID).querySelector('svg');
       const copy = el('span', 'match-copy');
       copy.append(el('strong', '', name), el('span', '', detail));
       button.append(icon.cloneNode(true), copy, el('span', 'match-type', kind === 'sessions' ? t('Sessions') : kind === 'templates' ? t('Template') : t('Action')));
@@ -9641,10 +9584,10 @@ function installWorkspaceNavigation() {
         [task.task_id, task.opening_title, task.repository, task.model, taskContextValue(task)].join(' '));
     }
     for (const [name, text] of taskTemplates()) add('templates', name, text, () => insertTemplate(text));
-    add('actions', t('Models'), t('Model settings'), () => setView('models'));
-    add('actions', t('Scan tasks'), t('Find existing tasks'), scanTasks);
-    if (!$('emptyIntakeButton').disabled) add('actions', t('More task options'), t('New task'), () => $('emptyIntakeButton').click());
-    add('actions', $('themeToggle').title, t('Switch theme'), () => $('themeToggle').click());
+    add('actions', t('Models'), t('Model settings'), () => setView('models'), '', 'navModelLink');
+    add('actions', t('Find existing tasks'), t('Look for tasks missing from Sessions'), scanTasks, t('Scan'), 'openSearch');
+    if (!$('projectIssue').disabled) add('actions', t('Start from a GitHub issue'), t('More task options'), () => $('projectIssue').click(), '', 'projectIssue');
+    add('actions', $('themeToggle').title, t('Switch theme'), () => $('themeToggle').click(), '', 'themeToggle');
     $('matchCount').textContent = count ? t('{count} results', { count }) : t('No matches. Try a different search.');
     if (count) highlight(0);
   };
@@ -10047,14 +9990,17 @@ function install() {
   quoteSelectionButton.addEventListener('click', addQuoteSelectionToChat);
   document.addEventListener('selectionchange', () => window.requestAnimationFrame(updateQuoteSelectionButton));
   document.addEventListener('scroll', updateQuoteSelectionButton, true);
-  setView(parseRoute().view, false);
+  setView(parseRoute().view || 'tasks', false);
   window.addEventListener('hashchange', () => { applyRoute(); });
   $('saveTokenButton').addEventListener('click', saveToken);
   $('clearTokenButton').addEventListener('click', clearToken);
   $('refreshButton').addEventListener('click', refreshTasks);
-  $('scanButton').addEventListener('click', scanTasks);
-  $('emptyScanButton').addEventListener('click', scanTasks);
-  $('emptyIntakeButton').addEventListener('click', () => setView('intake'));
+  $('projectIssue').addEventListener('click', () => {
+    setView('intake');
+    chooseIntakeSource(true);
+  });
+  $('intakePrompt').onclick = () => chooseIntakeSource(false);
+  $('intakeIssue').onclick = () => chooseIntakeSource(true);
   const compose = (event) => {
     event.preventDefault();
     selectTask('');
@@ -10100,7 +10046,7 @@ function install() {
       clearIntakeFieldError(event.currentTarget);
     }
   });
-  $('intakeForm').addEventListener('reset', event => clearIntakeFieldError(event.currentTarget));
+  $('intakeForm').addEventListener('reset', () => chooseIntakeSource(false, false));
   updateConnectServiceState();
   // C16: the raw mode tokens (ask/auto/yolo) are internal policy identifiers,
   // not operator-facing language. Every select reuses the canonical labels so
@@ -10232,22 +10178,6 @@ function install() {
       sidebarCollapsed = !sidebarCollapsed;
       applySidebarState(sidebarCollapsed);
       try { localStorage.setItem('coder-console-sidebar', sidebarCollapsed ? 'collapsed' : 'expanded'); } catch (_) {}
-    });
-  }
-  const opsToggle = $('navOpsToggle');
-  const opsGroup = $('navOpsGroup');
-  if (opsToggle && opsGroup) {
-    opsToggle.addEventListener('click', () => {
-      const open = opsToggle.getAttribute('aria-expanded') === 'true';
-      opsToggle.setAttribute('aria-expanded', open ? 'false' : 'true');
-      opsGroup.classList.toggle('nav-group-collapsed', open);
-      if (!open) opsGroup.scrollIntoView({ block: 'nearest' });
-    });
-    opsToggle.parentElement.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape' || opsToggle.getAttribute('aria-expanded') !== 'true' || !opsToggle.getClientRects().length) return;
-      event.stopPropagation();
-      opsToggle.click();
-      opsToggle.focus();
     });
   }
   $('migrationCancelButton').addEventListener('click', () => mutateMigration('cancel'));
