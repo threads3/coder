@@ -20,6 +20,18 @@ import (
 // single-host service SQL database rather than a per-project JSONL directory.
 const SessionBackendSharedSQL = "shared-sql"
 
+// FileOrigin identifies one saved output copied into a new, independent
+// workspace. Never persist an access token, source path or transcript here.
+type FileOrigin struct {
+	Service string    `json:"service_id"`
+	Task    string    `json:"task_id"`
+	Turn    string    `json:"turn"`
+	Saved   time.Time `json:"saved_at"`
+	Name    string    `json:"name"`
+	Size    int       `json:"size"`
+	Digest  string    `json:"sha256"`
+}
+
 // Workspace identifies a task's checkout and its starting revision.
 type Workspace struct {
 	ID           string `json:"task_id"`
@@ -33,6 +45,7 @@ type Workspace struct {
 	// branch. The current content may have changed since the original upload.
 	InputFiles   []string          `json:"input_files,omitempty"`
 	InputDigests map[string]string `json:"input_digests,omitempty"`
+	FileOrigin   *FileOrigin       `json:"file_origin,omitempty"`
 	// SessionBackend records which durable thread backend this task was
 	// launched against. Empty means the original per-project JSONL layout and is
 	// kept for pre-service task records; shared-sql means the service database
@@ -396,6 +409,7 @@ func PrepareBranch(ctx context.Context, state string, source Workspace, id, thre
 	branch.InPlace = false
 	branch.Thread = thread
 	branch.BranchSourceTaskID = source.ID
+	branch.FileOrigin = nil // Only the first task received the cross-host file.
 	// A branch has not published anything. Copying the source publication
 	// fields would make a later publish look like an update to the source PR and
 	// could overwrite review state the operator never chose to reuse.

@@ -14,6 +14,7 @@ function createStudio() {
   let version = '', source = '';
   let file = '';
   let choseFile = false;
+  let expectedOrigin;
   let turn = '';
   let cached = null;
   let pending;
@@ -48,6 +49,7 @@ function createStudio() {
       task = id;
       preference = null;
       choseFile = false;
+      expectedOrigin = null;
       turn = file = tab = version = transcriptNotice = '';
       cached = null;
       commands = [];
@@ -73,7 +75,8 @@ function createStudio() {
     content.classList.toggle('studio-wide', wide);
     $('detailPanelChat').inert = open && !wide;
     if (!task) return;
-    const location = agentIDs.identity(id) ? agentHosts.location(id) : detail.remote ? detail.remote_placement || t('Remote') : (forwardedConsole ? t('Cloud console over SSH') : t('Current service'));
+    const location = detail.remote && !agentIDs.identity(id)
+      ? detail.remote_placement || t('Remote') : agentHosts.location(id);
     $('studioLocation').textContent = location;
     $('studioHost').title = location + ' · ' + t('Cloud hosts');
     $('studioPath').textContent = detail.workspace || detail.repository || location;
@@ -177,6 +180,24 @@ function createStudio() {
     tab = 'preview';
     turn = boundary;
     preference = true;
+    if (currentDetailTab() !== 'chat') setDetailTab('chat');
+    sync(detail, true);
+    (body.querySelector('.file-version') || body).focus();
+  }
+
+  function showFileOrigin(origin) {
+    const detail = state.selectedDetail;
+    if (!task || task !== detail?.task_id || task !== state.selected) return;
+    const names = (detail.artifacts?.patch?.file_names || []).filter(p => p.split('/').at(-1) === origin.name);
+    if (names.length !== 1 || !filePreview.versions(detail).some(s => s.boundary_entry === origin.turn)) {
+      setMessage(t('This saved version is no longer available. Choose a different version.'));
+      return;
+    }
+    file = names[0];
+    expectedOrigin = { path:file, origin };
+    choseFile = preference = true;
+    tab = 'preview';
+    turn = origin.turn;
     if (currentDetailTab() !== 'chat') setDetailTab('chat');
     sync(detail, true);
     (body.querySelector('.file-version') || body).focus();
@@ -289,12 +310,22 @@ function createStudio() {
     compare.disabled = true;
     comparison.hidden = true;
     if (snapshots.length) versionLine.append(compare);
+    const expected = expectedOrigin?.path === path && expectedOrigin.origin.turn === selected ? expectedOrigin.origin : null;
+    const handoff = fileHandoff.addAction(versionLine, detail, path, () => ({ turn: selected, blob: copy?.blob }));
+    if (expected) {
+      if (handoff) handoff.disabled = true;
+      revise.disabled = true;
+    }
     body.append(view, comparison);
     view.append(hint(t('loading…')));
-    filePreview.read(detail.task_id, path, selected, request.signal).then(data => {
+    filePreview.read(detail.task_id, path, selected, request.signal, expected).then(data => {
       if (request.signal.aborted || !view.isConnected) return;
       filePreview.render(view, path, data, detail, selected, request.signal, revealDraft);
       copy = data;
+      if (expected) {
+        if (handoff) handoff.disabled = false;
+        revise.disabled = false;
+      }
       download.disabled = false;
       compare.disabled = !copy.bytes;
     }).catch(err => {
@@ -446,5 +477,5 @@ function createStudio() {
       sync(state.selectedDetail);
     }).observe(content);
   }
-  return { sync, transcript, install, revealDraft, showBranchStart };
+  return { sync, transcript, install, revealDraft, showBranchStart, showFileOrigin };
 }

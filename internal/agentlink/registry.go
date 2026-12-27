@@ -79,6 +79,23 @@ func fingerprint(cert []byte) string {
 	return hex.EncodeToString(hash[:])
 }
 
+// LocalID exposes the same public identity used in the peer list. Merely
+// visiting a local-only console must not create a device key.
+func (l *Links) LocalID(ctx context.Context) (string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.identity == nil {
+		if _, err := os.Stat(filepath.Join(l.dir(), "identity.json")); os.IsNotExist(err) {
+			return "", nil
+		}
+	}
+	cert, err := l.certificate(ctx)
+	if err != nil {
+		return "", err
+	}
+	return fingerprint(cert.Certificate[0]), nil
+}
+
 func validName(name string) bool {
 	return strings.TrimSpace(name) != "" && utf8.RuneCountInString(name) <= 48 && !strings.ContainsFunc(name, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) })
 }

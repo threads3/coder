@@ -61,7 +61,7 @@ const agentIDs = (() => {
 })();
 
 function createAgentHosts() {
-  let selected = '';
+  let selected = '', serviceID = '';
   let list = new Map();
   let localTasks = [];
   let devices = [];
@@ -241,6 +241,7 @@ function createAgentHosts() {
     try {
       const data = await api('/coder/v1/targets', {priority:'low'});
       if (connection !== state.connection || version !== generation) return;
+      serviceID = /^[0-9a-f]{64}$/.test(data.service_id) ? data.service_id : '';
       const next = new Map();
       for (const peer of (forwardedConsole ? [] : data.targets || [])) {
         if (/^[0-9a-f]{64}$/.test(peer.id)) next.set(peer.id, {...list.get(peer.id), ...peer});
@@ -249,6 +250,7 @@ function createAgentHosts() {
         list.get(id)?.name !== peer.name || list.get(id)?.port !== peer.port);
       list = next;
       devices = data.devices || [];
+      fileHandoff.connected();
       if (dialog().open) manage();
       if (changed || (selected && !current())) {
         merge();
@@ -262,6 +264,7 @@ function createAgentHosts() {
         if (connection !== state.connection || version !== generation) return;
         merge();
         if (before !== status(peer) || wasOnline !== peer.online) paint();
+        if (peer.online && !wasOnline) fileHandoff.reconnected(peer.id);
         if (dialog().open) manage();
         if (peer.online && (!wasOnline || retry) && agentIDs.identity(state.selected) === peer.id) {
           if (state.selectionError) await retryConversation();
@@ -440,6 +443,7 @@ function createAgentHosts() {
   function reset() {
     generation++;
     list.clear();
+    serviceID = '';
     paths.clear();
     devices = [];
     localTasks = [];
@@ -465,7 +469,7 @@ function createAgentHosts() {
   }
   return {
     install, open, info, current, location, label, message, isOffline, paint, banner, refresh, reset, choices,
-    selected: () => selected,
+    selected: () => selected, serviceID: () => serviceID, peers: () => [...list.values()], status,
     get: id => list.get(id), unavailable,
     online: id => !!list.get(id)?.online,
     clearPaths() { paths.clear(); },

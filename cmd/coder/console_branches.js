@@ -25,7 +25,8 @@ function renderBranchLineage(detail) {
   const id = detail?.task_id;
   const source = detail?.branch_source_task_id;
   const children = branchLinks(detail, state.tasks);
-  if (!id || (!source && !children.length)) {
+  const copies = fileHandoffLinks(detail, state.tasks, agentHosts.serviceID());
+  if (!id || (!source && !children.length && !copies.length)) {
     $('branchChoices')?.close();
     box.classList.add('hidden');
     box.replaceChildren();
@@ -36,7 +37,7 @@ function renderBranchLineage(detail) {
   const label = parent && taskLabel(parent);
   const start = source && detail.artifacts?.patch?.available && !detail.artifacts.patch.empty &&
     filePreview.versions(detail).some(s => s.boundary_entry === detail.branch_boundary_entry);
-  const key = JSON.stringify([id, source, label, start, children, document.documentElement.lang]);
+  const key = JSON.stringify([id, source, label, start, children, copies, document.documentElement.lang]);
   // Keep keyboard focus and scroll position during background polling.
   if (box.dataset.links === key) return;
   box.dataset.links = key;
@@ -57,6 +58,28 @@ function renderBranchLineage(detail) {
     button(t('Source task'), title, () => selectTask(source)).classList.add('branch-jump');
     if (start) button(t('Branch start'), t('View the files inherited at the branch point.'), studio.showBranchStart).classList.add('branch-start');
   }
+  const origin = copies.find(link => link.original);
+  const destinations = copies.filter(link => !link.original);
+  function fileLink(link, caption, action) {
+    const title = link.origin.name + ' · ' + link.title;
+    const b = button('', title, action);
+    b.classList.add(link.original ? 'handoff-original' : 'handoff-copy');
+    b.setAttribute('aria-label', caption + ' · ' + title);
+    b.append(el('span', '', caption), workIcon('arrow'));
+  }
+  if (origin) {
+    fileLink(origin, t('Original · {host}', {host:origin.host}), async () => {
+      await selectTask(origin.id);
+      if (state.selected === origin.id) studio.showFileOrigin(origin.origin);
+    });
+  }
+  if (destinations.length === 1) {
+    const copy = destinations[0];
+    fileLink(copy, t('Copy · {host}', {host:copy.host}), () => selectTask(copy.id));
+  } else if (destinations.length > 1) {
+    const caption = t('Copies ({count})', {count:destinations.length});
+    button(caption,caption,() => openBranchChoices(id,destinations,caption)).setAttribute('aria-haspopup','dialog');
+  }
   if (children.length === 1) {
     const child = children[0];
     const caption = child.turn ? t('Open branch · Turn {number}', { number: child.turn }) : t('Open branch');
@@ -67,12 +90,12 @@ function renderBranchLineage(detail) {
   }
 }
 
-function openBranchChoices(id, children) {
+function openBranchChoices(id, children, caption) {
   const dialog = el('dialog', 'branch-choices');
   dialog.id = 'branchChoices';
   dialog.setAttribute('aria-labelledby', 'branchHeading');
   const header = el('div', 'studio-line');
-  const heading = el('h2', '', t('Open branch'));
+  const heading = el('h2', '', caption || t('Open branch'));
   heading.id = 'branchHeading';
   const close = el('button', 'ghost', t('Close'));
   close.type = 'button';
@@ -82,9 +105,10 @@ function openBranchChoices(id, children) {
   for (const child of children) {
     const button = el('button', 'secondary branch-choice');
     button.type = 'button';
-    const turn = child.turn ? t('From turn {number}', { number: child.turn }) : t('branch');
+    const turn = child.origin ? child.host + ' · ' + child.origin.name
+      : child.turn ? t('From turn {number}', { number: child.turn }) : t('branch');
     button.append(el('strong', '', child.title),
-      el('span', 'muted small', turn + ' · ' + child.id.replace(/^task-/, '').slice(0, 8)));
+      el('span', 'muted small', turn + ' · ' + child.id.split('~').at(-1).replace(/^task-/, '').slice(0, 8)));
     button.addEventListener('click', () => {
       dialog.close();
       if (state.selected === id && state.selectedDetail?.task_id === id) selectTask(child.id);

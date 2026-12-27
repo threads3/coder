@@ -138,6 +138,8 @@ func (c serviceControl) waitForWork() {
 }
 
 type serviceIntakeRequest struct {
+	// Populated only by the verified handoff receiver, never by JSON intake.
+	handoff      *handoffDelivery
 	RequestID    string                  `json:"request_id,omitempty"`
 	BaseCommit   string                  `json:"base_commit,omitempty"`
 	BaseBranch   string                  `json:"base_branch,omitempty"`
@@ -407,7 +409,7 @@ func controlStoreMutation(r *http.Request) bool {
 		return false
 	}
 	path := r.URL.Path
-	if path == "/coder/v1/tasks/intake" || path == "/coder/v1/placements/decommission" {
+	if path == "/coder/v1/tasks/intake" || path == handoffSendPath || path == handoffReceivePath || path == "/coder/v1/placements/decommission" {
 		return true
 	}
 	if strings.HasPrefix(path, "/coder/v1/provisions/") || strings.HasPrefix(path, "/coder/v1/issue-watches") {
@@ -1349,6 +1351,7 @@ func (c serviceControl) serviceInfo(w http.ResponseWriter, r *http.Request) {
 		"independent_agent":     c.independent && !c.controlOnly,
 		"has_workers":           !c.controlOnly,
 		"intake_receipts":       true,
+		"file_handoff":          true,
 		"max_files":             serviceUploadMaxCount,
 		"max_file_bytes":        serviceUploadMaxBytes,
 		"model_setup_required":  err != nil,
@@ -1517,6 +1520,10 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	if !decodeServiceJSON(w, r, &request) {
 		return
 	}
+	c.acceptIntake(w, r, request)
+}
+
+func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, request serviceIntakeRequest) {
 	if (request.BaseBranch != "" || request.BaseCommit != "") && (request.Repo == "" || request.InPlace || request.Placement != "" || request.BaseCommit == "") {
 		writeServiceError(w, 400, errors.New("reviewed revision requires an isolated worktree"))
 		return
@@ -1595,7 +1602,13 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	}
 
 	launch := c.launch
-	modelSpec, err := c.modelForNewTask(request.Model)
+	requestedModel := request.Model
+	if request.handoff != nil {
+		// A handoff is approved against the destination's displayed default.
+		// Reject changed defaults even if the old model is still installed.
+		requestedModel = ""
+	}
+	modelSpec, err := c.modelForNewTask(requestedModel)
 	if err != nil {
 		writeServiceFieldError(w, http.StatusBadRequest, "model", "model_configuration", err.Error())
 		return
@@ -1607,6 +1620,10 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 		resolvedModel, err := t3.ResolveModelWithConfig(filepath.Join(c.state, "threads3"), modelSpec)
 		if err != nil {
 			writeServiceFieldError(w, http.StatusBadRequest, "model", "model_configuration", fmt.Sprintf("model: %v", err))
+			return
+		}
+		if request.handoff != nil && resolvedModel != request.Model {
+			writeServiceFieldError(w, 409, "model", "handoff_model_changed", "review the destination model again")
 			return
 		}
 		launch.Model = resolvedModel
@@ -1788,6 +1805,12 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if file := request.handoff; file != nil {
+		if err := file.copyInto(&taskWorkspace); err != nil {
+			writeServiceFieldError(w, 409, "file", "handoff_copy_failed", "could not copy the reviewed file")
+			return
+		}
+	}
 	if len(request.UploadIDs) > 0 || len(request.Uploads) > 0 {
 		uploads := request.Uploads
 		for _, id := range request.UploadIDs {
@@ -1867,7 +1890,13 @@ func (c serviceControl) intake(w http.ResponseWriter, r *http.Request) {
 	// lifecycle as every later chat input. There is no duplication because the
 	// admission controller is the only path that publishes this row.
 	admissionAttempted = true
-	message, err := c.service.QueueOperatorMessageWithKey(r.Context(), taskWorkspace.ID, taskWorkspace.Thread, prompt, prompt, t3.ServiceOperatorMessageKindInput, request.RequestID)
+	operatorPrompt := prompt
+	if file := request.handoff; file != nil {
+		// Use the same attachment reference as ordinary intake. The model's
+		// revalidation instructions must not appear as words the user typed.
+		operatorPrompt = file.Prompt + "\n\nAttached files copied into the workspace: " + file.Origin.Name + "."
+	}
+	message, err := c.service.QueueOperatorMessageWithKey(r.Context(), taskWorkspace.ID, taskWorkspace.Thread, prompt, operatorPrompt, t3.ServiceOperatorMessageKindInput, request.RequestID)
 	if err != nil {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("store intake chat for task %s: %w", taskWorkspace.ID, err))
 		return

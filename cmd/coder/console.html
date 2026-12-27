@@ -22,6 +22,7 @@
   <script src="./console_review.js" defer></script>
   <script src="./console_cloud.js" defer></script>
   <script src="./console_targets.js" defer></script>
+  <script src="./console_handoff.js" defer></script>
   <script src="./console_terminal.js" defer></script>
   <script src="./console_studio.js" defer></script>
   <script src="./console_acceptance.js" defer></script>
@@ -123,6 +124,29 @@
         </div>
       </details>
       <div id="agentDevices"></div>
+    </dialog>
+    <dialog id="handoffDialog" class="agent-sheet" aria-labelledby="handoffTitle">
+      <div class="cloud-title">
+        <h2 id="handoffTitle">Continue on another agent</h2>
+        <button type="button" class="ghost" id="handoffClose" aria-label="Close" title="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </div>
+      <form id="handoffForm" autocomplete="off">
+        <div class="handoff-file">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l5 5v13H5V3zM14 3v6h5M9 13h6M9 17h5"/></svg>
+          <div><strong id="handoffName" dir="auto"></strong><span id="handoffVersion"></span></div>
+        </div>
+        <label id="handoffWhere">Run the new task on<select id="handoffTarget" required></select></label>
+        <div id="handoffInfo"></div>
+        <label>What should change?<textarea id="handoffPrompt" rows="3" maxlength="8000" placeholder="Describe the changes and how to check the result" required></textarea></label>
+        <div id="handoffScope"></div>
+        <details id="handoffChecks" hidden><summary>File details</summary><div></div></details>
+        <div id="handoffStatus" role="status" aria-live="polite"></div>
+        <div class="agent-actions">
+          <button id="handoffBack" type="button" class="ghost">Cancel</button>
+          <button id="handoffRetry" type="button" class="secondary" hidden>Retry</button>
+          <button id="handoffSend" type="submit" disabled>Copy and start task</button>
+        </div>
+      </form>
     </dialog>
     <dialog id="agentReview" class="agent-sheet" aria-labelledby="agentReviewTitle">
       <div class="cloud-title"><h2 id="agentReviewTitle">Review before sending</h2></div>
@@ -391,6 +415,7 @@
                   </div>
                 </div>
               </div>
+              <div id="handoffNotice" class="agent-alert" hidden role="status"></div>
               <div id="agentBanner" class="agent-alert" role="status" hidden></div>
               <div id="detailContent" class="hidden detail-content">
                 <div class="studio-header">

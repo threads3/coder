@@ -1655,6 +1655,95 @@ async function testLiveSteering(cdp, guidance) {
 // A second real service drives its own worker and its own durable queue. Only
 // the model is a fixture. Drop the browser response after remote admission,
 // hold the model stream open, and remove device access with the task selected.
+// The source is a zero-worker control plane with its own worker process.
+// It may supply an output but may not advertise local paired admission.
+async function testFileHandoff(cdp, base, token) {
+  const source = await cdp.evaluate(`(async () => {
+    const result = await api('/coder/v1/tasks/intake', {method:'POST',
+      body:{ prompt:'HANDOFF_SOURCE', approval_mode:'ask' }});
+    await openCreatedTask(result.task_id);
+    return result.task_id;
+  })()`);
+  await waitFor(async () => {
+    await cdp.evaluate('refreshDetail(false)');
+    return cdp.evaluate(`state.selected === ${JSON.stringify(source)} &&
+      !!$('pendingList').querySelector('[data-decision=approve]')`);
+  }, 'local output approval', 25000, 300);
+  await cdp.evaluate(`$('pendingList').querySelector('[data-decision=approve]').click()`);
+  await waitFor(async () => {
+    await cdp.evaluate('refreshDetail(false)');
+    return cdp.evaluate(`filePreview.versions(state.selectedDetail).length === 1 &&
+      state.selectedDetail.artifacts?.patch?.file_names?.includes('result.csv')`);
+  }, 'local versioned result', 25000, 300);
+  await cdp.evaluate(`(() => {
+    setDetailTab('chat');
+    if ($('studioPane').hidden) $('studioToggle').click();
+    document.querySelector('[data-studio="preview"]').click();
+  })()`);
+  await waitFor(() => cdp.evaluate(`!!$('studioBody').querySelector('.file-preview-table')`), 'local preview');
+  const review = async keyboard => {
+    if (keyboard) {
+      await cdp.evaluate(`$('studioBody').querySelector('.handoff-file-action').focus()`);
+      await composerKey(cdp, 'Enter');
+    } else await cdp.evaluate(`$('studioBody').querySelector('.handoff-file-action').click()`);
+    await waitFor(() => cdp.evaluate(`$('handoffDialog').open && !$('handoffChecks').hidden`), 'saved output review');
+    assert.deepEqual(await cdp.evaluate(`[$('handoffName').textContent, $('handoffSend').disabled,
+      $('handoffInfo').innerText.includes('openai:cloud-test'), document.activeElement.id]`),
+      ['result.csv', true, true, 'handoffPrompt']);
+  };
+  await review();
+  await runAccessibilityScan(cdp, 'single file handoff review');
+  await cdp.evaluate(`$('handoffBack').click()`);
+  await waitFor(() => cdp.evaluate(`!$('handoffDialog').open && document.activeElement.matches('.handoff-file-action')`),
+    'cancel restores preview focus');
+  assert.equal((await apiRequest(base, token, '/coder/v1/tasks')).tasks.length, 1);
+  await review(true);
+  await cdp.evaluate(`(() => {
+    const original = window.fetch;
+    window.handoffWrites = 0;
+    window.receiptChecks = 0;
+    window.fetch = async (url, init) => {
+      if (String(url).endsWith('/intake/receipt')) {
+        if (++window.receiptChecks === 1) return new Response('{"status":"preparing"}', {status:202});
+        window.fetch = original;
+      }
+      if (!String(url).endsWith('/coder/v1/handoffs')) return original(url, init);
+      window.handoffWrites++;
+      window.savedTransfer = sessionStorage.getItem('coder-handoff-v1');
+      const accepted = await original(url, init);
+      await accepted.text();
+      throw new TypeError('lost file acknowledgment');
+    };
+    $('handoffPrompt').value = 'HANDOFF_COPY';
+    $('handoffPrompt').dispatchEvent(new Event('input', {bubbles:true}));
+    $('handoffSend').click();
+    $('handoffForm').requestSubmit();
+  })()`);
+  await waitFor(() => cdp.evaluate(`!$('handoffDialog').open && !!agentIDs.identity(state.selected) &&
+    state.selectedDetail?.file_origin?.task_id === ${JSON.stringify(source)} &&
+    !!$('branchLineage').querySelector('.handoff-original') && !!$('transcriptList').querySelector('.transcript-input-files')`),
+    'receipt recovers one linked task', 25000);
+  const targets = (await apiRequest(base, token, '/coder/v1/tasks')).tasks;
+  assert.equal(targets.length, 2);
+  assert.deepEqual(await cdp.evaluate(`(async () => {
+    const detail = state.selectedDetail;
+    const file = await fetchWorkspaceFile(detail.task_id, 'result.csv', '');
+    return [window.handoffWrites, window.receiptChecks, Object.keys(JSON.parse(window.savedTransfer)[0]).sort(),
+      sessionStorage.getItem('coder-handoff-v1'), detail.approval_mode, detail.input_files, await file.text(),
+      $('transcriptList').innerText.includes('HANDOFF_COPY'), $('transcriptList').innerText.includes('Verify it again')];
+  })()`), [1,2,['id','local','request_id','to'],null,'ask',['result.csv'],'score\n37\n',true,false]);
+  const copied = await cdp.evaluate(`[state.selected, state.selectedDetail.file_origin.turn]`);
+  await cdp.evaluate(`$('branchLineage').querySelector('.handoff-original').click()`);
+  await waitFor(() => cdp.evaluate(`state.selected === ${JSON.stringify(source)} &&
+    $('studioBody').querySelector('.file-version')?.value === ${JSON.stringify(copied[1])} &&
+    !!$('studioBody').querySelector('.download-file:enabled') && !!$('branchLineage').querySelector('.handoff-copy')`),
+    'origin reopens the saved version');
+  await cdp.evaluate(`$('branchLineage').querySelector('.handoff-copy').click()`);
+  await waitFor(() => cdp.evaluate(`state.selectedDetail?.task_id === ${JSON.stringify(copied[0])}`),
+    'copy opens the destination');
+  log('saved output review, cancellation, lost receipt, exact input and both version links validated');
+}
+
 async function testPairedHost(cdp, tmp, model) {
   const port = await freePort();
   const base = 'http://127.0.0.1:' + port;
@@ -1759,6 +1848,7 @@ async function testPairedHost(cdp, tmp, model) {
       const response = await fetchWorkspaceFile(detail.task_id, 'output.csv', filePreview.versions(detail)[0].boundary_entry);
       return response.text();
     })()`), 'score\n37\n');
+    await testFileHandoff(cdp, base, token);
     const device = (await apiRequest(base, token, '/coder/v1/targets')).devices[0];
     const revoked = await fetch(base + '/coder/v1/devices/' + device.id, {
       method:'DELETE', headers:{Authorization:'Bearer '+token},
@@ -1815,7 +1905,14 @@ async function startModelFixture() {
           return '';
         });
       const userText = userInputs.join('\n');
-      if (userText.includes('PAIRED_REPORT')) {
+      if (userText.includes('HANDOFF_SOURCE') && !toolResultCount) {
+        writeChatCompletion(response, { role:'assistant', tool_calls:[{
+          index:0, type:'function', id:'local-report',
+          function:{name:'bash', arguments:JSON.stringify({command:'printf "score\\n37\\n" > result.csv'})},
+        }] }, 'tool_calls');
+      } else if (userText.includes('HANDOFF_SOURCE') || userText.includes('HANDOFF_COPY')) {
+        writeChatCompletion(response, {role:'assistant',content:'File ready.'}, 'stop');
+      } else if (userText.includes('PAIRED_REPORT')) {
         if (!toolResultCount) {
           writeChatCompletion(response, { role:'assistant', tool_calls:[{
             index:0, type:'function', id:'paired-file',
@@ -5853,7 +5950,19 @@ async function main() {
       await cdp.evaluate('refreshDetail(false)');
       await cdp.evaluate('refreshTasks()');
       return cdp.evaluate(`[...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab).join(',') === 'chat' && (document.querySelector('.task-row.selected .status-pill')?.textContent || '') === 'ready'`);
-    }, 'simple task terminal progressive disclosure', 15000, 250);
+    }, 'simple task terminal progressive disclosure', 15000, 250).catch(async err => {
+      const progress = await cdp.evaluate(`(() => {
+        const detail = state.selectedDetail;
+        return {
+          selected:detail?.task_id === state.selected,
+          thread:state.statuses.get(state.selected)?.status,
+          row:document.querySelector('.task-row.selected .status-pill')?.textContent,
+          tabs:detailTabsRelevant(detail),
+          runs:state.runs.get(state.selected)?.items?.map(run => run.status),
+        };
+      })()`);
+      throw new Error(err.message + ' ' + JSON.stringify(progress));
+    });
     const tabVisibilityTransition = await cdp.evaluate(`(() => {
       const originalDetail = state.selectedDetail;
       try {

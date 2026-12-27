@@ -5356,3 +5356,54 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 #agentBase { flex-wrap: wrap; margin-top: 8px; overflow-wrap: anywhere; }
 #agentBase code { user-select: all; }
 #agentBase svg, .patch-handoff svg { width: 16px; height: 16px; flex: none; }
+
+/* Saved-file handoff. Share the host dialogs' surface, keyboard focus and
+   responsive actions. Keep file provenance separate from the editable goal. */
+#handoffDialog[open] { width: min(490px, 100vw - 24px); }
+#handoffDialog .cloud-title { display: flex; align-items: center; justify-content: space-between; }
+#handoffClose { padding: 0; width: 36px; }
+#handoffClose svg, .handoff-file > svg {
+  width: 19px; height: 19px; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round;
+  fill: none; stroke-width: 1.7;
+}
+#handoffForm { grid-template-columns: minmax(0,1fr); margin-top: 12px; gap: 14px; }
+#handoffForm label { font-weight: 600; color: var(--text-strong); }
+#handoffForm textarea, #handoffForm select {
+  width: 100%; max-width: 100%; min-width: 0; border-radius: 9px; min-height: 40px;
+  font: 400 14px/1.6 var(--font); color: var(--text); text-overflow: ellipsis;
+}
+#handoffForm textarea { min-height: 92px; resize: vertical; padding: 10px 12px; }
+#handoffForm select:disabled {
+  background-image: none; background-color: var(--bg-soft); border-color: transparent;
+  opacity: 1; cursor: default;
+}
+.handoff-file { display: flex; align-items: center; gap: 12px; padding: 13px; background: var(--accent-soft); border-radius: 10px; }
+.handoff-file > svg { flex: none; color: var(--accent); width: 22px; height: 22px; }
+.handoff-file strong { display: block; color: var(--text-strong); font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+#handoffVersion, #handoffInfo, #handoffScope, #handoffChecks, #handoffStatus {
+  display: block; font-size: 12px; line-height: 1.6; color: var(--muted); overflow-wrap: anywhere;
+}
+#handoffVersion { margin-top: 3px; }
+#handoffInfo { margin-top: -9px; }
+#handoffChecks { margin-top: -8px; }
+#handoffChecks summary { font-size: inherit; width: fit-content; padding: 2px 0; }
+#handoffChecks code { display: block; margin: 5px 0; white-space: normal; }
+#handoffStatus.error { color: var(--warning); }
+#handoffStatus:empty, #handoffInfo:empty, #handoffChecks[hidden], #handoffNotice[hidden] { display: none; }
+#handoffForm .agent-actions { padding-top: 12px; border-top: 1px solid var(--border); }
+#handoffSend:enabled { background: var(--accent); border-color: transparent; color: var(--panel); }
+#handoffSend:enabled:hover { filter: brightness(1.08); }
+#handoffNotice { max-width: 780px; margin: 8px auto; flex: none; }
+.handoff-file-action { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; min-height: 30px; }
+.handoff-file-action .work-icon { width: 15px; height: 15px; color: var(--accent); }
+.branch-lineage button.ghost.small:is(.handoff-original,.handoff-copy) {
+  display: inline-flex; gap: 5px; align-items: center; max-width: 100%; min-width: 0;
+}
+.branch-lineage :is(.handoff-original,.handoff-copy) span { overflow: hidden; text-overflow: ellipsis; }
+.branch-lineage .work-icon { width: 14px; height: 14px; flex: none; }
+.branch-lineage button.handoff-original .work-icon { order: -1; transform: rotate(180deg); }
+@media (max-width: 580px) {
+  #handoffForm textarea, #handoffForm select { font-size: 16px; min-height: 44px; }
+  #handoffForm .agent-actions { gap: 4px; }
+  #handoffForm .agent-actions button { padding-inline: 9px; white-space: normal; }
+}
