@@ -691,6 +691,8 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
     assert.deepEqual(await positions(), before, 'opening project picker must not move the prompt, controls or templates');
     await click('projectBrowse');
     await waitFor(() => cdp.evaluate(`$('folderDialog').open && !!$('folderList').querySelector('[title=Projects]')`),'local folders');
+    assert.equal(await cdp.evaluate(`$('folderUse').disabled && $('folderSummary').hidden && document.activeElement === $('folderFilter')`), true,
+      'home is a navigation starting point and desktop keyboard search is ready');
     await runAccessibilityScan(cdp, 'project folder browser');
     await clickControl(cdp, '#folderList [title=Projects]');
     await waitFor(() => cdp.evaluate(`!!$('folderList').querySelector('[title=ui-e2e]')`),'nested folder');
@@ -734,6 +736,13 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
     await click('projectToggle');
     assert.equal(await cdp.evaluate(`document.activeElement === $('projectEntry') && $('projectEntry').value`),
       browseRepo, 'a selected project remains editable');
+    const child = path.join(browseRepo, 'nested');
+    fs.mkdirSync(child);
+    await edit('#projectEntry', child);
+    await composerKey(cdp, 'Enter');
+    await waitFor(() => cdp.evaluate(`$('projectError').innerText.includes('Select the Git project root')`), 'subfolder scope warning');
+    assert.deepEqual(await draft(), [initial[0], browseRepo, '', '', ''], 'a child cannot silently select its parent');
+    assert.equal(await cdp.evaluate(`$('quickSubmit').disabled`), true);
     await edit('#projectEntry', fixtureRepo + '-missing');
     await composerKey(cdp, 'Enter');
     await waitFor(() => cdp.evaluate(`$('projectEntry').getAttribute('aria-invalid') === 'true'`),'inline invalid project');
@@ -2822,6 +2831,61 @@ async function main() {
       document.querySelector('#intakeForm .advanced-options').open = true;
     })()`);
     await runAccessibilityScan(cdp, 'advanced intake form');
+    const corrected = await cdp.evaluate(`(async () => {
+      const form = $('intakeForm'), field = form.elements.repo;
+      form.reset();
+      form.elements.prompt.value = 'Keep my changes scoped';
+      field.value = ${JSON.stringify(path.join(browseRepo,'nested'))};
+      field.dispatchEvent(new Event('input',{bubbles:true}));
+      const width = field.clientWidth;
+      await postIntake(form, intakeDraft(form));
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      return [field.getAttribute('aria-invalid'), field.clientWidth === width, document.activeElement === field,
+        form.querySelector('.field-error-note')?.textContent.includes('Git project root'), state.tasks.length];
+    })()`);
+    assert.deepEqual(corrected, ['true',true,true,true,0], 'advanced folder errors stay below the unchanged input without creating tasks');
+    await runAccessibilityScan(cdp, 'invalid project in advanced intake');
+    const redirected = await cdp.evaluate(`(async () => {
+      const form = $('intakeForm'), field = form.elements.repo, original = window.fetch;
+      field.value = ${JSON.stringify(fixtureRepo)};
+      field.dispatchEvent(new Event('input', {bubbles:true}));
+      let inspections = 0, submits = 0;
+      window.fetch = (url, init) => {
+        if (String(url).endsWith('/projects/inspect')) inspections++;
+        if (String(url).endsWith('/tasks/intake')) {
+          submits++;
+          return Promise.resolve(new Response('{}', {status:400}));
+        }
+        return original(url,init);
+      };
+      try {
+        const pending = postIntake(form, intakeDraft(form));
+        field.value = ${JSON.stringify(browseRepo)};
+        field.dispatchEvent(new Event('input',{bubbles:true}));
+        await pending;
+        return [inspections, submits, field.value, $('message').textContent.includes('draft changed')];
+      } finally { window.fetch = original; }
+    })()`);
+    assert.deepEqual(redirected, [1,0,browseRepo,true], 'editing a path mid-check cancels the old submission');
+    assert.deepEqual(await cdp.evaluate(`(async () => {
+      const form = $('intakeForm'), {repo,clone_url,placement} = form.elements;
+      const input = (field, text) => { field.value = text; field.dispatchEvent(new Event('input',{bubbles:true})); };
+      input(repo,'');
+      const cleared = !repo.hasAttribute('aria-invalid') && !form.querySelector('.field-error-note');
+      input(clone_url,'git@example.org:team/demo.git');
+      form.requestSubmit();
+      const checkedURL = clone_url.value;
+      form.requestSubmit();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      const targeted = document.activeElement === placement && form.querySelector('.advanced-options').open;
+      input(placement,'test-worker');
+      form.querySelector('.advanced-options').open = false;
+      const summary = $('advancedWorkerSelection').innerText;
+      clearIntakeDrafts();
+      setMessage('');
+      return [cleared, checkedURL, targeted, summary.includes('test-worker') && summary.includes('demo.git'), state.tasks.length];
+    })()`), [true, 'ssh://git@example.org/team/demo.git', true, true, 0],
+      'the expanded address and worker are visible before committing advanced changes');
     await cdp.evaluate(`setView('workers')`);
     await runAccessibilityScan(cdp, 'workers operations view');
     await cdp.evaluate(`setView('remote')`);
@@ -2961,12 +3025,15 @@ async function main() {
     const duplicateSubmitGuard = await cdp.evaluate(`(async () => {
       const form = document.querySelector('#quickIntakeForm');
       const originalFetch = window.fetch;
-      let intakeCalls = 0;
-      let release;
+      let intakeCalls = 0, checks = 0;
+      let release, record, timer;
+      const started = new Promise(resolve => { record = resolve; });
       const blockedResponse = new Promise((resolve) => { release = resolve; });
       window.fetch = (input, init) => {
+        if (String(input).endsWith('/projects/inspect')) checks++;
         if (String(input).includes('/coder/v1/tasks/intake')) {
           intakeCalls++;
+          record(JSON.parse(init.body).base_commit);
           return blockedResponse;
         }
         return originalFetch(input, init);
@@ -2979,14 +3046,23 @@ async function main() {
         const enabledBefore = !document.querySelector('#quickSubmit').disabled;
         form.requestSubmit();
         form.requestSubmit();
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        return { intakeCalls, enabledBefore, submitting: form.dataset.intakeSubmitting === 'true', disabled: document.querySelector('#quickSubmit').disabled };
+        // The direct field assignment emulates an old draft with no
+        // reviewed HEAD. Keep the intake mock installed through inspection.
+        const submitting = form.dataset.intakeSubmitting === 'true';
+        const disabled = document.querySelector('#quickSubmit').disabled;
+        const commit = await Promise.race([started, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('missing intake after project inspection')), 10000);
+        })]);
+        return { checks, intakeCalls, enabledBefore, submitting, disabled, commit };
       } finally {
+        clearTimeout(timer);
         window.fetch = originalFetch;
         release(new Response('{"error":"fixture rejected before submission"}', { status: 400, headers: { 'Content-Type': 'application/json' } }));
       }
     })()`);
-    assert.deepEqual(duplicateSubmitGuard, { intakeCalls: 1, enabledBefore: true, submitting: true, disabled: true }, 'repeated Enter/requestSubmit must not create duplicate intake requests');
+    assert.deepEqual(duplicateSubmitGuard, { checks: 1, intakeCalls: 1, enabledBefore: true, submitting: true,
+      disabled: true, commit: run('git', ['-C',fixtureRepo,'rev-parse','HEAD']) },
+      'repeated Enter checks a restored folder once and submits only the checked revision');
     await cdp.evaluate(`(() => {
       document.querySelector('#quickIntakeForm').reset();
     })()`);

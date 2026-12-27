@@ -1097,9 +1097,28 @@ td button { margin: 0 3px 3px 0; }
 #projectFields.quick-short .project-caption { padding-block: 0; }
 #projectFields :is(.project-result,.project-action):hover, #folderList button:hover { background: var(--bg-soft); color: var(--accent); }
 #projectFields button:focus-visible, #folderList button:focus-visible { outline-offset: -2px; }
-.advanced-project label { margin-bottom: 6px; }
+.advanced-project label { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin-bottom: 6px; }
 .advanced-project .row { flex-wrap: nowrap; }
-.advanced-project .row input { min-width: 0; }
+.advanced-project .row input { min-width: 0; min-height: 38px; }
+#advancedBrowse:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: auto;
+  height: 38px;
+  padding: 0 12px;
+  color: var(--accent);
+  border: 1px solid var(--border);
+}
+#advancedBrowse svg { width: 16px; height: 16px; }
+#advancedWorkerSelection:not(:empty) { color: var(--accent); margin-inline-start: 12px; }
+#advancedWorkerSelection, #advancedRevision { overflow-wrap: anywhere; }
+.advanced-grid label[hidden] { display: none; }
+@media (max-width: 520px) {
+  #advancedBrowse:not([hidden]) { width: 40px; padding: 0; }
+  #advancedBrowse span { display: none; }
+}
 .browse-folders { padding: 0; width: 40px; height: 40px; flex: none; display: grid; place-items: center; }
 #folderDialog[open] {
   display: grid;

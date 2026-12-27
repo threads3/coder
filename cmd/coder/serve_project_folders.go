@@ -95,8 +95,13 @@ func listProjectFolders(home, state string, parts []string) (projectFolderPage, 
 	defer dir.Close()
 	page.Path = filepath.Join(home, filepath.Join(parts...))
 	page.Folders = []string{}
-	if meta, err := root.Lstat(".git"); err == nil {
-		page.Git = meta.IsDir() || meta.Mode().IsRegular()
+	// Home is the starting location, not a selection. It can itself have
+	// Git metadata (for dotfiles, for example). Opening the browser must
+	// never inspect it or offer the whole home as the default project.
+	if len(parts) > 0 {
+		if meta, err := root.Lstat(".git"); err == nil {
+			page.Git = meta.IsDir() || meta.Mode().IsRegular()
+		}
 	}
 	// Bound both reads (including non-directory entries) and response size.
 	// Manual entry stays available for larger or out-of-tree repositories.

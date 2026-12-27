@@ -30,6 +30,12 @@ function validProjectHead(head) {
     (head.branch == null || typeof head.branch === 'string');
 }
 
+async function inspectLocalProject(repo, signal) {
+  const head = await api('/coder/v1/projects/inspect', {method:'POST',body:{repo},signal});
+  if (!validProjectHead(head)) throw new Error(t('Check the project folder.'));
+  return head;
+}
+
 function recentProjects(tasks, host, query) {
   // Task IDs are random. Match before limiting so search also finds
   // older projects. Keep the latest record per folder, including when
@@ -103,13 +109,13 @@ function createFolderBrowser() {
       page = {...data, parts};
       filter.disabled = false;
       trail.title = page.path;
-      if (page.git && !page.folders.length) {
+      if (parts.length && page.git && !page.folders.length) {
         dialog.classList.add('folder-leaf');
         filter.hidden = list.hidden = true;
       }
       render();
-      if (parts.length && !filter.hidden && !matchMedia('(pointer: coarse)').matches) filter.focus({preventScroll:true});
-      if (!page.git) {
+      if (!filter.hidden && !matchMedia('(pointer: coarse)').matches) filter.focus({preventScroll:true});
+      if (!parts.length || !page.git) {
         status.textContent = page.truncated ? t('Some folders are hidden. You can paste a full path instead.')
           : t('Open a folder containing a Git project.');
         return;
@@ -117,11 +123,10 @@ function createFolderBrowser() {
       status.textContent = t('Checking project…');
       // A .git entry alone does not guarantee a readable commit. Show the
       // actual revision of the directory the operator opened, never its siblings.
-      const head = await api('/coder/v1/projects/inspect',{method:'POST',body:{repo:page.path},signal:read.signal});
+      const head = await inspectLocalProject(page.path, read.signal);
       if (read.signal.aborted) return;
-      if (!validProjectHead(head)) throw new Error(t('Check the project folder.'));
       page.head = head;
-      const name = el('strong','',parts.at(-1) || t('Home folder'));
+      const name = el('strong','',parts.at(-1));
       name.title = page.path;
       const revision = el('div');
       revision.append(workIcon('branch'), el('span','',head.branch || 'HEAD'), el('code','',head.commit.slice(0,8)));
@@ -298,9 +303,8 @@ function createProjectPicker() {
     panel.setAttribute('aria-busy','true');
     use.textContent = t('Checking…');
     try {
-      const result = await api('/coder/v1/projects/inspect',{method:'POST',body:{repo:value},signal:read.signal});
+      const result = await inspectLocalProject(value, read.signal);
       if (check !== read || !visible()) return;
-      if (!validProjectHead(result)) throw new Error(t('Check the project folder.'));
       const prior = revision();
       if (prior?.path === value && (compare || prior.commit !== result.commit)) {
         // Show the exact replacement before changing the draft. A version
@@ -321,8 +325,7 @@ function createProjectPicker() {
     } catch (err) {
       if (check !== read || !visible()) return;
       cancelCheck();
-      warn(err.code === 'project_unavailable' || err.code === 'repo_not_absolute'
-        ? t('Cannot open this Git project. Check the folder and make sure it has a commit.') : err.message);
+      warn(intakeFieldErrorCopy(err.code) || err.message);
     }
   }
 
@@ -469,7 +472,7 @@ function createProjectPicker() {
     };
     for (const [id,input] of [['gitBrowse',$('gitPath')],['advancedBrowse',$('advancedPath')]]) {
       const b = $(id);
-      b.append(workIcon('folder'));
+      b.prepend(workIcon('folder'));
       b.hidden = !mayBrowse;
       b.onclick = () => folders.open((path, head) => {
         if (!path) return b.focus();
@@ -487,13 +490,24 @@ function createProjectPicker() {
       control.addEventListener('input', () => { rememberHead(control.form); refresh(); });
     }
     for (const form of [advanced.repo.form, fields.source.form]) {
-      form.addEventListener('reset', () => rememberHead(form));
+      form.addEventListener('reset', () => {
+        rememberHead(form);
+        if (form.id === 'intakeForm') queueMicrotask(refresh);
+      });
     }
   }
 
   function refresh() {
     const advanced = $('intakeForm').elements;
-    $('advancedBrowse').hidden = !mayBrowse || paired() || !!(advanced.placement.value.trim() || advanced.clone_url.value.trim());
+    const placement = advanced.placement.value.trim();
+    const clone = advanced.clone_url.value.trim();
+    $('advancedBrowse').hidden = !mayBrowse || paired() || !!(placement || clone);
+    advanced.repo.placeholder = placement ? t('Full path on the worker') : paired() || forwardedConsole
+      ? t('Full path on this host') : t('Full path to the project on this computer');
+    // Collapsing advanced settings must never hide a change in execution location.
+    const target = placement ? t('Remote target · {name}', {name:placement}) : clone ? t('Choose a remote worker') : '';
+    const repository = projectURL(clone).split('/').filter(Boolean).pop();
+    $('advancedWorkerSelection').textContent = repository ? target + ' · ' + repository : target;
     $('projectWorkerLink').hidden = paired();
   }
   function fieldError(message, placement, code) {

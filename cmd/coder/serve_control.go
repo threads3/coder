@@ -1825,6 +1825,10 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 		} else {
 			taskWorkspace, err = workspace.PrepareWithID(r.Context(), repo, c.state, request.InPlace, taskID)
 		}
+		if errors.Is(err, workspace.ErrProjectSubfolder) {
+			writeServiceFieldError(w, 409, "repo", "project_subfolder", err.Error())
+			return
+		}
 		if errors.Is(err, workspace.ErrBaseChanged) {
 			writeServiceFieldError(w, 409, "repo", "base_changed", err.Error())
 			return
