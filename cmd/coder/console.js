@@ -1300,10 +1300,10 @@ function renderTasks(warnings) {
 // Never serialize attachments, provider fields or edited approval payloads.
 const draftsKey = 'coder-console-drafts-v1';
 const drafts = new Map();
-function rememberDraft(id, text, project = '', files = [], intakeKey) {
+function rememberDraft(id, text, project = '', files = [], intakeKey, placement, revision) {
   if (!state.token) return;
   drafts.delete(id);
-  if (text || project || files.length) drafts.set(id, { text, project, files, intakeKey, target: id ? undefined : agentHosts.selected() });
+  if (text || project || files.length) drafts.set(id, { text, project, files, intakeKey, placement, revision, target: id ? undefined : agentHosts.selected() });
   while (drafts.size > 20) drafts.delete(drafts.keys().next().value);
   try {
     sessionStorage.setItem(draftsKey, JSON.stringify([...drafts]));
@@ -1321,7 +1321,12 @@ function rememberQuickDraft({ intakeKey } = {}) {
   const warning = $('attachmentReminder');
   warning.classList.toggle('hidden', !missing.length);
   warning.textContent = missing.length ? t('After a refresh, attach {files} again and repeat any masking.', { files: missing.join(', ') }) : '';
-  rememberDraft('', $('quickPrompt').value, $('quickSource').value, [...missing, ...files], intakeKey);
+  const project = $('quickSource').value;
+  // Never copy pasted credentials into session storage, including edits
+  // mirrored from the advanced form.
+  const safe = !isCloneSource(project) || projectURL(project);
+  rememberDraft('', $('quickPrompt').value, safe ? project : '', [...missing, ...files], intakeKey,
+    safe && !agentHosts.selected() ? $('quickPlacement').value : '', projectPicker.revision());
 }
 
 function restoreTabDrafts() {
@@ -1336,7 +1341,9 @@ function restoreTabDrafts() {
   agentHosts.restore(home.target);
   $('quickPrompt').value = home.text;
   $('quickSource').value = home.project || '';
-  if (home.project) setProjectOpen(false);
+  $('quickPlacement').value = agentHosts.selected() ? '' : home.placement || '';
+  if (home.revision?.path === home.project) projectPicker.rememberHead($('quickIntakeForm'), home.revision);
+  updateQuickContext();
   state.missingAttachments = Array.isArray(home.files) ? home.files : [];
   rememberQuickDraft(home);
   // Apply the paired "ask" default before receipt recovery snapshots the
@@ -7936,12 +7943,14 @@ function transferIntakeDraft(from, to) {
   for (const key of ['prompt', 'placement', 'approval_mode', 'model']) to.elements[key].value = source[key] || '';
   if (home) {
     to.elements.source.value = project;
-    setProjectOpen(false);
+    projectPicker.rememberHead(to, projectPicker.revision(from));
+    closeQuickPanels();
     rememberQuickDraft();
     updateQuickSubmit();
   } else {
     to.elements.repo.value = source.repo || '';
     to.elements.clone_url.value = source.clone_url || '';
+    projectPicker.rememberHead(to, projectPicker.revision(from));
   }
   mirroredIntake = JSON.stringify(source);
   updateCreateFormPreviews();
@@ -7969,7 +7978,7 @@ function clearIntakeDrafts(submitted, sentDraft) {
     $('attachmentReminder').classList.add('hidden');
     quick.reset();
     quick.elements.model.value = '';
-    setProjectOpen(false);
+    quick.elements.source.value = quick.elements.placement.value = '';
     closeQuickPanels();
     renderAttachChips();
   }
@@ -8020,39 +8029,56 @@ function intakePayloadFromForm(data, useCombinedSource) {
   return { body };
 }
 
-function setProjectOpen(open) {
-  $('projectFields').classList.toggle('hidden', !open);
-  $('projectToggle').setAttribute('aria-expanded', String(open));
-  updateQuickContext();
-}
-
 // Keep the actual submission target visible even after its editor closes.
 function updateQuickContext() {
   const { source, placement, approval_mode: approval } = $('quickIntakeForm').elements;
   const context = $('quickContext');
   context.replaceChildren();
-  const chip = (button, text, tone = '') => {
+  const chip = (button, text, tone = '', title = text) => {
     const edit = el('button', 'ghost quick-chip ' + tone);
     edit.type = 'button';
-    edit.title = text;
+    edit.title = title;
     edit.append(button.querySelector('svg').cloneNode(true), el('span', '', text));
     edit.addEventListener('click', () => {
       button.focus();
       button.click();
     });
     context.append(edit);
+    return edit;
   };
   const project = source.value.trim();
   $('projectToggle').classList.toggle('configured', !!project);
-  if (project && $('projectFields').classList.contains('hidden')) chip($('projectToggle'), project);
   const target = placement.value.trim();
-  if (target) chip($('quickOptions'), t('Remote target · {name}', { name: target }));
+  if (project) {
+    const name = project.split(/[\\/]/).filter(Boolean).pop() || project;
+    const edit = chip($('projectToggle'), name, 'quick-project', target ? target + ' · ' + project : project);
+    if (isCloneSource(project)) edit.firstChild.replaceWith(workIcon('branch'));
+    const head = projectPicker.revision();
+    if (head) {
+      const short = head.commit.slice(0,8);
+      edit.title += ' · ' + (head.branch || 'HEAD') + ' · ' + short;
+      edit.append(workIcon('branch'), el('span', 'project-branch', head.branch || short));
+    }
+    edit.setAttribute('aria-label', t('Change project · {path}', {path:edit.title}));
+    const group = el('div', 'selected-project');
+    const remove = el('button', 'ghost quick-remove-project');
+    remove.type = 'button';
+    remove.title = t('Remove project');
+    remove.setAttribute('aria-label', remove.title);
+    remove.append(workIcon('close'));
+    remove.addEventListener('click', projectPicker.clear);
+    group.append(edit, remove);
+    context.append(group);
+  }
+
+  agentHosts.updateChoice();
+  projectPicker.refresh();
   const mode = approval.value || (agentHosts.selected() ? 'ask' : state.serviceInfo?.default_approval_mode);
   const meta = approvalModeMeta(mode);
   if (approval.value || meta.danger || meta.caution) {
     chip($('quickOptions'), meta.label, meta.danger ? 'danger' : meta.caution ? 'caution' : '');
   }
-  $('quickOptions').classList.toggle('configured', !!(target || approval.value));
+  $('quickOptions').classList.toggle('configured', !!approval.value);
 }
 
 function shortModel(spec) {
@@ -8130,17 +8156,22 @@ function positionQuickPanel(panel) {
   const y = viewport?.offsetTop || 0;
   const height = viewport?.height || window.innerHeight;
   const width = viewport?.width || window.innerWidth;
+  const x = viewport?.offsetLeft || 0;
   const model = panel.id === 'quickModelPanel';
-  const trigger = panel.id === 'agentPicker' ? $('agentChoice') : model && $('quickModel').hidden
+  const trigger = panel.id === 'projectFields' ? $('projectToggle') : panel.id === 'agentPicker' ? $('agentChoice') : model && $('quickModel').hidden
     ? $('setupNotice').querySelector('[popovertarget]') : $(model ? 'quickModel' : 'quickOptions');
   const box = trigger.getBoundingClientRect();
-  const left = width < 540 ? (width - panel.offsetWidth) / 2 : model ? box.right - panel.offsetWidth : box.left;
-  panel.style.left = Math.max(10, Math.min(width - panel.offsetWidth - 10, left)) + 'px';
+  const left = width <= 760 ? x + (width - panel.offsetWidth) / 2 : model ? box.right - panel.offsetWidth : box.left;
+  panel.style.left = Math.max(x + 10, Math.min(x + width - panel.offsetWidth - 10, left)) + 'px';
   const above = box.top - y - 8;
   const below = height + y - box.bottom - 8;
-  const compact = width < 540 || Math.max(above, below) < 300;
-  const up = above > below;
-  panel.style.maxHeight = (compact ? height - 20 : Math.max(above, below) - 10) + 'px';
+  const compact = width <= 760 || Math.max(above, below) < 300;
+  // Prefer the space below the toolbar when available. Keep the search
+  // field anchored while typing and the operator's prompt in sight.
+  const up = above > below && below < 300;
+  const available = compact ? height - 20 : (up ? above : below) - 10;
+  panel.classList.toggle('quick-short', available < 350);
+  panel.style.maxHeight = available + 'px';
   const top = compact ? y + height - panel.offsetHeight - 10
     : up ? box.top - panel.offsetHeight - 8 : box.bottom + 8;
   panel.style.top = Math.max(y + 10, Math.min(top, y + height - panel.offsetHeight - 10)) + 'px';
@@ -8155,6 +8186,7 @@ function closeQuickPanels() {
     document.querySelectorAll('.quick-panel:popover-open').forEach(panel => panel.hidePopover());
     return;
   }
+  if ($('projectFields').classList.contains('inline-open')) projectPicker.dismissed();
   document.querySelectorAll('.quick-panel.inline-open').forEach(panel => panel.classList.remove('inline-open'));
   document.querySelectorAll('[popovertarget]').forEach(button => button.setAttribute('aria-expanded', 'false'));
 }
@@ -8162,11 +8194,13 @@ function closeQuickPanels() {
 function openQuickPanel(panel) {
   if (nativeQuickPanels) return panel.showPopover();
   closeQuickPanels();
+  if (panel.id === 'projectFields') projectPicker.prepare();
   if (panel.id === 'quickModelPanel') renderQuickModels();
   if (panel.id === 'agentPicker') agentHosts.choices();
   panel.classList.add('inline-open');
   document.querySelectorAll('[popovertarget="' + panel.id + '"]').forEach(button => button.setAttribute('aria-expanded', 'true'));
   panel.scrollIntoView({ block: 'nearest' });
+  if (panel.id === 'projectFields') $('projectEntry').focus();
 }
 
 function installInlineQuickPanels() {
@@ -8195,36 +8229,12 @@ function installInlineQuickPanels() {
 
 function installQuickControls() {
   const form = $('quickIntakeForm');
-  const { source, placement, approval_mode: approval } = form.elements;
-  const project = $('projectToggle');
-  const finishProject = () => {
-    setProjectOpen(false);
-    project.focus();
-  };
-  project.addEventListener('click', () => {
-    const open = project.getAttribute('aria-expanded') !== 'true';
-    setProjectOpen(open);
-    if (open) source.focus();
-  });
-  $('quickFinishProject').addEventListener('click', finishProject);
-  $('quickClearProject').addEventListener('click', () => {
-    source.value = '';
-    source.dispatchEvent(new Event('input'));
-    finishProject();
-  });
-  for (const field of [source, placement]) {
-    field.addEventListener('input', () => {
-      field.classList.remove('field-invalid');
-      field.parentElement.querySelector('.field-error-note')?.remove();
-      updateQuickContext();
-    });
-  }
+  const approval = form.elements.approval_mode;
+  projectPicker.install();
   $('quickResetOptions').addEventListener('click', () => {
-    placement.value = '';
     approval.value = '';
-    placement.dispatchEvent(new Event('input'));
     updateCreateFormPreviews();
-    if (!agentHosts.selected()) placement.focus();
+    approval.focus();
   });
   const model = $('quickCustomModel');
   const apply = () => {
@@ -8245,17 +8255,9 @@ function installQuickControls() {
   });
   form.addEventListener('keydown', (event) => {
     if (event.isComposing || event.keyCode === 229) return;
-    if (event.key === 'Escape' && $('projectFields').contains(event.target)) {
-      event.preventDefault();
-      finishProject();
-    }
-    // Never let a text field implicitly submit a half-edited task.
-    if (event.key !== 'Enter' || ![source, placement, model].includes(event.target)) return;
+    if (event.key !== 'Enter' || event.target !== model) return;
     event.preventDefault();
-    if (event.repeat) return;
-    if (event.target === source) finishProject();
-    if (event.target === placement) approval.focus();
-    if (event.target === model) apply();
+    if (!event.repeat) apply();
   });
   if (!nativeQuickPanels) return installInlineQuickPanels();
   const reposition = () => {
@@ -8264,6 +8266,11 @@ function installQuickControls() {
   };
   for (const panel of form.querySelectorAll('.quick-panel')) {
     panel.addEventListener('beforetoggle', (event) => {
+      if (panel.id === 'projectFields') {
+        if (event.newState === 'open') projectPicker.prepare();
+        else projectPicker.dismissed();
+      }
+      if (event.newState === 'open') requestAnimationFrame(reposition);
       if (event.newState === 'open' && panel.id === 'quickModelPanel') renderQuickModels();
       if (event.newState === 'open' && panel.id === 'agentPicker') agentHosts.choices();
     });
@@ -8274,10 +8281,12 @@ function installQuickControls() {
         document.addEventListener('scroll', reposition, true);
         window.addEventListener('resize', reposition);
         window.visualViewport?.addEventListener('resize', reposition);
+        window.visualViewport?.addEventListener('scroll', reposition);
       } else if (!form.querySelector('.quick-panel:popover-open')) {
         document.removeEventListener('scroll', reposition, true);
         window.removeEventListener('resize', reposition);
         window.visualViewport?.removeEventListener('resize', reposition);
+        window.visualViewport?.removeEventListener('scroll', reposition);
       }
     });
     new ResizeObserver(reposition).observe(panel);
@@ -8288,21 +8297,25 @@ function intakeSubmitting() {
   return $('quickIntakeForm').dataset.intakeSubmitting === 'true' || $('intakeForm').dataset.intakeSubmitting === 'true';
 }
 
-function updateQuickSubmit(event) {
+function updateQuickStart() {
   const form = $('quickIntakeForm');
-  const prompt = $('quickPrompt');
   const submit = $('quickSubmit');
-  if (!form || !prompt || !submit) return;
-  const sending = form.dataset.intakeSubmitting === 'true';
-  const reading = !!state.readingAttachments;
-  const busy = intakeSubmitting();
   const host = agentHosts.current();
   const unavailable = agentHosts.selected() && (!host?.online || !host.info?.has_workers || host.info.paired_intake_paused ||
     (host.info.model_setup_required && !form.elements.model.value.trim()));
-  const held = openingReceipt.active();
-  const disabled = !!unavailable || busy || held || reading || !prompt.value.trim();
+  const disabled = !!unavailable || intakeSubmitting() || openingReceipt.active() || !!state.readingAttachments ||
+    !form.elements.prompt.value.trim() || projectPicker.editing();
   if (submit.disabled !== disabled) submit.disabled = disabled;
-  if (event?.target === prompt) return;
+}
+
+function updateQuickSubmit(event) {
+  updateQuickStart();
+  const form = $('quickIntakeForm');
+  if (event?.target === form.elements.prompt) return;
+  const sending = form.dataset.intakeSubmitting === 'true';
+  const reading = !!state.readingAttachments;
+  const busy = intakeSubmitting();
+  const held = openingReceipt.active();
   $('intakeForm').querySelector('button[type="submit"]').disabled = busy || held;
   form.setAttribute('aria-busy', String(sending || reading));
   $('quickFeedback').textContent = busy ? t('Starting task…') : reading ? t('Reading attachments…') : '';
@@ -8350,7 +8363,10 @@ function showIntakeFieldError(form, err) {
   let input = form.querySelector('[name="' + err.field + '"]');
   if (!input && (err.field === 'repo' || err.field === 'clone_url')) input = form.querySelector('[name="source"]');
   if (!input) return false;
-  if (input.id === 'quickSource') setProjectOpen(true);
+  if (input.id === 'quickSource' || input.id === 'quickPlacement') {
+    projectPicker.fieldError(copy, input.id === 'quickPlacement', err.code);
+    return true;
+  }
   if (form.id === 'quickIntakeForm') {
     if (input.name === 'model') input = $('quickCustomModel');
     const panel = input.closest('.quick-panel');
@@ -8382,6 +8398,7 @@ async function postIntake(form, body, result) {
   const connection = state.connection;
   const files = form.id === 'quickIntakeForm' ? quickAttachments().map(file => ({...file})) : [];
   const sentDraft = JSON.stringify(intakeDraft(form));
+  let rejection;
   const unchanged = openingReceipt.snapshot(form);
   form.dataset.intakeSubmitting = 'true';
   // Lock both editors before the asynchronous confirmation and upload steps.
@@ -8390,6 +8407,8 @@ async function postIntake(form, body, result) {
   try {
     form.querySelectorAll('.field-error-note').forEach((note) => note.remove());
     form.querySelectorAll('.field-invalid').forEach((node) => node.classList.remove('field-invalid'));
+    const head = projectPicker.revision(form);
+    if (head && body.repo === head.path && !target && !body.placement) body.base_commit = head.commit;
     if (target && !await reviewAgentInput(agentHosts.current(), body, files)) return;
     if (connection !== state.connection || target !== agentHosts.selected()) return;
     const receipts = !body.placement && (target || state.serviceInfo?.intake_receipts !== false);
@@ -8438,12 +8457,15 @@ async function postIntake(form, body, result) {
     if (body.request_id) openingReceipt.clear(target);
     if (err.code === 'intake_conflict') {
       setMessage(t('This receipt belongs to different input. Your draft is unchanged. Check the session list.'));
-    } else if (!showIntakeFieldError(form, err)) {
-      setMessage(t('Could not start the task: {error}', { error: err.message }));
-    }
+    } else rejection = err;
   } finally {
     delete form.dataset.intakeSubmitting;
     updateQuickSubmit();
+  }
+  // A fast rejection can arrive before the browser blurs a disabled
+  // button. Unlock the form before opening or focusing its correction UI.
+  if (rejection && !showIntakeFieldError(form, rejection)) {
+    setMessage(t('Could not start the task: {error}', { error: rejection.message }));
   }
 }
 
@@ -8580,24 +8602,17 @@ async function stageQuickAttachments(files, target, verify, connection) {
 async function submitQuickIntake(event) {
   event.preventDefault();
   const form = event.currentTarget;
-  if (intakeSubmitting() || state.readingAttachments) return;
+  if (intakeSubmitting() || state.readingAttachments || projectPicker.editing()) return;
   const parsed = intakePayloadFromForm(new FormData(form), true);
   if (parsed.error) {
-    setMessage(parsed.error);
-    if (!String(new FormData(form).get('prompt') || '').trim()) $('quickPrompt').focus();
-    else if (!agentHosts.selected() && !form.elements.placement.value.trim()) {
-      openQuickPanel($('quickOptionsPanel'));
-      form.elements.placement.focus();
-    } else {
-      setProjectOpen(true);
-      $('quickSource').focus();
-    }
+    if (!form.elements.prompt.value.trim()) {
+      setMessage(parsed.error);
+      $('quickPrompt').focus();
+    } else projectPicker.fieldError(parsed.error, !form.elements.placement.value.trim());
     return;
   }
   if (parsed.body.placement && quickAttachments().length) {
-    setMessage(t('Attachments need a local task. Clear the placement in Options or remove the files.'));
-    openQuickPanel($('quickOptionsPanel'));
-    form.elements.placement.focus();
+    projectPicker.fieldError(t('Remove attached files before using a remote worker.'));
     return;
   }
   if (!agentHosts.selected() && state.serviceInfo?.model_setup_required && !parsed.body.placement && !parsed.body.model) {
@@ -8945,6 +8960,7 @@ function resetOperationalReadModels() {
   messageReader.close();
   attachmentReview.close();
   revisionReceipts.clear();
+  projectPicker.reset();
   fileHandoff.reset();
   gitProject.switchTask();
   agentHosts.reset();
@@ -10286,7 +10302,6 @@ function install() {
   $('quickIntakeForm').addEventListener('reset', () => window.setTimeout(updateQuickSubmit, 0));
   $('quickPrompt').addEventListener('input', updateQuickSubmit);
   $('quickPrompt').addEventListener('input', rememberQuickDraft);
-  $('quickSource').addEventListener('input', rememberQuickDraft);
   restoreTabDrafts();
   revisionReceipts.restore();
   openingReceipt.restore();
@@ -10482,6 +10497,7 @@ function install() {
   }, 3000);
 }
 
+const projectPicker = createProjectPicker();
 const fileHandoff = createFileHandoff();
 const gitProject = createGitProject();
 const studio = createStudio();

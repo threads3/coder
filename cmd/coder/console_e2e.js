@@ -647,7 +647,7 @@ async function checkDialogSelect(cdp) {
   }
 }
 
-async function checkComposerControls(cdp) {
+async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
   const click = (id) => cdp.evaluate(`(() => {
     const button = $('${id}');
     if (!button.getClientRects().length || button.disabled) throw new Error('Unavailable: ' + button.id);
@@ -683,20 +683,89 @@ async function checkComposerControls(cdp) {
     $('quickIntakeForm').addEventListener('submit', window.__guardComposer, true);
   })()`);
   try {
+    const positions = () => cdp.evaluate(`['quickPrompt','projectToggle','quickSubmit','browseTemplates'].map(id =>
+      Math.round($(id).getBoundingClientRect().top))`);
+    const before = await positions();
     await click('projectToggle');
-    await edit('#quickSource', '/workspace/ui-e2e');
-    await composerKey(cdp, 'Enter');
-    assert.equal(await cdp.evaluate(`$('projectToggle').getAttribute('aria-expanded') === 'false' &&
-      $('quickContext').getClientRects().length && $('quickContext').innerText.includes('ui-e2e')`),
-      true, 'Enter collapses a project into a visible summary');
+    await runAccessibilityScan(cdp, 'home project picker');
+    assert.deepEqual(await positions(), before, 'opening project picker must not move the prompt, controls or templates');
+    await click('projectBrowse');
+    await waitFor(() => cdp.evaluate(`$('folderDialog').open && !!$('folderList').querySelector('[title=Projects]')`),'local folders');
+    await runAccessibilityScan(cdp, 'project folder browser');
+    await clickControl(cdp, '#folderList [title=Projects]');
+    await waitFor(() => cdp.evaluate(`!!$('folderList').querySelector('[title=ui-e2e]')`),'nested folder');
+    await clickControl(cdp, '#folderList [title=ui-e2e]');
+    await waitFor(() => cdp.evaluate(`!$('folderUse').disabled`), 'recognize Git project');
+    await click('folderUse');
+    await waitFor(() => cdp.evaluate(`$('projectToggle').getAttribute('aria-expanded') === 'false' &&
+      $('quickContext').innerText.includes('ui-e2e')`), 'selected project summary');
+    assert.deepEqual(await draft(), [initial[0], browseRepo, '', '', '']);
+    const originalCommit = run('git', ['-C', browseRepo, 'rev-parse', 'HEAD']);
+    assert.equal(await cdp.evaluate(`projectPicker.revision()?.commit`), originalCommit);
+    assert.ok(await cdp.evaluate(`document.querySelector('.project-branch')?.innerText`));
+    // Resolve before the first paint. The old sequence attempted to
+    // focus a still-disabled input and left Enter on the previous control.
+    assert.equal(await cdp.evaluate(`(async () => {
+      const original = window.fetch;
+      const form = $('quickIntakeForm');
+      try {
+        window.fetch = (url, options) => String(url).endsWith('/tasks/intake')
+          ? Promise.resolve(new Response(JSON.stringify({field:'repo', code:'repo_not_found', error:'folder not found'}), {status:400}))
+          : original(url, options);
+        $('quickPrompt').focus();
+        await postIntake(form, intakeDraft(form));
+        return document.activeElement === $('projectEntry') && $('projectEntry').getAttribute('aria-invalid') === 'true';
+      } finally {
+        window.fetch = original;
+        closeQuickPanels();
+      }
+    })()`), true, 'even an immediate rejection focuses the field after unlocking');
+    run('git', ['-C', browseRepo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+      'commit', '--allow-empty', '-qm', 'New checkout revision']);
+    const nextCommit = run('git', ['-C', browseRepo, 'rev-parse', 'HEAD']);
+    await cdp.evaluate(`postIntake($('quickIntakeForm'), intakeDraft($('quickIntakeForm')))`);
+    await waitFor(() => cdp.evaluate(`document.activeElement === $('quickFinishProject') &&
+      $('quickSubmit').disabled && !!document.querySelector('.project-versions')`), 'review a changed checkout');
+    assert.deepEqual(await cdp.evaluate(`Array.from(document.querySelectorAll('.project-versions code'), n => n.textContent)`),
+      [originalCommit.slice(0,8), nextCommit.slice(0,8)], 'compare the specific old and new commits');
+    await click('quickFinishProject');
+    assert.equal(await cdp.evaluate(`projectPicker.revision()?.commit`), nextCommit);
+    assert.equal(await cdp.evaluate(`state.tasks.length`), 0, 'a stale project never starts or resubmits a task');
     await click('projectToggle');
-    assert.equal(await cdp.evaluate(`document.activeElement === $('quickSource') && $('quickSource').value`),
-      '/workspace/ui-e2e', 'a selected project remains editable');
+    assert.equal(await cdp.evaluate(`document.activeElement === $('projectEntry') && $('projectEntry').value`),
+      browseRepo, 'a selected project remains editable');
+    await edit('#projectEntry', fixtureRepo + '-missing');
     await composerKey(cdp, 'Enter');
-
+    await waitFor(() => cdp.evaluate(`$('projectEntry').getAttribute('aria-invalid') === 'true'`),'inline invalid project');
+    await composerKey(cdp, 'Escape');
+    assert.deepEqual(await draft(), [initial[0], browseRepo, '', '', ''], 'invalid input and Escape preserve the applied project');
+    await click('projectToggle');
+    await edit('#projectEntry', fixtureRepo);
+    await composerKey(cdp, 'Enter');
+    await waitFor(() => cdp.evaluate(`$('quickSource').value === ${JSON.stringify(fixtureRepo)}`), 'Enter applies an inspected local project');
+    await click('projectToggle');
+    await edit('#projectEntry', 'https://example.org/unconfirmed.git');
+    assert.equal(await cdp.evaluate(`$('quickSubmit').disabled`), true, 'an unconfirmed target locks Start');
+    await clickControl(cdp, '#quickSubmit');
+    await waitFor(() => cdp.evaluate(`!$('projectFields').matches(':popover-open') && !$('quickSubmit').disabled`),
+      'outside click discards the temporary target');
+    assert.equal(await cdp.evaluate(`window.__composerSubmits`), 0, 'outside click cannot submit to the previous target');
+    await click('projectToggle');
+    await edit('#projectEntry', 'https://example.org/repo.git');
+    await composerKey(cdp, 'Enter');
+    assert.equal(await cdp.evaluate(`document.activeElement.id`), 'projectWorker', 'paste reveals the required placement in the same panel');
+    assert.deepEqual(await draft(), [initial[0], fixtureRepo, '', '', ''], 'URL does not retarget the live draft');
     await click('quickOptions');
-    await edit('#quickOptionsPanel [name=placement]', 'e2e-cloud');
-    await composerKey(cdp, 'Enter');
+    await click('projectWorkerLink');
+    await edit('#projectEntry', '/workspace/ui-e2e');
+    await edit('#projectWorker', 'e2e-cloud');
+    await click('projectWorkerApply');
+    assert.equal(await cdp.evaluate(`!!projectPicker.revision()`), false, 'worker paths never reuse a local commit');
+    await click('agentChoice');
+    await clickControl(cdp, '#agentChoices [aria-pressed=true]');
+    assert.equal(await cdp.evaluate(`$('projectFields').matches(':popover-open') && $('projectWorker').value`), 'e2e-cloud');
+    await composerKey(cdp, 'Escape');
+    await click('quickOptions');
     await clickControl(cdp, '#quickOptionsPanel [name=approval_mode]');
     await clickControl(cdp, '#consoleSelectList [data-value=ask]');
     assert.ok(await cdp.evaluate(`$('quickOptionsPanel').matches(':popover-open') &&
@@ -738,7 +807,7 @@ async function checkComposerControls(cdp) {
       fields.model.value = 'openai:draft';
       home();
       const clone = intakePayloadFromForm(new FormData(quick), true).body;
-      const visible = $('quickContext').innerText.includes('cloud-two') && $('quickModelLabel').textContent === 'draft';
+      const visible = $('agentChoice').innerText.includes('cloud-two') && $('quickModelLabel').textContent === 'draft';
       quick.elements.prompt.value = '';
       enter();
       const settingsOnly = [fields.prompt.value, fields.clone_url.value, fields.repo.value, fields.approval_mode.value];
@@ -772,7 +841,7 @@ async function checkComposerControls(cdp) {
     await escape('quickOptions');
     await click('quickOptions');
     await click('quickResetOptions');
-    assert.deepEqual(await draft(), [chosen[0], chosen[1], '', '', chosen[4]], 'resetting options leaves model and project intact');
+    assert.deepEqual(await draft(), [chosen[0], chosen[1], chosen[2], '', chosen[4]], 'resetting approval does not reinterpret a worker path as local');
     await click('quickModel');
     await click('quickDefaultModel');
     await click('projectToggle');
@@ -1856,7 +1925,7 @@ async function testGitHandoff(cdp, tmp) {
     $('agentChoices').querySelector('[data-agent=""]').click();
     $('quickPrompt').value = 'PROJECT_ROUND_TRIP';
     $('projectToggle').click();
-    $('quickSource').value = ${JSON.stringify(repo)};
+    $('projectEntry').value = ${JSON.stringify(repo)};
     $('gitStart').click();
   })()`);
   await waitFor(() => cdp.evaluate(`$('gitDialog').open && !$('gitAction').disabled && !!$('gitExtras').querySelector('input')`),'Git project manifest',25000);
@@ -2327,6 +2396,9 @@ async function main() {
     const baseURL = 'http://127.0.0.1:' + port;
     const home = path.join(tmp, 'home');
     fs.mkdirSync(home, { recursive: true });
+    const browseRepo = path.join(home, 'Projects', 'ui-e2e');
+    fs.mkdirSync(path.dirname(browseRepo));
+    run('git', ['clone','-q','--local',fixtureRepo,browseRepo]);
     modelFixture = await startModelFixture();
     const serviceOut = fs.openSync(serviceLog, 'w');
     service = spawn(path.join(tmp, 'coder'), [
@@ -2334,6 +2406,7 @@ async function main() {
     ], {
       env: {
         ...process.env,
+        HOME: home,
         THREADS3_CONFIG_DIR: path.join(home, 'config'),
         CODER_HOME: path.join(home, 'coder'),
         // Exercise a genuinely unconfigured first start, regardless of the
@@ -2475,13 +2548,13 @@ async function main() {
       document.activeElement === document.querySelector('.model-card button')`), true, 'Escape clears the pending key and returns to its provider');
     await cdp.evaluate(`document.querySelector('#returnToTask').click()`);
     assert.equal(await cdp.evaluate(`document.querySelector('#quickPrompt').value`), 'Keep this draft');
-    await checkComposerControls(cdp);
+    await checkComposerControls(cdp, fixtureRepo, browseRepo);
     await cdp.evaluate(`document.querySelector('#quickPrompt').value = ''; updateQuickSubmit()`);
     log('model setup retained the draft and took effect without restarting');
     const homeContracts = await cdp.evaluate(`(() => ({
       quickForm: !!document.querySelector('#quickIntakeForm'),
       promptLabel: !!document.querySelector('label[for="quickPrompt"]'),
-      sourceLabel: !!document.querySelector('label[for="quickSource"]'),
+      sourceLabel: !!document.querySelector('label[for="projectEntry"]'),
       detailHeaderDisplay: getComputedStyle(document.querySelector('.detail-header')).display,
       suggestions: document.querySelectorAll('[data-suggested-prompt]').length,
       quickSubmitDisabled: document.querySelector('#quickSubmit').disabled,
@@ -2503,7 +2576,7 @@ async function main() {
       document.querySelector('[data-suggested-prompt]').click();
       const example = prompt.value.includes('weekly.csv') && !q('quickSubmit').disabled;
       q('projectToggle').click();
-      const focused = document.activeElement === q('quickSource');
+      const focused = document.activeElement === q('projectEntry');
       q('projectToggle').click();
       const dataTransfer = new DataTransfer();
       dataTransfer.items.add(new File(['x'.repeat(1024)], 'sample.txt', {type: 'text/plain'}));
@@ -2582,7 +2655,7 @@ async function main() {
         heading: document.querySelector('.home-hero h2')?.textContent || '',
         copy: document.querySelector('.home-hero p')?.textContent || '',
         placeholder: document.querySelector('#quickPrompt')?.getAttribute('placeholder') || '',
-        sourcePlaceholder: document.querySelector('#quickSource')?.getAttribute('placeholder') || '',
+        projectTitle: $('projectTitle').textContent,
         firstSuggestionPrompt: document.querySelector('[data-suggested-prompt]')?.getAttribute('data-suggested-prompt') || '',
         newButton: document.querySelector('#newConversationButton')?.textContent || '',
         permissionOption: document.querySelector('#approvalModeSelect option[value="ask"]')?.textContent || '',
@@ -2601,7 +2674,7 @@ async function main() {
     assert.equal(chineseHome.heading, '你想让 coder 做什么？');
     assert.ok(chineseHome.copy.includes('直接说说你想完成的事'), 'Chinese home copy explains the general-agent task input');
     assert.equal(chineseHome.placeholder, '例如，帮我分析这份表格，找出变化最大的三项');
-    assert.equal(chineseHome.sourcePlaceholder, '项目文件夹（可选）— 留空则新建工作区');
+    assert.equal(chineseHome.projectTitle, '选择项目');
     assert.equal(chineseHome.firstSuggestionPrompt, '把这份示例数据整理成周报：周一收到100单、解决80单；周二收到50单、解决30单；周三收到120单、解决110单。在工作区创建 weekly.csv，列出每天和合计的解决率（保留一位小数），回读文件验证，然后用一句话总结趋势。');
     assert.equal(chineseHome.newButton, '新建');
     assert.equal(chineseHome.permissionOption, '每次询问');
@@ -2832,7 +2905,7 @@ async function main() {
     await checkDialogSelect(cdp);
     for (const [width, height, trigger, fields] of [
       [390, 844, 'quickModel', ['#quickCustomModel', '#quickApplyModel']],
-      [768, 900, 'quickOptions', ['[name=placement]', '[name=approval_mode]']],
+      [768, 900, 'quickOptions', ['#projectWorkerLink', '[name=approval_mode]']],
     ]) {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 500 });
       await cdp.evaluate(`$('${trigger}').scrollIntoView({ block: 'center', behavior: 'instant' })`);

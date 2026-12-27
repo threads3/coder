@@ -336,6 +336,7 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	c.installTargets(mux, token)
 	c.installConsole(mux, token)
 	mux.Handle("POST /coder/v1/projects/inspect", operatorAuth(token, http.HandlerFunc(c.inspectProject)))
+	mux.Handle("POST /coder/v1/projects/folders", operatorAuth(token, http.HandlerFunc(c.projectFolders)))
 	mux.Handle("POST /coder/v1/tasks/intake/receipt", operatorAuth(token, http.HandlerFunc(c.intakeReceipt)))
 	mux.Handle("POST /coder/v1/uploads", operatorAuth(token, http.HandlerFunc(c.uploadIntakeFile)))
 	mux.Handle("GET /coder/v1/service", operatorAuth(token, http.HandlerFunc(c.serviceInfo)))

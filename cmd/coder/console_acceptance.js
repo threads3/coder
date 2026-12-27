@@ -4,6 +4,10 @@
 // feed user strings to path data, markup, ids or selectors.
 function workIcon(name) {
   const paths = {
+    folder: 'M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18',
+    search: 'M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0Zm-2 5 5 5',
+    laptop: 'M4 5h16v12H4zM2 20h20',
+    server: 'M3 4h18v6H3zM3 14h18v6H3zM7 7h1M7 17h1',
     cloudBack: 'M6 17a5 5 0 0 1-.7-9.9 7 7 0 0 1 13.4 1A4.6 4.6 0 0 1 18 17M12 11v10m-4-4 4 4 4-4',
     cloudSend: 'M6 18a5 5 0 0 1-.7-9.9 7 7 0 0 1 13.4 1A4.6 4.6 0 0 1 18 18M12 21V11m-4 4 4-4 4 4',
     gitMerge: 'M6 8v8M18 8v2c0 5-12 1-12 6M9 5.5a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM21 5.5a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM9 18.5a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',

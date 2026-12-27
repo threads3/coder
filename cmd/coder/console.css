@@ -873,19 +873,6 @@ td button { margin: 0 3px 3px 0; }
 #quickContext .quick-chip.danger { color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); }
 #quickContext .quick-chip:hover { border-color: currentColor; }
 #quickContext svg, .quick-panel-heading svg, .home-composer .attach-chip svg { height: 16px; width: 16px; }
-#projectFields {
-  display: grid;
-  gap: 6px;
-  padding: 8px 12px 12px;
-  margin: 0 3px 6px;
-  border-radius: 14px;
-  background: var(--bg-soft);
-  font-size: 12px;
-  line-height: 1.5;
-}
-.home-source { display: grid; min-width: 0; }
-.home-source:has(.field-error-note) + #projectHint { display: none; }
-#quickSource { height: 38px; font-size: 14px; background: var(--panel-strong); }
 .quick-panel {
   position: fixed;
   inset: auto;
@@ -914,9 +901,8 @@ td button { margin: 0 3px 3px 0; }
 .quick-panel-heading strong { font-size: 15px; color: var(--text-strong); }
 .quick-panel-heading > :first-child { margin-right: auto; }
 .quick-panel-heading button.ghost { color: var(--accent); padding: 0 6px; gap: 4px; height: 32px; font-size: 12px; }
-#quickClearProject, .quick-panel-heading button.quick-panel-close { color: var(--muted); }
-.quick-panel-heading button.quick-panel-close { width: 32px; flex-shrink: 0; }
-#projectFields label, .quick-panel label { font-size: 13px; font-weight: 550; color: var(--text-strong); }
+.quick-panel-heading button.quick-panel-close { color: var(--muted); width: 32px; flex-shrink: 0; }
+.quick-panel label { font-size: 13px; font-weight: 550; color: var(--text-strong); }
 .quick-panel label { gap: 6px; }
 .quick-panel :is(input, select, .quick-custom button, .quick-done) { height: 38px; font-weight: 460; font-size: 13px; min-width: 0; }
 .quick-panel .quick-custom button { flex: none; color: var(--accent); background: var(--accent-soft); border: none; font-weight: 600; }
@@ -960,11 +946,233 @@ td button { margin: 0 3px 3px 0; }
   .quick-panel::backdrop { background: rgb(12 16 36 / 22%); }
   .quick-panel-heading button.quick-panel-close { width: 40px; }
   #quickChoices { max-height: 216px; }
-  .quick-panel :is(input, select), #quickSource { height: 44px; font-size: 16px; }
+  .quick-panel :is(input, select) { height: 44px; font-size: 16px; }
   .quick-panel button.ghost, .quick-panel .quick-done, .quick-custom #quickApplyModel { height: 44px; }
-  #projectFields { margin-inline: 0; padding-inline: 8px; }
-  #projectFields .quick-panel-heading { flex-wrap: wrap; gap: 2px; }
-  #projectFields .quick-panel-heading button { height: 40px; }
+}
+/* Project edits live in the top layer. The composer only reflects a choice
+   after it is confirmed, and does not move while the operator browses. */
+@supports (field-sizing: content) {
+  .home-composer:has(.selected-project) textarea { min-height: 52px; }
+}
+.selected-project {
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+  border-radius: 9px;
+  background: var(--accent-soft);
+}
+#quickContext .selected-project button { color: var(--accent); background: transparent; }
+#quickContext .quick-project { min-width: 0; padding-right: 4px; }
+#quickContext .quick-project .work-icon { width: 14px; height: 14px; margin-left: 3px; }
+#quickContext .project-branch { max-width: 42%; font-weight: 450; }
+#advancedRevision:empty { display: none; }
+#quickContext .quick-remove-project { flex: none; height: 29px; width: 29px; padding: 0; }
+#quickContext .selected-project button:hover { background: var(--accent-soft); border-color: transparent; }
+#projectFields { width: min(380px, 100vw - 20px); padding: 10px; border-radius: 16px; gap: 6px; }
+#projectFields:is(:popover-open, .inline-open) { display: flex; flex-direction: column; }
+#projectFields > :not(#projectRecent) { flex: none; }
+#projectFields [hidden], #projectHint:empty, #projectError:empty, .browse-folders[hidden] { display: none; }
+#projectFields .quick-panel-heading { padding: 0 0 1px 6px; }
+#projectFields .quick-panel-heading > #projectTitle { margin-right: 0; }
+#projectFields #projectWorkerApply { background: #4c57c9; color: white; height: 38px; margin: 3px; }
+#projectFields #projectWorkerApply:hover { background: #4049ad; }
+#projectFields #projectPool label { margin-left: 3px; }
+#projectFields #projectPool input { width: 100%; }
+#projectFields:has(#projectError:not(:empty)) #projectHint { display: none; }
+#projectFields .quick-panel-heading strong { flex: none; font-size: 14px; }
+#projectBack { padding: 0; width: 28px; margin-left: -6px; margin-right: 0; }
+#projectClose { margin-left: auto; }
+#projectFields #quickClearProject { color: var(--muted); margin-left: auto; flex: none; }
+#projectFields #quickClearProject:hover { color: var(--danger); }
+#projectLocation:not([hidden]) ~ #projectClose, #quickClearProject:not([hidden]) + #projectClose { margin-left: 0; }
+#projectBack .work-icon { transform: rotate(180deg); }
+#projectLocation {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  min-width: 0;
+  margin-left: auto;
+  font-size: 12px;
+}
+#projectLocation span, .project-result :is(strong, small), #folderList button span, #folderTrail button {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#projectLocation .work-icon { width: 15px; height: 15px; }
+.project-field {
+  display: flex;
+  align-items: center;
+  margin: 0 3px 3px;
+  padding: 3px 4px 3px 10px;
+  min-height: 40px;
+  gap: 8px;
+  color: var(--muted);
+  border: 1px solid var(--border-strong);
+  border-radius: 11px;
+  background: var(--bg-soft);
+}
+.project-field:focus-within {
+  background: var(--panel-strong);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  color: var(--accent);
+}
+.project-field:has([aria-invalid=true]) { border-color: var(--danger); }
+#projectEntry {
+  height: 31px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  outline: none;
+  box-shadow: none;
+  flex: 1;
+  color: var(--text-strong);
+}
+#quickFinishProject, #folderUse {
+  background: #4c57c9;
+  border: none;
+  color: white;
+  font-weight: 600;
+  box-shadow: none;
+}
+#quickFinishProject { padding: 0 12px; height: 31px; border-radius: 8px; font-size: 12px; }
+#quickFinishProject:hover, #folderUse:not(:disabled):hover { background: #4049ad; }
+#projectHint, #projectError { padding: 0 7px 3px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+#projectError { color: var(--danger); }
+#projectError:has(.project-versions) { color: var(--text); }
+.project-versions { display: flex; align-items: center; gap: 6px; margin-top: 4px; color: var(--muted); }
+.project-versions span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.project-versions code { flex: none; font-size: 12px; }
+.project-versions code:last-child { color: var(--accent); }
+.project-versions .work-icon { width: 14px; height: 14px; }
+#projectPool { display: grid; gap: 7px; margin: 3px; }
+#projectRecent { display: flex; flex-direction: column; min-height: 69px; padding-bottom: 5px; border-bottom: 1px solid var(--border); }
+.project-caption { padding: 3px 10px; color: var(--muted); font-size: 12px; font-weight: 550; }
+#projectMatches { max-height: 132px; overflow-y: auto; scrollbar-width: thin; }
+.quick-panel button.project-action, #projectMatches .project-result, #folderList button {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 11px;
+  padding: 6px 10px;
+  width: 100%;
+  min-height: 43px;
+  height: auto;
+  font-size: 13px;
+  font-weight: 520;
+  text-align: start;
+  white-space: normal;
+  color: var(--text-strong);
+}
+#projectMatches .project-result { min-height: 37px; padding-block: 5px; }
+.project-result > span { min-width: 0; flex: 1; display: flex; align-items: baseline; gap: 12px; }
+.project-result small { min-width: 0; margin-left: auto; max-width: 54%; }
+.project-result strong { font-weight: 560; }
+.project-action small, .project-result small { color: var(--muted); font-weight: 420; font-size: 12px; }
+.project-action small { margin-inline-start: auto; }
+.project-result > .work-icon, #folderList button .work-icon { color: var(--accent); }
+#projectActions .work-icon:first-child, #projectWorkerLink .work-icon:first-child {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  padding: 5px;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+#projectActions #projectClone .work-icon:first-child { color: var(--warning); background: color-mix(in srgb, currentColor 10%, transparent); }
+#projectActions #gitStart .work-icon:first-child { color: var(--success); background: color-mix(in srgb, currentColor 10%, transparent); }
+.project-action .work-icon:last-child, #folderList button .work-icon:last-child, .project-result .work-icon:last-child {
+  margin-inline-start: auto;
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+}
+#projectClone .work-icon:last-child { margin-inline-start: 0; }
+#projectMatches [aria-current] .work-icon:last-child { color: var(--accent); }
+#projectFields.quick-short { gap: 4px; padding-block: 6px; }
+#projectFields.quick-short #projectRecent { min-height: 63px; padding-bottom: 2px; }
+#projectFields.quick-short .project-action { padding-block: 3px; min-height: 37px; }
+#projectFields.quick-short .project-caption { padding-block: 0; }
+#projectFields :is(.project-result,.project-action):hover, #folderList button:hover { background: var(--bg-soft); color: var(--accent); }
+#projectFields button:focus-visible, #folderList button:focus-visible { outline-offset: -2px; }
+.advanced-project label { margin-bottom: 6px; }
+.advanced-project .row { flex-wrap: nowrap; }
+.advanced-project .row input { min-width: 0; }
+.browse-folders { padding: 0; width: 40px; height: 40px; flex: none; display: grid; place-items: center; }
+#folderDialog[open] {
+  display: grid;
+  grid-template: auto auto auto auto minmax(0, 1fr) auto / minmax(0,1fr);
+  gap: 11px;
+  width: min(460px, 100vw - 24px);
+  height: min(500px, var(--folder-height, 100dvh) - 32px);
+  max-height: calc(var(--folder-height, 100dvh) - 24px);
+  top: var(--folder-top, 0px);
+  bottom: var(--folder-bottom, 0px);
+  padding: 16px;
+  border-radius: 18px;
+}
+#folderDialog.folder-leaf { height: fit-content; display: flex; flex-direction: column; }
+#folderDialog.folder-leaf #folderFooter { border-top: 0; padding-top: 4px; }
+#folderDialog #folderUse:disabled { opacity: 1; }
+#folderSummary:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: var(--bg-soft);
+  border-radius: 12px;
+  padding: 15px;
+}
+#folderSummary > .work-icon { width: 32px; height: 32px; color: var(--accent); }
+#folderSummary > div { min-width: 0; }
+#folderSummary strong, #folderSummary span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#folderSummary strong { display: block; color: var(--text-strong); font-size: 15px; }
+#folderSummary > div > div { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 12px; margin-top: 5px; }
+#folderSummary code { font-size: 12px; }
+#folderFilter { grid-row: 4; }
+#folderList { grid-row: 5; min-height: 70px; }
+#folderFooter { grid-row: 6; }
+#folderDialog .quick-panel-heading { padding-inline-start: 4px; }
+#folderTrail {
+  display: flex;
+  align-items: center;
+  overflow-x: auto;
+  gap: 1px;
+  scrollbar-width: thin;
+  min-height: 32px;
+}
+#folderTrail button {
+  flex: none;
+  min-height: 30px;
+  padding: 3px 6px;
+  font-size: 13px;
+  max-width: 75%;
+}
+#folderTrail button[aria-current] { color: var(--text-strong); font-weight: 600; }
+#folderTrail svg { height: 13px; width: 13px; flex: none; }
+#folderList { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+#folderList button { min-height: 40px; padding: 6px 8px; border-radius: 9px; }
+#folderFooter { display: flex; align-items: center; gap: 12px; padding: 13px 0 0; border-top: 1px solid var(--border); }
+#folderStatus, .folder-empty { color: var(--muted); font-size: 12px; line-height: 1.55; }
+.folder-empty { display: block; padding: 24px 6px; text-align: center; }
+#folderUse { margin-left: auto; flex: none; font-size: 13px; }
+#folderUse:disabled { color: var(--muted); background: var(--panel-muted); }
+#folderDialog.folder-short { gap: 5px; padding: 10px; }
+#folderDialog.folder-short #folderFooter { padding-top: 6px; }
+#folderDialog.folder-short #folderSummary { padding: 8px; }
+#folderDialog.folder-short #folderUse:disabled { display: none; }
+#folderDialog.folder-short #folderList { min-height: 44px; }
+@media(max-width: 760px) {
+  #projectFields { width: min(430px, 100vw - 20px); padding: 10px; }
+  #projectEntry { font-size: 16px; height: 36px; }
+  #quickFinishProject { height: 36px; }
+  #projectFields #projectWorkerApply { height: 44px; }
+  #projectMatches { max-height: 166px; }
+  .home-composer:has(.selected-project) textarea { min-height: 45px; }
+  #projectFields button.ghost, #folderList button, #folderTrail button { min-height: 44px; }
+  #quickContext .selected-project button { min-height: 38px; }
+  #quickContext .quick-remove-project { width: 38px; }
 }
 #quickSubmit:not(:disabled), #revisionSubmit:not(:disabled), #saveTokenButton {
   background: linear-gradient(140deg,#6374eb, #4b4ec6);
@@ -5261,10 +5469,12 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 #agentChoice .quick-chevron { width: 13px; }
 #agentName, .session-host { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #agentChoice:has(+ :popover-open), #agentManage { background: var(--accent-soft); color: var(--accent); }
-#agentPicker { padding: 12px; border-radius: 12px; }
+#agentPicker { padding: 10px; border-radius: 16px; }
 #agentPicker .quick-panel-heading { padding: 2px 8px; }
 #agentChoices { display: grid; gap: 3px; }
-#agentChoices .quick-choice { height: auto; min-height: 46px; text-align: left; justify-content: space-between; padding: 10px; white-space: normal; }
+#agentChoices .quick-choice { height: auto; min-height: 46px; text-align: left; gap: 11px; padding: 10px; white-space: normal; }
+#agentChoices .quick-choice span { flex: 1; }
+#agentChoices .quick-choice > .work-icon:first-child { width: 18px; height: 18px; }
 #agentChoices .quick-choice span, #agentChoices .quick-choice small { display: block; white-space: normal; overflow-wrap: anywhere; }
 #agentChoices small { margin-top: 3px; font-weight: 400; }
 #agentChoices .work-icon { width: 16px; height: 16px; flex: none; }
@@ -5472,13 +5682,12 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 
 /* Git project transfer. Keep review decisions in view while long file lists
    and diffs scroll inside the dialog, including at phone sizes. */
-#projectFields .git-start, #agentPicker .git-start {
+#agentPicker .git-start {
   display: inline-flex; align-items: center; justify-content: flex-start;
   gap: 7px; color: var(--accent); min-height: 36px; text-align: start; white-space: normal;
 }
-#projectFields .git-start { width: fit-content; max-width: 100%; margin-left: -6px; }
 #agentPicker .git-start { width: 100%; border-top: 1px solid var(--border); padding: 10px; margin-top: 5px; }
-#agentPicker .git-start[hidden], #projectFields .git-start[hidden], #gitDialog [hidden] { display: none !important; }
+#agentPicker .git-start[hidden], #gitDialog [hidden] { display: none !important; }
 .git-project-action, .git-start { display: inline-flex; align-items: center; gap: 6px; }
 .git-project-action .work-icon, .git-start .work-icon { width: 16px; height: 16px; flex: none; }
 #gitDialog[open] {

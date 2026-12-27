@@ -54,6 +54,10 @@ type ProjectSync struct {
 
 // Workspace identifies a task's checkout and its starting revision.
 type Workspace struct {
+	// RecordUpdatedMS is read from the existing workspace.json stat for
+	// listing recency only. It is neither persisted nor a revision check.
+	RecordUpdatedMS int64 `json:"-"`
+
 	ID           string `json:"task_id"`
 	Repository   string `json:"repository"`
 	Path         string `json:"workspace"`
