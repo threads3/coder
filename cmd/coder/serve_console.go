@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -206,7 +207,7 @@ func (c serviceControl) installConsole(mux *http.ServeMux, token string) {
 		http.Redirect(w, r, "/coder/console/", http.StatusTemporaryRedirect)
 	})
 	mux.Handle("POST /coder/console/desktop-proof", desktopProofHandler(token))
-	mux.HandleFunc("GET /coder/console/", serveConsoleAsset)
+	mux.HandleFunc("GET /coder/console/", c.serveConsoleAsset)
 	mux.Handle("GET /coder/v1/tasks", operatorAuth(token, http.HandlerFunc(c.tasks)))
 	mux.Handle("GET /coder/v1/workers", operatorAuth(token, http.HandlerFunc(c.workers)))
 	mux.Handle("GET /coder/v1/tasks/{id}", operatorAuth(token, http.HandlerFunc(c.taskDetail)))
@@ -258,7 +259,27 @@ func desktopProofHandler(token string) http.Handler {
 	})
 }
 
-func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
+// The Linux installer starts the service with its own CODER_HOME. A separate
+// SSH login shell does not inherit it. Recognize only the fixed installer
+// layout, never rendering a user path or token in the public sign-in page.
+func (c serviceControl) guidedLoginPort() int {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return 0
+	}
+	const prefix = ".coder-agent-"
+	n, err := strconv.Atoi(strings.TrimPrefix(filepath.Base(filepath.Dir(c.state)), prefix))
+	if err != nil || n < 1024 || n > 65535 {
+		return 0
+	}
+	state := filepath.Join(home, prefix+strconv.Itoa(n), "state")
+	if c.state != state || c.tokenFile != filepath.Join(state, "threads3", "sessions", "service", "operator-token") {
+		return 0
+	}
+	return n
+}
+
+func (c serviceControl) serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/coder/console/")
 	if name == "" {
 		name = "console.html"
@@ -289,6 +310,10 @@ func serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Coder-Service", "coder")
 	policy := consoleCSP
 	if name == "console.html" {
+		if port := c.guidedLoginPort(); port != 0 {
+			raw = bytes.Replace(raw, []byte(`${CODER_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/coder}`),
+				[]byte(fmt.Sprintf(`$HOME/.coder-agent-%d/state`, port)), 1)
+		}
 		// Sandboxed srcdoc frames inherit the document policy. Authorize
 		// the isolated preview's stylesheet without enabling inline style
 		// attributes or scripts on the console itself.

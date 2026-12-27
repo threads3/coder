@@ -199,7 +199,7 @@ function updateConnectServiceState() {
     if (forwardedConsole) {
       title.textContent = t('Cloud console over SSH');
       copy.textContent = t('Use the cloud service token, never your local token.') + ' ' + t('Reloading this window requires signing in again.');
-      $('connectTokenCommand').parentElement.previousElementSibling.textContent = t('Run this on the cloud host in a separate SSH session.');
+      $('connectTokenCommand').parentElement.previousElementSibling.textContent = t('Run this in a separate SSH session on the host. With a custom directory, use the token path printed during setup.');
       command.classList.add('hidden');
       return;
     }
@@ -7955,12 +7955,12 @@ function updateQuickModel() {
   name.textContent = name.hidden ? '' : base ? shortModel(base) : t('Set up a model');
   name.title = base ? t('Default model') + ' · ' + base : name.textContent;
   $('navModelTitle').textContent = base ? t('Default model') : t('Models');
-  button.hidden = !model;
+  button.hidden = !model && !(remote && hostInfo.model_setup_required);
   $('quickModelPanel').querySelector('[data-view-link="models"]').hidden = !!remote;
   $('setupNotice').classList.toggle('hidden', !!remote || !info?.model_setup_required || !!override);
   button.classList.toggle('configured', !!override);
-  $('quickModelLabel').textContent = shortModel(model);
-  button.title = (override ? t('Task model') : t('Default model')) + ' · ' + model;
+  $('quickModelLabel').textContent = model ? shortModel(model) : t('Custom model');
+  button.title = model ? (override ? t('Task model') : t('Default model')) + ' · ' + model : t('Custom model');
   button.setAttribute('aria-label', t('Choose task model') + ' · ' + button.title);
   updateQuickContext();
 }

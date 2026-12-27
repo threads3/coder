@@ -100,19 +100,30 @@ function createAgentHosts() {
     $('agentStatus').textContent = text;
     $('agentStatus').classList.toggle('error', error);
   }
+  function acceptsTasks(host) {
+    return host?.online && host.info.has_workers && !host.info.paired_intake_paused;
+  }
+  function needsModel(host) {
+    return !!acceptsTasks(host) && !!host.info.model_setup_required;
+  }
   function status(host) {
     if (!host) return t('Host removed. Pair it again to resume.');
     if (!host.online) return host.error || t('Checking host…');
     if (host.info.paired_intake_paused) return t('The host has paused new paired tasks. Existing sessions are available.');
     if (!host.info.has_workers) return t('No worker on this host');
-    if (host.info.model_setup_required) return t('Set up a model on the host');
+    if (host.info.model_setup_required) return t('Online') + ' · ' + t('Set up a model on the host');
     return t('Online') + ' · ' + host.info.default_model;
   }
   function choices() {
     const content = $('agentChoices');
     content.replaceChildren();
     function choice(id, name, note) {
-      const b = button('', () => choose(id), 'ghost quick-choice');
+      const b = button('', () => {
+        if (needsModel(list.get(id))) {
+          open();
+          $('agentLinks').querySelector('[data-host="'+id+'"] .agent-check-model')?.focus();
+        } else choose(id);
+      }, 'ghost quick-choice');
       b.dataset.agent = id;
       b.setAttribute('aria-pressed', String(id === selected));
       const title = el('span', '', name);
@@ -138,7 +149,7 @@ function createAgentHosts() {
     $('agentChoice').classList.toggle('configured', !!selected);
     $('agentHint').hidden = !selected;
     const host = current();
-    $('agentHint').textContent = selected ? (host?.online && host.info.has_workers && !host.info.paired_intake_paused && !host.info.model_setup_required
+    $('agentHint').textContent = selected ? (acceptsTasks(host) && !host.info.model_setup_required
       ? t('Runs on {host}. Review the materials before sending.', {host: name})
       : status(host)) : '';
     $('agentPlacement').hidden = $('placementHint').hidden = !!selected;
@@ -274,6 +285,7 @@ function createAgentHosts() {
       if (connection === state.connection && version === generation) {
         renderTasks(state.taskWarnings);
         refreshSessionRows().catch(() => {});
+        return true;
       }
     } catch (err) {
       if (connection === state.connection && version === generation && (list.size || dialog().open)) announce(message(err),true);
@@ -296,7 +308,14 @@ function createAgentHosts() {
       }
       box.querySelector('strong').textContent = peer.name;
       box.querySelector('small').textContent = status(peer)+' · '+time(peer);
-      box.querySelector('.agent-use').disabled = !peer.online || !peer.info?.has_workers || peer.info.paired_intake_paused;
+      const setup = needsModel(peer);
+      const use = box.querySelector('.agent-use');
+      const check = box.querySelector('.agent-check-model');
+      const moveFocus = document.activeElement === (setup ? use : check);
+      box.querySelector('.agent-model-guide').hidden = check.hidden = !setup;
+      use.hidden = setup;
+      use.disabled = !acceptsTasks(peer) || setup;
+      if (moveFocus) (setup ? check : use).focus();
       if (!peer.online && peer.error && !box.classList.contains('offline')) box.querySelector('details').open = true;
       box.classList.toggle('offline', !!peer.error);
     }
@@ -318,7 +337,33 @@ function createAgentHosts() {
     const title = el('div','agent-description');
     title.append(el('strong'), el('small'));
     const use = button(t('Use this host'),()=>choose(peer.id),'agent-use');
-    action.append(title, use);
+    const check = button(t('Check again'), async () => {
+      if (check.getAttribute('aria-busy') === 'true') return;
+      check.setAttribute('aria-busy', 'true');
+      check.textContent = t('Checking host…');
+      announce('');
+      try {
+        const updated = await refresh(true);
+        if (updated && dialog().open && list.get(peer.id)?.online) announce(t('Host status updated.'));
+      } finally {
+        check.removeAttribute('aria-busy');
+        check.textContent = t('Check again');
+      }
+    }, 'secondary agent-check-model');
+    action.append(title, check, use);
+    const guide = el('div','agent-model-guide');
+    guide.append(el('p','',t('In the host console you opened through SSH, go to Models and set a default. Enter your key only on the host. Then check again here.')),
+      button(t('Specify a model for just this task'), () => {
+        if (!needsModel(list.get(peer.id))) return;
+        choose(peer.id);
+        if (selected !== peer.id) return;
+        if (document.body.dataset.view === 'intake') {
+          const field = $('intakeForm').elements.model;
+          field.closest('details').open = true;
+          field.focus();
+        } else $('quickModel').focus();
+      }));
+
     const settings = el('details','agent-settings');
     const port = el('input');
     port.type = 'number';
@@ -339,19 +384,19 @@ function createAgentHosts() {
         announce(t('Checking host…'));
         await api('/coder/v1/targets/'+peer.id,{method:'PUT',body:{port:port.valueAsNumber}});
         port.defaultValue = port.value;
-        await refresh(true);
+        if (!await refresh(true)) return;
         const connected = list.get(peer.id);
-        if (connected?.online) {
+        if (connected?.online && connected.port === port.valueAsNumber) {
           announce(t('Connected'));
           settings.open = false;
-          use.focus();
+          (needsModel(connected) ? check : use).focus();
         } else announce(status(connected),true);
       } catch(err) { announce(message(err),true); }
       finally { remap.disabled = port.disabled = false; }
     };
     settings.append(el('summary','',t('Connection settings')), edit,
       button(t('Remove connection'),()=>remove(peer,false)));
-    box.append(action, settings);
+    box.append(action, guide, settings);
     return box;
   }
   async function remove(peer,device) {
@@ -433,9 +478,14 @@ function createAgentHosts() {
         }});
         pair.ticket.value = '';
         $('agentPairSection').open = false;
-        announce(t('Host paired. Select Use this host to switch.'));
+        announce(t('Host paired.'));
         await refresh(true);
-        if (list.get(link.id)?.error) announce(list.get(link.id).error,true);
+        const host = list.get(link.id);
+        if (host?.error) announce(host.error,true);
+        if (dialog().open && acceptsTasks(host)) {
+          const row = $('agentLinks').querySelector('[data-host="'+link.id+'"]');
+          row?.querySelector(needsModel(host) ? '.agent-check-model' : '.agent-use').focus();
+        }
       } catch(err) { announce(message(err),true); }
       finally { submit.disabled = false; }
     };
@@ -478,7 +528,9 @@ function createAgentHosts() {
     forward(port, host) {
       const pair = $('agentPair').elements;
       pair.port.value = String(port);
-      if (!pair.alias.value) pair.alias.value = host;
+      // Do not carry a nickname or an unconsumed ticket across hosts.
+      pair.alias.value = host.length <= pair.alias.maxLength ? host : '';
+      pair.ticket.value = '';
     },
   };
 }

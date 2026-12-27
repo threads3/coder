@@ -5292,7 +5292,10 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 .agent-link, .agent-device { margin-top: 12px; padding: 12px; background: var(--bg-soft); border-radius: 10px; overflow-wrap: anywhere; }
 .agent-link strong, .agent-link small { display: block; }
 .agent-link small { margin-top: 3px; }
-.agent-link .agent-use { height: auto; white-space: normal; }
+.agent-link :is(.agent-use,.agent-check-model) { height: auto; white-space: normal; }
+.agent-model-guide { margin: 10px 0 0; padding: 10px 12px; background: var(--panel); border-radius: 8px; }
+.agent-model-guide p { margin: 0; }
+.agent-model-guide button.ghost { color: var(--accent); padding-inline: 0; height: auto; white-space: normal; }
 .agent-device span, .agent-alert span { flex: 1 1 142px; }
 .agent-material { display: grid; grid-template-columns: minmax(70px, 25%) 1fr; gap: 12px; font-size: 13px; padding: 10px 0; border-bottom: 1px solid var(--border); }
 .agent-material span { color: var(--muted); }
@@ -5406,4 +5409,53 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
   #handoffForm textarea, #handoffForm select { font-size: 16px; min-height: 44px; }
   #handoffForm .agent-actions { gap: 4px; }
   #handoffForm .agent-actions button { padding-inline: 9px; white-space: normal; }
+}
+
+/* Keep the host address, local commands and pairing code on separate steps. */
+#cloudDialog { width: min(516px, calc(100% - 24px)); border-radius: 12px; }
+#cloudDialog h3 { color: var(--text-strong); margin: 0; font-size: 14px; line-height: 1.5; }
+#cloudDialog :is(button,input) { border-radius: 9px; min-width: 0; }
+#cloudDialog :is(.cloud-methods,.cloud-snippet,.cloud-route) { border-radius: 10px; background: var(--bg-soft); }
+#cloudDialog .cloud-methods { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; }
+#cloudDialog .cloud-methods button { white-space: normal; color: var(--muted); padding: 7px 8px; font-size: 13px; }
+#cloudDialog .cloud-methods [aria-pressed=true] {
+  color: var(--accent); background: var(--panel); box-shadow: 0 1px 5px #1013311a; font-weight: 650;
+}
+#cloudDialog :is(.cloud-route,.cloud-tools) {
+  display: flex; justify-content: space-between; gap: 8px; align-items: center; min-width: 0; flex-wrap: wrap;
+}
+#cloudDialog .cloud-route { padding: 5px 8px 5px 13px; }
+#cloudDialog .cloud-route strong { flex: 1 1 150px; overflow-wrap: anywhere; font-size: 13px; font-weight: 550; }
+#cloudDialog .cloud-route button, #cloudCheckCopy { color: var(--accent); }
+#cloudDialog .cloud-steps {
+  display: grid; list-style: none; gap: 20px; padding: 0; margin: 4px 0 0; counter-reset: step;
+}
+#cloudDialog .cloud-steps li { min-width: 0; padding-left: 34px; position: relative; counter-increment: step; }
+#cloudDialog .cloud-steps li::before {
+  content: counter(step); position: absolute; inset: -1px auto auto 0; display: grid; place-items: center;
+  background: var(--accent-soft); color: var(--accent); font-size: 13px; font-weight: 650; border-radius: 50%; width: 23px; height: 23px;
+}
+#cloudDialog :is(.cloud-steps,#cloudSetup) p { margin: 4px 0 0; }
+#cloudDialog .cloud-snippet { margin-top: 10px; padding: 11px 13px; min-width: 0; border: 1px solid var(--border); }
+#cloudDialog :is(#cloudCommand,#cloudSetupCommand,#cloudSetupToken code) {
+  display: block; margin: 0; padding: 0; border: 0; font: 12px/1.6 var(--mono); color: var(--text-strong);
+  user-select: all; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; word-break: normal;
+}
+#cloudDialog :is(#cloudGuide,#cloudSetup,#cloudForm,#cloudForm > *) { min-width: 0; }
+#cloudDialog .cloud-tools { border-top: 1px solid var(--border); padding-top: 9px; margin-top: 10px; }
+#cloudDialog .cloud-tools button { min-height: 34px; padding: 6px 10px; font-size: 12px; white-space: normal; }
+#cloudDialog #cloudLocalPort { height: 34px; width: 94px; }
+#cloudDialog :is(#cloudSetupNote,#cloudSetupToken) { color: var(--muted); margin-top: 8px; font-size: 12px; line-height: 1.6; }
+#cloudSetupToken code { margin-top: 3px; }
+#cloudGuidePair, #cloudPair, #cloudForwarded { margin-top: 10px; }
+#cloudForwarded { display: inline-flex; align-items: center; min-height: 30px; text-underline-offset: 3px; }
+#cloudGuidePair { min-height: 38px; }
+@media (max-width: 540px) {
+  #cloudDialog { max-height: calc(100dvh - 20px); }
+  #cloudDialog :is(input,#cloudLocalPort) { font-size: 16px; }
+  #cloudDialog :is(button,.cloud-tools button,#cloudForwarded) { min-height: 44px; }
+  #cloudDialog .cloud-tools > * { flex: 1 1 auto; }
+  #cloudDialog .cloud-tools label { justify-content: space-between; }
+  #cloudDialog .cloud-steps li { padding-left: 0; }
+  #cloudDialog .cloud-steps h3 { padding-left: 32px; min-height: 25px; }
 }
