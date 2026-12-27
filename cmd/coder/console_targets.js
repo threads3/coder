@@ -117,15 +117,6 @@ function createAgentHosts() {
   function choices() {
     const content = $('agentChoices');
     content.replaceChildren();
-    const pool = form().elements.placement.value.trim();
-    if (pool) {
-      const edit = button('', () => projectPicker.show(true), 'ghost quick-choice');
-      const title = el('span', '', t('Remote target · {name}', {name:pool}));
-      title.append(el('small','',t('Edit the project and worker together')));
-      edit.setAttribute('aria-pressed', 'true');
-      edit.append(workIcon('server'), title, workIcon('check'));
-      content.append(edit);
-    }
     function choice(id, name, note) {
       const b = button('', () => {
         if (needsModel(list.get(id))) {
@@ -134,7 +125,7 @@ function createAgentHosts() {
         } else choose(id);
       }, 'ghost quick-choice');
       b.dataset.agent = id;
-      const active = id === selected && !pool;
+      const active = id === selected;
       b.setAttribute('aria-pressed', String(active));
       const title = el('span', '', name);
       title.append(el('small', '', note));
@@ -158,13 +149,12 @@ function createAgentHosts() {
   }
 
   function updateChoice() {
-    const pool = form().elements.placement.value.trim();
-    const name = pool ? t('Remote target · {name}', {name:pool}) : label(selected);
-    $('agentSymbol').setAttribute('d', pool ? workIcon('server').firstChild.getAttribute('d') : selected || forwardedConsole ?
+    const name = label(selected);
+    $('agentSymbol').setAttribute('d', selected || forwardedConsole ?
       'M6 18a4.5 4.5 0 0 1 0-9 6.5 6.5 0 0 1 12.5 1A4 4 0 0 1 18 18z' : 'M4 4h16v12H4zM2 20h20');
     $('agentName').textContent = name;
     $('agentChoice').title = $('agentChoice').ariaLabel = t('Choose where to run') + ' · ' + name;
-    $('agentChoice').classList.toggle('configured', !!(selected || pool));
+    $('agentChoice').classList.toggle('configured', !!selected);
   }
   function paint() {
     const name = label(selected);
@@ -175,8 +165,6 @@ function createAgentHosts() {
       : status(host)) : '';
     $('advancedHost').hidden = !selected;
     $('advancedHost').textContent = t('Cloud agent') + ' · ' + name;
-    const advanced = $('intakeForm').elements;
-    for (const field of [advanced.placement, advanced.clone_url]) field.closest('label').hidden = !!selected;
     if (!document.activeElement?.closest('#agentChoices')) choices();
     updateCreateFormPreviews();
     if (!intakeSubmitting()) updateQuickSubmit();
@@ -189,29 +177,26 @@ function createAgentHosts() {
     if (intakeSubmitting() || state.readingAttachments) return;
     closeQuickPanels();
     if (dialog().open) dialog().close();
-    if (selected === id && !id && form().elements.placement.value) {
-      // Only the quick project is moving back to the current service. Do
-      // not discard an independent advanced draft or its model and policy.
-      form().elements.placement.value = form().elements.source.value = '';
-      rememberQuickDraft();
-    } else if (selected !== id) {
+    if (selected !== id) {
       const quick = form().elements;
       const advanced = $('intakeForm').elements;
-      // Never turn a worker path (or clone URL) into a local directory
-      // when returning from a paired host.
-      paths.set(selected, {quick:quick.placement.value ? '' : quick.source.value,
-        advanced:advanced.placement.value ? '' : advanced.repo.value, issue:advanced.issue_url.value});
+      // An explicitly selected Git URL can travel with the prompt. Folder
+      // paths, file URLs and local access settings belong to their host.
+      const source = portableGitURL(quick.source.value);
+      const advancedSource = portableGitURL(advanced.repo.value);
+      paths.set(selected, {quick:source ? '' : quick.source.value, advanced:advancedSource ? '' : advanced.repo.value,
+        issue:advanced.issue_url.value, head:projectPicker.revision(), advancedHead:projectPicker.revision(advanced.repo.form)});
       selected = id;
-      quick.source.value = paths.get(id)?.quick || '';
-      advanced.repo.value = paths.get(id)?.advanced || '';
-      advanced.issue_url.value = paths.get(id)?.issue || '';
+      const saved = paths.get(id);
+      quick.source.value = source || saved?.quick || '';
+      advanced.repo.value = advancedSource || saved?.advanced || '';
+      advanced.issue_url.value = saved?.issue || '';
       for (const controls of [quick, advanced]) {
-        controls.placement.value = '';
         controls.model.value = '';
         controls.approval_mode.value = id ? 'ask' : '';
       }
-      advanced.clone_url.value = '';
-      projectPicker.rememberHead($('intakeForm'));
+      projectPicker.rememberHead(form(), saved?.head);
+      projectPicker.rememberHead(advanced.repo.form, saved?.advancedHead);
       mirroredIntake = '';
       rememberQuickDraft();
     }
@@ -537,8 +522,6 @@ function createAgentHosts() {
     delete $('agentDevices').dataset.snapshot;
     $('agentManifest').replaceChildren();
     updateChoice();
-    const controls = $('intakeForm').elements;
-    for (const field of [controls.placement, controls.clone_url]) field.closest('label').hidden = false;
     $('agentHint').hidden = $('advancedHost').hidden = $('agentBanner').hidden = true;
     choices();
   }
@@ -565,7 +548,7 @@ async function reviewAgentInput(host, body, files) {
   if (!host?.online) throw new Error(host?.error || t('Host offline. Check SSH and reconnect. No local fallback.'));
   if (host.info.paired_intake_paused) throw new Error(t('The host has paused new paired tasks. Existing sessions are available.'));
   if (!host.info.has_workers) throw new Error(t('No worker on this host'));
-  if (body.placement || body.clone_url) throw new Error(t('Choose an existing folder on the host. Worker pools and clone URLs are separate.'));
+  if (body.clone_url && !host.info.git_clone) throw new Error(t('Update Coder on the selected machine to clone from a Git URL.'));
   const protectedFile = files.find(file =>
     /^(?:id_(?:rsa|dsa|ecdsa|ed25519)|credentials(?:\.json)?|cookies(?:\.sqlite)?|login data|operator-token)$|\.(?:pem|key|p12|pfx)$/i.test(file.name));
   if (protectedFile) throw new Error(t('Remove {name} before sending. Credential files stay on this computer.', {name:protectedFile.name}));
@@ -590,7 +573,10 @@ async function reviewAgentInput(host, body, files) {
     : t('Independence not confirmed. Keep this computer online.'));
   row(t('Model'),body.model);
   row(t('Approval'),approvalModeMeta(body.approval_mode).label);
-  row(t('Work folder'),body.repo || t('New isolated workspace'));
+  if (body.clone_url) {
+    row(t('Git URL'),body.clone_url);
+    row(t('Work folder'),t('The host will clone the default branch using its own Git access after you confirm.'));
+  } else row(t('Work folder'),body.repo || t('New isolated workspace'));
   if (body.issue_url) row(t('Issue URL'),body.issue_url);
   if (body.prompt) row(t('Task instructions'),body.prompt);
   for (const file of files) row(t('File'),file.name + ' · ' + file.size + ' B');
@@ -670,6 +656,9 @@ const openingReceipt = (() => {
     } catch (_) {}
   }
   function clear(target) {
+    for (const item of records.values()) {
+      if (target === undefined || item.target === target) clearTimeout(item.timer);
+    }
     if (target === undefined) records.clear();
     else records.delete(target);
     persist();
@@ -719,8 +708,9 @@ const openingReceipt = (() => {
   }
   async function lookup(item = records.get(agentHosts.selected())) {
     if (!item || item.busy || item.task || !state.token || !current(item)) return;
+    clearTimeout(item.timer);
     item.busy = true;
-    item.text = t('Checking receipt…');
+    if (!item.text) item.text = t('Checking receipt…');
     render();
     try {
       const out = await api('/coder/v1/tasks/intake/receipt', {
@@ -734,7 +724,14 @@ const openingReceipt = (() => {
         delete item.unchanged;
         refreshTasks();
       } else {
-        item.text = out?.status === 'preparing' ? t('Preparing the workspace. Do not resend.') : t('Receipt unconfirmed. Check before resending.');
+        const preparing = out?.status === 'preparing';
+        item.text = preparing ? t('Preparing the workspace. Do not resend.') : t('Receipt unconfirmed. Check before resending.');
+        // A clone can outlive the tunnel's response timeout. Follow only
+        // confirmed reservations and never retry the creation request.
+        if (preparing && (item.polls || 0) < 70) {
+          item.polls = (item.polls || 0) + 1;
+          item.timer = setTimeout(() => lookup(item), Math.min(item.polls * 2000, 10000));
+        }
       }
     } catch (err) {
       if (!current(item)) return;

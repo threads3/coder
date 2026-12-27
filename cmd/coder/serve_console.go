@@ -46,6 +46,8 @@ type serviceTaskSummary struct {
 	Agent               string                   `json:"agent"`
 	Thread              string                   `json:"thread_id,omitempty"`
 	Repository          string                   `json:"repository"`
+	CloneURL            string                   `json:"clone_url,omitempty"`
+	CloneBranch         string                   `json:"clone_branch,omitempty"`
 	Workspace           string                   `json:"workspace"`
 	InPlace             bool                     `json:"in_place"`
 	Model               string                   `json:"model,omitempty"`
@@ -389,6 +391,8 @@ func summarizeServiceTask(w workspace.Workspace, registered bool) serviceTaskSum
 		Agent:               w.ID,
 		Thread:              w.Thread,
 		Repository:          w.Repository,
+		CloneURL:            w.CloneURL,
+		CloneBranch:         w.CloneBranch,
 		Workspace:           w.Path,
 		InPlace:             w.InPlace,
 		Model:               w.Model,

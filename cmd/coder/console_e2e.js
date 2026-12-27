@@ -13,6 +13,7 @@ const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 
@@ -669,10 +670,19 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
   };
   const draft = () => cdp.evaluate(`(() => {
     const data = new FormData($('quickIntakeForm'));
-    return ['prompt', 'source', 'placement', 'approval_mode', 'model'].map(name => data.get(name));
+    return ['prompt', 'source', 'approval_mode', 'model'].map(name => data.get(name));
   })()`);
   const initial = await draft();
-  assert.deepEqual(initial, ['Keep this draft', '', '', '', ''], 'service default is not a task override');
+  assert.deepEqual(initial, ['Keep this draft', '', '', ''], 'service default is not a task override');
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    const legacy = {text:'Keep this draft', placement:'former-worker', project:'/srv/old', files:[]};
+    sessionStorage.setItem(draftsKey, JSON.stringify([['',legacy]]));
+    restoreTabDrafts();
+    const saved = drafts.get('');
+    const result = [$('quickPrompt').value, $('quickSource').value, saved.project, !!saved.placement];
+    setMessage('');
+    return result;
+  })()`), ['Keep this draft', '', '', false], 'a former worker path cannot silently become a local checkout');
   await cdp.evaluate(`(() => {
     window.__composerSubmits = 0;
     window.__guardComposer = (event) => {
@@ -701,7 +711,7 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
     await click('folderUse');
     await waitFor(() => cdp.evaluate(`$('projectToggle').getAttribute('aria-expanded') === 'false' &&
       $('quickContext').innerText.includes('ui-e2e')`), 'selected project summary');
-    assert.deepEqual(await draft(), [initial[0], browseRepo, '', '', '']);
+    assert.deepEqual(await draft(), [initial[0], browseRepo, '', '']);
     const originalCommit = run('git', ['-C', browseRepo, 'rev-parse', 'HEAD']);
     assert.equal(await cdp.evaluate(`projectPicker.revision()?.commit`), originalCommit);
     assert.ok(await cdp.evaluate(`document.querySelector('.project-branch')?.innerText`));
@@ -741,13 +751,13 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
     await edit('#projectEntry', child);
     await composerKey(cdp, 'Enter');
     await waitFor(() => cdp.evaluate(`$('projectError').innerText.includes('Select the Git project root')`), 'subfolder scope warning');
-    assert.deepEqual(await draft(), [initial[0], browseRepo, '', '', ''], 'a child cannot silently select its parent');
+    assert.deepEqual(await draft(), [initial[0], browseRepo, '', ''], 'a child cannot silently select its parent');
     assert.equal(await cdp.evaluate(`$('quickSubmit').disabled`), true);
     await edit('#projectEntry', fixtureRepo + '-missing');
     await composerKey(cdp, 'Enter');
     await waitFor(() => cdp.evaluate(`$('projectEntry').getAttribute('aria-invalid') === 'true'`),'inline invalid project');
     await composerKey(cdp, 'Escape');
-    assert.deepEqual(await draft(), [initial[0], browseRepo, '', '', ''], 'invalid input and Escape preserve the applied project');
+    assert.deepEqual(await draft(), [initial[0], browseRepo, '', ''], 'invalid input and Escape preserve the applied project');
     await click('projectToggle');
     await edit('#projectEntry', fixtureRepo);
     await composerKey(cdp, 'Enter');
@@ -762,29 +772,19 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
     await click('projectToggle');
     await edit('#projectEntry', 'https://example.org/repo.git');
     await composerKey(cdp, 'Enter');
-    assert.equal(await cdp.evaluate(`document.activeElement.id`), 'projectWorker', 'paste reveals the required placement in the same panel');
-    assert.deepEqual(await draft(), [initial[0], fixtureRepo, '', '', ''], 'URL does not retarget the live draft');
-    await click('quickOptions');
-    await click('projectWorkerLink');
-    await edit('#projectEntry', '/workspace/ui-e2e');
-    await edit('#projectWorker', 'e2e-cloud');
-    await click('projectWorkerApply');
-    assert.equal(await cdp.evaluate(`!!projectPicker.revision()`), false, 'worker paths never reuse a local commit');
-    await click('agentChoice');
-    await clickControl(cdp, '#agentChoices [aria-pressed=true]');
-    assert.equal(await cdp.evaluate(`$('projectFields').matches(':popover-open') && $('projectWorker').value`), 'e2e-cloud');
-    await composerKey(cdp, 'Escape');
-    await click('quickOptions');
-    await clickControl(cdp, '#quickOptionsPanel [name=approval_mode]');
+    assert.deepEqual(await draft(), [initial[0], 'https://example.org/repo.git', '', ''], 'Git URLs are applied without choosing a worker');
+    assert.equal(await cdp.evaluate(`!!projectPicker.revision()`), false, 'cloning never reuses a reviewed folder commit');
+    assert.equal(await cdp.evaluate(`!!document.querySelector('[name=placement], #projectWorkerLink, #assignmentPlacement, #quickPlacement')`), false);
+    await clickControl(cdp, '#quickApproval');
     await clickControl(cdp, '#consoleSelectList [data-value=ask]');
-    assert.ok(await cdp.evaluate(`$('quickOptionsPanel').matches(':popover-open') &&
-      $('quickIntakeForm').elements.approval_mode.value === 'ask'`), 'selecting a permission preserves its enclosing popover');
+    assert.ok(await cdp.evaluate(`$('quickIntakeForm').elements.approval_mode.value === 'ask' &&
+      $('quickPermissionLabel').textContent === approvalModeMeta('ask').label`), 'approval changes directly from the toolbar');
     await click('quickModel');
-    assert.equal(await cdp.evaluate(`!$('quickOptionsPanel').matches(':popover-open') &&
+    assert.equal(await cdp.evaluate(`!$('consoleSelectList')?.matches(':popover-open') &&
       $('quickModelPanel').matches(':popover-open')`), true, 'only one composer popover opens at a time');
     await edit('#quickCustomModel', 'openai:task-only');
     await composerKey(cdp, 'Enter');
-    const chosen = ['Keep this draft', '/workspace/ui-e2e', 'e2e-cloud', 'ask', 'openai:task-only'];
+    const chosen = ['Keep this draft', 'https://example.org/repo.git', 'ask', 'openai:task-only'];
     assert.deepEqual(await draft(), chosen, 'Enter applies only the task model');
     assert.equal(await cdp.evaluate(`$('quickModelLabel').textContent.includes('task-only') &&
       $('navModelName').textContent.includes('gpt-5-mini')`), true, 'sidebar default is independent of the task model');
@@ -801,7 +801,7 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
     assert.deepEqual(await cdp.evaluate(`(() => {
       const form = $('intakeForm');
       return [form.querySelector('.advanced-options').open, intakePayloadFromForm(new FormData(form), false).body];
-    })()`), [true, { prompt: chosen[0], repo: chosen[1], placement: chosen[2], approval_mode: chosen[3], model: chosen[4] }],
+    })()`), [true, { prompt: chosen[0], clone_url: chosen[1], approval_mode: chosen[2], model: chosen[3] }],
     'the advanced editor shows the actual project, host, permission and model');
     const roundTrip = await cdp.evaluate(`(() => {
       const quick = $('quickIntakeForm'), advanced = $('intakeForm');
@@ -809,17 +809,15 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
       const enter = () => $('emptyIntakeButton').click();
       const home = () => $('newConversationButton').click();
       fields.prompt.value = 'Review without edits';
-      fields.repo.value = '';
-      fields.clone_url.value = 'git@example.org:team/project.git';
-      fields.placement.value = 'cloud-two';
+      fields.repo.value = 'ssh://git@example.org/team/project.git';
       fields.approval_mode.value = 'plan';
       fields.model.value = 'openai:draft';
       home();
       const clone = intakePayloadFromForm(new FormData(quick), true).body;
-      const visible = $('agentChoice').innerText.includes('cloud-two') && $('quickModelLabel').textContent === 'draft';
+      const visible = !agentHosts.selected() && $('quickContext').innerText.includes('project') && $('quickModelLabel').textContent === 'draft';
       quick.elements.prompt.value = '';
       enter();
-      const settingsOnly = [fields.prompt.value, fields.clone_url.value, fields.repo.value, fields.approval_mode.value];
+      const settingsOnly = [fields.prompt.value, fields.repo.value, fields.approval_mode.value];
       fields.issue_url.value = 'https://github.com/example/repo/issues/1';
       home();
       quick.elements.prompt.value = 'Independent home draft';
@@ -829,32 +827,32 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
       const retainedIssue = fields.issue_url.value === issue && !fields.prompt.value;
       clearIntakeDrafts();
       home();
-      const reset = !quick.elements.model.value && !quick.elements.placement.value && !quick.elements.approval_mode.value;
+      const reset = !quick.elements.model.value && !quick.elements.source.value && !quick.elements.approval_mode.value;
       setMessage('');
       return { clone, visible, settingsOnly, issue, retainedIssue, reset };
     })()`);
     assert.deepEqual(roundTrip, {
-      clone: { prompt: 'Review without edits', clone_url: 'git@example.org:team/project.git',
-        placement: 'cloud-two', approval_mode: 'plan', model: 'openai:draft' },
-      visible: true, settingsOnly: ['', 'git@example.org:team/project.git', '', 'plan'],
+      clone: { prompt: 'Review without edits', clone_url: 'ssh://git@example.org/team/project.git',
+        approval_mode: 'plan', model: 'openai:draft' },
+      visible: true, settingsOnly: ['', 'ssh://git@example.org/team/project.git', 'plan'],
       issue: 'https://github.com/example/repo/issues/1', retainedIssue: true, reset: true,
     }, 'URL and explicit settings survive both directions, while an issue draft stays independent');
     await cdp.evaluate(`(() => {
       const fields = $('quickIntakeForm').elements;
-      [fields.prompt.value, fields.source.value, fields.placement.value, fields.approval_mode.value, fields.model.value] = ${JSON.stringify(chosen)};
+      [fields.prompt.value, fields.source.value, fields.approval_mode.value, fields.model.value] = ${JSON.stringify(chosen)};
       fields.prompt.dispatchEvent(new Event('input'));
       updateCreateFormPreviews();
     })()`);
     assert.equal(await cdp.evaluate(`state.serviceInfo.default_model`), 'openai:gpt-5-mini');
-    await click('quickOptions');
-    await escape('quickOptions');
-    await click('quickOptions');
-    await click('quickResetOptions');
-    assert.deepEqual(await draft(), [chosen[0], chosen[1], chosen[2], '', chosen[4]], 'resetting approval does not reinterpret a worker path as local');
+    await clickControl(cdp, '#quickApproval');
+    await composerKey(cdp, 'Escape');
+    assert.deepEqual(await draft(), chosen, 'Escape leaves approval intact');
+    await clickControl(cdp, '#quickApproval');
+    await clickControl(cdp, '#consoleSelectList [data-value=""]');
+    assert.deepEqual(await draft(), [chosen[0], chosen[1], '', chosen[3]], 'following the service default keeps the Git URL');
     await click('quickModel');
     await click('quickDefaultModel');
-    await click('projectToggle');
-    await click('quickClearProject');
+    await clickControl(cdp, '.quick-remove-project');
     assert.deepEqual(await draft(), initial, 'clear project and follow service default without losing the draft');
     assert.equal(await cdp.evaluate('window.__composerSubmits'), 0, 'editing settings never starts a task');
   } finally {
@@ -873,7 +871,7 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
       true, 'the default fixture model and admin descriptions fit the normal sidebar');
     }
   }
-  log('project, task model, options, keyboard submission guards and administration disclosure validated');
+  log('project, task model, approval, keyboard submission guards and administration disclosure validated');
 }
 
 async function apiRequest(baseURL, token, pathName, body) {
@@ -2052,15 +2050,102 @@ async function testGitHandoff(cdp, tmp) {
   log('paired Git handoff, review, conflicts, receipt recovery, context and local continuation validated');
 }
 
+// Exercise the two normal destinations using a real repository and the
+// selected service's transport. No external host or Git credentials required.
+async function testAgentClone(cdp, tmp, home) {
+  const repo = path.join(tmp, 'repo');
+  const git = (folder, ...args) => run('git', args, {cwd:folder});
+  const head = git(repo, 'rev-parse', 'HEAD');
+  const branch = git(repo, 'branch', '--show-current');
+  const logFile = path.join(home, 'clone-transport');
+  const remote = 'ssh://git@git.invalid/team/example.git';
+  const local = pathToFileURL(repo).href;
+  const workspaces = [];
+  for (const source of [local, remote]) {
+    const cloud = source === remote;
+    await cdp.evaluate(`(async () => {
+      await selectTask('');
+      clearIntakeDrafts();
+      $('agentChoice').click();
+      $('agentChoices').querySelector('${cloud ? '[data-agent]:not([data-agent=""])' : '[data-agent=""]'}').click();
+      $('quickPrompt').value = 'SOURCE_REVIEW';
+      $('quickPrompt').dispatchEvent(new Event('input',{bubbles:true}));
+    })()`);
+    await clickControl(cdp, '#projectToggle');
+    await clickControl(cdp, '#projectClone');
+    if (cloud) {
+      await cdp.send('Input.insertText', {text:local});
+      await composerKey(cdp, 'Enter');
+      assert.equal(await cdp.evaluate(`$('projectEntry').getAttribute('aria-invalid') === 'true' && !$('quickSource').value`),
+        true, 'a file URL must not reach a paired host');
+      await cdp.evaluate(`$('projectEntry').select()`);
+    }
+    if (!cloud) {
+      await cdp.send('Input.insertText', {text:'https://embedded-secret@git.invalid/org/repo.git'});
+      await composerKey(cdp, 'Enter');
+      assert.equal(await cdp.evaluate(`$('projectEntry').getAttribute('aria-invalid') === 'true' &&
+        !$('quickSource').value && !sessionStorage.getItem(draftsKey).includes('embedded-secret')`), true,
+        'credentials never reach the draft');
+      await cdp.evaluate(`$('projectEntry').select()`);
+      await cdp.send('Input.insertText', {text:local + '/missing'});
+      await composerKey(cdp, 'Enter');
+      await waitFor(() => cdp.evaluate(`!$('quickSubmit').disabled`), 'applying a Git URL is offline');
+      await clickControl(cdp, '#quickSubmit');
+      await waitFor(() => cdp.evaluate(`$('projectFields').matches(':popover-open') &&
+        $('projectEntry').getAttribute('aria-invalid') === 'true' && !!$('projectError').textContent &&
+        $('projectEntry').value.endsWith('/missing') && $('quickPrompt').value === 'SOURCE_REVIEW' &&
+        !openingReceipt.active() && !intakeSubmitting()`), 'clone failure returns to the original draft and project');
+      await cdp.evaluate(`$('projectEntry').select()`);
+    }
+    await cdp.send('Input.insertText', {text:source});
+    await runAccessibilityScan(cdp, cloud ? 'cloud clone picker' : 'local clone picker');
+    await composerKey(cdp, 'Enter');
+    await waitFor(() => cdp.evaluate(`$('quickSource').value === ${JSON.stringify(source)} && !$('quickSubmit').disabled`), 'applied clone address');
+    if (cloud) {
+      for (const choice of ['[data-agent=""]', '[data-agent]:not([data-agent=""])']) {
+        await clickControl(cdp, '#agentChoice');
+        await clickControl(cdp, '#agentChoices ' + choice);
+        assert.equal(await cdp.evaluate(`$('quickSource').value`), source, 'a Git URL follows the draft even to a previously selected agent');
+      }
+    }
+    await clickControl(cdp, '#quickSubmit');
+    if (cloud) {
+      await waitFor(() => cdp.evaluate(`$('agentReview').open && $('agentManifest').innerText.includes('Journey Linux') &&
+        $('agentManifest').innerText.includes(${JSON.stringify(remote)})`), 'explicit Git destination review');
+      await cdp.evaluate(`$('agentReview').close('cancel')`);
+      await waitFor(() => cdp.evaluate(`!intakeSubmitting() && $('quickSource').value === ${JSON.stringify(remote)}`), 'cancel preserves Git source');
+      assert.equal(fs.existsSync(logFile), false, 'cancel does not contact the repository');
+      await clickControl(cdp, '#quickSubmit');
+      await waitFor(() => cdp.evaluate(`$('agentReview').open`), 'confirm Git clone again');
+      await clickControl(cdp, '#agentConfirm');
+    }
+    const workspace = await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`state.selectedDetail?.clone_url === ${JSON.stringify(source)} &&
+        state.selectedDetail.clone_branch === ${JSON.stringify(branch)} && !!agentIDs.identity(state.selected) === ${cloud} &&
+        $('transcriptList').innerText.includes('Review the three sources.') && state.selectedDetail.workspace`);
+    }, 'cloned project visible in the selected agent and processed by its worker', 45000, 350);
+    assert.equal(git(workspace, 'rev-parse', 'HEAD'), head);
+    assert.equal(fs.readFileSync(path.join(workspace, 'README.md'), 'utf8'), '# fixture\n');
+    assert.ok(fs.realpathSync(workspace).startsWith(fs.realpathSync(cloud ? home : path.join(tmp, 'home')) + path.sep));
+    workspaces.push(workspace);
+  }
+  assert.notEqual(workspaces[0], workspaces[1]);
+  assert.equal(fs.readFileSync(logFile, 'utf8'), 'clone\n', 'one confirmed transfer');
+  log('local and paired Git clones, failure recovery, cancelled review, real checkout and task execution validated');
+}
+
 async function testPairedHost(cdp, tmp, model) {
   const port = await freePort();
   const base = 'http://127.0.0.1:' + port;
   const home = path.join(tmp, 'paired-home');
   fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, 'ssh.sh'), 'echo clone >> "$CODER_HOME/clone-transport"\nexec git-upload-pack "$CLONE_FIXTURE"\n');
   const tokenPath = path.join(home, 'threads3', 'sessions', 'service', 'operator-token');
   const child = spawn(path.join(tmp, 'coder'), ['serve', '--addr', '127.0.0.1:' + port,
     '--workers', '1', '--model', 'openai:cloud-test', '--issue-poll-interval', '0', '--independent-agent'], {
     env: { ...process.env, CODER_HOME:home, THREADS3_CONFIG_DIR:path.join(home, 'config'),
+      GIT_SSH_COMMAND:'sh "$CODER_HOME/ssh.sh"', GIT_SSH_VARIANT:'ssh', CLONE_FIXTURE:path.join(tmp, 'repo'),
       OPENAI_API_KEY:'fixture', OPENAI_BASE_URL:model.baseURL, THREADS3_OPENAI_API:'chat' }, stdio:'ignore',
   });
   try {
@@ -2172,6 +2257,7 @@ async function testPairedHost(cdp, tmp, model) {
     })()`), 'score\n37\n');
     await testFileHandoff(cdp, base, token);
     await testGitHandoff(cdp, tmp);
+    await testAgentClone(cdp, tmp, home);
     const device = (await apiRequest(base, token, '/coder/v1/targets')).devices[0];
     const revoked = await fetch(base + '/coder/v1/devices/' + device.id, {
       method:'DELETE', headers:{Authorization:'Bearer '+token},
@@ -2868,30 +2954,31 @@ async function main() {
     })()`);
     assert.deepEqual(redirected, [1,0,browseRepo,true], 'editing a path mid-check cancels the old submission');
     assert.deepEqual(await cdp.evaluate(`(async () => {
-      const form = $('intakeForm'), {repo,clone_url,placement} = form.elements;
+      const form = $('intakeForm'), {repo} = form.elements;
       const input = (field, text) => { field.value = text; field.dispatchEvent(new Event('input',{bubbles:true})); };
       input(repo,'');
       const cleared = !repo.hasAttribute('aria-invalid') && !form.querySelector('.field-error-note');
-      input(clone_url,'git@example.org:team/demo.git');
-      form.requestSubmit();
-      const checkedURL = clone_url.value;
+      input(repo,'git@example.org:team/demo.git');
       form.requestSubmit();
       await new Promise(resolve => requestAnimationFrame(resolve));
-      const targeted = document.activeElement === placement && form.querySelector('.advanced-options').open;
-      input(placement,'test-worker');
-      form.querySelector('.advanced-options').open = false;
-      const summary = $('advancedWorkerSelection').innerText;
+      const checkedURL = repo.value;
+      const targeted = document.activeElement === repo && form.querySelector('.advanced-options').open;
+      const checked = intakePayloadFromForm(new FormData(form), false).body;
+      input(repo,'https://example.org/team/demo.git?token=hidden');
+      form.requestSubmit();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      const refused = repo.getAttribute('aria-invalid') === 'true';
       clearIntakeDrafts();
       setMessage('');
-      return [cleared, checkedURL, targeted, summary.includes('test-worker') && summary.includes('demo.git'), state.tasks.length];
-    })()`), [true, 'ssh://git@example.org/team/demo.git', true, true, 0],
-      'the expanded address and worker are visible before committing advanced changes');
+      return [cleared, checkedURL, targeted, !checked.repo && checked.clone_url === checkedURL, refused, state.tasks.length];
+    })()`), [true, 'ssh://git@example.org/team/demo.git', true, true, true, 0],
+      'the advanced editor reviews expanded SSH addresses and rejects URLs containing a query');
     await cdp.evaluate(`setView('workers')`);
     await runAccessibilityScan(cdp, 'workers operations view');
     await cdp.evaluate(`setView('remote')`);
     await runAccessibilityScan(cdp, 'remote intake operations view');
     await cdp.evaluate(`setView('watches')`);
-    await runAccessibilityScan(cdp, 'issue watches form');
+    await runAccessibilityScan(cdp, 'issue watches view');
     await cdp.evaluate(`setView('tasks')`);
     await waitFor(async () => await cdp.evaluate(`!document.querySelector('#detailEmpty').classList.contains('hidden')`), 'tasks home restored');
 
@@ -2969,13 +3056,13 @@ async function main() {
     await checkDialogSelect(cdp);
     for (const [width, height, trigger, fields] of [
       [390, 844, 'quickModel', ['#quickCustomModel', '#quickApplyModel']],
-      [768, 900, 'quickOptions', ['#projectWorkerLink', '[name=approval_mode]']],
+      [768, 900, 'quickApproval', ['.console-select-row']],
     ]) {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 500 });
       await cdp.evaluate(`$('${trigger}').scrollIntoView({ block: 'center', behavior: 'instant' })`);
       await clickControl(cdp, '#' + trigger);
       await waitFor(() => cdp.evaluate(`(() => {
-        const panel = $('${trigger}Panel');
+        const panel = '${trigger}' === 'quickApproval' ? $('consoleSelectList') : $('${trigger}Panel');
         const box = panel.getBoundingClientRect();
         return box.width > 0 && box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight &&
           ${JSON.stringify(fields)}.every(selector => {
@@ -3017,7 +3104,7 @@ async function main() {
     assert.equal(quickIntakeContracts.local.body.clone_url, undefined);
     assert.equal(quickIntakeContracts.emptyWorkspace.error, undefined, 'general-agent intake may start in a new empty workspace');
     assert.equal(quickIntakeContracts.emptyWorkspace.body.repo, undefined);
-    assert.equal(quickIntakeContracts.remote.error, 'clone intake requires a target execution-domain placement');
+    assert.deepEqual(quickIntakeContracts.remote.body, { prompt: 'test', clone_url: 'https://github.com/owner/repo.git' });
     assert.equal(quickIntakeContracts.issueOnly.error, undefined);
     assert.equal(quickIntakeContracts.issueOnly.body.prompt, undefined);
     assert.equal(quickIntakeContracts.conflictingMessage.error, 'pass either a task prompt or an issue URL, not both');
@@ -6456,8 +6543,8 @@ async function main() {
         renderDetail();
         const assignmentState = {
           visibleTabs: [...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab),
-          chatRetireVisible: !document.querySelector('#chatRetireButton').hidden,
-          chatRetireEnabled: !document.querySelector('#chatRetireButton').disabled,
+          chatArchiveVisible: !document.querySelector('#chatArchiveButton').hidden,
+          chatArchiveEnabled: !document.querySelector('#chatArchiveButton').disabled,
         };
         state.selectedDetail = originalDetail;
         renderDetail();
@@ -6481,9 +6568,9 @@ async function main() {
     }, 'meaningful patch evidence must reveal Results and Advanced controls');
     assert.deepEqual(tabVisibilityTransition.assignmentState, {
       visibleTabs: ['chat'],
-      chatRetireVisible: true,
-      chatRetireEnabled: true,
-    }, 'an active durable assignment keeps the Retire control reachable without exposing empty Advanced chrome');
+      chatArchiveVisible: true,
+      chatArchiveEnabled: true,
+    }, 'an assigned session can still be archived without exposing worker controls');
     assert.deepEqual(tabVisibilityTransition.after, {
       active: 'chat',
       visibleTabs: ['chat'],
@@ -6496,7 +6583,7 @@ async function main() {
       activeTab: document.querySelector('[data-detail-tab].active')?.dataset.detailTab || '',
       completionVisible: document.querySelector('#transcriptList')?.textContent.includes('Weather summary complete.') || false,
       selectedRowStatus: document.querySelector('.task-row.selected .status-pill')?.textContent || '',
-      chatRetireVisible: !document.querySelector('#chatRetireButton').hidden,
+      chatArchiveVisible: !document.querySelector('#chatArchiveButton').hidden,
     }))()`);
     assert.deepEqual(simpleTaskChrome, {
       visibleTabs: ['chat'],
@@ -6505,7 +6592,7 @@ async function main() {
       activeTab: 'chat',
       completionVisible: true,
       selectedRowStatus: 'ready',
-      chatRetireVisible: true,
+      chatArchiveVisible: true,
     }, 'a simple conversational task must not expose empty run/artifact/delivery/operations chrome');
     const simpleShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-simple-chat.png'), Buffer.from(simpleShot.data, 'base64'));

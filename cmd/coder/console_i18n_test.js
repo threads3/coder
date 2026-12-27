@@ -92,7 +92,9 @@ test('critical general-agent and evidence-boundary resources are explicit', () =
   for (const key of [
     'What should coder work on?',
     'Ask coder to fix a problem, create something, organize files, or improve this workspace',
-    'Project folder (optional)',
+    'Project folder or Git URL (optional)',
+    'Clone from Git URL',
+    'Use a Git URL without credentials, query or fragment.',
     'Start task',
     'coder is working',
     'Stop',

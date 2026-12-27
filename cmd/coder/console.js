@@ -20,7 +20,6 @@ const state = {
   workerDiagnostics: '',
   workerRemoteSyncError: '',
   workerFetchError: '',
-  workerNotice: '',
   decommissionedPlacements: [],
   provisions: [],
   provisionFetchError: '',
@@ -84,7 +83,7 @@ const state = {
   // until completion/cancellation proves that the original mutation settled.
   branchProvisionRequests: new Map(),
   restoringCheckpoint: false,
-  mutatingAssignment: false,
+  mutatingMigration: false,
   // Artifact loads are asynchronous and task switches can race them. The
   // sequence invalidates stale responses, while openArtifact records only the
   // artifact whose bytes are currently rendered so destructive actions such as
@@ -125,7 +124,6 @@ const t = (text, vars, locale) => window.coderI18n ? window.coderI18n.t(text, va
 // remove every piece of authenticated operational data without depending on
 // another successful read from the service.
 const agentHosts = createAgentHosts();
-const defaultWorkerNotice = $('workerNotice').textContent;
 
 function loopbackHost() {
   const h = location.hostname;
@@ -442,7 +440,7 @@ function taskLabel(task) {
     }
     return openingTitle;
   }
-  const repository = String(task.repository || '').replace(/[\/]+$/, '');
+  const repository = String(task.clone_url ? gitProjectName(task.clone_url) : task.repository || '').replace(/[\/]+$/, '');
   const name = repository ? repository.split(/[\/]/).pop() : '';
   return name ? name + ' · ' + task.task_id.replace(/^task-/, '').slice(0, 8) : task.task_id;
 }
@@ -461,6 +459,7 @@ function compactPathLabel(value) {
 
 function taskContextValue(task) {
   if (task.issue_repository && task.issue_number) return task.issue_repository + '#' + task.issue_number;
+  if (task.clone_url) return task.clone_url;
   if (task.repository) return task.repository;
   if (task.workspace) return task.workspace;
   return task.remote ? t('remote worker task') : t('local task');
@@ -472,6 +471,7 @@ function taskContextLabel(task) {
   // inside the service state directory — displaying it can only ever be
   // noise, so the row falls back to artifacts-or-nothing instead.
   if (task.empty_workspace) return '';
+  if (task.clone_url) return gitProjectName(task.clone_url) + (task.clone_branch ? ' · ' + task.clone_branch : '');
   return compactPathLabel(task.repository || task.workspace || taskContextValue(task));
 }
 
@@ -643,7 +643,6 @@ async function refreshOperations() {
     state.workerDiagnostics = workers.heartbeat_error || '';
     state.workerRemoteSyncError = workers.remote_sync_error || '';
     state.workerFetchError = workers.fetch_error || '';
-    state.workerNotice = workers.remote_execution_notice || '';
     state.decommissionedPlacements = decommissioned.placements || [];
     state.provisions = provisions.provisions || [];
     state.provisionFetchError = provisions.fetch_error || '';
@@ -652,6 +651,10 @@ async function refreshOperations() {
     state.issueWatchPollSeconds = typeof watches.poll_interval_seconds === 'number' ? watches.poll_interval_seconds : null;
     state.issueIntakes = watches.intakes || [];
     state.issueWatchFetchError = watches.fetch_error || '';
+    // Existing pool jobs and watch management remain accessible without
+    // exposing empty configuration pages to a personal installation.
+    $('nav-remote').closest('a').hidden = !state.provisions.length && !state.provisionFetchError;
+    $('nav-watches').closest('a').hidden = !state.issueWatches.length && !state.issueIntakes.length && !state.issueWatchFetchError;
     renderWorkers();
     renderProvisions();
     renderIssueWatches();
@@ -760,26 +763,6 @@ function renderWorkers() {
   if (state.decommissionedPlacements.length) diagnosticParts.push('decommissioned placements: ' + state.decommissionedPlacements.map((row) => row.placement).join(', '));
   diagnostics.textContent = diagnosticParts.join('\n');
   diagnostics.style.color = diagnosticParts.length ? '#92400e' : '';
-  if (state.workerNotice) $('workerNotice').textContent = state.workerNotice;
-  // Remote intake needs the opaque execution-domain key exactly as advertised
-  // by a worker. A datalist keeps the field copyable/free-form for API-created
-  // or temporarily offline domains while preventing the common typo path for
-  // currently discovered workers.
-  const options = $('placementOptions');
-  if (options) {
-    options.textContent = '';
-    const retiredPlacements = new Set(state.decommissionedPlacements.map((row) => row.placement));
-    const seen = new Set();
-    for (const worker of state.workers) {
-      for (const placement of Array.isArray(worker.placements) ? worker.placements : []) {
-        if (!placement || retiredPlacements.has(placement) || seen.has(placement)) continue;
-        seen.add(placement);
-        const option = document.createElement('option');
-        option.value = placement;
-        options.appendChild(option);
-      }
-    }
-  }
   if (!state.workers.length) {
     const tr = el('tr');
     const td = el('td', 'empty', t('No worker heartbeats retained. Independent workers may not be running yet.'));
@@ -817,18 +800,6 @@ function renderWorkers() {
     const domains = el('td');
     const placements = Array.isArray(worker.placements) ? worker.placements : [];
     domains.appendChild(el('div', 'key', placements.length ? placements.join('\n') : t('(none advertised)')));
-    const retired = new Set(state.decommissionedPlacements.map((row) => row.placement));
-    for (const placement of placements) {
-      if (retired.has(placement)) {
-        domains.appendChild(el('div', 'muted small', t('{placement} permanently decommissioned', { placement })));
-        continue;
-      }
-      const button = el('button', 'secondary small', t('Decommission {placement}', { placement }));
-      button.type = 'button';
-      button.addEventListener('click', () => decommissionPlacement(placement));
-      domains.appendChild(button);
-    }
-
     const capabilities = el('td');
     const agents = Array.isArray(worker.agents) ? worker.agents : [];
     capabilities.appendChild(el('div', '', t(agents.length === 1 ? '{count} workspace agent' : '{count} workspace agents', { count: agents.length })));
@@ -851,17 +822,6 @@ function renderWorkers() {
   });
 }
 
-async function decommissionPlacement(placement) {
-  if (!confirm(t('Permanently decommission execution domain {placement}? All task assignments must already be migrated away; workers using it will shut down or refuse to start.', { placement }))) return;
-  try {
-    const result = await api('/coder/v1/placements/decommission', { method: 'POST', body: { placement } });
-    setMessage(result.notice || t('placement decommissioned'), false);
-    refreshTasks();
-  } catch (err) {
-    setMessage(err.message);
-  }
-}
-
 function provisionSourceLabel(spec) {
   if (!spec) return '(unknown source)';
   const source = spec.source || '';
@@ -882,6 +842,9 @@ function renderIssueWatches() {
   if (!rows || !intakeRows) return;
   rows.textContent = '';
   intakeRows.textContent = '';
+  $('issueWatchPreview').textContent = state.issueWatchPollSeconds === 0
+    ? t('Automatic issue polling is off.')
+    : state.issueWatchPollSeconds ? t('Checking GitHub every {seconds}s.', {seconds:state.issueWatchPollSeconds}) : '';
   const diagnostics = $('issueWatchDiagnostics');
   if (diagnostics) {
     diagnostics.textContent = state.issueWatchFetchError ? t('issue watch refresh failed: {error}', { error: state.issueWatchFetchError }) : '';
@@ -971,43 +934,6 @@ async function deleteIssueWatch(id) {
   }
 }
 
-async function submitIssueWatch(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const data = new FormData(form);
-  const body = {
-    repo: String(data.get('repo') || '').trim(),
-    label: String(data.get('label') || '').trim(),
-    placement: String(data.get('placement') || '').trim(),
-    clone_url: String(data.get('clone_url') || '').trim(),
-    model: String(data.get('model') || '').trim(),
-    approval_mode: String(data.get('approval_mode') || '').trim(),
-  };
-  if (!body.label) delete body.label;
-  if (!body.clone_url) delete body.clone_url;
-  if (!body.model) delete body.model;
-  if (!body.approval_mode) delete body.approval_mode;
-  if (!body.repo || !body.placement) {
-    setMessage(t('issue watch requires owner/repo and a target execution-domain placement'));
-    return;
-  }
-  const submit = form.querySelector('button[type="submit"]');
-  // The server allocates a fresh durable watch ID for each POST. Disable the
-  // submit control while admission is in flight so a double-click cannot create
-  // duplicate polling automation for the same repository/label.
-  submit.disabled = true;
-  try {
-    await api('/coder/v1/issue-watches', { method: 'POST', body });
-    form.reset();
-    setMessage(t('issue watch enabled'), false);
-    await refreshTasks();
-  } catch (err) {
-    setMessage(err.message);
-  } finally {
-    submit.disabled = false;
-  }
-}
-
 function renderProvisions() {
   const rows = $('provisionRows');
   if (!rows) return;
@@ -1019,39 +945,9 @@ function renderProvisions() {
   }
   const active = state.provisions.filter((row) => row.state !== 'completed' || row.warning);
   if (!active.length) {
-    // C37: an empty remote page used to be a dead end. Industry empty states
-    // (Manus/Devin) always answer "what do I do next"; the guidance here
-    // branches on the actual capability so it never advises a step the
-    // current deployment cannot take.
     const tr = el('tr');
-    const td = el('td', 'empty remote-empty');
+    const td = el('td', 'empty', t('No pending requests.'));
     td.colSpan = 5;
-    const onlineWorkers = state.workers.filter((worker) => !worker.stale);
-    const remotePlacements = new Set();
-    for (const worker of onlineWorkers) {
-      for (const placement of Array.isArray(worker.placements) ? worker.placements : []) {
-        if (placement && placement !== 'local' && placement !== 'local/default') remotePlacements.add(placement);
-      }
-    }
-    if (!onlineWorkers.length) {
-      td.appendChild(el('div', 'remote-empty-title', t('No executors are online right now.')));
-      td.appendChild(el('div', 'muted small', t('Remote intake needs at least one running worker. Local tasks do not require this page — start one from New task and it runs on this machine.')));
-      const workersLink = el('a', 'remote-empty-link', t('Check executors on the Workers page →'));
-      workersLink.href = '#workers';
-      td.appendChild(workersLink);
-    } else if (!remotePlacements.size) {
-      td.appendChild(el('div', 'remote-empty-title', t('Only this machine is available; no remote execution domains have joined.')));
-      td.appendChild(el('div', 'muted small', t('To run tasks on another machine, start a worker there bound to its own placement, then pick that placement when creating a task.')));
-      const intakeLink = el('a', 'remote-empty-link', t('Create a local task instead →'));
-      intakeLink.href = '#intake';
-      td.appendChild(intakeLink);
-    } else {
-      td.appendChild(el('div', 'remote-empty-title', t('No active remote intake requests.')));
-      td.appendChild(el('div', 'muted small', t('Remote executors are online ({count}). Create a task and choose a remote placement to see its intake progress here.', { count: remotePlacements.size })));
-      const intakeLink = el('a', 'remote-empty-link', t('Create a task →'));
-      intakeLink.href = '#intake';
-      td.appendChild(intakeLink);
-    }
     tr.appendChild(td);
     rows.appendChild(tr);
     return;
@@ -1300,10 +1196,10 @@ function renderTasks(warnings) {
 // Never serialize attachments, provider fields or edited approval payloads.
 const draftsKey = 'coder-console-drafts-v1';
 const drafts = new Map();
-function rememberDraft(id, text, project = '', files = [], intakeKey, placement, revision) {
+function rememberDraft(id, text, project = '', files = [], intakeKey, revision) {
   if (!state.token) return;
   drafts.delete(id);
-  if (text || project || files.length) drafts.set(id, { text, project, files, intakeKey, placement, revision, target: id ? undefined : agentHosts.selected() });
+  if (text || project || files.length) drafts.set(id, { text, project, files, intakeKey, revision, target: id ? undefined : agentHosts.selected() });
   while (drafts.size > 20) drafts.delete(drafts.keys().next().value);
   try {
     sessionStorage.setItem(draftsKey, JSON.stringify([...drafts]));
@@ -1324,9 +1220,8 @@ function rememberQuickDraft({ intakeKey } = {}) {
   const project = $('quickSource').value;
   // Never copy pasted credentials into session storage, including edits
   // mirrored from the advanced form.
-  const safe = !isCloneSource(project) || projectURL(project);
-  rememberDraft('', $('quickPrompt').value, safe ? project : '', [...missing, ...files], intakeKey,
-    safe && !agentHosts.selected() ? $('quickPlacement').value : '', projectPicker.revision());
+  const safe = projectPath(project) || projectURL(project);
+  rememberDraft('', $('quickPrompt').value, safe ? project : '', [...missing, ...files], intakeKey, projectPicker.revision());
 }
 
 function restoreTabDrafts() {
@@ -1340,9 +1235,12 @@ function restoreTabDrafts() {
   if (!home) return;
   agentHosts.restore(home.target);
   $('quickPrompt').value = home.text;
-  $('quickSource').value = home.project || '';
-  $('quickPlacement').value = agentHosts.selected() ? '' : home.placement || '';
-  if (home.revision?.path === home.project) projectPicker.rememberHead($('quickIntakeForm'), home.revision);
+  // A pre-upgrade pool draft may point to an unrelated checkout on this
+  // computer. Keep the prompt and file reminder, never reuse its project.
+  const project = typeof home.project === 'string' ? home.project : '';
+  $('quickSource').value = !home.placement && (projectPath(project) || projectURL(project)) ? project : '';
+  if (home.placement) setMessage(t('Choose the project again on the selected agent. Your task description was kept.'), false);
+  if (!home.placement && home.revision?.path === project) projectPicker.rememberHead($('quickIntakeForm'), home.revision);
   updateQuickContext();
   state.missingAttachments = Array.isArray(home.files) ? home.files : [];
   rememberQuickDraft(home);
@@ -3303,12 +3201,6 @@ document.addEventListener('change', (event) => {
   if (event.target && event.target.matches('select[name="approval_mode"]')) updateCreateFormPreviews();
 });
 
-document.addEventListener('input', (event) => {
-  if (event.target && (event.target.id === 'assignmentPlacement' || event.target.id === 'assignmentSource') && state.selectedDetail) {
-    renderAssignmentControls(state.selectedDetail);
-  }
-});
-
 // updateCreateFormPreviews resolves "service default" selections in the quick
 // and advanced creation forms into the actual effective posture before the
 // task exists — the C16 contract that the operator never has to run first to
@@ -3344,11 +3236,6 @@ function updateCreateFormPreviews() {
     input.placeholder = model ? t('Service default: {model}', { model }) : t('service default');
   });
   document.querySelectorAll('select[name="approval_mode"]').forEach((select) => {
-    let note = select.parentElement.querySelector('.approval-mode-note');
-    if (!note) {
-      note = el('div', 'approval-mode-note muted small');
-      select.parentElement.appendChild(note);
-    }
     if (select.closest('#quickIntakeForm, #intakeForm')) {
       // A paired request never silently inherits "no confirmation" from
       // another machine, including after a form reset or draft restore.
@@ -3357,6 +3244,16 @@ function updateCreateFormPreviews() {
       if (remote && !select.value) select.value = 'ask';
     }
     const chosen = select.value || info.default_approval_mode || 'ask';
+    if (select.id === 'quickApproval') {
+      const label = t('Service default: ') + approvalModeLabel(info.default_approval_mode);
+      if (select.options[0].textContent !== label) select.options[0].textContent = label;
+      return;
+    }
+    let note = select.parentElement.querySelector('.approval-mode-note');
+    if (!note) {
+      note = el('div', 'approval-mode-note muted small');
+      select.parentElement.appendChild(note);
+    }
     const meta = approvalModeMeta(chosen);
     const prefix = select.value ? '' : t('Service default: ');
     note.textContent = prefix + meta.label + ' — ' + meta.copy;
@@ -4317,15 +4214,7 @@ function renderRestoreHistory(entries, historyError) {
   }
 }
 
-function renderAssignmentControls(detail) {
-  const meta = $('assignmentMeta');
-  const hint = $('assignmentHint');
-  const input = $('assignmentPlacement');
-  const sourceInput = $('assignmentSource');
-  const migrate = $('assignmentMigrateButton');
-  const reinstate = $('assignmentReinstateButton');
-  const revoke = $('assignmentRevokeButton');
-  const chatRetire = $('chatRetireButton');
+function renderTaskOperations(detail) {
   const migrationMeta = $('migrationMeta');
   const migrationHint = $('migrationHint');
   const migrationRetry = $('migrationRetryButton');
@@ -4333,40 +4222,7 @@ function renderAssignmentControls(detail) {
   const migrationCancel = $('migrationCancelButton');
   const migration = detail && detail.migration;
   const migrationActive = !!migration && migration.state !== 'completed' && migration.state !== 'failed' && migration.state !== 'unlock_failed' && migration.state !== 'cancelled';
-  const migrationUnresolved = !!migration && migration.state !== 'completed' && migration.state !== 'cancelled';
-  if (!detail) {
-    meta.textContent = '';
-    hint.textContent = '';
-    migrationMeta.textContent = '';
-    migrationHint.textContent = '';
-    input.value = '';
-    input.dataset.taskId = '';
-    sourceInput.value = '';
-    sourceInput.dataset.taskId = '';
-    migrate.disabled = reinstate.disabled = revoke.disabled = migrationRetry.disabled = migrationUnlock.disabled = migrationCancel.disabled = true;
-    return;
-  }
-  if (input.dataset.taskId !== detail.task_id) {
-    input.dataset.taskId = detail.task_id;
-    input.value = detail.remote_placement || detail.assignment_placement || '';
-    sourceInput.dataset.taskId = detail.task_id;
-    sourceInput.value = detail.assignment_placement || detail.remote_placement || '';
-  }
-  if (!detail.assignment_state) {
-    meta.textContent = 'No durable assignment row exists for this task identity.';
-    hint.textContent = detail.remote ? 'Wait for worker synchronization to import the first assignment.' : 'Assignment rows are created on the first placement-bound durable admission or explicit retirement.';
-  } else {
-    const placement = detail.assignment_placement || '(no authorized execution domain)';
-    meta.textContent = detail.assignment_state + ' · revision ' + detail.assignment_revision + ' · placement ' + placement + (detail.assignment_updated_at ? ' · updated ' + detail.assignment_updated_at : '');
-    if (detail.remote_placement && detail.assignment_placement && detail.remote_placement !== detail.assignment_placement) {
-      hint.textContent = 'Heartbeat placement differs from the durable assignment; explicit migration is required before new input can be admitted.';
-    } else if (detail.assignment_state === 'revoked') {
-      hint.textContent = 'Retired: rediscovery and new input are blocked until reinstatement to a scanned target domain.';
-    } else {
-      hint.textContent = 'Active assignment authorizes new input for the named execution domain only.';
-    }
-  }
-  const retired = detail.assignment_state === 'revoked';
+  $('existingMigration').hidden = !migration;
   if (migration) {
     const pieces = [migration.state, 'revision ' + migration.revision, 'source ' + migration.source_placement, 'target ' + migration.target_placement];
     if (migration.checkpoint_id) pieces.push('checkpoint ' + migration.checkpoint_id);
@@ -4388,51 +4244,28 @@ function renderAssignmentControls(detail) {
     migrationMeta.textContent = 'No checkout migration row.';
     migrationHint.textContent = 'Migration freezes new input, drains admitted work, then transports checkpoint and review artifacts explicitly.';
   }
-  migrationRetry.disabled = state.mutatingAssignment || !migration || (migration.state !== 'failed' && migration.state !== 'unlock' && migration.state !== 'unlock_failed');
-  migrationUnlock.disabled = state.mutatingAssignment || !migration || !migration.target_safety_checkpoint || (migration.state !== 'failed' && migration.state !== 'unlock_failed');
-  migrationCancel.disabled = state.mutatingAssignment || !migration || migration.state === 'completed' || migration.state === 'cancelled' || migration.state === 'exporting' || migration.state === 'importing' || migration.state === 'imported' || migration.state === 'unlock' || migration.state === 'unlocking' || migration.state === 'unlock_failed' || migration.state === 'cancelling' || !!migration.target_safety_checkpoint;
-  const migrationTarget = input.value.trim();
-  const migrationSource = sourceInput.value.trim();
-  const migrationSameSource = !!(migrationTarget && migrationSource && migrationTarget === migrationSource);
-  migrate.disabled = state.mutatingAssignment || retired || migrationUnresolved || !migrationTarget || migrationSameSource;
-  migrate.title = migrationSameSource
-    ? t('Target is already the current execution domain — nothing would move. Choose a different online domain.')
-    : (!migrationTarget ? t('Enter the target execution domain first.') : '');
-  hint.textContent = migrationSameSource
-    ? t('Source and target are the same execution domain; migration is unavailable because there is nothing to move.')
-    : hint.textContent;
-  reinstate.disabled = state.mutatingAssignment || !retired || migrationUnresolved;
-  revoke.disabled = state.mutatingAssignment || retired || migrationUnresolved;
-  if (chatRetire) {
-    // Keep one primary presentation of the destructive lifecycle action. When
-    // Advanced is relevant it owns the full assignment/migration workspace;
-    // otherwise the collapsed Task context still preserves the operator's only
-    // console path to retire future input for this task identity.
-    const operationsTab = $('detailTabOperations');
-    chatRetire.hidden = !!(operationsTab && !operationsTab.hidden);
-    chatRetire.disabled = revoke.disabled;
-  }
+  migrationRetry.disabled = state.mutatingMigration || !migration || (migration.state !== 'failed' && migration.state !== 'unlock' && migration.state !== 'unlock_failed');
+  migrationUnlock.disabled = state.mutatingMigration || !migration || !migration.target_safety_checkpoint || (migration.state !== 'failed' && migration.state !== 'unlock_failed');
+  migrationCancel.disabled = state.mutatingMigration || !migration || migration.state === 'completed' || migration.state === 'cancelled' || migration.state === 'exporting' || migration.state === 'importing' || migration.state === 'imported' || migration.state === 'unlock' || migration.state === 'unlocking' || migration.state === 'unlock_failed' || migration.state === 'cancelling' || !!migration.target_safety_checkpoint;
   const archiveButton = $('chatArchiveButton');
   if (archiveButton) {
     const archived = !!(detail && detail.archived_at);
     archiveButton.hidden = !(detail && detail.task_id) || !!detail.remote;
-    archiveButton.disabled = state.mutatingAssignment || state.archivingTask;
+    archiveButton.disabled = state.mutatingMigration || state.archivingTask;
     archiveButton.textContent = archived ? t('Restore to active list') : t('Archive session');
     archiveButton.title = archived
       ? t('Bring this session back into the daily list. Nothing about its execution state changes.')
       : t('Move this session out of the daily list into the archived group. Running work continues; archiving is housekeeping, not resource control.');
   }
-  input.disabled = state.mutatingAssignment || migrationUnresolved;
-  sourceInput.disabled = input.disabled;
 }
 
 async function mutateMigration(action) {
   const detail = state.selectedDetail;
-  if (!detail || state.mutatingAssignment) return;
+  if (!detail || state.mutatingMigration) return;
   if (action === 'cancel' && !confirm('Cancel checkout migration for ' + detail.task_id + ' while no worker owns a package step?')) return;
   if (action === 'unlock' && !confirm('Rollback the target checkout and workspace metadata for ' + detail.task_id + ' to the recorded pre-import safety checkpoint, then release routing back to the source?')) return;
-  state.mutatingAssignment = true;
-  renderAssignmentControls(detail);
+  state.mutatingMigration = true;
+  renderTaskOperations(detail);
   try {
     const result = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/migration/' + action, { method: 'POST' });
     setMessage(result.notice || 'migration updated', false);
@@ -4441,8 +4274,8 @@ async function mutateMigration(action) {
   } catch (err) {
     setMessage(err.message);
   } finally {
-    state.mutatingAssignment = false;
-    if (state.selectedDetail) renderAssignmentControls(state.selectedDetail);
+    state.mutatingMigration = false;
+    if (state.selectedDetail) renderTaskOperations(state.selectedDetail);
   }
 }
 
@@ -4463,37 +4296,9 @@ async function toggleArchiveTask() {
     setMessage(err.message);
   } finally {
     state.archivingTask = false;
-    if (state.selectedDetail) renderAssignmentControls(state.selectedDetail);
+    if (state.selectedDetail) renderTaskOperations(state.selectedDetail);
   }
 }
-
-async function mutateAssignment(action) {
-  const detail = state.selectedDetail;
-  if (!detail || state.mutatingAssignment) return;
-  const placement = $('assignmentPlacement').value.trim();
-  const source = $('assignmentSource').value.trim();
-  if (action === 'revoke' && !confirm(t('Retire durable assignment for {task}? New input and rediscovery will stay blocked until explicit reinstatement. Remote files and already queued work are not deleted.', { task: detail.task_id }))) return;
-  if (action !== 'revoke' && !placement) {
-    setMessage('target execution-domain placement is required');
-    return;
-  }
-  state.mutatingAssignment = true;
-  renderAssignmentControls(detail);
-  try {
-    const options = { method: 'POST' };
-    if (action !== 'revoke') options.body = action === 'migrate' ? { placement, source } : { placement };
-    const result = await api('/coder/v1/tasks/' + encodeURIComponent(detail.task_id) + '/assignment/' + action, options);
-    setMessage(result.notice || 'assignment updated', false);
-    await refreshDetail(true);
-    refreshTasks();
-  } catch (err) {
-    setMessage(err.message);
-  } finally {
-    state.mutatingAssignment = false;
-    if (state.selectedDetail) renderAssignmentControls(state.selectedDetail);
-  }
-}
-
 
 function publicationTimeText(value) {
   if (!value) return '—';
@@ -4669,13 +4474,12 @@ function detailTabsRelevant(detail) {
   // every tab remains available whenever its evidence or control is meaningful,
   // while successful run bookkeeping, empty artifact skeletons, non-issue
   // delivery chrome, and healthy unrouted local metadata stay out of the
-  // conversation. Retirement stays reachable through the collapsed Task
-  // context instead of forcing every routed task to expose Advanced chrome.
+  // conversation. Only an existing migration needs its recovery controls.
   return {
     runs: activeThread || !!runsState.error || runs.some((run) => cancelableRun(run) || run.error || run.status === 'failed' || run.status === 'outcome_unknown'),
     artifacts,
     delivery: !!detail.issue_url || published,
-    operations: (artifacts && restoreActionable) || !!detail.remote || detail.assignment_state === 'revoked' || !!migration ||
+    operations: (artifacts && restoreActionable) || !!migration ||
       (detail.restore_history || []).length > 0 || !!detail.restore_history_error,
   };
 }
@@ -5366,7 +5170,7 @@ function renderDetail(refresh = false) {
   sourceReview.sync(detail);
   renderBranchLineage(detail);
   studio.sync(detail);
-  renderAssignmentControls(detail);
+  renderTaskOperations(detail);
   renderPublication(detail);
   if (!detail) {
     const title = state.selected ? selectedTitle() : t('New conversation');
@@ -5390,7 +5194,8 @@ function renderDetail(refresh = false) {
   metaRow(dl, 'task', detail.task_id);
   metaRow(dl, 'status', (thread.status || 'unknown') + (thread.pending && thread.pending.length ? ' · ' + thread.pending.length + ' pending' : ''));
   metaRow(dl, 'thread', detail.thread_id);
-  metaRow(dl, 'repository', detail.repository);
+  metaRow(dl, 'repository', detail.clone_url || detail.repository);
+  if (detail.clone_branch) metaRow(dl, 'branch', detail.clone_branch);
   metaRow(dl, 'workspace', detail.workspace);
   metaRow(dl, 'model', detail.model);
   metaRow(dl, 'approval mode', detail.approval_mode ? approvalModeLabel(detail.approval_mode) : detail.approval_mode);
@@ -7918,9 +7723,9 @@ const intakeDraft = form => intakeFields(new FormData(form), form.id === 'quickI
 function carryQuickDraftToAdvanced() {
   const advanced = $('intakeForm');
   transferIntakeDraft($('quickIntakeForm'), advanced);
-  const { placement, clone_url, approval_mode, model, issue_url } = advanced.elements;
+  const { approval_mode, model, issue_url } = advanced.elements;
   projectPicker.refresh();
-  if (placement.value || clone_url.value || approval_mode.value || model.value || issue_url.value) {
+  if (approval_mode.value || model.value || issue_url.value) {
     advanced.querySelector('.advanced-options').open = true;
   }
 }
@@ -7931,17 +7736,16 @@ function transferIntakeDraft(from, to) {
   const source = intakeDraft(from);
   const target = intakeDraft(to);
   const project = source.clone_url || source.repo || '';
-  // A single project field cannot represent two paths or an issue, and must
-  // never silently reinterpret a repo as a clone URL (or vice versa).
-  const unsupported = home && (source.issue_url || (source.repo && source.clone_url) ||
-    (project && isCloneSource(project) !== !!source.clone_url));
+  // Never put an unchecked URL (possibly containing a token) in
+  // the home draft, or discard an issue supplied in the full editor.
+  const unsupported = home && (source.issue_url || project && !projectPath(project) && !projectURL(project));
   const conflict = Object.keys(target).length && JSON.stringify(target) !== mirroredIntake;
   if (unsupported || conflict || quickAttachments().length || state.missingAttachments?.length) {
     mirroredIntake = '';
     setMessage(t('Home and More task options have separate drafts. Check the project and settings before starting.'), false);
     return;
   }
-  for (const key of ['prompt', 'placement', 'approval_mode', 'model']) to.elements[key].value = source[key] || '';
+  for (const key of ['prompt', 'approval_mode', 'model']) to.elements[key].value = source[key] || '';
   if (home) {
     to.elements.source.value = project;
     projectPicker.rememberHead(to, projectPicker.revision(from));
@@ -7949,8 +7753,7 @@ function transferIntakeDraft(from, to) {
     rememberQuickDraft();
     updateQuickSubmit();
   } else {
-    to.elements.repo.value = source.repo || '';
-    to.elements.clone_url.value = source.clone_url || '';
+    to.elements.repo.value = project;
     projectPicker.rememberHead(to, projectPicker.revision(from));
   }
   mirroredIntake = JSON.stringify(source);
@@ -7979,7 +7782,7 @@ function clearIntakeDrafts(submitted, sentDraft) {
     $('attachmentReminder').classList.add('hidden');
     quick.reset();
     quick.elements.model.value = '';
-    quick.elements.source.value = quick.elements.placement.value = '';
+    quick.elements.source.value = '';
     closeQuickPanels();
     renderAttachChips();
   }
@@ -7987,31 +7790,15 @@ function clearIntakeDrafts(submitted, sentDraft) {
   updateCreateFormPreviews();
 }
 
-function isCloneSource(source) {
-  return /^(https?|ssh|file):\/\//.test(source) || source.startsWith('git@');
-}
-
-function intakeFields(data, useCombinedSource) {
+function intakeFields(data, quick) {
+  const source = String(data.get(quick ? 'source' : 'repo') || '').trim();
   const body = {
-    repo: String(data.get('repo') || '').trim(),
-    clone_url: String(data.get('clone_url') || '').trim(),
-    placement: String(data.get('placement') || '').trim(),
     prompt: String(data.get('prompt') || ''),
     issue_url: String(data.get('issue_url') || '').trim(),
     model: String(data.get('model') || '').trim(),
     approval_mode: String(data.get('approval_mode') || '').trim(),
   };
-  if (useCombinedSource) {
-    const source = String(data.get('source') || '').trim();
-    body.repo = '';
-    body.clone_url = '';
-    // The home composer uses one low-friction source field because most
-    // operators think in terms of "the checkout" rather than the transport.
-    // Remote-looking values become clone URLs; everything else remains the
-    // safer local absolute-path interpretation and is validated server-side.
-    if (isCloneSource(source)) body.clone_url = source;
-    else body.repo = source;
-  }
+  if (source) body[isCloneSource(source) ? 'clone_url' : 'repo'] = source;
   for (const key of Object.keys(body)) {
     if (typeof body[key] === 'string' && !body[key].trim()) delete body[key];
   }
@@ -8022,45 +7809,42 @@ function intakePayloadFromForm(data, useCombinedSource) {
   const body = intakeFields(data, useCombinedSource);
   if (!body.prompt && !body.issue_url) return { error: t('describe the task or provide an issue URL before starting coder') };
   if (body.prompt && body.issue_url) return { error: t('pass either a task prompt or an issue URL, not both') };
-  if (agentHosts.selected() && (body.clone_url || body.placement)) {
-    return { error: t('Choose an existing folder on the host. Worker pools and clone URLs are separate.') };
+  if (body.clone_url) {
+    const problem = cloneProblem(body.clone_url);
+    if (problem) return { error: problem, field:'clone_url' };
+    if (projectURL(body.clone_url) !== body.clone_url) {
+      return { error:t('Check the expanded SSH address before using it.'), field:'clone_url', expanded:projectURL(body.clone_url) };
+    }
   }
-  if (!body.placement && body.clone_url) return { error: t('clone intake requires a target execution-domain placement') };
-  if (body.placement && Boolean(body.repo) === Boolean(body.clone_url)) return { error: t('remote intake requires exactly one of repository path or clone URL') };
   return { body };
 }
 
 // Keep the actual submission target visible even after its editor closes.
 function updateQuickContext() {
-  const { source, placement, approval_mode: approval } = $('quickIntakeForm').elements;
+  const { source, approval_mode: approval } = $('quickIntakeForm').elements;
   const context = $('quickContext');
   context.replaceChildren();
-  const chip = (button, text, tone = '', title = text) => {
-    const edit = el('button', 'ghost quick-chip ' + tone);
-    edit.type = 'button';
-    edit.title = title;
-    edit.append(button.querySelector('svg').cloneNode(true), el('span', '', text));
-    edit.addEventListener('click', () => {
-      button.focus();
-      button.click();
-    });
-    context.append(edit);
-    return edit;
-  };
   const project = source.value.trim();
   $('projectToggle').classList.toggle('configured', !!project);
-  const target = placement.value.trim();
   if (project) {
-    const name = project.split(/[\\/]/).filter(Boolean).pop() || project;
-    const edit = chip($('projectToggle'), name, 'quick-project', target ? target + ' · ' + project : project);
-    if (isCloneSource(project)) edit.firstChild.replaceWith(workIcon('branch'));
+    const clone = isCloneSource(project);
+    const name = clone ? gitProjectName(project) : project.split(/[\\/]/).filter(Boolean).pop() || project;
+    const edit = el('button', 'ghost quick-chip quick-project');
+    edit.type = 'button';
+    edit.title = project;
+    edit.append(workIcon(clone ? 'branch' : 'folder'), el('span', '', name));
+    if (clone) edit.append(el('span','project-branch',t('Clone')));
+    edit.addEventListener('click', () => {
+      $('projectToggle').focus();
+      $('projectToggle').click();
+    });
     const head = projectPicker.revision();
     if (head) {
       const short = head.commit.slice(0,8);
       edit.title += ' · ' + (head.branch || 'HEAD') + ' · ' + short;
       edit.append(workIcon('branch'), el('span', 'project-branch', head.branch || short));
     }
-    edit.setAttribute('aria-label', t('Change project · {path}', {path:edit.title}));
+    edit.setAttribute('aria-description', t('Change project · {path}', {path:edit.title}));
     const group = el('div', 'selected-project');
     const remove = el('button', 'ghost quick-remove-project');
     remove.type = 'button';
@@ -8076,10 +7860,13 @@ function updateQuickContext() {
   projectPicker.refresh();
   const mode = approval.value || (agentHosts.selected() ? 'ask' : state.serviceInfo?.default_approval_mode);
   const meta = approvalModeMeta(mode);
-  if (approval.value || meta.danger || meta.caution) {
-    chip($('quickOptions'), meta.label, meta.danger ? 'danger' : meta.caution ? 'caution' : '');
-  }
-  $('quickOptions').classList.toggle('configured', !!approval.value);
+  const option = $('quickOptions');
+  const label = approval.value ? meta.label : t('Service default: ') + meta.label;
+  $('quickPermissionLabel').textContent = meta.label;
+  option.title = label + ' · ' + meta.copy;
+  option.classList.toggle('danger', !!meta.danger);
+  option.classList.toggle('caution', !!meta.caution);
+  approval.setAttribute('aria-label', t('Approval') + ' · ' + label);
 }
 
 function shortModel(spec) {
@@ -8160,7 +7947,7 @@ function positionQuickPanel(panel) {
   const x = viewport?.offsetLeft || 0;
   const model = panel.id === 'quickModelPanel';
   const trigger = panel.id === 'projectFields' ? $('projectToggle') : panel.id === 'agentPicker' ? $('agentChoice') : model && $('quickModel').hidden
-    ? $('setupNotice').querySelector('[popovertarget]') : $(model ? 'quickModel' : 'quickOptions');
+    ? $('setupNotice').querySelector('[popovertarget]') : $('quickModel');
   const box = trigger.getBoundingClientRect();
   const left = width <= 760 ? x + (width - panel.offsetWidth) / 2 : model ? box.right - panel.offsetWidth : box.left;
   panel.style.left = Math.max(x + 10, Math.min(x + width - panel.offsetWidth - 10, left)) + 'px';
@@ -8230,13 +8017,7 @@ function installInlineQuickPanels() {
 
 function installQuickControls() {
   const form = $('quickIntakeForm');
-  const approval = form.elements.approval_mode;
   projectPicker.install();
-  $('quickResetOptions').addEventListener('click', () => {
-    approval.value = '';
-    updateCreateFormPreviews();
-    approval.focus();
-  });
   const model = $('quickCustomModel');
   const apply = () => {
     const spec = model.value.trim();
@@ -8319,7 +8100,10 @@ function updateQuickSubmit(event) {
   const held = openingReceipt.active();
   $('intakeForm').querySelector('button[type="submit"]').disabled = busy || held;
   form.setAttribute('aria-busy', String(sending || reading));
-  $('quickFeedback').textContent = busy ? t('Starting task…') : reading ? t('Reading attachments…') : '';
+  const feedback = form.dataset.progress || t('Starting task…');
+  $('quickFeedback').textContent = sending ? feedback : reading ? t('Reading attachments…') : '';
+  const advanced = $('intakeForm');
+  $('advancedFeedback').textContent = advanced.dataset.intakeSubmitting ? advanced.dataset.progress || t('Starting task…') : '';
   $('quickAttachButton').disabled = sending || reading;
   $('emptyIntakeButton').disabled = sending || reading || !!quickAttachments().length;
   $('emptyIntakeButton').title = quickAttachments().length ? t('Remove attachments before switching to advanced options.') : '';
@@ -8347,12 +8131,22 @@ function intakeFieldErrorCopy(code) {
       return t('No folder exists at this path on this machine — check for typos, or leave it empty to create a fresh workspace.');
     case 'repo_not_directory':
       return t('This path is a file, not a folder — point at the project folder itself.');
-    case 'clone_requires_placement':
-      return t('A Clone URL needs a target execution domain; choose a placement or remove the URL.');
+    case 'clone_invalid':
+      return t('Use a Git URL without credentials, query or fragment.');
+    case 'clone_conflict':
+      return t('Choose either a folder path or a Git URL.');
+    case 'clone_timeout':
+      return t('Cloning timed out. Check the connection on the selected machine, then try again.');
+    case 'clone_empty':
+      return t('The default branch has no readable commit. Check the branch or push the first commit.');
+    case 'clone_failed':
+      return t('Could not clone. Check the URL and make sure the selected machine has network access and Git permissions.');
+    case 'clone_workspace':
+      return t('Could not prepare the checkout. Check disk space and permissions on the selected machine.');
     case 'empty_in_place':
       return t('A brand-new empty workspace cannot be in-place; in-place needs an existing project path.');
     case 'issue_needs_repo':
-      return t('Issue intake needs a repository path or a remote clone placement so the task has code to work on.');
+      return t('Add a project folder or Git URL to work on an issue.');
     case 'remote_in_place':
       return t('Remote intake does not support in-place workspaces.');
     default:
@@ -8373,11 +8167,11 @@ function showIntakeFieldError(form, err) {
   clearIntakeFieldError(form);
   if (!err || !err.field) return false;
   const copy = intakeFieldErrorCopy(err.code) || err.message;
-  let input = form.querySelector('[name="' + err.field + '"]');
+  let input = err.field === 'clone_url' ? form.elements.repo : form.elements.namedItem(err.field);
   if (!input && (err.field === 'repo' || err.field === 'clone_url')) input = form.querySelector('[name="source"]');
   if (!input) return false;
-  if (input.id === 'quickSource' || input.id === 'quickPlacement') {
-    projectPicker.fieldError(copy, input.id === 'quickPlacement', err.code);
+  if (input.id === 'quickSource') {
+    projectPicker.fieldError(copy, err.code);
     return true;
   }
   if (form.id === 'quickIntakeForm') {
@@ -8422,7 +8216,7 @@ async function postIntake(form, body, result) {
   updateQuickSubmit();
   try {
     clearIntakeFieldError(form);
-    if (body.repo && !target && !body.placement && !body.in_place) {
+    if (body.repo && !target && !body.in_place) {
       // A typed path in the advanced editor or an older tab draft can
       // lack a checked revision. Verify its scope before uploading files.
       const head = projectPicker.revision(form);
@@ -8432,12 +8226,12 @@ async function postIntake(form, body, result) {
     if (target && !await reviewAgentInput(agentHosts.current(), body, files)) return;
     if (connection !== state.connection || target !== agentHosts.selected()) return;
     // The advanced editor stays editable during a project check. Do not
-    // send a previous folder, prompt or placement after the operator edits it.
+    // send an outdated project or prompt after the operator edits it.
     if (!unchanged()) {
       setMessage(t('Your draft changed during review. Nothing was sent. Check the project and start again.'), false);
       return;
     }
-    const receipts = !body.placement && (target || state.serviceInfo?.intake_receipts !== false);
+    const receipts = target || state.serviceInfo?.intake_receipts !== false;
     if (files.length) {
       const uploaded = await stageQuickAttachments(files, target, receipts, connection);
       if (receipts) body.uploads = uploaded;
@@ -8445,6 +8239,10 @@ async function postIntake(form, body, result) {
       $('quickFeedback').textContent = t('Starting task…');
     }
     if (connection !== state.connection || target !== agentHosts.selected()) return;
+    if (body.clone_url) {
+      form.dataset.progress = t('Cloning {name} on {host}…', {name:gitProjectName(body.clone_url), host:agentHosts.label(target)});
+      updateQuickSubmit();
+    }
     if (receipts) body.request_id = openingReceipt.hold(target, form, unchanged);
     const out = await api('/coder/v1/tasks/intake', { method: 'POST', body, target });
     if (connection !== state.connection) return;
@@ -8458,17 +8256,7 @@ async function postIntake(form, body, result) {
       result.textContent = JSON.stringify(out, null, 2);
     }
     clearIntakeDrafts(form, sentDraft);
-    if (out.target_placement || !out.task_id) {
-      setMessage(out.status === 'pending' ? t('remote intake queued') : t('task queued'), false);
-    }
-    if (out.target_placement) {
-      // Remote intake is accepted before the target worker clones and
-      // registers a workspace. Selecting the task immediately would ask the
-      // task-detail endpoint for metadata that legitimately does not exist
-      // yet; the provisioning table is the truthful pending-request view.
-      setView('remote');
-      refreshTasks();
-    } else if (out.task_id) {
+    if (out.task_id) {
       openCreatedTask(out.task_id);
       showChatNotice(!target ? t('task queued') : agentHosts.current()?.info?.independent_agent
         ? t('{host} received the task. Its operator confirms it can run independently. Approval pauses work.', {host:agentHosts.label(target)})
@@ -8476,7 +8264,7 @@ async function postIntake(form, body, result) {
     } else refreshTasks();
   } catch (err) {
     if (connection !== state.connection) return;
-    if (!body.request_id && err.field === 'repo' && !unchanged()) {
+    if (!body.request_id && (err.field === 'repo' || err.field === 'clone_url') && !unchanged()) {
       setMessage(t('Your draft changed during review. Nothing was sent. Check the project and start again.'), false);
       return;
     }
@@ -8490,6 +8278,7 @@ async function postIntake(form, body, result) {
     } else rejection = err;
   } finally {
     delete form.dataset.intakeSubmitting;
+    delete form.dataset.progress;
     updateQuickSubmit();
   }
   // A fast rejection can arrive before the browser blurs a disabled
@@ -8503,28 +8292,14 @@ async function submitIntake(event) {
   event.preventDefault();
   if (intakeSubmitting() || state.readingAttachments) return;
   const form = event.currentTarget;
-  const { repo, clone_url, placement } = form.elements;
-  if (!agentHosts.selected()) {
-    if (clone_url.value.trim()) {
-      if (repo.value.trim()) return showIntakeFieldError(form, {field:'clone_url', message:t('Choose either a folder path or a Git URL.')});
-      const source = projectURL(clone_url.value.trim());
-      if (!source) return showIntakeFieldError(form, {field:'clone_url', message:t('Use a Git URL without credentials, query or fragment.')});
-      if (source !== clone_url.value.trim()) {
-        clone_url.value = source;
-        clone_url.dispatchEvent(new Event('input', {bubbles:true}));
-        clone_url.closest('details').open = true;
-        clone_url.focus();
-        setMessage(t('Check the expanded SSH address before using it.'), false);
-        return;
-      }
-      if (!placement.value.trim()) return showIntakeFieldError(form, {field:'placement', message:t('Choose the worker that will open this project.')});
-    } else if (placement.value.trim() && !repo.value.trim()) {
-      return showIntakeFieldError(form, {field:'repo', message:t('Enter a folder on the worker or a Git URL in advanced options.')});
-    }
-  }
   const parsed = intakePayloadFromForm(new FormData(form), false);
   if (parsed.error) {
-    setMessage(parsed.error);
+    if (parsed.expanded) {
+      form.elements.repo.value = parsed.expanded;
+      form.elements.repo.dispatchEvent(new Event('input', {bubbles:true}));
+    }
+    if (parsed.field) showIntakeFieldError(form, {field:parsed.field, message:parsed.error});
+    else setMessage(parsed.error);
     return;
   }
   await postIntake(form, parsed.body, $('intakeResult'));
@@ -8658,14 +8433,15 @@ async function submitQuickIntake(event) {
     if (!form.elements.prompt.value.trim()) {
       setMessage(parsed.error);
       $('quickPrompt').focus();
-    } else projectPicker.fieldError(parsed.error, !form.elements.placement.value.trim());
+    } else if (parsed.expanded) {
+      projectPicker.show();
+      $('projectEntry').value = parsed.expanded;
+      $('projectEntry').dispatchEvent(new Event('input',{bubbles:true}));
+      $('projectHint').textContent = parsed.error;
+    } else projectPicker.fieldError(parsed.error);
     return;
   }
-  if (parsed.body.placement && quickAttachments().length) {
-    projectPicker.fieldError(t('Remove attached files before using a remote worker.'));
-    return;
-  }
-  if (!agentHosts.selected() && state.serviceInfo?.model_setup_required && !parsed.body.placement && !parsed.body.model) {
+  if (!agentHosts.selected() && state.serviceInfo?.model_setup_required && !parsed.body.model) {
     $('setupNotice').querySelector('button').click();
     $('modelNameInput').focus();
     return;
@@ -9029,7 +8805,6 @@ function resetOperationalReadModels() {
   state.workerDiagnostics = '';
   state.workerRemoteSyncError = '';
   state.workerFetchError = '';
-  state.workerNotice = '';
   state.decommissionedPlacements = [];
   state.provisions = [];
   state.provisionFetchError = '';
@@ -9073,7 +8848,6 @@ function resetOperationalReadModels() {
   state.reviewedEvidenceDigests.clear();
   state.selected = '';
   state.selectedDetail = null;
-  $('workerNotice').textContent = defaultWorkerNotice;
   renderWorkers();
   renderProvisions();
   renderIssueWatches();
@@ -10322,7 +10096,7 @@ function install() {
   $('intakeForm').addEventListener('submit', submitIntake);
   $('intakeForm').addEventListener('input', event => {
     const field = event.target;
-    if (field.classList.contains('field-invalid') || ['repo','clone_url','placement'].includes(field.name)) {
+    if (field.classList.contains('field-invalid') || field.name === 'repo') {
       clearIntakeFieldError(event.currentTarget);
     }
   });
@@ -10373,45 +10147,6 @@ function install() {
   document.querySelectorAll('[data-suggested-prompt]').forEach((button) => {
     button.addEventListener('click', () => insertTemplate(button.dataset.suggestedPrompt));
   });
-  // C38: automation cost is previewed live before creation. The panel reads
-  // the same fields the submit will use, so the operator learns — before
-  // committing — that the first poll admits every currently-open labeled
-  // issue, not just future ones, and how often the service checks.
-  const watchForm = $('issueWatchForm');
-  const updateWatchPreview = () => {
-    const panel = $('issueWatchPreview');
-    if (!panel || !watchForm) return;
-    const repo = (watchForm.repo.value || '').trim();
-    const label = (watchForm.label.value || '').trim() || 'coder';
-    const placement = (watchForm.placement.value || '').trim();
-    if (!repo) {
-      panel.classList.add('hidden');
-      return;
-    }
-    panel.classList.remove('hidden');
-    const lines = [];
-    if (state.issueWatchPollSeconds === 0) {
-      lines.push(t('Warning: hosted issue polling is disabled on this service — this watch will never run on its own.'));
-    } else if (state.issueWatchPollSeconds) {
-      lines.push(t('Polls GitHub every {seconds}s for open issues labeled {label} in {repo}.', { seconds: state.issueWatchPollSeconds, label, repo }));
-    } else {
-      lines.push(t('Polls GitHub for open issues labeled {label} in {repo}.', { label, repo }));
-    }
-    lines.push(t('The first poll covers every currently open matching issue — each becomes its own task, not just issues opened later.'));
-    if (placement) {
-      lines.push(t('Tasks execute on placement {placement}; review its executors are online before creating.', { placement }));
-    } else {
-      lines.push(t('No placement set: creation will be rejected because issue tasks require a remote execution domain.'));
-    }
-    lines.push(t('To trial safely: label one test issue first, watch its task appear below, then label the rest.'));
-    panel.textContent = '';
-    for (const line of lines) panel.appendChild(el('div', 'issue-watch-preview-line', line));
-  };
-  for (const field of ['repo', 'label', 'placement']) {
-    if (watchForm[field]) watchForm[field].addEventListener('input', updateWatchPreview);
-  }
-  updateWatchPreview();
-  $('issueWatchForm').addEventListener('submit', submitIssueWatch);
   $('revisionForm').addEventListener('submit', submitRevision);
   $('approvalModeSelect').addEventListener('change', changeApprovalMode);
   $('deliveryModeSelect').addEventListener('change', updateRevisionControls);
@@ -10472,10 +10207,6 @@ function install() {
     setDetailTab(target);
     if (target === 'artifacts') openPatchReviewByDefault();
   });
-  $('assignmentMigrateButton').addEventListener('click', () => mutateAssignment('migrate'));
-  $('assignmentReinstateButton').addEventListener('click', () => mutateAssignment('reinstate'));
-  $('assignmentRevokeButton').addEventListener('click', () => mutateAssignment('revoke'));
-  $('chatRetireButton').addEventListener('click', () => mutateAssignment('revoke'));
   $('chatArchiveButton').addEventListener('click', () => toggleArchiveTask());
   $('migrationRetryButton').addEventListener('click', () => mutateMigration('retry'));
   $('migrationUnlockButton').addEventListener('click', () => mutateMigration('unlock'));

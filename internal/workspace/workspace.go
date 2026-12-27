@@ -60,6 +60,8 @@ type Workspace struct {
 
 	ID           string `json:"task_id"`
 	Repository   string `json:"repository"`
+	CloneURL     string `json:"clone_url,omitempty"`
+	CloneBranch  string `json:"clone_branch,omitempty"`
 	Path         string `json:"workspace"`
 	Base         string `json:"base_commit"`
 	InPlace      bool   `json:"in_place"`
@@ -238,7 +240,7 @@ func RepositoryRoot(ctx context.Context, path string) (string, error) {
 // exact task directory is created with no-replace semantics, so a duplicate ID
 // fails rather than merging two independent task records.
 func PrepareWithID(ctx context.Context, dir, state string, inPlace bool, id string) (Workspace, error) {
-	return prepare(ctx, dir, state, inPlace, id, "", "")
+	return prepare(ctx, dir, state, inPlace, id, "", "", true)
 }
 
 // PrepareReviewed uses only a commit on the selected local branch. It neither
@@ -247,7 +249,7 @@ func PrepareReviewed(ctx context.Context, dir, state, id, branch, commit string)
 	if commit == "" {
 		return Workspace{}, ErrBaseChanged
 	}
-	return prepare(ctx, dir, state, false, id, branch, commit)
+	return prepare(ctx, dir, state, false, id, branch, commit, true)
 }
 
 var ErrBaseChanged = errors.New("the project revision changed since review")
@@ -276,7 +278,7 @@ func checkProjectRoot(dir, root string) error {
 	return nil
 }
 
-func prepare(ctx context.Context, dir, state string, inPlace bool, id, branch, expected string) (Workspace, error) {
+func prepare(ctx context.Context, dir, state string, inPlace bool, id, branch, expected string, publish bool) (Workspace, error) {
 	if _, err := taskPath(state, id); err != nil {
 		return Workspace{}, err
 	}
@@ -353,6 +355,16 @@ func prepare(ctx context.Context, dir, state string, inPlace bool, id, branch, e
 	if err := os.Mkdir(task, 0o700); err != nil {
 		return Workspace{}, err
 	}
+	// The clone owner removes its private source too. Until intake has
+	// validated all attachments, no other worker should see this task.
+	staged := false
+	if !publish {
+		defer func() {
+			if !staged {
+				_ = os.RemoveAll(task)
+			}
+		}()
+	}
 	w := Workspace{ID: id, Repository: root, Path: root, Base: base, InPlace: inPlace, GitCommonDir: common}
 	if !inPlace {
 		w.Path = filepath.Join(task, "worktree")
@@ -362,6 +374,10 @@ func prepare(ctx context.Context, dir, state string, inPlace bool, id, branch, e
 		if err := populateSubmodules(ctx, root, w.Path); err != nil {
 			return Workspace{}, err
 		}
+	}
+	if !publish {
+		staged = true
+		return w, nil
 	}
 	if err := w.save(task); err != nil {
 		return Workspace{}, fmt.Errorf("record task workspace: %w", err)

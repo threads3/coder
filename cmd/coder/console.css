@@ -241,6 +241,7 @@ h3 { color: var(--text-strong); font-size: 12px; font-weight: 620; margin: 16px 
 .nav-group-toggle[aria-expanded="true"] .nav-group-caret { transform: rotate(90deg); }
 .nav-group-toggle:is([aria-expanded="true"], :has(+ .nav-group .active)) { color: var(--accent); }
 .nav-group { margin-left: 20px; border-left: 1px solid var(--border-strong); padding-left: 8px; }
+.nav-group .nav-link[hidden], #existingMigration[hidden] { display: none; }
 .nav-group .nav-link { height: 52px; font-size: 13px; }
 .nav-group .nav-link > span { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; min-width: 0; }
 .nav-group .nav-link small {
@@ -749,6 +750,9 @@ td button { margin: 0 3px 3px 0; }
 .home-composer textarea:focus { box-shadow: none; }
 #quickFeedback:empty, #quickContext:empty, #quickModelError:empty, #quickChoices:empty { display: none; }
 #quickFeedback { padding: 4px 6px; font-size: 13px; }
+#quickFeedback, #advancedFeedback { overflow-wrap: anywhere; min-width: 0; }
+#quickIntakeForm[aria-busy="true"] #agentHint { display: none; }
+#quickOptions:has(:disabled) { opacity: .55; pointer-events: none; }
 #quickIntakeForm[aria-busy="true"] #quickFeedback {
   display: flex;
   align-items: center;
@@ -757,6 +761,7 @@ td button { margin: 0 3px 3px 0; }
 }
 #quickIntakeForm[aria-busy="true"] #quickFeedback::before {
   content: "";
+  flex: none;
   width: 12px;
   height: 12px;
   border: 1.5px solid currentColor;
@@ -818,11 +823,43 @@ td button { margin: 0 3px 3px 0; }
   box-shadow: none;
 }
 .home-composer-controls > button.ghost:is(.configured, [aria-expanded="true"]),
-.home-composer-controls:has(#quickOptionsPanel:popover-open) #quickOptions,
 .home-composer-controls:has(#quickModelPanel:popover-open) #quickModel {
   background: var(--accent-soft);
   color: var(--accent);
 }
+.home-composer-controls > #quickOptions {
+  position: relative;
+  justify-content: center;
+  display: flex;
+  align-items: center;
+  flex-direction: row;
+  gap: 7px;
+  height: 38px;
+  margin: 0;
+  padding: 0 10px;
+  min-width: 0;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 520;
+  border-radius: 10px;
+}
+#quickOptions #quickApproval {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+#quickPermissionLabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 108px; }
+.home-composer-controls #quickOptions:hover { background: var(--panel-muted); }
+.home-composer-controls #quickOptions:has(select[aria-expanded="true"]) { background: var(--accent-soft); color: var(--accent); }
+.home-composer-controls #quickOptions:has(select:focus-visible) { outline: 2px solid var(--accent); }
+.home-composer-controls #quickOptions.caution { color: var(--warning); }
+.home-composer-controls #quickOptions.danger { color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); }
+#advancedProjectHint:not(:empty) { margin-top: 7px; overflow-wrap: anywhere; }
+.advanced-project:has(.field-invalid) #advancedProjectHint { display: none; }
 #quickModel {
   margin-left: auto;
   min-width: 0;
@@ -869,8 +906,6 @@ td button { margin: 0 3px 3px 0; }
   color: var(--accent);
   border-radius: 8px;
 }
-#quickContext .quick-chip.caution { color: var(--warning); background: color-mix(in srgb, var(--warning) 9%, transparent); }
-#quickContext .quick-chip.danger { color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); }
 #quickContext .quick-chip:hover { border-color: currentColor; }
 #quickContext svg, .quick-panel-heading svg, .home-composer .attach-chip svg { height: 16px; width: 16px; }
 .quick-panel {
@@ -925,7 +960,7 @@ td button { margin: 0 3px 3px 0; }
 .quick-panel .quick-done:hover { background: #4049ad; }
 
 @container (max-width: 662px) {
-  .home-composer-controls > button.quick-tool { width: 42px; padding: 0; flex: none; }
+  .home-composer-controls > button.quick-tool, .home-composer-controls > #quickOptions { width: 42px; padding: 0; flex: none; }
   .quick-tool span { display: none; }
   #quickModel { max-width: 42%; }
 }
@@ -938,7 +973,7 @@ td button { margin: 0 3px 3px 0; }
   #quickModel > svg:first-child { display: none; }
 }
 @container (max-width: 300px) {
-  .home-composer-controls > button.quick-tool { width: 36px; }
+  .home-composer-controls > button.quick-tool, .home-composer-controls > #quickOptions { width: 36px; }
   #quickModel { background: transparent; border-color: transparent; padding-inline: 2px; }
 }
 @media (max-width: 760px) {
@@ -974,10 +1009,6 @@ td button { margin: 0 3px 3px 0; }
 #projectFields [hidden], #projectHint:empty, #projectError:empty, .browse-folders[hidden] { display: none; }
 #projectFields .quick-panel-heading { padding: 0 0 1px 6px; }
 #projectFields .quick-panel-heading > #projectTitle { margin-right: 0; }
-#projectFields #projectWorkerApply { background: #4c57c9; color: white; height: 38px; margin: 3px; }
-#projectFields #projectWorkerApply:hover { background: #4049ad; }
-#projectFields #projectPool label { margin-left: 3px; }
-#projectFields #projectPool input { width: 100%; }
 #projectFields:has(#projectError:not(:empty)) #projectHint { display: none; }
 #projectFields .quick-panel-heading strong { flex: none; font-size: 14px; }
 #projectBack { padding: 0; width: 28px; margin-left: -6px; margin-right: 0; }
@@ -1047,7 +1078,6 @@ td button { margin: 0 3px 3px 0; }
 .project-versions code { flex: none; font-size: 12px; }
 .project-versions code:last-child { color: var(--accent); }
 .project-versions .work-icon { width: 14px; height: 14px; }
-#projectPool { display: grid; gap: 7px; margin: 3px; }
 #projectRecent { display: flex; flex-direction: column; min-height: 69px; padding-bottom: 5px; border-bottom: 1px solid var(--border); }
 .project-caption { padding: 3px 10px; color: var(--muted); font-size: 12px; font-weight: 550; }
 #projectMatches { max-height: 132px; overflow-y: auto; scrollbar-width: thin; }
@@ -1073,7 +1103,7 @@ td button { margin: 0 3px 3px 0; }
 .project-action small, .project-result small { color: var(--muted); font-weight: 420; font-size: 12px; }
 .project-action small { margin-inline-start: auto; }
 .project-result > .work-icon, #folderList button .work-icon { color: var(--accent); }
-#projectActions .work-icon:first-child, #projectWorkerLink .work-icon:first-child {
+#projectActions .work-icon:first-child {
   width: 28px;
   height: 28px;
   border-radius: 8px;
@@ -1089,7 +1119,6 @@ td button { margin: 0 3px 3px 0; }
   height: 15px;
   color: var(--muted);
 }
-#projectClone .work-icon:last-child { margin-inline-start: 0; }
 #projectMatches [aria-current] .work-icon:last-child { color: var(--accent); }
 #projectFields.quick-short { gap: 4px; padding-block: 6px; }
 #projectFields.quick-short #projectRecent { min-height: 63px; padding-bottom: 2px; }
@@ -1112,8 +1141,7 @@ td button { margin: 0 3px 3px 0; }
   border: 1px solid var(--border);
 }
 #advancedBrowse svg { width: 16px; height: 16px; }
-#advancedWorkerSelection:not(:empty) { color: var(--accent); margin-inline-start: 12px; }
-#advancedWorkerSelection, #advancedRevision { overflow-wrap: anywhere; }
+#advancedRevision { overflow-wrap: anywhere; }
 .advanced-grid label[hidden] { display: none; }
 @media (max-width: 520px) {
   #advancedBrowse:not([hidden]) { width: 40px; padding: 0; }
@@ -1186,7 +1214,6 @@ td button { margin: 0 3px 3px 0; }
   #projectFields { width: min(430px, 100vw - 20px); padding: 10px; }
   #projectEntry { font-size: 16px; height: 36px; }
   #quickFinishProject { height: 36px; }
-  #projectFields #projectWorkerApply { height: 44px; }
   #projectMatches { max-height: 166px; }
   .home-composer:has(.selected-project) textarea { min-height: 45px; }
   #projectFields button.ghost, #folderList button, #folderTrail button { min-height: 44px; }
@@ -2192,13 +2219,6 @@ body:has(dialog[open]) { overflow: hidden; }
   gap: 12px;
 }
 .form-actions { display: flex; justify-content: flex-end; padding-top: 2px; }
-.watch-layout {
-  display: grid;
-  grid-template-columns: minmax(320px, 400px) minmax(0, 1fr);
-  gap: 14px;
-  align-items: start;
-}
-
 /* Model settings keep the current choice and saved providers in view until
    the operator explicitly opens an editor. */
 #view-models { container-type: inline-size; }
@@ -2341,7 +2361,6 @@ body:has(dialog[open]) { overflow: hidden; }
   #modelTestNotice { text-align: left; }
   .model-buttons button { flex: 1 1 auto; }
 }
-.watch-layout .form-page { margin: 0; max-width: none; }
 .watch-table { min-height: 0; padding-bottom: 12px; }
 .watch-table > div:first-child { padding: 10px 10px 0; }
 .watch-table h3 { margin-left: 10px; }
@@ -3710,7 +3729,7 @@ button.copy-button.copied { color: var(--success); border-color: color-mix(in sr
 #revisionForm button, .control-row button { justify-self: start; width: auto; }
 .control-row { margin-bottom: 7px !important; }
 .control-row input { flex: 1 1 190px; width: auto; }
-#assignmentHint, #migrationHint, #restoreHint { overflow-wrap: anywhere; }
+#migrationHint, #restoreHint { overflow-wrap: anywhere; }
 
 .toast {
   /* Feedback belongs in normal document flow rather than as a floating overlay:
@@ -3771,7 +3790,6 @@ body.browser-unverified .header-actions {
 }
 
 @media (max-width: 1060px) {
-  .watch-layout { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 760px) {
@@ -4239,20 +4257,6 @@ button.launcher-item {
 .remote-empty-link:hover { text-decoration: underline; }
 
 /* C38 automation cost preview */
-.issue-watch-preview {
-  border: 1px solid color-mix(in srgb, var(--accent, #4f8ef7) 35%, transparent);
-  background: color-mix(in srgb, var(--accent, #4f8ef7) 7%, transparent);
-  border-radius: 8px;
-  padding: 10px 12px;
-  display: grid;
-  gap: 5px;
-}
-.issue-watch-preview-line {
-  font-size: 12px;
-  color: var(--text);
-  line-height: 1.5;
-}
-.issue-watch-preview-line:first-child { font-weight: 600; }
 
 /* C17: decision modal (stop-run and future multi-choice dialogs). */
 .modal-overlay {
@@ -5563,7 +5567,7 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 .agent-alert[hidden], .agent-sheet [hidden], #agentPlacement[hidden], #advancedHost[hidden], #agentHint[hidden],
 #intakeForm [hidden], #placementHint[hidden] { display: none; }
 @container (max-width: 719px) {
-  .home-composer-controls > button.quick-tool { width: 40px; padding: 0; flex: none; }
+  .home-composer-controls > button.quick-tool, .home-composer-controls > #quickOptions { width: 40px; padding: 0; flex: none; }
   .home-composer-controls .quick-tool span { display: none; }
   #agentChoice { max-width: 38%; }
 }

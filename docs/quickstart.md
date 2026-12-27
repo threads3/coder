@@ -156,7 +156,7 @@ The console rechecks the run list and the specific attempt before submitting. Th
 3. On macOS or Linux desktop, pick an identity file or use your default identity or SSH agent. Review the destination in the native confirmation. The browser version gives you a command to run in your own terminal. If the local port is busy, change it and run the updated command before opening the forwarded console.
 4. Sign in separately with the host's service token. A forwarded console asks again on reload. After a disconnect, reconnect and inspect the original task before resending anything. Closing the tunnel leaves the remote service running.
 
-To keep using the **same task window**, start the same version of Coder on both machines. Sign in on the forwarded console and choose **Allow a device** from the agent selector. Generate a single-use code, then choose **Local agent → Pair my cloud host** back on your computer. Enter the forwarded local port and the code. Select **Use this host** and review the destination, permissions and attachments before sending. A project is an existing Git path on that host. Recheck its branch and base commit before starting. Continue the task on the original host, download versioned files, or review and apply a patch separately.
+To keep using the **same task window**, start the same version of Coder on both machines. Sign in on the forwarded console and choose **Allow a device** from the agent selector. Generate a single-use code, then choose **Local agent → Pair my cloud host** back on your computer. Enter the forwarded local port and the code. Select **Use this host** and review the destination, permissions and attachments before sending. For a project already on the host, check the folder, branch and base commit. For a new clone, review the host and Git URL. Continue the task on the original host, download versioned files, or review and apply a patch separately.
 
 Only pair your own trusted devices. For 30 days a device can read all tasks on that service, start work and approve tool calls. Revoke access on the host. Forgetting an address or closing SSH does not revoke access. The host needs its own persistent service, storage and model access to keep working when your computer is offline. The `--independent-agent` flag records your confirmation of those conditions. See the [self-hosted guide and public-host retest steps (Chinese)](self-hosted-agents.md).
 
@@ -164,7 +164,11 @@ The desktop connector uses [OpenSSH host key verification](https://man.openbsd.o
 
 ## Work with an existing project
 
-Use **Project** and enter the absolute path to a local Git repository with a commit. The default task starts in a separate Git worktree. Uncommitted changes from your original checkout are excluded. You can also run the CLI from a checked-out project after configuring your provider.
+Select **Local agent** or your paired cloud host, then open **Project**. Paste an HTTPS or SSH address such as `https://github.com/threads3/coder.git` and press Enter. If you use the short `git@github.com:threads3/coder.git` spelling, check the expanded SSH URL and press Enter again. Choose **Start task**. For a cloud task, confirm the destination and materials before the transfer.
+
+The selected machine clones the default branch into a new, isolated workspace using its own Git access. Private repositories must already be accessible to that service account without an interactive prompt. Keep credentials, query strings and fragments out of the URL. If the connection drops, check the receipt before retrying. Opening a recent Git URL starts a fresh clone. Reopen the original session to keep working on its changes.
+
+To use a checkout you already have, open **Project** and enter its absolute path on the selected machine. The default task starts in a separate Git worktree. Uncommitted changes from your original checkout are excluded. You can also run the CLI from a checked-out project after configuring your provider.
 
 ```sh
 go install ./cmd/coder

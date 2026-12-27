@@ -250,6 +250,18 @@ func (c serviceControl) targetAPI(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "POST" {
 		body = http.MaxBytesReader(w, r.Body, 3<<20)
 	}
+	if path == "/coder/v1/tasks/intake" {
+		// Reject embedded credentials before any upload to another machine.
+		var req serviceIntakeRequest
+		if !decodeServiceJSON(w, r, &req) {
+			return
+		}
+		if _, valid := validateDirectClone(w, req, true); !valid {
+			return
+		}
+		data, _ := json.Marshal(req)
+		body = bytes.NewReader(data)
+	}
 	if path == "/coder/v1/uploads" {
 		// Reject known sensitive filenames locally, before any file bytes
 		// reach the tunnel. Forward only the two public upload fields.

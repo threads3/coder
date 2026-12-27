@@ -15,7 +15,7 @@
 - 每次 invocation、streaming、resume 或 reconcile 都持有对应 workspace 的 coder 锁，避免 service 与 CLI 同时修改同一 checkout；steering 只写 durable 会话 inbox，不直接接触 checkout。
 - 服务要求本地 operator bearer token；token 只写入 `operator-token` 文件，不打印到终端。
 - 支持显式动态注册：`POST /coder/v1/tasks/scan` 扫描启动后由 CLI 创建的任务并注册为 workspace agent，无需重启 service。
-- 支持显式任务 intake：`POST /coder/v1/tasks/intake` 输入绝对 repo 路径和 prompt/issue URL，创建 workspace、持久化与 CLI 相同的启动快照、动态注册 agent，并把首个 prompt 放入 durable SQL queue。请求带 `placement` 时进入远程 intake/clone：控制面预分配 task ID，把版本化、无凭据的启动 spec 写入共享 SQL provisioning row；目标执行域 worker 通过 compare-and-swap 认领，在 worker 本地从绝对 repo 路径或 clone URL materialize workspace，注册 agent，并用由 task ID 派生的稳定 input key 入队首个 prompt。`pending` 可在被认领前取消，`failed` 必须显式 retry；已认领行不伪装可取消，因为 clone、workspace mutation 或首次 queue admission 可能已经开始。clone URL 只允许 `https`/`ssh`/`file`；HTTPS 禁止 userinfo，SSH 禁止密码，认证材料只能来自目标 worker 自己的 Git/SSH 配置。远程 intake v0 不支持 in-place；控制面也不要求本地存在模型凭据，模型名由认领 worker 在 materialize 前解析和验证。
+- 支持显式任务 intake：`POST /coder/v1/tasks/intake` 输入 prompt 或 issue URL，可选已有目录或 Git 地址，创建 workspace、持久化与 CLI 相同的启动快照、动态注册 agent，并把首个 prompt 放入 durable SQL queue。请求带 `placement` 时进入远程 intake/clone：控制面预分配 task ID，把版本化、无凭据的启动 spec 写入共享 SQL provisioning row；目标执行域 worker 通过 compare-and-swap 认领，在 worker 本地从绝对 repo 路径或 clone URL materialize workspace，注册 agent，并用由 task ID 派生的稳定 input key 入队首个 prompt。`pending` 可在被认领前取消，`failed` 必须显式 retry；已认领行不伪装可取消，因为 clone、workspace mutation 或首次 queue admission 可能已经开始。clone URL 只允许 `https`/`ssh`/`file`；HTTPS 禁止 userinfo，SSH 禁止密码，认证材料只能来自目标 worker 自己的 Git/SSH 配置。远程 intake v0 不支持 in-place；控制面也不要求本地存在模型凭据，模型名由认领 worker 在 materialize 前解析和验证。
 - 支持显式 GitHub issue watch：`POST /coder/v1/issue-watches` 由 operator 配置 canonical github.com `owner/repo`、label（默认 `coder`）、必选远程 execution-domain placement、可选 clone URL/model/approval mode；service 按 `--issue-poll-interval`（默认 30 秒，最小 5 秒，`0` 禁用）轮询 open issues；首轮/进程重启后的扫描会分页到匹配集合末尾，避免仍在 open 状态的已接入新 issue 永远遮住更老 issue。单个 service 进程在完成扫描后可用 GitHub inclusive `since` high-water（带少量重叠）降低 API 成本，并至少每小时回到一次完整分页扫描作为 mutable list 的安全backstop；该 high-water 只是内存优化，崩溃或重启不会成为正确性权威。v0 只读 GitHub，匹配 issue 的标题/正文/最近评论在抓取时刻组成不可变 prompt 快照；后续 issue 更新不会静默改任务，必须用现有显式 revise。每个 issue 用 GitHub 返回的不可变 numeric object ID 在共享 SQL 中有 durable dedupe row（owner/repo/number 只作审计显示，因此仓库 rename 不会重跑同一 issue），provisioning row 与 dedupe row 在同一 SQL 事务和 lifecycle critical section 中提交，因此重复轮询、重复 watch 或多个控制面不会把同一 issue 建成两个任务。watch 可 pause/resume/delete；pause/delete 与新 admission 使用同一 lifecycle critical section，operator 操作提交后，使用旧 enabled 快照的 poller 也不能继续接收新 issue。delete 只删除已暂停配置，dedupe/task 审计仍保留，重建 watch 不会重跑旧 issue。GitHub token 只来自控制面进程环境 `GITHUB_TOKEN`/`GH_TOKEN`，不写入 SQL/日志；clone 凭据仍只来自目标 worker 本地 Git/SSH 配置。自动 intake 必须指定远程 placement，避免 untrusted issue input 意外直接在控制面机器执行。service 还可配置独立 GitHub webhook HMAC secret（`CODER_GITHUB_WEBHOOK_SECRET` 或 0600 `--github-webhook-secret-file`）：`POST /coder/v1/github/webhook` 只接受 valid `issues` event，并只把 repository identity 当成唤醒提示、把 issue number 当成 lookup hint；随后仍通过 authoritative GitHub fetch/scan 重新判断 open/label/prompt，payload 文本不会直接进任务。webhook wake 是有界内存调度提示，不是 durable inbox，因此 webhook 模式必须保留非零 polling backstop；为控制外部事件转化为 API 成本，启用 webhook 还要求控制面配置 `GITHUB_TOKEN`/`GH_TOKEN`，并在进程内按 service-wide/per-repository 5 秒速率合并触发。
 - 新增 `/coder/console/` 单 operator Web 控制台 v0：任务列表/scan/intake、GitHub issue watch 创建/暂停/恢复/删除和最近 dedupe 映射、线程状态、实时 transcript、运行发现和 durable 取消、逐项 approve/reject 审批、turn-limit continue/stop、显式 revision prompt、人工 outcome-unknown reconcile verdict、checkpoint restore/undo、远程 worker assignment 的 retire/reinstate、显式 checkout migration 的启动/重试/取消、placement decommission、patch/evidence artifact 查看和 restore 前后 artifact 历史快照查看全部通过认证 API 完成。
 
@@ -97,6 +97,20 @@ operator token 默认是：
   "in_place": false
 }
 ```
+
+同一接口也支持直接从 Git 地址开始。先查 `GET /coder/v1/service` 的 `git_clone`。本机请求发给当前服务，配对请求经 `POST /coder/v1/targets/{id}/api/coder/v1/tasks/intake` 转发给所选主机。下面的 `request_id` 仅为示例，每个新任务由调用方生成独立的随机 ID。
+
+```json
+{
+  "clone_url": "https://github.com/threads3/coder.git",
+  "prompt": "Explain how to run the tests",
+  "request_id": "905fe45e89e2a482592a25c8db6823fe"
+}
+```
+
+省略 `placement` 时，接收服务使用本机 Git 权限克隆默认分支，记录 `clone_url` 和 `clone_branch`，在独立工作树中启动任务。地址可以是 HTTPS 或 SSH，不能带密码、HTTPS 用户信息、查询参数或片段。只对本机操作员开放本地 `file:///` 镜像。`clone_url` 与已有项目路径、指定基线或原地工作互斥。通过 API 显式传 `placement` 时仍使用共享 SQL 执行池。配对设备不可指定 `placement`。
+
+配对请求必须带 `request_id`。连接中断后向原目标的 `POST /coder/v1/tasks/intake/receipt` 提交同一 `request_id`。`202` 且 `status` 为 `preparing` 表示仍在准备，不能当作任务成功。`unknown` 表示结果待核对。只在回执返回任务和首条操作员消息后确认已接收。
 
 `prompt` 与 `issue_url` 必须且只能提供一个；`model` 和 `approval_mode` 可省略并使用 `coder serve` 启动时配置的默认值。`repo` 必须是绝对路径，避免 service 进程当前目录变化改变任务含义。intake 会复用 CLI 的同一份启动快照逻辑：模型、审批模式、预算、fallback、sandbox network/read roots 和 policy 都写入 `workspace.json`，因此之后 CLI `resume`、service worker 和 checkpoint rollback 看到一致语义。
 
