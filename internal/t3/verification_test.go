@@ -330,6 +330,23 @@ func TestVerificationClaimBoundaries(t *testing.T) {
 	}
 }
 
+func TestVerificationMixedOutcomesStayDistinct(t *testing.T) {
+	var s acceptanceState
+	s.proof.observe(schema.Block{ToolName: "bash"}, nil, shellResult{problem: "exit", exit: "1"}, false)
+	s.proof.observe(schema.Block{ToolName: "git_status"}, nil, shellResult{}, false)
+	if gap := s.verificationGap(claimsIn("Done.")); gap != "failed" {
+		t.Fatalf("status read erased an earlier failure: %q", gap)
+	}
+	for _, report := range []string{
+		"The shell read failed. git_status returned branch main.",
+		"读取配置失败。已通过 git_status 查到当前分支是 main。",
+	} {
+		if gap := s.verificationGap(claimsIn(report)); gap != "" {
+			t.Errorf("blocked an accurate mixed report %q: %q", report, gap)
+		}
+	}
+}
+
 func TestVerificationConcurrentWriteNeedsAnotherRun(t *testing.T) {
 	call := schema.Block{Type: schema.BlockToolUse, ToolCallID: "t", ToolName: "bash", Input: json.RawMessage(`{"command":"pytest"}`)}
 	write := schema.Block{Type: schema.BlockToolUse, ToolCallID: "w", ToolName: "write_file", Input: json.RawMessage(`{"path":"main.py"}`)}

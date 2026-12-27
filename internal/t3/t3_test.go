@@ -594,6 +594,7 @@ func TestNetworkedGitInspectionReadsNonTempRepositoryMetadata(t *testing.T) {
 	}
 
 	var requests atomic.Int32
+	const report = "The direct shell read failed. git_status reported the branch coder-test."
 	var sawBranch, shellDenied atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req modelRequest
@@ -629,7 +630,9 @@ func TestNetworkedGitInspectionReadsNonTempRepositoryMetadata(t *testing.T) {
 			if !sawBranch.Load() {
 				t.Errorf("git_status failed in networked linked worktree: %#v", texts)
 			}
-			sseReply(w, map[string]any{"content": "done"}, "stop")
+			// Report the two distinct outcomes. A generic success claim
+			// after the failed probe requires another model turn.
+			sseReply(w, map[string]any{"content": report}, "stop")
 		default:
 			t.Error("unexpected extra model request")
 			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
@@ -650,6 +653,9 @@ func TestNetworkedGitInspectionReadsNonTempRepositoryMetadata(t *testing.T) {
 	result, err := session.Run(t.Context(), "linked-worktree", "Inspect git status", func(Event) error { return nil })
 	if err != nil || result.Status != Completed {
 		t.Fatalf("run: %+v, %v", result, err)
+	}
+	if result.Text != report {
+		t.Errorf("lost the distinction between shell access and git_status: %q", result.Text)
 	}
 	if requests.Load() != 3 || !sawBranch.Load() || !shellDenied.Load() {
 		t.Fatalf("requests=%d sawBranch=%v shellDenied=%v", requests.Load(), sawBranch.Load(), shellDenied.Load())
