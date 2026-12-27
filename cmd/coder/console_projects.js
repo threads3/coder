@@ -31,7 +31,10 @@ function validProjectHead(head) {
 }
 
 function recentProjects(tasks, host, query) {
-  const results = new Set();
+  // Task IDs are random. Match before limiting so search also finds
+  // older projects. Keep the latest record per folder, including when
+  // multiple sessions use that same folder.
+  const results = new Map();
   const term = query.toLowerCase();
   for (let i = tasks.length - 1; i >= 0; i--) {
     const task = tasks[i];
@@ -39,10 +42,10 @@ function recentProjects(tasks, host, query) {
         task.empty_workspace || task.project_origin || task.file_origin || task.archived_at) continue;
     const path = task.repository;
     if (typeof path !== 'string' || !projectPath(path) || !path.toLowerCase().includes(term)) continue;
-    results.add(path);
-    if (results.size === 3) break;
+    const updated = task.record_updated_ms || 0;
+    if (!results.has(path) || updated > results.get(path)) results.set(path, updated);
   }
-  return [...results];
+  return [...results].sort((a, b) => b[1] - a[1]).slice(0,3).map(([path]) => path);
 }
 
 // Share the same local-only browser between the home composer, the advanced

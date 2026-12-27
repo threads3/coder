@@ -41,6 +41,7 @@ var consoleAssets embed.FS
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 type serviceTaskSummary struct {
+	RecordUpdatedMS     int64                    `json:"record_updated_ms,omitempty"`
 	TaskID              string                   `json:"task_id"`
 	Agent               string                   `json:"agent"`
 	Thread              string                   `json:"thread_id,omitempty"`
@@ -383,6 +384,7 @@ func archivedAtOrNil(at time.Time) *time.Time {
 
 func summarizeServiceTask(w workspace.Workspace, registered bool) serviceTaskSummary {
 	return serviceTaskSummary{
+		RecordUpdatedMS:     w.RecordUpdatedMS,
 		TaskID:              w.ID,
 		Agent:               w.ID,
 		Thread:              w.Thread,

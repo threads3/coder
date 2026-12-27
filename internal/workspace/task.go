@@ -234,6 +234,7 @@ func record(state, id string) (Workspace, error) {
 	if err := validateRecord(w, id, task); err != nil {
 		return Workspace{}, err
 	}
+	w.RecordUpdatedMS = info.ModTime().UnixMilli()
 	return w, nil
 }
 

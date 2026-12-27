@@ -36,7 +36,22 @@ test('only a full Git commit is eligible for version review', () => {
     {commit:'e'.repeat(40),branch:42}]) assert.equal(validProjectHead(head), false);
 });
 
-test('recents are newest first, deduplicated and limited to the selected service', () => {
+test('recents use the latest record per project regardless of task ID order', () => {
+  const tasks = [
+    {repository:'/blue',record_updated_ms:170},
+    {repository:'/gold',record_updated_ms:160},
+    {repository:'/red',record_updated_ms:140},
+    {repository:'/blue',record_updated_ms:110},
+    {repository:'/green',record_updated_ms:120},
+    {repository:'/black',record_updated_ms:130},
+  ];
+  for (const rows of [tasks,[...tasks].reverse()]) {
+    assert.deepEqual(Array.from(recentProjects(rows,'','')), ['/blue','/gold','/red']);
+    assert.deepEqual(Array.from(recentProjects(rows,'','green')), ['/green']);
+  }
+});
+
+test('recents are deduplicated and limited to the selected service on older hosts', () => {
   const peer = 'a'.repeat(64);
   const tasks = [
     {repository:'/old'},

@@ -11,6 +11,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/threads3/coder/internal/workspace"
 )
 
 func TestProjectFolders(t *testing.T) {
@@ -81,6 +84,30 @@ func TestProjectFolders(t *testing.T) {
 		{"Projects", ".."}, {"Projects", "State"}, {".hidden"}, {"Projects", "小工具", "private.txt"}, {"c:\\tmp"}, {"foo\nbar"}} {
 		data, _ := json.Marshal(map[string]any{"parts": path})
 		request("operator", local, string(data), 404)
+	}
+}
+
+func TestProjectFolderRecency(t *testing.T) {
+	state := t.TempDir()
+	id := "task-recency"
+	dir := filepath.Join(state, "tasks", id)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	w := workspace.Workspace{ID: id, Repository: t.TempDir(), Path: filepath.Join(dir, "worktree"), Base: "base"}
+	if err := w.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	when := time.Unix(1700000000, 0)
+	if err := os.Chtimes(filepath.Join(dir, "workspace.json"), when, when); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := workspace.List(state)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("listing revised workspace: %v, %d rows", err, len(rows))
+	}
+	if got := summarizeServiceTask(rows[0], true).RecordUpdatedMS; got != when.UnixMilli() {
+		t.Fatalf("record update got %d, want %d", got, when.UnixMilli())
 	}
 }
 
