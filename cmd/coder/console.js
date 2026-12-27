@@ -338,10 +338,11 @@ async function api(path, options = {}) {
     const signal = options.signal || (method === 'GET' ? connection.signal : undefined);
     response = await fetch(routed.path, { method, headers, body, signal, priority: options.priority });
   } catch (err) {
-    // A type error here means the loopback service itself is unreachable —
-    // almost always a closed terminal or a crashed coder serve. Raw fetch
-    // text ("Failed to fetch") leaves operators guessing; name the cause.
-    if (err instanceof TypeError) throw new Error(t('Could not reach the local service. Is coder serve still running?'));
+    // A paired request crosses both the loopback service and the SSH
+    // connection. A lost response alone cannot identify the failed hop.
+    if (err instanceof TypeError) throw new Error(routed.target
+      ? t('No response from the cloud agent. Check the local service and SSH connection.')
+      : t('Could not reach the local service. Is coder serve still running?'));
     throw err;
   }
   // Do not present data or an authorization verdict from a previous
@@ -576,6 +577,7 @@ async function refreshThreadStatus(task, background = false, signal) {
   if (signal?.aborted || !next || (background && (state.selected === id ||
       !state.tasks.some(row => row.task_id === id && row.thread_id === task.thread_id)))) return false;
   const previous = state.statuses.get(id);
+  if (previous?.answerLookupFailed && next.status === 'unavailable') next.answerLookupFailed = true;
   next = projectDecisionState(next);
   state.statuses.set(id, next);
   return threadListProjectionKey(next) !== threadListProjectionKey(previous);
@@ -4125,7 +4127,7 @@ function renderTranscript(record) {
     return;
   }
   if (record.error) {
-    box.appendChild(el('div', 'muted small', t('transcript refresh failed; showing the last successful entries: {error}', { error: record.error })));
+    box.appendChild(el('div', 'muted small transcript-sync-warning', t('transcript refresh failed; showing the last successful entries: {error}', { error: record.error })));
   }
   if (record.truncated) {
     box.appendChild(el('div', 'muted small', t('Showing the bounded recent tail of the durable thread; use CLI/API entries for earlier history.')));
@@ -6024,9 +6026,14 @@ async function queueResumeAnswers(threadID, answers, label, bodyText) {
     try {
       await api('/v1/threads/' + encodeURIComponent(threadID) + '/resume', request);
     } catch (err) {
-      if (!err.status || err.status >= 500) {
+      if ((!err.status || err.status >= 500) && state.token && state.selectedDetail?.thread_id === threadID) {
         markSubmittedDecision(threadID, keys, false);
         await refreshDetail(false);
+        // The offline banner or inline status check owns recovery. A stale
+        // transport error must not cover a later, authoritative result.
+        if (state.selectedDetail?.thread_id !== threadID || agentHosts.isOffline(state.selected)) return false;
+        const view = state.statuses.get(state.selected);
+        if (view?.answerLookupFailed || !view?.pending?.some(item => keys.includes(item.key))) return false;
       }
       setMessage(err.message);
       return false;

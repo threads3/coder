@@ -76,6 +76,7 @@
     "Expires {date}": "有效期至 {date}",
     "File": "文件",
     "Forwarded local port": "本机转发端口",
+    "No response from the cloud agent. Check the local service and SSH connection.": "云端智能体没有响应，请检查本机服务和 SSH 连接。",
     "Host offline. Check SSH and reconnect. No local fallback.": "云主机离线，请检查 SSH 后重新连接。任务不会转到本机。",
     "Host paired.": "配对成功。",
     "In the host console you opened through SSH, go to Models and set a default. Enter your key only on the host. Then check again here.": "回到通过 SSH 打开的云端窗口，在「模型」里设置默认模型，然后回这里重新检查。密钥只需填在云端。",

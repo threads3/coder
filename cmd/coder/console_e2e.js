@@ -1767,8 +1767,24 @@ async function testQueuedDecision(cdp, base, token, model) {
     await cdp.evaluate(`document.querySelector('[aria-labelledby=stopRunTitle] .modal-actions button.danger').click()`);
     await poll(`${approve} && state.runs.get(state.selected)?.items?.some(run => run.status === 'cancelled')`,
       'cancelled decision can be reviewed again');
-    await cdp.evaluate(`${approve}.click()`);
+    // Simulate a transport loss after admission. The service has the
+    // decision, so a read may recover it without repeating the write.
+    await cdp.evaluate(`(() => {
+      const original = window.fetch;
+      window.droppedDecision = false;
+      window.fetch = async (url, options) => {
+        const response = await original(url, options);
+        if (String(url).endsWith('/resume') && options.method === 'POST') {
+          window.fetch = original;
+          window.droppedDecision = response.status === 202;
+          throw new TypeError('Lost decision receipt');
+        }
+        return response;
+      };
+      ${approve}.click();
+    })()`);
     await poll(queued, 'second submission after verified cancellation');
+    assert.deepEqual(await cdp.evaluate(`[window.droppedDecision, $('message').classList.contains('error')]`), [true, false]);
   } finally {
     model.pending.holdWorker?.end();
     delete model.pending.holdWorker;
