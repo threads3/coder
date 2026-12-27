@@ -322,6 +322,10 @@ func (c serviceControl) inspectProject(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	branch, commit, err := workspace.InspectBranch(ctx, req.Repo, req.Branch)
+	if errors.Is(err, workspace.ErrProjectSubfolder) {
+		writeServiceFieldError(w, 400, "repo", "project_subfolder", err.Error())
+		return
+	}
 	if err != nil {
 		writeServiceFieldError(w, 400, "repo", "project_unavailable", "check the repository and branch on the host")
 		return

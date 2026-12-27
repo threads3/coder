@@ -252,6 +252,30 @@ func PrepareReviewed(ctx context.Context, dir, state, id, branch, commit string)
 
 var ErrBaseChanged = errors.New("the project revision changed since review")
 
+var ErrProjectSubfolder = errors.New("select the root folder of the Git project")
+
+// A user reviewing an explicit project path must see the actual scope of
+// the checkout. Git also resolves arbitrary children of a worktree, even
+// when the enclosing worktree is a home directory. Accept path aliases
+// that refer to the same directory, including those on macOS.
+func checkProjectRoot(dir, root string) error {
+	if dir == root {
+		return nil
+	}
+	selected, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	top, err := os.Stat(root)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(selected, top) {
+		return ErrProjectSubfolder
+	}
+	return nil
+}
+
 func prepare(ctx context.Context, dir, state string, inPlace bool, id, branch, expected string) (Workspace, error) {
 	if _, err := taskPath(state, id); err != nil {
 		return Workspace{}, err
@@ -259,6 +283,13 @@ func prepare(ctx context.Context, dir, state string, inPlace bool, id, branch, e
 	root, err := RepositoryRoot(ctx, dir)
 	if err != nil {
 		return Workspace{}, err
+	}
+	if expected != "" {
+		// A matching commit alone is insufficient if a nested checkout
+		// disappeared after review. Never fall back to its parent.
+		if err := checkProjectRoot(dir, root); err != nil {
+			return Workspace{}, err
+		}
 	}
 	// A provision clone can be the parent repository for more than one linked
 	// workspace. Serialize registration with cleanup of that cache before any
@@ -548,6 +579,9 @@ func RepositoryHead(ctx context.Context, path string) (string, error) {
 func InspectBranch(ctx context.Context, dir, branch string) (string, string, error) {
 	root, err := RepositoryRoot(ctx, dir)
 	if err != nil {
+		return "", "", err
+	}
+	if err := checkProjectRoot(dir, root); err != nil {
 		return "", "", err
 	}
 	head, err := resolveBranch(ctx, root, branch)

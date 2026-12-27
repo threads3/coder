@@ -777,6 +777,31 @@ func TestReviewedBranchPinsCommitWithoutWorkingCopy(t *testing.T) {
 	if err != nil || branch != "main" || head == "" {
 		t.Fatalf("head %q %q: %v", branch, head, err)
 	}
+	// A child checkout can lose its .git metadata between selection and
+	// launch. Even if the parent has the same HEAD, its scope is different.
+	child := filepath.Join(repo, "child")
+	mustGit(t, repo, "clone", "-q", "--local", repo, child)
+	if _, got, err := InspectBranch(ctx, child, ""); err != nil || got != head {
+		t.Fatalf("nested checkout: %s, %v", got, err)
+	}
+	if err := os.Rename(filepath.Join(child, ".git"), filepath.Join(root, "moved-metadata")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := InspectBranch(ctx, child, ""); !errors.Is(err, ErrProjectSubfolder) {
+		t.Fatalf("review used the parent repository: %v", err)
+	}
+	if _, err := PrepareReviewed(ctx, child, state, "task-child", "", head); !errors.Is(err, ErrProjectSubfolder) {
+		t.Fatalf("parent with the same commit accepted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(state, "tasks", "task-child")); !os.IsNotExist(err) {
+		t.Error("subfolder review created a workspace")
+	}
+	if got, err := RepositoryRoot(ctx, child); err != nil || got != repo {
+		t.Fatalf("CLI root discovery changed: %q, %v", got, err)
+	}
+	if _, got, err := InspectBranch(ctx, repo+string(filepath.Separator), ""); err != nil || got != head {
+		t.Fatalf("root alias: %s, %v", got, err)
+	}
 	for _, ref := range []string{"--help", "main~1", "main^{}", "../other", "refs/heads/main", "hidden", "bad\x00key"} {
 		if _, _, err := InspectBranch(ctx, repo, ref); err == nil {
 			t.Errorf("accepted ref %q", ref)

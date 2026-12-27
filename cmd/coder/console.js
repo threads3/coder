@@ -7918,8 +7918,9 @@ const intakeDraft = form => intakeFields(new FormData(form), form.id === 'quickI
 function carryQuickDraftToAdvanced() {
   const advanced = $('intakeForm');
   transferIntakeDraft($('quickIntakeForm'), advanced);
-  const { placement, approval_mode, model, issue_url } = advanced.elements;
-  if (placement.value || approval_mode.value || model.value || issue_url.value) {
+  const { placement, clone_url, approval_mode, model, issue_url } = advanced.elements;
+  projectPicker.refresh();
+  if (placement.value || clone_url.value || approval_mode.value || model.value || issue_url.value) {
     advanced.querySelector('.advanced-options').open = true;
   }
 }
@@ -8336,6 +8337,10 @@ function intakeFieldErrorCopy(code) {
   switch (code) {
     case 'base_changed':
       return t('The branch moved. Check the new commit before sending again.');
+    case 'project_subfolder':
+      return t('This is a subfolder. Select the Git project root, then mention the subfolder in your task.');
+    case 'project_unavailable':
+      return t('Cannot open this Git project. Check the folder and make sure it has a commit.');
     case 'repo_not_absolute':
       return t('Use the full absolute path, for example /Users/me/project — or leave it empty to create a fresh workspace.');
     case 'repo_not_found':
@@ -8355,9 +8360,17 @@ function intakeFieldErrorCopy(code) {
   }
 }
 
+function clearIntakeFieldError(form) {
+  form.querySelectorAll('.field-error-note').forEach(note => note.remove());
+  for (const field of form.querySelectorAll('.field-invalid')) {
+    field.classList.remove('field-invalid');
+    field.removeAttribute('aria-invalid');
+    field.removeAttribute('aria-errormessage');
+  }
+}
+
 function showIntakeFieldError(form, err) {
-  form.querySelectorAll('.field-error-note').forEach((note) => note.remove());
-  form.querySelectorAll('.field-invalid').forEach((node) => node.classList.remove('field-invalid'));
+  clearIntakeFieldError(form);
   if (!err || !err.field) return false;
   const copy = intakeFieldErrorCopy(err.code) || err.message;
   let input = form.querySelector('[name="' + err.field + '"]');
@@ -8376,11 +8389,14 @@ function showIntakeFieldError(form, err) {
   if (disclosure) disclosure.open = true;
   const note = el('div', 'field-error-note', copy);
   note.setAttribute('role', 'alert');
+  note.id = form.id + '-error';
   input.classList.add('field-invalid');
-  const host = input.closest('label') || input.parentElement;
+  input.setAttribute('aria-invalid','true');
+  input.setAttribute('aria-errormessage',note.id);
+  const host = input.closest('label, .advanced-project') || input.parentElement;
   if (host) host.appendChild(note);
   else form.appendChild(note);
-  requestAnimationFrame(() => input.focus());
+  requestAnimationFrame(() => { if (note.isConnected) input.focus(); });
   return true;
 }
 
@@ -8405,12 +8421,22 @@ async function postIntake(form, body, result) {
   // Repeated Enter events must not start another confirmation or submission.
   updateQuickSubmit();
   try {
-    form.querySelectorAll('.field-error-note').forEach((note) => note.remove());
-    form.querySelectorAll('.field-invalid').forEach((node) => node.classList.remove('field-invalid'));
-    const head = projectPicker.revision(form);
-    if (head && body.repo === head.path && !target && !body.placement) body.base_commit = head.commit;
+    clearIntakeFieldError(form);
+    if (body.repo && !target && !body.placement && !body.in_place) {
+      // A typed path in the advanced editor or an older tab draft can
+      // lack a checked revision. Verify its scope before uploading files.
+      const head = projectPicker.revision(form);
+      const checked = head?.path === body.repo ? head : await inspectLocalProject(body.repo);
+      body.base_commit = checked.commit;
+    }
     if (target && !await reviewAgentInput(agentHosts.current(), body, files)) return;
     if (connection !== state.connection || target !== agentHosts.selected()) return;
+    // The advanced editor stays editable during a project check. Do not
+    // send a previous folder, prompt or placement after the operator edits it.
+    if (!unchanged()) {
+      setMessage(t('Your draft changed during review. Nothing was sent. Check the project and start again.'), false);
+      return;
+    }
     const receipts = !body.placement && (target || state.serviceInfo?.intake_receipts !== false);
     if (files.length) {
       const uploaded = await stageQuickAttachments(files, target, receipts, connection);
@@ -8450,6 +8476,10 @@ async function postIntake(form, body, result) {
     } else refreshTasks();
   } catch (err) {
     if (connection !== state.connection) return;
+    if (!body.request_id && err.field === 'repo' && !unchanged()) {
+      setMessage(t('Your draft changed during review. Nothing was sent. Check the project and start again.'), false);
+      return;
+    }
     if (body.request_id && (!err.status || err.status >= 500)) {
       await openingReceipt.lookup();
       return;
@@ -8471,7 +8501,27 @@ async function postIntake(form, body, result) {
 
 async function submitIntake(event) {
   event.preventDefault();
+  if (intakeSubmitting() || state.readingAttachments) return;
   const form = event.currentTarget;
+  const { repo, clone_url, placement } = form.elements;
+  if (!agentHosts.selected()) {
+    if (clone_url.value.trim()) {
+      if (repo.value.trim()) return showIntakeFieldError(form, {field:'clone_url', message:t('Choose either a folder path or a Git URL.')});
+      const source = projectURL(clone_url.value.trim());
+      if (!source) return showIntakeFieldError(form, {field:'clone_url', message:t('Use a Git URL without credentials, query or fragment.')});
+      if (source !== clone_url.value.trim()) {
+        clone_url.value = source;
+        clone_url.dispatchEvent(new Event('input', {bubbles:true}));
+        clone_url.closest('details').open = true;
+        clone_url.focus();
+        setMessage(t('Check the expanded SSH address before using it.'), false);
+        return;
+      }
+      if (!placement.value.trim()) return showIntakeFieldError(form, {field:'placement', message:t('Choose the worker that will open this project.')});
+    } else if (placement.value.trim() && !repo.value.trim()) {
+      return showIntakeFieldError(form, {field:'repo', message:t('Enter a folder on the worker or a Git URL in advanced options.')});
+    }
+  }
   const parsed = intakePayloadFromForm(new FormData(form), false);
   if (parsed.error) {
     setMessage(parsed.error);
@@ -10270,6 +10320,13 @@ function install() {
     addQuickAttachments(event.clipboardData.files);
   });
   $('intakeForm').addEventListener('submit', submitIntake);
+  $('intakeForm').addEventListener('input', event => {
+    const field = event.target;
+    if (field.classList.contains('field-invalid') || ['repo','clone_url','placement'].includes(field.name)) {
+      clearIntakeFieldError(event.currentTarget);
+    }
+  });
+  $('intakeForm').addEventListener('reset', event => clearIntakeFieldError(event.currentTarget));
   updateConnectServiceState();
   // C16: the raw mode tokens (ask/auto/yolo) are internal policy identifiers,
   // not operator-facing language. Every select reuses the canonical labels so

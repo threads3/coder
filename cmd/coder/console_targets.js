@@ -627,7 +627,7 @@ async function reviewAgentInput(host, body, files) {
       send.disabled = false;
     } catch (err) {
       if (!controller.signal.aborted) base.textContent = err.code === 'project_unavailable'
-        ? t('Check the path and branch on this host.') : err.message;
+        ? t('Check the path and branch on this host.') : intakeFieldErrorCopy(err.code) || err.message;
     } finally {
       if (!controller.signal.aborted) check.disabled = false;
     }

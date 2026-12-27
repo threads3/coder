@@ -826,19 +826,19 @@
               <label class="span-two intake-primary">Message coder
                 <textarea name="prompt" rows="8" placeholder="Describe what you want done. Coder will work in the workspace, validate it, and continue the conversation here…"></textarea>
               </label>
-              <div class="advanced-project">
+              <div class="advanced-project span-two">
                 <label for="advancedPath">Project folder (optional)<small id="advancedRevision" class="muted"></small></label>
                 <div class="row">
-                  <input id="advancedPath" name="repo" placeholder="Optional: /absolute/path/to/project">
-                  <button type="button" class="ghost browse-folders" id="advancedBrowse" aria-label="Browse folders" title="Browse folders" hidden aria-haspopup="dialog"></button>
+                  <input id="advancedPath" name="repo" autocomplete="off" spellcheck="false" dir="ltr" placeholder="Full path to the project on this computer">
+                  <button type="button" class="ghost browse-folders" id="advancedBrowse" aria-label="Browse folders" title="Browse folders" hidden aria-haspopup="dialog"><span>Browse folders</span></button>
                 </div>
               </div>
-              <label>Clone URL <input name="clone_url" placeholder="https://example.com/owner/repo.git"></label>
               <details class="span-two advanced-options">
-                <summary>Advanced intake options</summary>
+                <summary><span>Advanced intake options</span><span id="advancedWorkerSelection"></span></summary>
                 <div class="form-grid advanced-grid">
-                  <label>Issue URL <input name="issue_url" placeholder="https://github.com/owner/repo/issues/123"></label>
-                  <label>Target execution-domain placement <input name="placement" list="placementOptions" placeholder="empty = local intake"></label><datalist id="placementOptions"></datalist>
+                  <label>Clone URL <input name="clone_url" autocomplete="off" spellcheck="false" dir="ltr" placeholder="https://example.com/owner/repo.git"></label>
+                  <label>Remote worker placement <input name="placement" list="placementOptions" placeholder="Choose or enter a placement"></label><datalist id="placementOptions"></datalist>
+                  <label class="span-two">Issue URL <input name="issue_url" placeholder="https://github.com/owner/repo/issues/123"></label>
                   <label>Model <input name="model" list="modelSpecOptions" placeholder="service default"></label>
                   <label>Approval mode
                     <select name="approval_mode">

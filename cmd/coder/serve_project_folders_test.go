@@ -22,7 +22,7 @@ func TestProjectFolders(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	root := filepath.Join(home, "Projects", "小工具")
 	state := filepath.Join(home, "Projects", "State")
-	for _, name := range []string{root, filepath.Join(root, "src"), filepath.Join(root, ".keys"), state, filepath.Join(home, ".hidden")} {
+	for _, name := range []string{root, filepath.Join(root, "src"), filepath.Join(root, ".keys"), state, filepath.Join(home, ".hidden"), filepath.Join(home, ".git")} {
 		if err := os.MkdirAll(name, 0700); err != nil {
 			t.Fatal(err)
 		}
