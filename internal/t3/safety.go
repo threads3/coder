@@ -33,6 +33,16 @@ func loadSafetyPolicy(raw json.RawMessage) (safety.Policy, error) {
 // workspace-relative paths. Callers still enforce their own path, symlink
 // and size limits before exposing a file to the operator.
 func AutomaticFileRead(workdir string, raw json.RawMessage) func(string) bool {
+	return automaticFileAccess(workdir, raw, false)
+}
+
+// ProjectFileAccess checks the local policy before a project review reads or
+// proposes writing paths, including paths newly introduced by another host.
+func ProjectFileAccess(workdir string, raw json.RawMessage) func(string) bool {
+	return automaticFileAccess(workdir, raw, true)
+}
+
+func automaticFileAccess(workdir string, raw json.RawMessage, write bool) func(string) bool {
 	p, err := loadSafetyPolicy(raw)
 	if err != nil {
 		return func(string) bool { return false }
@@ -43,7 +53,7 @@ func AutomaticFileRead(workdir string, raw json.RawMessage) func(string) bool {
 			return false
 		}
 		full := filepath.ToSlash(filepath.Join(workdir, rel))
-		return firstPermissionVerdict(rules, deep.OpRead, full) != permissionAskOrDeny
+		return firstPermissionVerdict(rules, deep.OpRead, full) != permissionAskOrDeny && (!write || firstPermissionVerdict(rules, deep.OpWrite, full) != permissionAskOrDeny)
 	}
 }
 

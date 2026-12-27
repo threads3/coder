@@ -39,9 +39,14 @@ func (h handoffFixture) call(method, route string, body any, want int, out any) 
 
 func newHandoffFixture(t *testing.T) handoffFixture {
 	t.Helper()
+	return handoffWithWorkers(t, 0)
+}
+
+func handoffWithWorkers(t *testing.T, workers int) handoffFixture {
+	t.Helper()
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
-	local, console := targetFixture(t, "controller")
-	remote, host := targetFixture(t, "host")
+	local, console := targetFixtureWorkers(t, "controller", workers)
+	remote, host := targetFixtureWorkers(t, "host", workers)
 	h := handoffFixture{t: t, local: local, remote: remote, console: console}
 	const targets = "/coder/v1/targets"
 	var info struct {

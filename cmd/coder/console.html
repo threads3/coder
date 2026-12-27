@@ -23,6 +23,7 @@
   <script src="./console_cloud.js" defer></script>
   <script src="./console_targets.js" defer></script>
   <script src="./console_handoff.js" defer></script>
+  <script src="./console_git.js" defer></script>
   <script src="./console_terminal.js" defer></script>
   <script src="./console_studio.js" defer></script>
   <script src="./console_acceptance.js" defer></script>
@@ -124,6 +125,42 @@
         </div>
       </details>
       <div id="agentDevices"></div>
+    </dialog>
+    <dialog id="gitDialog" class="agent-sheet" aria-labelledby="gitHeading">
+      <div class="git-heading">
+        <h2 id="gitHeading"></h2>
+        <button type="button" class="ghost" id="gitClose" aria-label="Close" title="Close"></button>
+      </div>
+      <div id="gitScroll">
+        <div id="gitOut">
+          <div id="gitFolder">
+            <label for="gitPath">Local Git folder</label>
+            <div class="git-line"><input id="gitPath" autocomplete="off" spellcheck="false" placeholder="Full path to the project on this computer"><button type="button" class="secondary" id="gitScan">Check project</button></div>
+          </div>
+          <label id="gitDestination">Cloud host<select id="gitHost"></select></label>
+          <div id="gitHostInfo" class="git-caption"></div>
+        </div>
+        <div id="gitSummary" hidden></div>
+        <div id="gitFiles" hidden>
+          <details id="gitExtras"><summary></summary><div></div></details>
+          <details id="gitContents"><summary></summary><div></div></details>
+        </div>
+        <div id="gitInstructions">
+          <div class="git-line"><label for="gitPrompt">What should the cloud agent do next?</label><button type="button" class="ghost" id="gitUsePrompt">Insert last request</button></div>
+          <textarea id="gitPrompt" maxlength="8000" rows="3" placeholder="Describe what is done, what remains and how to check it"></textarea>
+          <div class="git-caption" id="gitScope"></div>
+        </div>
+        <div id="gitReview" hidden></div>
+      </div>
+      <div class="git-footer">
+        <div id="gitStatus" role="status" aria-live="polite"></div>
+        <div class="agent-actions">
+          <button type="button" class="ghost" id="gitDownload" hidden>Download patch</button>
+          <button type="button" class="ghost" id="gitBack">Cancel</button>
+          <button type="button" class="secondary" id="gitRetry" hidden>Check again</button>
+          <button type="button" id="gitAction" disabled></button>
+        </div>
+      </div>
     </dialog>
     <dialog id="handoffDialog" class="agent-sheet" aria-labelledby="handoffTitle">
       <div class="cloud-title">
@@ -330,6 +367,7 @@
                     <button type="button" data-view-link="models">Set up a model</button>
                     <button type="button" class="secondary" popovertarget="quickModelPanel">Use once</button>
                   </div>
+                  <div id="gitHomeNotice" class="agent-alert" hidden role="status"></div>
                   <div id="intakeCheck" class="agent-alert" role="status" hidden></div>
                   <form id="quickIntakeForm" class="home-composer">
                     <label class="sr-only" for="quickPrompt">Describe the task</label>
@@ -346,6 +384,7 @@
                       <span class="home-source">
                         <input id="quickSource" aria-describedby="projectHint" name="source" autocomplete="off" placeholder="Project folder (optional) — leave empty to start fresh" title="Absolute path to an existing Git project, for example /Users/me/my-app. Leave empty and coder creates a new empty workspace.">
                       </span>
+                      <button type="button" class="ghost git-start" id="gitStart" aria-haspopup="dialog" hidden>Continue a local project in the cloud</button>
                       <span class="muted" id="projectHint">Use a full folder path. To clone a Git URL, choose a remote target in Options.</span>
                     </div>
                     <div class="home-composer-controls">
@@ -357,6 +396,7 @@
                       <div id="agentPicker" popover class="quick-panel" role="group" aria-label="Choose where to run">
                         <div class="quick-panel-heading"><strong>Choose where to run</strong></div>
                         <div id="agentChoices"></div>
+                        <button type="button" id="gitStartAgent" class="ghost git-start" aria-haspopup="dialog" hidden>Continue a local project in the cloud</button>
                         <button type="button" id="agentManage" class="ghost">Connect or manage hosts</button>
                       </div>
                       <button id="quickAttachButton" type="button" class="ghost quick-tool" aria-label="Attach files" title="Attach files — they are copied into the new workspace and named in the opening message"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m20.5 11-9.1 9.1a5.5 5.5 0 0 1-7.8-7.8L13 3a3.8 3.8 0 0 1 5.4 5.4L9 17.7a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg><span>Attach files</span></button>

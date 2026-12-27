@@ -19,12 +19,17 @@ import (
 
 func targetFixture(t *testing.T, token string) (serviceControl, *httptest.Server) {
 	t.Helper()
+	return targetFixtureWorkers(t, token, 0)
+}
+
+func targetFixtureWorkers(t *testing.T, token string, workers int) (serviceControl, *httptest.Server) {
+	t.Helper()
 	state := coderTestRoot(t)
 	store, err := t3.OpenServiceStore(t3.ServiceStorePath(state))
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc, err := t3.NewService(t3.ServiceConfig{Store: store, DisableWorkers: true, Token: token}, nil)
+	svc, err := t3.NewService(t3.ServiceConfig{Store: store, Workers: workers, DisableWorkers: workers == 0, Token: token}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -26,7 +26,8 @@ function renderBranchLineage(detail) {
   const source = detail?.branch_source_task_id;
   const children = branchLinks(detail, state.tasks);
   const copies = fileHandoffLinks(detail, state.tasks, agentHosts.serviceID());
-  if (!id || (!source && !children.length && !copies.length)) {
+  const projects = gitProject.links(detail);
+  if (!id || (!source && !children.length && !copies.length && !projects.length)) {
     $('branchChoices')?.close();
     box.classList.add('hidden');
     box.replaceChildren();
@@ -37,7 +38,7 @@ function renderBranchLineage(detail) {
   const label = parent && taskLabel(parent);
   const start = source && detail.artifacts?.patch?.available && !detail.artifacts.patch.empty &&
     filePreview.versions(detail).some(s => s.boundary_entry === detail.branch_boundary_entry);
-  const key = JSON.stringify([id, source, label, start, children, copies, document.documentElement.lang]);
+  const key = JSON.stringify([id, source, label, start, children, copies, projects, document.documentElement.lang]);
   // Keep keyboard focus and scroll position during background polling.
   if (box.dataset.links === key) return;
   box.dataset.links = key;
@@ -53,6 +54,13 @@ function renderBranchLineage(detail) {
     box.append(b);
     return b;
   };
+  if (projects.length === 1) {
+    const project = projects[0];
+    button(project.host, project.title, () => selectTask(project.id)).classList.add('git-related');
+  } else if (projects.length) {
+    const caption = t('Cloud tasks ({count})', {count:projects.length});
+    button(caption, caption, () => openBranchChoices(id, projects, caption)).setAttribute('aria-haspopup','dialog');
+  }
   if (source) {
     const title = t('Branched from {title}', { title: label || source.slice(0, 12) });
     button(t('Source task'), title, () => selectTask(source)).classList.add('branch-jump');
@@ -105,7 +113,7 @@ function openBranchChoices(id, children, caption) {
   for (const child of children) {
     const button = el('button', 'secondary branch-choice');
     button.type = 'button';
-    const turn = child.origin ? child.host + ' · ' + child.origin.name
+    const turn = child.project ? child.host : child.origin ? child.host + ' · ' + child.origin.name
       : child.turn ? t('From turn {number}', { number: child.turn }) : t('branch');
     button.append(el('strong', '', child.title),
       el('span', 'muted small', turn + ' · ' + child.id.split('~').at(-1).replace(/^task-/, '').slice(0, 8)));
