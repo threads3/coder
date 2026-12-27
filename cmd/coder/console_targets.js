@@ -209,6 +209,10 @@ function createAgentHosts() {
       if (state.selected === state.selectedDetail?.task_id) updateRevisionControls();
     }
     node.hidden = !offline;
+    if (offline) {
+      if ($('decisionDialog').open) $('decisionDialog').close();
+      state.stopDialog?.close();
+    }
     if (node.hidden) { node.replaceChildren(); return; }
     const reason = host?.error || (list.has(hostID) ? t('Checking host…') : t('Host removed. Pair it again to resume.'));
     if (node.dataset.reason === reason && node.firstChild) return;

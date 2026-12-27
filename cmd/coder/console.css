@@ -5311,6 +5311,9 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 #cloudPair { padding: 0; background: transparent; color: var(--accent); font-size: 13px; }
 .agent-alert { padding: 10px 14px; background: var(--bg-soft); color: var(--text); border-radius: 12px; font-size: 13px; overflow-wrap: anywhere; text-align: left; }
 #agentBanner { margin: 8px auto; max-width: 780px; flex: none; }
+/* A disconnected host has one reconnect action. Suppress duplicate stream
+   errors and controls that cannot be used against the cached snapshot. */
+#agentBanner:not([hidden]) + #detailContent :is(.transcript-sync-warning, #decisionDock, #reviewPending, #chatRunStatus, #recoveryPanel) { display: none; }
 #intakeCheck { width: 100%; border: 1px solid var(--border); background: var(--panel-strong); }
 #intakeCheck > span { display: flex; align-items: center; gap: 8px; flex-basis: 258px; min-width: 0; }
 #intakeCheck .work-icon { flex: none; width: 18px; height: 18px; color: var(--warning); }

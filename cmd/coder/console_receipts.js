@@ -277,3 +277,23 @@ function createRevisionReceipts() {
 
   return { send, pending, sync, restore, clear };
 }
+
+// A background resume can be queued (or leased) while the log still shows
+// an ordinary wait. Derive the controls from each fresh service snapshot so
+// another tab sees the same state and a cancelled answer can be retried.
+function projectDecisionState(thread) {
+  if (!Array.isArray(thread?.pending) || !thread.pending.length) return thread;
+  const unavailable = thread.submitted_answers_unavailable === true;
+  const keys = new Set(Array.isArray(thread.submitted_answers) ? thread.submitted_answers : []);
+  if (!unavailable && !keys.size) return thread;
+  const pending = thread.pending.filter(item =>
+    item.unknown || !item.key || (!unavailable && !keys.has(item.key)));
+  if (pending.length === thread.pending.length) return thread;
+  const status = !pending.length && thread.status === 'paused'
+    ? unavailable ? 'unavailable' : 'queued'
+    : thread.status;
+  return {
+    ...thread, status, pending, answerLookupFailed: unavailable,
+    submittedCount: unavailable ? 0 : thread.pending.length - pending.length,
+  };
+}

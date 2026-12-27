@@ -1658,6 +1658,7 @@ async function testLiveSteering(cdp, guidance) {
 // The source is a zero-worker control plane with its own worker process.
 // It may supply an output but may not advertise local paired admission.
 async function testFileHandoff(cdp, base, token) {
+  const before = (await apiRequest(base, token, '/coder/v1/tasks')).tasks.length;
   const source = await cdp.evaluate(`(async () => {
     const result = await api('/coder/v1/tasks/intake', {method:'POST',
       body:{ prompt:'HANDOFF_SOURCE', approval_mode:'ask' }});
@@ -1696,7 +1697,7 @@ async function testFileHandoff(cdp, base, token) {
   await cdp.evaluate(`$('handoffBack').click()`);
   await waitFor(() => cdp.evaluate(`!$('handoffDialog').open && document.activeElement.matches('.handoff-file-action')`),
     'cancel restores preview focus');
-  assert.equal((await apiRequest(base, token, '/coder/v1/tasks')).tasks.length, 1);
+  assert.equal((await apiRequest(base, token, '/coder/v1/tasks')).tasks.length, before);
   await review(true);
   await cdp.evaluate(`(() => {
     const original = window.fetch;
@@ -1724,7 +1725,7 @@ async function testFileHandoff(cdp, base, token) {
     !!$('branchLineage').querySelector('.handoff-original') && !!$('transcriptList').querySelector('.transcript-input-files')`),
     'receipt recovers one linked task', 25000);
   const targets = (await apiRequest(base, token, '/coder/v1/tasks')).tasks;
-  assert.equal(targets.length, 2);
+  assert.equal(targets.length, before + 1);
   assert.deepEqual(await cdp.evaluate(`(async () => {
     const detail = state.selectedDetail;
     const file = await fetchWorkspaceFile(detail.task_id, 'result.csv', '');
@@ -1742,6 +1743,52 @@ async function testFileHandoff(cdp, base, token) {
   await waitFor(() => cdp.evaluate(`state.selectedDetail?.task_id === ${JSON.stringify(copied[0])}`),
     'copy opens the destination');
   log('saved output review, cancellation, lost receipt, exact input and both version links validated');
+}
+
+// Occupy the paired service's only worker. A real HTTP 202 must survive
+// fresh thread reads, then cancellation must restore the original prompt.
+async function testQueuedDecision(cdp, base, token, model) {
+  await apiRequest(base, token, '/coder/v1/tasks/intake', { prompt:'HOLD_PAIRED_WORKER', approval_mode:'ask' });
+  await waitFor(() => !!model.pending.holdWorker, 'second task occupying the paired worker', 25000);
+  const approve = `$('pendingList').querySelector('[data-decision=approve]:enabled')`;
+  const queued = `!state.answeringApproval && state.statuses.get(state.selected)?.submittedCount === 1 &&
+    $('decisionDock').classList.contains('hidden') && !${approve} &&
+    $('chatRunStatusTitle').textContent === t('Decision submitted · waiting for processing…') &&
+    $('chatStopLabel').textContent === t('Cancel queued decision') && !!$('chatCancelRunButton').getClientRects().length`;
+  const poll = (check, label) => waitFor(async () => {
+    await cdp.evaluate('refreshDetail(false)');
+    return cdp.evaluate(`!!(${check})`);
+  }, label, 25000, 300);
+  try {
+    await cdp.evaluate(`${approve}.click()`);
+    await poll(queued, 'paired decision receipt with no second action');
+    await runAccessibilityScan(cdp, 'queued decision');
+    await cdp.evaluate(`$('chatCancelRunButton').click()`);
+    await cdp.evaluate(`document.querySelector('[aria-labelledby=stopRunTitle] .modal-actions button.danger').click()`);
+    await poll(`${approve} && state.runs.get(state.selected)?.items?.some(run => run.status === 'cancelled')`,
+      'cancelled decision can be reviewed again');
+    // Simulate a transport loss after admission. The service has the
+    // decision, so a read may recover it without repeating the write.
+    await cdp.evaluate(`(() => {
+      const original = window.fetch;
+      window.droppedDecision = false;
+      window.fetch = async (url, options) => {
+        const response = await original(url, options);
+        if (String(url).endsWith('/resume') && options.method === 'POST') {
+          window.fetch = original;
+          window.droppedDecision = response.status === 202;
+          throw new TypeError('Lost decision receipt');
+        }
+        return response;
+      };
+      ${approve}.click();
+    })()`);
+    await poll(queued, 'second submission after verified cancellation');
+    assert.deepEqual(await cdp.evaluate(`[window.droppedDecision, $('message').classList.contains('error')]`), [true, false]);
+  } finally {
+    model.pending.holdWorker?.end();
+    delete model.pending.holdWorker;
+  }
 }
 
 async function testPairedHost(cdp, tmp, model) {
@@ -1846,7 +1893,7 @@ async function testPairedHost(cdp, tmp, model) {
       return cdp.evaluate(`state.selectedDetail?.task_id === state.selected && !!agentIDs.identity(state.selected) &&
         !!$('pendingList').querySelector('[data-decision=approve]') && $('pendingList').innerText.includes('Journey Linux')`);
     }, 'host approval with explicit destination', 25000, 300);
-    await cdp.evaluate(`$('pendingList').querySelector('[data-decision=approve]').click()`);
+    await testQueuedDecision(cdp, base, token, model);
     await waitFor(() => cdp.evaluate(`document.querySelector('.live-reply')?.textContent.includes('Remote response')`),
       'live reply crossing paired service', 25000);
     model.pending.agent.append(' finished.');
@@ -1926,6 +1973,8 @@ async function startModelFixture() {
         }] }, 'tool_calls');
       } else if (userText.includes('HANDOFF_SOURCE') || userText.includes('HANDOFF_COPY')) {
         writeChatCompletion(response, {role:'assistant',content:'File ready.'}, 'stop');
+      } else if (userText.includes('HOLD_PAIRED_WORKER')) {
+        writeChatCompletion(response, {role:'assistant',content:'Held for the queue test'}, 'stop', undefined, gate('holdWorker'));
       } else if (userText.includes('PAIRED_REPORT')) {
         if (!toolResultCount) {
           writeChatCompletion(response, { role:'assistant', tool_calls:[{
