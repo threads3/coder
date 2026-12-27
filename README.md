@@ -83,6 +83,7 @@ go run ./cmd/coder serve
 写作、整理表格或从头创建项目时，直接输入要求即可。需要处理已有代码时，点输入框下方的「项目」。
 
 - **本机 Git 项目**　从「最近使用」里选择，或点「浏览文件夹」逐层打开项目根目录。也可以粘贴完整路径，按 Enter 核对。选好后输入框会显示项目和分支，点项目名可以更换，点 × 可以移除。按 Esc 或点菜单外会取消尚未确认的输入。
+- **GitHub Issue**　选「从 GitHub Issue 创建任务」，粘贴 Issue 链接并指定对应的项目。也可以在「快速搜索」中搜索 `Issue`。切换到「任务描述」时，只会提交当前显示的内容。
 - **云主机上的项目**　先选择已配对的云端智能体，再选择它最近用过的项目或填写主机上的完整路径。发送前核对目标主机、分支和提交号。
 - **从 Git 地址克隆**　选择「本地智能体」或已配对的云主机，在「项目」里粘贴 `https://github.com/threads3/coder.git` 或 `git@github.com:threads3/coder.git`，按 Enter 使用。简写的 SSH 地址会展开，核对后再按一次 Enter。点击「开始任务」，云端还会请你核对主机和材料。确认后，所选机器克隆默认分支并创建独立工作区。
 
@@ -117,10 +118,12 @@ go run ./cmd/coder serve
 
 ### 继续任务与找回旧版文件
 
+用「快速搜索」（⌘ K 或 Ctrl K）查找会话、交付文件和模板。如果已经有任务却没出现在会话列表里，搜索并选择「查找已有任务」。这会扫描当前服务上已保存的任务，不会启动新任务。
+
 - **查看全文**。长消息会同时显示开头和结尾。打开全文可搜索本段文字，用回车或 Shift+回车跳转，核对行号，下载原文。点「引用这一行」或选中几个字再引用，会追加到草稿里。
 - **任务要求**。把需要长期保留的口径写在发送按钮旁的「任务要求」里，也可以从本任务最近 200 条输入中查找已接收的原句。最多 2,000 个字符，保存在当前服务的该任务和会话里，有权访问任务的人都能查看和修改。保存不会启动任务。
 - 后续发送时，控制台会把固定要求放在本条消息之前，并提示模型以本次更正为准。点「本次不带」可跳过一次。清空要求不影响已发送的消息。如遇另一窗口修改，请核对新版本再发。固定要求不能代替权限控制，也不会更改已排队的内容。
-- 任务运行时，选「下一轮发送」可以等当前回复结束再处理。选「尽快补充给当前任务」，执行器会在下一次请求模型前读取补充。对话会标出「已加入本轮」或「已转入下一轮」。正在执行的工具不会被打断，是否按要求完成请检查结果。单独提问可用「只提问」。
+- 任务运行时，选「下一轮发送」可以等当前回复结束再处理。选「尽快补充给当前任务」，Coder 会在下一次请求模型前读取补充。对话会标出「已加入本轮」或「已转入下一轮」。正在执行的工具不会被打断，是否按要求完成请检查结果。单独提问可用「只提问」。
 - 追问后遇到断线，请先点「查询回执」。查询不会重新发送。若仍查不到，可以用「重试原消息」沿用同一个请求编号。消息已保存只说明服务收到了要求，执行结果要看对话和文件。停止核对不会撤回消息。
 - **换任务或刷新页面**。同一标签页保留最近 20 份未发送的文字草稿，断开连接会清空。附件需要重新选择，发送前请检查文件名。
 - **中途停下**。已完成的修改可能仍在。查看结果后点「准备继续」，检查输入框里的内容，再点「发送」。已有草稿会保留。若要改动待批准的文件名或内容，请展开「更多选项」，核对后选「编辑并运行」。
@@ -191,7 +194,9 @@ coder worker --workers 4 --scan-interval 2s
 
 `POST /coder/v1/tasks/intake` 中，提供 `clone_url` 并省略 `placement` 即在接收请求的服务上克隆。可用 `GET /coder/v1/service` 的 `git_clone` 检查支持情况。`clone_url` 与 `repo`、`base_commit`、`base_branch`、`in_place: true` 互斥。传入独立的 `request_id` 后，可用 `POST /coder/v1/tasks/intake/receipt` 查询同一请求，连接中断时先查回执，避免重复创建。配对请求必须带回执 ID。
 
-共享 SQL 执行池仍可通过 API 显式传 `placement` 走原调度流程。手动指定执行域、新建执行池 Issue 监控、发起迁移、撤销或恢复任务分配和停用执行域仅通过 API 操作。网页保留已有记录、状态和恢复操作。
+共享 SQL 执行池仍可通过 API 显式传 `placement` 走原调度流程。手动指定执行域、新建执行池 Issue 监控、发起迁移、撤销或恢复任务分配和停用执行域仅通过 API 操作。执行器目录和停用记录分别通过 `GET /coder/v1/workers` 和 `GET /coder/v1/placements/decommissioned` 查询，网页不再轮询这两个接口。
+
+侧栏按需显示「远程任务」和「Issue 监控」。前者用于处理共享执行池里尚未完成准备、准备失败或带有警告的请求。可以重试失败的请求，或取消还没有被领取过的排队请求。后者用于管理已有监控和查看关联任务。通过自有云主机创建的会话直接出现在会话列表。
 
 `coder serve` 把已记录的任务 workspace 暴露为 REST/SSE worker agent，agent 名就是任务 ID；启动时先扫描一次，之后可用 `POST /coder/v1/tasks/scan` 显式注册启动后新增的任务。`--workers` 为正数时 service 自己也执行队列；显式 `--workers 0` 则把 service 变成纯控制面：仍负责认证、注册、intake/admission、控制台和运行查询/取消，但不消费队列，并拒绝会在请求上下文本地执行的 streaming run/resume、非后台 resume 和非后台 outcome reconcile；后台 reconcile admission 仍会写入共享 durable queue，执行必须由一个或多个独立 `coder worker` 进程完成。`coder worker` 不开放 HTTP 控制面，只运行同一共享 SQL queue 的 worker，并按 `--scan-interval` 自动注册新任务记录；可以在同一台宿主机启动多个独立 worker 进程组成小型 worker 池。若 service 使用自定义 token 文件，worker 也要用 `--token-file` 指向同一路径；该路径只用于位置校验，不会读取 token。新任务默认使用共享 SQLite durable thread store 和 SQL queue，也可用 `<state>/threads3/sessions/service/service-store.json`（regular file、无 group/other 权限）选择 PostgreSQL/MySQL；CLI 的 `resume`/`revise`、service 和独立 worker 因此查看、恢复的是同一份线程日志；queue admission 会写入 opaque execution-domain placement key，worker 只领取同一本地执行域或 legacy 无 placement 的工作，scan/intake 新增 workspace 不会改变 filter cardinality；PostgreSQL/MySQL backend 可让跨机控制面发现远程 `coder worker` 已扫描的既有 workspace，并把 revision/审批/取消绑定到对应 placement 执行，但这仍不能在控制面执行远程 restore；显式指定 `placement` 的执行池 intake/clone 通过共享 SQL provisioning row 完成：控制面预分配 task ID 并写入无凭据启动 spec，目标 worker 认领后在本机从绝对 repo 或受限 clone URL materialize workspace，再用稳定 input key 入队首个 prompt；修改 backend/DSN 也不是迁移且需要重启 service/worker（任务记录或运行中一致性检查会 fail-closed）；REST 创建的 thread 会绑定精确 workspace，缺绑定的共享线程会拒绝执行。每次实际执行仍持有该 workspace 的本地 coder 锁，避免 service、worker 与 CLI 同时修改同一 checkout。`coder serve` 也接受 `--model`、`--approve-mode`、预算/fallback、`--policy`、`--sandbox-network` 和 `--sandbox-read-root`；这些值是 service intake 和显式 GitHub issue watch 创建新任务时的默认启动快照。`coder serve` 还会按 `--issue-poll-interval`（默认 30 秒，最小 5 秒，`0` 禁用）轮询 operator 显式创建的 canonical github.com issue watch；watch 必须指定远程 execution-domain placement，首轮会扫描全部匹配 open issue 分页，后续进程内轮询用带重叠的 GitHub `since` high-water 降低成本并周期性完整复扫；issue 与 provisioning row 通过共享 SQL dedupe 事务最多接入一次，GitHub token 只来自控制面环境且不写入 SQL，clone 凭据仍只在目标 worker 本地。配置独立 webhook HMAC secret（`CODER_GITHUB_WEBHOOK_SECRET` 或 0600 `--github-webhook-secret-file`）后，`POST /coder/v1/github/webhook` 可接收 canonical github.com `issues` event 并低延迟唤醒同一权威 fetch/scan；issue number 只作 lookup hint，payload 文本不会直接进入任务。webhook 只是有界内存调度提示并带 5 秒 service-wide/per-repository rate limit，因此必须保留非零 polling backstop；启用 webhook 还要求 `GITHUB_TOKEN`/`GH_TOKEN`，避免外部事件耗尽 unauthenticated quota，详细边界见 [docs/m4-github-webhook-intake-v0.md](docs/m4-github-webhook-intake-v0.md)。
 

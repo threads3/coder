@@ -58,37 +58,25 @@
         <div id="taskRows" class="task-list" aria-label="Sessions"></div>
       </section>
       <div class="sidebar-tools">
-        <a href="#models" class="nav-link" data-view-link="models" aria-labelledby="navModelTitle navModelName" title="Model settings">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg><span id="navModelTitle">Models</span> <span id="navModelName" hidden></span><svg class="nav-group-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+        <a href="#models" id="navModelLink" class="nav-link" data-view-link="models" aria-labelledby="navModelTitle navModelName" title="Model settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg><span id="navModelTitle">Models</span> <span id="navModelName" hidden></span><svg class="nav-model-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
         </a>
-        <button type="button" class="nav-group-toggle" id="navOpsToggle" aria-expanded="false" aria-controls="navOpsGroup" title="Administration">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.8 2.8h4.4l.8 2.4 1.5.9 2.5-.5 2.2 3.8-1.7 1.9V13l1.7 1.8-2.2 3.8-2.5-.5-1.5.9-.8 2.3H9.8L9 19l-1.5-.9-2.5.5-2.2-3.8L4.5 13v-1.7L2.8 9.4 5 5.6l2.5.5L9 5.2z"/><circle cx="12" cy="12" r="3.2"/></svg><span>Administration</span><svg class="nav-group-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
-        </button>
-        <div class="nav-group nav-group-collapsed" id="navOpsGroup">
-          <a href="#workers" class="nav-link" data-view-link="workers" title="Workers" aria-labelledby="nav-workers">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3.5h16a1 1 0 0 1 1 1V10H3V4.5a1 1 0 0 1 1-1ZM3 14h18v5.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1ZM6.5 6.8H8m-1.5 10.4H8"/></svg>
-            <span id="nav-workers"><span>Workers</span> <small>Service health</small></span>
-          </a>
-          <a href="#remote" class="nav-link" data-view-link="remote" title="Remote intake" aria-labelledby="nav-remote">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 16a4.5 4.5 0 0 1-.1-8.5 7.1 7.1 0 0 1 13.3 1.2A4 4 0 0 1 19 16M12 12v9m-3.5-3.5L12 21l3.5-3.5"/></svg>
-            <span id="nav-remote"><span>Remote intake</span> <small>Task setup progress</small></span>
-          </a>
-          <a href="#watches" class="nav-link" data-view-link="watches" title="Issue watches" aria-labelledby="nav-watches">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9c0-3.6-2.2-6-6-6S6 5.4 6 9c0 5-2.5 5.3-2.5 7.5h17C20.5 14.3 18 14 18 9M10 20a2.4 2.4 0 0 0 4 0"/></svg>
-            <span id="nav-watches"><span>Issue watches</span> <small>Repository triggers</small></span>
-          </a>
-        </div>
+        <a href="#remote" class="nav-link" data-view-link="remote" aria-label="Remote tasks" title="Remote tasks" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 16a4.5 4.5 0 0 1-.1-8.5 7.1 7.1 0 0 1 13.3 1.2A4 4 0 0 1 19 16M12 12v9m-3.5-3.5L12 21l3.5-3.5"/></svg><span>Remote tasks</span>
+        </a>
+        <a href="#watches" class="nav-link" data-view-link="watches" aria-label="Issue watches" title="Issue watches" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9c0-3.6-2.2-6-6-6S6 5.4 6 9c0 5-2.5 5.3-2.5 7.5h17C20.5 14.3 18 14 18 9M10 20a2.4 2.4 0 0 0 4 0"/></svg><span>Issue watches</span>
+        </a>
       </div>
       <div class="sidebar-actions" role="group" aria-label="Console actions">
-        <button id="clearTokenButton" type="button" class="sidebar-action hidden" aria-label="Disconnect" title="Disconnect"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.8v4.7"/><path d="M11.1 4.7a4.2 4.2 0 1 1-6.2 0"/></svg><span class="sidebar-action-label">Disconnect</span></button>
+        <div class="sidebar-footer">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="connectionStatus">Not connected</span>
+        </div>
         <button id="languageToggle" type="button" class="sidebar-action" aria-label="Switch language" title="Switch language"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2z"/><path d="M2.2 6h11.6M2.2 10h11.6M8 2c1.8 1.7 2.7 3.7 2.7 6S9.8 12.3 8 14c-1.8-1.7-2.7-3.7-2.7-6S6.2 3.7 8 2z"/></svg><span class="sidebar-action-label">中文</span></button>
         <button id="themeToggle" type="button" class="sidebar-action" aria-label="Light theme" title="Light theme"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.8 2.5a5.7 5.7 0 1 0 2.7 10.1A6.8 6.8 0 0 1 10.8 2.5z"/></svg><span class="sidebar-action-label">Light theme</span></button>
         <button id="refreshButton" type="button" class="sidebar-action" aria-label="Refresh" title="Refresh"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.7v2.8h-2.8"/></svg><span class="sidebar-action-label">Refresh</span></button>
-        <button id="scanButton" type="button" class="sidebar-action" aria-label="Scan tasks" title="Scan tasks"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4"/><path d="M10 10l3.2 3.2"/></svg><span class="sidebar-action-label">Scan tasks</span></button>
-      </div>
-      <div class="sidebar-footer">
-        <span class="status-dot" aria-hidden="true"></span>
-        <span id="connectionStatus">Not connected</span>
+        <button id="clearTokenButton" type="button" class="sidebar-action hidden" aria-label="Disconnect" title="Disconnect"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.8v4.7"/><path d="M11.1 4.7a4.2 4.2 0 1 1-6.2 0"/></svg><span class="sidebar-action-label">Disconnect</span></button>
       </div>
     </aside>
     <div class="splitter" id="taskSplitter" role="separator" aria-orientation="vertical" aria-label="Resize task list" aria-valuemin="270" aria-valuemax="620" aria-valuenow="360" tabindex="0" title="Drag to resize; use arrow keys; double-click to reset"></div>
@@ -430,6 +418,7 @@
                         <div id="projectActions">
                           <button type="button" class="ghost project-action" id="projectBrowse" aria-haspopup="dialog" hidden>Browse folders</button>
                           <button type="button" class="ghost project-action" id="projectClone">Clone from Git URL</button>
+                          <button type="button" class="ghost project-action" id="projectIssue">Start from a GitHub issue</button>
                           <button type="button" class="ghost project-action" id="gitStart" aria-haspopup="dialog" hidden>Continue a local project in the cloud</button>
                         </div>
                       </div>
@@ -503,11 +492,6 @@
                       </svg>
                       <span class="suggestion-title">Summarize notes</span><span class="suggestion-desc">Extract next steps and owners</span>
                     </button>
-                  </div>
-                  <div class="empty-actions">
-                    <button type="button" class="ghost cloud-link" data-cloud-open aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18H6a5 5 0 0 1-1-10 7 7 0 0 1 13 1 4.5 4.5 0 0 1 0 9h-1m-5 3V11m-4 4 4-4 4 4"/></svg>Connect cloud host</button>
-                    <button id="emptyIntakeButton" type="button" class="ghost">More task options</button>
-                    <button id="emptyScanButton" type="button" class="ghost">Find existing tasks</button>
                   </div>
                 </div>
               </div>
@@ -643,10 +627,10 @@
                         <svg class="work-icon control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6q0 5 8 9 8-4 8-9V6z"/><path class="guarded-mark" d="m8.5 12 2.3 2.3 4.7-5"/><path class="unguarded-mark" d="M12 8v4m0 3.5v.1"/></svg>
                         <span id="approvalModeValue" class="permission-value" aria-hidden="true"></span>
                         <select id="approvalModeSelect" aria-label="Permission mode for future input">
-                          <option value="plan">plan</option>
-                          <option value="ask">ask</option>
-                          <option value="auto">auto</option>
-                          <option value="yolo">yolo</option>
+                          <option value="plan">Plan first</option>
+                          <option value="ask">Ask every time</option>
+                          <option value="auto">Auto-approve by policy</option>
+                          <option value="yolo">No confirmation</option>
                         </select>
                       </label>
                       <button type="button" id="briefOpen" class="ghost" aria-haspopup="dialog" hidden>
@@ -768,7 +752,7 @@
                     <div id="migrationMeta" class="muted small"></div>
                     <div class="row control-row">
                       <button id="migrationRetryButton" type="button" class="secondary">Retry migration</button>
-                      <button id="migrationUnlockButton" type="button" class="danger">Rollback + unlock</button>
+                      <button id="migrationUnlockButton" type="button" class="danger">Restore and return</button>
                       <button id="migrationCancelButton" type="button" class="secondary">Cancel migration</button>
                     </div>
                     <div id="migrationHint" class="muted small"></div>
@@ -793,17 +777,25 @@
           <div class="pane form-page" id="intakeCard">
             <div class="pane-header">
               <div>
-                <h2>New task</h2>
-                <p class="muted small">Describe the task. Add a folder or Git URL only if you need an existing project.</p>
+                <h2 id="intakeHeading">New task</h2>
+                <p class="muted small" id="intakeHint">Describe the task. Add a folder or Git URL only if you need an existing project.</p>
               </div>
+              <button type="button" class="secondary" data-view-link="tasks">Back to tasks</button>
             </div>
             <button id="advancedHost" type="button" class="secondary" hidden></button>
             <form id="intakeForm" class="form-grid intake-form">
+              <div class="span-two intake-source" role="group" aria-label="Task source">
+                <button type="button" id="intakePrompt" aria-pressed="true">Task description</button>
+                <button type="button" id="intakeIssue" aria-pressed="false">GitHub Issue</button>
+              </div>
               <label class="span-two intake-primary">Message coder
-                <textarea name="prompt" rows="8" placeholder="Describe what you want done. Coder will work in the workspace, validate it, and continue the conversation here…"></textarea>
+                <textarea name="prompt" rows="5" placeholder="Describe what you want done. Coder will work in the workspace, validate it, and continue the conversation here…"></textarea>
+              </label>
+              <label class="span-two intake-primary" hidden>Issue URL
+                <input name="issue_url" autocomplete="off" spellcheck="false" dir="ltr" placeholder="https://github.com/owner/repo/issues/123" disabled>
               </label>
               <div class="advanced-project span-two">
-                <label for="advancedPath">Project folder or Git URL (optional)<small id="advancedRevision" class="muted"></small></label>
+                <label for="advancedPath"><span id="intakeProjectLabel">Project folder or Git URL (optional)</span><small id="advancedRevision" class="muted"></small></label>
                 <div class="row">
                   <input id="advancedPath" aria-describedby="advancedProjectHint" name="repo" autocomplete="off" spellcheck="false" dir="ltr" placeholder="Full path to the project on this computer">
                   <button type="button" class="ghost browse-folders" id="advancedBrowse" aria-label="Browse folders" title="Browse folders" hidden aria-haspopup="dialog"><span>Browse folders</span></button>
@@ -811,17 +803,16 @@
                 <div id="advancedProjectHint" class="muted small"></div>
               </div>
               <details class="span-two advanced-options">
-                <summary>Advanced intake options</summary>
+                <summary>More task options</summary>
                 <div class="form-grid advanced-grid">
-                  <label class="span-two">Issue URL <input name="issue_url" placeholder="https://github.com/owner/repo/issues/123"></label>
                   <label>Model <input name="model" list="modelSpecOptions" placeholder="service default"></label>
                   <label>Approval mode
                     <select name="approval_mode">
                       <option value="">Service default</option>
-                      <option value="plan">plan</option>
-                      <option value="ask">ask</option>
-                      <option value="auto">auto</option>
-                      <option value="yolo">yolo</option>
+                      <option value="plan">Plan first</option>
+                      <option value="ask">Ask every time</option>
+                      <option value="auto">Auto-approve by policy</option>
+                      <option value="yolo">No confirmation</option>
                     </select>
                   </label>
                 </div>
@@ -831,25 +822,6 @@
                 <button type="submit">Start task</button>
               </div>
             </form>
-            <pre id="intakeResult" class="output hidden"></pre>
-          </div>
-        </section>
-
-        <section class="view hidden" id="view-workers" data-view-section="workers">
-          <div class="pane table-page" id="workerPoolCard">
-            <div class="pane-header">
-              <div>
-                <h2>Workers</h2>
-                <p class="muted small">Check service health and the last reported activity.</p>
-              </div>
-            </div>
-            <div id="workerDiagnostics"></div>
-            <div class="table-wrap fill-wrap">
-              <table>
-                <thead><tr><th>Worker</th><th>State</th><th>Execution domains</th><th>Workspace capabilities</th><th>Heartbeat</th></tr></thead>
-                <tbody id="workerRows"></tbody>
-              </table>
-            </div>
           </div>
         </section>
 
@@ -857,14 +829,15 @@
           <div class="pane table-page" id="provisionCard">
             <div class="pane-header">
               <div>
-                <h2>Remote intake</h2>
+                <h2>Remote tasks</h2>
                 <p class="muted small">View pending requests and resolve failed tasks.</p>
               </div>
+              <button type="button" class="secondary" data-view-link="tasks">Back to tasks</button>
             </div>
-            <div id="provisionDiagnostics"></div>
+            <div id="provisionDiagnostics" role="status"></div>
             <div class="table-wrap fill-wrap">
               <table>
-                <thead><tr><th>Task</th><th>State</th><th>Source / target</th><th>Updated</th><th>Actions</th></tr></thead>
+                <thead><tr><th>Task</th><th>State</th><th>Project</th><th>Updated</th><th>Actions</th></tr></thead>
                 <tbody id="provisionRows"></tbody>
               </table>
             </div>
@@ -878,18 +851,19 @@
                   <h2>Issue watches</h2>
                   <p class="muted small" id="issueWatchPreview"></p>
                 </div>
+                <button type="button" class="secondary" data-view-link="tasks">Back to tasks</button>
               </div>
-              <div id="issueWatchDiagnostics"></div>
+              <div id="issueWatchDiagnostics" role="status"></div>
               <div class="table-wrap">
                 <table>
-                  <thead><tr><th>Repository / label</th><th>State</th><th>Target / clone</th><th>Last poll</th><th>Actions</th></tr></thead>
+                  <thead><tr><th>Repository / label</th><th>State</th><th>Project</th><th>Last poll</th><th>Actions</th></tr></thead>
                   <tbody id="issueWatchRows"></tbody>
                 </table>
               </div>
-              <h3>Recent issue intake dedupe</h3>
-              <div class="table-wrap">
+              <h3 id="issueIntakeTitle" hidden>Tasks from issues</h3>
+              <div class="table-wrap" id="issueIntakeHistory" hidden>
                 <table>
-                  <thead><tr><th>Issue</th><th>Task</th><th>Watch</th><th>Created</th></tr></thead>
+                  <thead><tr><th>Issue</th><th>Task</th><th>Created</th></tr></thead>
                   <tbody id="issueIntakeRows"></tbody>
                 </table>
               </div>

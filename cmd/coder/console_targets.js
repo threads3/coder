@@ -110,7 +110,7 @@ function createAgentHosts() {
     if (!host) return t('Host removed. Pair it again to resume.');
     if (!host.online) return host.error || t('Checking host…');
     if (host.info.paired_intake_paused) return t('The host has paused new paired tasks. Existing sessions are available.');
-    if (!host.info.has_workers) return t('No worker on this host');
+    if (!host.info.has_workers) return t('This host cannot run tasks right now');
     if (host.info.model_setup_required) return t('Online') + ' · ' + t('Set up a model on the host');
     return t('Online') + ' · ' + host.info.default_model;
   }
@@ -202,7 +202,7 @@ function createAgentHosts() {
     }
     paint();
     openingReceipt.render();
-    if (document.body.dataset.view === 'intake') $('intakeForm').elements.prompt.focus();
+    if (document.body.dataset.view === 'intake') $('intakeForm').querySelector('.intake-primary:not([hidden]) :is(input,textarea)').focus();
     else $('quickPrompt').focus();
   }
 
@@ -547,7 +547,7 @@ function createAgentHosts() {
 async function reviewAgentInput(host, body, files) {
   if (!host?.online) throw new Error(host?.error || t('Host offline. Check SSH and reconnect. No local fallback.'));
   if (host.info.paired_intake_paused) throw new Error(t('The host has paused new paired tasks. Existing sessions are available.'));
-  if (!host.info.has_workers) throw new Error(t('No worker on this host'));
+  if (!host.info.has_workers) throw new Error(t('This host cannot run tasks right now'));
   if (body.clone_url && !host.info.git_clone) throw new Error(t('Update Coder on the selected machine to clone from a Git URL.'));
   const protectedFile = files.find(file =>
     /^(?:id_(?:rsa|dsa|ecdsa|ed25519)|credentials(?:\.json)?|cookies(?:\.sqlite)?|login data|operator-token)$|\.(?:pem|key|p12|pfx)$/i.test(file.name));
@@ -692,7 +692,8 @@ const openingReceipt = (() => {
   // Keep an in-memory comparison for this page only. A later correction or
   // even a new attachment with the same name must survive a late receipt.
   function snapshot(form) {
-    const fields = () => JSON.stringify([...form.elements].filter(field => field.name).map(field => field.value));
+    const fields = () => JSON.stringify([...form.elements].filter(field => field.name)
+      .map(field => field.name === 'issue_url' ? [field.value, field.disabled] : field.value));
     const before = fields();
     const attached = form.id === 'quickIntakeForm' ? [...quickAttachments()] : null;
     return () => fields() === before && (!attached || (!state.readingAttachments &&

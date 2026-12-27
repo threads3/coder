@@ -76,7 +76,7 @@ function createStudio() {
     $('detailPanelChat').inert = open && !wide;
     if (!task) return;
     const location = detail.remote && !agentIDs.identity(id)
-      ? detail.remote_placement || t('Remote') : agentHosts.location(id);
+      ? t('Remote task') : agentHosts.location(id);
     $('studioLocation').textContent = location;
     $('studioHost').title = location + ' · ' + t('Cloud hosts');
     $('studioPath').textContent = detail.workspace || detail.repository || location;
@@ -221,7 +221,7 @@ function createStudio() {
 
   function preview(detail, files) {
     if (detail.remote) {
-      body.append(hint(t('This task ran on a remote execution domain; workspace files are not available from this service.')));
+      body.append(hint(t('Workspace files are only available on the original host.')));
       return;
     }
     const choices = orderedWorkspaceFiles(detail, files);

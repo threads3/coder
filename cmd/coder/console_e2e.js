@@ -797,16 +797,29 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
     assert.equal(await cdp.evaluate(`document.body.dataset.view`), 'models');
     await click('returnToTask');
     assert.deepEqual(await draft(), chosen, 'model settings round trip preserves task settings and prompt');
-    await click('emptyIntakeButton');
+    await click('projectToggle');
+    await click('projectBack');
+    await click('projectIssue');
+    assert.equal(await cdp.evaluate(`document.activeElement === $('intakeForm').elements.issue_url`), true,
+      'the project menu opens the issue field directly');
     assert.deepEqual(await cdp.evaluate(`(() => {
       const form = $('intakeForm');
-      return [form.querySelector('.advanced-options').open, intakePayloadFromForm(new FormData(form), false).body];
+      const fields = form.elements;
+      fields.issue_url.value = 'https://github.com/example/demo/issues/1';
+      const issue = intakeDraft(form);
+      if (issue.prompt || issue.issue_url !== fields.issue_url.value || !fields.prompt.disabled ||
+          fields.prompt.getClientRects().length) throw new Error('hidden prompt entered an issue task');
+      $('intakePrompt').click();
+      const prompt = intakePayloadFromForm(new FormData(form), false).body;
+      if (fields.issue_url.getClientRects().length) throw new Error('hidden issue is visible');
+      fields.issue_url.value = '';
+      return [form.querySelector('.advanced-options').open, prompt];
     })()`), [true, { prompt: chosen[0], clone_url: chosen[1], approval_mode: chosen[2], model: chosen[3] }],
     'the advanced editor shows the actual project, host, permission and model');
     const roundTrip = await cdp.evaluate(`(() => {
       const quick = $('quickIntakeForm'), advanced = $('intakeForm');
       const fields = advanced.elements;
-      const enter = () => $('emptyIntakeButton').click();
+      const enter = () => setView('intake');
       const home = () => $('newConversationButton').click();
       fields.prompt.value = 'Review without edits';
       fields.repo.value = 'ssh://git@example.org/team/project.git';
@@ -818,6 +831,7 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
       quick.elements.prompt.value = '';
       enter();
       const settingsOnly = [fields.prompt.value, fields.repo.value, fields.approval_mode.value];
+      $('intakeIssue').click();
       fields.issue_url.value = 'https://github.com/example/repo/issues/1';
       home();
       quick.elements.prompt.value = 'Independent home draft';
@@ -860,18 +874,75 @@ async function checkComposerControls(cdp, fixtureRepo, browseRepo) {
       delete window.__composerSubmits; delete window.__guardComposer`);
   }
 
-  for (const open of [true, false]) {
-    await click('navOpsToggle');
-    assert.deepEqual(await cdp.evaluate(`[$('navOpsToggle').getAttribute('aria-expanded'),
-      !!$('navOpsGroup').querySelector('[data-view-link=workers]').getClientRects().length]`),
-      [String(open), open], 'administration disclosure matches its visible navigation');
-    if (open) {
-      assert.equal(await cdp.evaluate(`[$('navModelName'), ...$('navOpsGroup').querySelectorAll('small')].every(node =>
-        node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().right <= $('navigation').getBoundingClientRect().right)`),
-      true, 'the default fixture model and admin descriptions fit the normal sidebar');
-    }
+  const cleanRail = `(() => {
+    const visible = [...document.querySelectorAll('.sidebar-tools [data-view-link]')]
+      .filter(link => link.getClientRects().length).map(link => link.dataset.viewLink);
+    return [visible, !document.querySelector('#navOpsToggle, #navOpsGroup, #workerRows, #view-workers, [href="#workers"], #scanButton, .empty-actions')];
+  })()`;
+  assert.deepEqual(await cdp.evaluate(cleanRail), [['models'], true]);
+  assert.equal(await cdp.evaluate(`$('navModelName').scrollWidth <= $('navModelName').clientWidth &&
+    $('navModelName').getBoundingClientRect().right <= $('navigation').getBoundingClientRect().right`),
+  true, 'the default model fits the normal sidebar');
+  await click('sidebarCollapseToggle');
+  assert.deepEqual(await cdp.evaluate(cleanRail), [['models'], true], 'collapsing the rail keeps empty tools hidden');
+  await click('sidebarCollapseToggle');
+  await cdp.evaluate(`location.hash = '#workers'`);
+  await waitFor(() => cdp.evaluate(`location.hash === '#tasks' && document.body.dataset.view === 'tasks'`),
+    'a retired bookmark returns to the draft');
+  assert.deepEqual(await draft(), initial, 'a retired bookmark preserves the composer draft');
+  assert.equal(await cdp.evaluate(`performance.getEntriesByType('resource').some(entry =>
+    ['/coder/v1/workers', '/coder/v1/placements/decommissioned'].includes(new URL(entry.name).pathname))`), false,
+  'personal installations never fetch the worker directory or retired placements');
+  log('project, task model, approval, keyboard submission guards and simplified sidebar validated');
+}
+
+// Synthetic service projections cover recovery paths without provisioning
+// a remote checkout or creating a real repository watch.
+async function checkActivityLinks(cdp) {
+  const visible = `[...document.querySelectorAll('.sidebar-tools [data-view-link]')]
+    .filter(link => link.getClientRects().length).map(link => link.dataset.viewLink)`;
+  await waitFor(() => cdp.evaluate('!state.refreshingOperations'), 'background activity idle');
+  await cdp.evaluate(`(() => {
+    state.refreshingOperations = true;
+    const spec = {source_kind:'path', source:'/projects/demo', prompt:'Prepare report'};
+    state.provisions = [
+      {task:'one',state:'pending',claim_count:0,spec},
+      {task:'two',state:'failed',spec,error:'Unable to open project',worker_id:'hidden-owner',target_placement:'hidden-target'},
+      {task:'three',state:'pending',claim_count:1,spec},
+    ];
+    state.issueWatches = [{id:'hidden-watch',state:'enabled',owner:'example',repo:'docs',label:'help',
+      target_placement:'hidden-target',template:{source:'https://example.org/docs.git'}}];
+    state.issueIntakes = [{owner:'example',repo:'docs',number:42,issue_title:'Guide',task:'docs',watch_id:'hidden-watch'}];
+    renderProvisions();
+    renderIssueWatches();
+  })()`);
+  try {
+    assert.deepEqual(await cdp.evaluate(visible), ['models', 'remote', 'watches']);
+    await clickControl(cdp, 'aside [data-view-link=remote]');
+    assert.deepEqual(await cdp.evaluate(`[...$('provisionRows').querySelectorAll('tr')].map(row =>
+      row.querySelector('button')?.textContent || '')`), ['Cancel', 'Retry', ''], 'only never-started requests offer cancellation');
+    assert.equal(await cdp.evaluate(`$('provisionRows').innerText.includes('Unable to open project') &&
+      !$('provisionRows').innerText.includes('hidden-')`), true, 'show the failure without scheduler IDs');
+    await runAccessibilityScan(cdp, 'remote task recovery');
+    await clickControl(cdp, 'aside [data-view-link=watches]');
+    assert.equal(await cdp.evaluate(`$('view-watches').innerText.includes('Guide') &&
+      !$('view-watches').innerText.includes('hidden-') && !!$('issueWatchRows').querySelector('button')`), true,
+    'watch actions and linked tasks remain reachable without placement or watch IDs');
+    await runAccessibilityScan(cdp, 'issue watches with activity');
+    await clickControl(cdp, '#view-watches [data-view-link=tasks]');
+    await cdp.evaluate(`(() => {
+      state.provisions = [{state:'completed'}, {state:'cancelled'}];
+      state.issueWatches = [];
+      state.issueIntakes = [];
+      renderProvisions();
+      renderIssueWatches();
+    })()`);
+    assert.deepEqual(await cdp.evaluate(visible), ['models'], 'finished work does not leave empty tools in the rail');
+    await cdp.evaluate(`state.provisions = [{state:'completed', warning:'Review checkpoint',task:'task'}]; renderProvisions()`);
+    assert.deepEqual(await cdp.evaluate(visible), ['models','remote'], 'a warning remains reachable after setup');
+  } finally {
+    await cdp.evaluate(`state.provisions = []; renderProvisions(); state.refreshingOperations = false; setView('tasks')`);
   }
-  log('project, task model, approval, keyboard submission guards and administration disclosure validated');
 }
 
 async function apiRequest(baseURL, token, pathName, body) {
@@ -1398,7 +1469,7 @@ async function testSessionSwitch(cdp, weatherID) {
 }
 
 // Exercise ordering with held responses instead of wall-clock thresholds.
-// Only older rows and the slow worker request are synthetic. Task detail,
+// Only older rows and the slow issue watch request are synthetic. Task detail,
 // transcript and the new connection use the real authenticated service.
 async function testFocusedLoading(cdp, weatherID) {
   await cdp.evaluate(`(() => {
@@ -1418,13 +1489,13 @@ async function testFocusedLoading(cdp, weatherID) {
     state.routeRestored = false;
     const probe = window.listProbe = {id, original, started: 0, outstanding: 0, peak: 0};
     const historyGate = new Promise(resolve => { probe.releaseRows = resolve; });
-    const workerGate = new Promise(resolve => { probe.releaseWorker = resolve; });
+    const watchGate = new Promise(resolve => { probe.releaseWatch = resolve; });
     const json = value => new Response(JSON.stringify(value), {status: 200});
     window.fetch = async (url, options) => {
       if (url === '/coder/v1/tasks') return json({tasks: rows});
-      if (url === '/coder/v1/workers') {
-        probe.worker = true;
-        await workerGate;
+      if (url === '/coder/v1/issue-watches') {
+        probe.watch = true;
+        await watchGate;
         return new Response('{}', {status: 401});
       }
       if (url === '/coder/v1/tasks/' + encodeURIComponent(id) && probe.beforeDetail == null) {
@@ -1442,7 +1513,7 @@ async function testFocusedLoading(cdp, weatherID) {
     };
     refreshTasks();
   })()`);
-  await waitFor(async () => cdp.evaluate(`listProbe.worker && listProbe.started >= 2 &&
+  await waitFor(async () => cdp.evaluate(`listProbe.watch && listProbe.started >= 2 &&
     !state.refreshing && state.selectedDetail?.task_id === listProbe.id &&
     !!document.querySelector('#transcriptList .reader-open')`), 'focused conversation before history or management');
   assert.deepEqual(await cdp.evaluate(`[listProbe.beforeDetail, listProbe.started, listProbe.peak]`), [0, 2, 2]);
@@ -1466,7 +1537,7 @@ async function testFocusedLoading(cdp, weatherID) {
     resetOperationalReadModels();
     window.fetch = listProbe.original;
     await refreshTasks();
-    listProbe.releaseWorker();
+    listProbe.releaseWatch();
     listProbe.releaseList();
     await listProbe.pending;
   })()`);
@@ -2679,9 +2750,9 @@ async function main() {
       form.dispatchEvent(new DragEvent('drop', {dataTransfer, cancelable: true}));
       const busy = q('quickSubmit').disabled;
       for (let i = 0; state.readingAttachments && i < 300; i++) await new Promise(resolve => setTimeout(resolve, 10));
-      const attached = q('quickAttachChips').textContent.includes('sample.txt 1 KiB') && q('emptyIntakeButton').disabled;
+      const attached = q('quickAttachChips').textContent.includes('sample.txt 1 KiB') && q('projectIssue').disabled;
       form.querySelector('.attach-chip-remove').click();
-      const removed = !quickAttachments().length && !q('emptyIntakeButton').disabled;
+      const removed = !quickAttachments().length && !q('projectIssue').disabled;
       const emptyHistoryHidden = !document.querySelector('.tasks-card').getClientRects().length;
       return {startsHere, example, focused, busy, attached, removed, emptyHistoryHidden};
     })()`);
@@ -2706,6 +2777,8 @@ async function main() {
     assert.deepEqual(launcherContract, [true, 1, true, true, true], 'template search appends an editable draft without sending');
     await cdp.evaluate(`document.querySelector('#openSearch').click()`);
     await runAccessibilityScan(cdp, 'quick search dialog');
+    assert.equal(await cdp.evaluate(`$('launcherResults').textContent.includes('Find existing tasks')`), true,
+      'quick search keeps workspace discovery available');
     await cdp.evaluate(`document.querySelector('#closeLauncher').click()`);
     // Browser-language detection is the default onboarding path: without any
     // stored preference, a primary zh-CN locale must open the Chinese product
@@ -2822,7 +2895,7 @@ async function main() {
 
     await runAccessibilityScan(cdp, 'empty chat-first home');
     const cloud = await cdp.evaluate(`(() => {
-      document.querySelector('.cloud-link').click();
+      document.querySelector('aside [data-cloud-open]').click();
       const form = document.querySelector('#cloudForm');
       const guide = document.querySelector('#cloudGuide');
       form.elements.host.value = '-invalid';
@@ -2973,13 +3046,7 @@ async function main() {
       return [cleared, checkedURL, targeted, !checked.repo && checked.clone_url === checkedURL, refused, state.tasks.length];
     })()`), [true, 'ssh://git@example.org/team/demo.git', true, true, true, 0],
       'the advanced editor reviews expanded SSH addresses and rejects URLs containing a query');
-    await cdp.evaluate(`setView('workers')`);
-    await runAccessibilityScan(cdp, 'workers operations view');
-    await cdp.evaluate(`setView('remote')`);
-    await runAccessibilityScan(cdp, 'remote intake operations view');
-    await cdp.evaluate(`setView('watches')`);
-    await runAccessibilityScan(cdp, 'issue watches view');
-    await cdp.evaluate(`setView('tasks')`);
+    await checkActivityLinks(cdp);
     await waitFor(async () => await cdp.evaluate(`!document.querySelector('#detailEmpty').classList.contains('hidden')`), 'tasks home restored');
 
     assert.deepEqual(await cdp.evaluate(`['agentName','quickPermissionLabel','quickModelLabel'].filter(id => {
@@ -3272,7 +3339,7 @@ async function main() {
     assert.equal(sessionRowPresentation.meta.includes('worktree'), false, 'session row metadata must not spend its width on healthy execution shape (C31)');
     assert.equal(sessionRowPresentation.meta.includes('assignment active'), false, 'healthy assignment lifecycle must not consume session-list metadata space');
     assert.equal(sessionRowPresentation.meta.includes('local'), false, 'healthy local registration must not consume session-list metadata space');
-    assert.ok(sessionRowPresentation.tooltip.includes(intake.task_id), 'exact task id remains available without dominating the row');
+    assert.equal(sessionRowPresentation.tooltip.includes(intake.task_id), false, 'session tooltips omit internal task keys');
     assert.ok(sessionRowPresentation.tooltip.includes(fixtureRepo), 'full repository path remains available in the tooltip');
     log('task detail, readable session title, and opening prompt visible');
     assert.ok(await cdp.evaluate("$('acceptanceNotice').hidden && !$('acceptanceNotice').getClientRects().length"), 'no empty checks notice without a plan');
@@ -3375,10 +3442,10 @@ async function main() {
     assert.deepEqual(chatRunStrip.writing, [true, 'Writing a reply…', true]);
     assert.deepEqual(chatRunStrip.wrapping, [true, 'Wrapping up…', true]);
     assert.deepEqual(chatRunStrip.next, [true, 'Working…', true], 'prior reply does not describe the next run');
-    assert.deepEqual(chatRunStrip.queued, [true, 'Waiting for a worker…', true]);
+    assert.deepEqual(chatRunStrip.queued, [true, 'Queued · waiting to start…', true]);
     assert.equal(chatRunStrip.hiddenWhenDone, true);
     assert.equal(chatRunStrip.copy.includes('run-chat-fixture'), false, 'the near-composer copy omits routing identifiers');
-    assert.equal(chatRunStrip.stripTitle, 'run run-chat-fixture', 'the exact run id remains inspectable');
+    assert.equal(chatRunStrip.stripTitle, '', 'the progress strip omits internal run IDs on hover');
     const resultsDefault = await cdp.evaluate(`(() => {
       const original = loadArtifact;
       const previousArtifacts = state.selectedDetail.artifacts;
@@ -5640,6 +5707,7 @@ async function main() {
       const hidden = !nav.getClientRects().length;
       open.click();
       const available = nav.contains(document.activeElement) && document.querySelector('.main-shell').inert &&
+        !nav.querySelector('#navOpsToggle, [data-view-link=workers]') && nav.scrollWidth <= nav.clientWidth + 1 &&
         document.querySelector('.task-row')?.getBoundingClientRect().width > 0;
       document.querySelector('#closeNavigation').click();
       return [hidden, available, document.activeElement === open, !document.querySelector('.main-shell').inert];
@@ -5705,14 +5773,14 @@ async function main() {
       };
       const result = {
         scrollable: sidebar.scrollHeight > sidebar.clientHeight + 1,
-        scanVisible: visible('#scanButton'),
+        disconnectVisible: visible('#clearTokenButton'),
         refreshVisible: visible('#refreshButton'),
       };
       sidebar.scrollTop = 0;
       return result;
     })()`);
     assert.equal(shortWindowRail.scrollable, true, 'short desktop windows must make the console rail scrollable');
-    assert.equal(shortWindowRail.scanVisible, true, 'Scan remains reachable in a short desktop window');
+    assert.equal(shortWindowRail.disconnectVisible, true, 'Disconnect remains reachable in a short desktop window');
     assert.equal(shortWindowRail.refreshVisible, true, 'Refresh remains reachable in a short desktop window');
 
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
@@ -5828,6 +5896,9 @@ async function main() {
       stdio: ['ignore', workerOut, workerOut],
     });
     fs.closeSync(workerOut);
+    await waitFor(async () => (await apiRequest(baseURL, token, '/coder/v1/workers')).workers
+      .some(entry => entry.id && entry.heartbeat_at && !entry.stale),
+    'the independent worker still advertises its capabilities through the API', 20000);
     await waitFor(async () => {
       await cdp.evaluate('refreshDetail(false)');
       return cdp.evaluate(`!!document.querySelector('#transcriptList details.transcript-tool')`);
@@ -6302,7 +6373,7 @@ async function main() {
       return { stillEligible, pendingCopy, taskID: detail.task_id, entryID, boundary };
     })()`);
     assert.equal(remoteBranchProbe.stillEligible, true, 'remote shared-SQL tasks keep the real branch affordance');
-    assert.ok(remoteBranchProbe.pendingCopy.includes('pending on the owning worker'), 'async remote branch state is visible inline');
+    assert.ok(remoteBranchProbe.pendingCopy.includes('Remote branch · pending'), 'async remote branch state is visible inline');
     const cancelledProbeKey = 'cancelled-remote-branch-probe';
     const cancelledSeed = 'coder-branch-v1\0' + remoteBranchProbe.taskID + '\0' + remoteBranchProbe.boundary + '\0' + cancelledProbeKey;
     const cancelledTaskID = 'task-' + crypto.createHash('sha256').update(cancelledSeed, 'utf8').digest('hex').slice(0, 24);
