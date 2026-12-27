@@ -6,6 +6,8 @@
 
 ## 证据边界
 
+如果最终答复里的测试通过声明缺少对应的执行记录，Coder 会拦下这段答复。在这种情况下，`evidence.json` 仍会记录 `false_claims: 1`，方便审查者发现误报。证据文件不会为此存储被拦截的原文。模型在自动复验期间收回结论、修复问题并取得新证据后，再根据最终答复判断。
+
 - 只把 shell 工具的真实输入、退出状态和输出当作测试证据；助手文本只当作“声明”，本身永远不是证据。
 - 复用 eval 的严格识别器：只有识别为测试命令且零退出、输出形态能证明测试执行成功的命令才进入 `successful_commands`。
 - artifact 记录 `attempted_commands`、`failed_commands`、`successful_commands`、`successful_command_details`、`claims`、`false_claims`、版本和生成时间；不记录完整命令输出，避免把大日志或偶然敏感输出长期复制到第二个 artifact。`successful_command_details` 同时保存 display-normalized 拼写和 exact bash input，因为换行/引号内空白是 shell 语义。`failed_commands` 只包含失败可直接归因于测试进程、或 runner 输出自证失败的命令；`cd missing && pytest` 这类 setup 失败导致 runner 未启动的形状不会冒充测试失败。

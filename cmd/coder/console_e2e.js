@@ -326,6 +326,30 @@ async function checkAcceptancePanel(cdp) {
       const notice = $('acceptanceNotice');
       return [view.status, notice.hidden, notice.querySelectorAll('img').length];
     };
+    window.__handoffFixture = () => {
+      // Same order as a resumed task. A transferred pass has no local
+      // receipts, even when the operator continues the original thread.
+      const before = messages.slice();
+      request();
+      put('coder.acceptance',{kind:'handoff',handoff:{test:true}});
+      put('agent/input',{key:'transfer'});
+      const pending = project();
+      const gap = {type:'coder.acceptance',data:{kind:'unverified',reason:'edited'}};
+      const overclaim = project([...before,gap]);
+      const reset = project([...messages,{type:'agent/input',data:{key:'next'}}]);
+      put(gap.type,gap.data);
+      put('message',{role:'assistant',content:[text('The result is unverified.')]});
+      const blocked = acceptanceUI.sync(detail);
+      const bar = $('acceptanceBar');
+      const note = $('acceptanceNotice');
+      const evidenceOnly = {...detail,issue_url:'',input_review:[],artifacts:{
+        patch:{available:true,empty:true},evidence:{available:true,false_claims:1}}};
+      renderChatDeliveryNudge(evidenceOnly);
+      const noDelivery = $('chatDeliveryNudge').classList.contains('hidden');
+      return [pending.handoff,pending.status,pending.rows.length,overclaim.status,overclaim.passed,reset,
+        blocked.handoff,blocked.gap,blocked.status,blocked.rows.length,bar.hidden && noDelivery,
+        !note.hidden && note.textContent.includes(t('Result needs verification'))];
+    };
     window.__endCheckFixture = () => {
       document.querySelector('.acceptance-dialog[open]')?.close();
       state.runs.set(id,old.run);
@@ -337,6 +361,7 @@ async function checkAcceptancePanel(cdp) {
       state.recoveryDraftTask = old.recovery;
       editor.dispatchEvent(new Event('input'));
       acceptanceUI.sync(old.detail);
+      delete window.__handoffFixture;
       delete window.__showExportFixture;
       delete window.__endCheckFixture;
     };
@@ -488,6 +513,20 @@ async function checkAcceptancePanel(cdp) {
       if (text) assert.equal(draft,text);
       else assert.ok(draft.includes('2') && !draft.includes('img') && !draft.includes('visible rooms'));
     }
+    assert.deepEqual(await cdp.evaluate('window.__handoffFixture()'),
+      [true,'pending',0,'blocked',2,null,true,'edited','blocked',0,true,true]);
+    const gap = await cdp.evaluate(`(() => {
+      $('revisionPrompt').value = '';
+      $('acceptanceNotice').click();
+      const dialog = document.querySelector('.acceptance-dialog[open]');
+      const rows = dialog.querySelectorAll('.acceptance-item').length;
+      const fits = dialog.scrollWidth <= dialog.clientWidth + 1;
+      dialog.querySelector('.acceptance-continue').click();
+      const draft = $('revisionPrompt').value;
+      return [rows, fits, draft.length > 30 && !draft.includes('img') && !draft.includes('3')];
+    })()`);
+    assert.deepEqual(gap,[0,true,true]);
+    await waitFor(() => cdp.evaluate("!document.querySelector('.acceptance-dialog')"), 'close handoff draft');
     await cdp.send('Emulation.setDeviceMetricsOverride', {width:1440,height:960,deviceScaleFactor:1,mobile:false});
   } finally {
     await cdp.evaluate('window.__endCheckFixture?.()');
@@ -1923,7 +1962,7 @@ async function testGitHandoff(cdp, tmp) {
   })()`);
   await waitFor(async () => {
     await cdp.evaluate('refreshDetail(false)');
-    return cdp.evaluate(`!$('gitDialog').open && !agentIDs.identity(state.selected) && $('transcriptList').innerText.includes('Verified returned project context.')`);
+    return cdp.evaluate(`!$('gitDialog').open && !agentIDs.identity(state.selected) && $('transcriptList').innerText.includes('Received original goal and progress.')`);
   },'local model received prior goal and progress',45000,300);
   assert.equal(await cdp.evaluate(`!!$('transcriptList').querySelector('.git-note') &&
     $('transcriptList').querySelector('.transcript-user-bubble')?.innerText.trim()==='LOCAL_CONTEXT_CONFIRM'`),true);
@@ -2113,7 +2152,7 @@ async function startModelFixture() {
       const userText = userInputs.join('\n');
       if (userText.endsWith('LOCAL_CONTEXT_CONFIRM')) {
         const ok=userText.includes('PROJECT_ROUND_TRIP') && userText.includes('Project changes ready.') && !userText.includes('cat feature.txt extra.txt');
-        writeChatCompletion(response,{role:'assistant',content:ok ? 'Verified returned project context.' : 'Missing project context.'},'stop');
+        writeChatCompletion(response,{role:'assistant',content:ok ? 'Received original goal and progress.' : 'Missing project context.'},'stop');
       } else if (userText.includes('PROJECT_ROUND_TRIP')) {
         if (!toolResultCount) {
           writeChatCompletion(response,{role:'assistant',tool_calls:[{

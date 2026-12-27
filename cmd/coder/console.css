@@ -5134,6 +5134,13 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 .acceptance-close .work-icon { width: 20px; height: 20px; }
 .acceptance-body { min-height: 0; padding: 0 24px; overflow: auto; overscroll-behavior: contain; }
 .acceptance-body:focus-visible, .acceptance-proof pre:focus-visible { outline-offset: -3px; }
+.acceptance-context {
+  display: flex; align-items: flex-start; gap: 10px;
+  margin: 14px 0; padding: 12px 14px; border-radius: 12px;
+  background: var(--bg-soft); color: var(--text); font-size: 13px; line-height: 1.6;
+}
+.acceptance-context .work-icon { flex: none; color: var(--muted); width: 16px; height: 16px; margin-top: 2px; }
+.acceptance-meter[hidden] { display: none; }
 .acceptance-item { min-width: 0; padding: 16px 0 12px; }
 .acceptance-item + .acceptance-item, .acceptance-earlier { border-top: 1px solid var(--border); }
 .acceptance-line { display: grid; align-items: start; grid-template-columns: 19px 1fr auto; gap: 10px; }

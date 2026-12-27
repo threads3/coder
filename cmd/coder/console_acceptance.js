@@ -94,8 +94,13 @@ const acceptanceUI = (() => {
       return ['agent/input', 'agent.inbox'].includes(entry.type) ||
         m?.role === 'user' && m.content?.some?.(b => b.type !== 'tool_result');
     });
+    // The host commits the transfer marker between the operator message
+    // and its input receipt. Never infer it from a pasted chat transcript.
+    const prior = branch[start]?.type === 'agent/input' ? branch[start - 1] : null;
     const scope = branch.slice(start + 1);
-    if (!scope.some(e => e.type === 'coder.acceptance')) return null;
+    const handoff = (prior?.type === 'coder.acceptance' && prior.data?.kind === 'handoff') ||
+      scope.some(e => e.type === 'coder.acceptance' && e.data?.kind === 'handoff');
+    if (!handoff && !scope.some(e => e.type === 'coder.acceptance')) return null;
     const results = new Map();
     const calls = new Map();
     for (const [use, result] of pairs.resultByUse) calls.set(result, use);
@@ -104,6 +109,7 @@ const acceptanceUI = (() => {
     const comparisons = new Map();
     let snapshot = null;
     let attempts = 0;
+    let gap = '';
     let browserRan = false;
     let laterChange = false;
     let finalReply = false;
@@ -142,6 +148,10 @@ const acceptanceUI = (() => {
       if (entry.type !== 'coder.acceptance') continue;
       const data = entry.data || {};
       if (data.kind === 'retry') { attempts++; continue; }
+      if (data.kind === 'unverified') {
+        gap = typeof data.reason === 'string' && data.reason || 'unobserved';
+        continue;
+      }
       if (data.kind === 'change') {
         if (browserRan) laterChange = true;
         for (const row of snapshot?.rows || []) {
@@ -173,7 +183,10 @@ const acceptanceUI = (() => {
         return { ...r, status, evidence: evidence.filter(Boolean), rechecked: status === 'passed' && earlier.has(index) };
       }) };
     }
-    if (!snapshot) return null;
+    if (!snapshot) {
+      if (!gap && !handoff) return null;
+      snapshot = { id:scope.at(-1)?.id || prior?.id, rows:[] };
+    }
     snapshot.rows.forEach((row, index) => {
       const observed = comparisons.get(index + 1);
       if (observed?.file && observed.file === row.export_file && (row.status !== 'passed' || observed.status === 'matched')) {
@@ -181,12 +194,13 @@ const acceptanceUI = (() => {
       }
     });
     const passed = snapshot.rows.filter(r => r.status === 'passed').length;
-    const status = ['failed','stale','blocked','missing','pending'].find(s => snapshot.rows.some(r => r.status === s)) || 'passed';
+    const status = ['failed','stale','blocked','missing','pending'].find(s => snapshot.rows.some(r => r.status === s)) ||
+      (gap ? 'blocked' : !snapshot.rows.length ? 'pending' : 'passed');
     // A complete checklist can still rely on a sample. Surface that
     // distinction next to the final answer without changing its verdict.
     const sampleIds = snapshot.rows.flatMap((row, i) => row.status === 'passed' &&
       row.method === 'page' && row.download && !row.evidence.some(item => item.exactFile) ? [i + 1] : []);
-    return { ...snapshot, passed, status, attempts, failures, finalReply, sampleIds,
+    return { ...snapshot, handoff, gap, passed, status, attempts, failures, finalReply, sampleIds,
       pageUnconfirmed:laterChange && snapshot.rows.some(r => r.method === 'page' && r.status !== 'passed') };
   }
 
@@ -286,7 +300,25 @@ const acceptanceUI = (() => {
     return box;
   }
 
-  const score = view => view.status === 'pending' && !view.passed ?
+  function verificationNote(view) {
+    if (!view.gap) return t('Checks here use this workspace. Earlier replies and results are for reference only.');
+    const notes = {
+      edited: t('Only the edited action ran. Omitted steps have no confirmed result.'),
+      not_run: t('The proposed action did not run. Check the approval decision before proceeding.'),
+      unknown: t('The outcome is unknown. Inspect the existing operation before trying again.'),
+      failed: t('An action failed and the result has not passed a fresh check.'),
+      tests: t('There is no matching passing test result for this version.'),
+      git: t('The Git commit or push has no matching success record.'),
+      cleanup: t('The removal still needs an independent check.'),
+      change: t('The saved change has not been confirmed in this workspace.'),
+      handoff: t('Recheck the transferred work in this workspace before relying on it.'),
+      incomplete: t('Check the outstanding items before relying on this answer.'),
+    };
+    return Object.hasOwn(notes, view.gap) ? notes[view.gap] : t('There is no matching execution evidence for this reply.');
+  }
+
+  const score = view => !view.rows.length ? (view.gap ? t('Unverified') : t('Awaiting evidence')) :
+    view.status === 'pending' && !view.passed ?
     t('{n} awaiting verification', { n:view.rows.length }) :
     t('{n} of {total} passed', { n:view.passed, total:view.rows.length });
   const icon = status => workIcon(status === 'missing' ? 'warning' : status);
@@ -305,6 +337,11 @@ const acceptanceUI = (() => {
     const which = document.activeElement?.closest('details')?.dataset.section;
     const open = new Set([...scroll.querySelectorAll('details[open]')].map(d => d.dataset.section));
     scroll.replaceChildren();
+    if (view.gap || view.handoff) {
+      const info = el('div', 'acceptance-context');
+      info.append(workIcon(view.gap ? 'warning' : 'repeat'), el('span', '', verificationNote(view)));
+      scroll.append(info);
+    }
     view.rows.forEach((row, index) => {
       const node = el('div', 'acceptance-item');
       node.dataset.state = row.status;
@@ -377,7 +414,8 @@ const acceptanceUI = (() => {
       failures.dataset.section = 'history';
       const summary = el('summary');
       summary.append(workIcon('next'), el('span', '', t('Earlier errors · {n}', { n:view.failures.length })));
-      failures.append(summary, el('p', '', t('Includes failures reproduced before edits. See the checks above for the latest results.')));
+      failures.append(summary);
+      if (view.rows.length) failures.append(el('p', '', t('Includes failures reproduced before edits. See the checks above for the latest results.')));
       for (const item of view.failures) failures.append(evidenceBlock(item));
       scroll.append(failures);
     }
@@ -425,7 +463,9 @@ const acceptanceUI = (() => {
       const editor = $('revisionPrompt');
       if (!editor.value.trim()) {
         // Keep model-provided goals and scope text out of the composer.
-        if (view.status === 'passed') {
+        if (view.gap && view.rows.every(row => row.status === 'passed')) {
+          editor.value = t('Check the actual result in this workspace against my requirements. Fix problems within the approved scope and verify the saved version again. Do not repeat omitted, declined or uncertain actions. Explain any remaining gaps.');
+        } else if (view.status === 'passed') {
           editor.value = t('Review the export scope in checks {ids}. Compare all rows and columns with the requirements and source data where possible. Tell me what you checked. If the scope is ambiguous, ask before changing files. Do not repeat declined or uncertain actions.', { ids:view.sampleIds.join(', ') });
         } else {
           const ids = view.rows.flatMap((row, i) => row.status === 'passed' ? [] : [i + 1]);
@@ -486,7 +526,10 @@ const acceptanceUI = (() => {
     view.recoverable = ['failed','cancelled'].includes(latest?.status) && latest.status === thread?.status;
     view.active = !thread || !runs || !!runs.error || (thread.status !== 'ready' && !view.recoverable) ||
       !!thread.pending?.length || runs.items?.some(cancelableRun);
-    const key = [taskID, view.id, view.active, view.recoverable, view.status, view.passed, view.finalReply, view.pageUnconfirmed, view.failures.length, view.attempts,
+    // A result without planned rows has a single action next to the
+    // answer. Retain the entry point in Results and while still working.
+    bar.hidden = !!(view.gap && !view.rows.length && view.finalReply && !view.active);
+    const key = [taskID, view.id, view.handoff, view.gap, view.active, view.recoverable, view.status, view.passed, view.finalReply, view.pageUnconfirmed, view.failures.length, view.attempts,
       view.rows.map(row => row.status + row.evidence.length + (row.comparison?.entry || '')).join(','), !!state.editingOperatorMessage,
       !!state.queueingRevision, !!revisionReceipts.pending(detail), document.documentElement.lang].join('/');
     if (key === signature) return view;
@@ -499,12 +542,15 @@ const acceptanceUI = (() => {
       mark.dataset.state = row.status;
       meter.append(mark);
     }
-    const text = ({
+    const text = view.gap && view.rows.every(row => row.status === 'passed') ? t('Result needs verification') :
+      view.handoff && view.status === 'passed' ? t('Handoff checks passed here') :
+      view.handoff && view.status === 'pending' ? t('Checking transferred work') : ({
       passed:t('Checks passed'), pending:t('Acceptance checks'), failed:t('Checks failed'),
       blocked:t('Checks blocked'), stale:t('Recheck needed'), missing:t('Evidence not loaded'),
     })[view.status];
-    const count = el('span', 'acceptance-score', score(view));
+    const count = el('span', 'acceptance-score', view.gap && !view.rows.length ? t('Check details') : score(view));
     count.setAttribute('aria-live', 'polite');
+    meter.hidden = !view.rows.length;
     bar.replaceChildren(icon(view.status), el('strong', '', text), meter, count, workIcon('next'));
     resultsBar.replaceChildren(...[...bar.children].map(n => n.cloneNode(true)));
     resultsBar.dataset.state = view.status;
@@ -533,6 +579,9 @@ const acceptanceUI = (() => {
           body.append(line);
         }
         if (measured) body.append(el('span', 'acceptance-notice-help', t('Counts exclude the header. Open to check the scope.')));
+      } else if (view.gap && (!view.rows.length || view.gap !== 'incomplete')) {
+        body.append(el('strong', '', t('Result needs verification')),
+          el('span', '', !view.rows.length ? t('Review the evidence and draft a recheck. You decide when to send it.') : verificationNote(view)));
       } else {
         body.append(el('strong', '', t('Checks incomplete · {score}', {score:score(view)})));
         body.append(el('span', '', view.pageUnconfirmed ?

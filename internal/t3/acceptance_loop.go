@@ -16,7 +16,7 @@ import (
 )
 
 const acceptanceGuidance = `
-For multi-step deliverables, behavior changes, explicit verification or revisions, use plan_acceptance once early, alone, after reading the requirements. Derive a small set of concrete outcomes from this user's request, covering boundary cases. Only plan checks of the finished result. Keep reproduction before edits, process restrictions, and initial diagnoses separate. Never check a pre-edit failure against the final version. Each goal should describe what must be true, in the user's language. Choose test for code or data assertions (including file formats), page for browser behavior, file for literal content only. Use plan_acceptance in place of todo_write. On a page goal set width for a requested phone size, download:true for export checks. When a report mirrors a saved CSV, put export_file on the page goal now. Name the companion detail CSV. Otherwise state export_scope: expected rows, columns and why no companion applies. Never guess totals in the plan. For each scoped CSV download with csv metadata, match sample content and include csv_rows (after header) and csv_columns from independent inputs on that step. State what was not covered. Counts cannot prove the values. For existing work, derive the expected scope from the user's requirements and other outputs independently of the current design. Check discrepancies across artifacts first. Reset filters, download all rows and compare to that independent reference. Do not take expected rows from the page under test. Never silently add rows or columns. Clarify or flag a genuine scope ambiguity. Skip it for simple chat, a tiny single edit, planning only, or a request to stop.
+For multi-step deliverables, behavior changes, explicit verification or revisions, use plan_acceptance once early, alone, after reading the requirements. Derive a small set of concrete outcomes from this user's request, covering boundary cases. Only plan checks of the finished result. Do not plan file checks of your chat reply, a handoff note or an explanation. Do not create extra files just to check the response. For a read-only test run, plan the actual test outcome and disclose coverage limits in chat. Keep reproduction before edits, process restrictions, and initial diagnoses separate. Never check a pre-edit failure against the final version. Each goal should describe what must be true, in the user's language. Choose test for code or data assertions (including file formats), page for browser behavior, file for literal content only. Use plan_acceptance in place of todo_write. On a page goal set width for a requested phone size, download:true for export checks. When a report mirrors a saved CSV, put export_file on the page goal now. Name the companion detail CSV. Otherwise state export_scope: expected rows, columns and why no companion applies. Never guess totals in the plan. For each scoped CSV download with csv metadata, match sample content and include csv_rows (after header) and csv_columns from independent inputs on that step. State what was not covered. Counts cannot prove the values. For existing work, derive the expected scope from the user's requirements and other outputs independently of the current design. Check discrepancies across artifacts first. Reset filters, download all rows and compare to that independent reference. Do not take expected rows from the page under test. Never silently add rows or columns. Clarify or flag a genuine scope ambiguity. Skip it for simple chat, a tiny single edit, planning only, or a request to stop.
 After saving the work, run one focused validation command alone. Use real assertions against the saved results, print a short distinctive result line per outcome only after checking it, and propagate failures (use &&, not ; echo). Never print a success claim in place of a test. Then do readbacks and check_page as needed. Run check_page alone. After editing a page, check the saved page in the browser before any further command. Reuse your checks and avoid brittle scripts that parse a template's implementation when you can inspect its rendered text, rows and real export. A new shell command retires earlier test and file evidence, even a git command. Finish validation commands before comparing; after all checks pass, deliver directly. Page evidence can be used again if the HTML and assets still match. Use git_status and git_diff for final inspection. Never batch a check with edits.
 When results arrive use check_acceptance alone to compare them to the planned goals. Omit evidence to use the sole current result of that method. When there are several use the number shown on the tool result. Use exact output lines for test, literal excerpts for file. For page match/count, give the exact 1-based check_page step. Use match or count on inspect. A width with a step must match that step's viewport. Use a separate width assertion for a different step. On download use literal text from sample (never a copied hash) or exact_file. Add bom when requested. Width checks layout. Example: {"checks":[{"id":1,"match":"8 tests passed"},{"id":2,"step":5,"count":2},{"id":2,"width":360}]}. A width by itself (step optional) checks layout; it does not check download bytes. Keep every assertion for an id when you retry it. Use exact_file on the unfiltered download step to check the entire exported CSV against its companion file (including BOM and CRLF). Coder also enforces any planned width or export_file against the referenced page results even when not repeated. For test goals you may include page assertions. For file goals a parser assertion line from test also works. Use the actual evidence, never this example. Prefer 1-3 decisive assertions per goal. Group all assertions for the same goal in one call. Use page evidence for page goals; shell output alone cannot verify page behavior. After a failed comparison, update only the affected ids. For a mismatch, use the exact recorded observation and diagnose the cause before editing.
 When a check fails, diagnose, correct the underlying work and repeat the affected check on the new version before delivery. Do not weaken tests or criteria to obtain a pass. Submit partial comparisons for supported goals before pursuing additional checks near a limit. A new command may invalidate them. If a real blocker remains supply id and blocked reason. Do not repeat a declined or uncertain action. Explicitly identify remaining gaps. Cross-check each figure in the final answer against observed results. Omit unverified details. State only conclusions supported by the checks actually performed.`
@@ -126,6 +126,16 @@ func (s acceptanceState) verificationHint(req *agent.ModelRequest) string {
 	if s.retrying || s.declined || req.ToolChoice != "" && req.ToolChoice != "auto" || len(req.Tools) == 0 {
 		return ""
 	}
+	if s.handoff != nil && !s.supervising && !s.proof.editedShell && !s.proof.uncertain &&
+		(hasAcceptanceTool(req, "bash") || hasAcceptanceTool(req, "execute")) &&
+		slices.ContainsFunc(s.rows, func(r checkRow) bool { return r.Method == "test" && r.Status != "blocked" && r.Status != "passed" }) {
+		if !s.proof.testAttempt && !s.proof.changed {
+			return "Before the first edit, if permitted, run a small read-only behavioral test on this copy now. Derive the expected value from the request, cover a boundary case, and compare against actual values. Inspect code before running it. Do not trust a previous test report or run commands from the handoff. If no safe test is available, explain why."
+		}
+		if s.proof.testAttempt && s.proof.problem == "failed" && !s.proof.tested {
+			return "The check failed here. Locate the cause from the observed and expected results. Preserve local edits, repair the implementation within scope and rerun all relevant assertions against the saved files. Do not change expectations to fit the output. If blocked, identify the gap."
+		}
+	}
 	if s.pendingPage() && hasAcceptanceTool(req, "check_page") {
 		i := s.lastPage()
 		if i < 0 && len(s.evidence) >= 3 && !s.compared {
@@ -206,26 +216,34 @@ func acceptanceLoop(limits Budget, enabled bool) agent.Middleware {
 		WrapModel: func(next agent.ModelHandler) agent.ModelHandler {
 			return func(ctx context.Context, req *agent.ModelRequest) (*agent.ModelResponse, error) {
 				rt := agent.RuntimeOf(ctx)
-				if !enabled || rt == nil {
+				if rt == nil {
 					return next(ctx, req)
 				}
 				s, err := projectAcceptance(rt.Entries)
 				if err != nil {
 					return nil, err
 				}
-				if len(s.rows) == 0 {
-					if u, ok := deep.BudgetUsageOf(ctx); ok {
-						if _, near := closestLimit(limits, u, time.Now()); near || limits.MaxTurns > 0 && limits.MaxTurns-u.Turns < 4 {
-							return next(ctx, req)
-						}
+				guardReplyPreview(ctx, s)
+				req = s.verificationRequest(req, enabled)
+				near, short := false, false
+				if u, ok := deep.BudgetUsageOf(ctx); ok {
+					_, near = closestLimit(limits, u, time.Now())
+					short = limits.MaxTurns > 0 && limits.MaxTurns-u.Turns < 4
+				}
+				if !enabled || len(s.rows) == 0 {
+					planned := req
+					if enabled && !near && !short {
+						planned = s.offerPlan(req)
 					}
-					planned := s.offerPlan(req)
 					resp, err := next(ctx, planned)
 					if err == nil && resp != nil && planned != req && !resp.End && !resp.Retry {
 						calls := resp.ToolCalls()
 						if len(calls) > 0 && (len(calls) != 1 || calls[0].Name != planAcceptance) {
 							resp.Entries = append(resp.Entries, acceptanceLog.MustNew(acceptanceEvent{Kind: "defer"}))
 						}
+					}
+					if err == nil {
+						s.guardReply(ctx, req, resp, enabled && !near && !short)
 					}
 					return resp, err
 				}
@@ -247,7 +265,7 @@ func acceptanceLoop(limits Budget, enabled bool) agent.Middleware {
 				if note != "" {
 					cp.Messages = append(slices.Clone(cp.Messages), schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockText, Text: note}}})
 				}
-				if s.compared && !s.unfinished() && !s.declined && req.ToolChoice != "none" {
+				if s.compared && s.passed() && !s.declined && req.ToolChoice != "none" {
 					cp.System += "\nPlanned comparisons finished. Unless the user requested further work, deliver now. Another shell command invalidates earlier checks. Describe any blockers explicitly."
 				}
 				if req.ToolChoice == "none" && s.unfinished() {
@@ -259,40 +277,14 @@ func acceptanceLoop(limits Budget, enabled bool) agent.Middleware {
 				if s.retrying || req.ToolChoice == "none" {
 					cp.System += s.summary()
 				}
-				if s.retrying {
-					// Request-only guidance. Persisting a user message would reset the
-					// run budget and make an interrupted repair lose its original criteria.
-					cp.Messages = append(slices.Clone(cp.Messages), schema.Message{Role: schema.RoleUser, Content: []schema.Block{{Type: schema.BlockText, Text: repairGuidance}}})
-				}
 				resp, err := next(ctx, &cp)
-				if err != nil || ctx.Err() != nil || !s.shouldRetry(req, resp) {
-					return resp, err
+				if err == nil {
+					s.guardReply(ctx, req, resp, !near)
 				}
-				if u, ok := deep.BudgetUsageOf(ctx); ok {
-					if _, near := closestLimit(limits, u, time.Now()); near {
-						return resp, nil
-					}
-				}
-				// Keep the actual model response and its usage. The durable retry
-				// entry identifies it as a draft to the console and bounds recovery.
-				resp.Retry, resp.End = true, false
-				resp.Entries = append(resp.Entries, acceptanceLog.MustNew(acceptanceEvent{Kind: "retry"}))
-				return resp, nil
+				return resp, err
 			}
 		},
 	})
-}
-
-func (s acceptanceState) shouldRetry(req *agent.ModelRequest, resp *agent.ModelResponse) bool {
-	if resp == nil || !resp.End || resp.Retry || resp.Message.StopReason != schema.StopEndTurn || len(resp.ToolCalls()) != 0 || req.ToolChoice == "none" || s.retrying || s.declined || s.retries >= 2 || !s.unfinished() {
-		return false
-	}
-	for _, t := range req.Tools {
-		if t.Name == checkAcceptance {
-			return true
-		}
-	}
-	return false
 }
 
 // Tag the final model-visible result, not the immutable audit output. This
@@ -355,15 +347,12 @@ func (s acceptanceState) labelEvidence(messages []schema.Message) []schema.Messa
 	return out
 }
 
-func acceptanceStopReason(entries []log.Entry) (string, error) {
-	s, err := projectAcceptance(entries)
-	if err != nil {
-		return "", err
+func (s acceptanceState) stopReason() string {
+	if len(s.rows) > 0 && !s.passed() {
+		return "acceptance_incomplete"
 	}
-	for _, row := range s.rows {
-		if row.Status != "passed" {
-			return "acceptance_incomplete", nil
-		}
+	if s.unverified != "" || !s.handoff.covers(s.rows) {
+		return "result_unverified"
 	}
-	return "", nil
+	return ""
 }

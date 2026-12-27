@@ -49,8 +49,8 @@ func TestProjectHistoryBoundaryAndScope(t *testing.T) {
 	}
 	if !h.Shortened || !reflect.DeepEqual(ids, []string{"request-1", "request-4", "request-5", "request-6", "request-7"}) ||
 		!reflect.DeepEqual(h.Replies, []ProjectReply{{"request-6", "reply-6"}, {"request-7", "tried once\nstill needs review"}}) ||
-		!reflect.DeepEqual(h.Plan, []ProjectCheck{{"fix rounding", "completed"}, {"retry edge case", "pending"}}) ||
-		!reflect.DeepEqual(h.Checks, []ProjectCheck{{"works", "stale"}, {"verify windows", "blocked"}}) {
+		!reflect.DeepEqual(h.Plan, []ProjectCheck{{Goal: "fix rounding", Status: "completed"}, {Goal: "retry edge case", Status: "pending"}}) ||
+		!reflect.DeepEqual(h.Checks, []ProjectCheck{{Goal: "works", Status: "stale"}, {Goal: "verify windows", Status: "blocked"}}) {
 		t.Fatalf("unexpected history: %v %#v", ids, h)
 	}
 	for _, boundary := range []string{"missing", "saved-2"} {

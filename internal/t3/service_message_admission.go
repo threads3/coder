@@ -345,7 +345,7 @@ func (s *Service) admitOperatorMessage(ctx context.Context, row ServiceOperatorM
 	if err := s.store.messages.ClaimOperatorMessage(ctx, row, s.workerID, serviceOperatorMessageClaimLease); err != nil {
 		return err
 	}
-	runID, enqueueErr := s.EnqueuePromptWithKey(ctx, row.Task, row.Thread, row.Prompt, "operator-message/"+row.ID)
+	runID, enqueueErr := s.enqueuePromptWithKey(ctx, row.Task, row.Thread, row.Prompt, "operator-message/"+row.ID, row.handoffEntries()...)
 	return finishOperatorMessageEnqueueAdmission(ctx, s, row, runID, enqueueErr)
 }
 

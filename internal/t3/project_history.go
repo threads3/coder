@@ -31,6 +31,7 @@ type ProjectReply struct {
 type ProjectCheck struct {
 	Goal   string `json:"goal"`
 	Status string `json:"status"`
+	Method string `json:"method,omitempty"`
 }
 
 // ProjectHistoryAt reads exactly one completed branch prefix. A stored turn
@@ -166,7 +167,7 @@ func (h *ProjectHistory) project(path []log.Entry, boundary string) ([]string, e
 			return nil, err
 		}
 		for _, row := range state.rows {
-			h.Checks = append(h.Checks, ProjectCheck{Goal: row.Goal, Status: row.Status})
+			h.Checks = append(h.Checks, ProjectCheck{Goal: row.Goal, Status: row.Status, Method: row.Method})
 		}
 	}
 	if !found {

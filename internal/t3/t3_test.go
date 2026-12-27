@@ -924,20 +924,25 @@ func TestApplyPatchRollback(t *testing.T) {
 				t.Errorf("model did not receive rollback evidence: %+v", req.Messages)
 			}
 			sseReply(w, map[string]any{"content": "Finished."}, "stop")
+		case 3:
+			if !strings.Contains(requestText(req), "provisional") {
+				t.Error("missing repair opportunity")
+			}
+			sseReply(w, map[string]any{"content": "Finished."}, "stop")
 		default:
 			t.Error("unexpected extra model request")
 			http.Error(w, "unexpected extra model request", http.StatusBadRequest)
 		}
 	})
 	result, err := s.Run(t.Context(), "atomic-patch-fixture", "Apply the patch", func(Event) error { return nil })
-	if err != nil || result.Status != Completed {
+	if err != nil || result.Status != Blocked || result.Reason != "result_unverified" || result.Text == "Finished." {
 		t.Fatalf("run: %+v, %v", result, err)
 	}
 	if _, err := os.Stat(filepath.Join(workdir, "created.txt")); !os.IsNotExist(err) {
 		t.Fatalf("successful addition was not rolled back: %v", err)
 	}
-	if requests.Load() != 2 {
-		t.Fatalf("model requests = %d, want 2", requests.Load())
+	if requests.Load() != 3 {
+		t.Fatalf("model requests = %d, want 3", requests.Load())
 	}
 }
 

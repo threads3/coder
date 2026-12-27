@@ -74,6 +74,8 @@ type replyBuffer struct {
 	mu     sync.Mutex
 	text   strings.Builder
 	full   bool
+	proof  turnProof
+	rows   []checkRow
 	cancel context.CancelFunc
 }
 
@@ -87,6 +89,18 @@ func (o replyObserver) OnStart(ctx context.Context, info agent.RunInfo, _ any) c
 		b.from = rt.Entries[len(rt.Entries)-1].Seq + 1
 	}
 	return context.WithValue(ctx, replyKey{}, b)
+}
+
+// Set the evidence boundary before the first provider delta. Even a first
+// answer without a checklist can assert a test ran. Check each published
+// prefix off the provider path, not every token in the model callback.
+func guardReplyPreview(ctx context.Context, s acceptanceState) {
+	if b, ok := ctx.Value(replyKey{}).(*replyBuffer); ok {
+		b.mu.Lock()
+		b.proof, b.rows = s.proof, s.rows
+		b.full = s.needsVerification()
+		b.mu.Unlock()
+	}
 }
 
 // Callbacks only accumulate visible text. Database latency, a slow browser
@@ -126,6 +140,27 @@ func (o replyObserver) OnError(ctx context.Context, info agent.RunInfo, err erro
 	o.OnEnd(ctx, info, err)
 }
 
+// Prefixes only grow during a provider call. Reconsider the unfinished
+// line (a claim can span deltas) without rescanning earlier paragraphs.
+type previewCursor struct {
+	offset int
+	inCode bool
+}
+
+func (p *previewCursor) supported(s acceptanceState, text string) bool {
+	tail := text[p.offset:]
+	if i := strings.LastIndexByte(tail, '\n'); i >= 0 {
+		claims, inCode := scanClaims(tail[:i], p.inCode)
+		if s.verificationGap(claims) != "" {
+			return false
+		}
+		p.offset, p.inCode = p.offset+i+1, inCode
+		tail = tail[i+1:]
+	}
+	claims, _ := scanClaims(tail, p.inCode)
+	return s.verificationGap(claims) == ""
+}
+
 func (o replyObserver) publish(ctx context.Context, thread string, b *replyBuffer) {
 	if ctx.Err() != nil {
 		return
@@ -141,11 +176,15 @@ func (o replyObserver) publish(ctx context.Context, thread string, b *replyBuffe
 		_, _ = db.db.ExecContext(cleanup, db.query("DELETE FROM coder_service_live_replies WHERE scope=? AND task_id=? AND call_id=?"), db.scope, o.task, id)
 	}()
 	written := 0
+	var cursor previewCursor
 	var updated time.Time
 	for ctx.Err() == nil {
 		b.mu.Lock()
-		text := b.text.String()
+		text, state := b.text.String(), acceptanceState{proof: b.proof, rows: b.rows}
 		b.mu.Unlock()
+		if len(text) != written && !cursor.supported(state, text) {
+			return
+		}
 		if len(text) != written || time.Since(updated) > 3*time.Second {
 			var err error
 			if written == 0 {

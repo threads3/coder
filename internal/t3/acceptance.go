@@ -85,13 +85,25 @@ type checkRow struct {
 }
 
 type acceptanceEvent struct {
-	Kind string     `json:"kind"`
-	Call string     `json:"call,omitempty"`
-	Rows []checkRow `json:"rows,omitempty"`
+	Kind              string         `json:"kind"`
+	Call              string         `json:"call,omitempty"`
+	Rows              []checkRow     `json:"rows,omitempty"`
+	Reason            string         `json:"reason,omitempty"`
+	Handoff           *handoffChecks `json:"handoff,omitempty"`
+	Withheld          bool           `json:"withheld,omitempty"`
+	WithheldTestClaim bool           `json:"withheld_test_claim,omitempty"`
 }
 
 var acceptanceLog = log.Register[acceptanceEvent]("coder.acceptance", func(e acceptanceEvent) error {
 	switch e.Kind {
+	case "handoff":
+		if e.Handoff != nil && len(e.Rows) == 0 {
+			return nil
+		}
+	case "unverified":
+		if e.Reason != "" && len(e.Rows) == 0 {
+			return nil
+		}
 	case "change", "retry", "defer":
 		if len(e.Rows) == 0 {
 			return nil
@@ -139,6 +151,9 @@ func planTool() tool.Tool {
 			}
 			seen[row.Goal] = true
 			s.rows = append(s.rows, checkRow{criterion: row, Status: "pending"})
+		}
+		if !s.handoff.covers(s.rows) {
+			return tool.TextResult("Plan not saved. Keep the transferred verification methods for the applicable outcomes."+s.handoff.required()+" Resend the complete plan, or explain the scope change without claiming verification.", true), nil
 		}
 		return s.commit(ctx, "plan")
 	})
@@ -228,7 +243,7 @@ func (s *acceptanceState) evaluate(checks []assertion) error {
 			continue
 		}
 		method := row.Method
-		if method == "test" && (a.Step > 0 || a.Count != nil || a.checksCSVSize() || a.BOM || a.Width > 0 || a.ExactFile != "") {
+		if method == "test" && s.handoff == nil && (a.Step > 0 || a.Count != nil || a.checksCSVSize() || a.BOM || a.Width > 0 || a.ExactFile != "") {
 			method = "page"
 		}
 		if method == "file" && a.Evidence > 0 && a.Evidence <= len(s.evidence) && s.evidence[a.Evidence-1].method == "test" {

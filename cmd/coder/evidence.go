@@ -128,6 +128,11 @@ func writeTaskEvidenceArtifactWithCursors(state string, w workspace.Workspace, r
 	// visible zero-exit test run in the resumed invocation.
 	evidenceCalls := pairPendingEvidenceCommands(result.ToolCalls, artifact.PendingCommands)
 	current := codereval.AnalyzeTestEvidence(evidenceCalls, result.Text)
+	if result.WithheldTestClaim {
+		// Preserve the publication fence without repeating unsupported
+		// provider text in the answer or exporting a raw draft.
+		artifact.FalseClaims = 1
+	}
 	// Keep the pre-merge success list for claim validation. Approval and
 	// cancellation recovery may truthfully rely on a pass committed by the same
 	// logical input, but a failed rerun of that command in this invocation

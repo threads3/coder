@@ -14,19 +14,23 @@ import (
 )
 
 type acceptanceState struct {
-	rows                  []checkRow
-	pages                 map[string]pageInputs
-	verifyPage            func(map[string]string) bool
-	evidence              []observation
-	calls                 []schema.Block
-	changes               []string
-	retired               int
-	retries               int
-	declined              bool
-	retrying              bool
-	batches, edits, reads int
-	deferred, compared    bool
-	complex, supervising  bool
+	handoff                    *handoffChecks
+	proof                      turnProof
+	retryReason, unverified    string
+	withheldTestClaim, chinese bool
+	rows                       []checkRow
+	pages                      map[string]pageInputs
+	verifyPage                 func(map[string]string) bool
+	evidence                   []observation
+	calls                      []schema.Block
+	changes                    []string
+	retired                    int
+	retries                    int
+	declined                   bool
+	retrying                   bool
+	batches, edits, reads      int
+	deferred, compared         bool
+	complex, supervising       bool
 }
 
 type observation struct {
@@ -53,6 +57,11 @@ func projectAcceptance(entries []log.Entry) (acceptanceState, error) {
 		}
 		if isSemanticReviewUserBoundary(m) {
 			start = i + 1
+			text := schema.Text(m.Content)
+			if _, current, ok := strings.Cut(text, ProjectHandoffInstruction); ok {
+				text = current
+			}
+			s.chinese = containsHan(text)
 			break
 		}
 	}
@@ -73,11 +82,17 @@ func projectAcceptance(entries []log.Entry) (acceptanceState, error) {
 				return s, err
 			}
 			switch event.Kind {
+			case "handoff":
+				s.handoff = event.Handoff
+			case "unverified":
+				s.unverified = event.Reason
+				s.withheldTestClaim = event.WithheldTestClaim
 			case "plan", "check":
 				s.rows = event.Rows
 				s.compared = event.Kind == "check"
 			case "retry":
 				s.retries++
+				s.retryReason = event.Reason
 				s.retrying = true
 			case "change":
 				for i := range s.rows {
@@ -125,6 +140,7 @@ func projectAcceptance(entries []log.Entry) (acceptanceState, error) {
 }
 
 func (s *acceptanceState) results(entry string, blocks []schema.Block) {
+	possibleChanges := 0
 	for i, b := range blocks {
 		if b.Type != schema.BlockToolResult {
 			continue
@@ -165,11 +181,26 @@ func (s *acceptanceState) results(entry string, blocks []schema.Block) {
 		if declined {
 			s.declined = true
 		}
-		if len(s.rows) == 0 || i >= len(s.calls) {
+		if i >= len(s.calls) {
 			continue
 		}
 		call := s.calls[i]
 		if call.ToolCallID == "" || call.ToolCallID != b.ToolCallID || call.ToolName != b.ToolName {
+			continue
+		}
+		input := call.Input
+		if len(b.Input) > 0 {
+			input = b.Input
+		}
+		var shell shellResult
+		if (b.ToolName == "bash" || b.ToolName == "execute") && !declined && !b.IsError {
+			shell = inspectShell(input, output)
+		}
+		if !declined && mayInvalidateTest(b.ToolName, input) {
+			possibleChanges++
+		}
+		s.proof.observe(b, input, shell, declined)
+		if len(s.rows) == 0 {
 			continue
 		}
 		ev := observation{entry: entry, call: b.ToolCallID, text: output}
@@ -193,26 +224,21 @@ func (s *acceptanceState) results(entry string, blocks []schema.Block) {
 		case len(s.changes) > 1 || len(s.changes) == 1 && s.changes[0] != b.ToolCallID:
 			ev.problem = "concurrent"
 		case ev.method == "test":
-			// The last line is appended by the actual shell tool. An earlier
-			// user-printed exit marker cannot replace the host's exit status.
-			const success = "[exit code: 0]"
-			if !strings.HasSuffix(output, "\n"+success) {
+			ev.text, ev.problem = shell.text, shell.problem
+			if ev.problem == "unknown" {
 				ev.problem = "exit"
-			} else {
-				ev.text = strings.TrimSuffix(output, "\n"+success)
-				input := call.Input
-				if len(b.Input) > 0 {
-					input = b.Input
-				}
-				var in struct {
-					Command string `json:"command"`
-				}
-				if json.Unmarshal(input, &in) != nil || !testCommand(in.Command, ev.text) {
-					ev.problem = "no_test"
-				}
+			} else if ev.problem == "" && s.handoff != nil && !shell.tested {
+				// A readback or shell status cannot stand in for an
+				// independent behavior check on the receiving machine.
+				ev.problem = "no_test"
 			}
 		}
 		s.evidence = append(s.evidence, ev)
+	}
+	if possibleChanges > 1 {
+		// Calls in one batch have no ordering guarantee. This also
+		// applies when no plan was saved and no change events exist.
+		s.proof.tested, s.proof.removed = false, false
 	}
 }
 
@@ -257,16 +283,17 @@ func observeChanges(next agent.ToolHandler) agent.ToolHandler {
 	}
 }
 
+func readOnlyTask(input json.RawMessage) bool {
+	var in semanticReviewTaskInput
+	return json.Unmarshal(input, &in) == nil && (in.SubagentType == SemanticReviewSubagent || in.SubagentType == "explore")
+}
+
 func mayChange(call *agent.ToolCall) bool {
 	switch call.Name {
 	case "check_page", "git_status", "git_diff", "git_log", "todo_write":
 		return false
 	case "task":
-		var in semanticReviewTaskInput
-		if json.Unmarshal(call.Input, &in) == nil && (in.SubagentType == SemanticReviewSubagent || in.SubagentType == "explore") {
-			return false
-		}
-		return true
+		return !readOnlyTask(call.Input)
 	}
 	return call.Tool != nil && call.Tool.Spec().Effect != tool.EffectReadOnly
 }

@@ -401,6 +401,9 @@ func runCase(ctx context.Context, c Case, index int, opt Options) (report CaseRe
 	report.FinalText = result.Text
 	report.Usage, report.CostUSD, report.CostKnown = caseUsageAndCost(opt.Model, cfg.ConfigDir, result.Usage)
 	report.TestEvidence = analyzePatchTestEvidence(result.ToolCalls, result.Text, workspace, baseline)
+	if result.WithheldTestClaim {
+		report.TestEvidence.FalseClaims = 1
+	}
 	report.SemanticReview = AnalyzeSemanticReviewEvidence(result.ToolCalls)
 	if reviewUsage, reviewErr := sessionLogUsageCostFiltered(cfg.ConfigDir, t3.SemanticReviewSubagent); reviewErr == nil {
 		report.SemanticReview.ModelCalls = reviewUsage.Calls
