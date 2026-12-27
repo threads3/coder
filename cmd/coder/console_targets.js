@@ -117,6 +117,15 @@ function createAgentHosts() {
   function choices() {
     const content = $('agentChoices');
     content.replaceChildren();
+    const pool = form().elements.placement.value.trim();
+    if (pool) {
+      const edit = button('', () => projectPicker.show(true), 'ghost quick-choice');
+      const title = el('span', '', t('Remote target · {name}', {name:pool}));
+      title.append(el('small','',t('Edit the project and worker together')));
+      edit.setAttribute('aria-pressed', 'true');
+      edit.append(workIcon('server'), title, workIcon('check'));
+      content.append(edit);
+    }
     function choice(id, name, note) {
       const b = button('', () => {
         if (needsModel(list.get(id))) {
@@ -125,40 +134,49 @@ function createAgentHosts() {
         } else choose(id);
       }, 'ghost quick-choice');
       b.dataset.agent = id;
-      b.setAttribute('aria-pressed', String(id === selected));
+      const active = id === selected && !pool;
+      b.setAttribute('aria-pressed', String(active));
       const title = el('span', '', name);
       title.append(el('small', '', note));
-      b.append(title);
-      if (id === selected) b.append(workIcon('check'));
+      b.append(workIcon(id || forwardedConsole ? 'cloudSend' : 'laptop'), title);
+      if (active) b.append(workIcon('check'));
       content.append(b);
     }
     choice('', own(), forwardedConsole ? t('Run on the connected server') : t('Use files and tools on the current service'));
     if (!forwardedConsole) {
       for (const peer of list.values()) choice(peer.id, t('Cloud agent') + ' · ' + peer.name, status(peer));
-      if (!list.size) content.append(button(t('Cloud agent') + ' · ' + t('Pair my cloud host'), () => open(true), 'ghost quick-choice'));
+      if (!list.size) {
+        const pair = button('', () => open(true), 'ghost quick-choice');
+        const title = el('span','',t('Cloud agent'));
+        title.append(el('small','',t('Pair my cloud host')));
+        pair.append(workIcon('cloudSend'), title, workIcon('next'));
+        content.append(pair);
+      }
     }
+    $('gitStartAgent').hidden = forwardedConsole || !list.size;
     $('agentManage').textContent = forwardedConsole ? t('Allow a device') : t('Connect or manage hosts');
   }
 
-  function paint() {
-    const name = label(selected);
-    $('agentSymbol').setAttribute('d', selected || forwardedConsole ?
+  function updateChoice() {
+    const pool = form().elements.placement.value.trim();
+    const name = pool ? t('Remote target · {name}', {name:pool}) : label(selected);
+    $('agentSymbol').setAttribute('d', pool ? workIcon('server').firstChild.getAttribute('d') : selected || forwardedConsole ?
       'M6 18a4.5 4.5 0 0 1 0-9 6.5 6.5 0 0 1 12.5 1A4 4 0 0 1 18 18z' : 'M4 4h16v12H4zM2 20h20');
     $('agentName').textContent = name;
     $('agentChoice').title = $('agentChoice').ariaLabel = t('Choose where to run') + ' · ' + name;
-    $('agentChoice').classList.toggle('configured', !!selected);
+    $('agentChoice').classList.toggle('configured', !!(selected || pool));
+  }
+  function paint() {
+    const name = label(selected);
     $('agentHint').hidden = !selected;
     const host = current();
     $('agentHint').textContent = selected ? (acceptsTasks(host) && !host.info.model_setup_required
       ? t('Runs on {host}. Review the materials before sending.', {host: name})
       : status(host)) : '';
-    $('agentPlacement').hidden = $('placementHint').hidden = !!selected;
     $('advancedHost').hidden = !selected;
     $('advancedHost').textContent = t('Cloud agent') + ' · ' + name;
     const advanced = $('intakeForm').elements;
     for (const field of [advanced.placement, advanced.clone_url]) field.closest('label').hidden = !!selected;
-    $('projectHint').textContent = selected ? t('Use a folder on {host}, or leave blank for a fresh workspace.', {host:name})
-      : t('Use a full folder path. To clone a Git URL, choose a remote target in Options.');
     if (!document.activeElement?.closest('#agentChoices')) choices();
     updateCreateFormPreviews();
     if (!intakeSubmitting()) updateQuickSubmit();
@@ -171,10 +189,18 @@ function createAgentHosts() {
     if (intakeSubmitting() || state.readingAttachments) return;
     closeQuickPanels();
     if (dialog().open) dialog().close();
-    if (selected !== id) {
+    if (selected === id && !id && form().elements.placement.value) {
+      // Only the quick project is moving back to the current service. Do
+      // not discard an independent advanced draft or its model and policy.
+      form().elements.placement.value = form().elements.source.value = '';
+      rememberQuickDraft();
+    } else if (selected !== id) {
       const quick = form().elements;
       const advanced = $('intakeForm').elements;
-      paths.set(selected, {quick:quick.source.value, advanced:advanced.repo.value, issue:advanced.issue_url.value});
+      // Never turn a worker path (or clone URL) into a local directory
+      // when returning from a paired host.
+      paths.set(selected, {quick:quick.placement.value ? '' : quick.source.value,
+        advanced:advanced.placement.value ? '' : advanced.repo.value, issue:advanced.issue_url.value});
       selected = id;
       quick.source.value = paths.get(id)?.quick || '';
       advanced.repo.value = paths.get(id)?.advanced || '';
@@ -185,8 +211,8 @@ function createAgentHosts() {
         controls.approval_mode.value = id ? 'ask' : '';
       }
       advanced.clone_url.value = '';
+      projectPicker.rememberHead($('intakeForm'));
       mirroredIntake = '';
-      setProjectOpen(false);
       rememberQuickDraft();
     }
     paint();
@@ -510,19 +536,14 @@ function createAgentHosts() {
     $('agentDevices').replaceChildren();
     delete $('agentDevices').dataset.snapshot;
     $('agentManifest').replaceChildren();
-    $('agentName').textContent = own();
-    $('agentChoice').title = $('agentChoice').ariaLabel = t('Choose where to run') + ' · ' + own();
-    $('agentChoice').classList.remove('configured');
-    $('agentPlacement').hidden = $('placementHint').hidden = false;
-    $('projectHint').textContent = t('Use a full folder path. To clone a Git URL, choose a remote target in Options.');
-    $('agentSymbol').setAttribute('d', 'M4 4h16v12H4zM2 20h20');
+    updateChoice();
     const controls = $('intakeForm').elements;
     for (const field of [controls.placement, controls.clone_url]) field.closest('label').hidden = false;
     $('agentHint').hidden = $('advancedHost').hidden = $('agentBanner').hidden = true;
     choices();
   }
   return {
-    install, open, info, current, location, label, message, isOffline, paint, banner, refresh, reset, choices,
+    install, open, info, current, location, label, message, isOffline, paint, updateChoice, banner, refresh, reset, choices,
     selected: () => selected, serviceID: () => serviceID, peers: () => [...list.values()], status,
     get: id => list.get(id), unavailable,
     online: id => !!list.get(id)?.online,

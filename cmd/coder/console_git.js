@@ -287,7 +287,7 @@ function createGitProject() {
     notice();
   }
 
-  function open(detail, turn) {
+  function open(detail, turn, folder) {
     if (dialog.open || forwardedConsole) return;
     const id = detail?.task_id || '';
     if (fileHandoff.pending(id)) {
@@ -311,7 +311,7 @@ function createGitProject() {
     } else {
       host.replaceChildren(...peers.map(p => new Option(p.name + ' · ' + p.id.slice(0,8),p.id)));
       if (peers.some(p => p.id === agentHosts.selected())) host.value = agentHosts.selected();
-      input.value = !id && !agentHosts.selected() ? $('quickSource').value.trim() : '';
+      input.value = !id && !agentHosts.selected() && !$('quickPlacement').value ? folder ?? $('quickSource').value.trim() : '';
       if (isCloneSource(input.value)) input.value = '';
       prompt.value = !id ? $('quickPrompt').value : '';
       const messages = id ? taskOperatorMessages(detail).filter(m => m.kind !== 'steer' && m.state === 'admitted') : [];
@@ -502,7 +502,7 @@ function createGitProject() {
         record.clear();
         if (!id && item.unchanged() && !agentHosts.selected() && !quickAttachments().length &&
             !state.missingAttachments?.length && $('quickPrompt').value.trim() === text &&
-            $('quickSource').value.trim() === selection.repo) clearIntakeDrafts($('quickIntakeForm'));
+            !$('quickPlacement').value && (!$('quickSource').value || $('quickSource').value.trim() === selection.repo)) clearIntakeDrafts($('quickIntakeForm'));
         dialog.close();
         openCreatedTask(created.task_id);
         return;
@@ -842,11 +842,13 @@ function createGitProject() {
   }
 
   for (const button of [$('gitStart'),$('gitStartAgent')]) {
-    button.hidden = forwardedConsole;
-    button.prepend(workIcon('cloudSend'));
+    if (button.id === 'gitStartAgent') button.prepend(workIcon('cloudSend'));
+    else button.hidden = forwardedConsole;
     button.onclick = () => {
-      if ($('agentPicker').matches(':popover-open')) $('agentPicker').hidePopover();
-      open();
+      const path = $('projectEntry').value.trim();
+      const folder = button.id === 'gitStart' ? (projectPath(path) ? path : '') : undefined;
+      closeQuickPanels();
+      open(null, null, folder);
     };
   }
   input.oninput = () => {

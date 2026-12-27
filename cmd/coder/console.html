@@ -21,6 +21,7 @@
   <script src="./console_receipts.js" defer></script>
   <script src="./console_review.js" defer></script>
   <script src="./console_cloud.js" defer></script>
+  <script src="./console_projects.js" defer></script>
   <script src="./console_targets.js" defer></script>
   <script src="./console_handoff.js" defer></script>
   <script src="./console_git.js" defer></script>
@@ -126,6 +127,20 @@
       </details>
       <div id="agentDevices"></div>
     </dialog>
+    <dialog id="folderDialog" class="agent-sheet" aria-labelledby="folderTitle">
+      <div class="quick-panel-heading">
+        <strong id="folderTitle">Choose a Git folder</strong>
+        <button type="button" id="folderClose" class="ghost quick-panel-close" aria-label="Close" title="Close"></button>
+      </div>
+      <div id="folderTrail" aria-label="Folder location" role="group"></div>
+      <div id="folderSummary" hidden></div>
+      <input id="folderFilter" aria-label="Filter folders" autocomplete="off" spellcheck="false" placeholder="Filter folders">
+      <div id="folderList" role="group" aria-label="Folders"></div>
+      <div id="folderFooter">
+        <span id="folderStatus" role="status"></span>
+        <button type="button" id="folderUse">Use this folder</button>
+      </div>
+    </dialog>
     <dialog id="gitDialog" class="agent-sheet" aria-labelledby="gitHeading">
       <div class="git-heading">
         <h2 id="gitHeading"></h2>
@@ -135,7 +150,7 @@
         <div id="gitOut">
           <div id="gitFolder">
             <label for="gitPath">Local Git folder</label>
-            <div class="git-line"><input id="gitPath" autocomplete="off" spellcheck="false" placeholder="Full path to the project on this computer"><button type="button" class="secondary" id="gitScan">Check project</button></div>
+            <div class="git-line"><input id="gitPath" autocomplete="off" spellcheck="false" placeholder="Full path to the project on this computer"><button type="button" class="ghost browse-folders" id="gitBrowse" hidden aria-label="Browse folders" title="Browse folders" aria-haspopup="dialog"></button><button type="button" class="secondary" id="gitScan">Check project</button></div>
           </div>
           <label id="gitDestination">Cloud host<select id="gitHost"></select></label>
           <div id="gitHostInfo" class="git-caption"></div>
@@ -377,18 +392,8 @@
                     <div id="attachmentReminder" class="muted small hidden" role="status"></div>
                     <div id="quickAttachChips" class="attach-chips hidden" aria-live="polite"></div>
                     <div id="quickContext"></div>
-                    <div id="projectFields" class="hidden">
-                      <div class="quick-panel-heading">
-                        <label for="quickSource">Project folder or Git URL</label>
-                        <button type="button" class="ghost" id="quickClearProject">Clear project</button>
-                        <button type="button" class="ghost" id="quickFinishProject">Done</button>
-                      </div>
-                      <span class="home-source">
-                        <input id="quickSource" aria-describedby="projectHint" name="source" autocomplete="off" placeholder="Project folder (optional) — leave empty to start fresh" title="Absolute path to an existing Git project, for example /Users/me/my-app. Leave empty and coder creates a new empty workspace.">
-                      </span>
-                      <button type="button" class="ghost git-start" id="gitStart" aria-haspopup="dialog" hidden>Continue a local project in the cloud</button>
-                      <span class="muted" id="projectHint">Use a full folder path. To clone a Git URL, choose a remote target in Options.</span>
-                    </div>
+                    <input id="quickSource" name="source" type="hidden">
+                    <input id="quickPlacement" name="placement" type="hidden">
                     <div class="home-composer-controls">
                       <button id="agentChoice" type="button" class="ghost" popovertarget="agentPicker">
                         <svg viewBox="0 0 24 24" aria-hidden="true"><path id="agentSymbol" d="M4 4h16v12H4zM2 20h20"/></svg>
@@ -403,17 +408,43 @@
                       </div>
                       <button id="quickAttachButton" type="button" class="ghost quick-tool" aria-label="Attach files" title="Attach files — they are copied into the new workspace and named in the opening message"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m20.5 11-9.1 9.1a5.5 5.5 0 0 1-7.8-7.8L13 3a3.8 3.8 0 0 1 5.4 5.4L9 17.7a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg><span>Attach files</span></button>
                       <input id="quickAttachInput" type="file" multiple hidden>
-                      <button type="button" class="ghost quick-tool" id="projectToggle" title="Project folder or Git URL" aria-label="Project" aria-expanded="false" aria-controls="projectFields"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2.5H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"/></svg><span>Project</span></button>
+                      <button type="button" class="ghost quick-tool" id="projectToggle" title="Project folder or Git URL" aria-label="Project" aria-expanded="false" aria-controls="projectFields" popovertarget="projectFields"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2.5H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"/></svg><span>Project</span></button>
+                      <div id="projectFields" popover class="quick-panel" role="group" aria-labelledby="projectTitle">
+                        <div class="quick-panel-heading">
+                          <button type="button" class="ghost" id="projectBack" aria-label="Back" hidden></button>
+                          <strong id="projectTitle">Choose project</strong>
+                          <span id="projectLocation"></span>
+                          <button type="button" class="ghost" id="quickClearProject" hidden>Remove project</button>
+                          <button type="button" class="ghost quick-panel-close" id="projectClose" aria-label="Close" title="Close"></button>
+                        </div>
+                        <div class="project-field">
+                          <label class="sr-only" for="projectEntry">Project folder or Git URL</label>
+                          <input id="projectEntry" autocomplete="off" spellcheck="false" dir="ltr" aria-describedby="projectHint projectError">
+                          <button type="button" id="quickFinishProject" hidden>Use</button>
+                        </div>
+                        <div id="projectPool" hidden>
+                          <label for="projectWorker">Remote worker placement</label>
+                          <input id="projectWorker" list="placementOptions" autocomplete="off" spellcheck="false" placeholder="Choose or enter a placement" aria-describedby="projectHint projectError">
+                        </div>
+                        <div class="muted" id="projectHint"></div>
+                        <div id="projectError" role="alert"></div>
+                        <button type="button" id="projectWorkerApply" hidden>Use this project</button>
+                        <div id="projectRecent" hidden>
+                          <div class="project-caption">Recent projects</div>
+                          <div id="projectMatches"></div>
+                        </div>
+                        <div id="projectActions">
+                          <button type="button" class="ghost project-action" id="projectBrowse" aria-haspopup="dialog" hidden>Browse folders</button>
+                          <button type="button" class="ghost project-action" id="projectClone">Clone from Git URL<small>Remote worker</small></button>
+                          <button type="button" class="ghost project-action" id="gitStart" aria-haspopup="dialog" hidden>Continue a local project in the cloud</button>
+                        </div>
+                      </div>
                       <button type="button" class="ghost quick-tool" id="quickOptions" title="Task options" aria-label="Options" popovertarget="quickOptionsPanel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg><span>Options</span></button>
                       <div id="quickOptionsPanel" popover class="quick-panel" role="group" aria-labelledby="quickOptionsTitle">
                         <div class="quick-panel-heading">
                           <strong id="quickOptionsTitle">Task options</strong>
                           <button type="button" class="ghost" id="quickResetOptions">Reset options</button>
                         </div>
-                        <label id="agentPlacement">Placement
-                          <input name="placement" list="placementOptions" autocomplete="off" placeholder="This machine (default)" aria-describedby="placementHint">
-                        </label>
-                        <div class="muted" id="placementHint">For a remote task, select a target and add a project.</div>
                         <label>Approval
                           <select name="approval_mode">
                             <option value="">Service default</option>
@@ -423,7 +454,7 @@
                             <option value="yolo">No confirmation</option>
                           </select>
                         </label>
-                        <button type="button" class="quick-done" popovertarget="quickOptionsPanel" popovertargetaction="hide">Done</button>
+                        <button type="button" class="ghost project-action" id="projectWorkerLink">Use a remote worker</button>
                       </div>
                       <span class="quick-key-hint" aria-hidden="true">Shift+Enter for a new line</span>
                       <input type="hidden" name="model">
@@ -795,7 +826,13 @@
               <label class="span-two intake-primary">Message coder
                 <textarea name="prompt" rows="8" placeholder="Describe what you want done. Coder will work in the workspace, validate it, and continue the conversation here…"></textarea>
               </label>
-              <label>Project folder (optional) <input name="repo" placeholder="Optional: /absolute/path/to/project"></label>
+              <div class="advanced-project">
+                <label for="advancedPath">Project folder (optional)<small id="advancedRevision" class="muted"></small></label>
+                <div class="row">
+                  <input id="advancedPath" name="repo" placeholder="Optional: /absolute/path/to/project">
+                  <button type="button" class="ghost browse-folders" id="advancedBrowse" aria-label="Browse folders" title="Browse folders" hidden aria-haspopup="dialog"></button>
+                </div>
+              </div>
               <label>Clone URL <input name="clone_url" placeholder="https://example.com/owner/repo.git"></label>
               <details class="span-two advanced-options">
                 <summary>Advanced intake options</summary>
