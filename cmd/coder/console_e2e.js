@@ -1778,6 +1778,20 @@ async function testPairedHost(cdp, tmp, model) {
     })()`);
     await waitFor(() => cdp.evaluate(`!!$('agentLinks').querySelector('.agent-actions button:last-child:enabled')`), 'paired cloud host');
     await runAccessibilityScan(cdp, 'paired host dialog');
+    // Show the setup path first, then let a real probe discover the configured model.
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      const peer = agentHosts.peers()[0];
+      peer.info.model_setup_required = true;
+      agentHosts.open();
+      const use = $('agentLinks').querySelector('.agent-use');
+      const check = $('agentLinks').querySelector('.agent-check-model');
+      const snapshot = [use.disabled, use.hidden, check.hidden, $('agentLinks').querySelector('.agent-model-guide').hidden];
+      check.focus();
+      check.click();
+      return snapshot;
+    })()`), [true, true, false, false]);
+    await waitFor(() => cdp.evaluate(`document.activeElement.matches('.agent-use:enabled') &&
+      $('agentLinks').querySelector('.agent-model-guide').hidden`), 'newly configured host and keyboard focus');
     assert.deepEqual(await cdp.evaluate(`(() => {
       $('agentLinks').querySelector('.agent-actions button:last-child').click();
       const fields = $('quickIntakeForm').elements;
@@ -2416,8 +2430,10 @@ async function main() {
     assert.match(cloud.command, /StrictHostKeyChecking=yes .*127\.0\.0\.1:\d+:127\.0\.0\.1:7788 -p 22 -l coder dev\.example\.com$/);
     await runAccessibilityScan(cdp, 'SSH connection guide');
     fs.writeFileSync(path.join(shotDir, 'cloud.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+    await cdp.evaluate(`$('cloudEdit').click()`);
     const profiles = await cdp.evaluate(`(() => {
       const key = 'coder-cloud-addresses-v1';
+      $('cloudForm').requestSubmit();
       const field = document.querySelector('#cloudLocalPort');
       const input = element => element.dispatchEvent(new Event('input', { bubbles: true }));
       field.value = '65536';
@@ -2426,6 +2442,7 @@ async function main() {
       field.value = '18181';
       input(field);
       const forwarded = new URL(document.querySelector('#cloudForwarded').href);
+      $('cloudEdit').click();
       document.querySelector('#cloudSave').click();
       const saved = JSON.parse(localStorage.getItem(key));
       const form = document.querySelector('#cloudForm');
@@ -2444,7 +2461,40 @@ async function main() {
     assert.deepEqual(profiles, { invalid: true, port: '18181',
       saved: [{ host: 'dev.example.com', user: 'coder', port: 22, service: 7788 }],
       hidden: true, restored: 'coder', forgotten: [], bad: null });
-    await cdp.evaluate(`document.querySelector('#cloudClose').click()`);
+    const setup = await cdp.evaluate(`(() => {
+      $('cloudFirst').click();
+      const f = $('cloudForm').elements;
+      f.host.value = 'new.example.com';
+      f.service.value = '8092';
+      f.user.value = 'root';
+      f.user.dispatchEvent(new Event('input', {bubbles:true}));
+      const guarded = $('cloudSetupCopy').disabled && $('cloudCheckCopy').disabled;
+      f.user.value = 'alice';
+      f.user.dispatchEvent(new Event('input', {bubbles:true}));
+      return [guarded, $('cloudSetupCommand').textContent, $('cloudStart').textContent];
+    })()`);
+    assert.equal(setup[0], true);
+    assert.match(setup[1], /--check --host new\.example\.com --user alice --ssh-port 22 --port 8092$/);
+    assert.match(setup[2], /127\.0\.0\.1:8092 --workers 1 --approve-mode ask/);
+    await runAccessibilityScan(cdp, 'Linux installation guide');
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      $('cloudForm').requestSubmit();
+      const local = $('cloudLocalPort');
+      local.value = location.port;
+      local.dispatchEvent(new Event('input', {bubbles:true}));
+      const conflict = $('cloudGuidePair').disabled && !$('cloudForwarded').hasAttribute('href');
+      local.value = '18334';
+      local.dispatchEvent(new Event('input', {bubbles:true}));
+      const hint = $('cloudSetupToken').innerText.includes('.coder-agent-8092/');
+      const prior = $('agentPair').elements;
+      prior.alias.value = 'previous';
+      prior.ticket.value = 'old';
+      $('cloudGuidePair').click();
+      return [conflict, hint, !$('cloudDialog').open, $('agentDialog').open,
+        prior.alias.value, prior.port.value, prior.ticket.value, document.activeElement === prior.ticket];
+    })()`), [true,true,true,true,'new.example.com','18334','',true]);
+    await cdp.evaluate(`$('agentClose').click()`);
+    log('guided setup, local port conflicts and deliberate same-host pairing validated');
 
     // The primary chat journey is necessary but not sufficient: the same shell
     // also exposes dense operational forms/tables. Scan every top-level view

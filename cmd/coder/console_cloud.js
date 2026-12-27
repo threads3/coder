@@ -19,6 +19,15 @@ function cloudAddress(value) {
   return dns || v4 || v6 ? { host, user, port, service } : null;
 }
 
+// Return a command for the operator's terminal. Saved values and DOM fields
+// pass through the same strict host, account and numeric port validation.
+function linuxSetupCommand(value, check = false) {
+  const target = cloudAddress(value);
+  if (!target || target.user === 'root' || target.service < 1024) return '';
+  return 'bash scripts/setup-linux-agent.sh ' + (check ? '--check' : '--install') +
+    ' --host ' + target.host + ' --user ' + target.user + ' --ssh-port ' + target.port + ' --port ' + target.service;
+}
+
 function installCloudDialog() {
   if (forwardedConsole) {
     document.querySelectorAll('[data-cloud-open]').forEach(button => {
@@ -38,7 +47,10 @@ function installCloudDialog() {
   const profiles = $('cloudProfiles');
   const localPort = $('cloudLocalPort');
   const storeKey = 'coder-cloud-addresses-v1';
+  const setup = $('cloudSetup');
+  const pair = $('cloudGuidePair');
   let active = false;
+  let installing = false;
   let keyName = '';
   let addresses = [];
   const errors = {
@@ -83,16 +95,66 @@ function installCloudDialog() {
     }
   }
 
-  function address() {
+  function address(quiet = false) {
     const { host, user, port, service } = form.elements;
     const target = cloudAddress({ host: host.value.trim(), user: user.value.trim(), port: port.valueAsNumber, service: service.valueAsNumber });
-    if (!target) showStatus({ phase: 'invalid' });
+    if (!target && !quiet) showStatus({ phase: 'invalid' });
     return target;
   }
 
   function updateHelp() {
     const port = form.elements.service;
-    $('cloudStart').textContent = 'coder serve --addr 127.0.0.1:' + (port.validity.valid ? port.valueAsNumber : 7788);
+    $('cloudStart').textContent = 'coder serve --addr 127.0.0.1:' + (port.validity.valid ? port.valueAsNumber : 7788)
+      + ' --workers 1 --approve-mode ask --issue-poll-interval 0';
+    const target = address(true);
+    const command = installing && linuxSetupCommand(target, true);
+    $('cloudSetupCommand').textContent = command || (target
+      ? t('Use a regular account and a Coder port from 1024 to 65535.')
+      : t('Enter a valid host, account and ports to see the command.'));
+    $('cloudSetupCopy').disabled = $('cloudCheckCopy').disabled = !command;
+  }
+
+  function method(first) {
+    installing = first;
+    setup.hidden = !first;
+    $('cloudExisting').setAttribute('aria-pressed', String(!first));
+    $('cloudFirst').setAttribute('aria-pressed', String(first));
+    $('cloudHelp').open = false;
+    notice('');
+    updateHelp();
+  }
+
+  function editAddress() {
+    form.hidden = false;
+    guide.hidden = true;
+    $('cloudPair').hidden = false;
+    $('cloudForwarded').removeAttribute('href');
+    $('cloudCommand').textContent = '';
+    $('cloudRoute').textContent = '';
+    $('cloudSetupToken').hidden = true;
+    $('cloudSetupToken').querySelector('code').textContent = '';
+    pair.disabled = true;
+    notice('');
+  }
+
+  $('cloudEdit').onclick = () => {
+    editAddress();
+    form.elements.host.focus();
+  };
+  $('cloudExisting').onclick = () => method(false);
+  $('cloudFirst').onclick = () => method(true);
+  for (const id of ['cloudSetupCopy', 'cloudCheckCopy']) {
+    $(id).onclick = async () => {
+      const check = id === 'cloudCheckCopy';
+      const command = linuxSetupCommand(address(true), check);
+      if (!installing || !command) return updateHelp();
+      $('cloudSetupCommand').textContent = command;
+      const done = await copyText(command);
+      if (!modal.open || !installing || command !== $('cloudSetupCommand').textContent) return;
+      const message = check ? t('Check copied. Run it in your local Coder source folder. It will not install anything on the host.')
+        : t('Install command copied. Run it in your local Coder source folder after the check passes.');
+      notice(done ? message : t('Select the command and copy it manually.'), !done);
+    };
   }
 
   function displayKey(name = '') {
@@ -143,7 +205,7 @@ function installCloudDialog() {
       for (const [name, value] of Object.entries(chosen)) form.elements[name].value = value;
     }
     clearKey();
-    guide.hidden = true;
+    editAddress();
     $('cloudForget').hidden = !chosen;
     notice('');
     updateHelp();
@@ -205,37 +267,45 @@ function installCloudDialog() {
   form.addEventListener('input', event => {
     if (event.target === profiles) return;
     showAddresses();
-    guide.hidden = true;
+    editAddress();
     updateHelp();
-    notice('');
   });
   modal.addEventListener('close', () => {
     if (!bridge) {
-      guide.hidden = true;
+      editAddress();
       form.reset();
       showAddresses();
-      updateHelp();
-      notice('');
-      $('cloudCommand').textContent = '';
+      method(false);
     }
   });
 
   function command(target) {
     const local = localPort.valueAsNumber;
     const valid = localPort.validity.valid && local !== Number(location.port);
-    $('cloudCopy').disabled = !valid;
+    $('cloudCopy').disabled = pair.disabled = !valid;
     $('cloudForwarded').hidden = !valid;
+    $('cloudRoute').textContent = target.user + '@' + target.host + ' · SSH ' + target.port + ' · Coder ' + target.service;
+    $('cloudSetupToken').hidden = !installing;
+    $('cloudSetupToken').querySelector('code').textContent = installing
+      ? '~/.coder-agent-' + target.service + '/state/threads3/sessions/service/operator-token' : '';
     if (!valid) {
       $('cloudCommand').textContent = '';
       $('cloudForwarded').removeAttribute('href');
       return notice(t('Choose another local port between 1024 and 65535.'), true);
     }
     notice('');
-    agentHosts.forward(local, target.host);
     $('cloudCommand').textContent = 'ssh -F /dev/null -NTax -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -L 127.0.0.1:' +
       local + ':127.0.0.1:' + target.service + ' -p ' + target.port + ' -l ' + target.user + ' ' + target.host;
     $('cloudForwarded').href = 'http://127.0.0.1:' + local + '/coder/console/?via=ssh';
   }
+  pair.onclick = () => {
+    const target = address(true);
+    if (guide.hidden || !target || !localPort.validity.valid || localPort.valueAsNumber === Number(location.port)) return;
+    agentHosts.forward(localPort.valueAsNumber, target.host);
+    agentHosts.open(true);
+    const fields = $('agentPair').elements;
+    (fields.alias.value ? fields.ticket : fields.alias).focus();
+  };
   localPort.addEventListener('input', () => {
     const target = address();
     if (target) command(target);
@@ -245,6 +315,10 @@ function installCloudDialog() {
     if (!state.token || active || submit.disabled) return;
     const target = address();
     if (!target) return;
+    if (installing && !linuxSetupCommand(target)) {
+      notice(t('Use a regular account and a Coder port from 1024 to 65535.'), true);
+      return;
+    }
     if (bridge) {
       submit.disabled = true;
       try {
@@ -256,7 +330,10 @@ function installCloudDialog() {
       }
     } else {
       command(target);
+      form.hidden = true;
+      $('cloudPair').hidden = true;
       guide.hidden = false;
+      modal.scrollTop = 0;
       (localPort.validity.valid ? $('cloudCopy') : localPort).focus();
     }
   });

@@ -14,7 +14,11 @@
 
 ## 1　两端准备
 
-在本机和主机上使用同一版本的 Coder。需要 Go 1.26、Git。Linux 上运行 Shell 任务还需要允许当前用户使用 bubblewrap。以下命令分别在两台机器的 Coder 源码目录执行。
+两端使用同一版本的 Coder。已有本机网页服务可以直接打开。主机上也已运行 Coder 时，选「已运行 Coder」，跳到第 2 节建立 SSH 转发。第一次使用 Linux 主机时，可以在本机编译后通过 SSH 安装。
+
+### 启动本机服务
+
+还没有运行服务时，需要 Go 1.26 和 Git。以下命令在本机 Coder 源码目录执行。手动部署到另一台机器时，也可以在那台机器上用相同方式启动。Linux 上运行 Shell 任务需要允许当前用户使用 bubblewrap。
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -24,7 +28,36 @@ go build -o "$HOME/.local/bin/coder" ./cmd/coder
 
 本机打开 [本地控制台](http://127.0.0.1:7788/coder/console/)。服务第一次启动时会生成自己的访问令牌。只在对应机器上运行连接页给出的命令，令牌只填入对应的登录框。如果自定义了 `CODER_HOME` 或 `--token-file`，以实际位置为准。
 
+### 首次安装到 Linux
+
+选「云主机 → 首次安装到 Linux」。填主机名或 IP、普通用户名、SSH 端口和 Coder 端口。先向服务器管理员或控制台核对主机指纹，确认能从终端用真实地址登录。命令使用系统 OpenSSH，忽略 SSH 配置别名，要求已验证的主机密钥。
+
+1. **只检查**　点「只复制检查命令」，在本机 Coder 源码目录执行。本机需要 Bash、Go 1.26、OpenSSH 和 `shasum` 或 `sha256sum`。远端支持 x86-64 / ARM64 Linux，需要 Git、`bwrap`、`ss`、`curl`、`sha256sum` 和可用的用户级 systemd。此步不上传程序、不启动服务，不测试模型或沙箱能否真正执行命令。
+2. **安装**　检查通过后，点「复制安装命令」，在同一目录执行。脚本会重新检查，在本机交叉编译当前源码，只上传可执行文件。主机核对 SHA-256 后，以普通用户启动单个执行器，监听 `127.0.0.1`，默认每次询问。主机不需要安装 Go。浏览器只生成命令。
+3. **连接**　看到 `Console ready` 后按下一节建立 SSH 转发。只在云端窗口登录，使用脚本提示的令牌文件。默认位置为主机上的 `~/.coder-agent-7788/state/threads3/sessions/service/operator-token`。本机原服务继续使用本机自己的令牌。
+
+例如，本机终端分别运行以下两条命令，替换主机名、账号和端口。使用单独的身份文件时，为两条命令加上 `--identity "$HOME/.ssh/my-key"`。使用独立主机记录时可追加 `--known-hosts /absolute/path/to/known_hosts`。建立转发的 SSH 命令也要使用对应的 `-i` 和 `-o UserKnownHostsFile=…` 选项。
+
+```sh
+bash scripts/setup-linux-agent.sh --check --host host.example.org --user alice --ssh-port 22 --port 7788
+bash scripts/setup-linux-agent.sh --install --host host.example.org --user alice --ssh-port 22 --port 7788
+```
+
+安装目录默认是主机上的 `~/.coder-agent-7788`，端口不同则目录名跟着变。可在两条命令中传入 `--directory /absolute/path/to/new-folder` 指定新位置，父目录须已存在且可写。已有目录、正在使用的端口或同名运行中服务会使安装停止。先查看现有服务，勿删除旧数据来重试。需要升级时先备份并按原服务的维护流程操作。
+
+临时用户服务不会配置重启后自启，注销后能否继续运行取决于用户管理器。在**云主机终端**按需执行以下命令，停止前先确认没有运行中的任务。重新启动会沿用原有模型、设备和任务。
+
+```sh
+systemctl --user status coder-agent-7788
+systemctl --user stop coder-agent-7788
+"$HOME/.coder-agent-7788/start"
+```
+
+### 两端分别配置模型
+
 两台机器分别在「模型」页配置服务商和默认模型。云主机的设置通过下一节的独立窗口完成。配对不传本机的模型密钥。连接状态只检查服务和本地模型配置，无法保证外部模型一定有额度或网络可用。「测试连接」和执行任务会访问模型，可能计费。
+
+已配对且尚未设置默认模型时，回到独立的「SSH 云端控制台」窗口设置模型，再在本机点「重新检查」。也可选「仅为本次任务指定模型」并填写主机支持的 `provider:model`，所需凭据仍由主机提供。
 
 ### 让主机在 SSH 断开后继续运行
 
@@ -43,6 +76,15 @@ UMask=0077
 [Install]
 WantedBy=default.target
 ```
+
+如果之前用「首次安装到 Linux」，先停止上面的临时服务。将示例中的 `ExecStart` 程序路径改为 `%h/.coder-agent-7788/coder`，并在 `[Service]` 下增加以下两行，以沿用已有的会话和配置。自定义目录和端口时请对应替换。
+
+```ini
+Environment=CODER_HOME=%h/.coder-agent-7788/state
+Environment=THREADS3_CONFIG_DIR=%h/.coder-agent-7788/config
+```
+
+保存用户服务文件后，在主机上运行以下命令。
 
 ```sh
 systemctl --user daemon-reload
@@ -68,7 +110,7 @@ ssh -F /dev/null -NTax -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes 
 
 4. 确认转发建立成功后，打开[转发的主机控制台](http://127.0.0.1:17788/coder/console/?via=ssh)。只在此窗口使用**云主机自己的服务令牌**。刷新转发窗口时需重新登录。桌面版会直接打开独立窗口。
 5. 在转发窗口的「SSH 云端控制台」菜单选择「允许设备接入」。填一个便于识别的设备名，阅读权限说明，点「生成一次性配对码」并复制。配对码 5 分钟有效，使用一次即失效，重新生成会替换旧码。
-6. 回到**本机**控制台，在「本地智能体 → 连接或管理云主机 → 配对我的云主机」填别名、本机转发端口和配对码。点「配对主机」，确认主机和模型后点「使用这台主机」。以后重连同一主机无需重新交换服务令牌。
+6. 回到**本机**控制台，点「输入配对码」，核对已填好的主机别名和本机转发端口，粘贴配对码。也可以从「本地智能体 → 连接或管理云主机 → 配对我的云主机」进入。点「配对主机」，确认主机和模型后点「使用这台主机」。以后重连同一主机无需重新交换服务令牌。
 
 普通网页需要本机 Coder 服务和 SSH 隧道同时在线才能操作云端。切换主机不搬迁旧任务。桌面端同时维护一条 SSH 连接，关掉云端窗口会结束该隧道。
 
@@ -113,6 +155,10 @@ ssh -F /dev/null -NTax -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes 
 ## 5　公网主机复测清单
 
 在一台可写的专用测试主机上使用虚构数据。先确认模型费用、主机账号与可用的磁盘空间。记录两端 Coder 提交、操作时间、主机别名、任务 ID、实际命令和结果。分享记录前清除个人路径、令牌与配对码。以下步骤可在独立 Linux 虚拟机上预演。
+
+### 安装或接入
+
+新主机先跑 `--check`，核对用户、架构和端口，确认主机未创建安装目录。再跑 `--install`，检查新服务仅监听回环地址、登录令牌只允许本人读取。再次检查同一位置应提示已存在，原服务仍可访问。停止后运行安装目录里的 `start`，确认原令牌仍有效。已有服务直接选择「已运行 Coder」，不重复安装。两条路径都需完成 SSH、模型配置、配对及下面的实际任务验证。保留 SSH 连接直至确认用户服务能够常驻。
 
 ### 报表任务
 

@@ -165,10 +165,12 @@
     </dialog>
     <dialog id="cloudDialog" aria-labelledby="cloudHeading">
       <div class="cloud-title"><h2 id="cloudHeading">Connect cloud host</h2><button id="cloudClose" type="button" class="ghost" aria-label="Close">×</button></div>
-      <p>Open the host console through SSH. Pair it to run tasks here, or use the separate console directly.</p>
       <div id="cloudStatus" role="status"></div>
-      <button type="button" class="ghost" id="cloudPair">Pair a host or manage devices</button>
       <form id="cloudForm" autocomplete="off">
+        <div class="cloud-methods" role="group" aria-label="Host setup">
+          <button type="button" class="ghost" id="cloudExisting" aria-pressed="true">Coder is running</button>
+          <button type="button" class="ghost" id="cloudFirst" aria-pressed="false">Install on Linux</button>
+        </div>
         <div class="cloud-saved" id="cloudSaved" hidden>
           <select id="cloudProfiles" aria-label="Saved hosts"></select>
           <button type="button" id="cloudForget" class="ghost">Forget host</button>
@@ -187,6 +189,18 @@
           </div>
           <p>OpenSSH uses the selected file locally. Never paste a private key.</p>
         </div>
+        <section id="cloudSetup" aria-labelledby="setupHeading" hidden>
+          <h3 id="setupHeading">Install from this computer</h3>
+          <p>Use a regular SSH account with a verified host key. Run in the local Coder source folder with Go 1.26. The host needs Git, bubblewrap and user systemd.</p>
+          <div class="cloud-snippet">
+            <code id="cloudSetupCommand" dir="ltr"></code>
+            <div class="cloud-tools">
+              <button type="button" class="ghost" id="cloudCheckCopy" disabled>Copy check only</button>
+              <button type="button" class="secondary" id="cloudSetupCopy" disabled>Copy install command</button>
+            </div>
+          </div>
+          <p id="cloudSetupNote">Builds locally, then installs and starts a private service in a new host folder. No automatic startup after reboot. Wait for “Console ready” before connecting.</p>
+        </section>
         <details id="cloudHelp">
           <summary>First connection</summary>
           <ol>
@@ -201,11 +215,33 @@
         </div>
       </form>
       <div id="cloudGuide" hidden>
-        <p>Run this in a local terminal and leave it open. After SSH connects, open the forwarded console and sign in with the remote operator token.</p>
-        <label>Local port<input id="cloudLocalPort" type="number" min="1024" max="65535" required></label>
-        <pre id="cloudCommand"></pre>
-        <div class="row"><button type="button" class="secondary" id="cloudCopy">Copy command</button><a id="cloudForwarded" target="_blank" rel="noopener noreferrer">Open forwarded console</a></div>
+        <div class="cloud-route"><strong id="cloudRoute" dir="auto"></strong><button type="button" id="cloudEdit" class="ghost">Edit address</button></div>
+        <ol class="cloud-steps">
+          <li>
+            <h3>Forward SSH on this computer</h3>
+            <p>Run in a local terminal and keep it open. Generating the command does not connect to the host.</p>
+            <div class="cloud-snippet">
+              <pre id="cloudCommand" dir="ltr"></pre>
+              <div class="cloud-tools">
+                <label>Local port<input id="cloudLocalPort" type="number" min="1024" max="65535" required></label>
+                <button type="button" class="secondary" id="cloudCopy">Copy command</button>
+              </div>
+            </div>
+          </li>
+          <li>
+            <h3>Sign in on the host</h3>
+            <p>Use the host token in the separate console. Set up a model there, then choose Allow a device to get a one-time code.</p>
+            <div id="cloudSetupToken" hidden><span>For the new installation, read this file on the host</span><code dir="ltr"></code></div>
+            <a id="cloudForwarded" target="_blank" rel="noopener noreferrer">Open forwarded console</a>
+          </li>
+          <li>
+            <h3>Pair in this window</h3>
+            <p>Return here with the code. Check the host and port before pairing. You can also work in the separate console.</p>
+            <button type="button" id="cloudGuidePair">Enter pairing code</button>
+          </li>
+        </ol>
       </div>
+      <button type="button" class="ghost" id="cloudPair">Pair a host or manage devices</button>
       <div id="cloudActions" class="row" hidden>
         <button type="button" id="cloudFocus">Open console</button>
         <button type="button" class="secondary" id="cloudDisconnect">Disconnect SSH</button>
