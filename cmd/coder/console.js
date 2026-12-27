@@ -480,7 +480,7 @@ function threadLogNotFound(err) {
 }
 
 function threadListProjectionKey(thread) {
-  return (thread && thread.status ? thread.status : '') + '|' + ((thread && Array.isArray(thread.pending) ? thread.pending.length : 0)) + '|' + (thread && thread.thread_missing ? 'missing' : '');
+  return [thread?.status || '', thread?.pending?.length || 0, !!thread?.thread_missing, !!thread?.answerLookupFailed].join('|');
 }
 
 // The merged HTTP run list has no chronological order. Select the row
@@ -576,6 +576,7 @@ async function refreshThreadStatus(task, background = false, signal) {
   if (signal?.aborted || !next || (background && (state.selected === id ||
       !state.tasks.some(row => row.task_id === id && row.thread_id === task.thread_id)))) return false;
   const previous = state.statuses.get(id);
+  next = projectDecisionState(next);
   state.statuses.set(id, next);
   return threadListProjectionKey(next) !== threadListProjectionKey(previous);
 }
@@ -668,7 +669,7 @@ async function refreshSessionRows() {
   const priority = row => {
     if (row.archived_at) return 2;
     const thread = state.statuses.get(row.task_id);
-    return thread?.pending?.length || ['running', 'queued', 'cancelling'].includes(thread?.status) ? 0 : 1;
+    return thread?.pending?.length || thread?.answerLookupFailed || ['running', 'queued', 'cancelling'].includes(thread?.status) ? 0 : 1;
   };
   rows.sort((a, b) => priority(a) - priority(b));
   let timer;
@@ -1165,7 +1166,7 @@ function renderTasks(warnings) {
     const thread = state.statuses.get(task.task_id) || {};
     const pendingCount = Array.isArray(thread.pending) ? thread.pending.length : 0;
     if (pendingCount > 0) return 'awaiting';
-    if (['queued', 'admitting', 'admitted', 'running', 'cancelling'].includes(thread.status)) return 'active';
+    if (thread.answerLookupFailed || ['queued', 'admitting', 'admitted', 'running', 'cancelling'].includes(thread.status)) return 'active';
     return 'rest';
   };
   const groupOrder = ['awaiting', 'active', 'rest', 'archived'];
@@ -1230,8 +1231,10 @@ function renderTasks(warnings) {
     const top = el('div', 'task-row-top');
     const pendingCount = thread && Array.isArray(thread.pending) ? thread.pending.length : 0;
     const host = agentIDs.identity(task.task_id);
-    top.appendChild(agentHosts.isOffline(task.task_id) ? statusBadge('unknown', t('Offline')) : pendingCount ? statusBadge('paused', t('Needs review')) :
-      statusBadge(thread?.status || (task.thread_id ? 'loading' : 'queued')));
+    top.appendChild(agentHosts.isOffline(task.task_id) ? statusBadge('unknown', t('Offline'))
+      : pendingCount ? statusBadge('paused', t('Needs review'))
+      : thread?.answerLookupFailed ? statusBadge('unknown', t('Check needed'))
+      : statusBadge(thread?.status || (task.thread_id ? 'loading' : 'queued')));
     top.appendChild(el('div', 'task-row-title', taskLabel(task)));
     if (pendingCount) top.appendChild(el('span', 'pending-count', String(pendingCount)));
 
@@ -4670,7 +4673,7 @@ function renderChatDeliveryNudge(detail) {
   nudge.classList.remove('interim');
   const button = $('openDeliveryButton');
   const checks = acceptanceUI.sync(detail);
-  if (!detail) {
+  if (!detail || state.statuses.get(detail.task_id)?.answerLookupFailed) {
     nudge.classList.add('hidden');
     return;
   }
@@ -5355,7 +5358,7 @@ function renderDetail(refresh = false) {
 
   if (redrawChat) renderTranscript(record);
   renderRuns(runs || { items: [] });
-  renderPending(thread.pending || []);
+  renderPending(thread.pending || [], thread.answerLookupFailed);
   renderArtifactSummary(detail.artifacts || {});
   refreshOpenArtifact(detail);
   renderRestoreHistory(detail.restore_history || [], detail.restore_history_error || '');
@@ -5989,26 +5992,54 @@ function setApprovalButtonsDisabled(disabled) {
   }
 }
 
+// A pre-submit poll can finish before the trailing refresh. Drop that read
+// now and update the exact controls in place. Only a fresh service read may
+// restore them. A lost response proves neither acceptance nor rejection.
+function markSubmittedDecision(threadID, keys, confirmed) {
+  const detail = state.selectedDetail;
+  if (detail?.thread_id !== threadID) return;
+  const id = detail.task_id;
+  state.statusReads.delete(id);
+  const thread = state.statuses.get(id);
+  if (!thread?.pending?.length) return;
+  const next = projectDecisionState({
+    ...thread, submitted_answers: keys, submitted_answers_unavailable: !confirmed,
+  });
+  state.statuses.set(id, next);
+  renderTasks(state.taskWarnings);
+  renderDetail(true);
+}
+
 async function queueResumeAnswers(threadID, answers, label, bodyText) {
   if (!threadID || state.answeringApproval) return false;
+  // Inspect only the envelope keys. Send the original serialized bytes
+  // unchanged, including any edited arguments outside JS numeric precision.
+  const keys = Object.keys(answers || JSON.parse(bodyText).answers);
   state.answeringApproval = true;
   setApprovalButtonsDisabled(true);
   try {
     const request = { method: 'POST' };
     if (bodyText !== undefined) request.bodyText = bodyText;
     else request.body = { answers, background: true };
-    await api('/v1/threads/' + encodeURIComponent(threadID) + '/resume', request);
+    try {
+      await api('/v1/threads/' + encodeURIComponent(threadID) + '/resume', request);
+    } catch (err) {
+      if (!err.status || err.status >= 500) {
+        markSubmittedDecision(threadID, keys, false);
+        await refreshDetail(false);
+      }
+      setMessage(err.message);
+      return false;
+    }
     // Background mode is the important durability boundary: the HTTP response
     // only acknowledges queue admission, while the service worker owns writing
     // the answer and continuing the workflow. Refreshing or closing this tab
     // therefore cannot strand execution halfway through the decision.
     state.pendingRenderKey = '';
+    markSubmittedDecision(threadID, keys, true);
     if (state.selectedDetail?.thread_id === threadID) showChatNotice(t('Decision submitted · {label}. Progress updates automatically.', { label: t(label) }));
     await refreshDetail(false);
     return true;
-  } catch (err) {
-    setMessage(err.message);
-    return false;
   } finally {
     state.answeringApproval = false;
     setApprovalButtonsDisabled(false);
@@ -6316,22 +6347,25 @@ function currentActivityCopy(tool) {
 function updateRunHeadline(runsState) {
   const activeItems = (runsState.items || []).filter(cancelableRun);
   const active = activeItems.find(run => run.status === 'running') || activeItems[0];
-  if (!active) return null;
-  const running = active.status === 'running';
   const detail = state.selectedDetail || {};
+  const thread = state.statuses.get(detail.task_id);
+  const submitted = thread?.submittedCount && !thread.pending.length;
+  if (!active && !submitted) return null;
+  const running = active?.status === 'running';
   const record = state.transcripts.get(detail.task_id);
-  const current = !active.id || !detail.operator_messages?.some(m => m.run_id === active.id) ||
+  const current = !active?.id || !detail.operator_messages?.some(m => m.run_id === active.id) ||
     (record?.loaded && hasCurrentInput(detail, active, record, activeTranscriptBranch(record.items).branch));
   const activity = current && state.currentActivity;
   const last = current ? $('transcriptList').lastElementChild : null;
   const writing = last?.classList.contains('live-reply');
   const wrapping = !writing && !activity?.tool && last?.classList.contains('assistant') && !last.querySelector('.transcript-step');
-  const notice = runsState.error ? t('Run status may be out of date') : liveBudgetNotice(detail, active);
-  const title = notice || (!running ? t('Waiting for a worker…') : writing ? t('Writing a reply…') : wrapping ? t('Wrapping up…')
+  const notice = runsState.error ? t('Run status may be out of date') : active && liveBudgetNotice(detail, active);
+  const receipt = submitted ? t('Decision submitted · waiting for processing…') : '';
+  const title = notice || receipt || (!running ? t('Waiting for a worker…') : writing ? t('Writing a reply…') : wrapping ? t('Wrapping up…')
     : activity?.tool ? currentActivityCopy(activity.tool) : t('Working…'));
   if ($('chatRunStatusTitle').textContent !== title) $('chatRunStatusTitle').textContent = title;
   const strip = $('chatRunStatus');
-  strip.title = active.id ? t('run {id}', { id: active.id }) : '';
+  strip.title = active?.id ? t('run {id}', { id: active.id }) : '';
   strip.classList.toggle('run-notice', !!notice);
   const elapsed = running && activity?.turnStart ? formatElapsed(Date.now() - Date.parse(activity.turnStart)) : '';
   const copy = [elapsed, activeItems.length > 1 ? t('{count} active runs', { count: activeItems.length }) : ''].filter(Boolean).join(' · ');
@@ -6404,8 +6438,9 @@ function renderRecovery(detail, thread, runs) {
   const panel = $('recoveryPanel');
   const latest = latestTaskRun(detail, runs.items);
   const budget = latestBudgetStop(detail, thread, runs);
-  const recoverable = !!budget || detail.task_id && !runs.error && !thread.pending?.length
-    && !runs.items?.some(cancelableRun) && ['failed', 'cancelled'].includes(latest?.status);
+  const recoverable = !thread.answerLookupFailed && !thread.submittedCount && (!!budget ||
+    detail.task_id && !runs.error && !thread.pending?.length && !runs.items?.some(cancelableRun) &&
+    ['failed', 'cancelled'].includes(latest?.status));
   panel.classList.toggle('hidden', !recoverable);
   if (!recoverable) return;
   const stopped = latest.status === 'cancelled';
@@ -6433,22 +6468,35 @@ function renderRecovery(detail, thread, runs) {
   };
 }
 
+function singleQueuedDecision(thread, runs, id) {
+  if (!thread?.submittedCount || runs?.error || !id) return false;
+  const active = (runs?.items || []).filter(cancelableRun);
+  return active.length === 1 && active[0].id === id && active[0].status === 'queued';
+}
+
 function renderChatRunStatus(runsState) {
   const strip = $('chatRunStatus');
   const detail = state.selectedDetail || {};
   const thread = state.statuses.get(detail.task_id) || {};
   const dialog = state.stopDialog;
-  if (dialog && (dialog.threadID !== detail.thread_id || (!runsState.error &&
-      !runsState.items?.some((run) => run.id === dialog.runID && cancelableRun(run))))) dialog.close();
+  if (dialog && (dialog.threadID !== detail.thread_id ||
+      (dialog.queuedDecision && !singleQueuedDecision(thread, runsState, dialog.runID)) ||
+      (!runsState.error && !runsState.items?.some(run => run.id === dialog.runID && cancelableRun(run))))) dialog.close();
   renderRecovery(detail, thread, runsState);
   renderChatDeliveryNudge(detail);
-  const active = detail.task_id && !thread.pending?.length && updateRunHeadline(runsState);
-  strip.classList.toggle('hidden', !active);
-  if (!active) return;
+  const showRun = detail.task_id && !thread.pending?.length && !thread.answerLookupFailed;
+  const active = showRun && updateRunHeadline(runsState);
+  // Thread and run reads can straddle queue admission. Never attach Stop
+  // to a run that the service has not yet reported.
+  strip.classList.toggle('hidden', !active && !(showRun && thread.submittedCount));
   const button = $('chatCancelRunButton');
+  button.classList.toggle('hidden', !active);
+  if (!active) return;
   const canceling = state.cancelingRuns.has(runCancelKey(detail.thread_id || '', active.id || ''));
   button.disabled = !detail.thread_id || canceling;
-  const label = canceling ? t('Stopping…') : t('Stop');
+  const queued = singleQueuedDecision(thread, runsState, active.id);
+  const label = canceling ? t('Stopping…') : queued ? t('Cancel queued decision') : t('Stop');
+  button.title = queued ? t('Cancel queued decision') : t('Stop at the next safe point');
   if ($('chatStopLabel').textContent !== label) $('chatStopLabel').textContent = label;
   // This is intentionally the same x/serve cancellation path as the detailed
   // Runs tab. The chat surface is a shortcut to that authority, not a second
@@ -6519,29 +6567,34 @@ function renderRuns(runsState) {
 function cancelRun(threadID, runID) {
   if (!threadID || !runID) return;
   const detail = state.selectedDetail || {};
-  const recallable = taskOperatorMessages(detail).filter(recallableOperatorMessage);
-  showStopRunDialog(threadID, runID, recallable);
+  const queuedDecision = singleQueuedDecision(state.statuses.get(detail.task_id), state.runs.get(detail.task_id), runID);
+  const recallable = queuedDecision ? [] : taskOperatorMessages(detail).filter(recallableOperatorMessage);
+  showStopRunDialog(threadID, runID, recallable, queuedDecision);
 }
 
-function showStopRunDialog(threadID, runID, recallable) {
+function showStopRunDialog(threadID, runID, recallable, queuedDecision = false) {
   const overlay = el('div', 'modal-overlay');
   overlay.setAttribute('role', 'dialog');
   overlay.setAttribute('aria-modal', 'true');
   overlay.setAttribute('aria-labelledby', 'stopRunTitle');
   const card = el('div', 'modal-card');
-  const title = el('h3', 'modal-title', t('Stop the current reply?'));
+  const title = el('h3', 'modal-title', queuedDecision ? t('Cancel this queued decision?') : t('Stop the current reply?'));
   title.id = 'stopRunTitle';
   card.appendChild(title);
   const body = el('div', 'modal-body-copy');
   if (recallable.length) {
     body.appendChild(el('p', '', t('There is {count} queued message waiting behind it.', { count: recallable.length })));
   }
-  body.appendChild(el('p', 'muted small', t('Files already saved in the workspace are not rolled back; stopping only ends what is still running.')));
+  body.appendChild(el('p', 'muted small', queuedDecision
+    ? t('If the worker has not processed the decision, you can choose again after cancellation. Actions already taken cannot be undone.')
+    : t('Files already saved in the workspace are not rolled back; stopping only ends what is still running.')));
   card.appendChild(body);
   const actions = el('div', 'modal-actions');
+  const previous = document.activeElement;
   const close = () => {
     state.stopDialog = null;
     overlay.remove();
+    if (previous?.isConnected) previous.focus({ preventScroll: true });
     document.removeEventListener('keydown', onKey);
   };
   const onKey = (event) => {
@@ -6551,7 +6604,8 @@ function showStopRunDialog(threadID, runID, recallable) {
   overlay.addEventListener('click', (event) => {
     if (event.target === overlay) close();
   });
-  const stopCurrent = el('button', 'danger', recallable.length ? t('Stop only the current reply') : t('Stop'));
+  const stopCurrent = el('button', 'danger', queuedDecision ? t('Cancel queued decision')
+    : recallable.length ? t('Stop only the current reply') : t('Stop'));
   stopCurrent.type = 'button';
   stopCurrent.addEventListener('click', () => {
     close();
@@ -6568,12 +6622,12 @@ function showStopRunDialog(threadID, runID, recallable) {
     });
     actions.appendChild(stopAll);
   }
-  const keep = el('button', 'secondary', t('Keep running'));
+  const keep = el('button', 'secondary', queuedDecision ? t('Keep waiting') : t('Keep running'));
   keep.type = 'button';
   keep.addEventListener('click', close);
   actions.appendChild(keep);
   card.appendChild(actions);
-  state.stopDialog = { threadID, runID, close };
+  state.stopDialog = { threadID, runID, queuedDecision, close };
   overlay.appendChild(card);
   document.body.appendChild(overlay);
   keep.focus();
@@ -6610,7 +6664,11 @@ async function executeCancelRun(threadID, runID, discardQueued, recallable) {
   }
 }
 
-function renderPending(pending) {
+function renderPending(pending, lookupFailed = false) {
+  // Keep independent outcome reviews accessible even when the submitted
+  // answer query failed. Rechecking is read-only.
+  const check = {};
+  if (lookupFailed) pending = [check, ...pending];
   const box = $('pendingList');
   const dock = $('decisionDock');
   const dialog = $('decisionDialog');
@@ -6624,6 +6682,7 @@ function renderPending(pending) {
   // of an outcome-unknown audit note. Skip only a fully identical render; any
   // changed key/prompt/effect/thread still rebuilds the decision surface.
   const title = pending.length > 1 ? t('Decisions needed ({count})', { count: pending.length })
+    : lookupFailed ? t('Check decision status')
     : pending[0]?.unknown ? t('Check the last step') : t('Needs your decision');
   $('pendingTitle').textContent = $('dialogDecisionTitle').textContent = title;
   const prompt = pending.length === 1 && pending[0].prompt;
@@ -6633,7 +6692,7 @@ function renderPending(pending) {
   const renderKey = JSON.stringify({
     task: detail.task_id || '',
     thread: detail.thread_id || '',
-    pending,
+    pending, lookupFailed,
     answering: state.answeringApproval,
     reconciling: state.reconcilingEffect,
   });
@@ -6649,7 +6708,13 @@ function renderPending(pending) {
   }
   for (const item of pending) {
     const card = el('div', 'pending');
-    if (approvalPrompt(item.prompt)) {
+    if (item === check) {
+      card.appendChild(el('p', 'muted small', t('Could not check if a decision was submitted. Check again before responding.')));
+      const retry = el('button', 'secondary', t('Check again'));
+      retry.type = 'button';
+      retry.addEventListener('click', () => refreshDetail(false));
+      card.appendChild(retry);
+    } else if (approvalPrompt(item.prompt)) {
       renderApprovalNode(card, item.key || '', item.prompt, [item.key || ''], detail.thread_id || '');
     } else if ((item.key || '').startsWith('agent/turn-limit/')) {
       card.appendChild(el('div', 'key', item.key));
