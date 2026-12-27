@@ -7862,7 +7862,7 @@ function updateQuickContext() {
   const meta = approvalModeMeta(mode);
   const option = $('quickOptions');
   const label = approval.value ? meta.label : t('Service default: ') + meta.label;
-  $('quickPermissionLabel').textContent = meta.label;
+  $('quickPermissionLabel').textContent = mode === 'auto' ? t('Auto by policy') : meta.label;
   option.title = label + ' · ' + meta.copy;
   option.classList.toggle('danger', !!meta.danger);
   option.classList.toggle('caution', !!meta.caution);

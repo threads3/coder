@@ -777,19 +777,10 @@ td button { margin: 0 3px 3px 0; }
   min-width: 0;
 }
 .home-composer-controls { gap: 4px; padding-top: 2px; }
-.quick-key-hint { display: none; }
-@container (min-width: 700px) {
-  #quickPrompt:focus ~ .home-composer-controls .quick-key-hint {
-    display: block;
-    flex: 1;
-    min-width: 0;
-    text-align: center;
-    color: var(--faint);
-    font-size: 11.5px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+/* Keep the agent, approval mode and model readable on the longer English toolbar. */
+#quickAttachButton:lang(en) span { display: none; }
+@container (min-width: 720px) {
+  .home-composer-controls:lang(en) > :is(button.ghost, #quickOptions) { padding-inline: 7px; }
 }
 .home-composer :is(button, input, select) { border-radius: 10px; }
 .home-composer button {
@@ -837,7 +828,7 @@ td button { margin: 0 3px 3px 0; }
   height: 38px;
   margin: 0;
   padding: 0 10px;
-  min-width: 0;
+  flex: none;
   color: var(--text);
   font-size: 13px;
   font-weight: 520;
@@ -852,7 +843,7 @@ td button { margin: 0 3px 3px 0; }
   opacity: 0;
   cursor: pointer;
 }
-#quickPermissionLabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 108px; }
+#quickPermissionLabel { white-space: nowrap; }
 .home-composer-controls #quickOptions:hover { background: var(--panel-muted); }
 .home-composer-controls #quickOptions:has(select[aria-expanded="true"]) { background: var(--accent-soft); color: var(--accent); }
 .home-composer-controls #quickOptions:has(select:focus-visible) { outline: 2px solid var(--accent); }
@@ -959,23 +950,6 @@ td button { margin: 0 3px 3px 0; }
 .quick-panel .quick-done { margin-top: 4px; font-weight: 600; background: #4c57c9; color: white; }
 .quick-panel .quick-done:hover { background: #4049ad; }
 
-@container (max-width: 662px) {
-  .home-composer-controls > button.quick-tool, .home-composer-controls > #quickOptions { width: 42px; padding: 0; flex: none; }
-  .quick-tool span { display: none; }
-  #quickModel { max-width: 42%; }
-}
-@container (max-width: 460px) {
-  .home-composer-controls { gap: 1px; }
-  .home-composer-controls > button.ghost, #quickSubmit { height: 44px; }
-  #quickSubmit { width: 44px; padding: 0; border-radius: 50%; }
-  #quickSubmit span { display: none; }
-  #quickModel { padding-inline: 7px; gap: 4px; font-size: 12px; margin-right: 4px; max-width: none; }
-  #quickModel > svg:first-child { display: none; }
-}
-@container (max-width: 300px) {
-  .home-composer-controls > button.quick-tool, .home-composer-controls > #quickOptions { width: 36px; }
-  #quickModel { background: transparent; border-color: transparent; padding-inline: 2px; }
-}
 @media (max-width: 760px) {
   .quick-panel:popover-open { width: min(430px, 100vw - 20px); }
   .quick-panel::backdrop { background: rgb(12 16 36 / 22%); }
@@ -5564,23 +5538,36 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 #intakeCheck:not([hidden]) + #intakeForm { margin-top: 14px; }
 .session-host { font-size: 11.5px; font-weight: 500; color: var(--accent); max-width: 100%; display: block; }
 #advancedHost { align-self: flex-start; margin-block: 6px; }
-.agent-alert[hidden], .agent-sheet [hidden], #agentPlacement[hidden], #advancedHost[hidden], #agentHint[hidden],
-#intakeForm [hidden], #placementHint[hidden] { display: none; }
+.agent-alert[hidden], .agent-sheet [hidden], #advancedHost[hidden], #agentHint[hidden],
+#intakeForm [hidden] { display: none; }
 @container (max-width: 719px) {
+  #quickModel { max-width: 42%; }
   .home-composer-controls > button.quick-tool, .home-composer-controls > #quickOptions { width: 40px; padding: 0; flex: none; }
   .home-composer-controls .quick-tool span { display: none; }
   #agentChoice { max-width: 38%; }
+}
+@container (max-width: 540px) {
+  .home-composer-controls { gap: 1px; }
+  .home-composer-controls > button.ghost, .home-composer-controls > #quickOptions, #quickSubmit { height: 44px; }
+  #quickSubmit { width: 44px; padding: 0; border-radius: 50%; }
+  #quickSubmit span, #quickModel > svg:first-child { display: none; }
+  #quickModel { padding-inline: 7px; gap: 4px; font-size: 12px; margin-right: 4px; }
 }
 @container (max-width: 440px) {
   #agentChoice { max-width: 30%; gap: 4px; padding: 0 4px; }
   #agentName { font-size: 12px; }
   #agentChoice .quick-chevron { display: none; }
-  #quickModel { flex: 1; justify-content: end; overflow: hidden; }
+  #quickModel { flex: 1; overflow: hidden; }
 }
-@container (max-width: 314px) {
-  #agentChoice { min-width: 36px; width: 36px; flex: none; }
+@container (max-width: 376px) {
+  #agentChoice { width: 40px; flex: none; }
   #agentName { display: none; }
-  #quickModel { min-width: 34px; }
+  #quickModel { max-width: none; }
+}
+@container (max-width: 300px) {
+  .home-composer-controls > button.quick-tool, .home-composer-controls > #quickOptions, #agentChoice { width: 36px; }
+  #quickModel { background: transparent; border-color: transparent; padding-inline: 2px; }
+  #quickModel .quick-chevron { display: none; }
 }
 @media(max-width: 620px) {
   .agent-sheet[open] { padding: 16px; }

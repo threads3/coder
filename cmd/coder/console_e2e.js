@@ -2982,6 +2982,10 @@ async function main() {
     await cdp.evaluate(`setView('tasks')`);
     await waitFor(async () => await cdp.evaluate(`!document.querySelector('#detailEmpty').classList.contains('hidden')`), 'tasks home restored');
 
+    assert.deepEqual(await cdp.evaluate(`['agentName','quickPermissionLabel','quickModelLabel'].filter(id => {
+      const el = $(id);
+      return !el.clientWidth || el.scrollWidth > el.clientWidth;
+    })`), [], 'common agent, approval and model names stay legible in the desktop toolbar');
     const emptyShot = path.join(shotDir, 'console-empty-dark.png');
     const screenshot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(emptyShot, Buffer.from(screenshot.data, 'base64'));
