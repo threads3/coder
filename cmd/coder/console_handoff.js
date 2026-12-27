@@ -35,6 +35,7 @@ function createFileHandoff() {
   const target = $('handoffTarget');
   const prompt = $('handoffPrompt');
   const notice = $('handoffNotice');
+  const homeNotice = $('gitHomeNotice');
   const checks = $('handoffChecks');
   const storage = 'coder-handoff-v1';
   const path = '/coder/v1/handoffs';
@@ -281,7 +282,11 @@ function createFileHandoff() {
     }
   }
   function paint() {
-    const row = pending.get(state.selected);
+    const row = pending.get(state.selected || '');
+    const notice = state.selected ? $('handoffNotice') : homeNotice;
+    const inactive = state.selected ? homeNotice : $('handoffNotice');
+    inactive.hidden = true;
+    inactive.replaceChildren();
     notice.hidden = !row || !owns(row);
     if (notice.hidden) { notice.replaceChildren(); return; }
     const text = row.task ? t('New task found. No need to send again.') : row.busy
@@ -361,6 +366,20 @@ function createFileHandoff() {
     persist();
     submit(row);
   }
+  // Project and file transfers use the same durable intake receipt. A
+  // direct checkout transfer has no source task and lives on the home page.
+  function trackProject(id, to, request_id) {
+    const row = {id,to,request_id,local:agentHosts.serviceID(),busy:true};
+    if (pending.has(id)) return null;
+    pending.set(id,row);
+    persist();
+    paint();
+    return {
+      clear() { forget(row); },
+      check() { row.busy = false; return lookup(row); },
+      found(task) { row.busy = false; accept(row,task); },
+    };
+  }
   function connected() {
     const local = agentHosts.serviceID();
     if (!local || restored || !state.token || forwardedConsole) return;
@@ -370,7 +389,7 @@ function createFileHandoff() {
       if (!Array.isArray(rows)) return;
       for (const {id,to,request_id,local:saved} of rows.slice(0,30)) {
         if (saved !== local || !/^[0-9a-f]{32}$/.test(request_id) ||
-            !/^(?:[0-9a-f]{64}~)?task-[a-z0-9]+$/.test(id) ||
+            (id !== '' && !/^(?:[0-9a-f]{64}~)?task-[a-z0-9]+$/.test(id)) ||
             (agentIDs.identity(id) ? to !== '' : !/^[0-9a-f]{64}$/.test(to))) continue;
         pending.set(id,{id,to,request_id,local});
       }
@@ -420,5 +439,5 @@ function createFileHandoff() {
   target.onchange = prepare;
   prompt.oninput = update;
   dialog.addEventListener('close', () => { if (!dialog.open) clearReview(); });
-  return { addAction, switchTask, reset, connected, reconnected };
+  return { addAction, switchTask, reset, connected, reconnected, trackProject, pending:id => pending.has(id) };
 }

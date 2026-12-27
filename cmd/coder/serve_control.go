@@ -140,6 +140,7 @@ func (c serviceControl) waitForWork() {
 type serviceIntakeRequest struct {
 	// Populated only by the verified handoff receiver, never by JSON intake.
 	handoff      *handoffDelivery
+	project      *projectDelivery
 	RequestID    string                  `json:"request_id,omitempty"`
 	BaseCommit   string                  `json:"base_commit,omitempty"`
 	BaseBranch   string                  `json:"base_branch,omitempty"`
@@ -409,7 +410,7 @@ func controlStoreMutation(r *http.Request) bool {
 		return false
 	}
 	path := r.URL.Path
-	if path == "/coder/v1/tasks/intake" || path == handoffSendPath || path == handoffReceivePath || path == "/coder/v1/placements/decommission" {
+	if path == "/coder/v1/tasks/intake" || path == handoffSendPath || path == handoffReceivePath || strings.HasPrefix(path, projectPrefix) || path == "/coder/v1/placements/decommission" {
 		return true
 	}
 	if strings.HasPrefix(path, "/coder/v1/provisions/") || strings.HasPrefix(path, "/coder/v1/issue-watches") {
@@ -1352,6 +1353,7 @@ func (c serviceControl) serviceInfo(w http.ResponseWriter, r *http.Request) {
 		"has_workers":           !c.controlOnly,
 		"intake_receipts":       true,
 		"file_handoff":          true,
+		"git_handoff":           true,
 		"max_files":             serviceUploadMaxCount,
 		"max_file_bytes":        serviceUploadMaxBytes,
 		"model_setup_required":  err != nil,
@@ -1603,7 +1605,7 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 
 	launch := c.launch
 	requestedModel := request.Model
-	if request.handoff != nil {
+	if request.handoff != nil || request.project != nil {
 		// A handoff is approved against the destination's displayed default.
 		// Reject changed defaults even if the old model is still installed.
 		requestedModel = ""
@@ -1622,7 +1624,7 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 			writeServiceFieldError(w, http.StatusBadRequest, "model", "model_configuration", fmt.Sprintf("model: %v", err))
 			return
 		}
-		if request.handoff != nil && resolvedModel != request.Model {
+		if (request.handoff != nil || request.project != nil) && resolvedModel != request.Model {
 			writeServiceFieldError(w, 409, "model", "handoff_model_changed", "review the destination model again")
 			return
 		}
@@ -1762,34 +1764,45 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 			writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("locate empty workspace repository: %w", pathErr))
 			return
 		}
-		if initErr := workspace.InitializeEmptyRepository(r.Context(), source); initErr != nil {
-			// Same worker-owned scratch cleanup as preparation failure below: no
-			// operator content can exist in a repository whose root commit was
-			// never created.
+		initialize := workspace.InitializeEmptyRepository
+		if request.project != nil {
+			initialize = request.project.seed
+		}
+		if initErr := initialize(r.Context(), source); initErr != nil {
+			// Only the private, newly allocated copy lives under this path.
 			_ = os.RemoveAll(filepath.Dir(source))
+			if request.project != nil {
+				writeServiceFieldError(w, 409, "repo", "git_seed_failed", "could not create the project workspace")
+				return
+			}
 			writeServiceError(w, http.StatusBadRequest, fmt.Errorf("initialize empty workspace repository: %w", initErr))
 			return
 		}
 		taskWorkspace, err = workspace.PrepareWithID(r.Context(), source, c.state, false, taskID)
+		if d := request.project; d != nil && err == nil {
+			err = d.verify(r.Context(), taskWorkspace)
+			taskWorkspace.ProjectOrigin = &d.Origin
+		}
 		if err != nil {
-			// The source is empty worker-owned scratch state. Remove it eagerly on
-			// this creation failure because no operator content can exist yet; the
-			// ordinary shared-cache cleanup path remains authoritative once a
-			// workspace record has been published. Remove a partially registered
-			// worktree before deleting its parent repository so Git metadata is not
-			// stranded pointing at the scratch source.
+			// No task has been admitted. Remove the partially registered private
+			// worktree before deleting the worker-owned source, including on a
+			// failed project digest check. Never clean up the operator's checkout.
 			if taskDir, taskErr := workspace.TaskDir(c.state, taskID); taskErr == nil {
 				_ = workspace.RemoveWorktreeRegistration(r.Context(), source, filepath.Join(taskDir, "worktree"))
 				_ = os.RemoveAll(taskDir)
 			}
 			_ = os.RemoveAll(filepath.Dir(source))
+			if request.project != nil {
+				writeServiceFieldError(w, 409, "repo", "git_seed_failed", "could not verify the project workspace")
+				return
+			}
 			writeServiceError(w, http.StatusBadRequest, fmt.Errorf("prepare empty workspace: %w", err))
 			return
 		}
 		// Preserve the empty-source provenance after successful preparation.
 		// Branch workspaces copy their source record, so this marker also keeps
 		// review artifact behavior correct for a branch continuation of an empty task.
-		taskWorkspace.EmptyWorkspace = true
+		taskWorkspace.EmptyWorkspace = request.project == nil
 	} else {
 		if request.BaseCommit != "" {
 			taskWorkspace, err = workspace.PrepareReviewed(r.Context(), repo, c.state, taskID, request.BaseBranch, request.BaseCommit)

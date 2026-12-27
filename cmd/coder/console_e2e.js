@@ -1791,6 +1791,117 @@ async function testQueuedDecision(cdp, base, token, model) {
   }
 }
 
+async function testGitHandoff(cdp, tmp) {
+  const repo = path.join(tmp,'unfinished project');
+  fs.mkdirSync(repo);
+  const git = (...args) => run('git',args,{cwd:repo});
+  const put = (name,text) => fs.writeFileSync(path.join(repo,name),text);
+  const get = name => fs.readFileSync(path.join(repo,name),'utf8');
+  git('init','-q');
+  put('feature.txt','start\n');
+  put('.gitignore','*.log\n');
+  git('add','.');
+  git('-c','user.name=coder','-c','user.email=coder@example.invalid','-c','commit.gpgsign=false','commit','-qm','initial');
+  const head = git('rev-parse','HEAD');
+  put('feature.txt','staged\n');
+  git('add','feature.txt');
+  put('feature.txt','unfinished\n');
+  put('extra.txt','selected\n');
+  put('extra.log','ignored\n');
+  put('.env','protected\n');
+  const index = git('ls-files','-s');
+  await cdp.evaluate(`(async () => {
+    await selectTask('');
+    clearIntakeDrafts();
+    $('agentChoice').click();
+    $('agentChoices').querySelector('[data-agent=""]').click();
+    $('quickPrompt').value = 'PROJECT_ROUND_TRIP';
+    $('projectToggle').click();
+    $('quickSource').value = ${JSON.stringify(repo)};
+    $('gitStart').click();
+  })()`);
+  await waitFor(() => cdp.evaluate(`$('gitDialog').open && !$('gitAction').disabled && !!$('gitExtras').querySelector('input')`),'Git project manifest',25000);
+  assert.deepEqual(await cdp.evaluate(`[...$('gitExtras').querySelectorAll('label')].map(el => [el.innerText, el.querySelector('input').checked])`),[['extra.txt',false]]);
+  await cdp.evaluate(`$('gitExtras').querySelector('input').click()`);
+  await waitFor(() => cdp.evaluate(`!$('gitAction').disabled && $('gitContents').textContent.includes('extra.txt')`),'selected manifest',25000);
+  await runAccessibilityScan(cdp,'Git handoff dialog');
+  await cdp.send('Emulation.setDeviceMetricsOverride',{width:375,height:760,deviceScaleFactor:1,mobile:true});
+  assert.equal(await cdp.evaluate(`$('gitScroll').scrollWidth <= $('gitScroll').clientWidth+1 && $('gitAction').getBoundingClientRect().bottom < innerHeight`),true);
+  await cdp.evaluate(`$('gitAction').click()`);
+  await waitFor(async () => {
+    await cdp.evaluate('refreshDetail(false)');
+    return cdp.evaluate(`!!state.selectedDetail?.project_origin && !!$('pendingList').querySelector('[data-decision=approve]:enabled')`);
+  },'approval in the remote project',35000,300);
+  const remote = await cdp.evaluate(`state.selectedDetail.workspace`);
+  assert.equal(fs.readFileSync(path.join(remote,'feature.txt'),'utf8'),'unfinished\n');
+  assert.equal(fs.existsSync(path.join(remote,'.env')),false);
+  assert.equal(fs.existsSync(path.join(remote,'extra.log')),false);
+  put('feature.txt','continued locally\n');
+  await cdp.evaluate(`$('pendingList').querySelector('[data-decision=approve]').click()`);
+  await waitFor(async () => {
+    await cdp.evaluate('refreshDetail(false)');
+    return cdp.evaluate(`!!$('transcriptList').querySelector('.git-project-action')`);
+  },'completed turn returns to local review',30000,300);
+  await cdp.evaluate(`$('transcriptList').querySelector('.git-project-action').click()`);
+  await waitFor(() => cdp.evaluate(`$('gitDialog').open && !!$('gitReview').querySelector('.diff-file') && !$('gitAction').disabled`),'return diff',25000);
+  assert.equal(fs.existsSync(path.join(repo,'result.txt')),false);
+  assert.equal(await cdp.evaluate(`$('gitReview').textContent.includes('+unfinished') && $('gitReview').textContent.includes('+selected') &&
+    $('gitScroll').scrollWidth <= $('gitScroll').clientWidth+1 && $('gitAction').getBoundingClientRect().bottom < innerHeight`),true);
+  await cdp.send('Emulation.setDeviceMetricsOverride',{width:1440,height:960,deviceScaleFactor:1,mobile:false});
+  await runAccessibilityScan(cdp,'Git local review');
+  assert.equal(await cdp.evaluate(`(() => {
+    const meta = $('gitReview').querySelector('.git-meta-line');
+    const header = $('gitReview').querySelector('.git-review-title button');
+    const first = $('gitReview').querySelector('.diff-add');
+    if (meta.offsetHeight || first.dataset.lines.trim() !== '1') return false;
+    header.click();
+    if (!meta.offsetHeight || header.getAttribute('aria-pressed') !== 'true') return false;
+    header.click();
+    return !meta.offsetHeight;
+  })()`),true);
+  put('result.txt','local version\n');
+  await cdp.evaluate(`$('gitAction').click()`);
+  await waitFor(() => cdp.evaluate(`!$('gitRetry').hidden && !$('gitRetry').disabled`),'stale review blocked',25000);
+  assert.equal(get('result.txt'),'local version\n');
+  await cdp.evaluate(`$('gitRetry').click()`);
+  await waitFor(() => cdp.evaluate(`!$('gitReview').hidden && !!$('gitReview').querySelector('.git-resolution')`),'resolve a new file conflict',25000);
+  assert.equal(await cdp.evaluate(`$('gitAction').disabled && $('gitReview').textContent.includes('-local version')`),true);
+  await runAccessibilityScan(cdp,'Git conflict choices');
+  await cdp.evaluate(`$('gitReview').querySelector('input[value="cloud"]').click(); $('gitAction').click()`);
+  await waitFor(() => cdp.evaluate(`!$('gitAction').disabled && !!$('gitReview').querySelector('.git-reselect')`),'resolved merge preview',25000);
+  assert.equal(get('result.txt'),'local version\n');
+  await cdp.evaluate(`(() => {
+    const original = window.fetch;
+    const probe = window.gitMergeProbe = {original, writes:0};
+    window.fetch = async (url,options) => {
+      const res = await original(url,options);
+      if (String(url).endsWith('/git-handoffs/merge')) {
+        probe.writes++;
+        if (res.ok) throw new TypeError('lost merge response');
+      }
+      return res;
+    };
+    $('gitAction').click();
+  })()`);
+  await waitFor(() => cdp.evaluate(`!$('gitRetry').hidden && !$('gitRetry').disabled`),'lost local receipt',25000);
+  assert.equal(get('result.txt'),'unfinished\nselected\n');
+  put('result.txt','edited after merge\n');
+  await cdp.evaluate(`$('gitRetry').click()`);
+  await waitFor(() => cdp.evaluate(`$('gitReview').classList.contains('git-success')`),'recovered local merge receipt',25000);
+  assert.equal(await cdp.evaluate(`(() => {
+    const probe = window.gitMergeProbe;
+    window.fetch = probe.original;
+    delete window.gitMergeProbe;
+    return probe.writes;
+  })()`),1);
+  assert.equal(get('result.txt'),'edited after merge\n');
+  assert.equal(get('feature.txt'),'continued locally\n');
+  assert.equal(git('ls-files','-s'),index);
+  assert.equal(git('rev-parse','HEAD'),head);
+  await cdp.evaluate(`$('gitBack').click()`);
+  log('paired Git handoff, mobile review, approval, conflict, local merge, lost receipt, index and later local edits validated');
+}
+
 async function testPairedHost(cdp, tmp, model) {
   const port = await freePort();
   const base = 'http://127.0.0.1:' + port;
@@ -1910,6 +2021,7 @@ async function testPairedHost(cdp, tmp, model) {
       return response.text();
     })()`), 'score\n37\n');
     await testFileHandoff(cdp, base, token);
+    await testGitHandoff(cdp, tmp);
     const device = (await apiRequest(base, token, '/coder/v1/targets')).devices[0];
     const revoked = await fetch(base + '/coder/v1/devices/' + device.id, {
       method:'DELETE', headers:{Authorization:'Bearer '+token},
@@ -1966,7 +2078,14 @@ async function startModelFixture() {
           return '';
         });
       const userText = userInputs.join('\n');
-      if (userText.includes('HANDOFF_SOURCE') && !toolResultCount) {
+      if (userText.includes('PROJECT_ROUND_TRIP')) {
+        if (!toolResultCount) {
+          writeChatCompletion(response,{role:'assistant',tool_calls:[{
+            index:0,type:'function',id:'paired-project',
+            function:{name:'bash', arguments:JSON.stringify({command:'cat feature.txt extra.txt > result.txt'})},
+          }]},'tool_calls');
+        } else writeChatCompletion(response,{role:'assistant',content:'Project changes ready.'},'stop');
+      } else if (userText.includes('HANDOFF_SOURCE') && !toolResultCount) {
         writeChatCompletion(response, { role:'assistant', tool_calls:[{
           index:0, type:'function', id:'local-report',
           function:{name:'bash', arguments:JSON.stringify({command:'printf "score\\n37\\n" > result.csv'})},

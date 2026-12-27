@@ -22,6 +22,7 @@ import (
 func (c serviceControl) installTargets(mux *http.ServeMux, token string) {
 	register := func(pattern string, handler http.HandlerFunc) { mux.Handle(pattern, operatorAuth(token, handler)) }
 	register("GET /coder/v1/targets", c.targets)
+	c.installProjectHandoff(register)
 	handoff := c.handoffHandler()
 	register("POST "+handoffReviewPath, handoff)
 	register("POST "+handoffSendPath, handoff)
@@ -203,9 +204,9 @@ type pairedDeviceKey struct{}
 
 func (c serviceControl) agentAccess(next http.Handler, token string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Only a paired coordinator can use the two direct transfer routes.
-		// Neither is exposed by the browser proxy or permits another hop.
-		direct := r.Method == "POST" && (r.URL.EscapedPath() == handoffReadPath || r.URL.EscapedPath() == handoffReceivePath)
+		// Only a paired coordinator can use the direct transfer routes.
+		// None is exposed by the browser proxy or permits another hop.
+		direct := r.Method == "POST" && (r.URL.EscapedPath() == handoffReadPath || r.URL.EscapedPath() == handoffReceivePath || r.URL.EscapedPath() == projectReceive || r.URL.EscapedPath() == projectRead)
 		if !direct && !agentRoute(r.Method, r.URL) {
 			http.NotFound(w, r)
 			return

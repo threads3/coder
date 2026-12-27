@@ -1343,6 +1343,7 @@ async function selectTask(id) {
   cancelSelectionReads();
   state.selected = id;
   fileHandoff.switchTask();
+  gitProject.switchTask();
   agentHosts.banner();
   // Selection is a navigation boundary. Drop the previous detail model and
   // artifact contents before loading the next task; otherwise a slow or
@@ -3825,6 +3826,7 @@ function appendTranscriptEntryCard(parent, entry, operatorPromptByEntry, brancha
         if (confirmButton) confirmButton.focus();
       });
       actions.appendChild(branch);
+      gitProject.addAction(actions, detail, branchableReplies.get(entry.id));
     }
     const reply = card.querySelector('.reply-actions');
     if (reply) reply.appendChild(actions);
@@ -4160,7 +4162,7 @@ function renderTranscript(record) {
   // A later run status cannot change rows already acknowledged in the log.
   record.awaitingRunReceipt = taskOperatorMessages().some(message =>
     message.state === 'admitted' && message.run_id && !inputKeys.has('operator-message/' + message.id));
-  const branchableReplies = branchableReplyEntries(active.branch);
+  const branchableReplies = branchReplyBoundaryMap(active.branch);
   const provisional = new Set();
   let retry = false;
   for (const entry of active.branch) {
@@ -6901,7 +6903,9 @@ function parseSameGitDiffHeaderPaths(line) {
   if ((rest.length - 5) % 2 !== 0) return null;
   const pathLength = (rest.length - 5) / 2;
   const separator = 2 + pathLength;
-  if (rest[separator] !== ' ' || rest.slice(separator + 1, separator + 3) !== 'b/') return null;
+  // Directory diffs with --no-index repeat a/ on deletes and b/ on
+  // additions, including empty or binary files with no ---/+++ metadata.
+  if (rest[separator] !== ' ' || !/^[ab]\//.test(rest) || !/^[ab]\//.test(rest.slice(separator + 1))) return null;
   const oldPath = rest.slice(2, separator);
   const newPath = rest.slice(separator + 3);
   return oldPath === newPath ? { oldPath, newPath } : null;
@@ -7076,6 +7080,7 @@ function patchHandoff(detail, bytes) {
     downloadBlob(new Blob([bytes], {type:'application/octet-stream'}), 'patch.diff');
   };
   row.append(source, download);
+  gitProject.addAction(row, detail, filePreview.versions(detail)[0]?.boundary_entry);
   return row;
 }
 
@@ -7264,7 +7269,7 @@ function renderPatchArtifact(view, text, surface = 'results') {
 
   const panes = el('div', 'patch-file-panes');
   files.forEach((file, index) => {
-    const targetID = (surface === 'studio' ? 'studio-file-' : 'patch-file-') + index;
+    const targetID = (surface === 'studio' ? 'studio-file-' : surface === 'git' ? 'git-file-' : 'patch-file-') + index;
     const navButton = el('button', 'patch-file-nav');
     navButton.type = 'button';
     const navPath = el('span', 'patch-file-nav-path', file.path);
@@ -7300,7 +7305,8 @@ function renderPatchArtifact(view, text, surface = 'results') {
       // Keep the exact git header visible as audit content rather than reducing
       // the review surface to the convenience filename label. Quoted/escaped
       // paths and mode information can be security-relevant in a patch review.
-      body.appendChild(el('span', 'diff-meta', section.header));
+      const annotate = surface === 'git' ? gitReviewLines() : null;
+      body.appendChild(el('span', annotate ? 'diff-meta git-meta-line' : 'diff-meta', section.header));
       let inHunk = false;
       // GIT binary patch payloads are zbase85-encoded data no operator can
       // review visually; keeping dozens of noise rows bright and scrollable
@@ -7328,6 +7334,7 @@ function renderPatchArtifact(view, text, surface = 'results') {
         // Rows are block-level rather than newline-terminated; adding both would
         // render a blank visual line after every diff row.
         const row = el('span', kind, line);
+        if (annotate) annotate(row,line);
         body.appendChild(row);
       }
     }
@@ -8901,6 +8908,7 @@ function resetOperationalReadModels() {
   attachmentReview.close();
   revisionReceipts.clear();
   fileHandoff.reset();
+  gitProject.switchTask();
   agentHosts.reset();
   openingReceipt.clear();
   drafts.clear();
@@ -10437,6 +10445,7 @@ function install() {
 }
 
 const fileHandoff = createFileHandoff();
+const gitProject = createGitProject();
 const studio = createStudio();
 const sideQuestion = createSideQuestion();
 const taskBrief = createTaskBrief();

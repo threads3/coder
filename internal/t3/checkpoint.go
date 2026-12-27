@@ -197,15 +197,8 @@ func RestoreCheckpointWithHookOptions(ctx context.Context, cfg Config, thread, i
 			}
 			states = append(states, viewStates...)
 		}
-		for _, state := range states {
-			if len(state.effects) != 0 {
-				return CheckpointRestore{}, ErrRestoreNeedsReconciliation
-			}
-			for key := range state.awaits {
-				if !strings.HasPrefix(key, "agent/input/") {
-					return CheckpointRestore{}, ErrRestoreAwaitingAnswer
-				}
-			}
+		if err := checkPendingActions(states); err != nil {
+			return CheckpointRestore{}, err
 		}
 	}
 	// Managed background commands intentionally survive the durable turn that
@@ -282,6 +275,40 @@ func restoreThreadStates(ctx context.Context, store log.Store, workdir, recorded
 		states = append(states, state)
 	}
 	return states, nil
+}
+
+func checkPendingActions(states []threadState) error {
+	for _, state := range states {
+		if len(state.effects) != 0 {
+			return ErrRestoreNeedsReconciliation
+		}
+		for key := range state.awaits {
+			if !strings.HasPrefix(key, "agent/input/") {
+				return ErrRestoreAwaitingAnswer
+			}
+		}
+	}
+	return nil
+}
+
+// CheckProjectIdle checks the durable state that a run summary alone cannot
+// prove. The caller holds the workspace lock and separately checks the queue.
+func (s *Service) CheckProjectIdle(ctx context.Context, cfg Config, thread string) error {
+	states, err := restoreThreadStates(ctx, s.ThreadStore(), cfg.Workdir, thread, true)
+	if err != nil {
+		return err
+	}
+	if err = checkPendingActions(states); err != nil {
+		return err
+	}
+	count, err := CountManagedProcesses(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	if count != 0 {
+		return ErrRestoreActiveProcesses
+	}
+	return nil
 }
 
 func checkGitEnvironment() error {

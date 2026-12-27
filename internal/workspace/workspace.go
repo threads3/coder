@@ -32,6 +32,16 @@ type FileOrigin struct {
 	Digest  string    `json:"sha256"`
 }
 
+// ProjectOrigin is a return address for a reviewed project. The local
+// checkout path and branch never become part of a remote task record.
+type ProjectOrigin struct {
+	Service string `json:"service_id"`
+	Key     string `json:"key"`
+	Digest  string `json:"sha256"`
+	Task    string `json:"task_id,omitempty"`
+	Turn    string `json:"turn,omitempty"`
+}
+
 // Workspace identifies a task's checkout and its starting revision.
 type Workspace struct {
 	ID           string `json:"task_id"`
@@ -43,9 +53,10 @@ type Workspace struct {
 	Thread       string `json:"thread_id,omitempty"`
 	// InputFiles preserves the names materialized by task intake, even on a
 	// branch. The current content may have changed since the original upload.
-	InputFiles   []string          `json:"input_files,omitempty"`
-	InputDigests map[string]string `json:"input_digests,omitempty"`
-	FileOrigin   *FileOrigin       `json:"file_origin,omitempty"`
+	InputFiles    []string          `json:"input_files,omitempty"`
+	InputDigests  map[string]string `json:"input_digests,omitempty"`
+	FileOrigin    *FileOrigin       `json:"file_origin,omitempty"`
+	ProjectOrigin *ProjectOrigin    `json:"project_origin,omitempty"`
 	// SessionBackend records which durable thread backend this task was
 	// launched against. Empty means the original per-project JSONL layout and is
 	// kept for pre-service task records; shared-sql means the service database
@@ -409,7 +420,8 @@ func PrepareBranch(ctx context.Context, state string, source Workspace, id, thre
 	branch.InPlace = false
 	branch.Thread = thread
 	branch.BranchSourceTaskID = source.ID
-	branch.FileOrigin = nil // Only the first task received the cross-host file.
+	branch.ProjectOrigin = nil // Only the receiving task may return a project.
+	branch.FileOrigin = nil    // Only the first task received the cross-host file.
 	// A branch has not published anything. Copying the source publication
 	// fields would make a later publish look like an update to the source PR and
 	// could overwrite review state the operator never chose to reuse.

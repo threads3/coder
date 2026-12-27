@@ -5462,3 +5462,129 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
   #cloudDialog .cloud-steps li { padding-left: 0; }
   #cloudDialog .cloud-steps h3 { padding-left: 32px; min-height: 25px; }
 }
+
+/* Git project transfer. Keep review decisions in view while long file lists
+   and diffs scroll inside the dialog, including at phone sizes. */
+#projectFields .git-start, #agentPicker .git-start {
+  display: inline-flex; align-items: center; justify-content: flex-start;
+  gap: 7px; color: var(--accent); min-height: 36px; text-align: start; white-space: normal;
+}
+#projectFields .git-start { width: fit-content; max-width: 100%; margin-left: -6px; }
+#agentPicker .git-start { width: 100%; border-top: 1px solid var(--border); padding: 10px; margin-top: 5px; }
+#agentPicker .git-start[hidden], #projectFields .git-start[hidden], #gitDialog [hidden] { display: none !important; }
+.git-project-action, .git-start { display: inline-flex; align-items: center; gap: 6px; }
+.git-project-action .work-icon, .git-start .work-icon { width: 16px; height: 16px; flex: none; }
+#gitDialog[open] {
+  display: grid; grid-template-rows: auto minmax(0, 1fr) auto; grid-template-columns: minmax(0,1fr);
+  overflow: hidden; width: min(548px, 100vw - 24px); max-height: min(90dvh, 860px); padding: 0; border-radius: 18px;
+}
+#gitDialog.git-return { width: min(900px,100vw - 24px); }
+#gitDialog .git-heading, .git-line, #gitDialog .agent-actions button, .git-warning, .git-auto, .git-success h3 {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+}
+#gitDialog .git-heading { justify-content: space-between; padding: 16px 18px 10px 24px; }
+#gitClose { padding: 0; width: 38px; flex: none; }
+#gitDialog .work-icon { width: 17px; height: 17px; flex: none; }
+#gitScroll { overflow: auto; padding: 3px 24px 18px; overscroll-behavior: contain; }
+#gitDialog :is(input,textarea,select) { width: 100%; min-width: 0; max-width: 100%; min-height: 40px; border-radius: 9px; font: 400 14px/1.5 var(--font); }
+#gitDialog textarea { padding: 10px 12px; min-height: 90px; max-height: min(36dvh,220px); field-sizing: content; resize: vertical; }
+#gitDialog label { color: var(--text-strong); font-weight: 600; }
+#gitFolder { margin-bottom: 16px; }
+#gitFolder label { margin-bottom: 6px; }
+#gitScan, #gitUsePrompt { flex: none; }
+#gitUsePrompt { color: var(--accent); padding: 0; font-size: 12px; }
+#gitHost:disabled { background-image: none; background-color: var(--bg-soft); opacity: 1; }
+#gitHostInfo, #gitScope { margin-top: 6px; }
+#gitDialog .git-caption, #gitStatus, #gitReview p { color: var(--muted); font: 400 12px/1.6 var(--font); overflow-wrap: anywhere; }
+#gitSummary { display: flex; align-items: center; gap: 12px; background: var(--bg-soft); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+#gitOut:not([hidden]) + #gitSummary { margin-top: 14px; }
+.git-symbol { flex: none; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 10px; color: var(--accent); background: var(--accent-soft); }
+#gitSummary > div, #gitSummary strong { min-width: 0; }
+#gitSummary strong, #gitReview > strong { color: var(--text-strong); font-size: 14px; overflow-wrap: anywhere; }
+#gitSummary code { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+#gitSummary .git-line { flex-wrap: wrap; gap: 4px 10px; margin-bottom: 2px; }
+#gitFiles { padding: 5px 0; }
+#gitFiles details { margin: 2px 0; }
+#gitFiles summary { font-size: 13px; font-weight: 500; min-height: 32px; color: var(--muted); }
+#gitExtras summary { color: var(--accent); }
+.git-file-list { max-height: 174px; overflow-y: auto; overscroll-behavior: contain; }
+#gitDialog .git-choice, .git-file-list .git-line { display: flex; align-items: center; min-height: 32px; gap: 10px; border-radius: 7px; padding: 4px 8px; font: 400 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+#gitDialog .git-choice { cursor: pointer; }
+#gitDialog .git-choice:hover { background: var(--bg-soft); }
+#gitDialog .git-choice input { width: 16px; height: 16px; min-height: 0; margin: 0; flex: none; accent-color: var(--accent); }
+.git-hash { display: block; margin: 8px 0; overflow-wrap: anywhere; font-size: 11px; color: var(--muted); }
+#gitInstructions { margin-top: 12px; }
+#gitInstructions .git-line, .git-file-list .git-line { justify-content: space-between; }
+#gitInstructions .git-line { margin-bottom: 6px; flex-wrap: wrap; }
+.git-footer { padding: 14px 24px; border-top: 1px solid var(--border); background: var(--panel); }
+#gitDownload { margin-right: auto; }
+#gitDialog .agent-actions button { justify-content: center; font-size: 13px; }
+#gitStatus:not(:empty) { margin-bottom: 10px; }
+#gitStatus.error { color: var(--danger); }
+#gitReview { margin-top: 16px; font-size: 14px; overflow-wrap: anywhere; }
+#gitReview .git-review-title { flex-wrap: wrap; gap: 4px 12px; }
+#gitReview .git-review-title button { order: 1; font-size: 12px; min-height: 30px; padding: 4px 7px; margin-left: auto; color: var(--muted); }
+#gitReview .git-review-title button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+#gitReview .git-review-title + p { margin: 5px 0 12px; }
+#gitReview .patch-file-nav-path, #gitReview .patch-file-nav-stats { font-size: 11.5px; }
+#gitReview .diff-file { margin: 0 0 12px; border-radius: 10px; }
+#gitReview .diff-file-header { background: var(--bg-soft); font-size: 13px; min-height: 39px; }
+#gitReview:not(.git-with-meta) .git-meta-line { display: none; }
+#gitReview .diff-body span { min-width: max-content; }
+#gitReview .diff-body [data-lines]::before {
+  content: attr(data-lines);
+  display: inline-block; min-width: 9ch; padding-right: 10px; margin-right: 10px;
+  color: var(--muted); text-align: right; font-size: 11px; user-select: none;
+  border-right: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+}
+#gitReview .diff-body { overflow-x: auto; font: 12px/1.65 var(--mono); }
+#gitReview .diff-meta { color: var(--muted); }
+#gitReview .diff-file-stats, #gitReview .diff-file-status { font-size: 11px; }
+#gitReview .patch-file-nav { min-height: 36px; }
+#gitReview .git-reselect { font-size: 13px; color: var(--accent); padding: 0 4px; }
+#gitReview .git-resolution { margin: 14px 0; border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+#gitReview .git-resolution strong { color: var(--warning); }
+#gitReview .git-resolution p { margin: 4px 0 10px; }
+#gitReview .git-resolution-row { border: 0; padding: 8px 0 2px; min-width: 0; margin: 0 0 6px; }
+#gitReview .git-resolution-row legend { font: 500 13px/1.6 var(--mono); padding: 0; color: var(--text-strong); overflow-wrap: anywhere; }
+#gitReview .git-resolution-row label {
+  display: inline-flex; gap: 7px; align-items: center; padding: 7px 10px; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 9px; font-size: 13px; font-weight: 500; margin: 0 6px 4px 0;
+}
+#gitReview .git-resolution-row label:hover { background: var(--bg-soft); }
+#gitReview .git-resolution-row label:has(:checked) { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+#gitReview .git-resolution-row input { accent-color: var(--accent); width: 15px; height: 15px; min-height: 0; padding: 0; margin: 0; }
+#gitDialog #gitAction:not(:disabled) { background: var(--accent); color: var(--bg); border-color: transparent; }
+#gitDialog #gitAction:hover:not(:disabled) { filter: brightness(.94); }
+#gitFiles summary { display: flex; align-items: center; gap: 9px; list-style: none; }
+#gitFiles summary::-webkit-details-marker { display: none; }
+#gitFiles summary::before { content: ""; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.6px 1.6px 0; transform: rotate(-45deg); margin-left: 4px; }
+#gitFiles details[open] summary::before { transform: rotate(45deg); margin-top: -3px; }
+#gitDialog .git-choice:has(:checked) { color: var(--accent); background: var(--accent-soft); }
+#gitDialog .git-choice input { border-radius: 4px; }
+#gitDialog .git-choice input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#gitReview :is(.git-warning,.git-auto) {
+  padding: 11px 12px; margin: 10px 0; border-radius: 10px; flex-wrap: wrap;
+  color: var(--warning); background: color-mix(in srgb, currentColor 8%, transparent); font-size: 13px;
+}
+#gitReview .git-auto { color: var(--success); }
+#gitReview :is(.git-warning,.git-auto) span { flex: 1; }
+#gitReview :is(.git-warning,.git-auto) code { flex: 1 1 100%; max-height: 72px; overflow-y: auto; font-size: 12px; }
+.git-success h3 { color: var(--success); margin: 0 0 12px; }
+#gitDialog:has(.git-success:not([hidden])) { width: min(500px,100vw - 24px); }
+.git-root, .git-raw { font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 650px) {
+  #gitDialog[open] { max-height: calc(100dvh - 20px); border-radius: 15px; }
+  #gitDialog .git-heading { padding: 10px 10px 8px 14px; }
+  #gitScroll { padding: 3px 14px 14px; }
+  .git-footer { padding: 10px 14px; }
+  #gitDialog :is(input,select,textarea) { font-size: 16px; }
+  #gitDialog .agent-actions { gap: 5px; }
+  #gitDialog .agent-actions button { min-height: 40px; padding-inline: 10px; }
+  #gitDialog .git-choice { min-height: 40px; }
+  #gitReview .patch-workspace { grid-template-columns: minmax(0, 1fr); }
+  #gitReview .patch-file-list { position: static; max-height: 120px; }
+  #gitReview .diff-body span { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #gitReview .diff-body [data-lines] { position: relative; padding-left: 74px; }
+  #gitReview .diff-body [data-lines]::before { position: absolute; left: 2px; padding-right: 5px; margin: 0; white-space: pre; }
+}

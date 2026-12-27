@@ -178,8 +178,12 @@ func (c serviceControl) handoffRead(w http.ResponseWriter, r *http.Request) {
 // Read back the entire bounded response. A dropped connection must never
 // turn a partial file or an incomplete admission response into a success.
 func (c serviceControl) handoffPost(ctx context.Context, id, endpoint string, body any) (int, []byte, error) {
+	return c.pairedPost(ctx, id, endpoint, body, handoffBodyLimit, handoffBodyLimit)
+}
+
+func (c serviceControl) pairedPost(ctx context.Context, id, endpoint string, body any, requestLimit, responseLimit int64) (int, []byte, error) {
 	data, err := json.Marshal(body)
-	if err != nil || len(data) > handoffBodyLimit {
+	if err != nil || int64(len(data)) > requestLimit {
 		return 0, nil, agentlink.ErrInvalid
 	}
 	res, err := c.links.Send(ctx, id, http.MethodPost, endpoint, bytes.NewReader(data))
@@ -187,8 +191,8 @@ func (c serviceControl) handoffPost(ctx context.Context, id, endpoint string, bo
 		return 0, nil, err
 	}
 	defer res.Body.Close()
-	reply, err := io.ReadAll(io.LimitReader(res.Body, handoffBodyLimit+1))
-	if err != nil || len(reply) > handoffBodyLimit {
+	reply, err := io.ReadAll(io.LimitReader(res.Body, responseLimit+1))
+	if err != nil || int64(len(reply)) > responseLimit {
 		return 0, nil, agentlink.ErrUnavailable
 	}
 	return res.StatusCode, reply, nil
