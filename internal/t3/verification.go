@@ -14,7 +14,7 @@ import (
 // narrative and an operator's substitute answer are never executions.
 type turnProof struct {
 	observed, changed, edited, editedShell bool
-	tested, removed, testAttempt           bool
+	tested, removed, testAttempt, scoped   bool
 	commit, push, uncertain                bool
 	written                                []string
 	otherWrites                            bool
@@ -82,6 +82,7 @@ func (p *turnProof) observe(result schema.Block, input json.RawMessage, ran shel
 			return
 		}
 		p.tested, p.removed = ran.tested, ran.removed
+		p.scoped = ran.tested && !ran.suite
 		p.commit, p.push = p.commit || ran.commit, p.push || ran.push
 		p.runners = ran.runners
 		p.changed = p.changed || ran.wrote
@@ -146,6 +147,9 @@ func (s acceptanceState) verificationGap(c completionClaims) string {
 		return "tests"
 	}
 	if c.tests && !p.supportsTests(c) {
+		if c.allTests && p.tested && p.scoped {
+			return "scope"
+		}
 		return "tests"
 	}
 	if c.verified && !p.tested && !s.passed() {
@@ -194,7 +198,7 @@ func (s acceptanceState) needsVerification() bool {
 }
 
 func (p turnProof) supportsTests(c completionClaims) bool {
-	if !p.tested {
+	if !p.tested || c.allTests && p.scoped {
 		return false
 	}
 	for _, required := range c.runners {

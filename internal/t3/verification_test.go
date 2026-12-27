@@ -330,6 +330,53 @@ func TestVerificationClaimBoundaries(t *testing.T) {
 	}
 }
 
+func TestVerificationCorrectScopeWithoutMoreWork(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call bool
+		want Status
+	}{
+		{"narrow report", false, Completed},
+		{"unexpected tool", true, Blocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "check-target.sh"), []byte("test -f check-target.sh && echo checked\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			const accurate = "The selected tests passed."
+			s := interactiveFixtureAt(t, dir, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+				switch calls.Add(1) {
+				case 1:
+					sseTool(w, "focused", "bash", `{"command":"sh check-target.sh"}`)
+				case 2:
+					sseReply(w, map[string]any{"content": "All tests passed."}, "stop")
+				case 3:
+					if len(req.Tools) != 0 || !strings.Contains(requestText(req), "Correct only the scope") {
+						t.Errorf("expected a tools-free scope correction, got %d tools", len(req.Tools))
+					}
+					if tc.call {
+						sseTool(w, "unexpected", "write_file", `{"path":"extra.txt","content":"unexpected"}`)
+					} else {
+						sseReply(w, map[string]any{"content": accurate}, "stop")
+					}
+				default:
+					t.Error("unexpected follow-up")
+					http.Error(w, "unexpected request", 400)
+				}
+			})
+			reply, err := s.Run(t.Context(), "scope", "Run only sh check-target.sh.", func(Event) error { return nil })
+			if _, stat := os.Stat(filepath.Join(dir, "extra.txt")); !os.IsNotExist(stat) {
+				t.Error("provider ran an extra tool while correcting only its report")
+			}
+			if err != nil || reply.Status != tc.want || reply.WithheldTestClaim != tc.call || !tc.call && reply.Text != accurate || len(reply.ToolCalls) != 1 || calls.Load() != 3 {
+				t.Fatalf("status=%s text=%q tools=%d turns=%d err=%v", reply.Status, reply.Text, len(reply.ToolCalls), calls.Load(), err)
+			}
+		})
+	}
+}
+
 func TestVerificationMixedOutcomesStayDistinct(t *testing.T) {
 	var s acceptanceState
 	s.proof.observe(schema.Block{ToolName: "bash"}, nil, shellResult{problem: "exit", exit: "1"}, false)
@@ -383,6 +430,21 @@ func TestVerificationSpecificOutcomes(t *testing.T) {
 		{"go test ./...", "ok  project  1.01s", "pytest 已通过。", "tests"},
 		{"pytest", "6 passed in 0.1s", "go test ./... passed.", "tests"},
 		{"python3 -m unittest --help", "usage", "All tests passed.", "tests"},
+		{"python3 -B -m unittest -v test_good", "Ran 1 test in 0.001s\nOK", "全部测试通过。", "scope"},
+		{"python3 -B -m unittest -v test_good", "Ran 1 test in 0.001s\nOK", "指定测试通过。", ""},
+		{"python3 -B -m unittest -v test_good", "Ran 1 test in 0.001s\nOK", "本次运行的 1 个测试全部通过。", ""},
+		{"python3 -m unittest discover -v", "Ran 2 tests in 0.001s\nOK", "全部测试通过。", ""},
+		{"python3 -m unittest", "Ran 4 tests in 0.01s\nOK", "All tests passed.", ""},
+		{"pytest -q test_math.py", "3 passed", "All tests passed.", "scope"},
+		{"pytest -k small", "3 passed", "All tests passed.", "scope"},
+		{"pytest -k small", "3 passed", "Selected tests passed.", ""},
+		{"pytest -q", "4 passed", "All tests passed.", ""},
+		{"python3 -c 'assert check_total()'", "", "All tests passed.", "scope"},
+		{"go test ./pkg", "ok pkg 0.01s", "所有单测通过。", "scope"},
+		{"go test -run TestOne ./...", "ok pkg 0.01s", "The entire test suite passed.", "scope"},
+		{"go test ./...", "ok pkg 0.01s", "All tests passed.", ""},
+		{"npm test -- test_math.js", "3 passed", "全量测试已通过。", "scope"},
+		{"npm test", "4 passed", "All tests passed.", ""},
 		{"go test -c ./...", "", "All tests passed.", "tests"},
 		{"true", "", "Done.", "unobserved"},
 		{"git status", "", "I committed the change.", "git"},

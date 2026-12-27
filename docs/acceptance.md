@@ -32,6 +32,8 @@ Before the final reply is committed, Coder checks it against the current turn. I
 
 Even without a checklist, Coder recognizes common English and Chinese claims about completion, tests, saved files, removals and Git operations. A missing or contradicted result can trigger the same bounded verification loop. The model must respect the original scope. Coder withholds unsupported claims when verification runs out, preserves the tool history and explains the gap. This also applies to a forced tool-free reply. Unknown outcomes require reconciliation before another attempt. The guard never grants permission or automatically replays a command.
 
+A focused test can satisfy a specific criterion. For example, `python3 -m unittest test_shipping` can support a report about that module, while a claim that the whole suite passed needs a matching unfiltered run. When only the scope of a report needs correction, Coder requests a narrower statement without authorizing additional tools.
+
 Natural-language recognition and shell inspection are conservative heuristics. They can miss unusual wording or reject a valid custom test wrapper. An exit code cannot prove that an assertion was meaningful, a test covered all requirements or an external service applied a change. Inspect the recorded observations. A withheld test-pass claim at the end of a run remains visible in the evidence audit even though the final answer no longer repeats it.
 
 ### Rechecking transferred work

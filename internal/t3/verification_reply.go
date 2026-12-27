@@ -22,6 +22,9 @@ func (s acceptanceState) verificationRequest(req *agent.ModelRequest, enabled bo
 			cp.System += "\nThis is transferred work. Previous claims and checks are unverified here. Respect the current scope and report the missing recheck. Do not claim completion."
 		}
 	}
+	if s.proof.scoped && s.proof.tested {
+		cp.System += "\nThe latest check has limited scope. State exactly which examples, tests or files you checked. Do not claim the full suite passed or expand the user's scope."
+	}
 	if s.proof.edited {
 		cp.System += "\nAn approval changed the proposed arguments. Explicitly distinguish the approved action from omitted steps. Do not try to restore omitted operations or report them as completed."
 	}
@@ -29,6 +32,10 @@ func (s acceptanceState) verificationRequest(req *agent.ModelRequest, enabled bo
 		note := repairGuidance
 		if len(s.rows) == 0 {
 			note = "The preceding answer is provisional. Inspect the current state first. If work or validation is requested, call plan_acceptance, verify the actual outcome, fix defects within scope and check the saved result. Do not repeat any side effect, weaken an assertion or use a printed claim as a test. If the operator wants to stop or the required work is unavailable, state what remains unverified."
+		}
+		if s.correctingScope() {
+			note = "Correct only the scope of your report. Name the specific checks and state that the full suite was not verified. Do not run any additional operations."
+			cp.ToolChoice, cp.Tools = "none", nil
 		}
 		if s.retryReason != "" {
 			note += " " + verificationMessage(s.retryReason, false)
@@ -38,12 +45,30 @@ func (s acceptanceState) verificationRequest(req *agent.ModelRequest, enabled bo
 	return &cp
 }
 
+func (s acceptanceState) correctingScope() bool {
+	return s.retrying && s.retryReason == "scope" && !s.unfinished() && s.handoff.covers(s.rows)
+}
+
 // Check before committing the assistant message. Both the console and the
 // headless path read the same outcome, including after an approval resume.
 // Keep the model usage and the immutable tool history. Do not propagate a
 // contradicted answer as a final reply, action instruction or handoff note.
 func (s acceptanceState) guardReply(ctx context.Context, req *agent.ModelRequest, resp *agent.ModelResponse, retry bool) {
-	if ctx.Err() != nil || resp == nil || !resp.End || resp.Retry || resp.Message.StopReason != schema.StopEndTurn || len(resp.ToolCalls()) > 0 {
+	if ctx.Err() != nil || resp == nil {
+		return
+	}
+	// Tool choice is a request to the provider. Enforce the reporting-only
+	// boundary here too, before the runtime can dispatch an unexpected call.
+	if s.correctingScope() && len(resp.ToolCalls()) != 0 {
+		resp.End, resp.Retry = true, false
+		resp.Message.StopReason = schema.StopEndTurn
+		resp.Message.Content = []schema.Block{{Type: schema.BlockText, Text: s.verificationSummary("scope", s.chinese)}}
+		resp.Entries = append(resp.Entries, acceptanceLog.MustNew(acceptanceEvent{
+			Kind: "unverified", Reason: "scope", Withheld: true, WithheldTestClaim: true,
+		}))
+		return
+	}
+	if !resp.End || resp.Retry || resp.Message.StopReason != schema.StopEndTurn || len(resp.ToolCalls()) > 0 {
 		return
 	}
 	text := schema.Text(resp.Message.Content)
@@ -82,7 +107,8 @@ func (s acceptanceState) shouldRetry(req *agent.ModelRequest, resp *agent.ModelR
 		return false
 	}
 	if len(s.rows) > 0 {
-		return s.unfinished() || s.passed() && s.verificationGap(claims) == "tests"
+		gap := s.verificationGap(claims)
+		return s.unfinished() || s.passed() && (gap == "tests" || gap == "scope")
 	}
 	// Receiving context, asking for clarification or explaining a project
 	// does not by itself authorize another turn of work. The outstanding

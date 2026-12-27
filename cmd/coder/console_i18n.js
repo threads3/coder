@@ -26,6 +26,7 @@
     "The proposed action did not run. Check the approval decision before proceeding.": "操作未执行。请先核对审批记录。",
     "The outcome is unknown. Inspect the existing operation before trying again.": "操作结果不明，请先查明状态，避免重复执行。",
     "An action failed and the result has not passed a fresh check.": "有操作执行失败，仍需修复并复验。",
+    "Only the selected checks are confirmed. Full suite coverage is unverified.": "已确认本次运行的检查通过，尚未核实全套测试。",
     "There is no matching passing test result for this version.": "没有找到与本次结论匹配的测试通过记录。",
     "The removal still needs an independent check.": "需要确认清理目标是否仍然存在。",
     "The saved change has not been confirmed in this workspace.": "需要核对当前工作区实际保存的改动。",

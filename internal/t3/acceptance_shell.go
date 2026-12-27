@@ -32,7 +32,7 @@ var (
 type shellResult struct {
 	text, problem, exit                        string
 	checked, tested, removed, wrote, attempted bool
-	commit, push                               bool
+	commit, push, suite                        bool
 	runners                                    []string
 }
 
@@ -82,6 +82,7 @@ func inspectCommand(command, output string) shellResult {
 	}
 	result.checked = run.checked
 	result.tested = run.checked && run.tested
+	result.suite = result.tested && run.suite
 	result.removed = run.removed
 	return result
 }
@@ -127,7 +128,7 @@ func checkedCommands(stmts []*syntax.Stmt, command string) []*syntax.Stmt {
 type shellChecks struct {
 	checked, failFast      bool
 	tested, removed, wrote bool
-	commit, push           bool
+	commit, push, suite    bool
 	runners                []string
 }
 
@@ -300,9 +301,64 @@ func (s *shellChecks) accept(stmt *syntax.Stmt, final bool, input string) bool {
 			s.tested = s.tested || validatorScript.MatchString(name)
 		}
 		s.checked = true
+		s.suite = s.suite || s.tested && suiteInvocation(name, args)
 		return final || s.failFast
 	}
 	return false
+}
+
+// A targeted run can verify a criterion without covering the project.
+// Look for a conventional suite entry point with no explicit selector.
+// This cannot prove what an underlying project script actually covers.
+func suiteInvocation(name string, args []string) bool {
+	switch name {
+	case "python", "python3":
+		i := slices.Index(args, "-m")
+		if i < 0 || i+1 >= len(args) || args[i+1] != "unittest" && args[i+1] != "pytest" {
+			return false
+		}
+		name, args = args[i+1], args[i+2:]
+		if name == "unittest" && len(args) > 0 && args[0] == "discover" {
+			args = args[1:]
+		}
+	case "go":
+		if !slices.Contains(args, "./...") {
+			return false
+		}
+		args = args[1:]
+	case "npm", "pnpm", "bun", "yarn", "cargo", "dotnet", "make", "gradle", "mvn":
+		i := slices.Index(args, "test")
+		if i < 0 || i > 0 && args[0] != "run" && args[0] != "run-script" {
+			return false
+		}
+		args = args[i+1:]
+	case "uv":
+		return len(args) > 1 && args[1] == "pytest" && suiteInvocation("pytest", args[2:])
+	case "node":
+		if !slices.Contains(args, "--test") {
+			return false
+		}
+	case "pytest", "py.test", "jest", "vitest", "rspec":
+	default:
+		return false
+	}
+	for _, arg := range args {
+		if arg == "." || arg == "./" || name == "go" && arg == "./..." {
+			continue
+		}
+		flag, _, _ := strings.Cut(arg, "=")
+		switch flag {
+		case "-k", "-m", "-run", "-skip", "-short", "-p", "--ignore", "--deselect",
+			"--filter", "--test", "--test-name-pattern", "--testPathPattern", "--onlyChanged":
+			if !(name == "node" && flag == "--test") {
+				return false
+			}
+		}
+		if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "-k") {
+			return false
+		}
+	}
+	return true
 }
 
 // Match the action, not an arbitrary dependency or filename named test.

@@ -308,6 +308,7 @@ const acceptanceUI = (() => {
       unknown: t('The outcome is unknown. Inspect the existing operation before trying again.'),
       failed: t('An action failed and the result has not passed a fresh check.'),
       tests: t('There is no matching passing test result for this version.'),
+      scope: t('Only the selected checks are confirmed. Full suite coverage is unverified.'),
       git: t('The Git commit or push has no matching success record.'),
       cleanup: t('The removal still needs an independent check.'),
       change: t('The saved change has not been confirmed in this workspace.'),

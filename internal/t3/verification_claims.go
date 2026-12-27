@@ -11,7 +11,7 @@ import (
 // decisions do not depend on recognizing the language of the answer.
 type completionClaims struct {
 	tests, cleanup, write, complete, verified bool
-	commit, push                              bool
+	commit, push, allTests                    bool
 	files                                     []string
 	runners                                   []string
 }
@@ -29,6 +29,8 @@ var (
 	testPassClaim = regexp.MustCompile(`(?i)\b(?:tests?|test suite|pytest|unittest|go test)\s+(?:(?:has|have|is|are|was|were|all|now|successfully)\s+){0,3}(?:pass(?:es|ed|ing)?|succeeded|successful|green|ok)\b` +
 		`|(?:测试|单测|用例|pytest|go test|unittest)(?:套件|结果|[共计一]|\s|\d|[项个条]|均|已|全[部数]?|都|顺利|成功|[:：/]){0,16}(?:通过|成功|全绿)` +
 		`|(?:全部|均|都|已)通过(?:了)?(?:所有|全部)?(?:测试|单测|用例)`)
+	wholeSuiteClaim = regexp.MustCompile(`(?i)\b(?:all (?:the )?(?:(?:unit|integration) )?tests|(?:full|entire|whole) test suite)\b` +
+		`|(?:全量|全部|所有|全套)(?:单元测试|测试|单测|用例)|^(?:单元测试|测试|单测|用例)(?:已)?全[部数]通过`)
 	verifiedClaim = regexp.MustCompile(`(?i)\b(?:checks?|validation|verification)\s+(?:(?:has|have|is|are|was|were|all|now|successfully)\s+){0,3}(?:pass(?:es|ed|ing)?|succeeded|successful|green|ok)\b` +
 		`|\bpassed\s+(?:all\s+)?(?:\d+\s+)?checks?\b|(?:验收|检查|校验|验证|复验|复查)(?:\s|[项个条]|\d|已|均|全[部数]?|都|顺利|[:：/]){0,12}(?:通过|成功|完成|全绿)` +
 		`|(?:已|全部)通过(?:了)?(?:所有|全部)?(?:验收|检查|验证|复验)|已(?:经)?(?:核实|验证完毕)`)
@@ -87,6 +89,9 @@ func (c *completionClaims) readPart(part string) {
 		}
 		c.runners = append(c.runners, runners...)
 		c.tests = c.tests || len(runners) > 0 || pass
+		if pass || len(runners) > 0 {
+			c.allTests = c.allTests || wholeSuiteClaim.MatchString(testPart)
+		}
 	}
 	c.verified = c.verified || affirmative(verifiedClaim, part)
 	if affirmative(cleanupClaim, part) {

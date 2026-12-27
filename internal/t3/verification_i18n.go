@@ -48,6 +48,8 @@ func verificationMessage(reason string, chinese bool) string {
 		return message("The result is unknown. Check the existing operation before deciding whether it is safe to try again.", "操作结果尚不明确。请先核对原操作的状态，避免重复执行。")
 	case "failed":
 		return message("An operation failed. There is no successful recheck of the result yet.", "有操作执行失败。修复后还需重新验证。")
+	case "scope":
+		return message("The selected checks passed. A full test suite run has not been verified.", "已运行的检查通过了。尚未核实全套测试是否通过。")
 	case "tests":
 		return message("Test success is unverified. A matching test run on the current version is missing.", "测试结果尚未核实。缺少与本次结论匹配的测试通过记录。")
 	case "cleanup":
