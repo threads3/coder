@@ -48,8 +48,12 @@ func (p *turnProof) observe(result schema.Block, input json.RawMessage, ran shel
 	}
 	modifies := mayInvalidateTest(result.ToolName, input)
 	if result.ToolName == "task" && !modifies {
-		// A review neither invalidates an earlier test run nor
-		// supplies execution evidence of its own.
+		// A returned review is an observation for a review-only request.
+		// It cannot prove an edit, a test run, or a handoff check. Ignore
+		// rejected duplicates without losing an earlier valid report.
+		if !result.IsError && reviewReturned(input, schema.Text(result.Content)) {
+			p.observed = true
+		}
 		return
 	}
 	if modifies {
@@ -104,6 +108,19 @@ func (p *turnProof) observe(result schema.Block, input json.RawMessage, ran shel
 		}
 	}
 	p.observed = true
+}
+
+func reviewReturned(input json.RawMessage, output string) bool {
+	var in semanticReviewTaskInput
+	var report struct {
+		Verdict, Summary string
+		Findings         []json.RawMessage
+	}
+	if json.Unmarshal(input, &in) != nil || in.SubagentType != SemanticReviewSubagent ||
+		json.Unmarshal([]byte(output), &report) != nil || strings.TrimSpace(report.Summary) == "" || report.Findings == nil {
+		return false
+	}
+	return report.Verdict == "pass" || report.Verdict == "concerns" || report.Verdict == "inconclusive"
 }
 
 // Completion checks can withhold a claim but cannot confer a checklist

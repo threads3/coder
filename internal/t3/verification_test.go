@@ -207,6 +207,28 @@ func TestVerificationReadOnlyReviewKeepsEvidence(t *testing.T) {
 	}
 }
 
+func TestVerificationReviewCanOnlyConfirmReview(t *testing.T) {
+	input := json.RawMessage(`{"subagent_type":"semantic_review"}`)
+	report := schema.Block{ToolName: "task", Content: []schema.Block{{Type: schema.BlockText, Text: `{"verdict":"pass","summary":"All tests passed.","findings":[]}`}}}
+	var s acceptanceState
+	s.proof.observe(report, input, shellResult{}, false)
+	if !s.proof.observed || s.verificationGap(claimsIn("Done.")) != "" || s.verificationGap(claimsIn("All tests passed.")) != "tests" || s.verificationGap(claimsIn("I fixed the bug.")) != "change" {
+		t.Fatalf("wrong review scope: %+v", s.proof)
+	}
+	s.handoff = &handoffChecks{}
+	if s.verificationGap(claimsIn("Done.")) != "handoff" {
+		t.Fatal("review replaced receiver checks")
+	}
+	for _, text := range []string{"done", `{"verdict":"pass"}`, SemanticReviewRejectionPrefix} {
+		report.Content[0].Text = text
+		var p turnProof
+		p.observe(report, input, shellResult{}, false)
+		if p.observed {
+			t.Errorf("accepted invalid review %q", text)
+		}
+	}
+}
+
 func TestVerificationHandoffReceiptIsNotCompletion(t *testing.T) {
 	req := &agent.ModelRequest{Tools: []model.ToolDef{{Name: planAcceptance}, {Name: checkAcceptance}}}
 	for _, tc := range []struct {
