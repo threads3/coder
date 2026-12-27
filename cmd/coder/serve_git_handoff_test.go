@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/threads3/coder/internal/gitproject"
+	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
 )
 
@@ -40,14 +41,22 @@ func waitProjectTurn(t *testing.T, c serviceControl, id string) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(runs) > 0 && runs[0].Status == "done" {
+		// A completed approval leaves the pre-approval run paused. Only
+		// the latest run of this thread can describe the saved reply.
+		if len(runs) == 0 {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		latest := c.service.LatestRunID(t.Context(), runs[0].Thread)
+		i := slices.IndexFunc(runs, func(run t3.ServiceRunSummary) bool { return run.ID == latest })
+		if i >= 0 && runs[i].Status == "done" {
 			rows, err := c.service.TurnSnapshotsForTask(t.Context(), id, 1)
 			if err != nil || len(rows) == 0 || rows[0].Error != "" {
 				t.Fatalf("checkpoint %v %v", rows, err)
 			}
 			return rows[0].BoundaryEntry
 		}
-		if len(runs) > 0 && runs[0].Status == "failed" {
+		if i >= 0 && runs[i].Status == "failed" {
 			t.Fatalf("run %+v", runs)
 		}
 		time.Sleep(50 * time.Millisecond)

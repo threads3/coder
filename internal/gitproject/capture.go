@@ -19,6 +19,7 @@ import (
 type Capture struct {
 	Checkout  Checkout
 	Base      Tree
+	BaseTree  string // Optional synchronized working tree relative to the local HEAD.
 	Files     Tree
 	Untracked []string
 	Omitted   int
@@ -117,6 +118,17 @@ func untrackedFiles(ctx context.Context, root string) (string, error) {
 // Working reads neither ignored untracked files nor the contents of an
 // unselected file. Re-check the index and checkout identity around the scan.
 func Working(ctx context.Context, co Checkout, extra []string, allow Allow) (Capture, error) {
+	return working(ctx, co, extra, nil, allow)
+}
+
+// Continuing reads the current tracked checkout plus only untracked paths
+// already reviewed on this handoff. A deleted extra stays absent. New,
+// unrelated untracked files are not automatically copied into a task.
+func Continuing(ctx context.Context, co Checkout, reviewed map[string]bool, allow Allow) (Capture, error) {
+	return working(ctx, co, nil, reviewed, allow)
+}
+
+func working(ctx context.Context, co Checkout, extra []string, reviewed map[string]bool, allow Allow) (Capture, error) {
 	var result Capture
 	result.Checkout = co
 	tracked, idx, err := index(ctx, co.Root)
@@ -147,6 +159,7 @@ func Working(ctx context.Context, co Checkout, extra []string, allow Allow) (Cap
 	if len(extra) != len(selected) {
 		return result, ErrPath
 	}
+	trackedCount := len(tracked)
 	for name := range strings.SplitSeq(untracked, "\x00") {
 		if name == "" {
 			continue
@@ -164,7 +177,7 @@ func Working(ctx context.Context, co Checkout, extra []string, allow Allow) (Cap
 		if len(result.Untracked) > MaxFiles {
 			return result, ErrLimit
 		}
-		if selected[name] {
+		if selected[name] || reviewed[name] {
 			tracked = append(tracked, name)
 			delete(selected, name)
 		}
@@ -173,7 +186,7 @@ func Working(ctx context.Context, co Checkout, extra []string, allow Allow) (Cap
 		return result, ErrChanged
 	}
 	size := 0
-	for _, name := range tracked {
+	for i, name := range tracked {
 		if !allowed(name, allow) {
 			continue
 		}
@@ -182,7 +195,10 @@ func Working(ctx context.Context, co Checkout, extra []string, allow Allow) (Cap
 			return result, err
 		}
 		if f == nil {
-			if slices.Contains(extra, name) {
+			// A tracked deletion is a valid part of the reviewed snapshot,
+			// even if this file was previously changed on the other host.
+			// An extra that disappeared during the scan needs a new preview.
+			if i >= trackedCount {
 				return result, ErrChanged
 			}
 			continue
@@ -209,8 +225,9 @@ func Working(ctx context.Context, co Checkout, extra []string, allow Allow) (Cap
 
 // For a saved task, return to the original checkout. Its own uncommitted
 // files are not part of the task. The original task changes join the remote
-// edits in the final three-way review against the task's creation commit.
-func Saved(ctx context.Context, co Checkout, dir, base, ref string, allow Allow) (Capture, error) {
+// edits in the final three-way review against the last synchronized tree
+// or, before any handoff, the task's creation commit.
+func Saved(ctx context.Context, co Checkout, dir, base, tree, ref string, allow Allow) (Capture, error) {
 	var r Capture
 	if !validOID(base) {
 		return r, ErrRepo
@@ -220,6 +237,13 @@ func Saved(ctx context.Context, co Checkout, dir, base, ref string, allow Allow)
 	}
 	r.Checkout = co
 	var err error
+	if tree != "" {
+		if !validOID(tree) {
+			return r, ErrChanged
+		}
+		r.BaseTree = tree
+		base = tree
+	}
 	r.Base, _, err = ReadTree(ctx, dir, base, allow)
 	if err != nil {
 		return r, err

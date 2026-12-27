@@ -145,6 +145,7 @@
           <details id="gitExtras"><summary></summary><div></div></details>
           <details id="gitContents"><summary></summary><div></div></details>
         </div>
+        <div id="gitContext" hidden></div>
         <div id="gitInstructions">
           <div class="git-line"><label for="gitPrompt">What should the cloud agent do next?</label><button type="button" class="ghost" id="gitUsePrompt">Insert last request</button></div>
           <textarea id="gitPrompt" maxlength="8000" rows="3" placeholder="Describe what is done, what remains and how to check it"></textarea>
@@ -367,6 +368,7 @@
                     <button type="button" data-view-link="models">Set up a model</button>
                     <button type="button" class="secondary" popovertarget="quickModelPanel">Use once</button>
                   </div>
+                  <div id="gitHomeReturn" class="git-reminder" hidden></div>
                   <div id="gitHomeNotice" class="agent-alert" hidden role="status"></div>
                   <div id="intakeCheck" class="agent-alert" role="status" hidden></div>
                   <form id="quickIntakeForm" class="home-composer">
@@ -491,6 +493,7 @@
                   </div>
                 </div>
               </div>
+              <div id="gitTaskReturn" class="git-reminder" hidden></div>
               <div id="handoffNotice" class="agent-alert" hidden role="status"></div>
               <div id="agentBanner" class="agent-alert" role="status" hidden></div>
               <div id="detailContent" class="hidden detail-content">

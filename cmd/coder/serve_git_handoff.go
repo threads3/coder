@@ -55,16 +55,24 @@ func (p projectProof) valid(secret []byte, scope ...any) bool {
 	return validRevisionKey(p.Key, "git") && time.Now().Unix() < p.Expires && handoffID(p.Ticket) && hmac.Equal([]byte(p.Ticket), []byte(p.sign(secret, scope...)))
 }
 
+func newProjectKey() string {
+	var b [16]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 func (c serviceControl) installProjectHandoff(register func(string, http.HandlerFunc)) {
 	secret := make([]byte, 32)
 	rand.Read(secret)
-	for _, route := range []string{"prepare", "send", "review", "merge", "patch"} {
+	for _, route := range []string{"prepare", "send", "review", "merge", "patch", "resume-preview", "resume"} {
 		register("POST "+projectPrefix+route, func(w http.ResponseWriter, r *http.Request) {
 			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 			defer cancel()
 			r = r.WithContext(ctx)
 			if route == "prepare" || route == "send" {
 				c.projectSend(w, r, secret, route == "send")
+			} else if route == "resume-preview" || route == "resume" {
+				c.projectResume(w, r, secret, route == "resume")
 			} else {
 				c.projectReturn(w, r, secret, route)
 			}
@@ -107,15 +115,18 @@ type projectSelection struct {
 	Extra       []string `json:"untracked,omitempty"`
 	Destination string   `json:"destination_id"`
 	Model       string   `json:"model"`
+	WithContext bool     `json:"with_context,omitempty"`
 }
 
 type projectRequest struct {
 	projectSelection
+	Omit   []string     `json:"omit,omitempty"`
 	Prompt string       `json:"prompt,omitempty"`
 	Proof  projectProof `json:"proof,omitempty"`
 }
 
 type projectManifest struct {
+	Context   *projectContext    `json:"context,omitempty"`
 	Proof     projectProof       `json:"proof"`
 	Root      string             `json:"root"`
 	Head      string             `json:"head"`
@@ -208,7 +219,7 @@ func outsideState(state, root string) bool {
 	return true
 }
 
-func (c serviceControl) captureProject(ctx context.Context, s projectSelection) (gitproject.Capture, string, error) {
+func (c serviceControl) captureProject(ctx context.Context, s projectSelection, note *projectContext) (gitproject.Capture, string, error) {
 	var snapshot gitproject.Capture
 	var base string
 	if s.Task == "" {
@@ -239,11 +250,27 @@ func (c serviceControl) captureProject(ctx context.Context, s projectSelection) 
 		taskRead, localRead := t3.AutomaticFileRead(item.Path, item.Policy), t3.AutomaticFileRead(co.Root, c.launch.Policy)
 		allow := func(n string) bool { return taskRead(n) && localRead(n) }
 		base = item.Base
-		snapshot, err = gitproject.Saved(ctx, co, item.Path, base, ref, allow)
+		var tree string
+		if sync := item.ProjectSync; sync != nil {
+			if sync.Branch != co.Branch || sync.Tree == "" {
+				return gitproject.ErrChanged
+			}
+			base, tree = sync.Head, sync.Tree
+		}
+		snapshot, err = gitproject.Saved(ctx, co, item.Path, base, tree, ref, allow)
 		if err != nil {
 			return err
 		}
-		return gitproject.CheckFiles(ctx, item.Path, snapshot.Files, allow)
+		if item.ProjectSync != nil && item.ProjectSync.Digest != snapshot.Base.Digest() {
+			return gitproject.ErrChanged
+		}
+		if err = gitproject.CheckFiles(ctx, item.Path, snapshot.Files, allow); err != nil {
+			return err
+		}
+		if s.WithContext {
+			*note, err = c.handoffContext(ctx, item, s.Turn)
+		}
+		return err
 	})
 	return snapshot, base, err
 }
@@ -263,7 +290,8 @@ func (c serviceControl) projectSend(w http.ResponseWriter, r *http.Request, secr
 		writeServiceFieldError(w, 400, "prompt", "git_input", "check the model and instructions")
 		return
 	}
-	capture, base, err := c.captureProject(ctx, req.projectSelection)
+	var note projectContext
+	capture, base, err := c.captureProject(ctx, req.projectSelection, &note)
 	if err != nil {
 		projectError(w, err)
 		return
@@ -275,13 +303,21 @@ func (c serviceControl) projectSend(w http.ResponseWriter, r *http.Request, secr
 	co := capture.Checkout
 	delta := gitproject.Diff(capture.Base, capture.Files)
 	digest := capture.Files.Digest()
-	scope := []any{"send", id, req.projectSelection, co, base, capture.Base.Digest(), capture.Index, digest}
+	scope := []any{"send", id, req.projectSelection, co, base, capture.BaseTree, capture.Base.Digest(), capture.Index, digest}
+	var selected *projectContext
+	if req.WithContext {
+		note.files(capture.Base, delta)
+		scope = append(scope, note)
+		selected, err = note.selectSections(req.Omit)
+		if err != nil || !selected.valid() {
+			projectError(w, gitproject.ErrChanged)
+			return
+		}
+	}
 	if !send {
-		b := make([]byte, 16)
-		rand.Read(b)
-		proof := projectProof{Key: hex.EncodeToString(b), Expires: time.Now().Add(10 * time.Minute).Unix()}
+		proof := projectProof{Key: newProjectKey(), Expires: time.Now().Add(10 * time.Minute).Unix()}
 		proof.Ticket = proof.sign(secret, scope...)
-		plan := projectManifest{Proof: proof, Root: co.Root, Head: base, Branch: co.Branch, Digest: digest, Count: len(capture.Files), Size: capture.Files.Size(),
+		plan := projectManifest{Context: selected, Proof: proof, Root: co.Root, Head: base, Branch: co.Branch, Digest: digest, Count: len(capture.Files), Size: capture.Files.Size(),
 			Omitted: capture.Omitted, Untracked: capture.Untracked, Files: capture.Files.Names()}
 		for _, name := range delta.Names() {
 			plan.Changes = append(plan.Changes, gitproject.Describe(name, capture.Base[name], delta[name]))
@@ -294,11 +330,15 @@ func (c serviceControl) projectSend(w http.ResponseWriter, r *http.Request, secr
 		return
 	}
 	origin := workspace.ProjectOrigin{Key: req.Proof.Key, Service: id, Digest: digest, Task: req.Task, Turn: req.Turn}
-	delivery := projectDelivery{Origin: origin, Destination: req.Destination, Model: req.Model, Prompt: req.Prompt, Files: capture.Files}
+	delivery := projectDelivery{Context: selected, Origin: origin, Destination: req.Destination, Model: req.Model, Prompt: req.Prompt, Files: capture.Files}
 	// Reserve the local return address BEFORE network I/O. If the connection
 	// drops after admission, the normal intake receipt still finds this task.
-	record := projectRecord{Origin: origin, Destination: req.Destination, Checkout: co, Base: base, BaseDigest: capture.Base.Digest(), BaseNames: capture.Base.Names(),
+	record := projectRecord{Origin: origin, Destination: req.Destination, Checkout: co, Base: base, BaseTree: capture.BaseTree, BaseDigest: capture.Base.Digest(), BaseNames: capture.Base.Names(),
 		Start: delta, Submission: projectHash(req.Model, req.Prompt)}
+	if selected != nil {
+		data, _ := json.Marshal(selected)
+		record.Submission = projectHash(req.Model, req.Prompt, string(data))
+	}
 	if err = c.reserveProject(ctx, record); err != nil {
 		projectError(w, err)
 		return

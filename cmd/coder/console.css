@@ -5588,3 +5588,76 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
   #gitReview .diff-body [data-lines] { position: relative; padding-left: 74px; }
   #gitReview .diff-body [data-lines]::before { position: absolute; left: 2px; padding-right: 5px; margin: 0; white-space: pre; }
 }
+
+/* The handoff disclosure is shared by both previews and the exact chat turn.
+   Keep historical text distinct from new operator instructions. */
+#gitContext { margin: 12px 0 16px; min-width: 0; }
+.git-note { min-width: 0; width: 100%; border: 1px solid var(--border); background: var(--panel); border-radius: 12px; font-size: 13px; color: var(--text); }
+.git-note > summary, .git-reminder, .git-note-name, .git-note-check, #gitReview .git-next {
+  display: flex; align-items: center; gap: 9px; min-width: 0;
+}
+.git-note > summary { padding: 11px 13px; cursor: pointer; list-style: none; border-radius: 11px; }
+.git-note > summary::-webkit-details-marker { display: none; }
+.git-note > summary:hover, .git-note[open] > summary { background: var(--bg-soft); }
+.git-note > summary:focus-visible, .git-resume-files > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.git-note[open] > summary { border-radius: 11px 11px 0 0; border-bottom: 1px solid var(--border); }
+.git-note-label { flex: 1; min-width: 0; line-height: 1.55; }
+.git-note-label strong { text-wrap: balance; color: var(--text-strong); font-weight: 600; }
+.git-note-caption { display: block; font-weight: 400; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.git-note-count { flex: none; font-weight: 500; font-size: 12px; color: var(--accent); font-variant-numeric: tabular-nums; }
+.git-note-count:empty, .git-note[open] .git-note-caption { display: none; }
+.git-note .work-icon, .git-reminder .work-icon { width: 17px; height: 17px; flex: none; color: var(--accent); }
+.git-note > summary .work-icon:last-child { color: var(--muted); }
+.git-note[open] > summary .work-icon:last-child { transform: rotate(90deg); }
+.git-note-body { padding: 9px 15px 12px; overflow-wrap: anywhere; line-height: 1.65; }
+.git-note-tip { padding-top: 4px; color: var(--muted); font-size: 12px; }
+.git-note-controls { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.git-note-controls .git-note-tip { padding-top: 0; }
+#gitDialog .git-note-toggle { flex: none; padding: 3px 6px; min-height: 32px; color: var(--accent); font-size: 12px; }
+.git-reports .git-note-tip { padding-block: 0 8px; }
+.git-reports:has(input) .git-note-tip { padding-inline-start: 25px; }
+.git-reply { width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.git-reply-from { display: block; margin-bottom: 4px; font-size: 12px; color: var(--accent); font-weight: 500; }
+.git-reply code { background: var(--bg-soft); color: inherit; font: 0.93em/1.5 var(--mono); padding: 1px 3px; border-radius: 4px; white-space: pre-wrap; }
+.git-reports .git-note-line + .git-note-line .git-reply { border-top: 1px dashed var(--border); padding-top: 10px; }
+.git-note-section { padding: 6px 0 9px; }
+.git-note-section + .git-note-section { border-top: 1px solid var(--border); }
+.git-note-name { min-height: 26px; margin-bottom: 2px; color: var(--text-strong); font-weight: 600; }
+#gitDialog .git-note-name { min-height: 32px; font: 600 13px/1.5 var(--font); }
+#gitDialog label.git-note-name { display: flex; align-items: center; gap: 9px; cursor: pointer; }
+#gitDialog .git-note-name input { width: 16px; height: 16px; min-height: 0; padding: 0; margin: 0; flex: none; accent-color: var(--accent); }
+.git-note-name input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.git-note-line { display: flex; align-items: baseline; gap: 9px; white-space: pre-wrap; min-width: 0; overflow-wrap: anywhere; }
+.git-note-line + .git-note-line { margin-top: 7px; }
+.git-note-section:has(input) .git-note-line { padding-left: 25px; }
+.git-note-section.excluded .git-note-line { color: var(--muted); text-decoration: line-through; }
+.git-note-change { width: 14px; color: var(--muted); flex: none; font-family: var(--mono); }
+.git-note-check { gap: 4px; font-size: 12px; flex: none; color: var(--muted); }
+.git-note-check.passed { color: var(--success); }
+.git-note-check.activity { color: var(--accent); }
+.git-note-check:is(.stale,.blocked,.failed) { color: var(--warning); }
+.git-note-check .work-icon, #gitDialog .git-note-check .work-icon { width: 14px; height: 14px; color: currentColor; }
+.git-note.transcript-collapsible { margin: 4px 0 12px; }
+.git-reminder:not([hidden]) { width: min(780px,100% - 26px); margin: 8px auto 12px; flex: none; background: var(--accent-soft); border: 1px solid color-mix(in srgb,var(--accent) 20%,transparent); border-radius: 12px; padding: 9px 12px; font-size: 13px; }
+.git-reminder[hidden] { display: none; }
+.git-reminder div { min-width: 0; flex: 1; }
+.git-reminder strong { color: var(--text-strong); font-weight: 600; }
+.git-reminder span { display: block; font-size: 12px; color: var(--muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.git-reminder .ghost { min-height: 34px; font-size: 13px; color: var(--accent); padding: 4px 8px; }
+.git-reminder .ghost:last-child { width: 32px; padding: 0; }
+.git-reminder .ghost:last-child .work-icon { color: var(--muted); }
+#gitReview .git-next { margin: 16px 0 0 auto; background: var(--accent); color: var(--bg); min-height: 40px; font-size: 14px; }
+#gitReview .git-next .work-icon { color: inherit; }
+.git-resume-files > summary { padding-block: 9px; cursor: pointer; font-size: 13px; font-weight: 550; color: var(--accent); }
+#gitDialog:has(.git-success:not([hidden])) .git-footer { padding-block: 8px; }
+@media (max-width: 600px) {
+  .git-note > summary { gap: 6px; padding: 10px; }
+  .git-note-body { padding: 8px 11px 10px; }
+  #gitDialog .git-note-name { min-height: 38px; }
+  .git-reminder:not([hidden]) { gap: 5px; padding: 8px; }
+  .git-reminder > .work-icon { display: none; }
+  .git-reminder .ghost { padding: 4px; }
+  .git-note-count { max-width: 34%; line-height: 1.4; }
+}
+.git-note.transcript-collapsible > summary { width: 100%; }
+.git-note.transcript-collapsible > summary::after { display: none; }

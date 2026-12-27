@@ -47,6 +47,23 @@ func capture(t *testing.T, co Checkout, extra ...string) Capture {
 	return c
 }
 
+func TestContinuingAfterDeletion(t *testing.T) {
+	co := fixture(t, Tree{"kept": textFile("keep"), "edited": textFile("old")})
+	if err := os.Remove(filepath.Join(co.Root, "edited")); err != nil {
+		t.Fatal(err)
+	}
+	put(t, co, "returned", "changed locally")
+	put(t, co, "unrelated", "private")
+	index := runGit(t, co, "ls-files", "--stage")
+	snapshot, err := Continuing(t.Context(), co, map[string]bool{"edited": true, "returned": true, "absent": true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(snapshot.Files.Names(), []string{"kept", "returned"}) || string(snapshot.Files["returned"].Data) != "changed locally" || runGit(t, co, "ls-files", "--stage") != index {
+		t.Fatal("deleted file restored, unselected path included or index changed")
+	}
+}
+
 func TestProjectRoundTrip(t *testing.T) {
 	ctx := t.Context()
 	co := fixture(t, Tree{

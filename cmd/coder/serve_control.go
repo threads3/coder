@@ -141,6 +141,7 @@ type serviceIntakeRequest struct {
 	// Populated only by the verified handoff receiver, never by JSON intake.
 	handoff      *handoffDelivery
 	project      *projectDelivery
+	continuation *projectContinuation
 	RequestID    string                  `json:"request_id,omitempty"`
 	BaseCommit   string                  `json:"base_commit,omitempty"`
 	BaseBranch   string                  `json:"base_branch,omitempty"`
@@ -1354,6 +1355,8 @@ func (c serviceControl) serviceInfo(w http.ResponseWriter, r *http.Request) {
 		"intake_receipts":       true,
 		"file_handoff":          true,
 		"git_handoff":           true,
+		"git_context":           true,
+		"project_return":        c.projectReminder(r, ""),
 		"max_files":             serviceUploadMaxCount,
 		"max_file_bytes":        serviceUploadMaxBytes,
 		"model_setup_required":  err != nil,
@@ -1605,7 +1608,7 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 
 	launch := c.launch
 	requestedModel := request.Model
-	if request.handoff != nil || request.project != nil {
+	if request.handoff != nil || request.project != nil || request.continuation != nil {
 		// A handoff is approved against the destination's displayed default.
 		// Reject changed defaults even if the old model is still installed.
 		requestedModel = ""
@@ -1624,7 +1627,7 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 			writeServiceFieldError(w, http.StatusBadRequest, "model", "model_configuration", fmt.Sprintf("model: %v", err))
 			return
 		}
-		if (request.handoff != nil || request.project != nil) && resolvedModel != request.Model {
+		if (request.handoff != nil || request.project != nil || request.continuation != nil) && resolvedModel != request.Model {
 			writeServiceFieldError(w, 409, "model", "handoff_model_changed", "review the destination model again")
 			return
 		}
@@ -1655,6 +1658,16 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 			return
 		}
 		prompt = codergithub.IssuePrompt(issue)
+	}
+	var projectInput *projectNote
+	if d := request.project; d != nil && d.Context != nil {
+		projectInput = &projectNote{From: "local", Context: *d.Context}
+	} else if p := request.continuation; p != nil {
+		projectInput = p.Note
+	}
+	operatorPrompt := prompt
+	if projectInput != nil {
+		prompt = projectPrompt(*projectInput, prompt)
 	}
 	// Opening input uses the same durable operator-message store as later chat.
 	// Validate that fixed boundary before workspace/provisioning side effects:
@@ -1818,6 +1831,20 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 			return
 		}
 	}
+	var published bool
+	if p := request.continuation; p != nil {
+		// Until the shared session metadata is saved this is only a private
+		// checkout. Clean it up on installation or sync checkpoint failure.
+		defer func() {
+			if !published {
+				c.discardContinuation(r.Context(), taskWorkspace)
+			}
+		}()
+		if err := p.install(r.Context(), taskWorkspace, launch.Policy); err != nil {
+			projectError(w, err)
+			return
+		}
+	}
 	if file := request.handoff; file != nil {
 		if err := file.copyInto(&taskWorkspace); err != nil {
 			writeServiceFieldError(w, 409, "file", "handoff_copy_failed", "could not copy the reviewed file")
@@ -1859,6 +1886,14 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 		return
 	}
 	checkpointErr := launch.apply(r.Context(), &taskWorkspace)
+	if p := request.continuation; p != nil {
+		point, err := projectSyncPoint(r.Context(), taskWorkspace, taskWorkspace.Checkpoint, p.Snapshot)
+		if err != nil {
+			projectError(w, err)
+			return
+		}
+		taskWorkspace.ProjectSync = point
+	}
 	if issue.Reference.Number != 0 {
 		taskWorkspace.IssueURL = issue.HTMLURL
 		if taskWorkspace.IssueURL == "" {
@@ -1872,6 +1907,7 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("save task record: %w", err))
 		return
 	}
+	published = true
 	exported, err := serviceWorkspaceFor(r.Context(), c.state, taskWorkspace.ID)
 	if err != nil {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("build workspace agent: %w", err))
@@ -1903,7 +1939,9 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 	// lifecycle as every later chat input. There is no duplication because the
 	// admission controller is the only path that publishes this row.
 	admissionAttempted = true
-	operatorPrompt := prompt
+	if projectInput == nil {
+		operatorPrompt = prompt
+	}
 	if file := request.handoff; file != nil {
 		// Use the same attachment reference as ordinary intake. The model's
 		// revalidation instructions must not appear as words the user typed.

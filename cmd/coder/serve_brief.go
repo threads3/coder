@@ -15,6 +15,17 @@ func (c serviceControl) writeTaskDetail(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		detail.Brief = &brief
+		if !detail.Remote && !detail.EmptyWorkspace && !detail.InPlace && detail.ProjectOrigin == nil {
+			detail.ProjectReturn = c.projectReminder(r, detail.TaskID)
+		}
+		for _, m := range detail.OperatorMessages {
+			if note := readProjectNote(m); note != nil {
+				if detail.ProjectNotes == nil {
+					detail.ProjectNotes = map[string]*projectNote{}
+				}
+				detail.ProjectNotes[m.ID] = note
+			}
+		}
 	}
 	writeServiceJSON(w, http.StatusOK, detail)
 }

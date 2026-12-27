@@ -170,11 +170,13 @@ type serviceArtifactsSummary struct {
 }
 
 type serviceTaskDetailResponse struct {
-	Brief       *t3.TaskBrief `json:"brief,omitempty"`
-	InputFiles  []string      `json:"input_files,omitempty"`
-	BaseCommit  string        `json:"base_commit,omitempty"`
-	InputReview []string      `json:"input_review,omitempty"`
-	LatestRunID string        `json:"latest_run_id,omitempty"`
+	ProjectReturn *projectReminder        `json:"project_return,omitempty"`
+	ProjectNotes  map[string]*projectNote `json:"project_notes,omitempty"`
+	Brief         *t3.TaskBrief           `json:"brief,omitempty"`
+	InputFiles    []string                `json:"input_files,omitempty"`
+	BaseCommit    string                  `json:"base_commit,omitempty"`
+	InputReview   []string                `json:"input_review,omitempty"`
+	LatestRunID   string                  `json:"latest_run_id,omitempty"`
 	serviceTaskSummary
 	// RemoteLimitation is explicit product evidence rather than a hidden empty
 	// artifact view: transcript/approval/revision control works through the
