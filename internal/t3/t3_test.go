@@ -665,9 +665,8 @@ func TestNetworkedGitInspectionReadsNonTempRepositoryMetadata(t *testing.T) {
 // TestOfflineGitInspectionDoesNotRestrictToolchainReads reproduces a Nix-style
 // installation: the git executable itself lives outside the small set of
 // system roots used by a read-restricted bubblewrap namespace. Offline
-// inspection has no network-exfiltration reason to narrow host reads, so the
-// linked-worktree metadata decorator must not impose that restricted view on
-// an otherwise unrestricted offline task.
+// automatic execution must preserve that executable for git_status without
+// granting unrelated host reads to either the shim or the general shell.
 func TestOfflineGitInspectionDoesNotRestrictToolchainReads(t *testing.T) {
 	if runtime.GOOS != "linux" || !sandbox.Default().Available() {
 		t.Skip("linux sandbox unavailable")
@@ -688,7 +687,12 @@ func TestOfflineGitInspectionDoesNotRestrictToolchainReads(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(toolchain) })
 	shim := filepath.Join(toolchain, "git")
-	if err := os.WriteFile(shim, []byte("#!/bin/sh\nexec "+realGit+" \"$@\"\n"), 0o755); err != nil {
+	neighbor := filepath.Join(toolchain, "private-data")
+	if err := os.WriteFile(neighbor, []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Fail the inspection if the entire toolchain directory was exposed.
+	if err := os.WriteFile(shim, []byte("#!/bin/sh\nif [ -r "+neighbor+" ]; then exit 42; fi\nexec "+realGit+" \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// Keep system bin directories out of PATH so the test cannot silently fall
