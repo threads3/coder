@@ -20,6 +20,7 @@ import (
 func TestModelLogFilter(t *testing.T) {
 	redact := logFilter{keys: []string{"fixture-provider-secret"}}
 	for _, body := range []string{
+		`{"object":[{ "empty":{},"x":"nested {\"x\": 1} input: a\\b", "a:b":"\u003a" }],"ok":true}`,
 		`{"messages":[{"role":"user", "content":"你好 <>"}],"stream":true,"temperature":0.000001, "max_tokens":2048}`,
 		": keep-alive\n\nid: a1\nretry: 2500\ndata: {\"content\":\"ok\"}\n\ndata:[DONE]\n\n",
 		"event: message_start\r\ndata: { \"index\": 1, \"text\":\"<img>\" }\r\n\r\ndata: [DONE]\r\n\r\n",
@@ -37,6 +38,11 @@ func TestModelLogFilter(t *testing.T) {
 		`{"answer":"<think>private-test</think>public"}`,
 		`{"answer":"<foreign-thinking>\nprivate-test\n</foreign-thinking>public"}`,
 		`{"value":"fixture-provider-secret","value":"other"}`,
+		`{"reasoning_content":"private-test","reasoning_content":null,"answer":"ok"}`,
+		`{"choices":[{"delta":{"text":"<think>private-test</think>","\u0074ext":"shown"}}]}`,
+		`{"meta":{"token":"private-test"},"meta":{},"ok":"\u003a"}`,
+		`{"GITHUB_TOKEN":"private-test","MY_API_KEY":"private-test","db_password":"private-test","app_secret":"private-test"}`,
+		`{"text":"export GITHUB_TOKEN=private-test\nAWS_SECRET_ACCESS_KEY=private-test"}`,
 		`{"id_token":"private-test","clientSecret":"private-test","auth_token":"private-test"}`,
 		"data: {\"content\":\"<thi\"}\n\ndata: {\"content\":\"nk>private-test</think>ok\"}\n\n",
 		`{"api\u005fkey":"private-test","password":"private-test","Authorization":"private-test","ok":9007199254740993}`,
@@ -322,7 +328,8 @@ func TestModelLogRetryTruncationAndTerminalMessage(t *testing.T) {
 		return &schema.Message{Usage: &schema.Usage{Known: true, InputTokens: 5, OutputTokens: 1},
 			Content: []schema.Block{{Type: schema.BlockThinking, Thinking: "private-test"}, {Type: schema.BlockText, Text: "ok"}}}, nil
 	})
-	stream, err := withModelCapture(provider, nil).Stream(ctx, &model.Request{})
+	m := withModelCapture(provider, nil)
+	stream, err := m.Stream(ctx, &model.Request{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,5 +364,31 @@ func TestModelLogRetryTruncationAndTerminalMessage(t *testing.T) {
 	detail, err := api.ReadModelLog(ctx, "test", "parent", last.ID)
 	if err != nil || detail.Final != "ok" || detail.Response != `{"content":"ok"}` {
 		t.Fatal("incorrect final text")
+	}
+
+	// Cross the pause boundary in each direction while a response is
+	// streaming. A request begun while paused must not appear on resume.
+	for _, pauseAtStart := range []bool{false, true} {
+		if err := api.SetModelLogsPaused(ctx, "test", "parent", pauseAtStart); err != nil {
+			t.Fatal(err)
+		}
+		stream, err := m.Stream(ctx, &model.Request{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e, err := stream.Recv(); err != nil || e.Type != model.EventTextDelta {
+			t.Fatalf("first event: %s, %v", e.Type, err)
+		}
+		if err := api.SetModelLogsPaused(ctx, "test", "parent", !pauseAtStart); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := model.Collect(stream, nil); err != nil {
+			t.Fatal(err)
+		}
+		_ = stream.Close()
+		after, err := api.ListModelLogs(ctx, "test", "parent")
+		if err != nil || len(after.Calls) != 2 || after.Calls[0].ID != last.ID {
+			t.Fatalf("call crossed the pause boundary (initially paused=%t): %v", pauseAtStart, err)
+		}
 	}
 }

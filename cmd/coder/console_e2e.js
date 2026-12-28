@@ -2381,6 +2381,7 @@ async function testPairedHost(cdp, tmp, model) {
       const response = await fetchWorkspaceFile(detail.task_id, 'output.csv', filePreview.versions(detail)[0].boundary_entry);
       return response.text();
     })()`), 'score\n37\n');
+    await testPairedLogs(cdp, base, token);
     await testFileHandoff(cdp, base, token, tmp);
     await testGitHandoff(cdp, tmp);
     await testAgentClone(cdp, tmp, home);
@@ -2579,6 +2580,40 @@ function stopChild(child) {
 function removeDirQuietly(dir) {
   if (!dir) return;
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+}
+
+// Inspect a real paired call through the console, then check the same
+// session directly on the independent service after each mutation.
+async function testPairedLogs(cdp, base, token) {
+  const until = (expression, label) => waitFor(() => cdp.evaluate(expression), label, 10000, 80);
+  const click = selector => clickControl(cdp, selector);
+  const [task, thread] = await cdp.evaluate(`(() => {
+    const host = agentIDs.identity(state.selected);
+    return [agentIDs.original(host, state.selected), agentIDs.original(host, state.selectedDetail.thread_id)];
+  })()`);
+  const index = () => apiRequest(base, token, '/coder/v1/tasks/' + encodeURIComponent(task) + '/logs?thread_id=' + encodeURIComponent(thread));
+  const original = await index();
+  assert(!original.paused && original.calls.length >= 2);
+  await click('#taskContextToggle');
+  await click('#openSessionLogs');
+  await until(`document.querySelector('.log-readable')?.textContent === 'Remote response finished.'`, 'paired model reply');
+  assert.equal(await cdp.evaluate(`document.querySelector('.log-item[aria-current=true]').dataset.id`), original.calls[0].id);
+  await click('.log-input');
+  await click('.log-raw');
+  await until(`document.querySelector('.log-source')?.textContent.includes('PAIRED_REPORT')`, 'paired model input');
+  await click('.log-pause');
+  await until(`document.querySelector('.log-pause:enabled')?.textContent === t('Resume logging')`, 'pause paired session');
+  assert.equal((await index()).paused, true);
+  await click('.log-remove');
+  await click('.log-clear');
+  await until(`document.querySelector('.log-list .log-empty') && !document.querySelector('.log-source')`, 'clear paired model logs');
+  const after = await index();
+  assert(after.paused && !after.calls.length);
+  await click('.log-events');
+  await until(`document.querySelector('.log-readable')?.textContent === 'Remote response finished.'`, 'preserved paired conversation');
+  await composerKey(cdp, 'Escape');
+  await until(`!document.querySelector('.session-logs')`, 'dismiss paired logs');
+  log('paired model input, output, pause, clear and preserved transcript validated');
 }
 
 // A fork inherits conversation history, never the parent's provider traffic.

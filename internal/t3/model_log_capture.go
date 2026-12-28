@@ -79,6 +79,18 @@ func (m *loggedModel) Stream(ctx context.Context, req *model.Request) (model.Str
 	if !ok {
 		return m.Model.Stream(ctx, req)
 	}
+	// Check before capture as well as at insertion. Resuming during an
+	// existing stream must never expose a request started while paused.
+	// Bound this read and skip capture on errors without failing the call.
+	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 250*time.Millisecond)
+	paused, err := scope.db.paused(check, scope.task, scope.thread)
+	cancel()
+	if err != nil {
+		slog.Warn("coder: model log setting unavailable, skipping capture")
+	}
+	if err != nil || paused {
+		return m.Model.Stream(ctx, req)
+	}
 	call := &loggedStream{ctx: ctx, scope: scope, info: m.Info(), keys: m.keys}
 	if rt := agent.RuntimeOf(ctx); rt != nil && rt.Thread != scope.thread {
 		call.agent = rt.Agent

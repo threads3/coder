@@ -149,15 +149,22 @@ func (s *Service) SetModelLogsPaused(ctx context.Context, task, thread string, p
 	return err
 }
 
+func (db *serviceModelLogs) paused(ctx context.Context, task, thread string) (bool, error) {
+	var paused bool
+	err := db.db.QueryRowContext(ctx, db.query("SELECT EXISTS("+modelLogPaused+")"), db.scope, task, modelLogThreadKey(thread)).Scan(&paused)
+	return paused, err
+}
+
 func (s *Service) ListModelLogs(ctx context.Context, task, thread string) (ModelLogIndex, error) {
 	db, err := s.modelLogStore()
 	if err != nil {
 		return ModelLogIndex{}, err
 	}
-	list := ModelLogIndex{Recording: db.recording, Calls: []ModelLogSummary{}}
-	if err := db.db.QueryRowContext(ctx, db.query("SELECT EXISTS("+modelLogPaused+")"), db.scope, task, modelLogThreadKey(thread)).Scan(&list.Paused); err != nil {
-		return list, err
+	paused, err := db.paused(ctx, task, thread)
+	if err != nil {
+		return ModelLogIndex{}, err
 	}
+	list := ModelLogIndex{Recording: db.recording, Paused: paused, Calls: []ModelLogSummary{}}
 	where, args := db.session(task, thread)
 	rows, err := db.db.QueryContext(ctx, db.query("SELECT summary FROM coder_service_model_logs"+where+
 		" AND recorded_ms > "+db.nowSQL()+"-? ORDER BY recorded_ms DESC,call_id DESC LIMIT ?"), append(args, modelLogTTL.Milliseconds(), modelLogPerThread)...)

@@ -15,7 +15,7 @@ const logHidden = "[redacted]"
 // provider errors. Free-form project content should still be treated as private.
 var (
 	logSecret      = regexp.MustCompile(`(?i)\b(?:bearer[ \t]+[a-z0-9._\x7e+/=-]+|basic[ \t]+[a-z0-9+/]{12,}={0,2}|sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)`)
-	logCredential  = regexp.MustCompile(`(?i)(\b(?:[a-z0-9_]*api[_-]?key|[a-z0-9_]*(?:password|secret|access_token|auth_token|refresh_token)|authorization|cookie|token|x-amz-signature|x-goog-signature|signature|sig|key)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&;,"']+)`)
+	logCredential  = regexp.MustCompile(`(?i)(\b(?:[a-z0-9_-]*api[_-]?key|[a-z0-9_-]*(?:password|secret|[_-]token|secret[_-](?:access[_-])?key)|authorization|cookie|token|x-amz-signature|x-goog-signature|signature|sig|key)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&;,"']+)`)
 	logURLAuth     = regexp.MustCompile(`(?i)(https?://)[^/\s@]+@`)
 	logThinking    = regexp.MustCompile(`(?is)<(?:think|thinking|foreign-thinking)>.*?(?:</(?:think|thinking|foreign-thinking)>|$)`)
 	logStreamEvent = regexp.MustCompile(`^(?:(?:event|id):\s*[a-zA-Z0-9_.-]+|retry:\s*[0-9]+|:\s*(?:keep-alive|ping|OPENROUTER PROCESSING)?)$`)
@@ -90,10 +90,38 @@ func logThinkingOptions(item any) bool {
 	return true
 }
 
+type logJSONScan struct {
+	fields    int
+	fragments *strings.Builder
+}
+
+// The standard decoder keeps only the last value of duplicate object keys.
+// Only return the original bytes if every field was inspected. In valid JSON
+// each colon outside a quoted string corresponds to exactly one field.
+func (scan logJSONScan) covers(raw string) bool {
+	if strings.Count(raw, ":") == scan.fields {
+		return true
+	}
+	quoted := false
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '\\':
+			i++ // An escape can only occur inside a valid string.
+		case '"':
+			quoted = !quoted
+		case ':':
+			if !quoted {
+				scan.fields--
+			}
+		}
+	}
+	return scan.fields == 0
+}
+
 // Do not store hidden reasoning, provider replay signatures or binary media.
 // Parse before filtering so JSON escapes cannot disguise field names. Leave
 // the original bytes alone when nothing changed, including number precision.
-func (f logFilter) clean(v any, fragments *strings.Builder, depth int) (any, bool) {
+func (f logFilter) clean(v any, scan *logJSONScan, depth int) (any, bool) {
 	if depth > 80 {
 		return logHidden, true
 	}
@@ -104,10 +132,11 @@ func (f logFilter) clean(v any, fragments *strings.Builder, depth int) (any, boo
 		return masked, masked != val
 	case []any:
 		for i, item := range val {
-			next, filtered := f.clean(item, fragments, depth+1)
+			next, filtered := f.clean(item, scan, depth+1)
 			val[i], changed = next, changed || filtered
 		}
 	case map[string]any:
+		scan.fields += len(val)
 		typ, _ := val["type"].(string)
 		typ = strings.ToLower(typ)
 		if val["thought"] == true || strings.Contains(typ, "thinking") || strings.Contains(typ, "reasoning") ||
@@ -124,21 +153,25 @@ func (f logFilter) clean(v any, fragments *strings.Builder, depth int) (any, boo
 				continue
 			}
 			k := strings.ToLower(strings.ReplaceAll(key, "-", "_"))
-			if fragments != nil {
+			if scan.fragments != nil {
 				switch k {
 				case "content", "text", "arguments", "delta", "partial_json":
 					if str, ok := item.(string); ok {
-						fragments.WriteString(str)
+						scan.fragments.WriteString(str)
 					}
 				}
 			}
+			if strings.HasSuffix(k, "_token") || strings.HasSuffix(k, "_password") ||
+				strings.HasSuffix(k, "_api_key") || strings.HasSuffix(k, "_secret") ||
+				strings.HasSuffix(k, "_secret_key") || strings.HasSuffix(k, "_secret_access_key") {
+				val[key], changed = logHidden, true
+				continue
+			}
 			switch k {
-			case "auth_token", "id_token", "privatekey", "accesstoken", "refreshtoken", "clientsecret",
-				"authorization", "x_auth_token", "x_access_token", "x_amz_signature", "x_goog_signature",
-				"api_token", "security_token", "token_secret", "access_key", "secret_access_key",
-				"aws_secret_access_key", "session_token", "bearer_token", "auth_header",
-				"proxy_authorization", "cookie", "set_cookie", "x_api_key", "api_key", "apikey",
-				"password", "secret", "token", "access_token", "refresh_token", "client_secret", "private_key",
+			case "privatekey", "accesstoken", "refreshtoken", "clientsecret", "authorization",
+				"x_amz_signature", "x_goog_signature", "token_secret", "access_key", "secret_key",
+				"secret_access_key", "auth_header", "proxy_authorization", "cookie", "set_cookie",
+				"api_key", "apikey", "password", "secret", "token", "private_key",
 				"signature", "thoughtsignature", "thought_signature", "reasoning_content", "reasoning_details",
 				"encrypted_content", "redacted_thinking", "reasoningcontent", "reasoningtext", "redactedcontent",
 				"thinking_signature", "reasoning_content_encrypted", "reasoning_text":
@@ -156,7 +189,7 @@ func (f logFilter) clean(v any, fragments *strings.Builder, depth int) (any, boo
 					continue
 				}
 			}
-			next, filtered := f.clean(item, fragments, depth+1)
+			next, filtered := f.clean(item, scan, depth+1)
 			val[key], changed = next, changed || filtered
 		}
 	}
@@ -173,9 +206,9 @@ func (f logFilter) json(raw string, fragments *strings.Builder) (string, bool) {
 	if d.Decode(&value) != nil {
 		return logHidden, true
 	}
-	safe, changed := f.clean(value, fragments, 0)
-	if !changed {
-		// Raw JSON can include duplicate keys that the decoder discarded.
+	scan := logJSONScan{fragments: fragments}
+	safe, changed := f.clean(value, &scan, 0)
+	if !changed && scan.covers(raw) {
 		for _, key := range f.keys {
 			if key != "" && strings.Contains(raw, key) {
 				return logHidden, true
