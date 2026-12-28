@@ -1,110 +1,5 @@
 'use strict';
 
-// This is an independent view of saved, public conversation events. Never
-// synthesize a missing exchange from these entries, expose private blocks,
-// or render an entire durable step (which can contain internal state).
-function sessionLogEvents(branch, prompts) {
-  const rows = [], approvals = new Map();
-  const json = value => JSON.stringify(value, null, 2);
-  for (const entry of branch) {
-    let position = 0;
-    const add = (title, icon, body) => {
-      if (body) rows.push({ id:entry.id + '/' + position++, time:entry.time, title, icon, body });
-    };
-    const data = entry.data || {};
-    if (entry.type === 'await' && approvalPrompt(data.prompt)) {
-      approvals.set(data.key, data.prompt.tool);
-      add(t('Approval requested'), 'shield', data.prompt.tool);
-    }
-    if (entry.type === 'resume' && approvals.has(data.key)) {
-      const decision = data.value?.decision || data.value?.type;
-      const labels = new Map([
-        ['approve', t('Approved')], ['reject', t('Declined')], ['edit', t('Approved with edits')],
-        ['respond', t('Replied without running')], ['approve-session', t('Allowed for this task')],
-      ]);
-      add(t('Approval decision'), 'shield', [approvals.get(data.key), labels.get(decision)].filter(Boolean).join(' · '));
-      approvals.delete(data.key);
-    }
-    const msg = transcriptMessage(entry);
-    if (!['assistant','user'].includes(msg?.role) || !Array.isArray(msg.content)) continue;
-    const prompt = prompts.get(entry.id);
-    const assistant = msg.role === 'assistant';
-    const title = assistant ? t('Saved reply') : entry.type === 'injected' || prompt?.text === null ? t('Task input') : t('You');
-    let usedPrompt = false;
-    for (const block of msg.content) {
-      if (block?.type === 'text') {
-        const operator = !assistant && typeof prompt?.text === 'string';
-        if (!operator || !usedPrompt) add(title, assistant ? 'output' : 'input', operator ? prompt.text : block.text);
-        usedPrompt = true;
-      } else if (block?.type === 'tool_use') {
-        add(t('Tool request'), 'terminal', [block.tool_name, json(block.input)].filter(Boolean).join('\n'));
-      } else if (block?.type === 'tool_result') {
-        const result = Array.isArray(block.content) ? block.content.filter(item => item?.type === 'text').map(item => item.text).join('\n') : '';
-        // The approved input can differ from the model's original request.
-        // A policy block has no executed input.
-        const actual = !block.source && block.input && typeof block.input === 'object'
-          ? t('Executed input') + '\n' + json(block.input) + '\n\n' : '';
-        add(t('Tool result'), block.is_error ? 'warning' : 'terminal', actual + (result || block.source || t('No text output')));
-      }
-    }
-  }
-  return rows.reverse();
-}
-
-// A reading aid for common provider shapes. Unknown fields always stay
-// accessible as sent. In particular, raw copy never re-serializes JSON.
-function logInputSections(raw) {
-  let payload;
-  try { payload = JSON.parse(raw); } catch (_) { return []; }
-  if (!payload || Array.isArray(payload) || typeof payload !== 'object') return [];
-  const parts = [];
-  const names = new Map([
-    ['system', t('System instructions')], ['developer', t('Developer instructions')], ['user', t('User input')],
-    ['model', t('Model reply')], ['assistant', t('Model reply')], ['tool', t('Tool result')],
-  ]);
-  const add = (label, value, show) => {
-    const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
-    if (text) parts.push({ label, text, show });
-  };
-  for (const key of ['system', 'instructions', 'systemInstruction']) {
-    if (key in payload) {
-      add(t('System instructions'), payload[key], false);
-      delete payload[key];
-    }
-  }
-  for (const key of ['messages', 'input', 'contents']) {
-    const messages = payload[key];
-    if (!Array.isArray(messages)) continue;
-    const latestUser = messages.findLastIndex(msg => msg?.role === 'user');
-    messages.forEach((msg, i) => {
-      const role = typeof msg?.role === 'string' ? msg.role : key;
-      let label = names.get(role) || role;
-      let value = msg;
-      if (Array.isArray(msg?.tool_calls)) {
-        label = t('Tool request');
-        // Decode the provider's JSON-in-JSON arguments only for reading.
-        for (const call of msg.tool_calls) {
-          if (typeof call?.function?.arguments !== 'string') continue;
-          try { call.function.arguments = JSON.parse(call.function.arguments); } catch (_) {}
-        }
-      } else if (Object.keys(msg || {}).every(k => ['role', 'content'].includes(k))) {
-        if (typeof msg?.content === 'string' && msg.content) value = msg.content;
-        if (Array.isArray(msg?.content) && msg.content.length && msg.content.every(b => b?.type === 'text' && typeof b.text === 'string')) {
-          value = msg.content.map(b => b.text).join('\n');
-        }
-      }
-      add(label, value, i === latestUser || i >= messages.length-2 && !['system','developer'].includes(role));
-    });
-    delete payload[key];
-  }
-  if (Array.isArray(payload.tools)) {
-    add(t('Tool definitions ({count})', {count:payload.tools.length}), payload.tools, false);
-    delete payload.tools;
-  }
-  if (Object.keys(payload).length) add(t('Request parameters'), payload, parts.length === 0);
-  return parts;
-}
-
 function createSessionLogs() {
   const trigger = $('openSessionLogs');
   trigger.prepend(workIcon('activity'));
@@ -128,7 +23,13 @@ function createSessionLogs() {
     let calls = [], events = [], selected = '', bodies = null;
     let section = 'calls', direction = 'response', raw = false, first = true;
     let indexRequest, detailRequest, error = '', timer, recording = false, paused = false;
-    let hits = [], hit = 0, displayed = '', follow = true;
+    let displayed = '', follow = true, hit = 0, hits = null, detailKey = '';
+    const readings = new Map();
+    const sections = { calls:{}, events:{} };
+    const narrow = matchMedia('(max-width: 760px)');
+    const clock = new Intl.DateTimeFormat([], {
+      month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23',
+    });
     const dialog = el('dialog', 'session-logs');
     dialog.setAttribute('aria-labelledby', 'sessionLogTitle');
 
@@ -157,9 +58,12 @@ function createSessionLogs() {
     function dispose() {
       if (current !== view) return;
       current = null;
+      unmark();
       indexRequest?.abort();
       detailRequest?.abort();
       clearTimeout(timer);
+      narrow.removeEventListener('change', updateWidth);
+      resize.disconnect();
       bodies = null;
       dialog.close();
       dialog.remove();
@@ -172,33 +76,80 @@ function createSessionLogs() {
     const name = el('div', 'log-name');
     const title = el('h2', '', t('Session logs'));
     title.id = 'sessionLogTitle';
-    name.append(title, el('span', '', selectedTitle()));
+    const taskTitle = el('span', '', selectedTitle());
+    taskTitle.title = taskTitle.textContent;
+    name.append(title, taskTitle);
     const reload = button('log-refresh', t('Refresh logs'), () => refresh(true), 'repeat', true);
     const dismiss = button('log-close', t('Close'), dispose, 'close', true);
-    header.append(workIcon('activity'), name, reload, dismiss);
+    const expand = button('log-expand', t('Enlarge logs'), () => {
+      const full = dialog.classList.toggle('log-full');
+      expand.replaceChildren(workIcon(full ? 'shrink' : 'expand'));
+      expand.title = full ? t('Restore window') : t('Enlarge logs');
+      expand.setAttribute('aria-label', expand.title);
+    }, 'expand', true);
+    const logo = el('span', 'log-brand');
+    logo.append(workIcon('activity'));
+    header.append(logo, name, reload, expand, dismiss);
 
     const modes = el('div', 'log-modes');
     const modelTab = button('log-calls', t('Model calls'), () => changeSection('calls'));
     const eventsTab = button('log-events', t('Session events'), () => changeSection('events'));
+    const callCount = el('span', 'log-count');
+    modelTab.append(callCount);
     modes.append(modelTab, eventsTab);
+    const pick = button('log-pick', '', () => setPicker(!pickerOpen()), 'list');
+    pick.setAttribute('aria-controls', 'logBrowser');
+    const browser = el('div', 'log-browser');
+    browser.id = 'logBrowser';
+    const filterBox = el('div', 'log-filter');
+    const filter = el('input');
+    filter.type = 'search';
+    filter.maxLength = 100;
+    filter.autocomplete = 'off';
+    filter.spellcheck = false;
+    filter.addEventListener('input', () => {
+      follow = false;
+      sections[section].filter = filter.value;
+      drawIndex();
+    });
+    filter.addEventListener('keydown', event => {
+      if (event.isComposing || !['Enter','ArrowDown'].includes(event.key)) return;
+      event.preventDefault();
+      const first = list.querySelector('button');
+      first?.focus();
+      if (event.key === 'Enter' || !pickerOpen()) first?.click();
+    });
+    const shortcut = el('kbd', '', '/');
+    shortcut.setAttribute('aria-hidden', 'true');
+    filter.setAttribute('aria-keyshortcuts', '/');
+    filterBox.append(workIcon('search'), filter, shortcut);
     const list = el('div', 'log-list');
     const aside = el('div', 'log-index');
-    aside.append(modes, list);
+    list.addEventListener('keydown', navigate);
+    list.addEventListener('wheel', () => { follow = false; }, {passive:true});
+    browser.append(filterBox, list);
+    aside.append(modes, pick, browser);
 
     const pane = el('div', 'log-detail');
     const meta = el('div', 'log-meta');
     const tools = el('div', 'log-tools');
     const output = button('log-output', t('Model output'), () => switchBody('response'), 'output');
     const input = button('log-input', t('Model input'), () => switchBody('request'), 'input');
-    const toggle = button('log-raw', t('Raw'), () => { follow = false; raw = !raw; renderBody(); }, 'code');
-    const find = button('log-find', t('Find in raw text'), () => search(), 'search', true);
+    const toggle = button('log-raw', t('Raw'), () => {
+      follow = false;
+      raw = !raw;
+      renderBody();
+    }, 'code');
+    const find = button('log-find', t('Find in this view'), () => search(), 'search', true);
     const copy = el('div', 'log-copy');
-    tools.append(input, output, toggle, find, copy);
+    const tabs = el('div', 'log-tabs');
+    tabs.append(input, output);
+    tools.append(tabs, toggle, find, copy);
     const searchRow = el('div', 'log-search');
     const field = el('input');
     field.type = 'search';
     field.maxLength = 160;
-    field.placeholder = t('Find in raw text');
+    field.placeholder = t('Find in this view');
     field.setAttribute('aria-label', field.placeholder);
     field.autocomplete = 'off';
     field.spellcheck = false;
@@ -207,29 +158,52 @@ function createSessionLogs() {
     const prev = button('log-prev', t('Previous match'), () => move(-1), 'send', true);
     const next = button('log-next', t('Next match'), () => move(1), 'send', true);
     const endFind = button('log-end-find', t('Close search'), () => { resetSearch(); find.focus(); }, 'close', true);
-    searchRow.append(field, position, prev, next, endFind);
+    searchRow.append(workIcon('search'), field, position, prev, next, endFind);
     searchRow.hidden = true;
     const note = el('div', 'log-note');
     const content = el('div', 'log-body');
     content.tabIndex = 0;
     content.setAttribute('role', 'region');
     content.setAttribute('aria-label', t('Log details'));
-    pane.append(meta, tools, searchRow, note, content);
+    content.addEventListener('pointerdown', () => { follow = false; });
+    content.addEventListener('keydown', () => { follow = false; });
+    pane.append(meta, tools, searchRow, content);
+    // Reflow can move the active hit by hundreds of lines on rotation or
+    // when maximizing the dialog. Do not disturb normal reading on resize.
+    let lastWidth = 0;
+    const resize = new ResizeObserver(() => {
+      const width = content.clientWidth;
+      if (width && width !== lastWidth && hits?.count) move(0);
+      if (width) lastWidth = width;
+    });
+    resize.observe(content);
     const main = el('div', 'log-main');
     main.append(aside, pane);
 
     const foot = el('div', 'log-footer');
+    const info = button('log-info', t('Log policy'), () => {
+      info.setAttribute('aria-expanded', String(foot.classList.toggle('log-show-info')));
+    }, 'shield');
+    info.setAttribute('aria-expanded', 'false');
+    info.setAttribute('aria-controls', 'logPolicy');
     const status = el('span');
+    status.id = 'logPolicy';
     status.setAttribute('role', 'status');
     const pause = button('log-pause', '', togglePause);
     pause.hidden = true;
-    const remove = button('log-remove', t('Clear model logs'), () => confirmClear(true));
+    const remove = button('log-remove', t('Clear model logs'), () => confirmClear(true), 'trash');
     const confirm = el('div', 'log-confirm');
     const cancel = button('log-cancel', t('Cancel'), () => confirmClear(false));
     const clear = button('log-clear', t('Confirm clear'), clearLogs);
-    confirm.append(el('span', '', t('Delete saved model calls for this session? Messages and running tasks are unaffected.')), cancel, clear);
+    const confirmation = el('span', '', t('Delete saved model calls for this session? Messages and running tasks are unaffected.'));
+    confirmation.id = 'logClearMessage';
+    cancel.setAttribute('aria-describedby', confirmation.id);
+    clear.setAttribute('aria-describedby', confirmation.id);
+    confirm.append(workIcon('warning'), confirmation, cancel, clear);
     confirm.hidden = true;
-    foot.append(workIcon('shield'), status, pause, remove);
+    remove.title = t('Clear model logs');
+    remove.setAttribute('aria-label', remove.title);
+    foot.append(workIcon('shield'), status, info, pause, remove);
     dialog.append(header, main, foot, confirm);
     dialog.addEventListener('close', dispose);
     dialog.addEventListener('click', event => {
@@ -239,17 +213,50 @@ function createSessionLogs() {
       }
     });
     dialog.addEventListener('keydown', event => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f' && displayed) {
+      // Keep conversation shortcuts and the global launcher behind the modal.
+      event.stopPropagation();
+      if (event.isComposing) return;
+      const command = event.metaKey || event.ctrlKey;
+      const key = event.key.toLowerCase();
+      if ((key === '/' && !command && event.target.tagName !== 'INPUT' || command && key === 'k' ||
+           pickerOpen() && command && key === 'f') && !filterBox.hidden && confirm.hidden) {
+        event.preventDefault();
+        if (narrow.matches) setPicker(true, false);
+        filter.focus();
+        filter.select();
+        return;
+      }
+      if (event.key === 'Escape' && !confirm.hidden) {
+        event.preventDefault();
+        confirmClear(false);
+        return;
+      }
+      if (event.key === 'Escape' && browser.contains(event.target) && filter.value) {
+        event.preventDefault();
+        filter.value = '';
+        filter.dispatchEvent(new Event('input'));
+        filter.focus();
+        return;
+      }
+      if (pickerOpen()) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          setPicker(false);
+        }
+        return;
+      }
+      if (command && key === 'f' && displayed) {
         event.preventDefault();
         search();
       }
-      if (event.key === 'Escape' && (!confirm.hidden || !searchRow.hidden)) {
+      if (event.key === 'Escape' && !searchRow.hidden) {
         event.preventDefault();
-        if (!confirm.hidden) confirmClear(false);
-        else endFind.click();
+        endFind.click();
       }
     });
     document.body.append(dialog);
+    narrow.addEventListener('change', updateWidth);
+    updateWidth();
     dialog.showModal();
     dismiss.focus();
     refresh(true);
@@ -257,21 +264,22 @@ function createSessionLogs() {
     function stamp(when) {
       const date = new Date(when);
       if (!when || !Number.isFinite(date.getTime())) return '';
-      return date.toLocaleString([], { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23' });
+      return clock.format(date);
     }
     function duration(ms) {
       return ms < 1000 ? ms + '\u00a0ms' : (ms/1000).toFixed(1) + '\u00a0s';
     }
+    function limited(call) {
+      return call.state === 'received' && ['max_tokens','refusal'].includes(call.stop_reason);
+    }
     function callStatus(call) {
+      if (limited(call)) return call.stop_reason === 'refusal' ? t('Model declined') : t('Output limit reached');
       return ({ received:t('Response received'), failed:t('Request failed'), interrupted:t('Interrupted'), retry:t('Retried') })[call.state] || t('Unknown');
     }
     function callLabel(call) {
-      if (call.state !== 'received') return callStatus(call);
+      if (call.state !== 'received' || limited(call)) return callStatus(call);
       if (call.tool) return t('Tool request') + ' · ' + call.tool;
-      return ({
-        tool_use:t('Tool request'), max_tokens:t('Output limit reached'),
-        refusal:t('Model declined'), end_turn:t('Model reply'),
-      })[call.stop_reason] || t('Model reply');
+      return call.stop_reason === 'tool_use' ? t('Tool request') : t('Model reply');
     }
     function volume(bytes) {
       return bytes < 1024 ? bytes + '\u00a0B' : bytes < 1048576 ? (bytes/1024).toFixed(1) + '\u00a0KiB' : (bytes/1048576).toFixed(1) + '\u00a0MiB';
@@ -283,41 +291,103 @@ function createSessionLogs() {
       return sessionLogEvents(branch, keyedOperatorPrompts(branch));
     }
     function rows() { return section === 'calls' ? calls : events; }
+    function pickerOpen() {
+      return narrow.matches && pick.getAttribute('aria-expanded') === 'true';
+    }
+    function updateWidth() {
+      const moveFocus = narrow.matches && browser.contains(document.activeElement);
+      setPicker(false, false);
+      if (moveFocus) pick.focus();
+    }
+    function setPicker(show, focus = true) {
+      pick.hidden = !narrow.matches;
+      pick.setAttribute('aria-expanded', String(show));
+      browser.hidden = narrow.matches && !show;
+      pane.hidden = show;
+      dialog.classList.toggle('log-choosing', show);
+      if (show) markSelected();
+      if (focus && narrow.matches) {
+        (show ? list.querySelector('[aria-current=true]') || filter : pick).focus({ preventScroll:true });
+      }
+    }
     function changeSection(which) {
-      if (section === which) return;
+      if (section === which || clear.disabled) return;
       if (!confirm.hidden) confirmClear(false);
       section = which;
-      follow = true;
-      events = readEvents();
+      follow = false;
+      filter.value = sections[which].filter || '';
+      if (which === 'events') events = readEvents();
       drawIndex();
-      choose(rows()[0]);
+      choose(rows().find(item => item.id === sections[which].id) || rows()[0]);
+    }
+    function navigate(event) {
+      if (event.altKey || event.metaKey || event.ctrlKey) return;
+      const options = [...list.querySelectorAll('button')];
+      const at = options.indexOf(event.target);
+      if (at < 0) return;
+      const to = new Map([['Home',0], ['End',options.length-1], ['ArrowDown',at+1], ['ArrowUp',at-1]]).get(event.key);
+      if (to === undefined) return;
+      event.preventDefault();
+      const target = options[to];
+      if (!target) return;
+      target.focus();
+      if (!pickerOpen()) target.click();
     }
     function drawIndex() {
       const models = section === 'calls';
       pressed(modelTab, models);
       pressed(eventsTab, !models);
+      callCount.textContent = String(calls.length);
       const items = rows();
+      filterBox.hidden = !items.length;
+      filter.placeholder = models ? t('Filter by model, tool or status') : t('Filter session events');
+      filter.setAttribute('aria-label', filter.placeholder);
+      const term = filter.value.trim().toLowerCase();
       const focus = list.contains(document.activeElement) && document.activeElement.dataset.id;
-      list.replaceChildren();
-      for (const item of items) {
+      const multiple = models && items.some(r => r.model !== items[0].model);
+      const fragment = document.createDocumentFragment();
+      let refocus;
+      items.forEach((item,i) => {
+        const title = models ? callLabel(item) : item.title;
+        const time = stamp(models ? item.started_at : item.time);
+        const number = '#' + (items.length - i);
+        if (term) {
+          const match = models ? [title,number,time,item.model,item.provider,item.agent,item.tool,callStatus(item),
+            item.stop_reason,item.state,item.http_status && 'HTTP ' + item.http_status] : [title, time, item.tool, item.notice, item.body];
+          if (!match.some(value => value && String(value).toLowerCase().includes(term))) return;
+        }
         const row = button('log-item', '', () => {
           follow = false;
+          if (pickerOpen()) setPicker(false);
           if (selected !== item.id || !displayed) choose(item);
         });
         row.dataset.id = item.id;
-        const heading = el('span', 'log-item-heading');
-        const icon = models ? (item.state !== 'received' ? 'warning' : item.tool ? 'terminal' : 'output') : item.icon;
-        heading.append(workIcon(icon), el('span', '', models ? callLabel(item) : item.title));
+        const icon = models ? (item.state !== 'received' || limited(item) ? 'warning' : item.tool ? 'terminal' : 'output') : item.icon;
+        const symbol = el('span', 'log-icon');
+        symbol.append(workIcon(icon));
+        row.dataset.kind = icon;
         if (models) row.dataset.state = item.state;
-        row.append(heading, el('span', 'log-item-sub', models
-          ? stamp(item.started_at) + ' · ' + duration(item.duration_ms)
-          : stamp(item.time)));
-        row.append(el('span', 'log-excerpt', models ? item.model : item.body.slice(0,100)));
-        row.title = models ? [item.provider, item.model, item.stop_reason].filter(Boolean).join(' · ') : item.title;
-        list.append(row);
-        if (focus === item.id) row.focus({preventScroll:true});
+        const heading = el('span', 'log-item-heading', title);
+        const side = el('span', 'log-item-sub', models ? duration(item.duration_ms) : time.slice(-8));
+        const excerpt = models ? [number, time, multiple && item.model].filter(Boolean).join('  ·  ') : item.preview || logPreview(item.body);
+        row.append(symbol, heading, side, el('span', 'log-excerpt', excerpt));
+        row.title = models ? [item.provider, item.model, item.http_status && 'HTTP ' + item.http_status, item.stop_reason].filter(Boolean).join(' · ') : time;
+        fragment.append(row);
+        if (focus === item.id) refocus = row;
+      });
+      if (!fragment.childElementCount) {
+        const message = items.length ? t('No matches') : models ? t('No saved calls') : t('No events yet');
+        const empty = el('div','log-empty',message);
+        if (items.length) empty.append(button('log-reset-filter', t('Clear filter'), () => {
+          filter.value = '';
+          filter.dispatchEvent(new Event('input'));
+          filter.focus();
+        }));
+        fragment.append(empty);
       }
-      if (!items.length) list.append(el('span','log-empty', models ? t('No saved calls') : t('No events yet')));
+      list.replaceChildren(fragment);
+      markSelected(false);
+      refocus?.focus({preventScroll:true});
       footer();
     }
     function savingStatus() {
@@ -326,8 +396,10 @@ function createSessionLogs() {
       return '';
     }
     function footer() {
-      remove.hidden = !calls.length || section !== 'calls';
+      remove.hidden = !calls.length || section !== 'calls' || !!error;
       pause.hidden = !recording || !!error || (section !== 'calls' && !paused);
+      foot.dataset.tone = error ? 'error' : paused || !recording ? 'paused' : '';
+      info.hidden = section !== 'calls' || !!error || paused || !recording || !calls.length;
       pause.textContent = paused ? t('Resume logging') : t('Pause logging');
       status.textContent = error || savingStatus() || (section === 'events'
         ? calls.length ? t('Recent messages, tool activity and approvals from this session.') : t('Only saved events are available. Continue the conversation to see new model calls.')
@@ -368,6 +440,7 @@ function createSessionLogs() {
       foot.hidden = show;
       reload.disabled = show;
       if (show) {
+        if (pickerOpen()) setPicker(false, false);
         clearTimeout(timer);
         indexRequest?.abort();
       } else if (!error) scheduleRefresh();
@@ -377,11 +450,16 @@ function createSessionLogs() {
       if (!alive() || clear.disabled || confirm.hidden) return;
       clear.disabled = cancel.disabled = eventsTab.disabled = true;
       try {
-        await api(base + '/clear', {method:'POST',body:{thread_id:thread}});
+        const result = await api(base + '/clear', {method:'POST',body:{thread_id:thread}});
         if (!alive()) return;
+        if (result?.cleared !== true) throw new Error();
         confirm.hidden = true;
         foot.hidden = false;
         calls = [];
+        filter.value = '';
+        sections.calls = {};
+        detailKey = '';
+        readings.clear();
         follow = true;
         drawIndex();
         choose();
@@ -394,17 +472,34 @@ function createSessionLogs() {
         clear.disabled = false;
         confirmClear(false);
         footer();
+        reload.focus();
       } finally {
         clear.disabled = cancel.disabled = eventsTab.disabled = false;
       }
     }
 
-    function placeholder(message) {
-      displayed = '';
-      content.replaceChildren(el('div', 'log-empty', message));
+    function placeholder(message, item, {retry = false, pending = false} = {}) {
+      detailKey = displayed = '';
+      pane.classList.toggle('log-event-pane', section === 'events');
+      if (pending) {
+        // Keep the toolbar and query in place when stepping through calls.
+        unmark();
+        hits = null;
+        position.textContent = '';
+        copy.hidden = true;
+        tabs.hidden = toggle.hidden = false;
+        pressed(input, direction === 'request');
+        pressed(output, direction === 'response');
+        input.disabled = output.disabled = find.disabled = toggle.disabled = true;
+        prev.disabled = next.disabled = true;
+      } else resetSearch();
+      const empty = el('div', 'log-empty');
+      empty.append(workIcon(retry ? 'warning' : 'activity'), el('div', '', message));
+      if (retry && item) empty.append(button('log-retry', t('Retry'), () => choose(item)));
+      content.replaceChildren(empty);
       meta.replaceChildren();
-      tools.hidden = note.hidden = true;
-      resetSearch();
+      if (item) showMeta(item);
+      tools.hidden = !pending;
     }
     async function refresh(manual) {
       if (!alive() || !confirm.hidden) return;
@@ -417,7 +512,8 @@ function createSessionLogs() {
       if (first) {
         pressed(modelTab, true);
         pressed(eventsTab, false);
-        remove.hidden = true;
+        filterBox.hidden = remove.hidden = true;
+        pick.disabled = true;
         placeholder(t('Loading logs…'));
       }
       try {
@@ -434,20 +530,21 @@ function createSessionLogs() {
         const items = rows();
         const changed = items.length !== previous.length || items.some((item, i) => item.id !== previous[i].id);
         if (manual || first || changed) {
-          const newest = first || !selected || (follow && searchRow.hidden && content.scrollTop === 0 && !list.contains(document.activeElement));
+          const newest = first || !selected || (follow && !pickerOpen() && searchRow.hidden && content.scrollTop === 0 && !list.contains(document.activeElement));
           const target = !newest && items.find(item => item.id === selected) || items[0];
           drawIndex();
           if (first || target?.id !== selected || (manual && !displayed)) choose(target);
-          else markSelected();
+          else markSelected(false);
         }
         footer();
       } catch (err) {
         if (!alive() || controller.signal.aborted) return;
         error = err.status === 409 ? t('The session changed. Reopen it to see current logs.') : t('Model logs unavailable. Refresh or check the agent version.');
-        if (manual || first || err.status === 409) {
+        if (first || err.status === 409 || err.status === 404 || err.status === 403 || err.status === 401) {
           calls = [];
           events = readEvents();
-          section = events.length ? 'events' : 'calls';
+          section = events.length && err.status !== 409 ? 'events' : 'calls';
+          filter.value = sections[section].filter || '';
           drawIndex();
           choose(rows()[0]);
         }
@@ -462,28 +559,53 @@ function createSessionLogs() {
         }
       }
     }
-    function markSelected() {
+    function markSelected(reveal = true) {
+      let activeRow;
       for (const row of list.querySelectorAll('.log-item')) {
         const active = row.dataset.id === selected;
         row.setAttribute('aria-current', String(active));
-        if (active) row.scrollIntoView({block:'nearest',inline:'nearest'});
+        row.tabIndex = active ? 0 : -1;
+        if (active) activeRow = row;
       }
+      if (activeRow && reveal) activeRow.scrollIntoView({block:'nearest',inline:'nearest'});
+      const firstRow = list.querySelector('.log-item');
+      if (!activeRow && firstRow) firstRow.tabIndex = 0;
+      const item = rows().find(row => row.id === selected);
+      const models = section === 'calls';
+      const short = item && (models ? callLabel(item) : item.title);
+      pick.replaceChildren(workIcon('list'), el('span', '', short || (models ? t('No saved calls') : t('No events yet'))));
+      if (item) pick.append(el('span', 'log-item-sub', [rows().length-rows().indexOf(item), rows().length].join(' / ')));
+      pick.append(workIcon('next'));
+      pick.disabled = !rows().length;
+      if (pick.disabled && pickerOpen()) setPicker(false, false);
+    }
+
+    // Keep only UI state, never a second copy of the body or an offscreen DOM.
+    function remember() {
+      if (!detailKey) return;
+      readings.set(detailKey, {
+        offset:content.scrollTop, expanded:[...content.querySelectorAll('.log-group')].map(group => group.open),
+        formatted:content.querySelector('.log-format')?.getAttribute('aria-pressed') === 'true',
+      });
+      detailKey = '';
     }
     async function choose(item) {
+      remember();
       detailRequest?.abort();
       bodies = null;
-      selected = item?.id || '';
+      selected = sections[section].id = item?.id || '';
       markSelected();
       if (!item) {
         placeholder(error || (section === 'calls' ? savingStatus() || t('Requests and responses appear after a model call ends. Older conversations may only have session events.') : t('No events yet')));
         return;
       }
       if (section === 'events') {
+        resetSearch();
         renderBody();
         return;
       }
       const controller = detailRequest = new AbortController();
-      placeholder(t('Loading logs…'));
+      placeholder(t('Loading logs…'), item, {pending:true});
       try {
         const data = await api(path+'&call_id='+encodeURIComponent(item.id), {signal:controller.signal});
         if (!alive() || controller.signal.aborted) return;
@@ -492,7 +614,7 @@ function createSessionLogs() {
         renderBody();
       } catch (err) {
         if (!alive() || controller.signal.aborted) return;
-        placeholder(err.status === 404 ? t('This call expired or was cleared. Refresh to update the list.') : t('Could not load this call. Try refreshing.'));
+        placeholder(err.status === 404 ? t('This call expired or was cleared. Refresh to update the list.') : t('Could not load this call. Try refreshing.'), item, {retry:err.status !== 404});
       }
     }
 
@@ -502,119 +624,213 @@ function createSessionLogs() {
       direction = which;
       renderBody();
     }
-    function renderBody() {
-      const item = rows().find(row => row.id === selected);
-      if (!item) return;
+    function showMeta(item) {
       const model = section === 'calls';
-      if (model && !bodies) return;
-      resetSearch();
-      content.replaceChildren();
-      content.scrollTop = 0;
-      tools.hidden = false;
-      const request = direction === 'request';
-      input.hidden = output.hidden = toggle.hidden = !model;
-      pressed(input, request);
-      pressed(output, !request);
-      meta.replaceChildren();
       const title = el('div','log-model');
-      title.append(el('strong','',model ? [item.provider, item.model].filter(Boolean).join(' / ') : item.title));
-      if (model) {
-        const stateLabel = el('span','log-state', callStatus(item));
-        stateLabel.dataset.state = item.state;
-        stateLabel.title = item.stop_reason || '';
-        title.append(stateLabel);
+      const heading = el('strong','', model ? item.model || item.provider : item.title);
+      heading.title = heading.textContent;
+      title.append(heading);
+      if (model && item.model && item.provider && item.model !== item.provider) title.append(el('span','log-provider',item.provider));
+      const facts = el('div','log-facts');
+      function fact(value, icon) {
+        if (!value) return;
+        const part = el('span','',value);
+        if (icon) part.prepend(workIcon(icon));
+        facts.append(part);
       }
-      const facts = [stamp(model ? item.started_at : item.time)];
+      fact(stamp(model ? item.started_at : item.time));
       if (model) {
-        if (item.agent) facts.push(item.agent);
-        if (item.attempt > 1) facts.push(t('Attempt {n}',{n:item.attempt}));
-        if (item.http_status) facts.push('HTTP ' + item.http_status);
-        facts.push(duration(item.duration_ms));
+        const stateLabel = el('span', 'log-state', callStatus(item));
+        stateLabel.dataset.state = limited(item) ? 'limited' : item.state;
+        stateLabel.title = item.stop_reason || '';
+        stateLabel.prepend(workIcon(stateLabel.dataset.state === 'received' ? 'passed' : 'warning'));
+        title.append(stateLabel);
+        if (item.agent) fact(item.agent);
+        if (item.attempt > 1) fact(t('Attempt {n}',{n:item.attempt}));
+        fact(duration(item.duration_ms), 'pending');
+        if (item.http_status) fact('HTTP ' + item.http_status);
         const u = item.usage;
         if (u?.known) {
-          const n = u.input_tokens + (u.cache_read_tokens || 0) + (u.cache_write_tokens || 0);
-          facts.push(t('{input} in · {output} out (tokens)', { input:n.toLocaleString(), output:u.output_tokens.toLocaleString() }));
+          const n = (u.input_tokens || 0) + (u.cache_read_tokens || 0) + (u.cache_write_tokens || 0);
+          fact(t('{input} in · {output} out (tokens)', { input:n.toLocaleString(), output:(u.output_tokens || 0).toLocaleString() }));
+        } else {
+          fact(t('{input} sent · {output} received', {input: volume(item.request_bytes), output: volume(item.response_bytes)}));
         }
-        if (!u?.known) facts.push(t('{input} sent · {output} received', {input: volume(item.request_bytes), output: volume(item.response_bytes)}));
+        const truncated = item[direction+'_truncated'];
+        const filtered = item[direction+'_filtered'];
+        const notices = [];
+        if (truncated) notices.push(t('The capture limit was reached. Some data was omitted.'));
+        if (filtered) notices.push(t('Private or unsupported fields were hidden.'));
+        note.hidden = !notices.length;
+        note.classList.toggle('log-truncated', !!truncated);
+        note.title = notices.join(' ');
+        note.replaceChildren(workIcon(truncated ? 'warning' : 'shield'), el('span','', [
+          truncated && t('Truncated'), filtered && t('Some fields hidden'),
+        ].filter(Boolean).join(' · ')));
+        facts.append(note);
       }
-      meta.append(title, el('div', 'log-facts', facts.filter(Boolean).join('  ·  ')));
-
-      const source = model ? bodies[direction] : item.body;
-      const sections = model && request && !raw ? logInputSections(source) : [];
-      const showRaw = model && (raw || !(request ? sections.length : bodies.final));
-      pressed(toggle, showRaw);
-      const canRead = model && (request ? source && source !== '[redacted]' : bodies.final);
-      toggle.disabled = !canRead;
-      displayed = model && !request && !showRaw ? bodies.final : source;
-      const warnings = [];
-      if (model && item[direction+'_truncated']) warnings.push(t('The capture limit was reached. Some data was omitted.'));
-      if (model && item[direction+'_filtered']) warnings.push(t('Private or unsupported fields were hidden.'));
-      note.hidden = !warnings.length;
-      note.textContent = warnings.join(' ');
-      const label = model && (request || showRaw) ? t('Copy raw text') : t('Copy');
-      copy.replaceChildren(copyButton(() => displayed, label, label, true));
-      copy.hidden = !displayed || displayed === '[redacted]';
-      find.disabled = copy.hidden;
-      if (!displayed) {
-        content.append(el('div','log-empty',request ? t('No request body captured') : t('No response body captured')));
-      } else if (displayed === '[redacted]') {
-        content.append(el('div','log-empty',t('Body withheld')));
-      } else if (model && request && !showRaw) {
-        for (const part of sections) {
-          const group = el('details', 'log-group');
-          group.open = part.show;
-          const heading = el('summary');
-          heading.append(workIcon('next'), el('strong', '', part.label));
-          if (!part.show) heading.append(el('span', '', part.text.slice(0,140)));
-          group.append(heading, el('pre','log-section-text',part.text));
-          content.append(group);
-        }
-      } else {
-        const pre = el('pre',showRaw ? 'log-source' : 'log-readable', displayed);
-        content.append(pre);
+      if (!model && item.tool) title.append(el('code', 'log-tool-name', item.tool));
+      if (!model && item.notice) {
+        const notice = el('span', item.icon === 'warning' ? 'log-hint log-caution' : 'log-hint', item.notice);
+        title.append(notice);
       }
+      meta.replaceChildren(title, facts);
+      pane.classList.toggle('log-event-pane', !model);
     }
 
+    function showGroups(parts, saved) {
+      // Share one syntax-coloring budget across the entire context.
+      const budget = {remaining:2200};
+      const groups = logReadingGroups(parts).map(part => logGroup(part, budget));
+      const bar = el('div', 'log-caption');
+      const all = button('log-toggle-groups', '', () => {
+        const open = !groups.some(g => g.open);
+        for (const g of groups) g.open = open;
+        update();
+      });
+      function update() {
+        const next = groups.some(g => g.open) ? t('Collapse all') : t('Expand all');
+        if (all.textContent !== next) all.textContent = next;
+      }
+      bar.append(el('span', '', t('Request context')), all);
+      groups.forEach((group,i) => {
+        if (saved?.expanded[i] !== undefined) group.open = saved.expanded[i];
+        group.addEventListener('toggle', update);
+      });
+      update();
+      content.append(bar, ...groups);
+    }
+    function showSource(source, saved) {
+      const pre = el('pre', 'log-source log-search-text');
+      const bar = el('div','log-caption');
+      const json = indentedLogJSON(source);
+      const type = /^\s*(data:|event:|id:|retry:|:)/.test(source) ? 'SSE' : /^\s*[{[]/.test(source) ? 'JSON' : t('Raw');
+      bar.append(el('span','',type + '  ·  ' + volume(new Blob([source]).size)));
+      let formatted = !!(json && saved?.formatted);
+      const format = button('log-format', t('Indent JSON'), () => {
+        formatted = !formatted;
+        paint();
+        content.scrollTop = 0;
+        if (!searchRow.hidden) updateSearch();
+      });
+      if (json && json !== source) bar.append(format);
+      function paint() {
+        pressed(format, formatted);
+        pre.replaceChildren();
+        logCode(pre, formatted ? json : source);
+      }
+      paint();
+      content.append(bar, pre);
+    }
+    function renderBody() {
+      const item = rows().find(row => row.id === selected);
+      const model = section === 'calls';
+      if (!item || (model && !bodies)) return;
+      remember();
+      unmark();
+      content.replaceChildren();
+      tools.hidden = false;
+      input.disabled = output.disabled = false;
+      const request = direction === 'request';
+      tabs.hidden = toggle.hidden = !model;
+      pressed(input, request);
+      pressed(output, !request);
+      showMeta(item);
+      const source = model ? bodies[direction] : item.body;
+      const parts = model && request && !raw ? logInputSections(source) : [];
+      const showRaw = model && (raw || !(request ? parts.length : bodies.final));
+      pressed(toggle, showRaw);
+      toggle.disabled = !(request ? source && source !== '[redacted]' && (raw || parts.length) : bodies?.final);
+      displayed = model && !request && !showRaw ? bodies.final : source;
+      const label = model && (request || showRaw) ? t('Copy raw text') : t('Copy');
+      const copyAction = copyButton(() => displayed, label, label, true);
+      copyAction.title = label;
+      copy.replaceChildren(copyAction);
+      copy.hidden = !displayed || displayed === '[redacted]';
+      find.disabled = copy.hidden;
+      if (copy.hidden) resetSearch();
+      detailKey = JSON.stringify([section, selected, model && direction, showRaw]);
+      const saved = readings.get(detailKey);
+      if (!displayed) {
+        const empty = el('div','log-empty',request && model ? t('No request body captured') : t('No response body captured'));
+        if (model && bodies[request ? 'response' : 'request']) {
+          empty.append(button('log-other', request ? t('View model output') : t('View model input'), () => {
+            (request ? output : input).click();
+            (request ? output : input).focus();
+          }));
+        }
+        content.append(empty);
+      } else if (displayed === '[redacted]') {
+        content.append(el('div','log-empty',t('Body withheld')));
+      } else if (!model && item.blocks?.length) {
+        for (const block of item.blocks) {
+          const command = logCommand(block.tool, block.text);
+          content.append(logPartBlock(command || block.text, block.label, true));
+        }
+      } else if (showRaw) {
+        showSource(source, saved);
+      } else if (model && request) {
+        showGroups(parts, saved);
+      } else {
+        const tool = model && logOutputTool(item.tool, displayed);
+        if (tool) {
+          if (tool.lead) content.append(logProse(tool.lead));
+          content.append(logPartBlock(logCommand(tool.tool, tool.content) || tool.content, t('Tool request') + ' · ' + tool.tool, true));
+        } else if (model ? item.tool : item.icon !== 'output') {
+          content.append(el('pre','log-readable log-plain log-search-text', displayed));
+        } else {
+          content.append(logProse(displayed));
+        }
+      }
+      content.scrollTop = saved?.offset || 0;
+      if (!searchRow.hidden) updateSearch();
+    }
+
+    function unmark() {
+      globalThis.CSS?.highlights?.delete(logHighlight);
+      for (const mark of content.querySelectorAll('mark')) {
+        const parent = mark.parentElement;
+        mark.replaceWith(mark.textContent);
+        parent.normalize();
+      }
+    }
     function resetSearch() {
       searchRow.hidden = true;
+      pressed(find, false);
       field.value = '';
-      const mark = content.querySelector('mark');
-      if (mark) mark.parentElement.textContent = displayed;
-      hits = [];
+      unmark();
+      hits = null;
     }
     function search() {
       if (find.disabled || !displayed) return;
       follow = false;
-      if (section === 'calls' && !raw) {
-        raw = true;
-        renderBody();
+      if (searchRow.hidden) {
+        searchRow.hidden = false;
+        pressed(find, true);
+        updateSearch();
       }
-      searchRow.hidden = false;
-      if (!field.value) move(0);
       field.focus();
       field.select();
     }
     function move(by) {
-      prev.disabled = next.disabled = hits.length < 2;
-      const pre = content.querySelector('pre');
-      if (!pre) return;
-      if (!hits.length) {
+      unmark();
+      const total = hits?.count || 0;
+      prev.disabled = next.disabled = total < 2;
+      if (!total) {
         position.textContent = field.value ? t('No matches') : '';
-        if (pre.querySelector('mark')) pre.textContent = displayed;
         return;
       }
-      hit = (hit + hits.length + by) % hits.length;
-      const from = hits[hit], to = from + field.value.length;
-      const mark = el('mark', '', displayed.slice(from, to));
-      pre.replaceChildren(displayed.slice(0, from), mark, displayed.slice(to));
-      position.textContent = (hit + 1) + ' / ' + hits.length;
-      mark.scrollIntoView({block:'center',inline:'nearest'});
+      hit = (hit + total + by) % total;
+      hits.reveal(hit);
+      position.textContent = (hit + 1) + ' / ' + total;
     }
-    field.addEventListener('input', () => {
-      hits = messageReader.matches(displayed, field.value);
+    function updateSearch() {
+      unmark();
+      hits = logMatches(content, field.value);
       hit = 0;
       move(0);
-    });
+    }
+    field.addEventListener('input', updateSearch);
     field.addEventListener('keydown', event => {
       if (event.key === 'Enter' && !event.isComposing) {
         event.preventDefault();

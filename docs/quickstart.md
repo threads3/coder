@@ -139,6 +139,16 @@ See [how checks work](acceptance.md) for permissions, browser requirements, limi
 
 For headless tasks, the closing text remains available and the command exits with 11. The JSONL result is `blocked` with a reason beginning with `budget_exhausted:`. Use `coder task revise <task-id> --prompt <text>` to send the next instruction.
 
+## Inspect a model call
+
+Open the current agent menu in a conversation and choose **Session logs**. The latest saved reply opens first. Press `/` to filter calls by model, tool or status, then use the arrow keys. On a phone, tap the current call to open the list. Inspecting logs never runs the model again.
+
+**Model input** groups the instructions, messages, tool exchanges and request parameters. **Model output** shows the public reply or proposed tool call. Check **Session events** to confirm whether a tool ran and which arguments were approved. A model response alone does not establish that a task succeeded.
+
+Use **Ctrl F** or **⌘ F** to find text even in collapsed groups. **Raw** shows captured request or response data, including streamed events. Indenting JSON leaves the copied raw text unchanged. Check for private content before sharing. Credentials and private fields are filtered on a best-effort basis, and large captures may be incomplete.
+
+The service keeps up to 40 calls per session for up to seven days, subject to storage limits. You can pause future recording or clear this session’s model logs without deleting the conversation.
+
 ## Check an interrupted step
 
 When a tool starts, its result may take a while to arrive. A queued or running task can still be stopped. If the task has stopped and the result is missing, open **Check the last step**. Read the exact command or target and inspect the affected file or external record.

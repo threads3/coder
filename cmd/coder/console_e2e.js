@@ -2598,6 +2598,16 @@ async function testPairedLogs(cdp, base, token) {
   await click('#openSessionLogs');
   await until(`document.querySelector('.log-readable')?.textContent === 'Remote response finished.'`, 'paired model reply');
   assert.equal(await cdp.evaluate(`document.querySelector('.log-item[aria-current=true]').dataset.id`), original.calls[0].id);
+  await click('.log-find');
+  await cdp.send('Input.insertText', {text:'Remote response'});
+  await until("!!document.querySelector('.log-readable mark')", 'find in paired model reply');
+  await click('.log-item[aria-current=true]');
+  await composerKey(cdp, 'ArrowDown');
+  await until("document.querySelector('.log-item[aria-current=true]').dataset.id === " + JSON.stringify(original.calls[1].id) +
+    " && !!document.querySelector('.log-block')", 'keyboard selects a real tool request');
+  await composerKey(cdp, 'ArrowUp');
+  await until("document.querySelector('.log-readable mark')?.textContent === 'Remote response'", 'restore the active search on returning to the newest call');
+  await composerKey(cdp, 'Escape');
   await click('.log-input');
   await click('.log-raw');
   await until(`document.querySelector('.log-source')?.textContent.includes('PAIRED_REPORT')`, 'paired model input');
@@ -2634,6 +2644,14 @@ async function testSessionLogs(cdp, inherited) {
   } else {
     await until(`document.querySelector('.log-readable')?.textContent === 'Weather summary complete.'`, 'merged public output');
     await runAccessibilityScan(cdp, 'session logs');
+    await click('.log-expand');
+    await until("document.querySelector('.session-logs.log-full')?.offsetWidth === innerWidth", 'enlarge logs');
+    await click('.log-expand');
+    await click('.log-filter input');
+    await cdp.send('Input.insertText', {text:'no-such-model-xz'});
+    await until("document.querySelector('.log-reset-filter') && !!document.querySelector('.log-readable')", 'empty filter leaves the selected reply in view');
+    await escape();
+    await until("document.querySelector('.log-item[aria-current=true]') && !document.querySelector('.log-filter input').value", 'Escape clears the filter first');
     await click('.log-raw');
     assert.deepEqual(await cdp.evaluate(`(() => {
       const text = document.querySelector('.log-source').textContent;
@@ -2653,9 +2671,24 @@ async function testSessionLogs(cdp, inherited) {
     await until(`document.querySelector('.log-search')?.hidden && !document.querySelector('.log-body mark')`, 'close only log search');
     await click('.log-raw');
     await until(`!!document.querySelector('.log-group[open]')`, 'structured request groups');
+    await click('.log-toggle-groups');
+    await until("!document.querySelector('.log-group[open]')", 'collapse the context');
+    await click('.log-find');
+    await cdp.send('Input.insertText', {text:'Summarize the weather'});
+    await until("document.querySelector('.log-group[open] mark') && !document.querySelector('.log-source')", 'find inside a collapsed request without switching to raw');
+    await escape();
+    await click('.log-output');
+    await click('.log-input');
+    await until("document.querySelectorAll('.log-group[open]').length === 1 && !!document.querySelector('.log-group[data-kind=user][open]')", 'restore the inspected group');
+    await runAccessibilityScan(cdp, 'structured log input');
     await cdp.send('Emulation.setDeviceMetricsOverride', {width:390,height:844,deviceScaleFactor:1,mobile:true});
     await until(`[...document.querySelectorAll('.session-logs,.log-main,.log-tools,.log-body')].every(e => e.clientWidth > 0 && e.scrollWidth <= e.clientWidth)`, 'phone log layout');
     await runAccessibilityScan(cdp, 'phone model request');
+    await click('.log-pick');
+    await until("document.querySelector('.log-detail').hidden && !!document.querySelector('.log-item[aria-current=true]')?.offsetWidth", 'phone call picker');
+    await runAccessibilityScan(cdp, 'phone log picker');
+    await escape();
+    await until("document.activeElement.matches('.log-pick') && !!document.querySelector('.log-group[open]')?.offsetHeight", 'phone picker restores focus and content');
     await click('.log-pause');
     await until(`document.querySelector('.log-pause:enabled')?.textContent === 'Resume logging' && !!document.querySelector('.log-group')`, 'pause future log writes without deleting the input');
     await click('.log-pause');
