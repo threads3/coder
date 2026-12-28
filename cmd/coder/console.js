@@ -10071,7 +10071,11 @@ async function install() {
     updateScrollToBottomButton();
   });
   if (typeof ResizeObserver === 'function') {
-    const observer = new ResizeObserver(updateMobileComposerInset);
+    // The inset changes the height of the conversation, which the studio
+    // also observes. Write it outside the current ResizeObserver delivery.
+    const observer = new ResizeObserver(() => {
+      if (phoneLayout.matches) requestAnimationFrame(updateMobileComposerInset);
+    });
     observer.observe(document.querySelector('.chat-composer'));
     observer.observe($('chatRunStatus'));
     new ResizeObserver(updateApprovalOverflow).observe($('pendingList'));

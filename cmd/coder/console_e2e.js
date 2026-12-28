@@ -6254,6 +6254,28 @@ async function main() {
     })()`);
     assert.ok(mobileComposerGrowth.composerHeight > 150, 'multiline mobile composer grows');
     assert.ok(mobileComposerGrowth.reserved >= mobileComposerGrowth.composerHeight, 'mobile chat reserves scroll space for the expanded fixed composer');
+    // Text and layout preferences can resize the fixed composer without an
+    // input event. The inset must settle even when the studio observes its parent.
+    const resizedComposer = await cdp.evaluate(`(async () => {
+      const composer = document.querySelector('.chat-composer');
+      const original = composer.style.minHeight;
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      const errors = [];
+      const record = e => { if (e.message.includes('ResizeObserver')) errors.push(e.message); };
+      window.addEventListener('error', record);
+      try {
+        const height = Math.ceil(composer.getBoundingClientRect().height) + 48;
+        composer.style.minHeight = height + 'px';
+        await frame(); await frame(); await frame();
+        const reserved = parseFloat(getComputedStyle($('detailPanelChat')).paddingBottom);
+        return { expanded:composer.getBoundingClientRect().height >= height, covered:reserved >= height, errors };
+      } finally {
+        composer.style.minHeight = original;
+        window.removeEventListener('error', record);
+        await frame(); await frame(); await frame();
+      }
+    })()`);
+    assert.deepEqual(resizedComposer, { expanded:true, covered:true, errors:[] }, 'mobile inset follows a layout change without a resize loop');
     const mobileShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-mobile.png'), Buffer.from(mobileShot.data, 'base64'));
     const scrolledMobileToast = await cdp.evaluate(`(() => {
