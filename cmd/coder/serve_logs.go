@@ -66,6 +66,10 @@ func (c serviceControl) taskLogs(w http.ResponseWriter, r *http.Request) {
 			writeServiceError(w, http.StatusNotFound, errors.New("model log not found"))
 		} else if err != nil {
 			writeServiceError(w, http.StatusServiceUnavailable, t3.ErrModelLogsUnavailable)
+		} else if query.Get("view") == "final" {
+			// The console needs the captured input and the provider's assembled
+			// public output. Avoid sending the (often much larger) event stream.
+			writeServiceJSON(w, http.StatusOK, map[string]string{"request": detail.Request, "final": detail.Final})
 		} else {
 			writeServiceJSON(w, http.StatusOK, detail)
 		}

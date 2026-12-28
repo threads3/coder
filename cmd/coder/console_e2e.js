@@ -2654,9 +2654,18 @@ async function testSessionLogs(cdp, inherited) {
     await until("document.querySelector('.log-item[aria-current=true]') && !document.querySelector('.log-filter input').value", 'Escape clears the filter first');
     await click('.log-raw');
     assert.deepEqual(await cdp.evaluate(`(() => {
-      const text = document.querySelector('.log-source').textContent;
-      return [text.includes('data:'), text.includes('Weather'), text.includes(' summary'), text.includes('private-reasoning'), !!document.querySelector('.log-note:not([hidden])')];
-    })()`), [true,true,true,false,true], 'provider deltas and a visible redaction notice');
+      const oldCopy = copyText;
+      let copied;
+      try {
+        copyText = async text => { copied = text; return true; };
+        document.querySelector('.log-copy button').click();
+        return [document.querySelector('.log-source').textContent, copied, !!document.querySelector('.log-note:not([hidden])')];
+      } finally { copyText = oldCopy; }
+    })()`), ['Weather summary complete.', 'Weather summary complete.', true], 'raw output and copy use the assembled reply and keep the filtering notice');
+    await click('.log-find');
+    await cdp.send('Input.insertText', {text:'Weather summary complete.'});
+    await until("document.querySelector('.log-source mark')?.textContent === 'Weather summary complete.'", 'find across model stream boundaries');
+    await escape();
     await click('.log-input');
     assert.deepEqual(await cdp.evaluate(`(() => {
       const text = document.querySelector('.log-source').textContent;
@@ -2664,6 +2673,9 @@ async function testSessionLogs(cdp, inherited) {
       return [request.messages.some(msg => msg.role === 'system'), request.tools.length > 0,
         text.includes('Summarize the weather'), text.includes('offline-e2e')];
     })()`), [true,true,true,false], 'request includes actual provider fields but no authorization header');
+    await click('.log-output');
+    assert.equal(await cdp.evaluate("document.querySelector('.log-source').textContent"), 'Weather summary complete.', 'return from the input without revealing stream frames');
+    await click('.log-input');
     await click('.log-find');
     await cdp.send('Input.insertText', {text:'Summarize the weather'});
     await until(`document.querySelector('.log-source mark')?.textContent === 'Summarize the weather'`, 'find a prompt in the original payload');
