@@ -1861,7 +1861,8 @@ async function testLiveSteering(cdp, guidance) {
       !!document.querySelector('.delivery-control').offsetWidth`), 'guidance available during a live reply');
     await clickControl(cdp, '#deliveryModeSelect');
     await clickControl(cdp, '#consoleSelectList [data-value=steer]');
-    assert.equal(await cdp.evaluate(`$('deliveryModeSelect').value`), 'steer');
+    assert.deepEqual(await cdp.evaluate(`[$('deliveryModeSelect').value, $('deliveryModeValue').textContent]`),
+      ['steer', 'Steer into the current reply'], 'the live worker exposes the selected route and its visible label');
     await cdp.evaluate(`$('revisionForm').requestSubmit()`);
     await waitFor(async () => cdp.evaluate(`!state.queueingRevision &&
       state.selectedDetail?.operator_messages?.some(row => row.kind === 'steer' && row.state === 'queued' &&
@@ -4147,11 +4148,10 @@ async function main() {
     // the durable operator-message lifecycle. Mid-turn inbox/input-wait
     // semantics themselves are covered by focused Go integration tests.
     const deliveryInitial = await cdp.evaluate(`(() => {
-      // This service fixture holds queued requests for receipt testing.
-      // Project a running reply here. testLiveSteering uses a real worker.
-      const thread = state.statuses.get(state.selected);
-      window.deliveryThread = thread;
-      state.statuses.set(state.selected, { ...thread, status: 'running', pending: [] });
+      // This fixture queues requests without a writer. Use the continuation
+      // composer here: a real thread refresh would replace a synthetic running
+      // status between clicks. testLiveSteering covers an actual active writer.
+      state.recoveryDraftTask = state.selected;
       updateRevisionControls();
       const control = document.querySelector('.delivery-control');
       const select = document.querySelector('#deliveryModeSelect');
@@ -4167,6 +4167,8 @@ async function main() {
     await clickControl(cdp, '#deliveryModeSelect');
     await clickControl(cdp, '#consoleSelectList [data-value=steer]');
     assert.equal(await cdp.evaluate(`document.querySelector('#deliveryModeValue').textContent`), 'Steer into the current reply', 'visible delivery value tracks steer selection with the C18 user-language label');
+    await cdp.evaluate(`refreshThreadStatus(state.selectedDetail).then(() => updateRevisionControls())`);
+    assert.equal(await cdp.evaluate(`$('deliveryModeSelect').value`), 'steer', 'refresh keeps the continuation route');
     // Drop a successful admission response. The first recovery is read only.
     // For the following input, lose the lookup too and require an explicit
     // retry with the same durable key.
@@ -4193,8 +4195,6 @@ async function main() {
       textarea.value = ${JSON.stringify(steerMessage)};
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
       document.querySelector('#revisionForm').requestSubmit();
-      state.statuses.set(state.selected, window.deliveryThread);
-      delete window.deliveryThread;
     })()`);
     // Also wait for the submit itself to settle: the composer ignores a new
     // submit while the previous one is still in flight, and a background
@@ -4206,11 +4206,8 @@ async function main() {
       document.querySelector('#revisionReceipt').hidden, document.querySelector('#revisionPrompt').value]`),
       [1, 1, true, ''], 'a successful lookup never submits again');
     assert.ok(['queued', 'admitting', 'admitted'].includes(steeringRow.state), 'steering row enters the admission lifecycle, got ' + steeringRow.state);
-    await cdp.evaluate(`(() => {
-      const select = document.querySelector('#deliveryModeSelect');
-      select.value = 'input';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    })()`);
+    assert.deepEqual(await cdp.evaluate(`[state.recoveryDraftTask, $('deliveryModeSelect').value]`),
+      ['', 'input'], 'an acknowledged continuation clears the draft route automatically');
     assert.equal(await cdp.evaluate(`document.querySelector('#deliveryModeValue').textContent`), 'Send next turn', 'delivery control restored to queue for the remaining fixture with the C18 user-language label');
     log('composer delivery control posts durable steering lane');
 
