@@ -42,6 +42,7 @@ func targetFixtureWorkers(t *testing.T, token string, workers int) (serviceContr
 }
 
 func TestSelfHostedIntakeAndReceipt(t *testing.T) {
+	t.Setenv("CODER_MODEL_LOGS", "on")
 	t.Setenv("OPENAI_API_KEY", "offline-fixture")
 	local, client := targetFixture(t, "local-key")
 	remote, host := targetFixture(t, "remote-key")
@@ -145,6 +146,20 @@ func TestSelfHostedIntakeAndReceipt(t *testing.T) {
 	if _, err := workspace.Open(t.Context(), local.state, first.TaskID); err == nil {
 		t.Fatal("cloud intake created local worktree")
 	}
+	// The session inspector, including its privacy controls, must address
+	// the paired host even though the local service has no such workspace.
+	var index t3.ModelLogIndex
+	request("GET", detailPath+"/logs?thread_id="+url.QueryEscape(first.Thread), nil, 200, &index)
+	if !index.Recording || index.Paused || len(index.Calls) != 0 {
+		t.Fatal("unexpected initial remote log state")
+	}
+	request("POST", detailPath+"/logs/pause", map[string]any{"thread_id": first.Thread, "paused": true}, 200, nil)
+	index, err = remote.service.ListModelLogs(t.Context(), first.TaskID, first.Thread)
+	if err != nil || !index.Paused {
+		t.Fatalf("remote pause was not applied: %v", err)
+	}
+	request("POST", detailPath+"/logs/clear", map[string]string{"thread_id": first.Thread}, 200, nil)
+	request("GET", detailPath+"/logs?thread_id=wrong", nil, 409, nil)
 	var revised serviceReviseResponse
 	request("POST", prefix+"/coder/v1/tasks/"+first.TaskID+"/revise", map[string]string{"thread_id": first.Thread, "prompt": "change the heading", "idempotency_key": strings.Repeat("5", 32)}, http.StatusAccepted, &revised)
 	if revised.TaskID != first.TaskID || revised.MessageID == "" {
@@ -183,6 +198,12 @@ func TestAgentRouteBoundary(t *testing.T) {
 		{"POST", "/v1/threads/coder%2Foperator%2Ftask-abc/resume", true},
 		{"DELETE", "/v1/threads/coder%2Foperator%2Ftask-abc/runs/abc", true},
 		{"GET", "/coder/v1/tasks/task-42/files/%E5%91%A8.csv?turn=one", true},
+		{"GET", "/coder/v1/tasks/task-42/logs?thread_id=abc", true},
+		{"POST", "/coder/v1/tasks/task-42/logs/clear", true},
+		{"POST", "/coder/v1/tasks/task-42/logs/pause", true},
+		{"GET", "/coder/v1/tasks/task-42/logs/pause", false},
+		{"GET", "/coder/v1/tasks/task-42/logs/clear", false},
+		{"GET", "/coder/v1/tasks/task-42/logs/../config/models", false},
 		{"POST", "/coder/v1/tasks/task-42/publish", false},
 		{"GET", "/coder/v1/tasks/task-42/files/%2e%2e/%2e%2e/config/models", false},
 		{"GET", "/coder/v1/tasks/task-42%2Ffiles/file", false},

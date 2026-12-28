@@ -207,6 +207,7 @@ function updateConnectFocus(connected) {
     $('cloudDialog').close();
     $('branchChoices')?.close();
     sideQuestion.clear();
+    sessionLogs.close();
     sourceReview.clear();
     taskBrief.clear();
     messageReader.close();
@@ -1183,6 +1184,7 @@ async function selectTask(id) {
     state.currentActivity = null;
     closeQuickPanels();
     sideQuestion.clear();
+    sessionLogs.close();
     sourceReview.clear();
     taskBrief.clear();
     messageReader.close();
@@ -5134,6 +5136,7 @@ function renderDetail(refresh = false) {
   updateMobileComposerInset();
   renderDetailTabs(detail);
   sideQuestion.sync(detail);
+  sessionLogs.sync(detail);
   sourceReview.sync(detail);
   renderBranchLineage(detail);
   studio.sync(detail);
@@ -8788,6 +8791,7 @@ function resetOperationalReadModels() {
   clearConversation();
   state.serviceInfoSeq = (state.serviceInfoSeq || 0) + 1;
   sideQuestion.clear();
+  sessionLogs.close();
   sourceReview.clear();
   taskBrief.clear();
   messageReader.close();
@@ -9452,6 +9456,7 @@ function setView(view, updateHash = true) {
     $('decisionDialog').close();
     $('branchChoices')?.close();
     sideQuestion.clear();
+    sessionLogs.close();
     sourceReview.clear();
     taskBrief.close();
     messageReader.close();
@@ -9648,6 +9653,9 @@ function installWorkspaceNavigation() {
         [task.task_id, task.opening_title, task.repository, task.model, taskContextValue(task)].join(' '));
     }
     for (const [name, text] of taskTemplates()) add('templates', name, text, () => insertTemplate(text));
+    if (document.body.dataset.view === 'tasks' && !$('openSessionLogs').hidden) {
+      add('actions', t('Session logs'), t('Model inputs, outputs and session events'), sessionLogs.open, '', 'openSessionLogs');
+    }
     add('actions', t('Models'), t('Model settings'), () => setView('models'), '', 'navModelLink');
     add('actions', t('Find existing tasks'), t('Look for tasks missing from Sessions'), scanTasks, t('Scan'), 'openSearch');
     if (!$('projectIssue').disabled) add('actions', t('Start from a GitHub issue'), t('More task options'), () => $('projectIssue').click(), '', 'projectIssue');
@@ -10303,6 +10311,7 @@ const fileHandoff = createFileHandoff();
 const gitProject = createGitProject();
 const studio = createStudio();
 const sideQuestion = createSideQuestion();
+const sessionLogs = createSessionLogs();
 const taskBrief = createTaskBrief();
 const revisionReceipts = createRevisionReceipts();
 install();

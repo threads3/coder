@@ -2270,7 +2270,7 @@ async function testPairedHost(cdp, tmp, model) {
   const tokenPath = path.join(home, 'threads3', 'sessions', 'service', 'operator-token');
   const child = spawn(path.join(tmp, 'coder'), ['serve', '--addr', '127.0.0.1:' + port,
     '--workers', '1', '--model', 'openai:cloud-test', '--issue-poll-interval', '0', '--independent-agent'], {
-    env: { ...process.env, CODER_HOME:home, THREADS3_CONFIG_DIR:path.join(home, 'config'),
+    env: { ...process.env, CODER_MODEL_LOGS:'on', CODER_HOME:home, THREADS3_CONFIG_DIR:path.join(home, 'config'),
       GIT_SSH_COMMAND:'sh "$CODER_HOME/ssh.sh"', GIT_SSH_VARIANT:'ssh', CLONE_FIXTURE:path.join(tmp, 'repo'),
       OPENAI_API_KEY:'fixture', OPENAI_BASE_URL:model.baseURL, THREADS3_OPENAI_API:'chat' }, stdio:'ignore',
   });
@@ -2381,6 +2381,7 @@ async function testPairedHost(cdp, tmp, model) {
       const response = await fetchWorkspaceFile(detail.task_id, 'output.csv', filePreview.versions(detail)[0].boundary_entry);
       return response.text();
     })()`), 'score\n37\n');
+    await testPairedLogs(cdp, base, token);
     await testFileHandoff(cdp, base, token, tmp);
     await testGitHandoff(cdp, tmp);
     await testAgentClone(cdp, tmp, home);
@@ -2581,6 +2582,96 @@ function removeDirQuietly(dir) {
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
 }
 
+// Inspect a real paired call through the console, then check the same
+// session directly on the independent service after each mutation.
+async function testPairedLogs(cdp, base, token) {
+  const until = (expression, label) => waitFor(() => cdp.evaluate(expression), label, 10000, 80);
+  const click = selector => clickControl(cdp, selector);
+  const [task, thread] = await cdp.evaluate(`(() => {
+    const host = agentIDs.identity(state.selected);
+    return [agentIDs.original(host, state.selected), agentIDs.original(host, state.selectedDetail.thread_id)];
+  })()`);
+  const index = () => apiRequest(base, token, '/coder/v1/tasks/' + encodeURIComponent(task) + '/logs?thread_id=' + encodeURIComponent(thread));
+  const original = await index();
+  assert(!original.paused && original.calls.length >= 2);
+  await click('#taskContextToggle');
+  await click('#openSessionLogs');
+  await until(`document.querySelector('.log-readable')?.textContent === 'Remote response finished.'`, 'paired model reply');
+  assert.equal(await cdp.evaluate(`document.querySelector('.log-item[aria-current=true]').dataset.id`), original.calls[0].id);
+  await click('.log-input');
+  await click('.log-raw');
+  await until(`document.querySelector('.log-source')?.textContent.includes('PAIRED_REPORT')`, 'paired model input');
+  await click('.log-pause');
+  await until(`document.querySelector('.log-pause:enabled')?.textContent === t('Resume logging')`, 'pause paired session');
+  assert.equal((await index()).paused, true);
+  await click('.log-remove');
+  await click('.log-clear');
+  await until(`document.querySelector('.log-list .log-empty') && !document.querySelector('.log-source')`, 'clear paired model logs');
+  const after = await index();
+  assert(after.paused && !after.calls.length);
+  await click('.log-events');
+  await until(`document.querySelector('.log-readable')?.textContent === 'Remote response finished.'`, 'preserved paired conversation');
+  await click('.log-pause');
+  await until("document.querySelector('.log-pause')?.hidden && document.activeElement.matches('.log-events')", 'resume from session events');
+  assert.equal((await index()).paused, false);
+  await composerKey(cdp, 'Escape');
+  await until(`!document.querySelector('.session-logs')`, 'dismiss paired logs');
+  log('paired model input, output, pause, clear and preserved transcript validated');
+}
+
+// A fork inherits conversation history, never the parent's provider traffic.
+// Then inspect the independently completed streaming weather request.
+async function testSessionLogs(cdp, inherited) {
+  const click = selector => clickControl(cdp, selector);
+  const until = (expression, label) => waitFor(() => cdp.evaluate(expression), label, 10000, 80);
+  const escape = () => composerKey(cdp, 'Escape');
+  await click('#taskContextToggle');
+  await click('#openSessionLogs');
+  if (inherited) {
+    await until(`document.querySelector('.log-events[aria-pressed=true]') && !!document.querySelector('.log-readable')`, 'inherited events');
+    await click('.log-calls');
+    await until(`!!document.querySelector('.log-list .log-empty') && !document.querySelector('.log-item,.log-source')`, 'no parent model calls');
+  } else {
+    await until(`document.querySelector('.log-readable')?.textContent === 'Weather summary complete.'`, 'merged public output');
+    await runAccessibilityScan(cdp, 'session logs');
+    await click('.log-raw');
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      const text = document.querySelector('.log-source').textContent;
+      return [text.includes('data:'), text.includes('Weather'), text.includes(' summary'), text.includes('private-reasoning'), !!document.querySelector('.log-note:not([hidden])')];
+    })()`), [true,true,true,false,true], 'provider deltas and a visible redaction notice');
+    await click('.log-input');
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      const text = document.querySelector('.log-source').textContent;
+      const request = JSON.parse(text);
+      return [request.messages.some(msg => msg.role === 'system'), request.tools.length > 0,
+        text.includes('Summarize the weather'), text.includes('offline-e2e')];
+    })()`), [true,true,true,false], 'request includes actual provider fields but no authorization header');
+    await click('.log-find');
+    await cdp.send('Input.insertText', {text:'Summarize the weather'});
+    await until(`document.querySelector('.log-source mark')?.textContent === 'Summarize the weather'`, 'find a prompt in the original payload');
+    await escape();
+    await until(`document.querySelector('.log-search')?.hidden && !document.querySelector('.log-body mark')`, 'close only log search');
+    await click('.log-raw');
+    await until(`!!document.querySelector('.log-group[open]')`, 'structured request groups');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {width:390,height:844,deviceScaleFactor:1,mobile:true});
+    await until(`[...document.querySelectorAll('.session-logs,.log-main,.log-tools,.log-body')].every(e => e.clientWidth > 0 && e.scrollWidth <= e.clientWidth)`, 'phone log layout');
+    await runAccessibilityScan(cdp, 'phone model request');
+    await click('.log-pause');
+    await until(`document.querySelector('.log-pause:enabled')?.textContent === 'Resume logging' && !!document.querySelector('.log-group')`, 'pause future log writes without deleting the input');
+    await click('.log-pause');
+    await until(`document.querySelector('.log-pause:enabled')?.textContent === 'Pause logging'`, 'resume model log writes');
+    await click('.log-remove');
+    await until(`document.activeElement.matches('.log-cancel')`, 'deletion initially focuses cancel');
+    await escape();
+    await until(`document.querySelector('.log-confirm')?.hidden && !!document.querySelector('.log-group')`, 'cancel clear keeps the model request');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {width:1440,height:960,deviceScaleFactor:1,mobile:false});
+    await click('.log-events');
+    await until(`document.querySelector('.log-readable')?.textContent === 'Weather summary complete.'`, 'saved transcript event');
+  }
+  await escape();
+  await until(`!document.querySelector('.session-logs') && document.activeElement.id === 'taskContextToggle'`, 'close log dialog and restore focus');
+}
+
 async function main() {
   if (typeof WebSocket !== 'function') throw new Error('Node built-in WebSocket is required (Node 22+)');
   const chromeEnv = process.env.CHROME_PATH || '';
@@ -2639,6 +2730,7 @@ async function main() {
         GOOGLE_API_KEY: '',
         OPENAI_BASE_URL: modelFixture.baseURL,
         THREADS3_OPENAI_API: 'chat',
+        CODER_MODEL_LOGS: 'on',
       },
       stdio: ['ignore', serviceOut, serviceOut],
     });
@@ -5972,6 +6064,7 @@ async function main() {
         OPENAI_API_KEY: 'offline-e2e',
         OPENAI_BASE_URL: modelFixture.baseURL,
         THREADS3_OPENAI_API: 'chat',
+        CODER_MODEL_LOGS: 'on',
       },
       stdio: ['ignore', workerOut, workerOut],
     });
@@ -6543,6 +6636,7 @@ async function main() {
       return text.includes('Initial goal') && text.includes('Tool path complete.') && !!(card && [...card.querySelectorAll('.branch-actions button')].some((node) => node.textContent === 'Branch'));
     })()`), 'inherited branch conversation and repeatable branch affordance', 10000, 250);
     await waitFor(async () => cdp.evaluate(`document.querySelector('#chatDeliveryTitle').textContent === 'Branch starting files'`), 'a new branch does not imply a failed run');
+    await testSessionLogs(cdp, true);
     const copiedIDs = await cdp.evaluate(`(() => {
       const branch = activeTranscriptBranch(state.transcripts.get(state.selected).items).branch;
       return branch.flatMap(e => e.type === 'agent/input' ? [e.data?.key] :
@@ -6647,6 +6741,7 @@ async function main() {
       })()`);
       throw new Error(err.message + ' ' + JSON.stringify(progress));
     });
+    await testSessionLogs(cdp, false);
     // Exercise both orders of arrival even on a fast worker that finalizes
     // its artifacts before the browser sees the durable reply.
     assert.deepEqual(await cdp.evaluate(`(() => {

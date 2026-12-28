@@ -259,11 +259,20 @@ func openModel(cfg Config, spec string) (model.Model, error) {
 	return openModelLoaded(cfg, spec, loaded)
 }
 
-func openModelLoaded(_ Config, spec string, loaded ModelConfig) (model.Model, error) {
+func openModelLoaded(cfg Config, spec string, loaded ModelConfig) (model.Model, error) {
 	providerName, _, _ := strings.Cut(strings.TrimSpace(spec), ":")
-	return provider.OpenWith(spec, provider.Options{
-		Getenv: modelConfigGetenv(loaded, providerName, nil),
-	})
+	getenv := modelConfigGetenv(loaded, providerName, nil)
+	if cfg.SessionStore == nil {
+		return provider.OpenWith(spec, provider.Options{Getenv: getenv})
+	}
+	// Only the service invocation wrapper sets a log scope. A model probe,
+	// an independent side question and a local CLI session have no such scope.
+	keys := new(modelLogCredentials)
+	m, err := provider.OpenWith(spec, provider.Options{Getenv: keys.observe(getenv)})
+	if err != nil {
+		return nil, err
+	}
+	return withModelCapture(m, keys), nil
 }
 
 // DefaultModel resolves the model spec an entry point should use when its

@@ -22,7 +22,7 @@ const agentIDs = (() => {
     }
     if (parts && identity(id)) {
       path = parts[1] + encodeURIComponent(original(target, id)) + parts[3];
-      if (parts[3].startsWith('/reply-stream?')) {
+      if (parts[3].startsWith('/reply-stream?') || parts[3].startsWith('/logs?')) {
         const [base, search] = path.split('?');
         const query = new URLSearchParams(search);
         query.set('thread_id', original(target, query.get('thread_id')));

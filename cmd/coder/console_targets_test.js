@@ -64,6 +64,17 @@ test('route the complete user flow only to the pinned host, never a host in a fi
   assert.throws(()=>ids.original(right,scoped(left,thread)));
 });
 
+test('model logs belong to the exact cloud host and thread, without rewriting request or response text', () => {
+  const logs = '/coder/v1/tasks/' + scoped(left,task) + '/logs';
+  const query = host => '?thread_id=' + encodeURIComponent(scoped(host,thread)) + '&call_id=attempt';
+  assert.equal(ids.route(logs+query(left)).path, base+path+'/logs?thread_id='+encodeURIComponent(thread)+'&call_id=attempt');
+  assert.throws(() => ids.route(logs+query(right)));
+  assert.equal(ids.route(logs+'/clear').path, base+path+'/logs/clear');
+  assert.equal(ids.original(left,scoped(left,thread)), thread);
+  const body = {request:JSON.stringify({thread,task}),response:'data: '+task};
+  assert.equal(ids.project(left,logs+query(left),body),body);
+});
+
 test('a copied file links only the two paired endpoints, even with identical task IDs', () => {
   scope.agentHosts = { location: id => ids.identity(id) || 'local' };
   scope.taskLabel = row => row.task_id;
