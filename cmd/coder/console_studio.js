@@ -436,7 +436,7 @@ function createStudio() {
     pending = request;
     body.append(hint(t('loading…')));
     try {
-      const response = await fetch(agentIDs.route('/coder/v1/tasks/' + encodeURIComponent(task) + '/artifacts/patch.diff').path,
+      const response = await browserLogin.send(agentIDs.route('/coder/v1/tasks/' + encodeURIComponent(task) + '/artifacts/patch.diff').path,
         { signal: request.signal, cache: 'no-store', headers: authHeaders() });
       if (!response.ok) throw new Error(String(response.status));
       if (Number(response.headers.get('Content-Length')) > 800000) {

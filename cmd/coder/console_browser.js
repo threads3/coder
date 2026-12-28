@@ -1,0 +1,469 @@
+'use strict';
+
+// A browser stores only a non-exportable signing key and a public device ID.
+// A tab holds its own short session in memory. SSH entry points may be
+// reused for another host, so never even open the key database there.
+function createBrowserLogin() {
+  const devices = $('browserDevices');
+  const setup = $('browserSetup');
+  const start = $('browserStart');
+  const remember = $('browserRemember');
+  const intro = $('browserIntro');
+  const feedback = $('browserFeedback');
+  const manual = $('manualSteps');
+  const switchMode = $('browserManual');
+  const pending = $('browserWait');
+  let native = false;
+  let available = false;
+  let canRemember = true;
+  let listVersion = 0;
+  let attempt;
+  let active;
+  let channel;
+  let revokeID;
+  const changed = () => new DOMException('Connection changed', 'AbortError');
+
+  // Compare the ID in the same transaction as deletion. A late expiry in
+  // one tab must never erase a newer authorization in a different tab.
+  function keyStore(action, record) {
+    return new Promise((resolve, reject) => {
+      let expired = false;
+      const timeout = setTimeout(() => {
+        expired = true;
+        reject(new Error('storage'));
+      }, 2500);
+      const fail = () => {
+        clearTimeout(timeout);
+        expired = true;
+        reject(new Error('storage'));
+      };
+      const open = indexedDB.open('coder-local-browser-v1', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('credentials');
+      open.onerror = open.onblocked = fail;
+      open.onsuccess = () => {
+        clearTimeout(timeout);
+        const db = open.result;
+        if (expired) return db.close();
+        let value;
+        try {
+          const txn = db.transaction('credentials', action === 'read' ? 'readonly' : 'readwrite');
+          const store = txn.objectStore('credentials');
+          txn.oncomplete = () => resolve(value);
+          txn.onabort = () => reject(new Error('storage'));
+          if (action === 'save') store.put(record, 'local');
+          else {
+            const request = store.get('local');
+            request.onsuccess = () => {
+              value = request.result;
+              if (action === 'remove' && value?.id === record.id) store.delete('local');
+            };
+          }
+        } catch (err) {
+          reject(err);
+        } finally {
+          db.close();
+        }
+      };
+    });
+  }
+
+  function encode(bytes) {
+    return btoa(String.fromCharCode(...new Uint8Array(bytes))).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+  }
+
+  async function post(path, body, signal) {
+    const response = await fetch('/coder/v1/browser/' + path, {
+      method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error', signal,
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const value = await response.json();
+    if (!response.ok) throw Object.assign(new Error('browser'), { code: value.error, status: response.status });
+    return value;
+  }
+
+  async function prove(key, challenge, signal) {
+    if (!/^b_[A-Za-z0-9_-]{43}$/.test(challenge.nonce)) throw new Error('challenge');
+    const data = new TextEncoder().encode('coder/browser/v1\n' + location.origin + '\n' + challenge.nonce);
+    const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, data);
+    const reply = await post('verify', { nonce: challenge.nonce, signature: encode(signature) }, signal);
+    if (!reply.device?.id || !reply.session || !Number.isFinite(reply.lifetime)) throw new Error('session');
+    return reply;
+  }
+
+  function session(reply, key) {
+    return { id: reply.device.id, remember: reply.device.remember, key, secret: reply.session,
+      renewAfter: Date.now() + Math.max(1, reply.lifetime - 30) * 1000 };
+  }
+
+  function mode(next, note = '') {
+    const useToken = next === 'manual';
+    setup.hidden = next !== 'ready';
+    manual.hidden = !useToken;
+    pending.hidden = next !== 'waiting';
+    switchMode.hidden = !available || !pending.hidden;
+    switchMode.setAttribute('aria-expanded', String(useToken));
+    if (next !== 'waiting') {
+      $('browserCommandText').textContent = '';
+      $('browserCode').textContent = '';
+    }
+    switchMode.textContent = useToken ? t('Use local approval') : t('Use an operator token');
+    $('tokenCard').classList.toggle('browser-login', !useToken);
+    $('connectTitle').textContent = forwardedConsole ? t('Cloud console over SSH') :
+      useToken ? t('Connect operator') : t('Connect to local Coder');
+    feedback.textContent = note;
+    if (useToken) {
+      intro.textContent = t('Manual login lasts until you reload or close this tab.');
+    } else if (next === 'waiting') {
+      intro.textContent = native ? t('Confirm the request on this computer.') :
+        t('Run this one-time command in a terminal on the computer running Coder.');
+    } else {
+      intro.textContent = t('Allow this browser to view your conversations and manage tasks on this computer.');
+      start.textContent = native ? t('Confirm on this computer') : t('Get a pairing command');
+    }
+  }
+
+  function focus() {
+    if (state.token) return;
+    const el = !manual.hidden ? $('tokenInput') : !pending.hidden ? $('browserCancel') : start;
+    el.focus({ preventScroll: true });
+  }
+
+  function hint() {
+    $('browserRememberHint').textContent = remember.checked ? t('Only on a computer you control.') :
+      t('This tab only, until reload or up to 8 hours.');
+  }
+
+  function message(err) {
+    switch (err?.code) {
+      case 'not_trusted': return t('Browser access has expired or was revoked. Connect again to continue.');
+      case 'not_approved': return t('Connection was not approved. You can try again.');
+      case 'expired_challenge': return t('The request expired. Start a new connection.');
+      case 'browser_busy': return t('Another confirmation is in progress. Wait a moment and try again.');
+      case 'browser_limit': return t('Remove an old browser in Browser access, then try again.');
+      case 'browser_storage_unavailable': return t('Coder could not open the browser registry. Check the service state directory.');
+    }
+    return err?.message === 'storage' ? t('Browser storage is unavailable. Try connecting without remembering this browser.') :
+      t('Cannot verify the connection. Check the local service and try again.');
+  }
+
+  function accept(reply, key) {
+    active = session(reply, key);
+    state.token = 'browser:' + active.id;
+    $('tokenInput').value = '';
+    $('browserCommandText').textContent = '';
+    $('browserCode').textContent = '';
+  }
+
+  async function enroll() {
+    if (attempt || state.token || !available) return;
+    const current = attempt = new AbortController();
+    const keep = remember.checked;
+    start.disabled = true;
+    remember.disabled = true;
+    switchMode.disabled = true;
+    try {
+      const keys = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign','verify']);
+      const publicKey = encode(await crypto.subtle.exportKey('raw', keys.publicKey));
+      const challenge = await post('challenge', {
+        public_key: publicKey, remember: keep, language: document.documentElement.lang,
+      }, current.signal);
+      if (current.signal.aborted || !/^b_[A-Za-z0-9_-]{43}$/.test(challenge.nonce) || !/^\d{6}$/.test(challenge.code)) throw changed();
+      native = challenge.native;
+      $('browserCommand').hidden = native;
+      $('browserCompare').hidden = !native;
+      $('browserCode').textContent = native ? challenge.code.slice(0, 3) + ' ' + challenge.code.slice(3) : '';
+      if (!native) {
+        const addr = location.host === '127.0.0.1:7788' ? '' : ' --addr ' + location.host;
+        $('browserCommandText').textContent = 'coder authorize-browser' + addr + (keep ? ' --remember ' : ' ') + challenge.nonce;
+      }
+      mode('waiting');
+      focus();
+      const reply = await prove(keys.privateKey, challenge, current.signal);
+      if (current.signal.aborted) throw changed();
+      // No further cancellation after explicit approval. If the browser
+      // refuses storage, keep this tab usable and let it revoke the grant.
+      $('browserCancel').disabled = true;
+      let temporary = false;
+      if (keep) {
+        try { await keyStore('save', { id: reply.device.id, key: keys.privateKey }); }
+        catch (_) { temporary = true; }
+      }
+      if (current.signal.aborted) throw changed();
+      resetOperationalReadModels();
+      accept(reply, keys.privateKey);
+      updateConnectionStatus();
+      setMessage(temporary ? t('Could not remember this browser. Sign out here to remove its access.') : '', temporary);
+      refreshTasks();
+      loadModelsConfig().then(loadModelDatalist, () => {});
+    } catch (err) {
+      if (!current.signal.aborted) mode('ready', message(err));
+    } finally {
+      if (current === attempt) {
+        attempt = null;
+        start.disabled = false;
+        remember.disabled = !canRemember;
+        $('browserCancel').disabled = false;
+        switchMode.disabled = false;
+        focus();
+      }
+    }
+  }
+
+  function forget(note) {
+    const prior = active;
+    active = null;
+    devices.close();
+    if (prior?.remember) keyStore('remove', prior).catch(() => {});
+    state.token = '';
+    resetOperationalReadModels();
+    mode(available ? 'ready' : 'manual', note);
+    updateConnectionStatus();
+    setMessage('');
+  }
+
+  // A single renewal per tab. Transient failures keep the current screen
+  // and the signing key. A definite rejection clears all operational data.
+  async function refresh(holder) {
+    if (holder !== active) throw changed();
+    if (!holder.renewing) {
+      const signal = state.connection.signal;
+      holder.renewing = (async () => {
+        try {
+          const challenge = await post('challenge', { id: holder.id }, signal);
+          const reply = await prove(holder.key, challenge, signal);
+          if (holder !== active || reply.device.id !== holder.id) throw changed();
+          Object.assign(holder, session(reply, holder.key));
+        } catch (err) {
+          if (active === holder && (err.code === 'not_trusted' || err.code === 'bad_proof')) forget(message(err));
+          if (active !== holder) throw changed();
+          throw new Error(message(err));
+        } finally {
+          holder.renewing = null;
+        }
+      })();
+    }
+    return holder.renewing;
+  }
+
+  async function send(url, init) {
+    const holder = active;
+    if (!holder) return fetch(url, init);
+    if (new URL(url, location.href).origin !== location.origin) throw changed();
+    if (Date.now() >= holder.renewAfter) await refresh(holder);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (active !== holder) throw changed();
+      const secret = holder.secret;
+      const response = await fetch(url, {
+        ...init, credentials: 'omit', redirect: 'error', cache: 'no-store',
+        headers: { ...init.headers, Authorization: 'CoderBrowser ' + secret },
+      });
+      if (active !== holder) throw changed();
+      // Only this pre-dispatch response can be retried. Never replay an
+      // operation on a timeout, a dropped reply or a generic 401.
+      if (attempt || response.status !== 401 || response.headers.get('X-Coder-Browser-Auth') !== 'expired') return response;
+      if (secret === holder.secret) await refresh(holder);
+    }
+  }
+
+  async function deviceCall(path, body = {}) {
+    const response = await send('/coder/v1/browser/' + path, {
+      method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: state.connection.signal,
+    });
+    if (!response.ok) throw new Error('access');
+    return response.json();
+  }
+
+  function confirmRemoval(id, name) {
+    revokeID = id;
+    const all = id === 'all';
+    const self = id === active?.id;
+    $('browserConfirmText').textContent = all ? t('Sign out every browser, including this one? Each browser will need approval again.') :
+      self ? t('Sign out of this browser on all tabs? You will need approval next time.') :
+      t('Revoke access for {browser}? It will need approval to connect again.', { browser: name });
+    $('browserRevoke').textContent = self ? t('Sign out') : t('Revoke access');
+    $('browserConfirm').hidden = false;
+    $('browserDeviceActions').hidden = true;
+    $('browserDeviceList').inert = true;
+    $('browserCancelRevoke').focus();
+  }
+
+  function cancelRemoval() {
+    revokeID = '';
+    $('browserConfirm').hidden = true;
+    $('browserDeviceActions').hidden = false;
+    $('browserDeviceList').inert = false;
+  }
+
+  async function revoke() {
+    const id = revokeID;
+    if (!id) return;
+    $('browserRevoke').disabled = true;
+    $('browserCancelRevoke').disabled = true;
+    try {
+      await deviceCall('revoke', { id });
+      channel?.postMessage({ revoked: id });
+      if (active && (id === active.id || id === 'all')) forget(t('Signed out. Your tasks will keep running.'));
+      else await list();
+    } catch (_) {
+      if (devices.open) $('browserDeviceError').textContent = t('Access removal was not confirmed. Check the service and retry.');
+    } finally {
+      $('browserRevoke').disabled = false;
+      $('browserCancelRevoke').disabled = false;
+    }
+  }
+
+  async function list() {
+    const version = ++listVersion;
+    cancelRemoval();
+    const rows = $('browserDeviceList');
+    const error = $('browserDeviceError');
+    error.textContent = '';
+    $('browserForgetAll').hidden = true;
+    $('browserSignOut').hidden = state.desktop;
+    rows.replaceChildren(el('span', 'small muted', t('Loading browser access…')));
+    if (!devices.open) devices.showModal();
+    try {
+      const data = await deviceCall('devices');
+      if (!devices.open || version !== listVersion) return;
+      rows.replaceChildren();
+      data.devices.sort((a, b) => Number(b.id === data.current) - Number(a.id === data.current));
+      if (!data.devices.length) rows.append(el('p','muted small',t('No browsers have access.')));
+      const fmt = new Intl.DateTimeFormat(document.documentElement.lang, { dateStyle: 'medium', timeStyle: 'short' });
+      for (const item of data.devices) {
+        const self = data.current === item.id;
+        const row = el('div','browser-row');
+        row.classList.toggle('current', self);
+        const text = el('div','browser-meta');
+        const name = item.name === 'Browser' ? t('Browser') : item.name;
+        const added = fmt.format(new Date(item.added));
+        const expires = fmt.format(new Date(item.expires));
+        text.append(el('strong','', self ? t('{browser} · This browser', {browser:name}) : name),
+          el('span','small muted', item.remember ? t('Added {date} · Expires {expires}',{date:added,expires}) :
+            t('Temporary · Connected {date}', {date:added})));
+        row.append(text);
+        if (!self) {
+          const remove = el('button','ghost',t('Revoke'));
+          remove.type = 'button';
+          remove.setAttribute('aria-label',t('Revoke {browser} added {date}',{browser:name,date:added}));
+          remove.addEventListener('click', () => confirmRemoval(item.id,name));
+          row.append(remove);
+        }
+        rows.append(row);
+      }
+      $('browserForgetAll').hidden = data.devices.length <= (data.current ? 1 : 0);
+    } catch (_) {
+      if (version !== listVersion) return;
+      rows.replaceChildren();
+      if (devices.open) error.textContent = t('Could not load browser access. Check the service and reopen this window.');
+    }
+  }
+
+  async function install() {
+    try { sessionStorage.removeItem('coder-console-token'); } catch (_) {}
+    if (state.desktop) return;
+    if (forwardedConsole || !loopbackHost() || location.protocol !== 'http:' || !window.crypto?.subtle) {
+      mode('manual');
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const config = await post('options', {}, controller.signal);
+      if (typeof config.native !== 'boolean') throw new Error('unsupported');
+      available = true;
+      native = config.native;
+      mode('ready');
+      hint();
+      start.addEventListener('click', enroll);
+      remember.addEventListener('change', hint);
+      switchMode.addEventListener('click', () => {
+        mode(manual.hidden ? 'manual' : 'ready');
+        $('tokenInput').value = '';
+        focus();
+      });
+      const cancel = () => {
+        if (pending.hidden || $('browserCancel').disabled) return;
+        attempt?.abort();
+        mode('ready');
+      };
+      $('browserCancel').addEventListener('click', cancel);
+      $('tokenCard').addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || state.token) return;
+        if (!manual.hidden) switchMode.click();
+        else cancel();
+      });
+      $('browserDevicesClose').addEventListener('click', () => devices.close());
+      $('browserSignOut').addEventListener('click', () => {
+        if (active) confirmRemoval(active.id, '');
+        else { devices.close(); clearToken(); }
+      });
+      $('browserForgetAll').addEventListener('click', () => confirmRemoval('all', ''));
+      $('browserRevoke').addEventListener('click', revoke);
+      $('browserCancelRevoke').addEventListener('click', () => {
+        cancelRemoval();
+        $('browserDevicesClose').focus();
+      });
+      const control = $('clearTokenButton');
+      control.title = t('Browser access and sign out');
+      control.setAttribute('aria-label', control.title);
+      control.querySelector('span').textContent = control.title;
+      control.setAttribute('aria-haspopup', 'dialog');
+      const status = $('connectionStatus');
+      status.setAttribute('role', 'button');
+      status.tabIndex = 0;
+      status.title = control.title;
+      status.setAttribute('aria-haspopup', 'dialog');
+      status.addEventListener('click', list);
+      status.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          list();
+        }
+      });
+      // Best-effort release avoids filling the registry during normal
+      // reloads. A crashed tab is still bounded by server-side expiry.
+      window.addEventListener('pagehide', (event) => {
+        if (event.persisted || !active) return;
+        fetch('/coder/v1/browser/release', {
+          method: 'POST', body: '{}', keepalive: true, credentials: 'omit', redirect: 'error',
+          headers: { 'Content-Type': 'application/json', Authorization: 'CoderBrowser ' + active.secret },
+        }).catch(() => {});
+      });
+      window.addEventListener('pageshow', (event) => {
+        if (event.persisted && active) refreshTasks();
+      });
+      if (window.BroadcastChannel) {
+        channel = new BroadcastChannel('coder-browser-access');
+        channel.onmessage = ({ data }) => {
+          if (active && (data?.revoked === active.id || data?.revoked === 'all')) forget(t('This browser was signed out.'));
+        };
+      }
+      const record = await keyStore('read');
+      if (!record?.id || !record.key) return;
+      try {
+        const challenge = await post('challenge', { id: record.id }, controller.signal);
+        const reply = await prove(record.key, challenge, controller.signal);
+        if (reply.device.id !== record.id) throw changed();
+        accept(reply, record.key);
+      } catch (err) {
+        if (err.code === 'not_trusted' || err.code === 'bad_proof') await keyStore('remove', record);
+        mode('ready', message(err));
+      }
+    } catch (err) {
+      if (available) {
+        canRemember = false;
+        remember.checked = false;
+        remember.disabled = true;
+        hint();
+        mode('ready', message(new Error('storage')));
+      } else mode('manual');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { install, send, focus, managed: () => !!active,
+    settings: () => available ? list() : clearToken(),
+    reject: () => forget(t('Browser access has expired or was revoked. Connect again to continue.')) };
+}

@@ -2803,7 +2803,7 @@ async function main() {
     modelFixture = await startModelFixture();
     const serviceOut = fs.openSync(serviceLog, 'w');
     service = spawn(path.join(tmp, 'coder'), [
-      'serve', '--addr', '127.0.0.1:' + port, '--workers', '0', '--issue-poll-interval', '0',
+      'serve', '--addr', '127.0.0.1:' + port, '--browser-approval', 'terminal', '--workers', '0', '--issue-poll-interval', '0',
     ], {
       env: {
         ...process.env,
@@ -2855,14 +2855,23 @@ async function main() {
     await cdp.send('Runtime.enable');
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
     await cdp.send('Page.navigate', { url: baseURL + '/coder/console/' });
-    await waitFor(async () => await cdp.evaluate('document.readyState') === 'complete', 'console document load');
+    await waitFor(async () => await cdp.evaluate(`document.readyState === 'complete' && !document.body.classList.contains('browser-unverified')`), 'console document load');
     log('console loaded');
 
+    assert.deepEqual(await cdp.evaluate(`[!$('browserSetup').hidden, $('manualSteps').hidden, $('browserRemember').checked, !!window.crypto?.subtle]`),
+      [true, true, true, true], 'local approval is the default and exposes no operator credential');
+    await runAccessibilityScan(cdp, 'local browser sign-in');
+    await cdp.evaluate(`$('browserStart').click()`);
+    await waitFor(() => cdp.evaluate(`!!$('browserCommandText').textContent`), 'pending browser request');
+    await composerKey(cdp, 'Escape');
+    await waitFor(() => cdp.evaluate(`!$('browserSetup').hidden && !$('browserCommandText').textContent &&
+      document.activeElement === $('browserStart')`), 'cancel pairing and restore focus');
+    await cdp.evaluate(`$('browserManual').click()`);
     const onboarding = await cdp.evaluate(`(() => {
       const card = document.querySelector('#tokenCard').getBoundingClientRect();
       return {
         steps: document.querySelectorAll('#tokenCard .connect-steps > li').length,
-        copyButtons: document.querySelectorAll('#tokenCard .connect-command button.copy-button').length,
+        copyButtons: document.querySelectorAll('#manualSteps .connect-command button.copy-button').length,
         tokenCommand: document.querySelector('#connectTokenCommand')?.textContent || '',
         workspaceInert: getComputedStyle(document.querySelector('#view-tasks')).pointerEvents === 'none',
         centered: Math.abs((card.left + card.right) / 2 - window.innerWidth / 2) < 80,
@@ -2890,10 +2899,14 @@ async function main() {
       const feedback = document.querySelector('#message').textContent;
       return cardUp && feedback.includes('token was rejected') && !sessionStorage.getItem('coder-console-token');
     })()`), 'rejected token recovery');
-    await cdp.evaluate(`(() => {
-      document.querySelector('#tokenInput').value = ${JSON.stringify(token)};
-      document.querySelector('#saveTokenButton').click();
-    })()`);
+    await cdp.evaluate(`$('browserManual').click(); $('browserStart').click()`);
+    await waitFor(async () => await cdp.evaluate(`!!$('browserCommandText').textContent`), 'local pairing command');
+    const pairing = await cdp.evaluate(`$('browserCommandText').textContent`);
+    assert.match(pairing, /^coder authorize-browser --addr 127\.0\.0\.1:\d+ --remember b_[A-Za-z0-9_-]{43}$/);
+    assert.ok(!pairing.includes(token), 'pairing command must never carry the operator token');
+    run(path.join(tmp, 'coder'), ['authorize-browser', '--addr', '127.0.0.1:' + port, '--remember', pairing.split(' ').pop()], {
+      env: { ...process.env, HOME: home, CODER_HOME: path.join(home, 'coder'), THREADS3_CONFIG_DIR: path.join(home, 'config') },
+    });
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#tokenCard').classList.contains('hidden') && document.querySelector('#connectionStatus').textContent === 'Connected'`), 'operator connection');
     await waitFor(async () => await cdp.evaluate(`!!document.querySelector('.empty-state') || !!document.querySelector('.task-list-empty')`), 'empty task shell');
     await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#setupNotice').getClientRects().length`), 'first-run model guidance');
@@ -6994,6 +7007,32 @@ async function main() {
     await cdp.send('Page.reload', { ignoreCache: true });
     await waitFor(async () => await cdp.evaluate(`document.readyState === 'complete' && document.querySelector('#browserSupportNotice').classList.contains('hidden') && !document.body.classList.contains('browser-unverified') && document.querySelector('#connectionStatus')?.textContent === 'Connected'`), 'supported browser recovery', 8000);
     log('unsupported browser boundary validated');
+
+    assert.deepEqual(await cdp.evaluate(`new Promise((resolve, reject) => {
+      const req = indexedDB.open('coder-local-browser-v1');
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        const read = db.transaction('credentials').objectStore('credentials').get('local');
+        read.onsuccess = () => {
+          const record = read.result;
+          resolve([record.key.type, record.key.extractable, record.key.algorithm.name, Object.keys(record).sort(),
+            sessionStorage.getItem('coder-console-token'), localStorage.getItem('coder-console-token')]);
+          db.close();
+        };
+        read.onerror = () => reject(read.error);
+      };
+    })`), ['private', false, 'ECDSA', ['id','key'], null, null], 'only a non-exportable key and public ID survive reload');
+    await cdp.evaluate(`$('clearTokenButton').click()`);
+    await waitFor(() => cdp.evaluate(`$('browserDevices').open && !!document.querySelector('#browserDeviceList .current')`), 'current browser is identified');
+    await runAccessibilityScan(cdp, 'trusted browsers');
+    await cdp.evaluate(`$('browserSignOut').click(); $('browserCancelRevoke').click()`);
+    assert.ok(await cdp.evaluate(`$('browserConfirm').hidden && !!state.token`), 'cancel preserves access');
+    await cdp.evaluate(`$('browserSignOut').click(); $('browserRevoke').click()`);
+    await waitFor(() => cdp.evaluate(`!$('browserDevices').open && !state.token && !!$('browserStart').offsetHeight`), 'server-confirmed sign-out');
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await waitFor(() => cdp.evaluate(`document.readyState === 'complete' && !!document.getElementById('browserStart')?.offsetHeight`), 'reloading after revocation requires a new approval');
+    log('local browser consent, trusted reload and sign-out verified');
 
     log('PASS; evidence shots in ' + shotDir);
   } catch (error) {
