@@ -68,6 +68,8 @@ test('model logs belong to the exact cloud host and thread, without rewriting re
   const logs = '/coder/v1/tasks/' + scoped(left,task) + '/logs';
   const query = host => '?thread_id=' + encodeURIComponent(scoped(host,thread)) + '&call_id=attempt';
   assert.equal(ids.route(logs+query(left)).path, base+path+'/logs?thread_id='+encodeURIComponent(thread)+'&call_id=attempt');
+  assert.equal(ids.route(logs+query(left)+'&view=final').path,
+    base+path+'/logs?thread_id='+encodeURIComponent(thread)+'&call_id=attempt&view=final');
   assert.throws(() => ids.route(logs+query(right)));
   assert.equal(ids.route(logs+'/clear').path, base+path+'/logs/clear');
   assert.equal(ids.original(left,scoped(left,thread)), thread);

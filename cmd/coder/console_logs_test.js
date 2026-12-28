@@ -11,8 +11,22 @@ const scope = vm.createContext({
   toolOutcomeState: block => ({status:block.source ? 'skipped' : block.is_error ? 'denied' : 'done'}),
   approvalPrompt: prompt => !!prompt?.tool && Array.isArray(prompt.allowed),
 });
-const { sessionLogEvents, logInputSections, logReadingGroups, indentedLogJSON, logOutputTool, logResultHint, logCommand } = vm.runInContext(
-  fs.readFileSync(__dirname + '/console_log_content.js', 'utf8') + '\n({sessionLogEvents, logInputSections, logReadingGroups, indentedLogJSON, logOutputTool, logResultHint, logCommand})', scope);
+const { sessionLogEvents, logCallBodies, logInputSections, logReadingGroups, indentedLogJSON, logOutputTool, logResultHint, logCommand } = vm.runInContext(
+  fs.readFileSync(__dirname + '/console_log_content.js', 'utf8') + '\n({sessionLogEvents, logCallBodies, logInputSections, logReadingGroups, indentedLogJSON, logOutputTool, logResultHint, logCommand})', scope);
+
+test('log views use only the assembled public output, including on older paired services', () => {
+  const request = '{"stream":true,"input":"show data:"}';
+  const response = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\ndata: [DONE]\n';
+  for (const final of ['你好，**世界**\n', 'bash {"command":"pwd"}', 'data: literal answer', '[redacted]']) {
+    for (const data of [{request,final}, {request,response,final}]) {
+      assert.deepEqual({...logCallBodies(data)}, {request,final});
+    }
+  }
+  for (const final of [undefined, null, '', 123, {}]) {
+    assert.deepEqual({...logCallBodies({request,response,final})}, {request,final:''});
+  }
+  assert.throws(() => logCallBodies({response}));
+});
 
 test('the event fallback selects public messages and paired decisions without exposing private step data', () => {
   const text = text => ({type:'text', text});

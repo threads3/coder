@@ -78,6 +78,13 @@ function sessionLogEvents(branch, prompts) {
   return rows.reverse();
 }
 
+// A paired service may ignore view=final and also send its wire response.
+// Never use that stream as a fallback, even when a call was interrupted.
+function logCallBodies(data) {
+  if (typeof data?.request !== 'string') throw new Error('Invalid model log');
+  return { request:data.request, final:typeof data.final === 'string' ? data.final : '' };
+}
+
 // These summaries are reading aids only. Keep the captured strings separate
 // from every projection, including formatted JSON and decoded tool arguments.
 function logText(value) {
@@ -285,7 +292,6 @@ function logCode(pre, text, budget = {remaining:2200}) {
     const [word] = match;
     let color = '';
     if (word.startsWith('"')) color = /^\s*:/.test(text.slice(match.index + word.length, match.index + word.length + 16)) ? 'key' : 'string';
-    else if (/^(data|event|retry|id)$/.test(word) && text[match.index+word.length] === ':') color = 'key';
     else if (/^(true|false|null|-?\d[\d.eE+-]*)$/.test(word)) color = 'literal';
     if (!color) continue;
     if (!budget.remaining) {

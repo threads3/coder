@@ -100,6 +100,13 @@ func TestSessionLogsCaptureHTTPAndEnforceScope(t *testing.T) {
 		data.Request != original || data.Response != response || data.Final != answer {
 		t.Fatalf("raw I/O changed: request equal=%v, response equal=%v, final equal=%v, summary=%+v, err=%v", data.Request == original, data.Response == response, data.Final == answer, call, err)
 	}
+	view := detail + "&view=final"
+	do("GET", view, "wrong", nil, 401)
+	var displayed map[string]string
+	if err := json.Unmarshal(do("GET", view, "control-token", nil, 200), &displayed); err != nil ||
+		len(displayed) != 2 || displayed["request"] != original || displayed["final"] != answer {
+		t.Fatalf("console view should only contain the original request and assembled answer: %v", err)
+	}
 	// Side questions are intentionally ephemeral. Refreshes and reads must
 	// never run a model or attach a side question to the durable log.
 	if len(sent) != 0 {

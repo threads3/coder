@@ -145,7 +145,7 @@ Open the current agent menu in a conversation and choose **Session logs**. The l
 
 **Model input** groups the instructions, messages, tool exchanges and request parameters. **Model output** shows the public reply or proposed tool call. Check **Session events** to confirm whether a tool ran and which arguments were approved. A model response alone does not establish that a task succeeded.
 
-Use **Ctrl F** or **⌘ F** to find text even in collapsed groups. **Raw** shows captured request or response data, including streamed events. Indenting JSON leaves the copied raw text unchanged. Check for private content before sharing. Credentials and private fields are filtered on a best-effort basis, and large captures may be incomplete.
+Use **Ctrl F** or **⌘ F** to find text even in collapsed groups. On **Model input**, **Raw** shows the recorded request. On **Model output**, it preserves the original formatting of the assembled reply or tool request. Search and copy use this same output. If no complete output was saved, the viewer says so. Indenting JSON leaves the copied raw text unchanged. Check for private content before sharing. Credentials and private fields are filtered on a best-effort basis, and large captures may be incomplete.
 
 The service keeps up to 40 calls per session for up to seven days, subject to storage limits. You can pause future recording or clear this session’s model logs without deleting the conversation.
 

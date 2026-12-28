@@ -21,7 +21,7 @@ function createSessionLogs() {
     const path = base + '?thread_id=' + encodeURIComponent(thread);
     const view = current = { task, thread, dispose };
     let calls = [], events = [], selected = '', bodies = null;
-    let section = 'calls', direction = 'response', raw = false, first = true;
+    let section = 'calls', direction = 'final', raw = false, first = true;
     let indexRequest, detailRequest, error = '', timer, recording = false, paused = false;
     let displayed = '', follow = true, hit = 0, hits = null, detailKey = '';
     const readings = new Map();
@@ -133,7 +133,7 @@ function createSessionLogs() {
     const pane = el('div', 'log-detail');
     const meta = el('div', 'log-meta');
     const tools = el('div', 'log-tools');
-    const output = button('log-output', t('Model output'), () => switchBody('response'), 'output');
+    const output = button('log-output', t('Model output'), () => switchBody('final'), 'output');
     const input = button('log-input', t('Model input'), () => switchBody('request'), 'input');
     const toggle = button('log-raw', t('Raw'), () => {
       follow = false;
@@ -489,7 +489,7 @@ function createSessionLogs() {
         copy.hidden = true;
         tabs.hidden = toggle.hidden = false;
         pressed(input, direction === 'request');
-        pressed(output, direction === 'response');
+        pressed(output, direction === 'final');
         input.disabled = output.disabled = find.disabled = toggle.disabled = true;
         prev.disabled = next.disabled = true;
       } else resetSearch();
@@ -607,10 +607,9 @@ function createSessionLogs() {
       const controller = detailRequest = new AbortController();
       placeholder(t('Loading logs…'), item, {pending:true});
       try {
-        const data = await api(path+'&call_id='+encodeURIComponent(item.id), {signal:controller.signal});
+        const data = await api(path+'&view=final&call_id='+encodeURIComponent(item.id), {signal:controller.signal});
         if (!alive() || controller.signal.aborted) return;
-        if (typeof data?.request !== 'string' || typeof data?.response !== 'string') throw new Error();
-        bodies = data;
+        bodies = logCallBodies(data);
         renderBody();
       } catch (err) {
         if (!alive() || controller.signal.aborted) return;
@@ -656,8 +655,11 @@ function createSessionLogs() {
         } else {
           fact(t('{input} sent · {output} received', {input: volume(item.request_bytes), output: volume(item.response_bytes)}));
         }
-        const truncated = item[direction+'_truncated'];
-        const filtered = item[direction+'_filtered'];
+        // The wire capture can reach its byte cap long before the full
+        // reply is assembled. The final text has its own independent limit.
+        const request = direction === 'request';
+        const truncated = request ? item.request_truncated : bodies && !bodies.final && item.response_truncated;
+        const filtered = request ? item.request_filtered : item.response_filtered;
         const notices = [];
         if (truncated) notices.push(t('The capture limit was reached. Some data was omitted.'));
         if (filtered) notices.push(t('Private or unsupported fields were hidden.'));
@@ -704,7 +706,7 @@ function createSessionLogs() {
       const pre = el('pre', 'log-source log-search-text');
       const bar = el('div','log-caption');
       const json = indentedLogJSON(source);
-      const type = /^\s*(data:|event:|id:|retry:|:)/.test(source) ? 'SSE' : /^\s*[{[]/.test(source) ? 'JSON' : t('Raw');
+      const type = direction === 'final' ? t('Final output') : /^\s*[{[]/.test(source) ? 'JSON' : t('Raw');
       bar.append(el('span','',type + '  ·  ' + volume(new Blob([source]).size)));
       let formatted = !!(json && saved?.formatted);
       const format = button('log-format', t('Indent JSON'), () => {
@@ -716,6 +718,10 @@ function createSessionLogs() {
       if (json && json !== source) bar.append(format);
       function paint() {
         pressed(format, formatted);
+        if (direction === 'final' && !json) {
+          pre.textContent = source;
+          return;
+        }
         pre.replaceChildren();
         logCode(pre, formatted ? json : source);
       }
@@ -736,24 +742,25 @@ function createSessionLogs() {
       pressed(input, request);
       pressed(output, !request);
       showMeta(item);
-      const source = model ? bodies[direction] : item.body;
-      const parts = model && request && !raw ? logInputSections(source) : [];
-      const showRaw = model && (raw || !(request ? parts.length : bodies.final));
+      displayed = model ? bodies[direction] : item.body;
+      const available = !!displayed && displayed !== '[redacted]';
+      const parts = model && request && !raw && available ? logInputSections(displayed) : [];
+      const sourceOnly = request && !raw && !parts.length;
+      const showRaw = model && available && (raw || sourceOnly);
       pressed(toggle, showRaw);
-      toggle.disabled = !(request ? source && source !== '[redacted]' && (raw || parts.length) : bodies?.final);
-      displayed = model && !request && !showRaw ? bodies.final : source;
+      toggle.disabled = !available || sourceOnly;
       const label = model && (request || showRaw) ? t('Copy raw text') : t('Copy');
       const copyAction = copyButton(() => displayed, label, label, true);
       copyAction.title = label;
       copy.replaceChildren(copyAction);
-      copy.hidden = !displayed || displayed === '[redacted]';
+      copy.hidden = !available;
       find.disabled = copy.hidden;
       if (copy.hidden) resetSearch();
       detailKey = JSON.stringify([section, selected, model && direction, showRaw]);
       const saved = readings.get(detailKey);
       if (!displayed) {
-        const empty = el('div','log-empty',request && model ? t('No request body captured') : t('No response body captured'));
-        if (model && bodies[request ? 'response' : 'request']) {
+        const empty = el('div','log-empty',request && model ? t('No request body captured') : t('No complete output was recorded for this call.'));
+        if (model && bodies[request ? 'final' : 'request']) {
           empty.append(button('log-other', request ? t('View model output') : t('View model input'), () => {
             (request ? output : input).click();
             (request ? output : input).focus();
@@ -768,7 +775,7 @@ function createSessionLogs() {
           content.append(logPartBlock(command || block.text, block.label, true));
         }
       } else if (showRaw) {
-        showSource(source, saved);
+        showSource(displayed, saved);
       } else if (model && request) {
         showGroups(parts, saved);
       } else {
