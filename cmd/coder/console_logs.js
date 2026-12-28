@@ -149,6 +149,11 @@ function createSessionLogs() {
     function alive() {
       return current === view && dialog.open && state.selected === task && !state.connection.signal.aborted;
     }
+    // Disabling a focused control while saving moves keyboard focus to
+    // the document. Restore it only if the reader hasn't moved elsewhere.
+    function restoreFocus(target) {
+      if (alive() && document.activeElement === document.body) target.focus({preventScroll:true});
+    }
     function dispose() {
       if (current !== view) return;
       current = null;
@@ -199,8 +204,8 @@ function createSessionLogs() {
     field.spellcheck = false;
     const position = el('span', 'log-hits');
     position.setAttribute('role', 'status');
-    const prev = button('log-prev', t('Previous match'), () => move(-1), 'arrow', true);
-    const next = button('log-next', t('Next match'), () => move(1), 'arrow', true);
+    const prev = button('log-prev', t('Previous match'), () => move(-1), 'send', true);
+    const next = button('log-next', t('Next match'), () => move(1), 'send', true);
     const endFind = button('log-end-find', t('Close search'), () => { resetSearch(); find.focus(); }, 'close', true);
     searchRow.append(field, position, prev, next, endFind);
     searchRow.hidden = true;
@@ -322,11 +327,11 @@ function createSessionLogs() {
     }
     function footer() {
       remove.hidden = !calls.length || section !== 'calls';
-      pause.hidden = !recording || !!error || section !== 'calls';
+      pause.hidden = !recording || !!error || (section !== 'calls' && !paused);
       pause.textContent = paused ? t('Resume logging') : t('Pause logging');
-      status.textContent = error || (section === 'events'
-        ? calls.length ? t('Recent messages, tool activity and approvals from this session.') : t('No model calls retained. These are saved events, not the original model requests.')
-        : savingStatus() || t('Up to 40 calls for 7 days, subject to storage limits. Review private content before sharing.'));
+      status.textContent = error || savingStatus() || (section === 'events'
+        ? calls.length ? t('Recent messages, tool activity and approvals from this session.') : t('Only saved events are available. Continue the conversation to see new model calls.')
+        : t('Up to 40 calls for 7 days, subject to storage limits. Review private content before sharing.'));
     }
     async function togglePause() {
       if (!alive() || pause.disabled || !recording) return;
@@ -347,6 +352,7 @@ function createSessionLogs() {
         reload.focus();
       } finally {
         pause.disabled = remove.disabled = false;
+        restoreFocus(error ? reload : pause.hidden ? eventsTab : pause);
       }
     }
     function busy() {
@@ -403,6 +409,7 @@ function createSessionLogs() {
     async function refresh(manual) {
       if (!alive() || !confirm.hidden) return;
       const wasBusy = busy();
+      const focusedRefresh = manual && document.activeElement === reload;
       clearTimeout(timer);
       indexRequest?.abort();
       const controller = indexRequest = new AbortController();
@@ -449,6 +456,7 @@ function createSessionLogs() {
         if (alive() && !controller.signal.aborted) {
           first = false;
           reload.disabled = false;
+          if (focusedRefresh) restoreFocus(reload);
           // One trailing read covers a call ending while this GET was in flight.
           if (!error && (wasBusy || busy())) scheduleRefresh();
         }

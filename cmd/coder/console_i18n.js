@@ -52,7 +52,7 @@
     "No saved calls": "暂无调用记录",
     "No events yet": "暂无会话事件",
     "Recent messages, tool activity and approvals from this session.": "这里显示本会话最近的消息、工具调用和审批记录。",
-    "No model calls retained. These are saved events, not the original model requests.": "本会话暂无模型原文，当前展示已保存的会话事件。",
+    "Only saved events are available. Continue the conversation to see new model calls.": "当前只有已保存的会话事件。继续对话后可查看新的模型调用。",
     "Up to 40 calls for 7 days, subject to storage limits. Review private content before sharing.": "最多保留近 7 天的 40 次调用，空间不足时会提前清理。分享前请检查敏感信息。",
     "Model logging is disabled on this service.": "当前服务已关闭模型日志记录。",
     "Could not confirm deletion. Refresh the log to check.": "暂时无法确认是否已清除，请刷新日志核对。",

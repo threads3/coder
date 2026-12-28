@@ -2270,7 +2270,7 @@ async function testPairedHost(cdp, tmp, model) {
   const tokenPath = path.join(home, 'threads3', 'sessions', 'service', 'operator-token');
   const child = spawn(path.join(tmp, 'coder'), ['serve', '--addr', '127.0.0.1:' + port,
     '--workers', '1', '--model', 'openai:cloud-test', '--issue-poll-interval', '0', '--independent-agent'], {
-    env: { ...process.env, CODER_HOME:home, THREADS3_CONFIG_DIR:path.join(home, 'config'),
+    env: { ...process.env, CODER_MODEL_LOGS:'on', CODER_HOME:home, THREADS3_CONFIG_DIR:path.join(home, 'config'),
       GIT_SSH_COMMAND:'sh "$CODER_HOME/ssh.sh"', GIT_SSH_VARIANT:'ssh', CLONE_FIXTURE:path.join(tmp, 'repo'),
       OPENAI_API_KEY:'fixture', OPENAI_BASE_URL:model.baseURL, THREADS3_OPENAI_API:'chat' }, stdio:'ignore',
   });
@@ -2611,6 +2611,9 @@ async function testPairedLogs(cdp, base, token) {
   assert(after.paused && !after.calls.length);
   await click('.log-events');
   await until(`document.querySelector('.log-readable')?.textContent === 'Remote response finished.'`, 'preserved paired conversation');
+  await click('.log-pause');
+  await until("document.querySelector('.log-pause')?.hidden && document.activeElement.matches('.log-events')", 'resume from session events');
+  assert.equal((await index()).paused, false);
   await composerKey(cdp, 'Escape');
   await until(`!document.querySelector('.session-logs')`, 'dismiss paired logs');
   log('paired model input, output, pause, clear and preserved transcript validated');
@@ -2727,6 +2730,7 @@ async function main() {
         GOOGLE_API_KEY: '',
         OPENAI_BASE_URL: modelFixture.baseURL,
         THREADS3_OPENAI_API: 'chat',
+        CODER_MODEL_LOGS: 'on',
       },
       stdio: ['ignore', serviceOut, serviceOut],
     });
@@ -6060,6 +6064,7 @@ async function main() {
         OPENAI_API_KEY: 'offline-e2e',
         OPENAI_BASE_URL: modelFixture.baseURL,
         THREADS3_OPENAI_API: 'chat',
+        CODER_MODEL_LOGS: 'on',
       },
       stdio: ['ignore', workerOut, workerOut],
     });
