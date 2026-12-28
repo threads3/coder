@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,13 +31,40 @@ func (a lockedWorkspaceAgent) withModelLogs(ctx context.Context, thread string) 
 	return context.WithValue(ctx, modelLogKey{}, modelLogScope{db: a.logs, task: a.task, thread: thread})
 }
 
-type loggedModel struct {
-	model.Model
-	filter logFilter
+// Observe only credentials the adapter actually resolves. This includes
+// aliases and lazy routing, but excludes synthetic placeholders such as the
+// literal "ollama" used by its local adapter.
+type modelLogCredentials struct {
+	values sync.Map
 }
 
-func withModelCapture(m model.Model, keys []string) model.Model {
-	wrapped := &loggedModel{Model: m, filter: logFilter{keys: keys}}
+func (k *modelLogCredentials) observe(getenv func(string) string) func(string) string {
+	return func(name string) string {
+		v := getenv(name)
+		if v != "" && (strings.HasSuffix(name, "_API_KEY") || name == "AWS_BEARER_TOKEN_BEDROCK") {
+			k.values.Store(name, v)
+		}
+		return v
+	}
+}
+
+func (k *modelLogCredentials) filter() (f logFilter) {
+	if k != nil {
+		k.values.Range(func(_, value any) bool {
+			f.keys = append(f.keys, value.(string))
+			return true
+		})
+	}
+	return f
+}
+
+type loggedModel struct {
+	model.Model
+	keys *modelLogCredentials
+}
+
+func withModelCapture(m model.Model, keys *modelLogCredentials) model.Model {
+	wrapped := &loggedModel{Model: m, keys: keys}
 	if estimator, ok := m.(model.TokenEstimator); ok {
 		return struct {
 			model.Model
@@ -51,7 +79,7 @@ func (m *loggedModel) Stream(ctx context.Context, req *model.Request) (model.Str
 	if !ok {
 		return m.Model.Stream(ctx, req)
 	}
-	call := &loggedStream{ctx: ctx, scope: scope, info: m.Info(), filter: m.filter}
+	call := &loggedStream{ctx: ctx, scope: scope, info: m.Info(), keys: m.keys}
 	if rt := agent.RuntimeOf(ctx); rt != nil && rt.Thread != scope.thread {
 		call.agent = rt.Agent
 	}
@@ -69,7 +97,7 @@ type loggedStream struct {
 	ctx     context.Context
 	scope   modelLogScope
 	info    model.Info
-	filter  logFilter
+	keys    *modelLogCredentials
 	capture model.Capture
 	agent   string
 	once    sync.Once
@@ -101,32 +129,33 @@ func (s *loggedStream) finish(msg *schema.Message, err error) {
 		}
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), 1*time.Second)
 		defer cancel()
+		filter := s.keys.filter()
 		for i, a := range calls {
 			// Project only the bodies and a fixed set of metadata. In
 			// particular never persist a URL, headers or an error string
 			// which might reflect the operator's credentials.
 			summary := ModelLogSummary{
 				StartedAt: a.StartedAt.UTC(), DurationMS: a.DurationMS, HTTPStatus: a.Status,
-				Model: s.filter.label(s.info.Model), Provider: s.filter.label(s.info.Provider),
-				Agent: s.filter.label(s.agent), Attempt: i + 1, State: "retry",
+				Model: filter.label(s.info.Model), Provider: filter.label(s.info.Provider),
+				Agent: filter.label(s.agent), Attempt: i + 1, State: "retry",
 				RequestBytes: a.RequestBytes, ResponseBytes: a.ResponseBytes,
 				RequestTruncated: a.RequestTruncated, ResponseTruncated: a.ResponseTruncated,
 			}
 			var bodies ModelLogBodies
-			bodies.Request, summary.RequestFiltered = s.filter.body(a.Request)
-			bodies.Response, summary.ResponseFiltered = s.filter.body(a.Response)
+			bodies.Request, summary.RequestFiltered = filter.body(a.Request)
+			bodies.Response, summary.ResponseFiltered = filter.body(a.Response)
 			if i == len(calls)-1 {
 				switch {
 				case msg != nil:
-					summary.State, summary.StopReason, summary.Usage = "received", s.filter.label(msg.StopReason), msg.Usage
+					summary.State, summary.StopReason, summary.Usage = "received", filter.label(msg.StopReason), msg.Usage
 					for _, block := range msg.Content {
 						if block.Type == schema.BlockToolUse {
-							summary.Tool = s.filter.label(block.ToolName)
+							summary.Tool = filter.label(block.ToolName)
 							break
 						}
 					}
 					var filtered bool
-					bodies.Final, filtered = s.filter.final(msg)
+					bodies.Final, filtered = filter.final(msg)
 					summary.ResponseFiltered = summary.ResponseFiltered || filtered
 					if len(bodies.Final) > model.CaptureLimit {
 						// Fall back to the bounded wire prefix for oversized replies.

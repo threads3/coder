@@ -18,7 +18,7 @@ var (
 	logCredential  = regexp.MustCompile(`(?i)(\b(?:[a-z0-9_]*api[_-]?key|[a-z0-9_]*(?:password|secret|access_token|auth_token|refresh_token)|authorization|cookie|token|x-amz-signature|x-goog-signature|signature|sig|key)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&;,"']+)`)
 	logURLAuth     = regexp.MustCompile(`(?i)(https?://)[^/\s@]+@`)
 	logThinking    = regexp.MustCompile(`(?is)<(?:think|thinking|foreign-thinking)>.*?(?:</(?:think|thinking|foreign-thinking)>|$)`)
-	logStreamEvent = regexp.MustCompile(`^event:\s*[a-zA-Z0-9_.-]+$`)
+	logStreamEvent = regexp.MustCompile(`^(?:(?:event|id):\s*[a-zA-Z0-9_.-]+|retry:\s*[0-9]+|:\s*(?:keep-alive|ping|OPENROUTER PROCESSING)?)$`)
 )
 
 type logFilter struct {
@@ -198,7 +198,8 @@ func (f logFilter) body(raw string) (string, bool) {
 		return logHidden, true
 	}
 	trimmed := strings.TrimSpace(raw)
-	if !strings.HasPrefix(trimmed, "data:") && !strings.HasPrefix(trimmed, "event:") && !strings.HasPrefix(trimmed, ":") {
+	if !strings.HasPrefix(trimmed, "data:") && !strings.HasPrefix(trimmed, "event:") &&
+		!strings.HasPrefix(trimmed, "id:") && !strings.HasPrefix(trimmed, "retry:") && !strings.HasPrefix(trimmed, ":") {
 		return f.json(raw, nil)
 	}
 	// Provider SSE is a sequence of JSON events, not one JSON document.
@@ -208,7 +209,7 @@ func (f logFilter) body(raw string) (string, bool) {
 	for line := range strings.SplitAfterSeq(raw, "\n") {
 		part := strings.TrimSpace(line)
 		switch {
-		case part == "" || part == "data: [DONE]" || logStreamEvent.MatchString(part) && f.text(part) == part:
+		case part == "" || part == "data: [DONE]" || part == "data:[DONE]" || logStreamEvent.MatchString(part) && f.text(part) == part:
 			out.WriteString(line)
 		case strings.HasPrefix(part, "data:"):
 			data := strings.TrimSpace(strings.TrimPrefix(part, "data:"))

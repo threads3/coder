@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/threads3/threads3/integrations/model/provider"
 	"github.com/threads3/threads3/model"
 	"github.com/threads3/threads3/schema"
 )
@@ -20,6 +21,7 @@ func TestModelLogFilter(t *testing.T) {
 	redact := logFilter{keys: []string{"fixture-provider-secret"}}
 	for _, body := range []string{
 		`{"messages":[{"role":"user", "content":"你好 <>"}],"stream":true,"temperature":0.000001, "max_tokens":2048}`,
+		": keep-alive\n\nid: a1\nretry: 2500\ndata: {\"content\":\"ok\"}\n\ndata:[DONE]\n\n",
 		"event: message_start\r\ndata: { \"index\": 1, \"text\":\"<img>\" }\r\n\r\ndata: [DONE]\r\n\r\n",
 		`{"reasoning":{"effort":"high","summary":"auto"},"reasoning_content":null}`,
 		`{"thinking":{"type":"enabled","budget_tokens":256},"usage":{"reasoning_tokens":12},"huge":9007199254740993}`,
@@ -68,6 +70,27 @@ func TestModelLogFilter(t *testing.T) {
 	}})
 	if text != "public text\nread {\"path\":\"abc\"}" {
 		t.Fatalf("final = %q", text)
+	}
+}
+
+func TestModelLogCredentialResolution(t *testing.T) {
+	// Observe the keys read by the actual configured adapters. In particular
+	// do not redact an entire Ollama request just because its name occurs.
+	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:1")
+	t.Setenv("DASHSCOPE_API_KEY", "test-resolved-credential")
+	for _, name := range []string{"ollama", "qwen"} {
+		key := new(modelLogCredentials)
+		resolve := key.observe(modelConfigGetenv(ModelConfig{}, name, nil))
+		if _, err := provider.OpenWith(name, provider.Options{Getenv: resolve}); err != nil {
+			t.Fatal(err)
+		}
+		f := key.filter()
+		if f.label(name) != name || f.text("ollama model") != "ollama model" {
+			t.Fatalf("masked public provider name %q", name)
+		}
+		if name == "qwen" && f.text("test-resolved-credential") != logHidden {
+			t.Fatal("missed a credential under the preset's alternate name")
+		}
 	}
 }
 
