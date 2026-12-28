@@ -26,6 +26,7 @@ type result struct {
 	Nonce, Code, Error, Session, Current string
 	Device                               Device
 	Devices                              []Device
+	Presets                              []preset
 }
 
 func run(t *testing.T, s *Server, route, cred string, q request) result {
@@ -446,5 +447,87 @@ func TestNoGrantAtSessionCapacity(t *testing.T) {
 	}
 	if _, err := os.Stat(s.path); !os.IsNotExist(err) {
 		t.Fatal("unusable key persisted")
+	}
+}
+func TestRememberPermissionsOnlyForThisBrowserAndExactScope(t *testing.T) {
+	state := t.TempDir()
+	s := New(state, local, token, allow)
+	k, first := connect(t, s, true)
+	user := scheme + first.Session
+	repo := t.TempDir()
+	commit := strings.Repeat("a", 40)
+	for _, p := range []preset{
+		{Mode: "yolo"}, {Mode: "invalid"}, {Repo: "relative", Commit: commit, Mode: "auto"}, {Repo: repo, Mode: "auto"},
+		{Commit: commit, Mode: "auto"}, {Repo: repo, Commit: "main", Mode: "auto"},
+	} {
+		if run(t, s, "preset", user, request{Preset: &p}).Error != "invalid_preset" {
+			t.Fatal("accepted unsafe preset", p)
+		}
+	}
+	input := request{Preset: &preset{Repo: repo, Commit: commit, Mode: "auto"}}
+	// Ordinary API tokens and temporary tabs do not inherit these defaults.
+	if run(t, s, "preset", "Bearer "+token, input).Error != "remembered_browser_required" {
+		t.Fatal("operator wrote browser settings")
+	}
+	s.promptAfter = time.Time{}
+	_, other := connect(t, s, false)
+	if run(t, s, "preset", scheme+other.Session, input).Error != "remembered_browser_required" {
+		t.Fatal("temporary tab saved settings")
+	}
+	out := run(t, s, "preset", user, input)
+	if out.Error != "" || len(out.Presets) != 1 || out.Presets[0].ID == "" {
+		t.Fatal("save", out.Error)
+	}
+	if run(t, s, "preset", user, input).Error != "preset_changed" {
+		t.Fatal("stale write accepted")
+	}
+	old := out.Presets[0]
+	if len(run(t, s, "devices", scheme+other.Session, request{}).Presets) != 0 {
+		t.Fatal("another browser saw a project")
+	}
+	if len(run(t, s, "preset", user, request{Preset: &preset{Mode: "plan"}}).Presets) != 2 {
+		t.Fatal("blank scope not saved")
+	}
+	s.Close()
+	s = New(state, local, token, nil)
+	defer s.Close()
+	ch := run(t, s, "challenge", "", request{ID: first.Device.ID})
+	again := run(t, s, "verify", "", proof(t, k, local, ch.Nonce))
+	if len(again.Presets) != 2 || again.Presets[0] != old || again.Presets[1].Repo != "" {
+		t.Fatal("preset lost on restart")
+	}
+	user = scheme + again.Session
+	r := httptest.NewRequest("POST", "/coder/v1/tasks/intake", nil)
+	r.Host = local
+	r.RemoteAddr = "127.0.0.1:3214"
+	r.Header.Set("Origin", "http://"+local)
+	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	r.Header.Set("Authorization", user)
+	called := false
+	s.Wrap(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		called = true
+		matches := func(p preset) bool { return MatchesPreset(r.Context(), p.ID, p.Repo, p.Commit, p.Mode) }
+		if !matches(old) || !matches(again.Presets[1]) || matches(preset{old.ID, repo, strings.Repeat("b", 40), "auto"}) ||
+			matches(preset{old.ID, repo, commit, "yolo"}) || matches(preset{old.ID, repo + "2", commit, "auto"}) || matches(preset{old.ID, "", "", "auto"}) {
+			t.Fatal("approval not scoped")
+		}
+		p := old
+		p.Mode = "ask"
+		updated := run(t, s, "preset", user, request{Preset: &p})
+		if matches(old) || len(updated.Presets) != 2 || !matches(updated.Presets[0]) {
+			t.Fatal("substitution not invalidated")
+		}
+		if run(t, s, "preset", user, request{ID: old.ID}).Error != "preset_changed" {
+			t.Fatal("stale removal accepted")
+		}
+		if len(run(t, s, "preset", user, request{ID: updated.Presets[0].ID}).Presets) != 1 || matches(updated.Presets[0]) {
+			t.Fatal("removal not enforced")
+		}
+		if run(t, s, "revoke", user, request{ID: first.Device.ID}).Error != "" || matches(again.Presets[1]) {
+			t.Fatal("preset survived sign-out")
+		}
+	})).ServeHTTP(httptest.NewRecorder(), r)
+	if !called {
+		t.Fatal("authenticated request not dispatched")
 	}
 }

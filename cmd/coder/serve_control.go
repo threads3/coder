@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/threads3/coder/internal/agentlink"
+	"github.com/threads3/coder/internal/browserauth"
 	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
@@ -139,21 +140,22 @@ func (c serviceControl) waitForWork() {
 
 type serviceIntakeRequest struct {
 	// Populated only by the verified handoff receiver, never by JSON intake.
-	handoff      *handoffDelivery
-	project      *projectDelivery
-	continuation *projectContinuation
-	RequestID    string                  `json:"request_id,omitempty"`
-	BaseCommit   string                  `json:"base_commit,omitempty"`
-	BaseBranch   string                  `json:"base_branch,omitempty"`
-	Uploads      []serviceUploadResponse `json:"uploads,omitempty"`
-	Repo         string                  `json:"repo"`
-	CloneURL     string                  `json:"clone_url,omitempty"`
-	Placement    string                  `json:"placement,omitempty"`
-	Prompt       string                  `json:"prompt,omitempty"`
-	IssueURL     string                  `json:"issue_url,omitempty"`
-	Model        string                  `json:"model,omitempty"`
-	ApprovalMode string                  `json:"approval_mode,omitempty"`
-	InPlace      bool                    `json:"in_place,omitempty"`
+	handoff       *handoffDelivery
+	project       *projectDelivery
+	continuation  *projectContinuation
+	RequestID     string                  `json:"request_id,omitempty"`
+	BaseCommit    string                  `json:"base_commit,omitempty"`
+	BaseBranch    string                  `json:"base_branch,omitempty"`
+	Uploads       []serviceUploadResponse `json:"uploads,omitempty"`
+	Repo          string                  `json:"repo"`
+	CloneURL      string                  `json:"clone_url,omitempty"`
+	Placement     string                  `json:"placement,omitempty"`
+	Prompt        string                  `json:"prompt,omitempty"`
+	IssueURL      string                  `json:"issue_url,omitempty"`
+	Model         string                  `json:"model,omitempty"`
+	ApprovalMode  string                  `json:"approval_mode,omitempty"`
+	BrowserPreset string                  `json:"browser_preset,omitempty"`
+	InPlace       bool                    `json:"in_place,omitempty"`
 	// Legacy single-service clients can still provide IDs alone. Paired
 	// requests must bind each ID to a reviewed filename, size and digest.
 	UploadIDs []string `json:"upload_ids,omitempty"`
@@ -1329,6 +1331,13 @@ func (c serviceControl) modelForNewTask(requested string) (string, error) {
 	return t3.DefaultModel(c.modelConfigDir())
 }
 
+// Reusable defaults are deliberately narrow. A service with additional
+// filesystem access, shell networking, custom policy or remote provisioning
+// needs a fresh task-specific decision rather than yesterday's scope.
+func (c serviceControl) browserPresets() bool {
+	return !c.controlOnly && !c.launch.SandboxNetwork && len(c.launch.SandboxReadRoots) == 0 && len(c.launch.Policy) == 0
+}
+
 // serviceInfo exposes the non-secret launch defaults so task-creation forms
 // can resolve "service default" into the actual effective model and approval
 // posture before anything is submitted. It intentionally carries no secrets,
@@ -1349,22 +1358,23 @@ func (c serviceControl) serviceInfo(w http.ResponseWriter, r *http.Request) {
 		model, err = t3.ResolveModelWithConfig(c.modelConfigDir(), model)
 	}
 	writeServiceJSON(w, http.StatusOK, map[string]any{
-		"default_model":         model,
-		"model_source":          source,
-		"paired_intake_paused":  c.pauseAgentIntake,
-		"independent_agent":     c.independent && !c.controlOnly,
-		"has_workers":           !c.controlOnly,
-		"intake_receipts":       true,
-		"git_clone":             true,
-		"file_handoff":          true,
-		"git_handoff":           true,
-		"git_context":           true,
-		"project_return":        c.projectReminder(r, ""),
-		"max_files":             serviceUploadMaxCount,
-		"max_file_bytes":        serviceUploadMaxBytes,
-		"model_setup_required":  err != nil,
-		"model_pinned":          c.launch.Model != "",
-		"default_approval_mode": c.launch.ApprovalMode,
+		"default_model":          model,
+		"model_source":           source,
+		"paired_intake_paused":   c.pauseAgentIntake,
+		"independent_agent":      c.independent && !c.controlOnly,
+		"has_workers":            !c.controlOnly,
+		"intake_receipts":        true,
+		"git_clone":              true,
+		"file_handoff":           true,
+		"git_handoff":            true,
+		"git_context":            true,
+		"project_return":         c.projectReminder(r, ""),
+		"max_files":              serviceUploadMaxCount,
+		"max_file_bytes":         serviceUploadMaxBytes,
+		"model_setup_required":   err != nil,
+		"model_pinned":           c.launch.Model != "",
+		"default_approval_mode":  c.launch.ApprovalMode,
+		"local_approval_presets": c.browserPresets(),
 	})
 }
 
@@ -1551,6 +1561,12 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 		}
 	}
 	if request.RequestID != "" && c.existingIntake(w, r, request) {
+		return
+	}
+	if request.BrowserPreset != "" && (paired || !c.browserPresets() || request.InPlace || request.Placement != "" ||
+		request.CloneURL != "" || request.IssueURL != "" || request.project != nil || request.continuation != nil || request.handoff != nil ||
+		!browserauth.MatchesPreset(r.Context(), request.BrowserPreset, request.Repo, request.BaseCommit, request.ApprovalMode)) {
+		writeServiceFieldError(w, 409, "approval_mode", "preset_changed", "saved permissions changed; review this task again")
 		return
 	}
 	if paired && c.pauseAgentIntake {

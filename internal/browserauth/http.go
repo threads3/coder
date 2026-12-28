@@ -91,7 +91,8 @@ func (s *Server) Wrap(next http.Handler) http.Handler {
 		}
 		s.mu.Lock()
 		s.expire()
-		ss, ok := s.sessions[sha256.Sum256([]byte(secret))]
+		sessionID := sha256.Sum256([]byte(secret))
+		ss, ok := s.sessions[sessionID]
 		s.mu.Unlock()
 		if !ok {
 			denied(w)
@@ -100,7 +101,7 @@ func (s *Server) Wrap(next http.Handler) http.Handler {
 
 		// Close streaming reads on expiry and revocation. A mutation already
 		// admitted has its own cancellation and receipt semantics.
-		ctx := r.Context()
+		ctx := context.WithValue(r.Context(), identityKey{}, sessionIdentity{s, sessionID})
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			read, cancel := context.WithDeadline(ctx, ss.until)
 			stop := context.AfterFunc(ss.ctx, cancel)
@@ -116,12 +117,13 @@ func (s *Server) Wrap(next http.Handler) http.Handler {
 }
 
 type request struct {
-	ID        string `json:"id"`
-	Public    string `json:"public_key"`
-	Remember  bool   `json:"remember"`
-	Nonce     string `json:"nonce"`
-	Signature string `json:"signature"`
-	Language  string `json:"language"`
+	ID        string  `json:"id"`
+	Public    string  `json:"public_key"`
+	Remember  bool    `json:"remember"`
+	Nonce     string  `json:"nonce"`
+	Signature string  `json:"signature"`
+	Language  string  `json:"language"`
+	Preset    *preset `json:"preset,omitempty"`
 }
 
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
@@ -170,8 +172,8 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		default:
 			fail(w, 409, "not_pending")
 		}
-	case "devices", "revoke", "release":
-		s.manage(w, r, path, in.ID)
+	case "devices", "revoke", "release", "preset":
+		s.manage(w, r, path, in)
 	default:
 		fail(w, 404, "not_found")
 	}
@@ -311,10 +313,11 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request, in request) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.sessions[sha256.Sum256([]byte(secret))] = session{c.ID, until, ctx, cancel}
-	send(w, 200, map[string]any{"session": secret, "device": c.Device, "lifetime": int(until.Sub(s.now()).Seconds())})
+	send(w, 200, map[string]any{"session": secret, "device": c.Device, "presets": s.grants[c.ID].Presets, "lifetime": int(until.Sub(s.now()).Seconds())})
 }
 
-func (s *Server) manage(w http.ResponseWriter, r *http.Request, action, id string) {
+func (s *Server) manage(w http.ResponseWriter, r *http.Request, action string, in request) {
+	id := in.ID
 	auth := r.Header.Get("Authorization")
 	current := ""
 	if secret, ok := strings.CutPrefix(auth, scheme); ok {
@@ -341,6 +344,10 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request, action, id strin
 		fail(w, 401, "unauthorized")
 		return
 	}
+	if action == "preset" {
+		s.updatePreset(w, current, in)
+		return
+	}
 	if action == "revoke" {
 		if id == "" {
 			fail(w, 400, "invalid_device")
@@ -358,5 +365,5 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request, action, id strin
 		devices = append(devices, g.Device)
 	}
 	slices.SortFunc(devices, func(a, b Device) int { return b.Added.Compare(a.Added) })
-	send(w, 200, map[string]any{"devices": devices, "current": current})
+	send(w, 200, map[string]any{"devices": devices, "current": current, "presets": s.grants[current].Presets})
 }

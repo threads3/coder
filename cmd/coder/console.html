@@ -86,10 +86,18 @@
     <div id="navBackdrop" hidden></div>
     <dialog id="browserDevices" class="browser-devices" aria-labelledby="browserDevicesTitle">
       <div class="browser-title">
-        <h2 id="browserDevicesTitle">Browser access</h2>
+        <h2 id="browserDevicesTitle">Security and permissions</h2>
         <button type="button" id="browserDevicesClose" class="icon-action" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
       </div>
-      <p class="muted small">These browsers can manage local tasks. Removing access leaves tasks running.</p>
+      <section id="browserDefaults" aria-labelledby="browserDefaultsTitle" hidden>
+        <h3 id="browserDefaultsTitle">New task permissions</h3>
+        <div id="browserPresetList"></div>
+        <p class="muted small" id="browserPresetHint"></p>
+      </section>
+      <div>
+        <h3>Browser access</h3>
+        <p class="muted small">These browsers can manage local tasks. Removing access leaves tasks running.</p>
+      </div>
       <div id="browserDeviceList" class="browser-list"></div>
       <p id="browserDeviceError" class="small" role="alert"></p>
       <div id="browserDeviceActions" class="browser-actions">

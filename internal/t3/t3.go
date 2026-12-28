@@ -532,6 +532,13 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 	if err != nil {
 		return nil, err
 	}
+	// In auto mode ordinary commands can run without human review. Use
+	// Threads3's restricted read profile even when networking is off. It
+	// retains toolchains, the workspace, scratch and explicit read grants
+	// without making unrelated host files available to subprocesses.
+	if mode == code.ModeAuto {
+		env.Sandbox.RestrictReads = true
+	}
 	permissions, err := installSafetyPolicy(env, cfg.Policy, cfg.SafetyShadowRoots)
 	if err != nil {
 		return nil, err

@@ -1740,3 +1740,39 @@ func TestApprovedDestinationOnlyChangesModelView(t *testing.T) {
 		}
 	}
 }
+func TestAutoShellRunsRoutineStepsWithoutReadingUnrelatedFiles(t *testing.T) {
+	if !sandbox.Default().Available() {
+		t.Skip("exec sandbox unavailable")
+	}
+	workspace := t.TempDir()
+	other := filepath.Join(t.TempDir(), "unrelated.txt")
+	if err := os.WriteFile(other, []byte("outside-scope"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "input.txt"), []byte("workspace-data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := "cat input.txt > result.txt && cat result.txt; cat '" + strings.ReplaceAll(other, "'", "'\\''") + "' 2>/dev/null || echo outside-unavailable"
+	args, err := json.Marshal(map[string]any{"command": cmd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	var checked atomic.Bool
+	s := safetyFixture(t, workspace, nil, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		if calls.Add(1) == 1 {
+			sseTool(w, "shell-scope", "bash", string(args))
+			return
+		}
+		out := requestToolText(req)
+		checked.Store(strings.Contains(out, "workspace-data") && strings.Contains(out, "outside-unavailable") && !strings.Contains(out, "outside-scope"))
+		sseReply(w, map[string]any{"content": "done"}, "stop")
+	})
+	if !s.a.Env.Sandbox.RestrictReads || s.a.Env.Sandbox.Network {
+		t.Fatal("unexpected sandbox profile")
+	}
+	res, err := s.Run(t.Context(), "shell-scope", "Read input.txt and save result.txt", func(Event) error { return nil })
+	if err != nil || res.Status == NeedsApproval || !checked.Load() {
+		t.Fatalf("routine command isolation failed: %v, %v %+v", err, res.Status, res.ToolCalls)
+	}
+}

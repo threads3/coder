@@ -218,14 +218,14 @@ async function launchElectron(electronPath, desktopPath, env) {
   return { child, browserWS, userDataDir };
 }
 
-async function targetWebSocket(browserWS) {
+async function targetWebSocket(browserWS, id) {
   const wsURL = new URL(browserWS);
   const listURL = 'http://' + wsURL.host + '/json/list';
   return waitFor(async () => {
     const response = await fetch(listURL);
     if (!response.ok) return null;
     const targets = await response.json();
-    const page = targets.find((target) => target.type === 'page');
+    const page = targets.find((target) => target.type === 'page' && (!id || target.id === id));
     return page && page.webSocketDebuggerUrl;
   }, 'Chrome page target');
 }
@@ -2291,6 +2291,66 @@ async function testAgentClone(cdp, tmp, home) {
   log('local and paired Git clones, failure recovery, cancelled review, real checkout and task execution validated');
 }
 
+// The main test service is a zero-worker control plane. Exercise the
+// independent service as a local computer in a separate browser tab, after
+// the cloud test, so its authenticated state and requests are independent.
+async function testLocalDefaults(parent, tmp, home, port, base) {
+  const {targetId} = await parent.send('Target.createTarget', {url:'about:blank'});
+  const cdp = await CDPConnection.connect(await targetWebSocket(parent.url, targetId));
+  try {
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {width:1280, height:900, deviceScaleFactor:1, mobile:false});
+    await cdp.send('Page.navigate', {url:base + '/coder/console/'});
+    await waitFor(() => cdp.evaluate(`!!document.getElementById('browserStart')?.offsetHeight`), 'local approval page');
+    await cdp.evaluate(`$('browserStart').click()`);
+    const pairing = await waitFor(() => cdp.evaluate(`$('browserCommandText').textContent`), 'second computer pairing');
+    run(path.join(tmp,'coder'), ['authorize-browser','--addr','127.0.0.1:' + port,'--remember', pairing.split(' ').pop()], {
+      env: {...process.env, CODER_HOME:home, THREADS3_CONFIG_DIR:path.join(home,'config')},
+    });
+    await waitFor(() => cdp.evaluate(`state.serviceInfo?.local_approval_presets && !!state.token`), 'isolated service');
+    await cdp.evaluate(`selectTask('')`);
+    await waitFor(() => cdp.evaluate(`!!$('quickApproval').offsetWidth`), 'new task permission selector');
+    await clickControl(cdp,'#quickApproval');
+    await clickControl(cdp,'#consoleSelectList [data-value="yolo"]');
+    assert.equal(await cdp.evaluate(`!!$('quickSavePermission')`), false, 'never remember unrestricted access');
+    await clickControl(cdp,'#quickApproval');
+    await clickControl(cdp,'#consoleSelectList [data-value="auto"]');
+    await clickControl(cdp,'#quickSavePermission');
+    await waitFor(() => cdp.evaluate(`!!$('browserSavePreset')?.offsetHeight`), 'visible permission scope');
+    await runAccessibilityScan(cdp, 'review permissions before remembering');
+    await clickControl(cdp,'#browserSavePreset');
+    await waitFor(() => cdp.evaluate(`!$('browserDevices').open && !!$('quickApproval').dataset.preset`), 'blank workspace saved');
+    assert.equal(await cdp.evaluate(`$('quickApproval').value`), '', 'the choice did not become an explicit override');
+    await cdp.evaluate(`(() => {
+      $('quickSource').value = 'https://example.org/team/project.git';
+      updateQuickContext();
+    })()`);
+    assert.equal(await cdp.evaluate(`$('quickApproval').dataset.preset`), '', 'no implicit grant to a clone');
+    await cdp.evaluate(`(() => {
+      projectPicker.clear();
+      $('quickPrompt').value = 'HANDOFF_SOURCE';
+      $('quickPrompt').dispatchEvent(new Event('input',{bubbles:true}));
+      $('quickIntakeForm').requestSubmit();
+    })()`);
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`state.selectedDetail?.approval_mode === 'auto' &&
+        state.selectedDetail.artifacts?.patch?.file_names?.includes('result.csv')`);
+    }, 'saved permission executed a sandboxed command without prompting', 25000, 300);
+    await cdp.evaluate(`$('connectionStatus').click()`);
+    await clickControl(cdp,'#browserPresetList button');
+    await waitFor(() => cdp.evaluate(`!$('browserPresetList').querySelector('.browser-row') && !$('quickApproval').dataset.preset`), 'remove saved permissions');
+    assert.equal(await cdp.evaluate(`state.selectedDetail.approval_mode`), 'auto', 'existing task permissions unchanged');
+    assert.deepEqual(cdp.exceptions, []);
+    log('trusted browser permission review, isolated execution, no clone inheritance and removal validated');
+  } finally {
+    cdp.close();
+    await parent.send('Target.closeTarget', {targetId});
+    await parent.send('Page.bringToFront');
+  }
+}
+
 async function testPairedHost(cdp, tmp, model) {
   const port = await freePort();
   const base = 'http://127.0.0.1:' + port;
@@ -2299,7 +2359,7 @@ async function testPairedHost(cdp, tmp, model) {
   fs.writeFileSync(path.join(home, 'ssh.sh'), 'echo clone >> "$CODER_HOME/clone-transport"\nexec git-upload-pack "$CLONE_FIXTURE"\n');
   const tokenPath = path.join(home, 'threads3', 'sessions', 'service', 'operator-token');
   const child = spawn(path.join(tmp, 'coder'), ['serve', '--addr', '127.0.0.1:' + port,
-    '--workers', '1', '--model', 'openai:cloud-test', '--issue-poll-interval', '0', '--independent-agent'], {
+    '--browser-approval', 'terminal', '--workers', '1', '--model', 'openai:cloud-test', '--issue-poll-interval', '0', '--independent-agent'], {
     env: { ...process.env, CODER_MODEL_LOGS:'on', CODER_HOME:home, THREADS3_CONFIG_DIR:path.join(home, 'config'),
       GIT_SSH_COMMAND:'sh "$CODER_HOME/ssh.sh"', GIT_SSH_VARIANT:'ssh', CLONE_FIXTURE:path.join(tmp, 'repo'),
       OPENAI_API_KEY:'fixture', OPENAI_BASE_URL:model.baseURL, THREADS3_OPENAI_API:'chat' }, stdio:'ignore',
@@ -2434,6 +2494,7 @@ async function testPairedHost(cdp, tmp, model) {
         $('revisionPrompt').value, $('agentBanner').textContent.includes(t('Access expired or revoked. Create a new pairing code on the host.'))];
     })()`), [true,true,true,'keep an offline draft',true]);
     log('two services, draft isolation, cancellation, receipt recovery, approval, live output, version and revocation validated');
+    await testLocalDefaults(cdp, tmp, home, port, base);
   } finally {
     model.pending.agent?.end();
     delete model.pending.agent;

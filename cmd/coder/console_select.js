@@ -124,7 +124,7 @@ function installConsoleSelects() {
       const text = el('span', 'console-select-copy');
       text.append(el('span', 'console-select-label', label));
       if (rich && Object.hasOwn(rich, option.value)) {
-        const [path, summary] = rich[option.value];
+        const [path, summary] = rich[option.dataset.permission || option.value];
         const icon = workIcon('check');
         icon.firstElementChild.setAttribute('d', path);
         icon.classList.add('console-select-symbol');

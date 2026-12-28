@@ -3611,3 +3611,22 @@ func checkWriteApproval(t *testing.T, api *httptest.Server, repo, scenario strin
 		}
 	}
 }
+func TestSavedPermissionsRequireBrowserAndIsolatedLocalIntake(t *testing.T) {
+	c := serviceControl{}
+	if !c.browserPresets() {
+		t.Fatal("isolated defaults unavailable")
+	}
+	for _, other := range []serviceControl{
+		{controlOnly: true}, {launch: taskLaunchSettings{SandboxReadRoots: []string{"/extra"}}},
+		{launch: taskLaunchSettings{SandboxNetwork: true}}, {launch: taskLaunchSettings{Policy: json.RawMessage(`{}`)}},
+	} {
+		if other.browserPresets() {
+			t.Fatal("changed task scope inherited a saved default")
+		}
+	}
+	rec := httptest.NewRecorder()
+	c.acceptIntake(rec, httptest.NewRequest("POST", "/coder/v1/tasks/intake", nil), serviceIntakeRequest{Prompt: "hello", ApprovalMode: "auto", BrowserPreset: "missing"})
+	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "preset_changed") {
+		t.Fatal("accepted a saved permission outside its browser")
+	}
+}

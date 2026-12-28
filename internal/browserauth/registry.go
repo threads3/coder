@@ -25,13 +25,14 @@ import (
 )
 
 const (
-	challengeLife = 2 * time.Minute
-	sessionLife   = 15 * time.Minute
-	temporaryLife = 8 * time.Hour
-	deviceLife    = 30 * 24 * time.Hour
-	maxDevices    = 32
-	maxChallenges = 64
-	maxSessions   = 256
+	challengeLife    = 2 * time.Minute
+	sessionLife      = 15 * time.Minute
+	temporaryLife    = 8 * time.Hour
+	deviceLife       = 30 * 24 * time.Hour
+	maxDevices       = 32
+	maxChallenges    = 64
+	maxSessions      = 256
+	maxRegistryBytes = 512 << 10
 )
 
 // Approval is displayed by a trusted OS prompt. All fields are drawn from
@@ -55,7 +56,8 @@ type Device struct {
 
 type grant struct {
 	Device
-	PublicKey string `json:"public_key"`
+	PublicKey string   `json:"public_key"`
+	Presets   []preset `json:"presets,omitempty"`
 }
 
 type challenge struct {
@@ -144,7 +146,7 @@ func (s *Server) load() error {
 		s.grants = map[string]grant{}
 		return nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 128<<10 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > maxRegistryBytes {
 		return errRegistry
 	}
 	b, err := os.ReadFile(s.path)
@@ -186,7 +188,7 @@ func (s *Server) persist(grants map[string]grant) error {
 		return errRegistry
 	}
 	b, err := json.Marshal(fileRecord{Grants: data, MAC: mac(s.operator, "registry", s.addr, data)})
-	if err != nil {
+	if err != nil || len(b) > maxRegistryBytes {
 		return errRegistry
 	}
 	dir := filepath.Dir(s.path)

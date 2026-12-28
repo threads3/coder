@@ -3168,11 +3168,7 @@ function updateCreateFormPreviews() {
       if (remote && !select.value) select.value = 'ask';
     }
     const chosen = select.value || info.default_approval_mode || 'ask';
-    if (select.id === 'quickApproval') {
-      const label = t('Service default: ') + approvalModeLabel(info.default_approval_mode);
-      if (select.options[0].textContent !== label) select.options[0].textContent = label;
-      return;
-    }
+    if (select.id === 'quickApproval') return; // updateQuickContext resolves scoped defaults.
     let note = select.parentElement.querySelector('.approval-mode-note');
     if (!note) {
       note = el('div', 'approval-mode-note muted small');
@@ -7870,10 +7866,11 @@ function updateQuickContext() {
 
   agentHosts.updateChoice();
   projectPicker.refresh();
-  const mode = approval.value || (agentHosts.selected() ? 'ask' : state.serviceInfo?.default_approval_mode);
+  const saved = browserLogin.presentPreset(context, approval, project);
+  const mode = approval.value || saved?.mode || (agentHosts.selected() ? 'ask' : state.serviceInfo?.default_approval_mode);
   const meta = approvalModeMeta(mode);
   const option = $('quickOptions');
-  const label = approval.value ? meta.label : t('Service default: ') + meta.label;
+  const label = approval.value ? meta.label : approval.options[0].textContent;
   $('quickPermissionLabel').textContent = mode === 'auto' ? t('Auto by policy') : meta.label;
   option.title = label + ' · ' + meta.copy;
   option.classList.toggle('danger', !!meta.danger);
@@ -8220,6 +8217,13 @@ async function postIntake(form, body) {
   const target = agentHosts.selected();
   const connection = state.connection;
   const files = form.id === 'quickIntakeForm' ? quickAttachments().map(file => ({...file})) : [];
+  // Pin exactly the default that was visible when Start was pressed.
+  // Never place that choice in drafts, handoffs, or an unrelated submission.
+  const preset = $('quickApproval').dataset.preset;
+  if (form.id === 'quickIntakeForm' && !target && !body.approval_mode && preset) {
+    body.browser_preset = preset;
+    body.approval_mode = $('quickApproval').options[0].dataset.permission;
+  }
   const sentDraft = JSON.stringify(intakeDraft(form));
   let rejection;
   const unchanged = openingReceipt.snapshot(form);
@@ -8284,7 +8288,10 @@ async function postIntake(form, body) {
       return;
     }
     if (body.request_id) openingReceipt.clear(target);
-    if (err.code === 'intake_conflict') {
+    if (err.code === 'preset_changed') {
+      setMessage(t('Saved permissions changed. No task was started. Review permissions and try again.'));
+      await browserLogin.settings();
+    } else if (err.code === 'intake_conflict') {
       setMessage(t('This receipt belongs to different input. Your draft is unchanged. Check the session list.'));
     } else rejection = err;
   } finally {

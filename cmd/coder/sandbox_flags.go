@@ -31,12 +31,12 @@ type sandboxFlags struct {
 func addSandboxFlags(flags *flag.FlagSet) *sandboxFlags {
 	out := &sandboxFlags{}
 	out.network = flags.Bool("sandbox-network", false, "allow sandboxed shell commands to use outbound network")
-	flags.Var(&out.roots, "sandbox-read-root", "additional host toolchain directory readable in a networked sandbox (repeatable)")
+	flags.Var(&out.roots, "sandbox-read-root", "additional host toolchain directory readable in an auto or networked sandbox (repeatable)")
 	return out
 }
 
 // config validates and canonicalizes the explicit read grants. Missing or
-// relative paths are rejected rather than silently ignored because a networked
+// relative paths are rejected rather than silently ignored because a read-restricted
 // sandbox otherwise fails later in ways that look like dependency or compiler
 // bugs. Canonicalizing symlinked toolchain roots is also required for the
 // framework's mount comparison logic to apply the exact host path.

@@ -92,7 +92,7 @@ function createBrowserLogin() {
 
   function session(reply, key) {
     return { id: reply.device.id, remember: reply.device.remember, key, secret: reply.session,
-      renewAfter: Date.now() + Math.max(1, reply.lifetime - 30) * 1000 };
+      presets: reply.presets || [], renewAfter: Date.now() + Math.max(1, reply.lifetime - 30) * 1000 };
   }
 
   function mode(next, note = '') {
@@ -232,7 +232,9 @@ function createBrowserLogin() {
           const challenge = await post('challenge', { id: holder.id }, signal);
           const reply = await prove(holder.key, challenge, signal);
           if (holder !== active || reply.device.id !== holder.id) throw changed();
-          Object.assign(holder, session(reply, holder.key));
+          // Do not switch the displayed permission under an open draft.
+          // Intake validates its exact ID even if a different tab edited it.
+          Object.assign(holder, session(reply, holder.key), {presets: holder.presets});
         } catch (err) {
           if (active === holder && (err.code === 'not_trusted' || err.code === 'bad_proof')) forget(message(err));
           if (active !== holder) throw changed();
@@ -270,8 +272,123 @@ function createBrowserLogin() {
       method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify(body), signal: state.connection.signal,
     });
-    if (!response.ok) throw new Error('access');
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw Object.assign(new Error('access'), {code:data.error});
+    }
     return response.json();
+  }
+
+  // Only the quick local form can reuse a preference. A typed path, clone,
+  // remote agent or a different HEAD must not inherit the previous choice.
+  function presentPreset(context, field, repo) {
+    const head = projectPicker.revision();
+    const eligible = active?.remember && state.serviceInfo?.local_approval_presets &&
+      !agentHosts.selected() && (!repo || (head?.path === repo && validProjectHead(head)));
+    const commit = repo ? head?.commit : '';
+    const previous = eligible && active.presets.find(p => p.repo === repo);
+    const saved = previous && previous.commit === commit ? previous : null;
+    const option = field.options[0];
+    const label = saved ? t('Saved: {mode}', {mode:approvalModeLabel(saved.mode)}) :
+      t('Service default: ') + approvalModeLabel(state.serviceInfo?.default_approval_mode);
+    option.dataset.permission = saved?.mode || '';
+    if (option.textContent !== label) option.textContent = label;
+    field.dataset.preset = field.value ? '' : saved?.id || '';
+    if (eligible && (field.dataset.preset || ['auto', 'plan', 'ask'].includes(field.value))) {
+      const edit = field.value && field.value !== saved?.mode;
+      const button = el('button', 'ghost quick-chip');
+      button.type = 'button';
+      button.id = 'quickSavePermission';
+      button.append(workIcon(edit ? 'shield' : 'check'), el('span', '', edit ?
+        (repo ? t('Remember for this revision') : t('Remember for blank workspaces')) : t('Saved permissions')));
+      const proposal = { id: previous?.id || '', repo, commit, mode:field.value };
+      button.addEventListener('click', () => list(edit ? proposal : null));
+      context.append(button);
+    }
+    return saved;
+  }
+
+  function scopeName(p) {
+    return p.repo ? p.repo + ' · ' + p.commit.slice(0, 10) : t('New blank workspaces');
+  }
+
+  function renderPresets(proposal) {
+    const section = $('browserDefaults');
+    const rows = $('browserPresetList');
+    rows.replaceChildren();
+    section.hidden = !active?.remember;
+    if (section.hidden) return;
+    const hint = $('browserPresetHint');
+    hint.textContent = !state.serviceInfo?.local_approval_presets ?
+      t('Saved permissions are inactive with the current service settings.') :
+      active.presets.length || proposal ? t('Applies only to new local tasks started here. Existing tasks keep their permissions.') :
+        t('Choose permissions on New task to remember them for a blank workspace or a specific Git revision.');
+    if (!proposal && state.serviceInfo?.local_approval_presets) {
+      const summary = el('div','browser-policy small');
+      summary.append(workIcon('shield'), el('span', '', t('Service default: {mode} · Sandboxed commands run offline', {
+        mode:approvalModeLabel(state.serviceInfo.default_approval_mode)
+      })));
+      rows.append(summary);
+    }
+    if (proposal) {
+      const card = el('div', 'browser-proposal');
+      const old = active.presets.find(p => p.repo === proposal.repo);
+      const title = t('Remember “{mode}” for this browser?', {mode:approvalModeLabel(proposal.mode)});
+      card.append(el('strong', '', title), el('code','browser-scope',scopeName(proposal)),
+        el('p','small',approvalModeMeta(proposal.mode).copy));
+      if ((old?.id || '') !== proposal.id) {
+        card.append(el('p','small',t('This setting changed in another tab. Close and review it again.')));
+      } else {
+        const save = el('button','primary',old ? t('Replace saved permissions') : t('Save permissions'));
+        save.type = 'button';
+        save.id = 'browserSavePreset';
+        save.addEventListener('click', () => changePreset({preset: proposal}));
+        card.append(save);
+      }
+      rows.append(card);
+    }
+    for (const p of active.presets) {
+      const row = el('div','browser-row');
+      const meta = el('div','browser-meta');
+      meta.append(el('strong','',approvalModeLabel(p.mode)), el('span','small muted browser-scope',scopeName(p)));
+      const forget = el('button','ghost',t('Forget'));
+      forget.type = 'button';
+      forget.setAttribute('aria-label', t('Forget permissions for {scope}', {scope:scopeName(p)}));
+      forget.addEventListener('click', () => changePreset({id:p.id}));
+      row.append(meta, forget);
+      rows.append(row);
+    }
+  }
+
+  async function changePreset(change) {
+    const holder = active;
+    const version = ++listVersion;
+    const section = $('browserDefaults');
+    section.inert = true;
+    $('browserDeviceError').textContent = '';
+    try {
+      const data = await deviceCall('preset',change);
+      if (holder !== active || version !== listVersion) return;
+      holder.presets = data.presets || [];
+      const field = $('quickApproval');
+      if (change.preset) {
+        // Never turn a remembered choice into a global draft override.
+        field.value = '';
+        field.dispatchEvent(new Event('change',{bubbles:true}));
+        devices.close();
+        field.focus({preventScroll:true});
+      } else {
+        renderPresets();
+        updateQuickContext();
+        $('browserDevicesClose').focus({preventScroll:true});
+      }
+    } catch (err) {
+      if (devices.open && version === listVersion) $('browserDeviceError').textContent =
+        err.code === 'preset_limit' ? t('Forget a saved permission before adding another.') :
+          t('Could not confirm the change. Reopen settings and check the saved permissions.');
+    } finally {
+      section.inert = false;
+    }
   }
 
   function confirmRemoval(id, name) {
@@ -285,6 +402,7 @@ function createBrowserLogin() {
     $('browserConfirm').hidden = false;
     $('browserDeviceActions').hidden = true;
     $('browserDeviceList').inert = true;
+    $('browserDefaults').inert = true;
     $('browserCancelRevoke').focus();
   }
 
@@ -293,6 +411,7 @@ function createBrowserLogin() {
     $('browserConfirm').hidden = true;
     $('browserDeviceActions').hidden = false;
     $('browserDeviceList').inert = false;
+    $('browserDefaults').inert = false;
   }
 
   async function revoke() {
@@ -313,20 +432,27 @@ function createBrowserLogin() {
     }
   }
 
-  async function list() {
+  async function list(proposal) {
     const version = ++listVersion;
+    if (!devices.open) devices.dataset.fromPreset = String(document.activeElement?.id === 'quickSavePermission');
     cancelRemoval();
     const rows = $('browserDeviceList');
     const error = $('browserDeviceError');
     error.textContent = '';
     $('browserForgetAll').hidden = true;
     $('browserSignOut').hidden = state.desktop;
+    $('browserDefaults').hidden = true;
     rows.replaceChildren(el('span', 'small muted', t('Loading browser access…')));
     if (!devices.open) devices.showModal();
     try {
       const data = await deviceCall('devices');
       if (!devices.open || version !== listVersion) return;
       rows.replaceChildren();
+      if (active && active.id === data.current) {
+        active.presets = data.presets || [];
+        renderPresets(proposal?.mode ? proposal : null);
+        updateQuickContext();
+      }
       data.devices.sort((a, b) => Number(b.id === data.current) - Number(a.id === data.current));
       if (!data.devices.length) rows.append(el('p','muted small',t('No browsers have access.')));
       const fmt = new Intl.DateTimeFormat(document.documentElement.lang, { dateStyle: 'medium', timeStyle: 'short' });
@@ -394,6 +520,12 @@ function createBrowserLogin() {
         else cancel();
       });
       $('browserDevicesClose').addEventListener('click', () => devices.close());
+      devices.addEventListener('close', () => {
+        // Rendering new defaults can replace the button that opened the dialog.
+        if (devices.dataset.fromPreset === 'true' && state.token && document.activeElement === document.body) {
+          ($('quickSavePermission') || $('quickApproval')).focus({preventScroll:true});
+        }
+      });
       $('browserSignOut').addEventListener('click', () => {
         if (active) confirmRemoval(active.id, '');
         else { devices.close(); clearToken(); }
@@ -405,7 +537,8 @@ function createBrowserLogin() {
         $('browserDevicesClose').focus();
       });
       const control = $('clearTokenButton');
-      control.title = t('Browser access and sign out');
+      control.querySelector('svg').replaceWith(workIcon('shield'));
+      control.title = t('Security and permissions');
       control.setAttribute('aria-label', control.title);
       control.querySelector('span').textContent = control.title;
       control.setAttribute('aria-haspopup', 'dialog');
@@ -413,8 +546,9 @@ function createBrowserLogin() {
       status.setAttribute('role', 'button');
       status.tabIndex = 0;
       status.title = control.title;
+      status.setAttribute('aria-description',control.title);
       status.setAttribute('aria-haspopup', 'dialog');
-      status.addEventListener('click', list);
+      status.addEventListener('click', () => list());
       status.addEventListener('keydown', event => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
@@ -463,7 +597,7 @@ function createBrowserLogin() {
     }
   }
 
-  return { install, send, focus, managed: () => !!active,
+  return { install, send, focus, presentPreset, managed: () => !!active,
     settings: () => available ? list() : clearToken(),
     reject: () => forget(t('Browser access has expired or was revoked. Connect again to continue.')) };
 }
