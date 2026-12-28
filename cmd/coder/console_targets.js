@@ -72,7 +72,7 @@ function createAgentHosts() {
   const paths = new Map();
   const form = () => $('quickIntakeForm');
   const dialog = () => $('agentDialog');
-  const own = () => forwardedConsole ? t('Cloud console over SSH') : t('Local agent');
+  const own = () => teamMode ? t('Team workspace') : forwardedConsole ? t('Cloud console over SSH') : t('Local agent');
   const current = () => list.get(selected);
   const info = () => selected ? current()?.info || {} : state.serviceInfo || {};
   const label = id => id ? list.get(id)?.name || t('Cloud agent') : own();
@@ -263,7 +263,7 @@ function createAgentHosts() {
     }
   }
   async function refresh(retry = false) {
-    if (!state.token) return;
+    if (teamMode || !state.token) return;
     const connection = state.connection;
     const version = ++generation;
     try {

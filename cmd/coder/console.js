@@ -114,8 +114,9 @@ const $ = (id) => document.getElementById(id);
 // model, artifact, patch, or GitHub feedback content through it: user evidence
 // must remain byte-for-byte visible and must not be altered by a dictionary.
 const t = (text, vars, locale) => window.coderI18n ? window.coderI18n.t(text, vars, locale) : text;
+const teamMode = document.body.dataset.team === 'true';
 const agentHosts = createAgentHosts();
-const browserLogin = createBrowserLogin();
+const browserLogin = teamMode ? createTeamLogin() : createBrowserLogin();
 
 function loopbackHost() {
   const h = location.hostname;
@@ -163,7 +164,7 @@ function updateConnectionStatus() {
   const connected = !!state.token;
   footer.classList.toggle('connected', connected);
   label.textContent = state.desktop ? t('Desktop secure session') : (connected ? t('Connected') : t('Not connected'));
-  if (connected && forwardedConsole) label.textContent = t('Cloud console over SSH');
+  if (connected && !teamMode && forwardedConsole) label.textContent = t('Cloud console over SSH');
   $('tokenCard').classList.toggle('hidden', connected);
   $('clearTokenButton').classList.toggle('hidden', !connected || state.desktop);
   updateConnectFocus(connected);
@@ -629,7 +630,7 @@ async function readInPairs(items, read) {
 }
 
 async function refreshOperations() {
-  if (state.refreshingOperations) return;
+  if (teamMode || state.refreshingOperations) return;
   const connection = state.connection;
   state.refreshingOperations = true;
   try {
@@ -705,6 +706,8 @@ async function refreshTasks(options) {
     if (connection !== state.connection) return;
     state.taskWarnings = data.warnings || [];
     agentHosts.local(data.tasks || []);
+    if (teamMode && state.selectedDetail?.team && !state.selectedDetail.team.mine &&
+        !state.tasks.some(task => task.task_id === state.selected)) return browserLogin.reject();
     updateBranchProvisionRequests();
     // Restore the link before scheduling older sessions. Detail polling
     // fetches the selected status once, independently of activity lists.
@@ -989,7 +992,7 @@ function renderTasks(warnings) {
     if (task.archived_at) return 'archived';
     const thread = state.statuses.get(task.task_id) || {};
     const pendingCount = Array.isArray(thread.pending) ? thread.pending.length : 0;
-    if (pendingCount > 0) return 'awaiting';
+    if (pendingCount > 0 && (!teamMode || task.team?.approve)) return 'awaiting';
     if (task.task_id === wrapping || thread.answerLookupFailed || ['queued', 'admitting', 'admitted', 'running', 'cancelling'].includes(thread.status)) return 'active';
     return 'rest';
   };
@@ -1061,7 +1064,13 @@ function renderTasks(warnings) {
       : task.task_id === wrapping ? statusBadge('running', t('Wrapping up…'))
       : statusBadge(thread?.status || (task.thread_id ? 'loading' : 'queued')));
     top.appendChild(el('div', 'task-row-title', taskLabel(task)));
-    if (pendingCount) top.appendChild(el('span', 'pending-count', String(pendingCount)));
+    if (teamMode && task.team && task.team.sharing !== 'private') {
+      const badge = el('span', 'team-shared');
+      badge.title = task.team.mine ? browserLogin.sharing(task.team.sharing) : t('Shared by {name}',{name:task.team.name});
+      badge.append(browserLogin.icon('group'));
+      top.append(badge);
+    }
+    if (pendingCount && (!teamMode || task.team?.approve)) top.appendChild(el('span', 'pending-count', String(pendingCount)));
 
     // C31: the second line carries what actually distinguishes sessions —
     // delivered artifact names — while machine noise (paths, provider, raw
@@ -1288,6 +1297,7 @@ function renderConversationLoading() {
 }
 
 async function refreshPublication(detail, signal) {
+  if (teamMode) return;
   const connection = state.connection;
   if (!detail || !detail.task_id) return;
   if (detail.remote) {
@@ -2003,6 +2013,12 @@ function transcriptTimeLabel(value) {
   const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
   if (sameDay) return time;
   return date.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + time;
+}
+
+function authorLabel(author) {
+  if (!teamMode || author?.mine) return t('You');
+  if (!author) return t('Task input');
+  return author.name === author.login ? '@' + author.login : author.name + ' · @' + author.login;
 }
 
 function appendTranscriptRole(card, label, timeValue) {
@@ -2740,7 +2756,8 @@ function toolStepStatus(block, { status, exitMatch }) {
     rejected: t('rejected · not run'),
     denied: t('denied by policy · not run'),
   };
-  const statusLabel = status === 'pending' ? (awaiting ? t('waiting for your approval') : t('waiting for result')) : statusLabels[status];
+  const approvalLabel = teamMode && !state.selectedDetail?.team?.approve ? t('awaiting approval') : t('waiting for your approval');
+  const statusLabel = status === 'pending' ? (awaiting ? approvalLabel : t('waiting for result')) : statusLabels[status];
   return { awaiting, inFlight, statusLabel: verify ? t('Check the last step') : statusLabel };
 }
 
@@ -3020,6 +3037,7 @@ function keyedOperatorPrompts(branch) {
     const row = prompts.get(key);
     byEntry.set(entry.id, {
       text: row?.operator_prompt ?? null,
+      author: row && detail.team_authors?.[row.id],
       note: row && detail.project_notes?.[row.id],
       guidance: row?.kind === 'steer' ? path : '',
     });
@@ -3135,6 +3153,7 @@ async function refreshServiceInfo() {
   const info = await api('/coder/v1/service').catch(() => null);
   if (!state.token || request !== state.serviceInfoSeq || typeof info?.default_approval_mode !== 'string') return;
   state.serviceInfo = info;
+  if (teamMode) browserLogin.service(info);
   gitProject.reminder();
   updateCreateFormPreviews();
   updateModelGuidance();
@@ -3414,7 +3433,8 @@ function appendQueuedOperatorMessages(box, inputKeys) {
     if (!failed && !cancelled && inputKeys && inputKeys.has('operator-message/' + message.id)) continue;
     const publicationAttempted = Number(message.attempt_count || 0) > 0;
     const card = el('div', 'transcript-message user queued' + (failed ? ' failed' : '') + (cancelled ? ' cancelled' : ''));
-    appendTranscriptRole(card, t('You'), message.created_at);
+    const sender = state.selectedDetail?.team_authors?.[message.id];
+    appendTranscriptRole(card, authorLabel(sender), message.created_at);
     appendUserMessageContent(card, operatorText);
     const steering = message.kind === 'steer';
     // A thread can stop between receipt and projection. Its status alone
@@ -3481,7 +3501,7 @@ function appendQueuedOperatorMessages(box, inputKeys) {
     }
     appendTranscriptLifecycle(card, status, message.run_id ? t('run {id}', { id: message.run_id }) : '');
     const recallable = recallableOperatorMessage(message);
-    if (recallable) {
+    if (recallable && (!teamMode || sender?.mine && state.selectedDetail?.team?.write)) {
       const actions = el('div', 'transcript-actions');
       const edit = el('button', 'secondary small-button', state.editingOperatorMessage && state.editingOperatorMessage.id === message.id ? t('Editing') : t('Edit'));
       edit.type = 'button';
@@ -3495,7 +3515,7 @@ function appendQueuedOperatorMessages(box, inputKeys) {
       cancel.addEventListener('click', () => cancelOperatorMessage(message));
       actions.appendChild(cancel);
       card.appendChild(actions);
-    } else if (cancelled && operatorText) {
+    } else if (cancelled && operatorText && (!teamMode || sender?.mine && state.selectedDetail?.team?.write)) {
       // Only a confirmed recall provides proof that this row did not run.
       const actions = el('div', 'transcript-actions');
       const resend = el('button', 'secondary small-button', t('Resend as a new input'));
@@ -3565,6 +3585,7 @@ function appendTranscriptEntryCard(parent, entry, operatorPromptByEntry, brancha
   const source = operatorPromptByEntry.get(entry.id);
   const operatorText = source?.text;
   if (displayRole === 'user' && operatorText === null) visibleRole = t('Task input');
+  else if (displayRole === 'user' && teamMode) visibleRole = authorLabel(source?.author);
   const role = appendTranscriptRole(card, visibleRole, entry.time);
   if (displayRole === 'user') {
     if (source?.guidance) {
@@ -3621,7 +3642,7 @@ function appendTranscriptEntryCard(parent, entry, operatorPromptByEntry, brancha
       card.appendChild(actions);
     }
   }
-  if (branchableReplies && branchableReplies.has(entry.id)) {
+  if (!teamMode && branchableReplies && branchableReplies.has(entry.id)) {
     const actions = el('div', 'transcript-actions branch-actions');
     const detail = state.selectedDetail || {};
     const branchRequest = state.branchProvisionRequests.get(branchRequestKey(detail.task_id, entry.id));
@@ -5076,6 +5097,7 @@ async function refreshSelectedPublicationStatus(options = {}) {
 // Compare only API projections. Message bodies (including large tool output)
 // live in immutable log entries, so the items array itself is their revision.
 function renderDetail(refresh = false) {
+  if (teamMode) browserLogin.update(state.selectedDetail);
   gitProject.reminder();
   if (wrappingTask() !== state.taskRowsWrapping) renderTasks(state.taskWarnings);
   const detail = state.selectedDetail;
@@ -5093,7 +5115,7 @@ function renderDetail(refresh = false) {
   // message. Such panel-only changes must not replace selected chat text.
   const threadState = state.statuses.get(id);
   const conversation = record && JSON.stringify([
-    operator_messages, branch_snapshots, detail.project_notes, detail.input_files, detail.inherited_prompts_unavailable,
+    operator_messages, branch_snapshots, detail.project_notes, detail.input_files, detail.inherited_prompts_unavailable, detail.team,
     detail.remote, detail.in_place, detail.session_backend, detail.migration?.state,
     detail.thread_status, threadState?.status, detail.branch_source_task_id,
     // Approval metadata can arrive after the pending tool entry without a status change.
@@ -6505,6 +6527,10 @@ function renderPending(pending, lookupFailed = false) {
   // Keep independent outcome reviews accessible even when the submitted
   // answer query failed. Rechecking is read-only.
   const check = {};
+  if (teamMode && !state.selectedDetail?.team?.approve) {
+    pending = [];
+    lookupFailed = false;
+  }
   if (lookupFailed) pending = [check, ...pending];
   const box = $('pendingList');
   const dock = $('decisionDock');
@@ -8094,7 +8120,7 @@ function updateQuickStart() {
   const host = agentHosts.current();
   const unavailable = agentHosts.selected() && (!host?.online || !host.info?.has_workers || host.info.paired_intake_paused ||
     (host.info.model_setup_required && !form.elements.model.value.trim()));
-  const disabled = !!unavailable || intakeSubmitting() || openingReceipt.active() || !!state.readingAttachments ||
+  const disabled = !!unavailable || (teamMode && (!browserLogin.canCreate() || state.serviceInfo?.model_setup_required)) || intakeSubmitting() || openingReceipt.active() || !!state.readingAttachments ||
     !form.elements.prompt.value.trim() || projectPicker.editing();
   if (submit.disabled !== disabled) submit.disabled = disabled;
 }
@@ -8454,6 +8480,7 @@ async function stageQuickAttachments(files, target, verify, connection) {
 
 async function submitQuickIntake(event) {
   event.preventDefault();
+  if (teamMode && (!browserLogin.canCreate() || state.serviceInfo?.model_setup_required)) return;
   const form = event.currentTarget;
   if (intakeSubmitting() || state.readingAttachments || projectPicker.editing()) return;
   const parsed = intakePayloadFromForm(new FormData(form), true);
@@ -9465,6 +9492,7 @@ async function applyRoute() {
 }
 
 function setView(view, updateHash = true) {
+  if (teamMode && view !== 'tasks') view = 'tasks';
   closeQuickPanels();
   if (view !== 'models' && document.body.dataset.view === 'models') {
     $('modelProviderForm').reset();
@@ -9529,6 +9557,7 @@ function updateMobileComposerInset() {
 }
 
 function setDetailTab(tab) {
+  if (teamMode && ['operations','delivery'].includes(tab)) tab = 'chat';
   const previous = currentDetailTab();
   if (tab !== 'chat') $('decisionDialog').close();
   if (phoneLayout.matches && document.querySelector('.detail-tab.active')?.dataset.detailTab !== tab) window.scrollTo(0, 0);
@@ -9666,18 +9695,19 @@ function installWorkspaceNavigation() {
       results.appendChild(button);
     };
     for (const tab of tabs) tab.setAttribute('aria-pressed', String(tab.dataset.scope === scope));
-    add('actions', t('New task'), t('Describe the task'), () => $('navCompose').click());
+    if (!teamMode || browserLogin.canCreate()) add('actions', t('New task'), t('Describe the task'), () => $('navCompose').click());
     for (const task of [...state.tasks].reverse()) {
       add('sessions', taskLabel(task), task.artifact_files?.join(' · ') || taskContextLabel(task), () => selectTask(task.task_id),
         [task.task_id, task.opening_title, task.repository, task.model, taskContextValue(task)].join(' '));
     }
-    for (const [name, text] of taskTemplates()) add('templates', name, text, () => insertTemplate(text));
-    if (document.body.dataset.view === 'tasks' && !$('openSessionLogs').hidden) {
+    if (!teamMode || browserLogin.canCreate()) for (const [name, text] of taskTemplates()) add('templates', name, text, () => insertTemplate(text));
+    if (document.body.dataset.view === 'tasks' && !$('openSessionLogs').hidden && (!teamMode || state.selectedDetail?.team?.mine)) {
       add('actions', t('Session logs'), t('Model inputs, outputs and session events'), sessionLogs.open, '', 'openSessionLogs');
     }
-    add('actions', t('Models'), t('Model settings'), () => setView('models'), '', 'navModelLink');
-    add('actions', t('Find existing tasks'), t('Look for tasks missing from Sessions'), scanTasks, t('Scan'), 'openSearch');
-    if (!$('projectIssue').disabled) add('actions', t('Start from a GitHub issue'), t('More task options'), () => $('projectIssue').click(), '', 'projectIssue');
+    if (!teamMode) add('actions', t('Models'), t('Model settings'), () => setView('models'), '', 'navModelLink');
+    if (!teamMode) add('actions', t('Find existing tasks'), t('Look for tasks missing from Sessions'), scanTasks, t('Scan'), 'openSearch');
+    if (teamMode) add('actions', t('Team and account'), t('My account'), browserLogin.settings, '', 'teamAccount');
+    if (!teamMode && !$('projectIssue').disabled) add('actions', t('Start from a GitHub issue'), t('More task options'), () => $('projectIssue').click(), '', 'projectIssue');
     add('actions', $('themeToggle').title, t('Switch theme'), () => $('themeToggle').click(), '', 'themeToggle');
     $('matchCount').textContent = count ? t('{count} results', { count }) : t('No matches. Try a different search.');
     if (count) highlight(0);
@@ -9911,6 +9941,7 @@ async function install() {
   $('browserSupportNotice').classList.add('hidden');
   await browserLogin.install();
   document.body.classList.remove('browser-unverified');
+  if (teamMode && !state.token) return;
   applyTheme(localStorage.getItem('coder-console-theme') || document.documentElement.dataset.theme || 'dark');
   installSplitter();
   $('retryConversation').addEventListener('click', retryConversation);
@@ -10084,7 +10115,7 @@ async function install() {
   document.addEventListener('scroll', updateQuoteSelectionButton, true);
   setView(parseRoute().view || 'tasks', false);
   window.addEventListener('hashchange', () => { applyRoute(); });
-  $('saveTokenButton').addEventListener('click', saveToken);
+  if (!teamMode) $('saveTokenButton').addEventListener('click', saveToken);
   $('clearTokenButton').addEventListener('click', browserLogin.settings);
   $('refreshButton').addEventListener('click', refreshTasks);
   $('projectIssue').addEventListener('click', () => {

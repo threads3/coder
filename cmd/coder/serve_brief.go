@@ -8,6 +8,20 @@ import (
 )
 
 func (c serviceControl) writeTaskDetail(w http.ResponseWriter, r *http.Request, detail serviceTaskDetailResponse) {
+	if c.team != nil {
+		a, err := c.team.TaskAccess(r.Context(), detail.TaskID)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		detail.TeamAuthors, err = c.team.Authors(r.Context(), detail.TaskID)
+		if err != nil {
+			writeServiceError(w, 500, errors.New("cannot verify team message authors"))
+			return
+		}
+		detail.Team = &a
+		detail.ApprovalModeControl = false
+	}
 	if detail.Thread != "" && (detail.Registered || detail.RemoteRegistered) {
 		brief, err := c.service.TaskBrief(r.Context(), detail.TaskID, detail.Thread)
 		if err != nil {
@@ -15,7 +29,7 @@ func (c serviceControl) writeTaskDetail(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		detail.Brief = &brief
-		if !detail.Remote && !detail.EmptyWorkspace && !detail.InPlace && detail.ProjectOrigin == nil {
+		if c.team == nil && !detail.Remote && !detail.EmptyWorkspace && !detail.InPlace && detail.ProjectOrigin == nil {
 			detail.ProjectReturn = c.projectReminder(r, detail.TaskID)
 		}
 		for _, m := range detail.OperatorMessages {

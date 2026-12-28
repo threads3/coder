@@ -20,7 +20,9 @@ import (
 	"github.com/threads3/coder/internal/agentlink"
 	"github.com/threads3/coder/internal/browserauth"
 	codergithub "github.com/threads3/coder/internal/github"
+	"github.com/threads3/coder/internal/safety"
 	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/team"
 	"github.com/threads3/coder/internal/workspace"
 )
 
@@ -62,6 +64,10 @@ func newServiceHTTPServer(handler http.Handler) *http.Server {
 // every control operation crosses the same authenticated service boundary
 // without weakening workspace execution isolation.
 func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return serveConfigured(ctx, args, stdout, stderr, nil)
+}
+
+func serveConfigured(ctx context.Context, args []string, stdout, stderr io.Writer, shared *teamRuntime) int {
 	flags := flag.NewFlagSet("coder serve", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	addr := flags.String("addr", "127.0.0.1:7788", "loopback listen address")
@@ -106,9 +112,18 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err := validateServiceListenConfig(*addr, *tlsCertFile, *tlsKeyFile, *tlsClientCAFile); err != nil {
 		return fail(err)
 	}
-	state, err := workspace.StateDir()
-	if err != nil {
-		return fail(err)
+	var state string
+	if shared != nil {
+		state = shared.home
+	} else {
+		var err error
+		state, err = workspace.StateDir()
+		if err != nil {
+			return fail(err)
+		}
+		if team.IsHome(state) {
+			return fail(errors.New("this is a team directory; use coder team serve --home instead"))
+		}
 	}
 	// Keep only the explicit flag in launch settings. New requests read the
 	// current operator default without changing any running session.
@@ -124,9 +139,23 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return fail(err)
 	}
-	webhookSecret, err := loadGitHubWebhookSecret(*webhookSecretFile)
-	if err != nil {
-		return fail(err)
+	var webhookSecret []byte
+	if shared == nil {
+		webhookSecret, err = loadGitHubWebhookSecret(*webhookSecretFile)
+		if err != nil {
+			return fail(err)
+		}
+	} else {
+		if len(policySnapshot) != 0 || sandboxNetwork || len(sandboxReadRoots) != 0 {
+			return fail(errors.New("team mode requires the built-in workspace isolation policy"))
+		}
+		policySnapshot, err = safety.Snapshot(safety.Policy{ToolRules: []safety.ToolRule{
+			{Tool: "*:outside_sandbox", Decision: "deny"},
+			{Tool: "check_page", Decision: "deny"},
+		}})
+		if err != nil {
+			return fail(err)
+		}
 	}
 	if len(webhookSecret) != 0 && *issuePollInterval == 0 {
 		return fail(errors.New("GitHub webhook intake requires periodic issue polling as its crash-recovery backstop; choose an interval of at least 5s instead of 0"))
@@ -143,15 +172,21 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		SandboxReadRoots: sandboxReadRoots,
 		Policy:           policySnapshot,
 	}
-	if *tokenFile == "" {
-		*tokenFile = filepath.Join(state, "threads3", "sessions", "service", "operator-token")
-	}
 	workspaces, warnings := serviceWorkspaces(ctx, state)
-	token, err := ensureServiceToken(*tokenFile)
-	if err != nil {
-		return fail(err)
+	var token string
+	if shared != nil {
+		// Only the in-process adapter speaks to the operator kernel.
+		token, err = ephemeralWorkerToken()
+	} else {
+		if *tokenFile == "" {
+			*tokenFile = filepath.Join(state, "threads3", "sessions", "service", "operator-token")
+		}
+		token, err = ensureServiceToken(*tokenFile)
+		if err == nil {
+			err = validateServiceTokenLocation(*tokenFile, workspaces)
+		}
 	}
-	if err := validateServiceTokenLocation(*tokenFile, workspaces); err != nil {
+	if err != nil {
 		return fail(err)
 	}
 	tlsConfig, err := loadServiceTLSConfig(*tlsCertFile, *tlsKeyFile, *tlsClientCAFile, workspaces)
@@ -202,6 +237,9 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		controlOnly: *workers == 0, independent: *independent, pauseAgentIntake: *pauseAgentIntake,
 		detachedWork: newServiceWorkTracker(), githubWebhookSecret: webhookSecret,
 		githubWebhookWake: issueWebhookWake, issuePollInterval: *issuePollInterval,
+	}
+	if shared != nil {
+		control.team = shared.server.Store
 	}
 	// Embedded serve intentionally has no workspace filesystem watcher, but
 	// already admitted migration and provisioning rows cannot wait for a manual
@@ -314,7 +352,9 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		close(retireWatchDone)
 	}
 	handler := control.handler(token, service.Handler())
-	if *browserApproval != "off" && tlsConfig == nil {
+	if shared != nil {
+		handler = control.teamHandler(shared.server, token, handler)
+	} else if *browserApproval != "off" && tlsConfig == nil {
 		var confirm browserauth.Confirm
 		if *browserApproval == "native" || *browserApproval == "auto" && localInteractiveDesktop(stdout) {
 			confirm = confirmBrowser
@@ -335,7 +375,11 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if tlsConfig != nil {
 		scheme = "https"
 	}
-	fmt.Fprintf(stderr, "coder service listening on %s://%s (%d workspace agents, %s; token file %s)\n", scheme, listener.Addr(), len(workspaces), workerDescription, *tokenFile)
+	if shared != nil {
+		fmt.Fprintf(stderr, "coder team service listening on %s/coder/console/ (%d workspace agents, %s)\n", shared.server.Config.Origin, len(workspaces), workerDescription)
+	} else {
+		fmt.Fprintf(stderr, "coder service listening on %s://%s (%d workspace agents, %s; token file %s)\n", scheme, listener.Addr(), len(workspaces), workerDescription, *tokenFile)
+	}
 	var runErr error
 	shutdownHTTP := func() {
 		// Stop hosted intake automation before graceful HTTP shutdown begins. An
@@ -620,6 +664,7 @@ func serviceWorkspaceConfig(ctx context.Context, state, id string, validateStore
 	// instead of creating avoidable write contention.
 	cfg.SessionStorePath = ""
 	cfg.SessionStoreConfig = nil
+	cfg.Team = team.IsHome(state)
 	return cfg, nil
 }
 

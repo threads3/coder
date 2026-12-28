@@ -295,7 +295,8 @@ function createStudio() {
       header.append(name);
     } else header.append(picker);
     if (!selected && singleTaskOutput(detail) === path) header.classList.add('current-output');
-    header.append(download, revise);
+    header.append(download);
+    if (!teamMode || (detail.team?.write && !selected)) header.append(revise);
     body.append(header);
     if (snapshots.length || selected) {
       versionLine.append(versions);

@@ -348,10 +348,11 @@ func (s *ServiceOperatorMessageStore) CreateOperatorMessageKind(ctx context.Cont
 	return message, err
 }
 
-// The SQL scope and primary key already serialize a logical message. Bind
+// RevisionMessageID identifies the durable message before admission. The SQL
+// scope and primary key already serialize a logical message. Bind
 // retries to the task and an independent random request key, not the text:
 // intentionally sending identical instructions twice must still work.
-func revisionMessageID(task, key string) string {
+func RevisionMessageID(task, key string) string {
 	sum := sha256.Sum256([]byte("coder-revision-v1\x00" + task + "\x00" + key))
 	return "om-" + hex.EncodeToString(sum[:16])
 }
@@ -374,7 +375,7 @@ func (s *ServiceOperatorMessageStore) createCheckedMessage(ctx context.Context, 
 		}
 		id = generated
 	} else {
-		id = revisionMessageID(task, key)
+		id = RevisionMessageID(task, key)
 	}
 	now, err := s.store.dbNow(ctx)
 	if err != nil {

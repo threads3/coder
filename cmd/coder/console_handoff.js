@@ -44,6 +44,7 @@ function createFileHandoff() {
   let restored = false;
 
   function addAction(container, detail, file, snapshot) {
+    if (teamMode) return;
     if (forwardedConsole || !detail.empty_workspace || detail.input_files?.includes(file) || !filePreview.versions(detail).length) return;
     const caption = agentIDs.identity(detail.task_id) ? t('Continue locally') : t('Continue on a cloud host');
     const b = el('button', 'secondary small-button handoff-file-action', caption);

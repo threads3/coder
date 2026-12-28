@@ -22,6 +22,7 @@ import (
 	"github.com/threads3/coder/internal/browserauth"
 	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/team"
 	"github.com/threads3/coder/internal/workspace"
 )
 
@@ -33,6 +34,7 @@ import (
 // These endpoints let a local operator register work created after startup and
 // submit one reviewed intake request without restarting the worker process.
 type serviceControl struct {
+	team             *team.Store
 	links            *agentlink.Links
 	controlOnly      bool
 	independent      bool
@@ -139,6 +141,7 @@ func (c serviceControl) waitForWork() {
 }
 
 type serviceIntakeRequest struct {
+	teamOwner string // authenticated account, never decoded from JSON
 	// Populated only by the verified handoff receiver, never by JSON intake.
 	handoff       *handoffDelivery
 	project       *projectDelivery
@@ -1268,6 +1271,17 @@ func (c serviceControl) revise(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, http.StatusBadRequest, err)
 		return
 	}
+	if c.team != nil {
+		if request.Key == "" {
+			writeServiceError(w, 400, errors.New("a team message requires an idempotency key"))
+			return
+		}
+		request.Key = teamRevisionKey(r, request.Key)
+		if err := c.team.BindSender(r.Context(), id, t3.RevisionMessageID(id, request.Key)); err != nil {
+			writeServiceError(w, 403, errors.New("cannot verify team message sender"))
+			return
+		}
+	}
 	message, err := c.service.QueueCheckedRevision(r.Context(), id, thread, wrapped, prompt, delivery, request.Key, request.BriefRevision)
 	if errors.Is(err, t3.ErrBriefChanged) {
 		writeServiceFieldError(w, http.StatusConflict, "brief_revision", "brief_changed", err.Error())
@@ -1356,6 +1370,14 @@ func (c serviceControl) serviceInfo(w http.ResponseWriter, r *http.Request) {
 	// Validate configuration locally. Never probe a provider from this GET.
 	if err == nil {
 		model, err = t3.ResolveModelWithConfig(c.modelConfigDir(), model)
+	}
+	if c.team != nil {
+		writeServiceJSON(w, 200, map[string]any{
+			"default_model": model, "model_source": source, "has_workers": true, "intake_receipts": true,
+			"git_clone": len(c.team.Config.Projects) > 0, "max_files": serviceUploadMaxCount, "max_file_bytes": serviceUploadMaxBytes,
+			"model_setup_required": err != nil, "model_pinned": true, "default_approval_mode": "ask",
+		})
+		return
 	}
 	writeServiceJSON(w, http.StatusOK, map[string]any{
 		"default_model":          model,
@@ -1560,6 +1582,10 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 			request.ApprovalMode = "ask"
 		}
 	}
+	if c.team != nil && !c.teamIntake(r, &request) {
+		writeServiceFieldError(w, 403, "repo", "team_workspace_required", "use a team workspace, an allowed Git project and the team model")
+		return
+	}
 	if request.RequestID != "" && c.existingIntake(w, r, request) {
 		return
 	}
@@ -1573,13 +1599,13 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 		writeIntakePaused(w)
 		return
 	}
-	if err := validateUploadManifest(request, paired); err != nil {
+	if err := validateUploadManifest(request, paired || c.team != nil); err != nil {
 		writeServiceFieldError(w, 400, "file", "upload_manifest_invalid", err.Error())
 		return
 	}
 	repo := strings.TrimSpace(request.Repo)
 	cloneURL := strings.TrimSpace(request.CloneURL)
-	direct, valid := validateDirectClone(w, request, paired)
+	direct, valid := validateDirectClone(w, request, paired || c.team != nil)
 	if !valid {
 		return
 	}
@@ -1987,6 +2013,12 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 		// Use the same attachment reference as ordinary intake. The model's
 		// revalidation instructions must not appear as words the user typed.
 		operatorPrompt = file.Prompt + "\n\nAttached files copied into the workspace: " + file.Origin.Name + "."
+	}
+	if c.team != nil {
+		if err := c.team.BindSender(r.Context(), taskWorkspace.ID, t3.RevisionMessageID(taskWorkspace.ID, request.RequestID)); err != nil {
+			writeServiceError(w, 403, errors.New("cannot verify team message sender"))
+			return
+		}
 	}
 	message, err := c.service.QueueOperatorMessageWithKey(r.Context(), taskWorkspace.ID, taskWorkspace.Thread, prompt, operatorPrompt, t3.ServiceOperatorMessageKindInput, request.RequestID)
 	if err != nil {

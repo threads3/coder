@@ -212,6 +212,7 @@ function createGitProject() {
   }
 
   function addAction(container, detail, turn) {
+    if (teamMode) return;
     if (!turn || forwardedConsole || detail?.remote || detail?.empty_workspace || detail?.in_place ||
         turn !== filePreview.versions(detail)[0]?.boundary_entry) return;
     const cloud = !!agentIDs.identity(detail.task_id);
@@ -702,6 +703,7 @@ function createGitProject() {
 
   const dismissed = new Set();
   function reminder() {
+    if (teamMode) return;
     const home = !state.selected;
     const row = home ? state.serviceInfo : state.selectedDetail?.task_id === state.selected ? state.selectedDetail : null;
     const ref = row?.project_return;

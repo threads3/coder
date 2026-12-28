@@ -27,6 +27,9 @@ func (c serviceControl) revisionReceipt(w http.ResponseWriter, r *http.Request) 
 		writeServiceError(w, http.StatusBadRequest, errors.New("invalid thread or revision key"))
 		return
 	}
+	if c.team != nil {
+		request.Key = teamRevisionKey(r, request.Key)
+	}
 	row, err := c.service.RevisionReceipt(r.Context(), r.PathValue("id"), request.Key)
 	switch {
 	case errors.Is(err, t3.ErrServiceOperatorMessageNotFound):

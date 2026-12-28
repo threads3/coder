@@ -76,7 +76,7 @@ func (s *Service) RevisionReceipt(ctx context.Context, task, key string) (Servic
 	if key == "" || task == "" || s == nil || s.store == nil || s.store.messages == nil {
 		return ServiceOperatorMessage{}, errors.New("revision receipt unavailable")
 	}
-	row, err := s.store.messages.OperatorMessage(ctx, revisionMessageID(task, key))
+	row, err := s.store.messages.OperatorMessage(ctx, RevisionMessageID(task, key))
 	if err != nil {
 		return ServiceOperatorMessage{}, err
 	}
