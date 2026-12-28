@@ -13,6 +13,8 @@ function createTeamLogin() {
   const clientKey = 'coder-team-browser';
   let info = {};
   let browser = '';
+  let reachable = true;
+  let clockOffset = 0;
   let leaving = false;
   let busy = false;
   let panel;
@@ -49,6 +51,12 @@ function createTeamLogin() {
     // A hash-only change does not reload scripts or clear the previous DOM.
     location.reload();
   }
+  function connection(online) {
+    if (leaving || !state.token || reachable === online) return;
+    reachable = online;
+    updateConnectionStatus();
+    if (online && $('message').textContent === friendly()) setMessage('');
+  }
   async function send(path, init = {}) {
     const url = new URL(path, location.href);
     if (url.origin !== location.origin || leaving) throw new DOMException('Session changed', 'AbortError');
@@ -56,7 +64,14 @@ function createTeamLogin() {
     headers.delete('Authorization');
     headers.set('X-Coder-Client', browser);
     if (info.session) headers.set('X-Coder-Session', info.session);
-    const res = await fetch(url, {...init, headers, cache:'no-store', credentials:'same-origin', redirect:'error'});
+    let res;
+    try {
+      res = await fetch(url, {...init, headers, cache:'no-store', credentials:'same-origin', redirect:'error'});
+    } catch (e) {
+      if (e instanceof TypeError && !init.signal?.aborted) connection(false);
+      throw e;
+    }
+    connection(true);
     if (res.status === 401 && info.user && url.pathname !== prefix + 'login' && url.pathname !== prefix + 'password') restart();
     if (res.status === 404 && state.selected && url.pathname === '/coder/v1/tasks/' + state.selected &&
         state.selectedDetail?.team && !state.selectedDetail.team.mine) {
@@ -280,7 +295,9 @@ function createTeamLogin() {
     state.token = 'team-managed';
     document.body.dataset.teamRole = info.user.role;
     installTools();
-    window.setTimeout(() => restart(), Math.max(0, info.expires * 1000 - Date.now()));
+    // A workstation clock ahead of the server must not force a reload loop.
+    clockOffset = info.server_time * 1000 - Date.now();
+    window.setTimeout(() => restart(), Math.max(0, (info.expires - info.server_time) * 1000));
   }
 
   function dialog(id, title, small = false) {
@@ -472,7 +489,7 @@ function createTeamLogin() {
   }
 
   function status(a) {
-    if (a.status === 'invited' && a.expires * 1000 <= Date.now()) return t('Expired');
+    if (a.status === 'invited' && a.expires * 1000 <= Date.now() + clockOffset) return t('Expired');
     return ({recovering:t('Awaiting activation'),active:t('Active'),pending:t('Pending approval'),disabled:t('Disabled'),invited:t('Invited')})[a.status];
   }
   function member(user) {
@@ -871,5 +888,5 @@ function createTeamLogin() {
     updateQuickStart();
   }
   return {install, send, focus, update, service, settings, canCreate, icon, sharing,
-    managed:() => true, presentPreset:() => null, reject:() => restart()};
+    online:() => reachable, managed:() => true, presentPreset:() => null, reject:() => restart()};
 }

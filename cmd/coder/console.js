@@ -162,8 +162,9 @@ function updateConnectionStatus() {
   const label = $('connectionStatus');
   if (!footer || !label) return;
   const connected = !!state.token;
-  footer.classList.toggle('connected', connected);
-  label.textContent = state.desktop ? t('Desktop secure session') : (connected ? t('Connected') : t('Not connected'));
+  const online = connected && (!teamMode || browserLogin.online());
+  footer.classList.toggle('connected', online);
+  label.textContent = state.desktop ? t('Desktop secure session') : (online ? t('Connected') : t('Not connected'));
   if (connected && !teamMode && forwardedConsole) label.textContent = t('Cloud console over SSH');
   $('tokenCard').classList.toggle('hidden', connected);
   $('clearTokenButton').classList.toggle('hidden', !connected || state.desktop);
@@ -329,6 +330,7 @@ async function api(path, options = {}) {
   } catch (err) {
     // A paired request crosses both the loopback service and the SSH
     // connection. A lost response alone cannot identify the failed hop.
+    if (teamMode && err instanceof TypeError) throw new Error(t('Could not reach the team service. Try again.'));
     if (err instanceof TypeError) throw new Error(routed.target
       ? t('No response from the cloud agent. Check the local service and SSH connection.')
       : t('Could not reach the local service. Is coder serve still running?'));

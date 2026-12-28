@@ -135,10 +135,15 @@ func (b *browser) call(t *testing.T, path string, body any, status int, out any)
 func (b *browser) session(t *testing.T) {
 	t.Helper()
 	var result struct {
-		User    Account
-		Session string
+		User       Account
+		Session    string
+		Expires    int64
+		ServerTime int64 `json:"server_time"`
 	}
 	b.call(t, prefix+"session", nil, 200, &result)
+	if left := result.Expires - result.ServerTime; result.Session != "" && (left <= 0 || left > int64(maxSession.Seconds())) {
+		t.Fatalf("unexpected session lifetime %ds", left)
+	}
 	b.me, b.tag = result.User, result.Session
 }
 func (b *browser) activate(t *testing.T, code string) {

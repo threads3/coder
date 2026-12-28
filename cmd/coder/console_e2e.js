@@ -2376,6 +2376,22 @@ async function testTeamConsole(cdp, tmp, model) {
     })()`);
     await activate();
     await see(`document.body.dataset.teamRole === 'admin' && $('teamAccount') && state.serviceInfo`, 'admin home');
+    assert.equal(await cdp.evaluate(`(async () => {
+      const original = window.fetch;
+      let offline = false;
+      try {
+        window.fetch = async () => { throw new TypeError('network offline'); };
+        await api('/coder/v1/tasks');
+      } catch (err) {
+        offline = err.message === t('Could not reach the team service. Try again.') &&
+          $('connectionStatus').textContent === t('Not connected') && $('tokenCard').classList.contains('hidden');
+        setMessage(err.message);
+      } finally {
+        window.fetch = original;
+      }
+      await api('/coder/v1/tasks');
+      return offline && $('connectionStatus').textContent === t('Connected') && !$('message').textContent;
+    })()`), true);
     assert.equal(await cdp.evaluate(`$('quickOptions').getClientRects().length + $('navModelLink').getClientRects().length`), 0);
     await cdp.evaluate(`$('quickPrompt').value = 'TEAM_WORKSPACE_CHECK';
       $('quickPrompt').dispatchEvent(new Event('input',{bubbles:true})); $('quickSubmit').click()`);

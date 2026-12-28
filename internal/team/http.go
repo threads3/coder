@@ -281,6 +281,7 @@ func (h *Server) sessionInfo(w http.ResponseWriter, r *http.Request) {
 		out["user"] = me
 		out["session"] = s.tag
 		out["expires"] = s.expires.Unix()
+		out["server_time"] = h.now().Unix()
 		out["projects"] = h.Config.Projects
 	} else if err != errDenied {
 		failure(w, err)
