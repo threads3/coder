@@ -2,8 +2,7 @@
 
 // Keep the actual form controls, value, labels and change handlers. Draw one
 // list at a time, including for pickers created after the console starts.
-(() => {
-  if (document.body.classList.contains('browser-unverified')) return;
+function installConsoleSelects() {
   const selector = 'select:not([multiple], [aria-hidden="true"], .hidden), input[data-suggestions]';
   const list = el('div', 'console-select-list');
   list.id = 'consoleSelectList';
@@ -125,7 +124,7 @@
       const text = el('span', 'console-select-copy');
       text.append(el('span', 'console-select-label', label));
       if (rich && Object.hasOwn(rich, option.value)) {
-        const [path, summary] = rich[option.value];
+        const [path, summary] = rich[option.dataset.permission || option.value];
         const icon = workIcon('check');
         icon.firstElementChild.setAttribute('d', path);
         icon.classList.add('console-select-symbol');
@@ -293,4 +292,4 @@
     input.autocomplete = 'off';
   }
   document.documentElement.classList.add('custom-selects');
-})();
+}

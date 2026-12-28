@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/threads3/coder/internal/agentlink"
+	"github.com/threads3/coder/internal/browserauth"
 	codergithub "github.com/threads3/coder/internal/github"
 	"github.com/threads3/coder/internal/t3"
 	"github.com/threads3/coder/internal/workspace"
@@ -64,6 +65,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	flags := flag.NewFlagSet("coder serve", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	addr := flags.String("addr", "127.0.0.1:7788", "loopback listen address")
+	browserApproval := flags.String("browser-approval", "auto", "loopback browser sign-in: auto, terminal, native (macOS or Linux desktop), or off")
 	pauseAgentIntake := flags.Bool("pause-agent-intake", false, "pause new device grants, uploads and new tasks from paired devices while keeping existing sessions accessible")
 	independent := flags.Bool("independent-agent", false, "host operator confirms service, storage and model access survive client disconnects")
 	workers := flags.Int("workers", 4, "queued run workers in this process (0 makes this a control-plane-only service)")
@@ -86,7 +88,16 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	fail := func(err error) int { return commandError(ctx, stderr, err) }
 	if flags.NArg() != 0 || *workers < 0 || *issuePollInterval < 0 || *issuePollInterval != 0 && *issuePollInterval < 5*time.Second {
-		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--workers 4] [--independent-agent] [--pause-agent-intake] [--token-file <path>] [--tls-cert-file <path> --tls-key-file <path>] [--tls-client-ca-file <path>] [--model provider:name] [--approve-mode mode] [--issue-poll-interval 30s] [--github-webhook-secret-file <path>] [run governance flags]; issue poll interval must be 0 or at least 5s"))
+		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--browser-approval auto|terminal|native|off] [--workers 4] [--independent-agent] [--pause-agent-intake] [--token-file <path>] [--tls-cert-file <path> --tls-key-file <path>] [--tls-client-ca-file <path>] [--model provider:name] [--approve-mode mode] [--issue-poll-interval 30s] [--github-webhook-secret-file <path>] [run governance flags]; issue poll interval must be 0 or at least 5s"))
+	}
+	switch *browserApproval {
+	case "auto", "terminal", "off":
+	case "native":
+		if *tlsCertFile != "" || validateLoopbackAddr(*addr) != nil {
+			return fail(errors.New("native browser confirmation requires a local loopback service"))
+		}
+	default:
+		return fail(errors.New("--browser-approval must be auto, terminal, native, or off"))
 	}
 	*mode = t3.CanonicalApprovalMode(*mode)
 	if err := t3.ValidateApprovalMode(*mode); err != nil {
@@ -302,7 +313,17 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	} else {
 		close(retireWatchDone)
 	}
-	server := newServiceHTTPServer(control.handler(token, service.Handler()))
+	handler := control.handler(token, service.Handler())
+	if *browserApproval != "off" && tlsConfig == nil {
+		var confirm browserauth.Confirm
+		if *browserApproval == "native" || *browserApproval == "auto" && localInteractiveDesktop(stdout) {
+			confirm = confirmBrowser
+		}
+		browsers := browserauth.New(state, listener.Addr().String(), token, confirm)
+		defer browsers.Close()
+		handler = browsers.Wrap(handler)
+	}
+	server := newServiceHTTPServer(handler)
 	server.TLSConfig = tlsConfig
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- serveHTTP(server, listener) }()

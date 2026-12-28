@@ -532,6 +532,13 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 	if err != nil {
 		return nil, err
 	}
+	// In auto mode ordinary commands can run without human review. Use
+	// Threads3's restricted read profile even when networking is off. It
+	// retains toolchains, the workspace, scratch and explicit read grants
+	// without making unrelated host files available to subprocesses.
+	if mode == code.ModeAuto {
+		env.Sandbox.RestrictReads = true
+	}
 	permissions, err := installSafetyPolicy(env, cfg.Policy, cfg.SafetyShadowRoots)
 	if err != nil {
 		return nil, err
@@ -569,8 +576,15 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 	// restricting the grant to benchmark-style repositories under /tmp makes
 	// ordinary repositories under the user's home fail in exactly the same
 	// read-restricted networked sandbox.
+	gitAccess := gitInspectionSandbox{Sandbox: env.Sandbox.ImplOrDefault()}
 	if cfg.GitCommonDir != "" && !isWithin(env.Workdir, cfg.GitCommonDir) {
-		env.Sandbox.Impl = gitMetadataSandbox{Sandbox: env.Sandbox.ImplOrDefault(), path: cfg.GitCommonDir}
+		gitAccess.metadata = cfg.GitCommonDir
+	}
+	if env.Sandbox.RestrictReads && !env.Sandbox.Network {
+		gitAccess.executable = gitExecutable()
+	}
+	if gitAccess.metadata != "" || gitAccess.executable != "" {
+		env.Sandbox.Impl = gitAccess
 	}
 	a, err := code.NewWithEnvironment(m, env, coding)
 	if err != nil {
@@ -623,25 +637,43 @@ func RemoveStableScratch(cfg Config) error {
 	return env.RemoveStableScratch(cfg.StableScratchKey)
 }
 
-type gitMetadataSandbox struct {
+type gitInspectionSandbox struct {
 	sandbox.Sandbox
-	path string
+	metadata, executable string
 }
 
-func (s gitMetadataSandbox) Wrap(ctx context.Context, spec sandbox.Spec, argv []string) (*exec.Cmd, error) {
-	// Networked shells already use a read allowlist so arbitrary host files
-	// cannot be exfiltrated; the linked repository metadata root is a narrow
-	// addition to that existing posture. Offline inspection has no such
-	// exfiltration channel. It must keep the ordinary host read view because the
-	// git executable itself may live outside the small system-root list (for
-	// example in the Nix store), and making every offline git invocation
-	// read-restricted merely to reach metadata would break before git starts.
-	// The root is still appended in offline mode: bubblewrap's scratch tmpfs
-	// shadows host /tmp even when the rest of the host view is visible, and the
-	// framework now treats explicit ReadRoots as narrow exceptions to that
-	// shadow without turning on the broader restricted-read allowlist.
+// Offline Git can be installed outside the platform's system roots. Resolve
+// the operator's executable before entering the restricted namespace. Never
+// mount the surrounding directory or treat a directory as an executable.
+func gitExecutable() string {
+	path, err := exec.LookPath("git")
+	if err != nil || !filepath.IsAbs(path) {
+		return ""
+	}
+	path, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		return ""
+	}
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
+		return ""
+	}
+	return path
+}
+
+func (s gitInspectionSandbox) Wrap(ctx context.Context, spec sandbox.Spec, argv []string) (*exec.Cmd, error) {
+	// Only x/code's fixed-argument Git tools receive these read grants.
+	// In particular, bash commands do not inherit linked Git metadata or
+	// the host toolchain. Do not modify caller-owned slices.
 	if len(argv) > 0 && argv[0] == "git" {
-		spec.ReadRoots = append(spec.ReadRoots[:len(spec.ReadRoots):len(spec.ReadRoots)], s.path)
+		spec.ReadRoots = spec.ReadRoots[:len(spec.ReadRoots):len(spec.ReadRoots)]
+		if s.metadata != "" {
+			spec.ReadRoots = append(spec.ReadRoots, s.metadata)
+		}
+		if s.executable != "" && spec.RestrictReads && !spec.Network {
+			spec.ReadRoots = append(spec.ReadRoots, s.executable)
+			argv = append([]string{s.executable}, argv[1:]...)
+		}
 	}
 	return s.Sandbox.Wrap(ctx, spec, argv)
 }

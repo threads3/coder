@@ -218,14 +218,14 @@ async function launchElectron(electronPath, desktopPath, env) {
   return { child, browserWS, userDataDir };
 }
 
-async function targetWebSocket(browserWS) {
+async function targetWebSocket(browserWS, id) {
   const wsURL = new URL(browserWS);
   const listURL = 'http://' + wsURL.host + '/json/list';
   return waitFor(async () => {
     const response = await fetch(listURL);
     if (!response.ok) return null;
     const targets = await response.json();
-    const page = targets.find((target) => target.type === 'page');
+    const page = targets.find((target) => target.type === 'page' && (!id || target.id === id));
     return page && page.webSocketDebuggerUrl;
   }, 'Chrome page target');
 }
@@ -2291,6 +2291,66 @@ async function testAgentClone(cdp, tmp, home) {
   log('local and paired Git clones, failure recovery, cancelled review, real checkout and task execution validated');
 }
 
+// The main test service is a zero-worker control plane. Exercise the
+// independent service as a local computer in a separate browser tab, after
+// the cloud test, so its authenticated state and requests are independent.
+async function testLocalDefaults(parent, tmp, home, port, base) {
+  const {targetId} = await parent.send('Target.createTarget', {url:'about:blank'});
+  const cdp = await CDPConnection.connect(await targetWebSocket(parent.url, targetId));
+  try {
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {width:1280, height:900, deviceScaleFactor:1, mobile:false});
+    await cdp.send('Page.navigate', {url:base + '/coder/console/'});
+    await waitFor(() => cdp.evaluate(`!!document.getElementById('browserStart')?.offsetHeight`), 'local approval page');
+    await cdp.evaluate(`$('browserStart').click()`);
+    const pairing = await waitFor(() => cdp.evaluate(`$('browserCommandText').textContent`), 'second computer pairing');
+    run(path.join(tmp,'coder'), ['authorize-browser','--addr','127.0.0.1:' + port,'--remember', pairing.split(' ').pop()], {
+      env: {...process.env, CODER_HOME:home, THREADS3_CONFIG_DIR:path.join(home,'config')},
+    });
+    await waitFor(() => cdp.evaluate(`state.serviceInfo?.local_approval_presets && !!state.token`), 'isolated service');
+    await cdp.evaluate(`selectTask('')`);
+    await waitFor(() => cdp.evaluate(`!!$('quickApproval').offsetWidth`), 'new task permission selector');
+    await clickControl(cdp,'#quickApproval');
+    await clickControl(cdp,'#consoleSelectList [data-value="yolo"]');
+    assert.equal(await cdp.evaluate(`!!$('quickSavePermission')`), false, 'never remember unrestricted access');
+    await clickControl(cdp,'#quickApproval');
+    await clickControl(cdp,'#consoleSelectList [data-value="auto"]');
+    await clickControl(cdp,'#quickSavePermission');
+    await waitFor(() => cdp.evaluate(`!!$('browserSavePreset')?.offsetHeight`), 'visible permission scope');
+    await runAccessibilityScan(cdp, 'review permissions before remembering');
+    await clickControl(cdp,'#browserSavePreset');
+    await waitFor(() => cdp.evaluate(`!$('browserDevices').open && !!$('quickApproval').dataset.preset`), 'blank workspace saved');
+    assert.equal(await cdp.evaluate(`$('quickApproval').value`), '', 'the choice did not become an explicit override');
+    await cdp.evaluate(`(() => {
+      $('quickSource').value = 'https://example.org/team/project.git';
+      updateQuickContext();
+    })()`);
+    assert.equal(await cdp.evaluate(`$('quickApproval').dataset.preset`), '', 'no implicit grant to a clone');
+    await cdp.evaluate(`(() => {
+      projectPicker.clear();
+      $('quickPrompt').value = 'HANDOFF_SOURCE';
+      $('quickPrompt').dispatchEvent(new Event('input',{bubbles:true}));
+      $('quickIntakeForm').requestSubmit();
+    })()`);
+    await waitFor(async () => {
+      await cdp.evaluate('refreshDetail(false)');
+      return cdp.evaluate(`state.selectedDetail?.approval_mode === 'auto' &&
+        state.selectedDetail.artifacts?.patch?.file_names?.includes('result.csv')`);
+    }, 'saved permission executed a sandboxed command without prompting', 25000, 300);
+    await cdp.evaluate(`$('connectionStatus').click()`);
+    await clickControl(cdp,'#browserPresetList button');
+    await waitFor(() => cdp.evaluate(`!$('browserPresetList').querySelector('.browser-row') && !$('quickApproval').dataset.preset`), 'remove saved permissions');
+    assert.equal(await cdp.evaluate(`state.selectedDetail.approval_mode`), 'auto', 'existing task permissions unchanged');
+    assert.deepEqual(cdp.exceptions, []);
+    log('trusted browser permission review, isolated execution, no clone inheritance and removal validated');
+  } finally {
+    cdp.close();
+    await parent.send('Target.closeTarget', {targetId});
+    await parent.send('Page.bringToFront');
+  }
+}
+
 async function testPairedHost(cdp, tmp, model) {
   const port = await freePort();
   const base = 'http://127.0.0.1:' + port;
@@ -2299,7 +2359,7 @@ async function testPairedHost(cdp, tmp, model) {
   fs.writeFileSync(path.join(home, 'ssh.sh'), 'echo clone >> "$CODER_HOME/clone-transport"\nexec git-upload-pack "$CLONE_FIXTURE"\n');
   const tokenPath = path.join(home, 'threads3', 'sessions', 'service', 'operator-token');
   const child = spawn(path.join(tmp, 'coder'), ['serve', '--addr', '127.0.0.1:' + port,
-    '--workers', '1', '--model', 'openai:cloud-test', '--issue-poll-interval', '0', '--independent-agent'], {
+    '--browser-approval', 'terminal', '--workers', '1', '--model', 'openai:cloud-test', '--issue-poll-interval', '0', '--independent-agent'], {
     env: { ...process.env, CODER_MODEL_LOGS:'on', CODER_HOME:home, THREADS3_CONFIG_DIR:path.join(home, 'config'),
       GIT_SSH_COMMAND:'sh "$CODER_HOME/ssh.sh"', GIT_SSH_VARIANT:'ssh', CLONE_FIXTURE:path.join(tmp, 'repo'),
       OPENAI_API_KEY:'fixture', OPENAI_BASE_URL:model.baseURL, THREADS3_OPENAI_API:'chat' }, stdio:'ignore',
@@ -2307,7 +2367,11 @@ async function testPairedHost(cdp, tmp, model) {
   try {
     await waitFor(() => fs.existsSync(tokenPath), 'independent service token');
     const token = fs.readFileSync(tokenPath, 'utf8').trim();
-    const invite = await waitFor(() => apiRequest(base, token, '/coder/v1/targets/invite', {name:'Laptop'}), 'host invitation');
+    await waitFor(() => apiRequest(base, token, '/coder/v1/service'), 'host available');
+    const ticket = run(path.join(tmp, 'coder'), ['pair-device', '--port', String(port), '--name', 'Laptop'], {
+      env: { ...process.env, CODER_HOME:home, THREADS3_CONFIG_DIR:path.join(home, 'config') },
+    });
+    assert.ok(ticket.includes('.') && !ticket.includes(token), 'SSH operator issues a one-time code without copying the host token');
     await cdp.evaluate(`(async () => {
       await selectTask('');
       clearIntakeDrafts();
@@ -2321,7 +2385,7 @@ async function testPairedHost(cdp, tmp, model) {
       $('agentManage').click();
       const pair = $('agentPair').elements;
       pair.port.value = ${port};
-      pair.ticket.value = ${JSON.stringify(invite.code)};
+      pair.ticket.value = ${JSON.stringify(ticket)};
       pair.alias.value = 'Journey Linux';
       $('agentPair').requestSubmit();
     })()`);
@@ -2334,11 +2398,13 @@ async function testPairedHost(cdp, tmp, model) {
       agentHosts.open();
       const use = $('agentLinks').querySelector('.agent-use');
       const check = $('agentLinks').querySelector('.agent-check-model');
-      const snapshot = [use.disabled, use.hidden, check.hidden, $('agentLinks').querySelector('.agent-model-guide').hidden];
+      const models = $('agentLinks').querySelector('.agent-model-setup');
+      const snapshot = [use.disabled, use.hidden, check.hidden, $('agentLinks').querySelector('.agent-model-guide').hidden,
+        models.href === 'http://127.0.0.1:' + peer.port + '/coder/console/?via=ssh#models', models.rel.includes('noopener')];
       check.focus();
       check.click();
       return snapshot;
-    })()`), [true, true, false, false]);
+    })()`), [true, true, false, false, true, true]);
     await waitFor(() => cdp.evaluate(`document.activeElement.matches('.agent-use:enabled') &&
       $('agentLinks').querySelector('.agent-model-guide').hidden`), 'newly configured host and keyboard focus');
     assert.deepEqual(await cdp.evaluate(`(() => {
@@ -2428,6 +2494,7 @@ async function testPairedHost(cdp, tmp, model) {
         $('revisionPrompt').value, $('agentBanner').textContent.includes(t('Access expired or revoked. Create a new pairing code on the host.'))];
     })()`), [true,true,true,'keep an offline draft',true]);
     log('two services, draft isolation, cancellation, receipt recovery, approval, live output, version and revocation validated');
+    await testLocalDefaults(cdp, tmp, home, port, base);
   } finally {
     model.pending.agent?.end();
     delete model.pending.agent;
@@ -2803,7 +2870,7 @@ async function main() {
     modelFixture = await startModelFixture();
     const serviceOut = fs.openSync(serviceLog, 'w');
     service = spawn(path.join(tmp, 'coder'), [
-      'serve', '--addr', '127.0.0.1:' + port, '--workers', '0', '--issue-poll-interval', '0',
+      'serve', '--addr', '127.0.0.1:' + port, '--browser-approval', 'terminal', '--workers', '0', '--issue-poll-interval', '0',
     ], {
       env: {
         ...process.env,
@@ -2855,14 +2922,23 @@ async function main() {
     await cdp.send('Runtime.enable');
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
     await cdp.send('Page.navigate', { url: baseURL + '/coder/console/' });
-    await waitFor(async () => await cdp.evaluate('document.readyState') === 'complete', 'console document load');
+    await waitFor(async () => await cdp.evaluate(`document.readyState === 'complete' && !document.body.classList.contains('browser-unverified')`), 'console document load');
     log('console loaded');
 
+    assert.deepEqual(await cdp.evaluate(`[!$('browserSetup').hidden, $('manualSteps').hidden, $('browserRemember').checked, !!window.crypto?.subtle]`),
+      [true, true, true, true], 'local approval is the default and exposes no operator credential');
+    await runAccessibilityScan(cdp, 'local browser sign-in');
+    await cdp.evaluate(`$('browserStart').click()`);
+    await waitFor(() => cdp.evaluate(`!!$('browserCommandText').textContent`), 'pending browser request');
+    await composerKey(cdp, 'Escape');
+    await waitFor(() => cdp.evaluate(`!$('browserSetup').hidden && !$('browserCommandText').textContent &&
+      document.activeElement === $('browserStart')`), 'cancel pairing and restore focus');
+    await cdp.evaluate(`$('browserManual').click()`);
     const onboarding = await cdp.evaluate(`(() => {
       const card = document.querySelector('#tokenCard').getBoundingClientRect();
       return {
         steps: document.querySelectorAll('#tokenCard .connect-steps > li').length,
-        copyButtons: document.querySelectorAll('#tokenCard .connect-command button.copy-button').length,
+        copyButtons: document.querySelectorAll('#manualSteps .connect-command button.copy-button').length,
         tokenCommand: document.querySelector('#connectTokenCommand')?.textContent || '',
         workspaceInert: getComputedStyle(document.querySelector('#view-tasks')).pointerEvents === 'none',
         centered: Math.abs((card.left + card.right) / 2 - window.innerWidth / 2) < 80,
@@ -2890,10 +2966,14 @@ async function main() {
       const feedback = document.querySelector('#message').textContent;
       return cardUp && feedback.includes('token was rejected') && !sessionStorage.getItem('coder-console-token');
     })()`), 'rejected token recovery');
-    await cdp.evaluate(`(() => {
-      document.querySelector('#tokenInput').value = ${JSON.stringify(token)};
-      document.querySelector('#saveTokenButton').click();
-    })()`);
+    await cdp.evaluate(`$('browserManual').click(); $('browserStart').click()`);
+    await waitFor(async () => await cdp.evaluate(`!!$('browserCommandText').textContent`), 'local pairing command');
+    const pairing = await cdp.evaluate(`$('browserCommandText').textContent`);
+    assert.match(pairing, /^coder authorize-browser --addr 127\.0\.0\.1:\d+ --remember b_[A-Za-z0-9_-]{43}$/);
+    assert.ok(!pairing.includes(token), 'pairing command must never carry the operator token');
+    run(path.join(tmp, 'coder'), ['authorize-browser', '--addr', '127.0.0.1:' + port, '--remember', pairing.split(' ').pop()], {
+      env: { ...process.env, HOME: home, CODER_HOME: path.join(home, 'coder'), THREADS3_CONFIG_DIR: path.join(home, 'config') },
+    });
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#tokenCard').classList.contains('hidden') && document.querySelector('#connectionStatus').textContent === 'Connected'`), 'operator connection');
     await waitFor(async () => await cdp.evaluate(`!!document.querySelector('.empty-state') || !!document.querySelector('.task-list-empty')`), 'empty task shell');
     await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#setupNotice').getClientRects().length`), 'first-run model guidance');
@@ -3148,6 +3228,7 @@ async function main() {
     assert.equal(cloud.open, true);
     assert.equal(cloud.origin, '127.0.0.1');
     assert.match(cloud.command, /StrictHostKeyChecking=yes .*127\.0\.0\.1:\d+:127\.0\.0\.1:7788 -p 22 -l coder dev\.example\.com$/);
+    assert.match(await cdp.evaluate(`$('cloudIssueCommand').textContent`), /StrictHostKeyChecking=yes .*dev\.example\.com 'coder pair-device --port 7788'$/);
     await runAccessibilityScan(cdp, 'SSH connection guide');
     fs.writeFileSync(path.join(shotDir, 'cloud.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
     await cdp.evaluate(`$('cloudEdit').click()`);
@@ -3205,7 +3286,8 @@ async function main() {
       const conflict = $('cloudGuidePair').disabled && !$('cloudForwarded').hasAttribute('href');
       local.value = '18334';
       local.dispatchEvent(new Event('input', {bubbles:true}));
-      const hint = $('cloudSetupToken').innerText.includes('.coder-agent-8092/');
+      const hint = $('cloudIssueCommand').textContent.includes('.coder-agent-8092/coder" pair-device --port 8092') &&
+        $('cloudSetupToken').textContent.includes('.coder-agent-8092/');
       const prior = $('agentPair').elements;
       prior.alias.value = 'previous';
       prior.ticket.value = 'old';
@@ -6994,6 +7076,32 @@ async function main() {
     await cdp.send('Page.reload', { ignoreCache: true });
     await waitFor(async () => await cdp.evaluate(`document.readyState === 'complete' && document.querySelector('#browserSupportNotice').classList.contains('hidden') && !document.body.classList.contains('browser-unverified') && document.querySelector('#connectionStatus')?.textContent === 'Connected'`), 'supported browser recovery', 8000);
     log('unsupported browser boundary validated');
+
+    assert.deepEqual(await cdp.evaluate(`new Promise((resolve, reject) => {
+      const req = indexedDB.open('coder-local-browser-v1');
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        const read = db.transaction('credentials').objectStore('credentials').get('local');
+        read.onsuccess = () => {
+          const record = read.result;
+          resolve([record.key.type, record.key.extractable, record.key.algorithm.name, Object.keys(record).sort(),
+            sessionStorage.getItem('coder-console-token'), localStorage.getItem('coder-console-token')]);
+          db.close();
+        };
+        read.onerror = () => reject(read.error);
+      };
+    })`), ['private', false, 'ECDSA', ['id','key'], null, null], 'only a non-exportable key and public ID survive reload');
+    await cdp.evaluate(`$('clearTokenButton').click()`);
+    await waitFor(() => cdp.evaluate(`$('browserDevices').open && !!document.querySelector('#browserDeviceList .current')`), 'current browser is identified');
+    await runAccessibilityScan(cdp, 'trusted browsers');
+    await cdp.evaluate(`$('browserSignOut').click(); $('browserCancelRevoke').click()`);
+    assert.ok(await cdp.evaluate(`$('browserConfirm').hidden && !!state.token`), 'cancel preserves access');
+    await cdp.evaluate(`$('browserSignOut').click(); $('browserRevoke').click()`);
+    await waitFor(() => cdp.evaluate(`!$('browserDevices').open && !state.token && !!$('browserStart').offsetHeight`), 'server-confirmed sign-out');
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await waitFor(() => cdp.evaluate(`document.readyState === 'complete' && !!document.getElementById('browserStart')?.offsetHeight`), 'reloading after revocation requires a new approval');
+    log('local browser consent, trusted reload and sign-out verified');
 
     log('PASS; evidence shots in ' + shotDir);
   } catch (error) {

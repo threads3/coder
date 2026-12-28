@@ -104,3 +104,13 @@ test('Linux setup only starts a checked upload and never replaces an installatio
   assert.match(run('--install').stderr,/Destination already exists/);
   assert.equal(fs.readFileSync(path.join(home,'started'),'utf8'),'started\n');
 });
+test('the second SSH terminal issues one pinned invitation without fetching the host token', () => {
+  const command = vm.runInNewContext(source + '\ncloudPairCommand', { URL });
+  const start = "ssh -F /dev/null -Tax -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes -p 2202 -l alice example.test ";
+  assert.equal(command(address), start + "'coder pair-device --port 8877'");
+  assert.equal(command(address,true), start + "'CODER_HOME=\"$HOME/.coder-agent-8877/state\" \"$HOME/.coder-agent-8877/coder\" pair-device --port 8877'");
+  for (const change of [
+    {user:'-o'}, {user:'$(anything)'}, {port:'23'}, {service:81}, {host:'-v'}, {host:"host'"},
+    {host:'a b'}, {host:'xyz\n'}, {service:'1234;echo'}, {service:1.5}, {service:Infinity}
+  ]) assert.equal(command({...address, ...change}, true), '');
+});

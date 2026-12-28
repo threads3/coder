@@ -665,9 +665,8 @@ func TestNetworkedGitInspectionReadsNonTempRepositoryMetadata(t *testing.T) {
 // TestOfflineGitInspectionDoesNotRestrictToolchainReads reproduces a Nix-style
 // installation: the git executable itself lives outside the small set of
 // system roots used by a read-restricted bubblewrap namespace. Offline
-// inspection has no network-exfiltration reason to narrow host reads, so the
-// linked-worktree metadata decorator must not impose that restricted view on
-// an otherwise unrestricted offline task.
+// automatic execution must preserve that executable for git_status without
+// granting unrelated host reads to either the shim or the general shell.
 func TestOfflineGitInspectionDoesNotRestrictToolchainReads(t *testing.T) {
 	if runtime.GOOS != "linux" || !sandbox.Default().Available() {
 		t.Skip("linux sandbox unavailable")
@@ -688,7 +687,12 @@ func TestOfflineGitInspectionDoesNotRestrictToolchainReads(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(toolchain) })
 	shim := filepath.Join(toolchain, "git")
-	if err := os.WriteFile(shim, []byte("#!/bin/sh\nexec "+realGit+" \"$@\"\n"), 0o755); err != nil {
+	neighbor := filepath.Join(toolchain, "private-data")
+	if err := os.WriteFile(neighbor, []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Fail the inspection if the entire toolchain directory was exposed.
+	if err := os.WriteFile(shim, []byte("#!/bin/sh\nif [ -r "+neighbor+" ]; then exit 42; fi\nexec "+realGit+" \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// Keep system bin directories out of PATH so the test cannot silently fall
@@ -1738,5 +1742,41 @@ func TestApprovedDestinationOnlyChangesModelView(t *testing.T) {
 		if len(req.Messages[0].Content[3].Content) != 1 {
 			t.Fatal("mutated durable input")
 		}
+	}
+}
+func TestAutoShellRunsRoutineStepsWithoutReadingUnrelatedFiles(t *testing.T) {
+	if !sandbox.Default().Available() {
+		t.Skip("exec sandbox unavailable")
+	}
+	workspace := t.TempDir()
+	other := filepath.Join(t.TempDir(), "unrelated.txt")
+	if err := os.WriteFile(other, []byte("outside-scope"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "input.txt"), []byte("workspace-data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := "cat input.txt > result.txt && cat result.txt; cat '" + strings.ReplaceAll(other, "'", "'\\''") + "' 2>/dev/null || echo outside-unavailable"
+	args, err := json.Marshal(map[string]any{"command": cmd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	var checked atomic.Bool
+	s := safetyFixture(t, workspace, nil, "auto", func(w http.ResponseWriter, _ *http.Request, req modelRequest) {
+		if calls.Add(1) == 1 {
+			sseTool(w, "shell-scope", "bash", string(args))
+			return
+		}
+		out := requestToolText(req)
+		checked.Store(strings.Contains(out, "workspace-data") && strings.Contains(out, "outside-unavailable") && !strings.Contains(out, "outside-scope"))
+		sseReply(w, map[string]any{"content": "done"}, "stop")
+	})
+	if !s.a.Env.Sandbox.RestrictReads || s.a.Env.Sandbox.Network {
+		t.Fatal("unexpected sandbox profile")
+	}
+	res, err := s.Run(t.Context(), "shell-scope", "Read input.txt and save result.txt", func(Event) error { return nil })
+	if err != nil || res.Status == NeedsApproval || !checked.Load() {
+		t.Fatalf("routine command isolation failed: %v, %v %+v", err, res.Status, res.ToolCalls)
 	}
 }

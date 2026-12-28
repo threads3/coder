@@ -34,7 +34,7 @@ func host(t *testing.T, l *Links) int {
 				w.(http.Flusher).Flush()
 				<-r.Context().Done()
 			}
-		}))
+		}), nil)
 	}))
 	t.Cleanup(s.Close)
 	t.Cleanup(l.Close)

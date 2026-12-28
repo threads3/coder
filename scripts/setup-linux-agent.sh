@@ -161,7 +161,7 @@ while [ "$tries" -lt 30 ]; do
      curl --noproxy '*' --silent --fail --max-time 2 --output /dev/null "http://127.0.0.1:$port/coder/console/" &&
      systemctl --user is-active --quiet "$unit"; then
     printf 'Console ready on host loopback port %s.\n' "$port"
-    printf 'Token file on the host (keep private): %s/state/threads3/sessions/service/operator-token\n' "$dir"
+    printf 'Create a one-time code in your SSH session: CODER_HOME="%s/state" "%s/coder" pair-device --port %s\n' "$dir" "$dir" "$port"
     printf 'Keep SSH connected until you have checked service lifetime and model access on this host.\n'
     exit 0
   fi

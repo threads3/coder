@@ -11,7 +11,7 @@ const state = {
   // In the Electron shell the main process attaches the real operator token to
   // loopback requests. This placeholder only records that the renderer is
   // allowed to use the same product APIs; it is not a credential.
-  token: desktopBridge ? 'desktop-managed' : (forwardedConsole ? '' : sessionStorage.getItem('coder-console-token') || ''),
+  token: desktopBridge ? 'desktop-managed' : '',
   taskFilter: '',
   taskWarnings: [],
   messageTimer: 0,
@@ -115,6 +115,7 @@ const $ = (id) => document.getElementById(id);
 // must remain byte-for-byte visible and must not be altered by a dictionary.
 const t = (text, vars, locale) => window.coderI18n ? window.coderI18n.t(text, vars, locale) : text;
 const agentHosts = createAgentHosts();
+const browserLogin = createBrowserLogin();
 
 function loopbackHost() {
   const h = location.hostname;
@@ -170,14 +171,11 @@ function updateConnectionStatus() {
 
 // C25: the connect card is a modal decision point. While it is visible the
 // workspace behind it is inert so keyboard focus cannot land on controls the
-// operator cannot see; focus starts in the token field, Tab cycles inside the
-// card, and an empty token disables Connect instead of failing silently.
+// operator cannot see. Keyboard focus follows the selected login method.
 // C24: when this page itself came from the service, the service is by
 // definition already running — telling the operator to open a terminal and
 // start it again is the onboarding bug the report measured. The first step
-// becomes a confirmation instead, and the copy explains why a new tab still
-// asks for the token (per-tab session storage is a deliberate security
-// choice, not a malfunction).
+// becomes a confirmation in the manual fallback.
 
 function updateConnectServiceState() {
   const title = $('connectStepStartTitle');
@@ -228,7 +226,7 @@ function updateConnectFocus(connected) {
   if (!input || !button) return;
   if (!connected) {
     button.disabled = false;
-    requestAnimationFrame(() => input.focus());
+    requestAnimationFrame(() => browserLogin.focus());
   } else if (document.activeElement && card.contains(document.activeElement)) {
     const target = $('quickPrompt') || $('taskFilter');
     if (target) target.focus();
@@ -294,7 +292,7 @@ function authHeaders() {
   // process. Renderer code still uses the same authenticated API surface, but
   // the credential itself never enters page JavaScript, session storage, or a
   // JavaScript-visible header value.
-  return state.desktop ? {} : { Authorization: 'Bearer ' + state.token };
+  return state.desktop || browserLogin.managed() ? {} : { Authorization: 'Bearer ' + state.token };
 }
 
 async function api(path, options = {}) {
@@ -326,7 +324,7 @@ async function api(path, options = {}) {
   try {
     const method = options.method || 'GET';
     const signal = options.signal || (method === 'GET' ? connection.signal : undefined);
-    response = await fetch(routed.path, { method, headers, body, signal, priority: options.priority });
+    response = await browserLogin.send(routed.path, { method, headers, body, signal, priority: options.priority });
   } catch (err) {
     // A paired request crosses both the loopback service and the SSH
     // connection. A lost response alone cannot identify the failed hop.
@@ -1788,7 +1786,7 @@ async function connectTranscriptStream(stream) {
     }
     const path = '/v1/threads/' + encodeURIComponent(stream.threadID) +
       '/entries/stream?from=' + encodeURIComponent(String(Math.max(0, record.nextFrom)));
-    const response = await fetch(agentIDs.route(path).path, {
+    const response = await browserLogin.send(agentIDs.route(path).path, {
       headers: authHeaders(),
       signal: stream.controller.signal,
     });
@@ -3170,11 +3168,7 @@ function updateCreateFormPreviews() {
       if (remote && !select.value) select.value = 'ask';
     }
     const chosen = select.value || info.default_approval_mode || 'ask';
-    if (select.id === 'quickApproval') {
-      const label = t('Service default: ') + approvalModeLabel(info.default_approval_mode);
-      if (select.options[0].textContent !== label) select.options[0].textContent = label;
-      return;
-    }
+    if (select.id === 'quickApproval') return; // updateQuickContext resolves scoped defaults.
     let note = select.parentElement.querySelector('.approval-mode-note');
     if (!note) {
       note = el('div', 'approval-mode-note muted small');
@@ -6886,7 +6880,7 @@ function workspaceFileURL(taskID, relPath, turn = '', inspect = false) {
 }
 
 async function fetchWorkspaceFile(taskID, relPath, turn, signal, inspect = false) {
-  const response = await fetch(agentIDs.route(workspaceFileURL(taskID, relPath, turn, inspect)).path, { headers: authHeaders(), cache: 'no-store', signal });
+  const response = await browserLogin.send(agentIDs.route(workspaceFileURL(taskID, relPath, turn, inspect)).path, { headers: authHeaders(), cache: 'no-store', signal });
   if (turn && response.status === 404) throw new Error(t('No copy at this point, or the file exceeds the 8 MiB history limit.'));
   if (!response.ok) {
     let message = response.status + ' ' + response.statusText;
@@ -7594,7 +7588,7 @@ async function loadArtifactIntoView(openKey, artifactName, url, reviewIntent = t
   view.textContent = t('loading…');
   try {
     if (!state.token) throw new Error(t('paste the operator token first'));
-    const response = await fetch(agentIDs.route(url).path, {
+    const response = await browserLogin.send(agentIDs.route(url).path, {
       headers: authHeaders(),
     });
     if (!response.ok) {
@@ -7872,10 +7866,11 @@ function updateQuickContext() {
 
   agentHosts.updateChoice();
   projectPicker.refresh();
-  const mode = approval.value || (agentHosts.selected() ? 'ask' : state.serviceInfo?.default_approval_mode);
+  const saved = browserLogin.presentPreset(context, approval, project);
+  const mode = approval.value || saved?.mode || (agentHosts.selected() ? 'ask' : state.serviceInfo?.default_approval_mode);
   const meta = approvalModeMeta(mode);
   const option = $('quickOptions');
-  const label = approval.value ? meta.label : t('Service default: ') + meta.label;
+  const label = approval.value ? meta.label : approval.options[0].textContent;
   $('quickPermissionLabel').textContent = mode === 'auto' ? t('Auto by policy') : meta.label;
   option.title = label + ' · ' + meta.copy;
   option.classList.toggle('danger', !!meta.danger);
@@ -8222,6 +8217,13 @@ async function postIntake(form, body) {
   const target = agentHosts.selected();
   const connection = state.connection;
   const files = form.id === 'quickIntakeForm' ? quickAttachments().map(file => ({...file})) : [];
+  // Pin exactly the default that was visible when Start was pressed.
+  // Never place that choice in drafts, handoffs, or an unrelated submission.
+  const preset = $('quickApproval').dataset.preset;
+  if (form.id === 'quickIntakeForm' && !target && !body.approval_mode && preset) {
+    body.browser_preset = preset;
+    body.approval_mode = $('quickApproval').options[0].dataset.permission;
+  }
   const sentDraft = JSON.stringify(intakeDraft(form));
   let rejection;
   const unchanged = openingReceipt.snapshot(form);
@@ -8286,7 +8288,10 @@ async function postIntake(form, body) {
       return;
     }
     if (body.request_id) openingReceipt.clear(target);
-    if (err.code === 'intake_conflict') {
+    if (err.code === 'preset_changed') {
+      setMessage(t('Saved permissions changed. No task was started. Review permissions and try again.'));
+      await browserLogin.settings();
+    } else if (err.code === 'intake_conflict') {
       setMessage(t('This receipt belongs to different input. Your draft is unchanged. Check the session list.'));
     } else rejection = err;
   } finally {
@@ -8896,8 +8901,7 @@ function saveToken() {
   // a slow or failed refresh cannot present them under the new credential.
   resetOperationalReadModels();
   state.token = input.value.trim();
-  if (state.token && !forwardedConsole) sessionStorage.setItem('coder-console-token', state.token);
-  else sessionStorage.removeItem('coder-console-token');
+  // Manual operator credentials remain in memory only, including on SSH.
   $('tokenInput').value = '';
   updateConnectionStatus();
   refreshTasks();
@@ -8912,6 +8916,7 @@ function saveToken() {
 // Idempotent by design: a polling cycle can surface several in-flight 401s.
 function handleUnauthorizedToken() {
   if (state.desktop || !state.token) return;
+  if (browserLogin.managed()) return browserLogin.reject();
   state.token = '';
   try { sessionStorage.removeItem('coder-console-token'); } catch (_) {}
   resetOperationalReadModels();
@@ -8922,7 +8927,6 @@ function handleUnauthorizedToken() {
 function clearToken() {
   if (state.desktop) return;
   state.token = '';
-  sessionStorage.removeItem('coder-console-token');
   resetOperationalReadModels();
   updateConnectionStatus();
   setMessage(t('token cleared'), false);
@@ -9883,7 +9887,7 @@ function updateScrollToBottomButton() {
   button.classList.toggle('hidden', distance < 160);
 }
 
-function install() {
+async function install() {
   const supportIssues = browserSupportIssues();
   if (supportIssues.length) {
     const notice = $('browserSupportNotice');
@@ -9905,6 +9909,7 @@ function install() {
   state.selectionRead = new AbortController();
   studio.install();
   $('browserSupportNotice').classList.add('hidden');
+  await browserLogin.install();
   document.body.classList.remove('browser-unverified');
   applyTheme(localStorage.getItem('coder-console-theme') || document.documentElement.dataset.theme || 'dark');
   installSplitter();
@@ -10080,7 +10085,7 @@ function install() {
   setView(parseRoute().view || 'tasks', false);
   window.addEventListener('hashchange', () => { applyRoute(); });
   $('saveTokenButton').addEventListener('click', saveToken);
-  $('clearTokenButton').addEventListener('click', clearToken);
+  $('clearTokenButton').addEventListener('click', browserLogin.settings);
   $('refreshButton').addEventListener('click', refreshTasks);
   $('projectIssue').addEventListener('click', () => {
     setView('intake');
@@ -10299,6 +10304,8 @@ function install() {
     if (document.hidden || !state.selectedDetail || $('chatRunStatus').classList.contains('hidden')) return;
     renderChatRunStatus(state.runs.get(state.selected) || { items: [] });
   }, 5000);
+  // Install after the asynchronous browser check and the initial form setup.
+  installConsoleSelects();
   state.refreshTimer = window.setInterval(() => { if (state.token) refreshTasks(); }, 10000);
   // The entries stream is the normal live notification path. Polling remains
   // only as a compatibility and failure fallback: when the stream is absent,

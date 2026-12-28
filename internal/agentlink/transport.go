@@ -55,7 +55,7 @@ func (s *singleListener) Accept() (net.Conn, error) {
 func (s *singleListener) Close() error   { return s.conn.Close() }
 func (s *singleListener) Addr() net.Addr { return s.conn.LocalAddr() }
 
-func (l *Links) Channel(w http.ResponseWriter, r *http.Request, next http.Handler) {
+func (l *Links) Channel(w http.ResponseWriter, r *http.Request, next, localInvite http.Handler) {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil || !net.ParseIP(host).IsLoopback() || r.Method != http.MethodConnect || r.RequestURI != authority || r.Host != authority || r.ProtoMajor != 1 || r.ContentLength != 0 || len(r.TransferEncoding) > 0 || r.Header.Get("Origin") != "" {
 		http.NotFound(w, r)
@@ -114,6 +114,21 @@ func (l *Links) Channel(w http.ResponseWriter, r *http.Request, next http.Handle
 			l.mu.Lock()
 			c.device = id
 			l.mu.Unlock()
+			// Only the host's own CLI can present this exact identity. It
+			// still needs operator authentication and only gets the single
+			// invite handler. Never proxy this request to a paired host.
+			if id == fingerprint(cert.Certificate[0]) {
+				if localInvite != nil && r.Method == http.MethodPost && r.RequestURI == "/local-invite" {
+					localInvite.ServeHTTP(w, r)
+				} else {
+					http.NotFound(w, r)
+				}
+				return
+			}
+			if r.URL.Path == "/local-invite" {
+				http.NotFound(w, r)
+				return
+			}
 			if r.Method == "POST" && r.URL.Path == "/pair" {
 				ticket, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 128))
 				if err != nil {
@@ -182,16 +197,20 @@ func (l *Links) transport(ctx context.Context, p Peer, der []byte) (*http.Transp
 	if bytes.Equal(identity.Certificate[0], der) {
 		return nil, ErrMismatch
 	}
+	return pinnedTransport(identity, cert, p.Port), nil
+}
+
+func pinnedTransport(identity *tls.Certificate, cert *x509.Certificate, port int) *http.Transport {
 	pool := x509.NewCertPool()
 	pool.AddCert(cert)
-	proxy := &url.URL{Scheme: "http", Host: "127.0.0.1:" + strconv.Itoa(p.Port)}
+	proxy := &url.URL{Scheme: "http", Host: "127.0.0.1:" + strconv.Itoa(port)}
 	return &http.Transport{
 		Proxy:       http.ProxyURL(proxy),
 		DialContext: (&net.Dialer{Timeout: 4 * time.Second}).DialContext,
 		TLSClientConfig: &tls.Config{
 			ServerName: serviceName, RootCAs: pool, MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{*identity},
 			VerifyConnection: func(cs tls.ConnectionState) error {
-				if len(cs.PeerCertificates) != 1 || !bytes.Equal(cs.PeerCertificates[0].Raw, der) {
+				if len(cs.PeerCertificates) != 1 || !bytes.Equal(cs.PeerCertificates[0].Raw, cert.Raw) {
 					return ErrMismatch
 				}
 				return nil
@@ -199,7 +218,7 @@ func (l *Links) transport(ctx context.Context, p Peer, der []byte) (*http.Transp
 		},
 		DisableCompression: true, MaxConnsPerHost: 12, MaxIdleConnsPerHost: 4, IdleConnTimeout: 30 * time.Second,
 		TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 45 * time.Second, MaxResponseHeaderBytes: 32 << 10,
-	}, nil
+	}
 }
 
 func (l *Links) Pair(ctx context.Context, name string, port int, code string) (Peer, error) {

@@ -28,6 +28,17 @@ function linuxSetupCommand(value, check = false) {
     ' --host ' + target.host + ' --user ' + target.user + ' --ssh-port ' + target.port + ' --port ' + target.service;
 }
 
+// The operator runs this on a second terminal. Everything in the remote
+// shell command is static except a checked numeric service port.
+function cloudPairCommand(value, installed = false) {
+  const target = cloudAddress(value);
+  if (!target || target.service < 1024) return '';
+  const home = '$HOME/.coder-agent-' + target.service;
+  const executable = installed ? 'CODER_HOME="' + home + '/state" "' + home + '/coder"' : 'coder';
+  return 'ssh -F /dev/null -Tax -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes -p ' +
+    target.port + ' -l ' + target.user + ' ' + target.host + " '" + executable + ' pair-device --port ' + target.service + "'";
+}
+
 function installCloudDialog() {
   if (forwardedConsole) {
     document.querySelectorAll('[data-cloud-open]').forEach(button => {
@@ -130,6 +141,8 @@ function installCloudDialog() {
     $('cloudPair').hidden = false;
     $('cloudForwarded').removeAttribute('href');
     $('cloudCommand').textContent = '';
+    $('cloudIssueCommand').textContent = '';
+    $('cloudFallback').open = false;
     $('cloudRoute').textContent = '';
     $('cloudSetupToken').hidden = true;
     $('cloudSetupToken').querySelector('code').textContent = '';
@@ -264,6 +277,11 @@ function installCloudDialog() {
   $('cloudCopy').addEventListener('click', async () => {
     notice(await copyText($('cloudCommand').textContent) ? t('Copied') : t('Select the command and copy it manually.'));
   });
+  $('cloudIssueCopy').addEventListener('click', async () => {
+    const cmd = $('cloudIssueCommand').textContent;
+    if (!cmd || guide.hidden) return;
+    notice(await copyText(cmd) ? t('Copied') : t('Select the command and copy it manually.'));
+  });
   form.addEventListener('input', event => {
     if (event.target === profiles) return;
     showAddresses();
@@ -284,6 +302,10 @@ function installCloudDialog() {
     const valid = localPort.validity.valid && local !== Number(location.port);
     $('cloudCopy').disabled = pair.disabled = !valid;
     $('cloudForwarded').hidden = !valid;
+    const issue = valid && cloudPairCommand(target, installing);
+    $('cloudIssue').hidden = !issue;
+    $('cloudIssueCommand').textContent = issue || '';
+    if (valid && !issue) $('cloudFallback').open = true;
     $('cloudRoute').textContent = target.user + '@' + target.host + ' · SSH ' + target.port + ' · Coder ' + target.service;
     $('cloudSetupToken').hidden = !installing;
     $('cloudSetupToken').querySelector('code').textContent = installing

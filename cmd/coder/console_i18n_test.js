@@ -46,7 +46,7 @@ function templateVars(text) {
 }
 
 function consoleTKeys() {
-  const source = ['console.js', 'console_select.js', 'console_studio.js', 'console_acceptance.js', 'console_files.js', 'console_sources.js', 'console_table.js', 'console_table_review.js', 'console_bundle.js', 'console_question.js', 'console_log_content.js', 'console_logs.js', 'console_branches.js', 'console_brief.js', 'console_reader.js', 'console_attachments.js', 'console_receipts.js', 'console_review.js', 'console_terminal.js', 'console_preview.js', 'console_cloud.js', 'console_targets.js', 'console_projects.js', 'console_handoff.js', 'console_git.js'].map(name => fs.readFileSync(__dirname + '/' + name, 'utf8')).join('\n');
+  const source = ['console.js', 'console_browser.js', 'console_select.js', 'console_studio.js', 'console_acceptance.js', 'console_files.js', 'console_sources.js', 'console_table.js', 'console_table_review.js', 'console_bundle.js', 'console_question.js', 'console_log_content.js', 'console_logs.js', 'console_branches.js', 'console_brief.js', 'console_reader.js', 'console_attachments.js', 'console_receipts.js', 'console_review.js', 'console_terminal.js', 'console_preview.js', 'console_cloud.js', 'console_targets.js', 'console_projects.js', 'console_handoff.js', 'console_git.js'].map(name => fs.readFileSync(__dirname + '/' + name, 'utf8')).join('\n');
   const keys = [];
   const call = /\bt\(/g;
   let match;
