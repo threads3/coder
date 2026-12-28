@@ -56,7 +56,7 @@ function createSideQuestion() {
     panel?.destroy();
     panel = null;
     caption.textContent = t('Ask only');
-    trigger.classList.remove('question-ready');
+    trigger.classList.remove('question-ready', 'question-pending');
   }
 
   function scope(detail) {
@@ -169,6 +169,7 @@ function createSideQuestion() {
 
     function controls() {
       const busy = !!pending;
+      trigger.classList.toggle('question-pending', busy);
       send.hidden = busy;
       stop.hidden = !busy;
       question.disabled = quote.disabled = remove.disabled = busy;
@@ -228,8 +229,10 @@ function createSideQuestion() {
         const answer = await readQuestionAnswer(response, delta => {
           if (!current()) throw new Error('Question changed');
           const first = preview.hidden;
-          const follow = dialog.open && (first || dialog.scrollHeight - dialog.scrollTop - dialog.clientHeight < 48);
+          const follow = dialog.open && consolePrefs.enabled('streaming') &&
+            (first || dialog.scrollHeight - dialog.scrollTop - dialog.clientHeight < 48);
           partial.appendData(delta);
+          if (!consolePrefs.enabled('streaming')) return;
           if (first) {
             preview.hidden = false;
             status.textContent = t('Writing an explanation…');

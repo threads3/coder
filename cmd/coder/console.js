@@ -204,6 +204,7 @@ function updateConnectFocus(connected) {
   const main = card.closest('main') || document.body;
   if (!connected) {
     $('decisionDialog').close();
+    $('settingsDialog').close();
     $('cloudDialog').close();
     $('branchChoices')?.close();
     sideQuestion.clear();
@@ -275,9 +276,8 @@ document.addEventListener('keydown', (event) => {
 });
 
 function applyTheme(theme) {
-  const normalized = theme === 'light' ? 'light' : 'dark';
+  const normalized = theme === 'light' || (theme === 'system' && matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
   document.documentElement.dataset.theme = normalized;
-  localStorage.setItem('coder-console-theme', normalized);
   const toggle = $('themeToggle');
   if (toggle) {
     const action = normalized === 'light' ? t('Dark theme') : t('Light theme');
@@ -1709,13 +1709,16 @@ function ingestReplyFrame(follower, frame) {
     return;
   }
   if (typeof frame.delta !== 'string' || !Number.isSafeInteger(frame.from) || frame.from < 0) return;
-  const scroller = chatScroller();
-  const follow = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   if (follower.preview?.id !== frame.id) {
     clearReplyPreview(follower);
     follower.preview = { id: frame.id, from: frame.from, text: '' };
   }
   follower.preview.text += frame.delta;
+  // Keep the prefix for a mid-reply switch, without measuring layout on
+  // every hidden delta. Durable transcript entries are handled separately.
+  if (!consolePrefs.enabled('streaming')) return;
+  const scroller = chatScroller();
+  const follow = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   const first = !follower.card;
   renderLiveReply(state.transcripts.get(owner.taskID));
   if (first && follower.card) updateRunHeadline(state.runs.get(owner.taskID) || { items: [] });
@@ -1749,6 +1752,10 @@ function renderLiveReply(record) {
   if (!preview || !record || stream.taskID !== state.selected || stream.threadID !== record.threadID) return 0;
   if (record.items.some(entry => entry.seq >= preview.from && transcriptMessage(entry)?.role === 'assistant')) {
     clearReplyPreview(follower);
+    return 0;
+  }
+  if (!consolePrefs.enabled('streaming')) {
+    follower.card?.remove();
     return 0;
   }
   if (!follower.card) {
@@ -2250,14 +2257,15 @@ function toolDisclosureKey(kind, block) {
 // pending step completes. Never force a diagnostic panel open on a failure.
 function rememberTranscriptDisclosure(details) {
   const key = details.dataset.disclosureKey;
-  if (details.open) state.toolDisclosure.set(key, true);
-  else state.toolDisclosure.delete(key);
+  const defaultOpen = details.classList.contains('transcript-activity-group') && consolePrefs.enabled('activity');
+  if (details.open === defaultOpen) state.toolDisclosure.delete(key);
+  else state.toolDisclosure.set(key, details.open);
 }
 
 function installTranscriptDisclosureMemory(details, key) {
   if (!key) return;
   details.dataset.disclosureKey = key;
-  details.open = state.toolDisclosure.has(key);
+  details.open = state.toolDisclosure.get(key) ?? (details.classList.contains('transcript-activity-group') && consolePrefs.enabled('activity'));
   details.addEventListener('toggle', () => {
     if (details.isConnected) rememberTranscriptDisclosure(details);
   });
@@ -3499,7 +3507,7 @@ function appendQueuedOperatorMessages(box, inputKeys) {
       }
     }
     if (state.editingOperatorMessage && state.editingOperatorMessage.id === message.id) {
-      status += t(' Editing in the composer; Enter updates the queued input and Esc restores the previous draft.');
+      status += t(' Editing in the composer. Esc restores the previous draft.');
     }
     appendTranscriptLifecycle(card, status, message.run_id ? t('run {id}', { id: message.run_id }) : '');
     const recallable = recallableOperatorMessage(message);
@@ -8716,7 +8724,7 @@ function updateRevisionControls() {
   else if (!detail.thread_id) hint.textContent = t('This task has no service thread, so chat input cannot be admitted.');
   else if (editing) {
     hint.textContent = editingStillSafe
-      ? t('Editing queued input · Enter updates it in place · Esc restores your previous draft')
+      ? t('Editing queued input · {key} updates it in place · Esc restores your previous draft', {key:sendShortcut()})
       : (editingRow && recallableOperatorMessage(editingRow) && !editingBaseCurrent
         ? t('This queued input changed elsewhere; Esc restores your draft, then press Edit again for the latest text.')
         : t('This queued input is no longer editable; Esc restores your previous draft.'));
@@ -8724,7 +8732,7 @@ function updateRevisionControls() {
   else if (receipt?.sending) hint.textContent = t('Waiting for a receipt from the service…');
   else hint.textContent = '';
   // Keep keyboard hints available without moving the controls as the user types.
-  prompt.title = hint.textContent || t('Enter sends · Shift+Enter inserts a newline') +
+  prompt.title = hint.textContent || sendShortcutHint() +
     (!hasText && latestRecallableOperatorMessage() ? t(' · ↑ edits the latest queued input') : '');
 }
 
@@ -9657,7 +9665,7 @@ function drawHomeMark() {
   }
 }
 
-function installWorkspaceNavigation() {
+function installWorkspaceNavigation(findSetting) {
   drawHomeMark();
   const dialog = $('launcher');
   const field = $('launcherSearch');
@@ -9706,6 +9714,9 @@ function installWorkspaceNavigation() {
     if (document.body.dataset.view === 'tasks' && !$('openSessionLogs').hidden && (!teamMode || state.selectedDetail?.team?.mine)) {
       add('actions', t('Session logs'), t('Model inputs, outputs and session events'), sessionLogs.open, '', 'openSessionLogs');
     }
+    const match = findSetting(query);
+    add('actions', t('Settings'), match?.detail || t('Appearance, conversation and shortcuts'),
+      match?.open || (() => $('openSettings').click()), t('Preferences') + ' settings', 'openSettings');
     if (!teamMode) add('actions', t('Models'), t('Model settings'), () => setView('models'), '', 'navModelLink');
     if (!teamMode) add('actions', t('Find existing tasks'), t('Look for tasks missing from Sessions'), scanTasks, t('Scan'), 'openSearch');
     if (teamMode) add('actions', t('Team and account'), t('My account'), browserLogin.settings, '', 'teamAccount');
@@ -9769,6 +9780,13 @@ function installWorkspaceNavigation() {
   });
 }
 
+function applySidebarState(collapsed) {
+  document.body.classList.toggle('sidebar-collapsed', collapsed);
+  const toggle = $('sidebarCollapseToggle');
+  toggle.title = collapsed ? t('Expand sidebar') : t('Collapse sidebar');
+  toggle.setAttribute('aria-label', toggle.title);
+}
+
 function installSplitter() {
   const splitter = $('taskSplitter');
   const grid = document.querySelector('.app-shell');
@@ -9780,17 +9798,18 @@ function installSplitter() {
     const bounded = Math.max(minWidth, Math.min(maxWidth, Math.round(width)));
     grid.style.setProperty('--tasks-pane-width', bounded + 'px');
     splitter.setAttribute('aria-valuenow', String(bounded));
-    if (persist) localStorage.setItem('coder-console-tasks-pane-width', String(bounded));
+    if (persist) try { localStorage.setItem(consolePrefs.key('tasks-pane-width'), String(bounded)); } catch (_) {}
   };
   const currentWidth = () => {
     const width = parseFloat(getComputedStyle(grid).getPropertyValue('--tasks-pane-width'));
     return Number.isFinite(width) ? width : defaultWidth;
   };
-  const saved = Number(localStorage.getItem('coder-console-tasks-pane-width') || 0);
+  let saved;
+  try { saved = Number(localStorage.getItem(consolePrefs.key('tasks-pane-width'))); } catch (_) {}
   applyWidth(saved >= minWidth && saved <= maxWidth ? saved : defaultWidth, false);
   splitter.addEventListener('dblclick', () => {
     applyWidth(defaultWidth, false);
-    localStorage.removeItem('coder-console-tasks-pane-width');
+    try { localStorage.removeItem(consolePrefs.key('tasks-pane-width')); } catch (_) {}
   });
   splitter.addEventListener('keydown', (event) => {
     const step = event.shiftKey ? 48 : 16;
@@ -9941,10 +9960,11 @@ async function install() {
   state.selectionRead = new AbortController();
   studio.install();
   $('browserSupportNotice').classList.add('hidden');
+  applyTheme(consolePrefs.get('theme'));
   await browserLogin.install();
   document.body.classList.remove('browser-unverified');
   if (teamMode && !state.token) return;
-  applyTheme(localStorage.getItem('coder-console-theme') || document.documentElement.dataset.theme || 'dark');
+  const findSetting = installSettings();
   installSplitter();
   $('retryConversation').addEventListener('click', retryConversation);
   $('chatScroll').addEventListener('scroll', updateScrollToBottomButton, { passive: true });
@@ -9968,12 +9988,9 @@ async function install() {
     const code = command.querySelector('code');
     if (code) command.appendChild(copyButton(() => code.textContent, t('Copy to clipboard')));
   }
-  installWorkspaceNavigation();
+  installWorkspaceNavigation(findSetting);
   installRailTooltips();
   updateConnectionStatus();
-  $('themeToggle').addEventListener('click', () => {
-    applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
-  });
   $('taskFilter').addEventListener('input', (event) => {
     state.taskFilter = event.target.value || '';
     renderTasks(state.taskWarnings);
@@ -9996,7 +10013,7 @@ async function install() {
     // legacy single-key operations shortcuts. Otherwise typing "Review" into
     // the composer would lose its first letter to refresh, and a slash would
     // jump to the session filter instead of becoming message text.
-    if (!state.token || $('launcher').open) return;
+    if (!state.token || document.querySelector('dialog[open]')) return;
     const conversationTyping = composerCanCaptureConversationKey();
     if (event.key === '/' && !typing && !conversationTyping) {
       event.preventDefault();
@@ -10080,7 +10097,7 @@ async function install() {
         return;
       }
     }
-    if (event.key === 'Enter' && !event.shiftKey) {
+    if (sendsMessage(event)) {
       event.preventDefault();
       if (!event.repeat && !$('revisionSubmit').disabled) $('revisionForm').requestSubmit();
     }
@@ -10094,7 +10111,7 @@ async function install() {
   document.addEventListener('keydown', (event) => {
     if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
     if (!event.key || event.key === 'Dead' || [...event.key].length !== 1 || /^\s$/.test(event.key)) return;
-    if (!composerCanCaptureConversationKey()) return;
+    if (!consolePrefs.enabled('capture') || !composerCanCaptureConversationKey()) return;
     const active = document.activeElement;
     const textarea = $('revisionPrompt');
     if (!textarea || textarea.disabled || active === textarea) return;
@@ -10210,7 +10227,7 @@ async function install() {
   fileHandoff.connected();
   updateQuickSubmit();
   $('quickPrompt').addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+    if (sendsMessage(event)) {
       event.preventDefault();
       if (!event.repeat && $('quickPrompt').value.trim()) $('quickIntakeForm').requestSubmit();
     }
@@ -10300,30 +10317,6 @@ async function install() {
   $('chatArchiveButton').addEventListener('click', () => toggleArchiveTask());
   $('migrationRetryButton').addEventListener('click', () => mutateMigration('retry'));
   $('migrationUnlockButton').addEventListener('click', () => mutateMigration('unlock'));
-  // C35: sidebar expansion is operator preference, not product knowledge —
-  // persist it locally. Default is expanded (labels visible without hover);
-  // the collapsed rail keeps every link reachable with title/aria-label for
-  // keyboard and screen-reader users, per the report's acceptance bar.
-  const collapseToggle = $('sidebarCollapseToggle');
-  const applySidebarState = (collapsed) => {
-    document.body.classList.toggle('sidebar-collapsed', collapsed);
-    if (collapseToggle) {
-      collapseToggle.setAttribute('aria-label', collapsed ? t('Expand sidebar') : t('Collapse sidebar'));
-      collapseToggle.title = collapsed ? t('Expand sidebar') : t('Collapse sidebar');
-      const label = collapseToggle.querySelector('.sidebar-action-label');
-      if (label) label.textContent = collapsed ? t('Expand') : t('Collapse');
-    }
-  };
-  let sidebarCollapsed = false;
-  try { sidebarCollapsed = localStorage.getItem('coder-console-sidebar') === 'collapsed'; } catch (_) {}
-  applySidebarState(sidebarCollapsed);
-  if (collapseToggle) {
-    collapseToggle.addEventListener('click', () => {
-      sidebarCollapsed = !sidebarCollapsed;
-      applySidebarState(sidebarCollapsed);
-      try { localStorage.setItem('coder-console-sidebar', sidebarCollapsed ? 'collapsed' : 'expanded'); } catch (_) {}
-    });
-  }
   $('migrationCancelButton').addEventListener('click', () => mutateMigration('cancel'));
   $('loadPatchButton').addEventListener('click', () => loadArtifact('patch.diff'));
   $('loadPatchMetaButton').addEventListener('click', () => loadArtifact('patch.json'));

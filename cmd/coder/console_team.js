@@ -265,7 +265,6 @@ function createTeamLogin() {
     window.addEventListener('storage', e => { if (e.key === changed || e.key === clientKey) restart(); });
     window.addEventListener('hashchange', () => { if (/^#(join|sso)=/.test(location.hash)) location.reload(); });
     try {
-      applyTheme(localStorage.getItem('coder-console-theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'));
       browser = localStorage.getItem(clientKey);
       if (!/^[a-f0-9]{64}$/.test(browser || '')) {
         browser = Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2,'0')).join('');
@@ -273,6 +272,13 @@ function createTeamLogin() {
       }
       info = await apiTeam('session');
       clearPreviousDrafts();
+      if (info.user && !invitation && !mark.startsWith('#sso=')) {
+        consolePrefs.account(info.user.id);
+        // Only a different account language needs fresh static markup.
+        if (window.coderI18n.resolve(consolePrefs.get('language')) !== document.documentElement.lang) {
+          return restart(false, true);
+        }
+      }
     } catch (_) {
       $('connectTitle').textContent = t('Team sign-in unavailable');
       $('browserIntro').textContent = t('Allow site storage and check the team server before retrying.');
@@ -679,11 +685,11 @@ function createTeamLogin() {
     for (const btn of tabs.children) btn.setAttribute('aria-pressed',String(btn.dataset.tab === tab));
     ({account,members,events})[tab]();
   }
-  function settings() {
+  function settings(page) {
     if (!info.user || panel.open) return;
     showNavigation(false);
     search = '';
-    select('account');
+    select(info.user.role === 'admin' && ['members','events'].includes(page) ? page : 'account');
     panel.showModal();
   }
   function buildPanel() {

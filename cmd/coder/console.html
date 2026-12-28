@@ -6,6 +6,8 @@
   <title>coder console</title>
   <link rel="stylesheet" href="./console.css" nonce="PREVIEW_STYLE_NONCE">
   <script src="./console_markdown.js" defer></script>
+  <link rel="stylesheet" href="./console_settings.css">
+  <script src="./console_settings.js" defer></script>
   <script src="./console_i18n.js" defer></script>
   <script src="./console_preview.js" defer></script>
   <script src="./console_table.js" defer></script>
@@ -64,6 +66,9 @@
         <a href="#models" id="navModelLink" class="nav-link" data-view-link="models" aria-labelledby="navModelTitle navModelName" title="Model settings">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg><span id="navModelTitle">Models</span> <span id="navModelName" hidden></span><svg class="nav-model-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
         </a>
+        <button class="nav-link" type="button" id="openSettings" aria-haspopup="dialog" aria-controls="settingsDialog" aria-keyshortcuts="Control+, Meta+," title="Settings" aria-label="Settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.8 2.8h4.4l.8 2.4 1.5.9 2.5-.5 2.2 3.8-1.7 1.9V13l1.7 1.8-2.2 3.8-2.5-.5-1.5.9-.8 2.3H9.8L9 19l-1.5-.9-2.5.5-2.2-3.8L4.5 13v-1.7L2.8 9.4 5 5.6l2.5.5L9 5.2z"/><circle cx="12" cy="12" r="3.2"/></svg><span>Settings</span><kbd aria-hidden="true"></kbd>
+        </button>
         <a href="#remote" class="nav-link" data-view-link="remote" aria-label="Remote task setup" title="Remote task setup" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 16a4.5 4.5 0 0 1-.1-8.5 7.1 7.1 0 0 1 13.3 1.2A4 4 0 0 1 19 16M12 12v9m-3.5-3.5L12 21l3.5-3.5"/></svg><span>Remote task setup</span>
         </a>
@@ -84,6 +89,25 @@
     </aside>
     <div class="splitter" id="taskSplitter" role="separator" aria-orientation="vertical" aria-label="Resize task list" aria-valuemin="270" aria-valuemax="620" aria-valuenow="360" tabindex="0" title="Drag to resize; use arrow keys; double-click to reset"></div>
     <div id="navBackdrop" hidden></div>
+    <dialog id="settingsDialog" aria-labelledby="settingsTitle">
+      <header class="settings-heading">
+        <h2 id="settingsTitle">Settings</h2>
+        <button type="button" id="settingsClose" class="icon-action" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </header>
+      <div class="settings-layout">
+        <div id="settingsTabs" role="tablist" aria-labelledby="settingsTitle" aria-orientation="vertical"></div>
+        <div id="settingsContent"></div>
+      </div>
+      <footer class="settings-footer">
+        <span id="settingsStatus" role="status"></span>
+        <button type="button" class="ghost" id="settingsReset">Reset this section</button>
+        <div id="settingsConfirm" hidden>
+          <strong>Restore defaults for this section?</strong>
+          <button type="button" class="ghost" id="settingsCancel">Cancel</button>
+          <button type="button" id="settingsRestore">Restore defaults</button>
+        </div>
+      </footer>
+    </dialog>
     <dialog id="browserDevices" class="browser-devices" aria-labelledby="browserDevicesTitle">
       <div class="browser-title">
         <h2 id="browserDevicesTitle">Security and permissions</h2>
