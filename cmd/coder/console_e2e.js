@@ -1861,7 +1861,8 @@ async function testLiveSteering(cdp, guidance) {
       !!document.querySelector('.delivery-control').offsetWidth`), 'guidance available during a live reply');
     await clickControl(cdp, '#deliveryModeSelect');
     await clickControl(cdp, '#consoleSelectList [data-value=steer]');
-    assert.equal(await cdp.evaluate(`$('deliveryModeSelect').value`), 'steer');
+    assert.deepEqual(await cdp.evaluate(`[$('deliveryModeSelect').value, $('deliveryModeValue').textContent]`),
+      ['steer', 'Steer into the current reply'], 'the live worker exposes the selected route and its visible label');
     await cdp.evaluate(`$('revisionForm').requestSubmit()`);
     await waitFor(async () => cdp.evaluate(`!state.queueingRevision &&
       state.selectedDetail?.operator_messages?.some(row => row.kind === 'steer' && row.state === 'queued' &&
@@ -2351,6 +2352,77 @@ async function testLocalDefaults(parent, tmp, home, port, base) {
   }
 }
 
+async function testConsoleSettings(cdp) {
+  assert.equal(await cdp.evaluate(`(() => {
+    const opener = $('openSettings');
+    const key = opener.querySelector('kbd');
+    return opener.textContent.trim() === opener.getAttribute('aria-label') &&
+      opener.getAttribute('aria-keyshortcuts') === 'Control+, Meta+,' &&
+      getComputedStyle(key, '::before').content.includes(/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ ,' : 'Ctrl ,');
+  })()`), true, 'the keyboard hint is visible without changing the spoken settings label');
+  await clickControl(cdp, '#openSettings');
+  await runAccessibilityScan(cdp, 'appearance settings');
+  await clickControl(cdp, 'input[name=settings-theme][value=light]');
+  await clickControl(cdp, '#settings-wide');
+  assert.equal(await cdp.evaluate(`document.documentElement.dataset.theme === 'light' &&
+    document.body.classList.contains('pref-wide')`), true);
+  await clickControl(cdp, 'input[name=settings-theme][value=dark]');
+  await clickControl(cdp, '#settings-wide');
+  await cdp.evaluate(`$('settingsTab-appearance').focus()`);
+  await composerKey(cdp, 'ArrowDown');
+  assert.equal(await cdp.evaluate(`document.activeElement.id`), 'settingsTab-conversation');
+  await clickControl(cdp, 'input[name=settings-sendKey][value=modifier]');
+  await clickControl(cdp, '#settingsTab-features');
+  await clickControl(cdp, '#settingsLabel-templates');
+  assert.equal(await cdp.evaluate(`$('openTemplates').getClientRects().length`), 0);
+  await clickControl(cdp, '#settingsReset');
+  await composerKey(cdp, 'Escape');
+  assert.equal(await cdp.evaluate(`$('settingsDialog').open && $('settingsConfirm').hidden &&
+    !$('settings-templates').checked`), true, 'Escape cancels the reset first');
+  await clickControl(cdp, '#settingsReset');
+  await clickControl(cdp, '#settingsRestore');
+  assert.equal(await cdp.evaluate(`!!$('openTemplates').offsetWidth && consolePrefs.get('sendKey') === 'modifier'`),
+    true, 'a section reset keeps unrelated settings');
+  await composerKey(cdp, 'Escape');
+  await waitFor(() => cdp.evaluate(`!$('settingsDialog').open`), 'close settings');
+  await cdp.evaluate(`(() => {
+    const input = $('quickPrompt');
+    input.value = 'First line';
+    input.dispatchEvent(new Event('input', {bubbles:true}));
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  })()`);
+  await composerKey(cdp, 'Enter');
+  assert.equal(await cdp.evaluate(`$('quickPrompt').value`), 'First line\n');
+  assert.deepEqual(await cdp.evaluate(`(() => {
+    const box = $('quickPrompt');
+    let submits = 0;
+    const intercept = event => { event.preventDefault(); event.stopImmediatePropagation(); submits++; };
+    $('quickIntakeForm').addEventListener('submit', intercept, true);
+    try {
+      box.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', ctrlKey:true, cancelable:true, bubbles:true}));
+      box.dispatchEvent(new KeyboardEvent('keydown', {key:',', ctrlKey:true, cancelable:true, bubbles:true}));
+      return [submits, $('settingsDialog').open, box.value];
+    } finally {
+      $('quickIntakeForm').removeEventListener('submit', intercept, true);
+    }
+  })()`), [1, true, 'First line\n'], 'modifier sends once and settings preserve the draft');
+  await cdp.evaluate(`$('settingsTab-conversation').click(); $('settingsReset').click(); $('settingsRestore').click();
+    $('settingsClose').click()`);
+  await waitFor(() => cdp.evaluate(`document.activeElement === $('quickPrompt')`), 'return to the draft');
+  await cdp.evaluate(`$('quickPrompt').value = ''; $('quickPrompt').dispatchEvent(new Event('input', {bubbles:true}))`);
+  await cdp.evaluate(`(() => {
+    $('openSearch').click();
+    $('launcherSearch').value = 'Message timestamps';
+    $('launcherSearch').dispatchEvent(new Event('input', {bubbles:true}));
+    $('launcherResults').querySelector('.launcher-item').click();
+  })()`);
+  assert.equal(await cdp.evaluate(`document.activeElement === $('settings-timestamps') && $('settings-timestamps').checked`),
+    true, 'search focuses a setting without changing it');
+  await cdp.evaluate(`$('settingsClose').click()`);
+  log('settings, section reset, keyboard navigation, draft focus and custom submit validated');
+}
+
 async function testTeamConsole(cdp, tmp, model) {
   const binary = path.join(tmp, 'coder');
   const home = path.join(tmp, 'team-state');
@@ -2405,7 +2477,11 @@ async function testTeamConsole(cdp, tmp, model) {
     await cdp.evaluate(`$('teamShare').querySelector('input[value=read]').click(); $('teamShare').querySelector('form').requestSubmit()`);
     await see(`!$('teamShare').open && state.selectedDetail.team.sharing === 'read'`, 'shared read-only task');
     const shared = await cdp.evaluate(`state.selected`);
-    await cdp.evaluate(`$('teamAccount').click(); document.querySelector('[data-tab=members]').click()`);
+    await cdp.evaluate(`$('openSettings').click(); $('settingsTab-conversation').click(); $('settings-timestamps').click();
+      $('settingsTab-services').click()`);
+    assert.deepEqual(await cdp.evaluate(`[!!$('settings-members'), !!$('settings-manageModels'), !!$('settings-manageCloud'),
+      $('settings-timestamps').checked]`), [true, false, false, false]);
+    await cdp.evaluate(`$('settings-members').click()`);
     await see(`!!$('teamAdd')`, 'roster');
     await runAccessibilityScan(cdp, 'team membership');
     await cdp.evaluate(`(() => {
@@ -2424,6 +2500,12 @@ async function testTeamConsole(cdp, tmp, model) {
     await see(`document.body.dataset.teamRole === 'viewer' && $('teamAccount') && state.serviceInfo`, 'viewer home');
     assert.equal(await cdp.evaluate(`$('quickIntakeForm').getClientRects().length + $('navCompose').getClientRects().length`), 0);
     await runAccessibilityScan(cdp, 'team read-only home');
+    await cdp.evaluate(`$('openSettings').click(); $('settingsTab-conversation').click()`);
+    assert.deepEqual(await cdp.evaluate(`[$('settings-timestamps').checked, !!$('settings-members'), !!$('settings-events'),
+      !!$('settings-capture'), !!$('settingsTab-features'), !!$('settings-account')]`),
+      [true, false, false, false, false, true], 'viewer preferences are separate from the previous admin');
+    await runAccessibilityScan(cdp, 'read-only conversation settings');
+    await cdp.evaluate(`$('settingsClose').click()`);
     await cdp.send('Page.navigate', {url:url+'/coder/console/#tasks/'+shared});
     await see(`$('transcriptList').innerText.includes('Team isolation verified.') &&
       $('transcriptList').innerText.includes('@admin') && !$('teamReadOnly').hidden`, 'author on a shared task');
@@ -3316,6 +3398,7 @@ async function main() {
     assert.equal(await cdp.evaluate(`document.querySelector('.home-hero h2')?.textContent || ''`), 'What should coder work on?');
     log('Chinese/English language switching and user-evidence boundary validated');
 
+    await testConsoleSettings(cdp);
     await runAccessibilityScan(cdp, 'empty chat-first home');
     const cloud = await cdp.evaluate(`(() => {
       document.querySelector('aside [data-cloud-open]').click();
@@ -4065,11 +4148,10 @@ async function main() {
     // the durable operator-message lifecycle. Mid-turn inbox/input-wait
     // semantics themselves are covered by focused Go integration tests.
     const deliveryInitial = await cdp.evaluate(`(() => {
-      // This service fixture holds queued requests for receipt testing.
-      // Project a running reply here. testLiveSteering uses a real worker.
-      const thread = state.statuses.get(state.selected);
-      window.deliveryThread = thread;
-      state.statuses.set(state.selected, { ...thread, status: 'running', pending: [] });
+      // This fixture queues requests without a writer. Use the continuation
+      // composer here: a real thread refresh would replace a synthetic running
+      // status between clicks. testLiveSteering covers an actual active writer.
+      state.recoveryDraftTask = state.selected;
       updateRevisionControls();
       const control = document.querySelector('.delivery-control');
       const select = document.querySelector('#deliveryModeSelect');
@@ -4085,6 +4167,8 @@ async function main() {
     await clickControl(cdp, '#deliveryModeSelect');
     await clickControl(cdp, '#consoleSelectList [data-value=steer]');
     assert.equal(await cdp.evaluate(`document.querySelector('#deliveryModeValue').textContent`), 'Steer into the current reply', 'visible delivery value tracks steer selection with the C18 user-language label');
+    await cdp.evaluate(`refreshThreadStatus(state.selectedDetail).then(() => updateRevisionControls())`);
+    assert.equal(await cdp.evaluate(`$('deliveryModeSelect').value`), 'steer', 'refresh keeps the continuation route');
     // Drop a successful admission response. The first recovery is read only.
     // For the following input, lose the lookup too and require an explicit
     // retry with the same durable key.
@@ -4111,8 +4195,6 @@ async function main() {
       textarea.value = ${JSON.stringify(steerMessage)};
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
       document.querySelector('#revisionForm').requestSubmit();
-      state.statuses.set(state.selected, window.deliveryThread);
-      delete window.deliveryThread;
     })()`);
     // Also wait for the submit itself to settle: the composer ignores a new
     // submit while the previous one is still in flight, and a background
@@ -4124,11 +4206,8 @@ async function main() {
       document.querySelector('#revisionReceipt').hidden, document.querySelector('#revisionPrompt').value]`),
       [1, 1, true, ''], 'a successful lookup never submits again');
     assert.ok(['queued', 'admitting', 'admitted'].includes(steeringRow.state), 'steering row enters the admission lifecycle, got ' + steeringRow.state);
-    await cdp.evaluate(`(() => {
-      const select = document.querySelector('#deliveryModeSelect');
-      select.value = 'input';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    })()`);
+    assert.deepEqual(await cdp.evaluate(`[state.recoveryDraftTask, $('deliveryModeSelect').value]`),
+      ['', 'input'], 'an acknowledged continuation clears the draft route automatically');
     assert.equal(await cdp.evaluate(`document.querySelector('#deliveryModeValue').textContent`), 'Send next turn', 'delivery control restored to queue for the remaining fixture with the C18 user-language label');
     log('composer delivery control posts durable steering lane');
 
@@ -6175,6 +6254,28 @@ async function main() {
     })()`);
     assert.ok(mobileComposerGrowth.composerHeight > 150, 'multiline mobile composer grows');
     assert.ok(mobileComposerGrowth.reserved >= mobileComposerGrowth.composerHeight, 'mobile chat reserves scroll space for the expanded fixed composer');
+    // Text and layout preferences can resize the fixed composer without an
+    // input event. The inset must settle even when the studio observes its parent.
+    const resizedComposer = await cdp.evaluate(`(async () => {
+      const composer = document.querySelector('.chat-composer');
+      const original = composer.style.minHeight;
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      const errors = [];
+      const record = e => { if (e.message.includes('ResizeObserver')) errors.push(e.message); };
+      window.addEventListener('error', record);
+      try {
+        const height = Math.ceil(composer.getBoundingClientRect().height) + 48;
+        composer.style.minHeight = height + 'px';
+        await frame(); await frame(); await frame();
+        const reserved = parseFloat(getComputedStyle($('detailPanelChat')).paddingBottom);
+        return { expanded:composer.getBoundingClientRect().height >= height, covered:reserved >= height, errors };
+      } finally {
+        composer.style.minHeight = original;
+        window.removeEventListener('error', record);
+        await frame(); await frame(); await frame();
+      }
+    })()`);
+    assert.deepEqual(resizedComposer, { expanded:true, covered:true, errors:[] }, 'mobile inset follows a layout change without a resize loop');
     const mobileShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     fs.writeFileSync(path.join(shotDir, 'console-mobile.png'), Buffer.from(mobileShot.data, 'base64'));
     const scrolledMobileToast = await cdp.evaluate(`(() => {
@@ -6409,6 +6510,16 @@ async function main() {
     assert.ok(!liveTranscript.activitySummary.includes('bash'), 'tool names stay inside their individual details');
     assert.ok(liveTranscript.resultText.includes('fixture-tool-output'), 'real tool result renders output');
     assert.equal(liveTranscript.assistantComplete, true, 'assistant completion renders after the real tool result');
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      $('openSettings').click();
+      $('settingsTab-conversation').click();
+      $('settings-activity').click();
+      const group = document.querySelector('#transcriptList .transcript-activity-group');
+      const expanded = [group.open, group.querySelector('.transcript-step').open];
+      $('settings-activity').click();
+      $('settingsClose').click();
+      return [...expanded, group.open];
+    })()`), [true, false, false], 'only activity groups follow the expansion preference');
     const beforeQuestion = await cdp.evaluate(`(() => {
       setDetailTab('chat');
       const prompt = document.querySelector('#revisionPrompt');
@@ -6989,12 +7100,25 @@ async function main() {
       document.querySelector('#transcriptList').textContent.includes('private-reasoning'),
       state.transcripts.get(state.selected).items.some(e => transcriptMessage(e)?.role === 'assistant')
     ]`), [1, 0, false, false]);
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      $('openSettings').click();
+      $('settingsTab-conversation').click();
+      $('settings-streaming').click();
+      const hidden = !document.querySelector('.live-reply');
+      $('settings-streaming').click();
+      const restored = document.querySelector('.live-reply .transcript-text')?.textContent;
+      $('settings-streaming').click();
+      $('settingsClose').click();
+      return [hidden, restored, !document.querySelector('.live-reply')];
+    })()`), [true, 'Weather summary', true], 'live previews can be toggled mid-reply without dropping the prefix');
     modelFixture.pending.reply.append(' complete.');
     modelFixture.pending.reply.end();
     await waitFor(async () => await cdp.evaluate(`!document.querySelector('.live-reply')
       && document.querySelector('#transcriptList').textContent.split('Weather summary complete.').length === 2`),
       'one durable answer replaces the preview', 30000, 100);
-    log('two visible reply prefixes, reconnection and a single committed answer validated');
+    await cdp.evaluate(`$('openSettings').click(); $('settingsTab-conversation').click();
+      $('settings-streaming').click(); $('settingsClose').click()`);
+    log('two visible reply prefixes, reconnection, preview settings and a single committed answer validated');
     await cdp.evaluate('refreshDetail(false)');
     // Artifact extraction is part of terminal workspace execution. The model
     // answer can therefore become visible while the operational run row is

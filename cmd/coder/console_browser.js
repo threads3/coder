@@ -598,6 +598,7 @@ function createBrowserLogin() {
   }
 
   return { install, send, focus, presentPreset, managed: () => !!active,
+    hasDevices: () => available, remembered: () => !!active?.remember,
     settings: () => available ? list() : clearToken(),
     reject: () => forget(t('Browser access has expired or was revoked. Connect again to continue.')) };
 }

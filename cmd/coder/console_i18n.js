@@ -5,8 +5,62 @@
 // never machine-translated at runtime. Dynamic user/model/artifact content must
 // not be passed through this module.
 (function installConsoleI18n() {
-  const storageKey = 'coder-console-language';
   const zh = {
+    "Reload to apply": "刷新并应用",
+    "Language changed in another tab.": "已在其他标签页更改语言。",
+    "Settings": "设置",
+    "Reset this section": "恢复本页默认设置",
+    "Restore defaults for this section?": "恢复本页的默认设置？",
+    "Restore defaults": "恢复默认",
+    "Appearance": "外观",
+    "Theme": "主题",
+    "Light": "浅色",
+    "Dark": "深色",
+    "System": "跟随系统",
+    "Browser default": "跟随浏览器",
+    "Interface language": "界面语言",
+    "Changing the language reloads this page.": "切换语言时页面会刷新。",
+    "Message text size": "消息字号",
+    "Preview how a reply will look.": "这是一条回复的字号预览。",
+    "Small": "小",
+    "Standard": "标准",
+    "Large": "大",
+    "Wide conversations": "宽屏对话",
+    "Give replies and tables more space on wide screens.": "在大屏幕上加宽对话区，方便查看表格和长回复。",
+    "Send with": "发送快捷键",
+    "Applies to new tasks and follow-ups.": "用于新建任务和继续对话。",
+    "Type to compose": "直接输入消息",
+    "Start typing in a conversation to focus the message box.": "阅读对话时，打字会自动聚焦到输入框。",
+    "Show replies as they arrive": "流式显示回复",
+    "Turn off to show only the final reply. Task progress stays visible.": "关闭后仅显示完整回复，仍可查看执行进度。",
+    "Expand task activity": "默认展开执行过程",
+    "Show the list of steps. Individual inputs and outputs stay collapsed.": "展开步骤列表，具体输入和输出仍需点击查看。",
+    "Message timestamps": "消息时间",
+    "Show the time beside each sender.": "在发送者旁显示时间。",
+    "Shortcuts": "功能入口",
+    "Hiding a shortcut does not change access or stop running tasks.": "隐藏入口不会改变权限，也不会停止正在运行的任务。",
+    "Home examples": "首页示例",
+    "Show suggested tasks below the new task box.": "在新任务输入框下方显示示例。",
+    "Show in the sidebar. Templates are also available in Quick search.": "在侧栏显示。隐藏后仍可通过快速搜索使用模板。",
+    "Show the host manager in the sidebar.": "在侧栏显示云主机管理入口。",
+    "Show the current model in the sidebar.": "在侧栏显示当前模型。",
+    "Show the separate question button in conversations.": "在对话顶部显示独立提问按钮。",
+    "Services and access": "服务与权限",
+    "Services": "服务与权限",
+    "View your role and manage sign-in.": "查看我的角色和登录设置。",
+    "Invite people and manage their roles.": "邀请成员、分配角色和管理访问权限。",
+    "Check recent sign-ins and team changes.": "查看登录记录和团队变更。",
+    "The server operator manages the team model and available projects.": "团队模型和可用项目由服务维护者配置。",
+    "Choose a default model and configure providers.": "选择默认模型，配置服务商和密钥。",
+    "Manage connections to your own hosts.": "管理与自有云主机的连接。",
+    "Review browser access and saved task permissions.": "管理浏览器访问权限和已保存的任务权限。",
+    "Preferences saved": "设置已保存",
+    "Saved in this browser for your account": "仅保存在当前浏览器的此账号下",
+    "Saved in this browser": "设置自动保存在此浏览器",
+    "Unable to save preferences. Check your browser storage.": "保存失败，请检查浏览器的存储权限和可用空间。",
+    "{key} sends · Enter inserts a newline": "{key} 发送 · Enter 换行",
+    "Appearance, conversation and shortcuts": "外观、对话和功能入口",
+    "Preferences": "偏好设置",
     "Awaiting activation": "待激活",
     "Only the server operator can issue this activation link.": "只有服务主机的维护者可以生成此激活链接。",
     "Local account activation": "本地账号激活",
@@ -1669,7 +1723,7 @@
     'Working on it. You can keep typing — new messages wait their turn. Stop ends the run at the next safe point.': '正在处理。你可以继续输入，新消息会排队等待。点“停止”会在下一个安全点结束运行。',
     'Operator bearer token': '操作者 Bearer token',
     'Connect': '连接',
-    'Unsent text will be discarded when the language switches. Switch language?': '切换语言会丢弃尚未发送的文本。仍要切换吗？',
+    'Changing the language reloads this page. Unsent edits may be lost and attachments must be selected again. Continue?': '切换语言会刷新页面，尚未发送的内容可能丢失，附件需要重新选择。继续切换吗？',
     'Sessions workspace': '会话工作区',
     'Recent conversations and running work.': '最近的会话和正在运行的工作。',
     'Filter  /': '筛选  /',
@@ -1864,7 +1918,7 @@
     'Steering queued; enters the current turn at the next model boundary, or the next input if the turn has finished.': '即时消息已排队；会在当前轮次的下一个模型边界生效，如果轮次已结束则作为下一条输入。',
     'Run ended as {status}; this input may or may not have started. Inspect run history before resending.': '运行以 {status} 结束；这条输入可能已开始，也可能未开始。重新发送前请先检查运行历史。',
     'Execution started; waiting for the input transcript.': '执行已开始；正在等待输入记录。',
-    ' Editing in the composer; Enter updates the queued input and Esc restores the previous draft.': '；正在输入框中编辑；Enter 更新排队输入，Esc 恢复之前的草稿。',
+    ' Editing in the composer. Esc restores the previous draft.': ' 正在编辑。按 Esc 恢复之前的草稿。',
     'run {id}': '运行 {id}',
     'Editing': '编辑中',
     'Edit': '编辑',
@@ -2028,7 +2082,7 @@
     'Permission control is unavailable for this task.': '此任务暂不能使用权限控制。',
     'Update': '更新',
     'This task has no service thread, so chat input cannot be admitted.': '这个任务没有服务线程，因此无法接收对话输入。',
-    'Editing queued input · Enter updates it in place · Esc restores your previous draft': '正在编辑排队输入 · Enter 原位更新 · Esc 恢复之前的草稿',
+    'Editing queued input · {key} updates it in place · Esc restores your previous draft': '正在编辑排队输入 · {key} 更新 · Esc 恢复之前的草稿',
     'This queued input changed elsewhere; Esc restores your draft, then press Edit again for the latest text.': '这条排队输入已在别处修改；按 Esc 恢复草稿，然后再点“编辑”获取最新文本。',
     'This queued input is no longer editable; Esc restores your previous draft.': '这条排队输入已不能编辑；按 Esc 恢复之前的草稿。',
     'Type a message to enable Send': '输入消息后才能发送',
@@ -2260,16 +2314,23 @@
     'running': '运行中',
   };
 
-  function storedLanguage() {
-    try {
-      const value = localStorage.getItem(storageKey);
-      if (value === 'zh-CN' || value === 'en') return value;
-    } catch (_) {}
+  function resolve(preference) {
+    if (preference === 'zh-CN' || preference === 'en') return preference;
     const languages = Array.isArray(navigator.languages) && navigator.languages.length ? navigator.languages : [navigator.language || ''];
     return String(languages[0] || '').toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
   }
 
-  let language = storedLanguage();
+  const language = resolve(consolePrefs.get('language'));
+
+  function allowChange(next) {
+    if (resolve(next) === language) return true;
+    // Static chrome is translated once, before any user or model text exists.
+    // A reload discards in-memory edits. Preserve the existing draft warning
+    // for the quick toggle, the settings picker and reset alike.
+    const unsent = [...document.querySelectorAll('textarea')].some(area => !area.disabled && area.value.trim()) ||
+      !!document.querySelector('#quickAttachChips > *') || !!document.querySelector('#modelKeyRow input')?.value;
+    return !unsent || window.confirm(t('Changing the language reloads this page. Unsent edits may be lost and attachments must be selected again. Continue?'));
+  }
 
   function translate(text, locale = language) {
     if (locale !== 'zh-CN') return text;
@@ -2319,6 +2380,12 @@
     }
   }
 
+  function setLanguage(next) {
+    if (!['zh-CN', 'en', 'auto'].includes(next) || !allowChange(next)) return;
+    if (consolePrefs.save({language:next})) location.reload();
+    else window.alert(t('Unable to save preferences. Check your browser storage.'));
+  }
+
   function installLanguageToggle() {
     const button = document.getElementById('languageToggle');
     if (!button) return;
@@ -2328,30 +2395,10 @@
     if (text) text.textContent = label;
     button.setAttribute('aria-label', 'Switch language / 切换语言: ' + label);
     button.setAttribute('title', 'Switch language / 切换语言: ' + label);
-    button.addEventListener('click', () => {
-      // Reload is deliberately simple and evidence-safe, but it also drops
-      // in-memory composer/approval/reconcile text. Textareas are the console's
-      // operator-authored freeform inputs; placeholders and artifact bytes are
-      // not values, so a non-empty textarea is a concrete unsent-draft signal.
-      // Token/filter/path inputs are either already persisted or inexpensive
-      // navigation state and do not justify blocking language switching.
-      const hasUnsentText = [...document.querySelectorAll('textarea')].some((area) => !area.disabled && area.value.trim());
-      if (hasUnsentText && !window.confirm(t('Unsent text will be discarded when the language switches. Switch language?'))) return;
-      try { localStorage.setItem(storageKey, target); } catch (_) {}
-      location.reload();
-    });
+    button.addEventListener('click', () => setLanguage(target));
   }
 
-  window.coderI18n = {
-    language: () => language,
-    t,
-    translate,
-    setLanguage(next) {
-      if (next !== 'en' && next !== 'zh-CN') return;
-      try { localStorage.setItem(storageKey, next); } catch (_) {}
-      location.reload();
-    },
-  };
+  window.coderI18n = {language: () => language, t, translate, resolve, allowChange, setLanguage};
 
   localizeStatic();
   installLanguageToggle();

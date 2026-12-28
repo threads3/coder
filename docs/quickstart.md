@@ -34,6 +34,19 @@ Use **⌘ K** on macOS or **Ctrl K** on Windows and Linux to search sessions, fi
 
 The Models page identifies the default for new tasks and whether it came from the startup flag, a saved setting or automatic selection. A model chosen for an individual task takes priority.
 
+## Customize the console
+
+Open **Settings** near the bottom of the sidebar. On a phone, open the top-left menu first. You can also search for a setting such as **Message timestamps**. Choosing the result focuses the control without changing it.
+
+- **Appearance** adjusts the theme, language, reply size and conversation width. Changing the language reloads the tab. Save edits first and reattach files after reloading.
+- **Conversation** lets you use **⌘ Enter** or **Ctrl+Enter** to send and plain Enter to insert a line break. Turn off **Show replies as they arrive** to wait for full replies while keeping progress and approval controls. You can also change the typing, activity and timestamp defaults.
+- **Shortcuts** hides optional entry points. Tasks, permissions and connections stay intact.
+- **Services and access** opens the relevant model, host and browser controls. In team mode, **Team and account** shows the actions available to your role.
+
+Preferences save automatically in this browser for this console address, separately for each team account. **Reset this section** only restores the current group after confirmation. Other tabs keep their drafts when the language changes. Choose **Reload to apply** when ready.
+
+![Appearance settings with system theme, large replies and wide conversations selected](console-settings-en.png)
+
 ## Check the original wording
 
 A long message shows its beginning and end together. Choose **Read full text** to search the original text already loaded for that block. Press Enter for the next match or Shift+Enter for the previous one. The counter includes the line number. **Quote this line** adds the line to your draft. Select a smaller passage to quote just those words. Check the draft before sending it.

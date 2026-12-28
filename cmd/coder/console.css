@@ -210,7 +210,7 @@ h3 { color: var(--text-strong); font-size: 12px; font-weight: 620; margin: 16px 
   margin-bottom: 4px;
 }
 #navCompose:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }
-#searchKey::before { content: attr(data-key); }
+#searchKey::before, #openSettings kbd::before { content: attr(data-key); }
 #searchKey { font: 12px var(--font); margin-left: auto; color: var(--muted); }
 .sidebar-tools {
   margin-top: auto;
@@ -1301,7 +1301,7 @@ td button { margin: 0 3px 3px 0; }
 .detail-content.is-loading .chat-composer > :not(.composer-label, .composer-footer),
 .detail-content.is-loading .composer-footer > :not(#revisionSubmit) { display: none !important; }
 .conversation-notice, .conversation-placeholder {
-  width: min(780px, 100%);
+  width: min(var(--conversation-width, 780px), 100%);
   margin-inline: auto;
   display: grid;
   gap: 12px;
@@ -1414,7 +1414,7 @@ td button { margin: 0 3px 3px 0; }
 }
 #chatNotice:empty { display: none; }
 #chatNotice {
-  width: min(780px, calc(100% - 36px));
+  width: min(var(--conversation-width, 780px), calc(100% - 36px));
   margin: 6px auto 0;
   color: var(--muted);
   overflow-wrap: anywhere;
@@ -1464,14 +1464,14 @@ td button { margin: 0 3px 3px 0; }
   stroke-linejoin: round;
 }
 .conversation-heading, .transcript-list {
-  width: min(780px, 100%);
+  width: min(var(--conversation-width, 780px), 100%);
   margin-inline: auto;
 }
 .conversation-heading {
   display: none;
 }
 .docked-decisions {
-  width: min(812px, 100%);
+  width: min(calc(var(--conversation-width, 780px) + 32px), 100%);
   margin-inline: auto;
   max-height: min(52%, 470px);
   overflow: auto;
@@ -1538,7 +1538,7 @@ body:has(dialog[open]) { overflow: hidden; }
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  width: min(780px, calc(100% - 28px));
+  width: min(var(--conversation-width, 780px), calc(100% - 28px));
   margin: 7px auto 0;
   padding: 8px 10px 8px 12px;
   border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border));
@@ -1572,7 +1572,7 @@ body:has(dialog[open]) { overflow: hidden; }
   flex: none;
   display: flex;
   align-items: center;
-  width: min(780px, calc(100% - 28px));
+  width: min(var(--conversation-width, 780px), calc(100% - 28px));
   margin: 6px auto 0;
   gap: 10px;
   padding-left: 6px;
@@ -1617,7 +1617,7 @@ body:has(dialog[open]) { overflow: hidden; }
   flex: 0 0 auto;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  width: min(780px, calc(100% - 28px));
+  width: min(var(--conversation-width, 780px), calc(100% - 28px));
   margin: 9px auto 20px;
   gap: 6px;
   padding: 10px;
@@ -5266,7 +5266,7 @@ button.launcher-item {
 .reply-actions .work-icon { width: 14px; height: 14px; }
 button.secondary.acceptance-notice[hidden] { display: none; }
 button.secondary.acceptance-notice {
-  width: min(780px, calc(100% - 28px));
+  width: min(var(--conversation-width, 780px), calc(100% - 28px));
   height: auto;
   display: flex;
   align-items: center;
@@ -5297,7 +5297,7 @@ button.secondary.acceptance-notice:hover { border-color: var(--warning); }
 }
 button.acceptance-card {
   flex: 0 0 auto;
-  width: min(780px, calc(100% - 28px));
+  width: min(var(--conversation-width, 780px), calc(100% - 28px));
   min-height: 38px;
   height: auto;
   display: flex;
@@ -5545,7 +5545,7 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 #agentClose { font-size: 21px; }
 #cloudPair { padding: 0; background: transparent; color: var(--accent); font-size: 13px; }
 .agent-alert { padding: 10px 14px; background: var(--bg-soft); color: var(--text); border-radius: 12px; font-size: 13px; overflow-wrap: anywhere; text-align: left; }
-#agentBanner { margin: 8px auto; max-width: 780px; flex: none; }
+#agentBanner { margin: 8px auto; max-width: var(--conversation-width, 780px); flex: none; }
 /* A disconnected host has one reconnect action. Suppress duplicate stream
    errors and controls that cannot be used against the cached snapshot. */
 #agentBanner:not([hidden]) + #detailContent :is(.transcript-sync-warning, #decisionDock, #reviewPending, #chatRunStatus, #recoveryPanel) { display: none; }
@@ -5647,7 +5647,7 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 #handoffForm .agent-actions { padding-top: 12px; border-top: 1px solid var(--border); }
 #handoffSend:enabled { background: var(--accent); border-color: transparent; color: var(--panel); }
 #handoffSend:enabled:hover { filter: brightness(1.08); }
-#handoffNotice { max-width: 780px; margin: 8px auto; flex: none; }
+#handoffNotice { max-width: var(--conversation-width, 780px); margin: 8px auto; flex: none; }
 .handoff-file-action { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; min-height: 30px; }
 .handoff-file-action .work-icon { width: 15px; height: 15px; color: var(--accent); }
 .branch-lineage button.ghost.small:is(.handoff-original,.handoff-copy) {
@@ -5890,7 +5890,7 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 .git-note-check:is(.stale,.blocked,.failed) { color: var(--warning); }
 .git-note-check .work-icon, #gitDialog .git-note-check .work-icon { width: 14px; height: 14px; color: currentColor; }
 .git-note.transcript-collapsible { margin: 4px 0 12px; }
-.git-reminder:not([hidden]) { width: min(780px,100% - 26px); margin: 8px auto 12px; flex: none; background: var(--accent-soft); border: 1px solid color-mix(in srgb,var(--accent) 20%,transparent); border-radius: 12px; padding: 9px 12px; font-size: 13px; }
+.git-reminder:not([hidden]) { width: min(var(--conversation-width, 780px),100% - 26px); margin: 8px auto 12px; flex: none; background: var(--accent-soft); border: 1px solid color-mix(in srgb,var(--accent) 20%,transparent); border-radius: 12px; padding: 9px 12px; font-size: 13px; }
 .git-reminder[hidden] { display: none; }
 .git-reminder div { min-width: 0; flex: 1; }
 .git-reminder strong { color: var(--text-strong); font-weight: 600; }
