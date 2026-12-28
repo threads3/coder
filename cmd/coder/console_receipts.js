@@ -162,11 +162,11 @@ function createRevisionReceipts() {
     else if (failed) message = t('This message could not be admitted. Review its status in chat.');
     else if (!same) message = t('The saved message has been edited. Your draft is unchanged.');
     else if (recovered) message = t('Receipt found. The message was saved. Check activity for the result.');
-    else if (receipt.run_id) message = t('Message saved. Follow its progress in the conversation.');
+    else if (receipt.run_id) message = ''; // The run already has its own live status.
     else if (receipt.delivery === 'steer') message = t('Guidance saved. Check the conversation to see when it takes effect.');
     else message = t('message saved; it will be sent as the next turn');
-    if (accepted && !recovered) showChatNotice(message);
-    else setMessage(message, !accepted);
+    if (!accepted || recovered) setMessage(message, !accepted);
+    else if (message) showChatNotice(message);
     if (follow) {
       position.scroller.scrollTop = position.scroller.scrollHeight;
       updateScrollToBottomButton();

@@ -1826,11 +1826,13 @@ async function testLiveSteering(cdp, guidance) {
       const textarea = document.querySelector('#revisionPrompt');
       textarea.value = ${JSON.stringify(text)};
       textarea.dispatchEvent(new Event('input'));
-      const mode = document.querySelector('#deliveryModeSelect');
-      mode.value = 'steer';
-      mode.dispatchEvent(new Event('change'));
-      document.querySelector('#revisionForm').requestSubmit();
     })()`);
+    await waitFor(() => cdp.evaluate(`!$('deliveryModeSelect').disabled &&
+      !!document.querySelector('.delivery-control').offsetWidth`), 'guidance available during a live reply');
+    await clickControl(cdp, '#deliveryModeSelect');
+    await clickControl(cdp, '#consoleSelectList [data-value=steer]');
+    assert.equal(await cdp.evaluate(`$('deliveryModeSelect').value`), 'steer');
+    await cdp.evaluate(`$('revisionForm').requestSubmit()`);
     await waitFor(async () => cdp.evaluate(`!state.queueingRevision &&
       state.selectedDetail?.operator_messages?.some(row => row.kind === 'steer' && row.state === 'queued' &&
         row.operator_prompt === ${JSON.stringify(text)})`),
@@ -1863,7 +1865,7 @@ async function testLiveSteering(cdp, guidance) {
 // hold the model stream open, and remove device access with the task selected.
 // The source is a zero-worker control plane with its own worker process.
 // It may supply an output but may not advertise local paired admission.
-async function testFileHandoff(cdp, base, token) {
+async function testFileHandoff(cdp, base, token, tmp) {
   const before = (await apiRequest(base, token, '/coder/v1/tasks')).tasks.length;
   const source = await cdp.evaluate(`(async () => {
     const result = await api('/coder/v1/tasks/intake', {method:'POST',
@@ -1882,12 +1884,45 @@ async function testFileHandoff(cdp, base, token) {
     return cdp.evaluate(`filePreview.versions(state.selectedDetail).length === 1 &&
       state.selectedDetail.artifacts?.patch?.file_names?.includes('result.csv')`);
   }, 'local versioned result', 25000, 300);
-  await cdp.evaluate(`(() => {
-    setDetailTab('chat');
-    if ($('studioPane').hidden) $('studioToggle').click();
-    document.querySelector('[data-studio="preview"]').click();
-  })()`);
+  await waitFor(() => cdp.evaluate(`!$('downloadChatFile').hidden && $('openDeliveryButton').dataset.path === 'result.csv'`),
+    'single output after the last run has settled', 20000);
+  // One file on a narrow screen should not need a trip through the diff viewer.
+  const viewport = await cdp.evaluate(`({ width:innerWidth, height:innerHeight, deviceScaleFactor:1, mobile:false })`);
+  const folder = path.join(tmp, 'chat-downloads');
+  fs.mkdirSync(folder);
+  await cdp.send('Browser.setDownloadBehavior', { behavior:'allow', downloadPath:folder });
+  try {
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width:390, height:844, deviceScaleFactor:1, mobile:true });
+    await waitFor(() => cdp.evaluate(`$('studioPane').hidden && !!$('downloadChatFile').offsetWidth`), 'mobile delivery actions');
+    assert.equal(await cdp.evaluate(`document.querySelector('.delivery-control').checkVisibility()`), false, 'no steering menu at rest');
+    await cdp.evaluate(`$('downloadChatFile').scrollIntoView({ block:'center' })`);
+    await clickControl(cdp, '#downloadChatFile');
+    await waitFor(() => fs.existsSync(path.join(folder, 'result.csv')), 'current file from chat');
+    assert.equal(fs.readFileSync(path.join(folder, 'result.csv'), 'utf8'), 'score\n37\n');
+    await clickControl(cdp, '#openDeliveryButton');
+    await waitFor(() => cdp.evaluate(`!!$('studioBody').querySelector('.file-preview-table')`), 'one-click preview');
+    assert.equal(await cdp.evaluate(`$('studioBody').querySelector('.studio-filename')?.textContent`), 'result.csv');
+    await clickControl(cdp, '#studioToggle');
+    await clickControl(cdp, '#taskContextToggle');
+    await runAccessibilityScan(cdp, 'task details and recovery');
+    await clickControl(cdp, '#openTaskRecovery');
+    assert.ok(await cdp.evaluate(`currentDetailTab() === 'operations' && !$('taskContext').matches(':popover-open')`));
+    await clickControl(cdp, '#detailTabArtifacts');
+    await waitFor(() => cdp.evaluate(`!!$('artifactView').querySelector('.delivered-file-row')`), 'result files');
+    assert.equal(await cdp.evaluate(`$('artifactTools').open`), false);
+    await clickControl(cdp, '#artifactTools summary');
+    assert.ok(await cdp.evaluate(`$('loadPatchMetaButton').checkVisibility() && $('loadEvidenceButton').checkVisibility()`));
+    await clickControl(cdp, '#detailTabChat');
+    assert.ok(await cdp.evaluate(`$('detailTabOperations').hidden && !$('openTaskRecovery').hidden`));
+  } finally {
+    await cdp.send('Browser.setDownloadBehavior', { behavior:'default' });
+    await cdp.send('Emulation.setDeviceMetricsOverride', viewport);
+  }
+  await clickControl(cdp, '#openDeliveryButton');
   await waitFor(() => cdp.evaluate(`!!$('studioBody').querySelector('.file-preview-table')`), 'local preview');
+  assert.ok(await cdp.evaluate(`!$('chatDeliveryNudge').checkVisibility() && !document.querySelector('#studioBody .file-picker')`),
+    'do not repeat the current download or show an empty choice');
+  log('mobile file delivery, recovery and standalone technical details verified');
   const review = async keyboard => {
     if (keyboard) {
       await cdp.evaluate(`$('studioBody').querySelector('.handoff-file-action').focus()`);
@@ -2346,7 +2381,7 @@ async function testPairedHost(cdp, tmp, model) {
       const response = await fetchWorkspaceFile(detail.task_id, 'output.csv', filePreview.versions(detail)[0].boundary_entry);
       return response.text();
     })()`), 'score\n37\n');
-    await testFileHandoff(cdp, base, token);
+    await testFileHandoff(cdp, base, token, tmp);
     await testGitHandoff(cdp, tmp);
     await testAgentClone(cdp, tmp, home);
     const device = (await apiRequest(base, token, '/coder/v1/targets')).devices[0];
@@ -3660,6 +3695,12 @@ async function main() {
     // the durable operator-message lifecycle. Mid-turn inbox/input-wait
     // semantics themselves are covered by focused Go integration tests.
     const deliveryInitial = await cdp.evaluate(`(() => {
+      // This service fixture holds queued requests for receipt testing.
+      // Project a running reply here. testLiveSteering uses a real worker.
+      const thread = state.statuses.get(state.selected);
+      window.deliveryThread = thread;
+      state.statuses.set(state.selected, { ...thread, status: 'running', pending: [] });
+      updateRevisionControls();
       const control = document.querySelector('.delivery-control');
       const select = document.querySelector('#deliveryModeSelect');
       const steerOption = select.querySelector('option[value="steer"]');
@@ -3700,6 +3741,8 @@ async function main() {
       textarea.value = ${JSON.stringify(steerMessage)};
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
       document.querySelector('#revisionForm').requestSubmit();
+      state.statuses.set(state.selected, window.deliveryThread);
+      delete window.deliveryThread;
     })()`);
     // Also wait for the submit itself to settle: the composer ignores a new
     // submit while the previous one is still in flight, and a background
@@ -4700,10 +4743,12 @@ async function main() {
         });
         const summary = document.querySelector('#artifactSummary');
         if (!summary.textContent.includes('2 total · 1 attached at start') ||
-            summary.querySelector('.evidence strong')?.textContent !== 'Test suite' ||
-            summary.querySelector('.evidence .artifact-state')?.textContent !== 'Not detected') {
-          throw new Error('distinguish initial files and recognized test suites from task checks');
+            summary.querySelector('.evidence')) {
+          throw new Error('keep attachment provenance without a missing test-suite card on a document');
         }
+        if (verdict(1,0,0) !== 'incomplete') throw new Error('failed verification must remain visible on documents');
+        renderArtifactSummary({evidence:{available:true, false_claims:1}});
+        if (summary.querySelector('.evidence .artifact-state')?.textContent !== 'false claim') throw new Error('false claim hidden');
         delete state.selectedDetail.empty_workspace;
         delete state.selectedDetail.input_files;
         const documents = !!view.querySelector('.delivered-file-name') && !!view.querySelector('.document-changes:not([open]) .diff-file');
@@ -5179,14 +5224,10 @@ async function main() {
         detail.in_place = false;
         renderPublication(detail);
         const artifactsResult = {
-          visible: !document.querySelector('#chatDeliveryNudge').classList.contains('hidden'),
-          title: document.querySelector('#chatDeliveryTitle')?.textContent || '',
-          target: document.querySelector('#openDeliveryButton')?.dataset.targetTab || '',
-          button: document.querySelector('#openDeliveryButton')?.textContent || '',
+          nudgeHidden: $('chatDeliveryNudge').classList.contains('hidden'),
+          resultsAvailable: detailTabsRelevant(detail).artifacts,
+          stage: !$('studioStage').hidden && $('studioStage').textContent,
         };
-        // C04: the same artifacts must present as final results once the
-        // thread reaches a terminal state. Pin the transition both ways so a
-        // regression in either direction is caught.
         const savedThread = state.statuses.get(detail.task_id);
         const savedRuns = state.runs.get(detail.task_id);
         const input = $('revisionPrompt');
@@ -5284,11 +5325,24 @@ async function main() {
           title: document.querySelector('#chatDeliveryTitle')?.textContent || '',
           button: document.querySelector('#openDeliveryButton')?.textContent || '',
         };
-        if (savedThread) state.statuses.set(detail.task_id, savedThread);
-        detail.latest_run_id = savedLatest;
-        if (savedRuns) state.runs.set(detail.task_id, savedRuns);
-        else state.runs.delete(detail.task_id);
-        renderPublication(detail);
+        const patch = { ...detail.artifacts.patch, file_names: ['weekly.csv'], file_sizes: {'weekly.csv': 12} };
+        const doc = { ...detail, empty_workspace: true, input_files: [], artifacts: { patch } };
+        renderChatDeliveryNudge(doc);
+        if ($('downloadChatFile').hidden || $('openDeliveryButton').dataset.path !== 'weekly.csv' ||
+            $('openDeliveryButton').dataset.targetTab !== 'preview') throw new Error('expected the current document shortcut');
+        const unsafe = [
+          { input_files: ['weekly.csv'] }, { input_review: ['source.csv'] }, { remote: true }, { in_place: true },
+          { empty_workspace: false }, { issue_url: 'https://example.test/issue' },
+          { artifacts: { patch, artifact_errors: 1 } }, { artifacts: { patch, evidence: {false_claims: 1} } },
+          { artifacts: { patch, evidence: {pending_commands: 1} } },
+          { artifacts: { patch, evidence: {attempted_commands: 1, successful_commands: 0} } },
+          ...[{files: 2}, {excluded_files: 1}, {file_sizes: {}}, {file_validations: {'weekly.csv':{valid:false}}}, {files: 2, file_names: ['a', 'b']}]
+            .map(values => ({artifacts:{patch:{...patch, ...values}}})),
+        ];
+        for (const item of unsafe) {
+          renderChatDeliveryNudge({...doc, ...item});
+          if (!$('downloadChatFile').hidden || $('openDeliveryButton').dataset.path) throw new Error('unsafe file shortcut ' + JSON.stringify(item));
+        }
         detail.issue_url = 'https://github.com/owner/repo/issues/1';
         renderPublication(detail);
         const deliveryResult = {
@@ -5296,7 +5350,14 @@ async function main() {
           target: document.querySelector('#openDeliveryButton')?.dataset.targetTab || '',
           button: document.querySelector('#openDeliveryButton')?.textContent || '',
         };
-        return { artifactsResult, deliveryResult, finalResult, incomplete };
+        if (savedThread) state.statuses.set(detail.task_id, savedThread);
+        else state.statuses.delete(detail.task_id);
+        detail.latest_run_id = savedLatest;
+        if (savedRuns) state.runs.set(detail.task_id, savedRuns);
+        else state.runs.delete(detail.task_id);
+        renderPublication(detail);
+        return { artifactsResult, deliveryResult, finalResult, incomplete,
+          deliveryHiddenWhileBusy: $('chatDeliveryNudge').classList.contains('hidden') };
       } finally {
         detail.artifacts = saved.artifacts;
         detail.issue_url = saved.issue_url;
@@ -5305,16 +5366,10 @@ async function main() {
         renderPublication(detail);
       }
     })()`);
-    // C04: while the fixture thread is live the nudge must use interim
-    // language; the exact variant depends on whether an approval is pending.
-    assert.ok(
-      artifactNudge.artifactsResult.title === 'Interim results · waiting for your approval'
-        || artifactNudge.artifactsResult.title === 'Interim results · task still in progress',
-      'live-thread nudge uses interim language: ' + artifactNudge.artifactsResult.title,
-    );
-    assert.equal(artifactNudge.artifactsResult.button, 'Preview interim results');
-    assert.equal(artifactNudge.artifactsResult.visible, true);
-    assert.equal(artifactNudge.artifactsResult.target, 'artifacts');
+    assert.equal(artifactNudge.artifactsResult.nudgeHidden, true, 'do not put old results over a pending decision');
+    assert.equal(artifactNudge.artifactsResult.resultsAvailable, true);
+    assert.match(artifactNudge.artifactsResult.stage, /^(Waiting for approval|Working on this task)\. Files may still change\.$/);
+    assert.equal(artifactNudge.deliveryHiddenWhileBusy, true, 'an active revision cannot be ready to publish');
     assert.deepEqual(artifactNudge.incomplete, Array(3).fill('Review available files'));
     assert.deepEqual(artifactNudge.finalResult, {
       title: 'Results ready',
@@ -5702,7 +5757,7 @@ async function main() {
         detailTop,
         taskListMaxHeight: parseFloat(listStyle.maxHeight),
         hiddenRunsDisplay: getComputedStyle(document.querySelector('[data-detail-panel="runs"]')).display,
-        metaSummaryVisible: document.querySelector('.meta-section summary').getBoundingClientRect().height > 0,
+        detailsAvailable: !!$('taskContextToggle').offsetHeight && !$('taskContext').matches(':popover-open'),
         metaText: document.querySelector('#detailMeta').textContent,
         toastVisible: toast.width > 0 && toast.height > 0,
         toastIntersectsSend,
@@ -5715,7 +5770,11 @@ async function main() {
     assert.equal(mobileLayout.composerPosition, 'fixed');
     assert.equal(mobileLayout.composerVisible, true);
     assert.equal(mobileLayout.hiddenRunsDisplay, 'none');
-    assert.equal(mobileLayout.metaSummaryVisible, true, 'mobile keeps a collapsed task-context disclosure for repository identity');
+    assert.equal(mobileLayout.detailsAvailable, true);
+    await clickControl(cdp, '#taskContextToggle');
+    assert.ok(await cdp.evaluate(`$('taskContext').matches(':popover-open') &&
+      $('detailMeta').offsetHeight && $('taskContext').scrollWidth <= $('taskContext').clientWidth + 1`), 'details open without clipping on mobile');
+    await clickControl(cdp, '#taskContext .quick-panel-close');
     assert.ok(mobileLayout.metaText.includes(fixtureRepo), 'mobile task context retains the exact workspace path');
     assert.equal(mobileLayout.toastVisible, true, 'mobile toast geometry test must use a visible toast rather than a vacuous empty element');
     assert.equal(mobileLayout.toastIntersectsSend, false, 'transient feedback must not cover the mobile send control');
@@ -5859,6 +5918,7 @@ async function main() {
         }))()`);
         assert.equal(desktopState.bridge, true);
         const desktopCloud = await desktopCDP.evaluate(`(async () => {
+          document.querySelector('#taskContextToggle').click();
           document.querySelector('#studioHost').click();
           const visible = document.querySelector('#cloudDialog').open;
           const phase = (await window.coderDesktop.cloud.status()).phase;
@@ -6053,8 +6113,8 @@ async function main() {
     await verifyVisualPreview(cdp);
     assert.equal(await cdp.evaluate(`(() => {
       const pane = document.querySelector('#studioPane');
-      const footer = pane.querySelector('.studio-footer button').getBoundingClientRect();
-      return pane.scrollWidth <= pane.clientWidth + 1 && footer.right <= innerWidth;
+      const refresh = pane.querySelector('#studioRefresh').getBoundingClientRect();
+      return pane.scrollWidth <= pane.clientWidth + 1 && refresh.width > 0 && refresh.right <= innerWidth;
     })()`), true, 'workspace paths cannot push file actions outside the pane');
     fs.writeFileSync(path.join(shotDir, 'studio.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
     // A second writer in this disposable worktree must not change an already
@@ -6621,6 +6681,7 @@ async function main() {
         renderDetail();
         setDetailTab('artifacts');
         const artifactState = {
+          recoveryAvailable: !$('openTaskRecovery').hidden,
           active: document.querySelector('[data-detail-tab].active')?.dataset.detailTab || '',
           visibleTabs: [...document.querySelectorAll('[data-detail-tab]')].filter((tab) => !tab.hidden).map((tab) => tab.dataset.detailTab),
         };
@@ -6659,8 +6720,9 @@ async function main() {
     })()`);
     assert.deepEqual(tabVisibilityTransition.artifactState, {
       active: 'artifacts',
-      visibleTabs: ['chat', 'artifacts', 'operations'],
-    }, 'meaningful patch evidence must reveal Results and Advanced controls');
+      visibleTabs: ['chat', 'artifacts'],
+      recoveryAvailable: true,
+    }, 'keep checkpoint actions in task details without adding a permanent recovery tab');
     assert.deepEqual(tabVisibilityTransition.assignmentState, {
       visibleTabs: ['chat'],
       chatArchiveVisible: true,
