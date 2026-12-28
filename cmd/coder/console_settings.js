@@ -132,7 +132,8 @@ function installSettings() {
   let alertTimer;
   let returnFocus;
   const storageNote = teamMode ? t('Saved in this browser for your account') : t('Saved in this browser');
-  opener.querySelector('kbd').textContent = mac ? '⌘ ,' : 'Ctrl ,';
+  // Match quick search. The shortcut is announced via aria-keyshortcuts.
+  opener.querySelector('kbd').dataset.key = mac ? '⌘ ,' : 'Ctrl ,';
 
   function section(id, title, icon, shortTitle = title) {
     const tab = el('button', 'ghost');

@@ -210,7 +210,7 @@ h3 { color: var(--text-strong); font-size: 12px; font-weight: 620; margin: 16px 
   margin-bottom: 4px;
 }
 #navCompose:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }
-#searchKey::before { content: attr(data-key); }
+#searchKey::before, #openSettings kbd::before { content: attr(data-key); }
 #searchKey { font: 12px var(--font); margin-left: auto; color: var(--muted); }
 .sidebar-tools {
   margin-top: auto;

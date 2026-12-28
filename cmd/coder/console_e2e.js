@@ -2352,6 +2352,13 @@ async function testLocalDefaults(parent, tmp, home, port, base) {
 }
 
 async function testConsoleSettings(cdp) {
+  assert.equal(await cdp.evaluate(`(() => {
+    const opener = $('openSettings');
+    const key = opener.querySelector('kbd');
+    return opener.textContent.trim() === opener.getAttribute('aria-label') &&
+      opener.getAttribute('aria-keyshortcuts') === 'Control+, Meta+,' &&
+      getComputedStyle(key, '::before').content.includes(/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ ,' : 'Ctrl ,');
+  })()`), true, 'the keyboard hint is visible without changing the spoken settings label');
   await clickControl(cdp, '#openSettings');
   await runAccessibilityScan(cdp, 'appearance settings');
   await clickControl(cdp, 'input[name=settings-theme][value=light]');
