@@ -2471,7 +2471,8 @@ async function startModelFixture() {
           return '';
         });
       const userText = userInputs.join('\n');
-      if (userText.endsWith('LOCAL_CONTEXT_CONFIRM')) {
+      // The current operator message can be followed by quoted earlier goals.
+      if (userInputs.some(text => text.endsWith('LOCAL_CONTEXT_CONFIRM'))) {
         const ok=userText.includes('PROJECT_ROUND_TRIP') && userText.includes('Project changes ready.') && !userText.includes('cat feature.txt extra.txt');
         writeChatCompletion(response,{role:'assistant',content:ok ? 'Received original goal and progress.' : 'Missing project context.'},'stop');
       } else if (userText.includes('PROJECT_ROUND_TRIP')) {
