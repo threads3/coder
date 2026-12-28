@@ -610,6 +610,7 @@ type ServiceStore struct {
 	// only: the checkpoint objects remain in the execution domain's Git store,
 	// but the SQL row must share the backend generation that executed the turn.
 	turnSnapshots *ServiceTurnSnapshotStore
+	modelLogs     *serviceModelLogs
 	db            io.Closer
 }
 
@@ -706,7 +707,7 @@ func openConfiguredServiceStore(ctx context.Context, cfg ServiceStoreConfig, sql
 		_ = backend.closer.Close()
 		return nil, err
 	}
-	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, fingerprint: fingerprint, artifacts: artifacts, migrations: migrations, provisions: provisions, messages: messages, turnSnapshots: turnSnapshots, db: backend.closer}, nil
+	return &ServiceStore{Threads: threads, Queue: queue, placementHost: placementHost, placementKey: placementKey, fingerprint: fingerprint, artifacts: artifacts, migrations: migrations, provisions: provisions, messages: messages, turnSnapshots: turnSnapshots, modelLogs: newServiceModelLogs(openCtx, messages.store), db: backend.closer}, nil
 }
 
 // executionPlacementKey derives the opaque equality token shared by every

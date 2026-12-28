@@ -259,11 +259,23 @@ func openModel(cfg Config, spec string) (model.Model, error) {
 	return openModelLoaded(cfg, spec, loaded)
 }
 
-func openModelLoaded(_ Config, spec string, loaded ModelConfig) (model.Model, error) {
-	providerName, _, _ := strings.Cut(strings.TrimSpace(spec), ":")
-	return provider.OpenWith(spec, provider.Options{
-		Getenv: modelConfigGetenv(loaded, providerName, nil),
-	})
+func openModelLoaded(cfg Config, spec string, loaded ModelConfig) (model.Model, error) {
+	providerName, modelName, _ := strings.Cut(strings.TrimSpace(spec), ":")
+	getenv := modelConfigGetenv(loaded, providerName, nil)
+	// Use the actual resolved key for filtering as well, including alternate
+	// environment variable names supported by provider presets.
+	resolved, err := provider.Resolve(getenv, providerName, modelName, "", "")
+	if err != nil {
+		return nil, err
+	}
+	m := provider.Build(resolved)
+	if cfg.SessionStore == nil {
+		return m, nil
+	}
+	// Only the service invocation wrapper sets a log scope. A model probe,
+	// an independent side question and a local CLI session have no such scope.
+	keys := []string{resolved.APIKey, getenv("AWS_BEARER_TOKEN_BEDROCK")}
+	return withModelCapture(m, keys), nil
 }
 
 // DefaultModel resolves the model spec an entry point should use when its

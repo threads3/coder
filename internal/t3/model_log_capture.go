@@ -1,0 +1,156 @@
+package t3
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/threads3/threads3/agent"
+	"github.com/threads3/threads3/model"
+	"github.com/threads3/threads3/schema"
+)
+
+// The workspace factory is reused across runs. Bind the exact operator
+// thread to each invocation, never to a mutable "current thread" variable.
+// Delegated calls share this scope but can identify the agent that made them.
+type modelLogScope struct {
+	db           *serviceModelLogs
+	task, thread string
+}
+
+type modelLogKey struct{}
+
+func (a lockedWorkspaceAgent) withModelLogs(ctx context.Context, thread string) context.Context {
+	if a.logs == nil || !a.logs.recording || a.task == "" || thread == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, modelLogKey{}, modelLogScope{db: a.logs, task: a.task, thread: thread})
+}
+
+type loggedModel struct {
+	model.Model
+	filter logFilter
+}
+
+func withModelCapture(m model.Model, keys []string) model.Model {
+	wrapped := &loggedModel{Model: m, filter: logFilter{keys: keys}}
+	if estimator, ok := m.(model.TokenEstimator); ok {
+		return struct {
+			model.Model
+			model.TokenEstimator
+		}{wrapped, estimator}
+	}
+	return wrapped
+}
+
+func (m *loggedModel) Stream(ctx context.Context, req *model.Request) (model.Stream, error) {
+	scope, ok := ctx.Value(modelLogKey{}).(modelLogScope)
+	if !ok {
+		return m.Model.Stream(ctx, req)
+	}
+	call := &loggedStream{ctx: ctx, scope: scope, info: m.Info(), filter: m.filter}
+	if rt := agent.RuntimeOf(ctx); rt != nil && rt.Thread != scope.thread {
+		call.agent = rt.Agent
+	}
+	stream, err := m.Model.Stream(model.WithCapture(ctx, &call.capture), req)
+	if err != nil {
+		call.finish(nil, err)
+		return nil, err
+	}
+	call.Stream = stream
+	return call, nil
+}
+
+type loggedStream struct {
+	model.Stream
+	ctx     context.Context
+	scope   modelLogScope
+	info    model.Info
+	filter  logFilter
+	capture model.Capture
+	agent   string
+	once    sync.Once
+}
+
+func (s *loggedStream) Recv() (model.StreamEvent, error) {
+	event, err := s.Stream.Recv()
+	if err != nil {
+		s.finish(nil, err)
+	} else if event.Type == model.EventMessageDone {
+		s.finish(event.Message, nil)
+	}
+	return event, err
+}
+
+func (s *loggedStream) Close() error {
+	err := s.Stream.Close()
+	s.finish(nil, err)
+	return err
+}
+
+func (s *loggedStream) finish(msg *schema.Message, err error) {
+	s.once.Do(func() {
+		// Never turn a logging failure or cancellation into a retry of a
+		// provider request. No logging I/O is performed on streaming deltas.
+		calls := s.capture.Attempts()
+		if len(calls) == 0 {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), 1*time.Second)
+		defer cancel()
+		for i, a := range calls {
+			// Project only the bodies and a fixed set of metadata. In
+			// particular never persist a URL, headers or an error string
+			// which might reflect the operator's credentials.
+			summary := ModelLogSummary{
+				StartedAt: a.StartedAt.UTC(), DurationMS: a.DurationMS, HTTPStatus: a.Status,
+				Model: s.filter.label(s.info.Model), Provider: s.filter.label(s.info.Provider),
+				Agent: s.filter.label(s.agent), Attempt: i + 1, State: "retry",
+				RequestBytes: a.RequestBytes, ResponseBytes: a.ResponseBytes,
+				RequestTruncated: a.RequestTruncated, ResponseTruncated: a.ResponseTruncated,
+			}
+			var bodies ModelLogBodies
+			bodies.Request, summary.RequestFiltered = s.filter.body(a.Request)
+			bodies.Response, summary.ResponseFiltered = s.filter.body(a.Response)
+			if i == len(calls)-1 {
+				switch {
+				case msg != nil:
+					summary.State, summary.StopReason, summary.Usage = "received", s.filter.label(msg.StopReason), msg.Usage
+					for _, block := range msg.Content {
+						if block.Type == schema.BlockToolUse {
+							summary.Tool = s.filter.label(block.ToolName)
+							break
+						}
+					}
+					var filtered bool
+					bodies.Final, filtered = s.filter.final(msg)
+					summary.ResponseFiltered = summary.ResponseFiltered || filtered
+					if len(bodies.Final) > model.CaptureLimit {
+						// Fall back to the bounded wire prefix for oversized replies.
+						bodies.Final = ""
+						summary.ResponseTruncated = true
+					}
+				case s.ctx.Err() != nil || err == nil || errors.Is(err, io.EOF) || errors.Is(err, context.Canceled):
+					summary.State = "interrupted"
+				default:
+					summary.State = "failed"
+				}
+			}
+			// Re-encoding a filtered field can expand it (for example a
+			// repeated credential replaced by longer placeholders).
+			if len(bodies.Request) > model.CaptureLimit {
+				bodies.Request, summary.RequestTruncated = "", true
+			}
+			if len(bodies.Response) > model.CaptureLimit {
+				bodies.Response, summary.ResponseTruncated = "", true
+			}
+			if saveErr := s.scope.db.save(ctx, s.scope.task, s.scope.thread, summary, bodies); saveErr != nil {
+				// Never echo database errors, parameters or provider bodies to stderr.
+				slog.Warn("coder: could not save a model log", "timeout", ctx.Err() != nil)
+			}
+		}
+	})
+}

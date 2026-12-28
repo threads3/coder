@@ -244,6 +244,7 @@ func mustServiceMigrationRevisionForTest(t *testing.T, store *ServiceStore, ctx 
 }
 
 func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
+	t.Setenv("CODER_MODEL_LOGS", "on")
 	for _, tc := range []struct {
 		name   string
 		env    string
@@ -303,6 +304,7 @@ func TestOpenServiceStoreNetworkIntegration(t *testing.T) {
 			// terminal projection here because placeholder expansion and MySQL
 			// collation behavior differ materially from SQLite.
 			messageTask := fmt.Sprintf("task-message-smoke-%d", time.Now().UnixNano())
+			checkNetworkModelLogs(t, store, messageTask, thread)
 			firstMessage, err := store.messages.CreateOperatorMessage(ctx, messageTask, thread, "wrapped first", "first")
 			if err != nil {
 				t.Fatal(err)

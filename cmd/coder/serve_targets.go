@@ -186,13 +186,13 @@ func agentRoute(method string, u *url.URL) bool {
 	switch method {
 	case "GET":
 		switch suffix {
-		case "", "/reply-stream", "/bundle", "/publication":
+		case "", "/reply-stream", "/logs", "/bundle", "/publication":
 			return true
 		}
 		return strings.HasPrefix(suffix, "/files/") || strings.HasPrefix(suffix, "/artifacts/") || strings.HasPrefix(suffix, "/restore-artifacts/")
 	case "POST":
 		switch suffix {
-		case "/revise", "/revise/receipt", "/brief", "/write-preview", "/question", "/bundle", "/archive", "/unarchive", "/approval-mode", "/branch":
+		case "/logs/pause", "/logs/clear", "/revise", "/revise/receipt", "/brief", "/write-preview", "/question", "/bundle", "/archive", "/unarchive", "/approval-mode", "/branch":
 			return true
 		}
 		return agentMessagePath.MatchString(suffix)

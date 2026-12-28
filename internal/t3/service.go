@@ -337,6 +337,7 @@ type workspaceAgentFactory struct {
 	observe   func(context.Context, string, Result)
 	store     log.Store
 	snapshots *ServiceTurnSnapshotStore
+	logs      *serviceModelLogs
 	steering  agent.Middleware
 	replies   agent.Middleware
 
@@ -403,7 +404,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	if f.a != nil && f.key == key {
 		a := f.a
 		f.mu.Unlock()
-		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe, snapshots: f.snapshots, task: f.name, workdir: cfg.Workdir, threads: f.store}, nil
+		return f.locked(a, cfg.Workdir), nil
 	}
 	f.mu.Unlock()
 
@@ -423,7 +424,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 		a := f.a
 		f.mu.Unlock()
 		_ = built.Close()
-		return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe, snapshots: f.snapshots, task: f.name, workdir: cfg.Workdir, threads: f.store}, nil
+		return f.locked(a, cfg.Workdir), nil
 	}
 	if f.a != nil {
 		// Do not close a superseded agent immediately: an operation that already
@@ -433,7 +434,12 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	}
 	f.a, f.key = built, key
 	f.mu.Unlock()
-	return lockedWorkspaceAgent{Agent: built, lock: f.lock, observe: f.observe, snapshots: f.snapshots, task: f.name, workdir: cfg.Workdir, threads: f.store}, nil
+	return f.locked(built, cfg.Workdir), nil
+}
+
+func (f *workspaceAgentFactory) locked(a *code.Agent, workdir string) lockedWorkspaceAgent {
+	return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe, snapshots: f.snapshots,
+		logs: f.logs, task: f.name, workdir: workdir, threads: f.store}
 }
 
 func (f *workspaceAgentFactory) close() error {
@@ -461,6 +467,7 @@ type lockedWorkspaceAgent struct {
 	lock      func(context.Context) (func() error, error)
 	observe   func(context.Context, string, Result)
 	snapshots *ServiceTurnSnapshotStore
+	logs      *serviceModelLogs
 	task      string
 	workdir   string
 	threads   log.Store
@@ -501,7 +508,7 @@ func (a lockedWorkspaceAgent) withLock(ctx context.Context, run func() error) er
 func (a lockedWorkspaceAgent) Invoke(ctx context.Context, thread string, in agent.Input) (result *agent.Result, err error) {
 	err = a.withLock(ctx, func() error {
 		var runErr error
-		result, runErr = a.Agent.Invoke(ctx, thread, in)
+		result, runErr = a.Agent.Invoke(a.withModelLogs(ctx, thread), thread, in)
 		a.observeResult(ctx, thread, result)
 		return runErr
 	})
@@ -511,7 +518,7 @@ func (a lockedWorkspaceAgent) Invoke(ctx context.Context, thread string, in agen
 func (a lockedWorkspaceAgent) Resume(ctx context.Context, thread string, answers map[string]any) (result *agent.Result, err error) {
 	err = a.withLock(ctx, func() error {
 		var runErr error
-		result, runErr = a.Agent.Resume(ctx, thread, answers)
+		result, runErr = a.Agent.Resume(a.withModelLogs(ctx, thread), thread, answers)
 		a.observeResult(ctx, thread, result)
 		return runErr
 	})
@@ -521,7 +528,7 @@ func (a lockedWorkspaceAgent) Resume(ctx context.Context, thread string, answers
 func (a lockedWorkspaceAgent) Reconcile(ctx context.Context, thread, key string, verdict durable.Verdict) (result *agent.Result, err error) {
 	err = a.withLock(ctx, func() error {
 		var runErr error
-		result, runErr = a.Agent.Reconcile(ctx, thread, key, verdict)
+		result, runErr = a.Agent.Reconcile(a.withModelLogs(ctx, thread), thread, key, verdict)
 		a.observeResult(ctx, thread, result)
 		return runErr
 	})
@@ -539,25 +546,25 @@ func (a lockedWorkspaceAgent) Steer(ctx context.Context, thread string, msgs ...
 
 func (a lockedWorkspaceAgent) Stream(ctx context.Context, thread string, in agent.Input) iter.Seq2[agent.Event, error] {
 	return a.lockedStream(ctx, thread, func() iter.Seq2[agent.Event, error] {
-		return a.Agent.Stream(ctx, thread, in)
+		return a.Agent.Stream(a.withModelLogs(ctx, thread), thread, in)
 	})
 }
 
 func (a lockedWorkspaceAgent) StreamFrom(ctx context.Context, thread string, in agent.Input, from int64) iter.Seq2[agent.Event, error] {
 	return a.lockedStream(ctx, thread, func() iter.Seq2[agent.Event, error] {
-		return a.Agent.StreamFrom(ctx, thread, in, from)
+		return a.Agent.StreamFrom(a.withModelLogs(ctx, thread), thread, in, from)
 	})
 }
 
 func (a lockedWorkspaceAgent) ResumeStream(ctx context.Context, thread string, answers map[string]any) iter.Seq2[agent.Event, error] {
 	return a.lockedStream(ctx, thread, func() iter.Seq2[agent.Event, error] {
-		return a.Agent.ResumeStream(ctx, thread, answers)
+		return a.Agent.ResumeStream(a.withModelLogs(ctx, thread), thread, answers)
 	})
 }
 
 func (a lockedWorkspaceAgent) ResumeStreamFrom(ctx context.Context, thread string, answers map[string]any, from int64) iter.Seq2[agent.Event, error] {
 	return a.lockedStream(ctx, thread, func() iter.Seq2[agent.Event, error] {
-		return a.Agent.ResumeStreamFrom(ctx, thread, answers, from)
+		return a.Agent.ResumeStreamFrom(a.withModelLogs(ctx, thread), thread, answers, from)
 	})
 }
 
@@ -2173,7 +2180,7 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	agentCfg.SessionStore = s.store.Threads
 	factory := &workspaceAgentFactory{
 		cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload,
-		observe: workspace.ObserveRun, store: s.store.Threads, snapshots: s.store.turnSnapshots,
+		observe: workspace.ObserveRun, store: s.store.Threads, snapshots: s.store.turnSnapshots, logs: s.store.modelLogs,
 		steering: s.activeSteering(workspace.Name),
 	}
 	if s.LiveRepliesEnabled() {
