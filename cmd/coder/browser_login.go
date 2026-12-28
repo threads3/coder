@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/threads3/coder/internal/agentlink"
 	"github.com/threads3/coder/internal/browserauth"
 	"github.com/threads3/coder/internal/workspace"
 )
@@ -31,25 +32,68 @@ func authorizeBrowserCommand(ctx context.Context, args []string, stdout, stderr 
 	if fs.NArg() != 1 {
 		return commandError(ctx, stderr, errors.New("usage: coder authorize-browser [--addr host:port] [--remember] <request from your browser>"))
 	}
-	if *file == "" {
-		state, err := workspace.StateDir()
-		if err != nil {
-			return commandError(ctx, stderr, err)
-		}
-		*file = filepath.Join(state, "threads3", "sessions", "service", "operator-token")
-	}
-	info, err := os.Lstat(*file)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 4096 {
-		return commandError(ctx, stderr, errors.New("cannot read a private operator credential here; check the service state or --token-file"))
-	}
-	raw, err := os.ReadFile(*file)
+	_, token, err := localOperator(*file)
 	if err != nil {
 		return commandError(ctx, stderr, err)
 	}
-	if err := browserauth.Approve(ctx, *addr, strings.TrimSpace(string(raw)), fs.Arg(0), *remember); err != nil {
+	if err := browserauth.Approve(ctx, *addr, token, fs.Arg(0), *remember); err != nil {
 		return commandError(ctx, stderr, err)
 	}
 	fmt.Fprintln(stdout, "Approval sent. Check the connection in your browser.")
+	return 0
+}
+
+func localOperator(file string) (string, string, error) {
+	state, err := workspace.StateDir()
+	if err != nil {
+		return "", "", err
+	}
+	if file == "" {
+		file = filepath.Join(state, "threads3", "sessions", "service", "operator-token")
+	}
+	info, err := os.Lstat(file)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 4096 {
+		return "", "", errors.New("cannot read a private operator credential here; check the service state or --token-file")
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return "", "", err
+	}
+	return state, strings.TrimSpace(string(raw)), nil
+}
+
+func pairDeviceCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("coder pair-device", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	port := fs.Int("port", 7788, "local Coder service port on this host")
+	file := fs.String("token-file", "", "custom operator token file used by the running service")
+	name := fs.String("name", "My computer", "name for the connecting device on this host")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	if fs.NArg() != 0 || *port < 1024 || *port > 65535 {
+		return commandError(ctx, stderr, errors.New("usage: coder pair-device [--port 7788] [--name <device>] [--token-file <path>]"))
+	}
+	state, credential, err := localOperator(*file)
+	if err != nil {
+		return commandError(ctx, stderr, err)
+	}
+	links := agentlink.New(state)
+	defer links.Close()
+	code, err := links.LocalInvite(ctx, *port, credential, *name)
+	if err != nil {
+		if errors.Is(err, agentlink.ErrUnavailable) {
+			err = errors.New("cannot create a pairing code; check the host port, CODER_HOME and running Coder version")
+		} else if errors.Is(err, agentlink.ErrDenied) {
+			err = errors.New("operator credential was rejected; check the service state or --token-file")
+		}
+		return commandError(ctx, stderr, err)
+	}
+	fmt.Fprintln(stderr, "Private one-time code. Valid for 5 minutes. Only pair your own device: it can manage all tasks and approvals on this host for 30 days.")
+	fmt.Fprintln(stdout, code)
 	return 0
 }
 

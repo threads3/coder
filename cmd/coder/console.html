@@ -111,7 +111,7 @@
         <div id="agentLinks"></div>
         <details id="agentPairSection">
           <summary>Pair my cloud host</summary>
-          <p>Open the console through SSH. On the host, sign in and choose Allow a device. Paste the one-time code here.</p>
+          <p><span>Keep SSH connected. Run</span> <code dir="ltr">coder pair-device</code> <span>on the host, or follow the SSH guide. Paste only the five-minute pairing code.</span></p>
           <button type="button" class="secondary" id="agentSSH">Set up SSH</button>
           <form id="agentPair" autocomplete="off">
             <div class="agent-fields">
@@ -119,6 +119,7 @@
               <label>Forwarded local port<input name="port" type="number" min="1024" max="65535" required value="17788"></label>
             </div>
             <label>Pairing code<input type="password" name="ticket" placeholder="One-time code from your host" autocomplete="off" spellcheck="false" maxlength="2300" required></label>
+            <p class="agent-pair-scope">Only pair computers you control. This device can read all sessions and manage tasks and approvals on the host for 30 days.</p>
             <button type="submit">Pair host</button>
           </form>
         </details>
@@ -131,7 +132,7 @@
           <button type="submit" class="secondary">Create one-time code</button>
         </form>
         <div id="agentTicket" hidden>
-          <p>Valid for 5 minutes. Keep this code private. Creating a new code cancels the previous one.</p>
+          <p><strong id="agentExpiry" role="timer"></strong> <span>Keep this code private. Creating a new code cancels the previous one.</span></p>
           <label>Pairing code<input type="password" id="agentCode" readonly autocomplete="off"></label>
           <button type="button" class="secondary" id="agentCopy">Copy pairing code</button>
         </div>
@@ -293,14 +294,24 @@
             </div>
           </li>
           <li>
-            <h3>Sign in on the host</h3>
-            <p>Use the host token in the separate console. Set up a model there, then choose Allow a device to get a one-time code.</p>
-            <div id="cloudSetupToken" hidden><span>For the new installation, read this file on the host</span><code dir="ltr"></code></div>
-            <a id="cloudForwarded" target="_blank" rel="noopener noreferrer">Open forwarded console</a>
+            <h3>Get a pairing code</h3>
+            <div id="cloudIssue">
+              <p>Run this in a second local terminal. The host issues a private code valid for five minutes.</p>
+              <div class="cloud-snippet">
+                <pre id="cloudIssueCommand" dir="ltr"></pre>
+                <button type="button" class="secondary" id="cloudIssueCopy">Copy pairing command</button>
+              </div>
+            </div>
+            <details id="cloudFallback">
+              <summary>Set up a model or use an older host</summary>
+              <p>Sign in to the forwarded console with the host token. Configure the model there or choose Allow a device to create a code.</p>
+              <div id="cloudSetupToken" hidden><span>For the new installation, read this file on the host</span><code dir="ltr"></code></div>
+              <a id="cloudForwarded" target="_blank" rel="noopener noreferrer">Open forwarded console</a>
+            </details>
           </li>
           <li>
             <h3>Pair in this window</h3>
-            <p>Return here with the code. Check the host and port before pairing. You can also work in the separate console.</p>
+            <p>Check the host and port, then paste the one-time code. Never paste the host token here.</p>
             <button type="button" id="cloudGuidePair">Enter pairing code</button>
           </li>
         </ol>

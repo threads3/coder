@@ -5525,6 +5525,11 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 .agent-link :is(.agent-use,.agent-check-model) { height: auto; white-space: normal; }
 .agent-model-guide { margin: 10px 0 0; padding: 10px 12px; background: var(--panel); border-radius: 8px; }
 .agent-model-guide p { margin: 0; }
+.agent-model-guide a[href] {
+  display: inline-block; padding: 8px 0; margin-right: 16px; font-size: 13px; color: var(--accent);
+  font-weight: 550; text-underline-offset: 3px;
+}
+.agent-model-guide a:not([href]) { display: none; }
 .agent-model-guide button.ghost { color: var(--accent); padding-inline: 0; height: auto; white-space: normal; }
 .agent-device span, .agent-alert span { flex: 1 1 142px; }
 .agent-material { display: grid; grid-template-columns: minmax(70px, 25%) 1fr; gap: 12px; font-size: 13px; padding: 10px 0; border-bottom: 1px solid var(--border); }
@@ -5683,7 +5688,7 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 }
 #cloudDialog :is(.cloud-steps,#cloudSetup) p { margin: 4px 0 0; }
 #cloudDialog .cloud-snippet { margin-top: 10px; padding: 11px 13px; min-width: 0; border: 1px solid var(--border); }
-#cloudDialog :is(#cloudCommand,#cloudSetupCommand,#cloudSetupToken code) {
+#cloudDialog :is(#cloudCommand,#cloudIssueCommand,#cloudSetupCommand,#cloudSetupToken code) {
   display: block; margin: 0; padding: 0; border: 0; font: 12px/1.6 var(--mono); color: var(--text-strong);
   user-select: all; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; word-break: normal;
 }
@@ -5692,6 +5697,11 @@ button.ghost.acceptance-close { flex: none; margin-left: auto; padding: 0; width
 #cloudDialog .cloud-tools button { min-height: 34px; padding: 6px 10px; font-size: 12px; white-space: normal; }
 #cloudDialog #cloudLocalPort { height: 34px; width: 94px; }
 #cloudDialog :is(#cloudSetupNote,#cloudSetupToken) { color: var(--muted); margin-top: 8px; font-size: 12px; line-height: 1.6; }
+#cloudIssueCopy { display: block; margin: 9px 0 0 auto; min-height: 34px; padding: 6px 10px; font-size: 12px; }
+#cloudFallback { margin-top: 10px; color: var(--muted); font-size: 12px; }
+#cloudFallback summary { cursor: pointer; font-weight: 550; }
+#agentExpiry { font-variant-numeric: tabular-nums; color: var(--accent); }
+#agentPair .agent-pair-scope { margin: 0; font-size: 12px; line-height: 1.6; color: var(--muted); }
 #cloudSetupToken code { margin-top: 3px; }
 #cloudGuidePair, #cloudPair, #cloudForwarded { margin-top: 10px; }
 #cloudForwarded { display: inline-flex; align-items: center; min-height: 30px; text-underline-offset: 3px; }

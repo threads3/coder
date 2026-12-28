@@ -7,6 +7,23 @@
 (function installConsoleI18n() {
   const storageKey = 'coder-console-language';
   const zh = {
+    "Open model settings on the host": "打开云主机模型设置",
+    "Set the default model in the host console. Enter your key only on the host, then check again here.": "请在云端控制台设置默认模型，再回到这里点「重新检查」。密钥只需填在云主机上。",
+    "Paste the complete one-time pairing code. Do not enter an operator token or password.": "请粘贴完整的一次性配对码，不要在这里输入令牌或密码。",
+    "Keep SSH connected. Run": "保持 SSH 连接。在云主机上运行",
+    "on the host, or follow the SSH guide. Paste only the five-minute pairing code.": "或按 SSH 指引获取配对码。只需填入 5 分钟内有效的配对码。",
+    "Only pair computers you control. This device can read all sessions and manage tasks and approvals on the host for 30 days.": "仅配对自己的设备。授权后，本机可在 30 天内查看云主机的全部会话、管理任务和审批操作。",
+    "Keep this code private. Creating a new code cancels the previous one.": "请勿分享给他人。重新生成后旧码失效。",
+    "Get a pairing code": "获取配对码",
+    "Run this in a second local terminal. The host issues a private code valid for five minutes.": "另开一个本机终端运行以下命令，云主机会返回 5 分钟内有效的配对码。",
+    "Copy pairing command": "复制配对命令",
+    "Set up a model or use an older host": "配置模型或接入旧版云主机",
+    "Sign in to the forwarded console with the host token. Configure the model there or choose Allow a device to create a code.": "用云主机令牌登录转发窗口，在那里配置模型，或选「允许设备接入」生成配对码。",
+    "Check the host and port, then paste the one-time code. Never paste the host token here.": "核对主机和端口后粘贴一次性配对码。请勿在此粘贴云主机令牌。",
+    "Expires in {time}": "剩余 {time}",
+    "Pairing code expired. Create a new code on the host.": "配对码已过期，请在云主机上重新生成。",
+    "Checking the host identity…": "正在核对主机身份…",
+    "Use the local port forwarded by SSH. This port belongs to the current console.": "此端口属于当前控制台，请填写 SSH 转发的本机端口。",
     "Connect to Coder": "连接 Coder",
     "Checking this browser…": "正在验证此浏览器…",
     "Connect to local Coder": "连接本机 Coder",

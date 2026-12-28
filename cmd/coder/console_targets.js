@@ -67,6 +67,8 @@ function createAgentHosts() {
   let devices = [];
   let generation = 0;
   let codeTimer;
+  let ticketDeadline = 0;
+  let ticketGeneration = 0;
   const paths = new Map();
   const form = () => $('quickIntakeForm');
   const dialog = () => $('agentDialog');
@@ -328,6 +330,13 @@ function createAgentHosts() {
       const check = box.querySelector('.agent-check-model');
       const moveFocus = document.activeElement === (setup ? use : check);
       box.querySelector('.agent-model-guide').hidden = check.hidden = !setup;
+      const models = box.querySelector('.agent-model-setup');
+      if (models) {
+        models.removeAttribute('href');
+        if (setup && Number.isInteger(peer.port) && peer.port >= 1024 && peer.port <= 65535) {
+          models.href = 'http://127.0.0.1:' + peer.port + '/coder/console/?via=ssh#models';
+        }
+      }
       use.hidden = setup;
       use.disabled = !acceptsTasks(peer) || setup;
       if (moveFocus) (setup ? check : use).focus();
@@ -367,8 +376,14 @@ function createAgentHosts() {
     }, 'secondary agent-check-model');
     action.append(title, check, use);
     const guide = el('div','agent-model-guide');
-    guide.append(el('p','',t('In the host console you opened through SSH, go to Models and set a default. Enter your key only on the host. Then check again here.')),
-      button(t('Specify a model for just this task'), () => {
+    guide.append(el('p','',t('Set the default model in the host console. Enter your key only on the host, then check again here.')));
+    if (!desktopBridge) {
+      const models = el('a','agent-model-setup',t('Open model settings on the host'));
+      models.target = '_blank';
+      models.rel = 'noopener noreferrer';
+      guide.append(models);
+    }
+    guide.append(button(t('Specify a model for just this task'), () => {
         if (!needsModel(list.get(peer.id))) return;
         choose(peer.id);
         if (selected !== peer.id) return;
@@ -443,11 +458,27 @@ function createAgentHosts() {
     refresh();
   }
   function clearCode() {
+    ticketGeneration++;
+    ticketDeadline = 0;
     clearTimeout(codeTimer);
+    $('agentExpiry').textContent = '';
     $('agentTicket').hidden = true;
     $('agentCode').type = 'password';
     $('agentCode').value = '';
-    $('agentPair').elements.ticket.value = '';
+  }
+  function remaining() {
+    clearTimeout(codeTimer);
+    const seconds = Math.ceil((ticketDeadline - Date.now()) / 1000);
+    if (seconds <= 0) {
+      clearCode();
+      announce(t('Pairing code expired. Create a new code on the host.'), true);
+      $('agentGrant').querySelector('button').focus();
+      return false;
+    }
+    const time = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+    $('agentExpiry').textContent = t('Expires in {time}', { time });
+    codeTimer = setTimeout(remaining, 1000);
+    return true;
   }
   function install() {
     choices();
@@ -457,7 +488,10 @@ function createAgentHosts() {
     $('advancedHost').onclick = () => open();
     $('cloudPair').onclick = () => open(true);
     $('agentClose').onclick = () => dialog().close();
-    dialog().addEventListener('close', clearCode);
+    dialog().addEventListener('close', () => {
+      clearCode();
+      $('agentPair').elements.ticket.value = '';
+    });
     $('agentSSH').onclick = () => {
       dialog().close();
       document.querySelector('[data-cloud-open]').click();
@@ -468,28 +502,51 @@ function createAgentHosts() {
       const submit = grant.querySelector('button');
       submit.disabled = true;
       clearCode();
+      announce('');
+      const generation = ticketGeneration;
+      const started = Date.now();
       try {
         const result = await api('/coder/v1/targets/invite',{method:'POST',body:{name:grant.elements.device.value}});
-        if (!dialog().open) return;
+        if (!dialog().open || generation !== ticketGeneration) return;
         $('agentCode').value = result.code;
         $('agentTicket').hidden = false;
-        codeTimer = setTimeout(clearCode, 300000);
-        $('agentCopy').focus();
-      } catch(err) { announce(message(err),true); }
+        // The host enforces its own expiry. Use a conservative five-minute
+        // window locally even when the two system clocks disagree.
+        ticketDeadline = started + 300000;
+        if (remaining()) $('agentCopy').focus();
+      } catch(err) { if (dialog().open && generation === ticketGeneration) announce(message(err),true); }
       finally { submit.disabled = false; }
     };
     $('agentCopy').onclick = async () => {
-      if (await copyText($('agentCode').value)) announce(t('Copied'));
+      if (!remaining()) return;
+      const generation = ticketGeneration;
+      const copied = await copyText($('agentCode').value);
+      if (!dialog().open || generation !== ticketGeneration) return;
+      if (copied) announce(t('Copied'));
       else { $('agentCode').type = 'text'; $('agentCode').select(); }
     };
     $('agentPair').onsubmit = async event => {
       event.preventDefault();
       const pair = event.currentTarget.elements;
       const submit = event.currentTarget.querySelector('button');
+      if (submit.disabled) return;
+      if (pair.port.valueAsNumber === Number(window.location.port)) {
+        announce(t('Use the local port forwarded by SSH. This port belongs to the current console.'), true);
+        pair.port.focus();
+        return;
+      }
+      const code = pair.ticket.value.trim();
+      if (!/^[A-Za-z0-9_-]{1,2048}\.[A-Za-z0-9_-]{20,128}$/.test(code)) {
+        pair.ticket.value = '';
+        announce(t('Paste the complete one-time pairing code. Do not enter an operator token or password.'), true);
+        pair.ticket.focus();
+        return;
+      }
       submit.disabled = true;
+      announce(t('Checking the host identity…'));
       try {
         const link = await api('/coder/v1/targets',{method:'POST',body:{
-          name:pair.alias.value, port:pair.port.valueAsNumber, code:pair.ticket.value.trim()
+          name:pair.alias.value, port:pair.port.valueAsNumber, code
         }});
         pair.ticket.value = '';
         $('agentPairSection').open = false;
@@ -501,8 +558,13 @@ function createAgentHosts() {
           const row = $('agentLinks').querySelector('[data-host="'+link.id+'"]');
           row?.querySelector(needsModel(host) ? '.agent-check-model' : '.agent-use').focus();
         }
-      } catch(err) { announce(message(err),true); }
-      finally { submit.disabled = false; }
+      } catch(err) {
+        if (err.code === 'host_denied') pair.ticket.value = '';
+        if (dialog().open) {
+          announce(message(err),true);
+          if (err.code === 'host_denied' || err.code === 'host_invalid') pair.ticket.focus();
+        }
+      } finally { submit.disabled = false; }
     };
   }
   function reset() {
@@ -516,6 +578,7 @@ function createAgentHosts() {
     dialog().close();
     $('agentReview').close('cancel');
     clearCode();
+    $('agentPair').elements.ticket.value = '';
     $('agentLinks').replaceChildren();
     $('pendingList').inert = false;
     $('agentDevices').replaceChildren();

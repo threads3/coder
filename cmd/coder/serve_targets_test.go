@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -308,4 +310,67 @@ func TestConcurrentIntakeRetry(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &recovered) != nil || recovered.TaskID != task || recovered.OperatorMessageID != messages[0].ID {
 		t.Fatalf("wrong recovery: %d %.150s", w.Code, w.Body.String())
 	}
+}
+func TestPairDeviceFromHostTerminal(t *testing.T) {
+	const credential = "private-test-operator-credential-0000"
+	host, srv := targetFixture(t, credential)
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	t.Setenv("CODER_HOME", host.state)
+	tokenFile := filepath.Join(host.state, "threads3", "sessions", "service", "operator-token")
+	if err := os.MkdirAll(filepath.Dir(tokenFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokenFile, []byte(credential+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	issue := func(port int, want bool) string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		status := run(t.Context(), []string{"pair-device", "--name", "Design laptop", "--port", strconv.Itoa(port)}, &out, &errOut)
+		if (status == 0) != want || strings.Contains(out.String()+errOut.String(), credential) || !want && out.Len() != 0 {
+			t.Fatalf("invalid invitation result: exit=%d output_length=%d", status, out.Len())
+		}
+		return strings.TrimSpace(out.String())
+	}
+	code := issue(port, true)
+	if code == "" {
+		t.Fatal("no invitation")
+	}
+	cli := agentlink.New(host.state)
+	defer cli.Close()
+	if _, err := cli.LocalInvite(t.Context(), port, "wrong", "Laptop"); !errors.Is(err, agentlink.ErrDenied) {
+		t.Fatal("wrong credential accepted", err)
+	}
+	remote, other := targetFixture(t, credential)
+	if _, err := remote.links.LocalID(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	issue(other.Listener.Addr().(*net.TCPAddr).Port, false)
+	blocked := host
+	blocked.pauseAgentIntake = true
+	paused := httptest.NewServer(blocked.handler(credential, host.service.Handler()))
+	defer paused.Close()
+	if _, err := cli.LocalInvite(t.Context(), paused.Listener.Addr().(*net.TCPAddr).Port, credential, "Laptop"); !errors.Is(err, agentlink.ErrIntakePaused) {
+		t.Fatal("pause ignored", err)
+	}
+	client := agentlink.New(coderTestRoot(t))
+	defer client.Close()
+	peer, err := client.Pair(t.Context(), "My host", port, code)
+	if err != nil || peer.ID == "" {
+		t.Fatal("valid host invitation was lost", err)
+	}
+	if _, err := client.Pair(t.Context(), "Same host", port, code); err == nil {
+		t.Fatal("invitation reused")
+	}
+	if _, err := cli.Pair(t.Context(), "Self", port, code); !errors.Is(err, agentlink.ErrMismatch) {
+		t.Fatal("self pairing must remain blocked", err)
+	}
+	_, devices, err := host.links.List()
+	if err != nil || len(devices) != 1 || devices[0].Name != "Design laptop" {
+		t.Fatal("incorrect device grant", err)
+	}
+	if err := os.Chmod(tokenFile, 0644); err != nil {
+		t.Fatal(err)
+	}
+	issue(port, false)
 }

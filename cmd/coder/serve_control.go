@@ -395,9 +395,10 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 		mux.ServeHTTP(w, r)
 	})
 	paired := c.agentAccess(local, token)
+	localInvite := operatorAuth(token, http.HandlerFunc(c.targetInvite))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodConnect {
-			c.links.Channel(w, r, paired)
+			c.links.Channel(w, r, paired, localInvite)
 			return
 		}
 		local.ServeHTTP(w, r)

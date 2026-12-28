@@ -2307,7 +2307,11 @@ async function testPairedHost(cdp, tmp, model) {
   try {
     await waitFor(() => fs.existsSync(tokenPath), 'independent service token');
     const token = fs.readFileSync(tokenPath, 'utf8').trim();
-    const invite = await waitFor(() => apiRequest(base, token, '/coder/v1/targets/invite', {name:'Laptop'}), 'host invitation');
+    await waitFor(() => apiRequest(base, token, '/coder/v1/service'), 'host available');
+    const ticket = run(path.join(tmp, 'coder'), ['pair-device', '--port', String(port), '--name', 'Laptop'], {
+      env: { ...process.env, CODER_HOME:home, THREADS3_CONFIG_DIR:path.join(home, 'config') },
+    });
+    assert.ok(ticket.includes('.') && !ticket.includes(token), 'SSH operator issues a one-time code without copying the host token');
     await cdp.evaluate(`(async () => {
       await selectTask('');
       clearIntakeDrafts();
@@ -2321,7 +2325,7 @@ async function testPairedHost(cdp, tmp, model) {
       $('agentManage').click();
       const pair = $('agentPair').elements;
       pair.port.value = ${port};
-      pair.ticket.value = ${JSON.stringify(invite.code)};
+      pair.ticket.value = ${JSON.stringify(ticket)};
       pair.alias.value = 'Journey Linux';
       $('agentPair').requestSubmit();
     })()`);
@@ -2334,11 +2338,13 @@ async function testPairedHost(cdp, tmp, model) {
       agentHosts.open();
       const use = $('agentLinks').querySelector('.agent-use');
       const check = $('agentLinks').querySelector('.agent-check-model');
-      const snapshot = [use.disabled, use.hidden, check.hidden, $('agentLinks').querySelector('.agent-model-guide').hidden];
+      const models = $('agentLinks').querySelector('.agent-model-setup');
+      const snapshot = [use.disabled, use.hidden, check.hidden, $('agentLinks').querySelector('.agent-model-guide').hidden,
+        models.href === 'http://127.0.0.1:' + peer.port + '/coder/console/?via=ssh#models', models.rel.includes('noopener')];
       check.focus();
       check.click();
       return snapshot;
-    })()`), [true, true, false, false]);
+    })()`), [true, true, false, false, true, true]);
     await waitFor(() => cdp.evaluate(`document.activeElement.matches('.agent-use:enabled') &&
       $('agentLinks').querySelector('.agent-model-guide').hidden`), 'newly configured host and keyboard focus');
     assert.deepEqual(await cdp.evaluate(`(() => {
@@ -3161,6 +3167,7 @@ async function main() {
     assert.equal(cloud.open, true);
     assert.equal(cloud.origin, '127.0.0.1');
     assert.match(cloud.command, /StrictHostKeyChecking=yes .*127\.0\.0\.1:\d+:127\.0\.0\.1:7788 -p 22 -l coder dev\.example\.com$/);
+    assert.match(await cdp.evaluate(`$('cloudIssueCommand').textContent`), /StrictHostKeyChecking=yes .*dev\.example\.com 'coder pair-device --port 7788'$/);
     await runAccessibilityScan(cdp, 'SSH connection guide');
     fs.writeFileSync(path.join(shotDir, 'cloud.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
     await cdp.evaluate(`$('cloudEdit').click()`);
@@ -3218,7 +3225,8 @@ async function main() {
       const conflict = $('cloudGuidePair').disabled && !$('cloudForwarded').hasAttribute('href');
       local.value = '18334';
       local.dispatchEvent(new Event('input', {bubbles:true}));
-      const hint = $('cloudSetupToken').innerText.includes('.coder-agent-8092/');
+      const hint = $('cloudIssueCommand').textContent.includes('.coder-agent-8092/coder" pair-device --port 8092') &&
+        $('cloudSetupToken').textContent.includes('.coder-agent-8092/');
       const prior = $('agentPair').elements;
       prior.alias.value = 'previous';
       prior.ticket.value = 'old';
