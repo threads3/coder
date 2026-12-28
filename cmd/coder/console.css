@@ -2781,6 +2781,19 @@ pre.output { margin: 0 14px 14px; }
   font-size: 13px;
   line-height: 1.5;
 }
+.reply-sources { margin-top: 10px; color: var(--muted); font-size: 12px; }
+.reply-sources > summary { font-weight: 550; }
+.reply-sources > summary:hover { color: var(--accent); }
+.reply-source {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+.reply-source a { min-width: 0; overflow-wrap: anywhere; color: var(--accent); }
+.reply-source time { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 .transcript-collapsible > summary {
   display: flex;
   align-items: center;

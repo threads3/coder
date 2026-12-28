@@ -39,6 +39,12 @@ func (f workspaceFiles) allowed(name string, op deep.Operation) bool {
 	if !workspaceBaseName(name) {
 		return false
 	}
+	return f.allowedPath(name, op)
+}
+
+// Callers validate the relative path and pin each directory before reading.
+// The permission check always uses the full path, not just the basename.
+func (f workspaceFiles) allowedPath(name string, op deep.Operation) bool {
 	full := filepath.ToSlash(filepath.Join(f.workdir, name))
 	for _, hidden := range f.hidden {
 		if isWithin(hidden, filepath.FromSlash(full)) {
@@ -61,6 +67,10 @@ func (f workspaceFiles) readBytes(root *os.Root, name string, limit int) ([]byte
 	if !f.allowed(name, deep.OpRead) {
 		return nil, errors.New("file policy requires a separate read or denies access")
 	}
+	return f.readRegular(root, name, limit)
+}
+
+func (f workspaceFiles) readRegular(root *os.Root, name string, limit int) ([]byte, error) {
 	info, err := root.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > int64(limit) {
 		return nil, errors.New("expected a regular file within the size limit, no symlinks")
@@ -86,4 +96,45 @@ func (f workspaceFiles) readBytes(root *os.Root, name string, limit int) ([]byte
 		return nil, errors.New("file exceeds size limit")
 	}
 	return raw, nil
+}
+
+// Contract snapshots can refer to a nested project file. Other composite
+// tools (for example page exports) keep their single-directory contract.
+func contractPath(name string) bool {
+	if !filepath.IsLocal(name) || filepath.ToSlash(filepath.Clean(name)) != name ||
+		strings.Count(name, "/") > 32 || safety.SensitiveWorkspaceFile(name) {
+		return false
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		if !workspaceBaseName(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func (f workspaceFiles) snapshotBytes(root *os.Root, name string, limit int) ([]byte, error) {
+	if !contractPath(name) || !f.allowedPath(name, deep.OpRead) {
+		return nil, errors.New("use a readable workspace file")
+	}
+	dir := root
+	for {
+		part, rest, ok := strings.Cut(name, "/")
+		if !ok {
+			return f.readRegular(dir, name, limit)
+		}
+		info, err := dir.Lstat(part)
+		if err != nil || !info.IsDir() {
+			return nil, errors.New("expected a regular directory without symlinks")
+		}
+		dir, err = dir.OpenRoot(part)
+		if err != nil {
+			return nil, err
+		}
+		defer dir.Close()
+		if current, err := dir.Stat("."); err != nil || !os.SameFile(info, current) {
+			return nil, errors.New("directory changed while opening")
+		}
+		name = rest
+	}
 }

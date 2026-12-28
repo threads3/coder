@@ -1946,9 +1946,26 @@ async function refreshDetail(showErrors) {
 
 function transcriptMessage(entry) {
   if (!entry || !entry.data) return null;
-  if (entry.type === 'message') return entry.data;
+  if (entry.type === 'message') {
+    if (entry.data.role === 'assistant' && entry.data.content?.some?.(b => ['coder.review','coder.invalid_call','coder.provisional'].includes(b.source))) return null;
+    return entry.data;
+  }
   if (entry.type === 'injected') return entry.data.message || null;
   return null;
+}
+
+// A retry applies to exactly the next message. A hidden placeholder consumes
+// it too, otherwise the next visible answer (or failure notice) disappears.
+function provisionalReplies(branch) {
+  const drafts = new Map();
+  let retry = null;
+  for (const entry of branch) {
+    if (entry.type === 'coder.acceptance' && entry.data?.kind === 'retry') retry = entry.data;
+    if (entry.type !== 'message' && entry.type !== 'injected') continue;
+    if (retry && transcriptMessage(entry)?.role === 'assistant') drafts.set(entry, retry);
+    retry = null;
+  }
+  return drafts;
 }
 
 function activeTranscriptBranch(items) {
@@ -3532,7 +3549,7 @@ function hasMessageText(block) {
   return block?.type === 'text' && typeof block.text === 'string' && !!block.text.trim();
 }
 
-function appendTranscriptEntryCard(parent, entry, operatorPromptByEntry, branchableReplies) {
+function appendTranscriptEntryCard(parent, entry, operatorPromptByEntry, branchableReplies, sources) {
   const message = transcriptMessage(entry);
   if (!message) return false;
   const contentBlocks = Array.isArray(message.content) ? message.content : [];
@@ -3602,6 +3619,7 @@ function appendTranscriptEntryCard(parent, entry, operatorPromptByEntry, brancha
       .join('\n\n')
       .trim();
     if (replyText) {
+      if (sources?.length) card.append(webSources.render(sources, entry.id));
       const actions = el('div', 'transcript-actions reply-actions');
       const copy = copyButton(() => replyText, t('Copy reply'), t('Copy reply'));
       copy.classList.add('small-button');
@@ -3998,15 +4016,8 @@ function renderTranscript(record) {
   record.awaitingRunReceipt = taskOperatorMessages().some(message =>
     message.state === 'admitted' && message.run_id && !inputKeys.has('operator-message/' + message.id));
   const branchableReplies = branchReplyBoundaryMap(active.branch);
-  const provisional = new Map();
-  let retry = null;
-  for (const entry of active.branch) {
-    if (entry.type === 'coder.acceptance' && entry.data?.kind === 'retry') retry = entry.data;
-    if (transcriptMessage(entry)) {
-      if (retry && transcriptMessage(entry).role === 'assistant') provisional.set(entry, retry);
-      retry = null;
-    }
-  }
+  const fetched = webSources.project(active.branch, transcriptToolPairs).replies;
+  const provisional = provisionalReplies(active.branch);
   for (const unit of transcriptRenderUnits(active.branch)) {
     if (provisional.has(unit.entry)) {
       // Replaced drafts contain only the guard's temporary explanation.
@@ -4028,7 +4039,7 @@ function renderTranscript(record) {
       rendered++;
       continue;
     }
-    if (appendTranscriptEntryCard(box, unit.entry, operatorPromptByEntry, branchableReplies)) rendered++;
+    if (appendTranscriptEntryCard(box, unit.entry, operatorPromptByEntry, branchableReplies, fetched.get(unit.entry))) rendered++;
   }
   rendered += appendQueuedOperatorMessages(box, inputKeys);
   rendered += renderLiveReply(record);
@@ -5271,6 +5282,8 @@ function sortedKeys(object) {
 }
 
 function approvalHeadline(tool) {
+  if (tool === 'web_fetch') return t('Allow reading this page?');
+  if (tool === 'web_search') return t('Allow a public web search?');
   if (tool === 'check_page') return t('Allow an offline browser check?');
   if (tool === 'create_table_report') return t('Create an offline report?');
   if (shellToolNames.has(tool)) return t('Allow coder to run this command?');
@@ -5325,6 +5338,8 @@ function approvalTargetSummary(tool, args) {
 // approving it allows and what stays protected, so consecutive approvals
 // never collapse into indistinguishable clicking.
 function approvalScopeSummary(tool) {
+  if (tool === 'web_fetch') return t('The page address goes to this site. The retrieved text goes to the model.');
+  if (tool === 'web_search') return t('The query below goes to the configured search provider. Check it for private information.');
   if (tool === 'check_page') {
     return t('Runs scripts from the listed files in a fresh browser profile. Page text and download samples may be sent to the model.');
   }

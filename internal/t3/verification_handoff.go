@@ -19,8 +19,9 @@ const FileHandoffPreamble = "This is a transferred file. Verify the saved copy a
 // Handoffs carry obligations only. In particular, there are no source
 // receipts, tool inputs, permissions or verdicts in the local checklist.
 type handoffChecks struct {
-	Test bool `json:"test,omitempty"`
-	Page bool `json:"page,omitempty"`
+	Prior []priorGoal `json:"prior,omitempty"`
+	Test  bool        `json:"test,omitempty"`
+	Page  bool        `json:"page,omitempty"`
 }
 
 // Attach a typed entry at admission, alongside the real operator input.
@@ -45,6 +46,9 @@ func (m ServiceOperatorMessage) handoffEntries() []log.Entry {
 			return nil
 		}
 		for _, row := range note.Context.Checks {
+			if shortLabel(row.Goal) && len(needed.Prior) < 8 {
+				needed.Prior = append(needed.Prior, priorGoal{Goal: row.Goal, Method: row.Method})
+			}
 			needed.Test = needed.Test || row.Method == "test"
 			needed.Page = needed.Page || row.Method == "page"
 		}
@@ -83,4 +87,34 @@ func (h *handoffChecks) covers(rows []checkRow) bool {
 		page = page || r.Method == "page"
 	}
 	return len(rows) > 0 && (!h.Test || test) && (!h.Page || page)
+}
+
+// Pass user-selected requirements to the separate checker. This is called
+// only for an admitted handoff. In particular never forward a prior model's
+// "progress", tool output or claimed successful checks as user instructions.
+func handoffRequests(prompt string) []string {
+	data, ok := strings.CutPrefix(prompt, ProjectHandoffPreamble)
+	if !ok {
+		return nil
+	}
+	var note struct {
+		Context struct {
+			Goal       string   `json:"goal"`
+			Brief      string   `json:"brief"`
+			LocalBrief string   `json:"local_requirements"`
+			Requests   []string `json:"requests"`
+		} `json:"context"`
+	}
+	dec := json.NewDecoder(strings.NewReader(data))
+	if dec.Decode(&note) != nil || !strings.HasPrefix(data[dec.InputOffset():], ProjectHandoffInstruction) {
+		return nil
+	}
+	c := note.Context
+	var out []string
+	for _, text := range append([]string{c.Goal, c.Brief, c.LocalBrief}, c.Requests[:min(4, len(c.Requests))]...) {
+		if text = strings.TrimSpace(text); text != "" {
+			out = append(out, commandExcerpt(text, 850, 400, "Transferred request shortened."))
+		}
+	}
+	return out
 }

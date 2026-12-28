@@ -3,6 +3,7 @@ package t3
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -14,27 +15,48 @@ import (
 )
 
 type acceptanceState struct {
-	handoff                    *handoffChecks
-	proof                      turnProof
-	retryReason, unverified    string
-	withheldTestClaim, chinese bool
-	rows                       []checkRow
-	pages                      map[string]pageInputs
-	verifyPage                 func(map[string]string) bool
-	evidence                   []observation
-	calls                      []schema.Block
-	changes                    []string
-	retired                    int
-	retries                    int
-	declined                   bool
-	retrying                   bool
-	batches, edits, reads      int
-	deferred, compared         bool
-	complex, supervising       bool
+	sources                       []webSource
+	fetches                       map[string]webSource
+	webDenied, searched           bool
+	declinedHosts                 []string
+	webFailures                   int
+	revisions, supplied           []revision
+	diverged                      []string
+	batchRevisions                []revision
+	previous                      []string
+	readbacks                     map[string]string
+	baseline                      []inspection
+	readback                      *observation
+	reference, testFiles          []fileReading
+	lost                          []string
+	request                       string
+	prior                         []priorGoal
+	contract                      *acceptanceContract
+	details                       []string
+	review                        *outcomeReview
+	reviews                       int
+	handoff                       *handoffChecks
+	proof                         turnProof
+	retryReason, unverified       string
+	withheldTestClaim, chinese    bool
+	rows                          []checkRow
+	pages                         map[string]pageInputs
+	verifyPage                    func(map[string]string) bool
+	evidence                      []observation
+	calls                         []schema.Block
+	changes                       []string
+	retired                       int
+	retries                       int
+	declined                      bool
+	retrying                      bool
+	batches, edits, reads         int
+	deferred, compared, recovered bool
+	complex, supervising          bool
 }
 
 type observation struct {
 	entry, call, method, text, problem string
+	path, command, retrieved           string
 	scoped                             bool
 	verifyPage                         func(map[string]string) bool
 	digests                            map[string]string
@@ -62,11 +84,50 @@ func projectAcceptance(entries []log.Entry) (acceptanceState, error) {
 				text = current
 			}
 			s.chinese = containsHan(text)
+			s.request = schema.Text(m.Content)
+			s.prior, err = previousGoals(entries[:i])
+			if err != nil {
+				return s, err
+			}
+			s.previous = previousRequests(entries[:i])
 			break
 		}
 	}
 	for _, e := range entries[start:] {
 		switch e.Type {
+		case sourceLog.Name():
+			src, err := sourceLog.Decode(e)
+			if err != nil {
+				return s, err
+			}
+			if s.fetches == nil {
+				s.fetches = map[string]webSource{}
+			}
+			s.fetches[src.Call] = src
+		case revisionLog.Name():
+			change, err := revisionLog.Decode(e)
+			if err != nil {
+				return s, err
+			}
+			if change.Before == "" {
+				// A file the model supplied verbatim is context for a test,
+				// never proof of a change to an existing document.
+				if len(s.supplied) < contractFiles {
+					s.supplied = append(s.supplied, change)
+				}
+				continue
+			}
+			s.diverged = slices.DeleteFunc(s.diverged, func(path string) bool { return path == change.Path })
+			if change.Recheck {
+				if change.Before != change.After {
+					s.diverged = append(s.diverged, change.Path)
+				}
+				continue
+			}
+			s.batchRevisions = append(s.batchRevisions, change)
+			if len(s.revisions) < 64 {
+				s.revisions = append(s.revisions, change)
+			}
 		case pageInputLog.Name():
 			snapshot, err := pageInputLog.Decode(e)
 			if err != nil {
@@ -84,20 +145,43 @@ func projectAcceptance(entries []log.Entry) (acceptanceState, error) {
 			switch event.Kind {
 			case "handoff":
 				s.handoff = event.Handoff
+				if event.Handoff == nil {
+					return s, fmt.Errorf("missing handoff requirements")
+				}
+				s.previous = handoffRequests(s.request)
+				s.prior = event.Handoff.Prior
+				if _, current, ok := strings.Cut(s.request, ProjectHandoffInstruction); ok {
+					s.request = current
+				}
 			case "unverified":
 				s.unverified = event.Reason
 				s.withheldTestClaim = event.WithheldTestClaim
+			case "inspection":
+				s.review = event.Review
+				s.reviews++
 			case "plan", "check":
 				s.rows = event.Rows
+				s.lost = event.Lost
 				s.compared = event.Kind == "check"
+				if event.Kind == "plan" {
+					s.contract = event.Contract
+				}
+				s.review = event.Review
+				if event.Review != nil && event.Review.Status != "pending" {
+					s.reviews++
+				}
 			case "retry":
 				s.retries++
 				s.retryReason = event.Reason
 				s.retrying = true
 			case "change":
+				s.readback = nil
+				if len(s.rows) > 0 || s.review != nil && s.review.Status == "verified" {
+					s.review = nil
+				}
 				for i := range s.rows {
 					row := &s.rows[i]
-					if row.Status == "passed" || row.Status == "failed" {
+					if row.Method != "web" && (row.Status == "passed" || row.Status == "failed") {
 						row.Status, row.Reason = "stale", "changed"
 					}
 				}
@@ -113,6 +197,9 @@ func projectAcceptance(entries []log.Entry) (acceptanceState, error) {
 			if m.Role == schema.RoleAssistant {
 				s.calls = nil
 				for _, b := range m.Content {
+					if b.Source == invalidCallSource {
+						s.recovered = true
+					}
 					if b.Type == schema.BlockToolUse {
 						s.calls = append(s.calls, b)
 					}
@@ -127,12 +214,14 @@ func projectAcceptance(entries []log.Entry) (acceptanceState, error) {
 				}
 				s.calls = nil
 				s.changes = nil
+				s.batchRevisions = nil
 				s.pages = nil
+				s.fetches = nil
 			}
 		}
 	}
 	for i := 0; i < s.retired; i++ {
-		if s.evidence[i].problem == "" {
+		if s.evidence[i].method != "web" && s.evidence[i].problem == "" {
 			s.evidence[i].problem = "changed"
 		}
 	}
@@ -141,6 +230,9 @@ func projectAcceptance(entries []log.Entry) (acceptanceState, error) {
 
 func (s *acceptanceState) results(entry string, blocks []schema.Block) {
 	possibleChanges := 0
+	// Multiple file reads in one batch do not invalidate each other.
+	// Never use this shortcut for an unordered read and edit.
+	ordered := len(blocks) == 1 || len(blocks) == len(s.calls) && !slices.ContainsFunc(s.calls, func(c schema.Block) bool { return c.ToolName != "read_file" })
 	for i, b := range blocks {
 		if b.Type != schema.BlockToolResult {
 			continue
@@ -178,7 +270,7 @@ func (s *acceptanceState) results(entry string, blocks []schema.Block) {
 		}
 		output := strings.TrimSpace(schema.Text(b.Content))
 		declined := b.Source != "" || b.IsError && (strings.HasPrefix(output, "tool call rejected") || strings.HasPrefix(output, "tool call denied by policy"))
-		if declined {
+		if declined && b.ToolName != "web_fetch" && b.ToolName != "web_search" {
 			s.declined = true
 		}
 		if i >= len(s.calls) {
@@ -195,20 +287,48 @@ func (s *acceptanceState) results(entry string, blocks []schema.Block) {
 		var shell shellResult
 		if (b.ToolName == "bash" || b.ToolName == "execute") && !declined && !b.IsError {
 			shell = inspectShell(input, output)
+			if !s.proof.changed && !shell.wrote && !shell.tested && shell.exit == "" && shell.problem != "unknown" &&
+				len(s.baseline) < 2 && strings.TrimSpace(shell.text) != "" {
+				var args struct{ Command string }
+				if json.Unmarshal(input, &args) == nil {
+					s.baseline = append(s.baseline, inspection{reviewExcerpt(args.Command), reviewExcerpt(shell.text)})
+				}
+			}
 		}
 		if !declined && mayInvalidateTest(b.ToolName, input) {
 			possibleChanges++
 		}
+		if b.ToolName == "web_fetch" || b.ToolName == "web_search" {
+			s.observeWeb(entry, b, input, declined)
+			continue
+		}
 		s.proof.observe(b, input, shell, declined)
+		if (b.ToolName == "bash" || b.ToolName == "execute") && !declined && !b.IsError && (shell.problem == "" || shell.problem == "no_test") {
+			for _, r := range s.batchRevisions {
+				if r.Call == b.ToolCallID && r.After != "" && r.Before != r.After {
+					s.proof.changed = true
+					s.proof.written = append(s.proof.written, r.Path)
+				}
+			}
+		}
+		if !declined && !b.IsError && b.ToolName == "read_file" {
+			s.rememberRead(observedPath(input), output)
+		}
 		if len(s.rows) == 0 {
+			s.captureReadback(entry, b, input, output, shell, declined, ordered)
 			continue
 		}
 		ev := observation{entry: entry, call: b.ToolCallID, text: output}
 		switch b.ToolName {
 		case "bash", "execute":
 			ev.method = "test"
+			var args struct{ Command string }
+			if json.Unmarshal(input, &args) == nil {
+				ev.command = args.Command
+			}
 		case "read_file":
 			ev.method = "file"
+			ev.path = observedPath(input)
 		case "check_page":
 			ev.method = "page"
 			ev.digests = s.pages[b.ToolCallID].Digests
@@ -322,12 +442,15 @@ func (ev observation) evaluate(a assertion) (string, string, int) {
 	n := 0
 	for line := range strings.SplitSeq(ev.text, "\n") {
 		n++
+		if ev.method == "web" && literalMatch(line, match) {
+			return "passed", "", n
+		}
 		if ev.method == "file" {
 			// read_file numbers lines. The line number is not file content.
-			if _, value, ok := strings.Cut(line, "\t"); ok && strings.Contains(value, match) {
+			if _, value, ok := strings.Cut(line, "\t"); ok && literalMatch(value, match) {
 				return "passed", "", n
 			}
-		} else if strings.TrimSpace(line) == match && !strings.HasPrefix(match, "[exit code:") {
+		} else if ev.method == "test" && strings.TrimSpace(line) == match && !strings.HasPrefix(match, "[exit code:") {
 			return "passed", "", n
 		}
 	}
@@ -415,12 +538,12 @@ func (ev observation) pageAssertion(a assertion, match string) (string, string) 
 		if a.Count != nil && (step.Matches == nil || *step.Matches != *a.Count) {
 			return "failed", "count"
 		}
-		if !strings.Contains(step.Text, match) {
+		if !literalMatch(step.Text, match) {
 			return "failed", "match"
 		}
 	case "download":
 		d := step.Download
-		if d == nil || d.Count != 1 || d.Bytes <= 0 || a.Count != nil || a.BOM && !d.BOM || match == "" && !a.BOM && a.ExactFile == "" || !strings.Contains(d.Sample, match) {
+		if d == nil || d.Count != 1 || d.Bytes <= 0 || a.Count != nil || a.BOM && !d.BOM || match == "" && !a.BOM && a.ExactFile == "" || !literalMatch(d.Sample, match) {
 			return "failed", "download"
 		}
 		// A sample and its totals must refer to the same download. Never
@@ -460,6 +583,9 @@ func (s acceptanceState) summary() string {
 	}
 	b.WriteString(". Evidence numbers since the last possible edit:")
 	for i := 0; i < len(s.evidence); i++ {
+		if i < s.retired && s.evidence[i].method == "web" {
+			fmt.Fprintf(&b, " E%d=web", i+1)
+		}
 		if i < s.retired && s.evidence[i].method == "page" && s.evidence[i].problem == "changed" && len(s.evidence[i].digests) > 0 {
 			fmt.Fprintf(&b, " E%d=page(if unchanged)", i+1)
 		}

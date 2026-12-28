@@ -16,7 +16,7 @@ Coder can propose up to eight observable outcomes for the current request. Open 
 | Result needs verification | Open the notice for the reason and the recorded actions. A recheck draft is available once the turn stops. |
 | Passed | Review the scope, especially anything the model left out. |
 
-**Draft a recheck** prepares a follow-up for incomplete items after the run stops. It preserves existing text. Review and send the draft yourself. A new user request starts a new checklist. If you change one requirement, state which earlier constraints must stay in force.
+**Draft a recheck** prepares a follow-up for incomplete items after the run stops. It preserves existing text. Review and send the draft yourself. Each user request has its own evidence. For a follow-up Coder carries forward the applicable requirements on the selected branch. State any changes to scope, especially when a previously confirmed value should change.
 
 ## How a check works
 
@@ -25,6 +25,33 @@ Coder can propose up to eight observable outcomes for the current request. Open 
 3. The model uses `check_acceptance` to point to recorded observations and state what they should show. The host compares them. All assertions for an item must pass. The model can also explain a blocker. Neither a typed verdict nor an operator's substitute result can grant a pass.
 4. If checks fail, Coder asks the model to correct the cause and repeat the affected checks. The model may need to fix its own test. Earlier failed comparisons are retained. A retry must preserve the kinds and number of previously exercised assertions. The host cannot prove that a revised assertion is semantically equivalent.
 5. A premature answer can be held as a draft for up to two additional attempts. Another immediate answer without tool progress ends the retry. A refusal, an unavailable tool, an interruption or an approaching limit can leave the checklist incomplete. The normal approval rules and run budget still apply. Extra calls use model quota.
+
+### Independent checks and focused edits
+
+The model can choose a script, read a saved file, exercise a browser or inspect a [public source](web-sources.md). These optional plan fields give Coder a way to compare the result directly. Users can describe the desired outcome in ordinary language.
+
+```json
+{
+  "criteria": [{
+    "goal": "Paid sales match the source",
+    "method": "file",
+    "derive": {
+      "source": "orders.csv", "op": "sum", "column": "amount",
+      "where": "status", "equals": "paid",
+      "target": "report.txt", "pattern": "(?m)^Total ([0-9]+)$"
+    }
+  }],
+  "preserve": ["notes.txt"]
+}
+```
+
+For this plan, a readback containing `Total 17` cannot pass if the paid rows contain 8 and 6. A match for `14` inside `140` also fails. The host pins the source and preserved files, recomputes the selected value over the entire UTF-8 CSV or TSV, then compares the uniquely captured decimal in the saved target. A current target read is required. Supported operations are `sum`, `count`, `mean`, `min` and `max` with an optional exact field filter. Use a separate test for rounding, joins, exceptions or other business rules. A syntactically valid selector can still express the wrong rule.
+
+On a narrow follow-up the plan can specify `"edits": [{"path":"report.txt","before":"Title A","after":"Title B"}]`. Coder compares the complete saved bytes against the result of those unique replacements. The baseline is the current workspace, including user edits made between requests. A single change made before planning can be reconciled if reversing it exactly reproduces the observed initial bytes. For less predictable work, use a diff or a test. File snapshots require permitted regular files with workspace-relative paths. A snapshot set covers up to 12 files, 4 MiB each and 12 MiB total. Shell change detection checks a bounded set of known paths. Dynamically computed destinations and larger files may require explicit checks.
+
+Coder carries up to 12 earlier goals. The model can use `supersede` with an earlier goal number and a reason tied to the latest instruction. The reviewer sees the proposed exceptions. A missing previously matched line is a reason to inspect the change. It never authorizes restoring a historical version. Context is bounded, and independent checks do not guarantee that every unmentioned requirement was preserved.
+
+After matching evidence, a separate tool-free call can review a transfer, a revision, a multi-source comparison or a plan with `"review":true`. A focused edit with a subsequent readback can also be inspected without a plan. The same configured model gets the current request, bounded historical constraints, relevant observations and change ranges. For a test with terse output, it can also inspect bounded file excerpts. Coder uses current reads or rechecks a previously inspected or verbatim supplied file against the observed digest and read policy. Source code alone cannot establish that a test ran. It receives no earlier verdict as proof. An unplanned inspection cannot create a checklist pass. The reviewer can dispute an outcome, request more evidence or flag a conflict. The executing model can repair and repeat the check within the existing permissions and budget. Up to three assessments run per request. Missing evidence and exhausted budgets can leave an outcome unverified. A separate context reduces anchoring but can still share the original model's mistakes.
 
 ### When an answer gets ahead of execution
 
@@ -48,6 +75,7 @@ A new request still controls scope. If the user requested inspection only, repor
 
 - **Test.** A matching output line from a successful foreground command. Coder checks the host exit status and rejects common masked failures and print-only commands. A parser cannot establish that arbitrary code tested a property. Use a trusted test suite or compare against independent inputs.
 - **File.** A literal excerpt from a recorded read, or a test result after actually parsing a file. Large tabular inputs can appear as samples to the model. Use a parser for totals and row counts.
+- **Web.** A matching passage in a successfully fetched source from this request. Search hits and HTTP errors cannot provide evidence. Optional date and field checks are described in [web sources](web-sources.md).
 - **Page.** Observed text, element counts, viewport fit or a download from `check_page`. A declared viewport has to be measured. A page that fits the viewport may still clip a control. Test the relevant interactions. When a full export should equal a saved CSV, specify its workspace-root name as `export_file`, reset the filters and download. The host compares the entire file including encoding markers and line endings. A filtered subset can legitimately differ. Matching files can both contain incorrect data.
 
 For a download without a companion file, describe the expected rows and columns and why that scope applies in `export_scope`. A new `download: true` plan must supply either that explanation or `export_file`. For example, an app with no standalone spreadsheet could use “All bookings in the selected room, including waitlisted entries, with the six visible columns.” Compare a literal part of the downloaded content or use a full-file check. A BOM alone cannot confirm content. When checks pass without a recorded whole-file comparison for a planned download, the console shows the scope below the reply. Open the notice to see the evidence. **Draft an export review** prepares a follow-up by check number. It leaves any unsent message intact. Review the scope before sending. A matching sample can still miss a wrong row, a truncated download or an incorrect interpretation of the request. Older plans retain their original requirements.
