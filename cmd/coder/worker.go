@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/team"
 	"github.com/threads3/coder/internal/workspace"
 )
 
@@ -95,6 +96,9 @@ func workerCommand(ctx context.Context, args []string, stdout, stderr io.Writer)
 	state, err := workspace.StateDir()
 	if err != nil {
 		return fail(err)
+	}
+	if team.IsHome(state) {
+		return fail(errors.New("team directories require embedded workers; use coder team serve"))
 	}
 	if *tokenFile == "" {
 		*tokenFile = filepath.Join(state, "threads3", "sessions", "service", "operator-token")

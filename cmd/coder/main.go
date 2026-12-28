@@ -38,6 +38,9 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "team" {
+		return teamCommand(ctx, args[1:], stdout, stderr)
+	}
 	if len(args) > 0 && args[0] == "task" {
 		return taskCommand(ctx, args[1:], stdout, stderr)
 	}

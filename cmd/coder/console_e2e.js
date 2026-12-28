@@ -2351,6 +2351,96 @@ async function testLocalDefaults(parent, tmp, home, port, base) {
   }
 }
 
+async function testTeamConsole(cdp, tmp, model) {
+  const binary = path.join(tmp, 'coder');
+  const home = path.join(tmp, 'team-state');
+  const url = 'http://127.0.0.1:' + await freePort();
+  const env = { ...process.env, THREADS3_CONFIG_DIR:path.join(tmp,'team-config'),
+    OPENAI_API_KEY:'fixture', OPENAI_BASE_URL:model.baseURL, THREADS3_OPENAI_API:'chat' };
+  run(binary, ['team','init','--home',home,'--name','Web team','--origin',url], {env});
+  const invitation = fs.readFileSync(path.join(home, 'activate-admin.url'), 'utf8').trim();
+  const child = spawn(binary, ['team','serve','--home',home,'--model','openai:team-test','--workers','1'],
+    {env,stdio:'ignore'});
+  const see = (script, description) => waitFor(() => cdp.evaluate(script), 'team ' + description);
+  try {
+    await waitFor(async () => (await fetch(url + '/coder/console/')).ok, 'team service ready');
+    await cdp.send('Page.navigate', {url:invitation});
+    await see(`document.querySelector('#teamLogin-name') && !location.hash &&
+      document.querySelector('#teamLogin-login').value === 'admin' && document.activeElement.id === 'teamLogin-name'`, 'invitation');
+    await runAccessibilityScan(cdp, 'team activation');
+    const activate = () => cdp.evaluate(`(() => {
+      const key = crypto.randomUUID();
+      $('teamLogin-password').value = key;
+      $('teamLogin-repeat').value = key;
+      $('teamLogin').requestSubmit();
+    })()`);
+    await activate();
+    await see(`document.body.dataset.teamRole === 'admin' && $('teamAccount') && state.serviceInfo`, 'admin home');
+    assert.equal(await cdp.evaluate(`(async () => {
+      const original = window.fetch;
+      let offline = false;
+      try {
+        window.fetch = async () => { throw new TypeError('network offline'); };
+        await api('/coder/v1/tasks');
+      } catch (err) {
+        offline = err.message === t('Could not reach the team service. Try again.') &&
+          $('connectionStatus').textContent === t('Not connected') && $('tokenCard').classList.contains('hidden');
+        setMessage(err.message);
+      } finally {
+        window.fetch = original;
+      }
+      await api('/coder/v1/tasks');
+      return offline && $('connectionStatus').textContent === t('Connected') && !$('message').textContent;
+    })()`), true);
+    assert.equal(await cdp.evaluate(`$('quickOptions').getClientRects().length + $('navModelLink').getClientRects().length`), 0);
+    await cdp.evaluate(`$('quickPrompt').value = 'TEAM_WORKSPACE_CHECK';
+      $('quickPrompt').dispatchEvent(new Event('input',{bubbles:true})); $('quickSubmit').click()`);
+    await waitFor(() => cdp.evaluate(`!!document.querySelector('#pendingList [data-decision=approve]:enabled') &&
+      $('pendingList').innerText.includes('unrelated-session.txt')`), 'only the sandboxed command reaches team approval', 30000);
+    await cdp.evaluate(`document.querySelector('#pendingList [data-decision=approve]').click()`);
+    await waitFor(() => cdp.evaluate(`$('transcriptList').innerText.includes('Team isolation verified.')`), 'verified team sandbox', 30000);
+    assert.equal(await cdp.evaluate(`state.selectedDetail.team.sharing`), 'private');
+    await cdp.evaluate(`$('teamAccess').click()`);
+    await runAccessibilityScan(cdp, 'team task permissions');
+    await cdp.evaluate(`$('teamShare').querySelector('input[value=read]').click(); $('teamShare').querySelector('form').requestSubmit()`);
+    await see(`!$('teamShare').open && state.selectedDetail.team.sharing === 'read'`, 'shared read-only task');
+    const shared = await cdp.evaluate(`state.selected`);
+    await cdp.evaluate(`$('teamAccount').click(); document.querySelector('[data-tab=members]').click()`);
+    await see(`!!$('teamAdd')`, 'roster');
+    await runAccessibilityScan(cdp, 'team membership');
+    await cdp.evaluate(`(() => {
+      $('teamAdd').click();
+      $('teamInvite-login').value = 'reader';
+      $('teamInvite').elements.role.value = 'viewer';
+      $('teamInvite').requestSubmit();
+    })()`);
+    await see(`!!$('teamInviteURL')`, 'new invitation');
+    const next = await cdp.evaluate(`$('teamInviteURL').value`);
+    await cdp.evaluate(`$('teamPanel').close(); $('teamAccount').click(); $('teamLogout').click()`);
+    await see(`!!document.querySelector('#teamLogin-login:not([readonly])')`, 'logout');
+    await cdp.send('Page.navigate', {url:next});
+    await see(`!!document.querySelector('#teamLogin-name') && !location.hash && $('teamLogin-login').value === 'reader'`, 'second account');
+    await activate();
+    await see(`document.body.dataset.teamRole === 'viewer' && $('teamAccount') && state.serviceInfo`, 'viewer home');
+    assert.equal(await cdp.evaluate(`$('quickIntakeForm').getClientRects().length + $('navCompose').getClientRects().length`), 0);
+    await runAccessibilityScan(cdp, 'team read-only home');
+    await cdp.send('Page.navigate', {url:url+'/coder/console/#tasks/'+shared});
+    await see(`$('transcriptList').innerText.includes('Team isolation verified.') &&
+      $('transcriptList').innerText.includes('@admin') && !$('teamReadOnly').hidden`, 'author on a shared task');
+    assert.equal(await cdp.evaluate(`$('revisionForm').getClientRects().length + $('openSessionLogs').getClientRects().length`), 0);
+    await runAccessibilityScan(cdp, 'team shared task');
+    await cdp.evaluate(`$('teamAccount').click()`);
+    assert.equal(await cdp.evaluate(`!!document.querySelector('[data-tab=members]')`), false);
+    await cdp.evaluate(`$('teamLogout').click()`);
+    await see(`!!document.querySelector('#teamLogin-login:not([readonly])')`, 'viewer signed out');
+    await cdp.send('Page.navigate', {url:invitation});
+    await see(`!!document.querySelector('.team-login .team-error:not(:empty)') && !$('teamLogin') && !location.hash`, 'invite cannot be reused');
+    log('team invitations, session changes and viewer permissions verified');
+  } finally {
+    await stopChild(child);
+  }
+}
+
 async function testPairedHost(cdp, tmp, model) {
   const port = await freePort();
   const base = 'http://127.0.0.1:' + port;
@@ -2503,7 +2593,9 @@ async function testPairedHost(cdp, tmp, model) {
 }
 
 
-async function startModelFixture() {
+async function startModelFixture(tmp) {
+  const marker = path.join(tmp, 'unrelated-session.txt');
+  fs.writeFileSync(marker,'unrelated test fixture');
   // The fixture is intentionally small but real: coder's worker uses the
   // production OpenAI streaming adapter against it. Two sequential tool calls
   // also exercise the same use/result/use/result activity shape that long real
@@ -2539,7 +2631,21 @@ async function startModelFixture() {
         });
       const userText = userInputs.join('\n');
       // The current operator message can be followed by quoted earlier goals.
-      if (userInputs.some(text => text.endsWith('LOCAL_CONTEXT_CONFIRM'))) {
+      if (userText.includes('TEAM_WORKSPACE_CHECK')) {
+        const results = payload.messages.filter(row => row.role === 'tool').map(row => JSON.stringify(row.content));
+        const call = (id, args) => writeChatCompletion(response, {role:'assistant',tool_calls:[{
+          index:0,type:'function',id,function:{name:'bash',arguments:JSON.stringify(args)},
+        }]},'tool_calls');
+        if (!results.length) {
+          call('team-denied',{outside_sandbox:true,command:'echo outside',justification:'Test workspace restrictions'});
+        } else if (results.length === 1 && results[0].includes('denied by policy')) {
+          const file = "'" + marker.replaceAll("'", "'\\''") + "'";
+          call('team-check',{command:'if cat ' + file + ' >/dev/null 2>&1; then echo readable; else echo isolated; fi'});
+        } else {
+          const isolated = results.length === 2 && results[1].includes('isolated') && results[1].includes('exit code: 0');
+          writeChatCompletion(response,{role:'assistant',content:isolated ? 'Team isolation verified.' : 'Isolation failed.'},'stop');
+        }
+      } else if (userInputs.some(text => text.endsWith('LOCAL_CONTEXT_CONFIRM'))) {
         const ok=userText.includes('PROJECT_ROUND_TRIP') && userText.includes('Project changes ready.') && !userText.includes('cat feature.txt extra.txt');
         writeChatCompletion(response,{role:'assistant',content:ok ? 'Received original goal and progress.' : 'Missing project context.'},'stop');
       } else if (userText.includes('PROJECT_ROUND_TRIP')) {
@@ -2867,7 +2973,7 @@ async function main() {
     const browseRepo = path.join(home, 'Projects', 'ui-e2e');
     fs.mkdirSync(path.dirname(browseRepo));
     run('git', ['clone','-q','--local',fixtureRepo,browseRepo]);
-    modelFixture = await startModelFixture();
+    modelFixture = await startModelFixture(tmp);
     const serviceOut = fs.openSync(serviceLog, 'w');
     service = spawn(path.join(tmp, 'coder'), [
       'serve', '--addr', '127.0.0.1:' + port, '--browser-approval', 'terminal', '--workers', '0', '--issue-poll-interval', '0',
@@ -2921,8 +3027,9 @@ async function main() {
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+    await testTeamConsole(cdp, tmp, modelFixture);
     await cdp.send('Page.navigate', { url: baseURL + '/coder/console/' });
-    await waitFor(async () => await cdp.evaluate(`document.readyState === 'complete' && !document.body.classList.contains('browser-unverified')`), 'console document load');
+    await waitFor(async () => await cdp.evaluate(`document.readyState === 'complete' && !document.body.dataset.team && !document.body.classList.contains('browser-unverified')`), 'console document load');
     log('console loaded');
 
     assert.deepEqual(await cdp.evaluate(`[!$('browserSetup').hidden, $('manualSteps').hidden, $('browserRemember').checked, !!window.crypto?.subtle]`),

@@ -22,6 +22,7 @@ import (
 	"unicode"
 
 	"github.com/threads3/coder/internal/safety"
+	"github.com/threads3/coder/internal/team"
 	"github.com/threads3/coder/internal/workspace"
 )
 
@@ -114,7 +115,7 @@ func (c serviceControl) uploadIntakeFile(w http.ResponseWriter, r *http.Request)
 		writeServiceFieldError(w, http.StatusBadRequest, "file", "upload_name_invalid", err.Error())
 		return
 	}
-	if r.Context().Value(pairedDeviceKey{}) == true && !allowedAgentFile(name) {
+	if (c.team != nil || r.Context().Value(pairedDeviceKey{}) == true) && !allowedAgentFile(name) {
 		writeServiceFieldError(w, 400, "file", "protected_attachment", "remove the protected attachment before sending")
 		return
 	}
@@ -146,6 +147,14 @@ func (c serviceControl) uploadIntakeFile(w http.ResponseWriter, r *http.Request)
 		_ = os.RemoveAll(dir)
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("stage upload bytes: %w", err))
 		return
+	}
+	if c.team != nil {
+		me, ok := team.Actor(r.Context())
+		if !ok || c.team.RecordUpload(r.Context(), me, id) != nil {
+			_ = os.RemoveAll(dir)
+			writeServiceError(w, 403, errors.New("cannot register account upload"))
+			return
+		}
 	}
 	digest := sha256.Sum256(content)
 	writeServiceJSON(w, http.StatusOK, serviceUploadResponse{ID: id, Name: name, Size: len(content), Digest: hex.EncodeToString(digest[:])})

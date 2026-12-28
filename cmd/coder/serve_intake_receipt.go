@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/team"
 	"github.com/threads3/coder/internal/workspace"
 )
 
@@ -55,6 +56,16 @@ func intakeDigest(req serviceIntakeRequest) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Browser request IDs are selected by untrusted clients. Scope both the
+// on-disk receipt and its lock without changing the public idempotency key.
+func intakeStorageKey(owner, key string) string {
+	if owner == "" {
+		return key
+	}
+	hash := sha256.Sum256([]byte(owner + ":" + key))
+	return hex.EncodeToString(hash[:])
+}
+
 func (c serviceControl) intakePath(key string) string {
 	return filepath.Join(c.state, "threads3", "sessions", "service", "intake-receipts", key+".json")
 }
@@ -80,7 +91,12 @@ func (c serviceControl) existingIntake(w http.ResponseWriter, r *http.Request, r
 }
 
 func (c serviceControl) readIntake(w http.ResponseWriter, r *http.Request, key, digest string) bool {
-	raw, err := os.ReadFile(c.intakePath(key))
+	me, ok := team.Actor(r.Context())
+	if c.team != nil && !ok {
+		writeServiceError(w, 403, errors.New("team identity required"))
+		return true
+	}
+	raw, err := os.ReadFile(c.intakePath(intakeStorageKey(me.ID, key)))
 	if os.IsNotExist(err) {
 		return false
 	}
@@ -126,7 +142,8 @@ func (c serviceControl) readIntake(w http.ResponseWriter, r *http.Request, key, 
 // Keep the lock only for the check-and-reserve step (including across service
 // processes). A retransmission never starts a second checkout or prompt.
 func (c serviceControl) reserveIntake(w http.ResponseWriter, r *http.Request, req serviceIntakeRequest, task string) bool {
-	unlock, err := workspace.LockProvisioningCache(r.Context(), c.state, "intake"+req.RequestID)
+	key := intakeStorageKey(req.teamOwner, req.RequestID)
+	unlock, err := workspace.LockProvisioningCache(r.Context(), c.state, "intake"+key)
 	if err != nil {
 		if workspace.LockInUse(err) {
 			writeServiceJSON(w, 202, map[string]string{"status": "preparing", "request_id": req.RequestID})
@@ -139,7 +156,18 @@ func (c serviceControl) reserveIntake(w http.ResponseWriter, r *http.Request, re
 	if c.existingIntake(w, r, req) {
 		return false
 	}
-	path := c.intakePath(req.RequestID)
+	if c.team != nil {
+		me, ok := team.Actor(r.Context())
+		ids := make([]string, 0, len(req.Uploads))
+		for _, file := range req.Uploads {
+			ids = append(ids, file.ID)
+		}
+		if !ok || me.ID != req.teamOwner || c.team.Reserve(r.Context(), me, task, ids) != nil {
+			writeServiceFieldError(w, 403, "file", "team_admission_denied", "verify your account and upload attachments again")
+			return false
+		}
+	}
+	path := c.intakePath(key)
 	entry := intakeReservation{Task: task, Created: time.Now().UTC(), Digest: intakeDigest(req), Cloning: req.CloneURL != ""}
 	data, _ := json.Marshal(entry)
 	if os.MkdirAll(filepath.Dir(path), 0700) != nil || workspace.WriteFileAtomic(path, data) != nil {
@@ -153,5 +181,5 @@ func (c serviceControl) failIntake(req serviceIntakeRequest, task string) {
 	data, _ := json.Marshal(intakeReservation{Task: task, Created: time.Now().UTC(), Digest: intakeDigest(req), Failed: true})
 	// If recording failure fails, keep the reservation uncertain. Never advise
 	// resubmission based on an unavailable or unverified record.
-	_ = workspace.WriteFileAtomic(c.intakePath(req.RequestID), data)
+	_ = workspace.WriteFileAtomic(c.intakePath(intakeStorageKey(req.teamOwner, req.RequestID)), data)
 }

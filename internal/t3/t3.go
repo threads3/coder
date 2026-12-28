@@ -70,6 +70,8 @@ func (b Budget) framework() (deep.BudgetConfig, bool) {
 }
 
 type Config struct {
+	// Team requires restricted reads for every command, even after approval.
+	Team bool
 	// EmptyWorkspace is launch provenance. The workspace may now contain files.
 	EmptyWorkspace                                        bool
 	Workdir, ConfigDir, Model, ApprovalMode, GitCommonDir string
@@ -536,7 +538,7 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 	// Threads3's restricted read profile even when networking is off. It
 	// retains toolchains, the workspace, scratch and explicit read grants
 	// without making unrelated host files available to subprocesses.
-	if mode == code.ModeAuto {
+	if mode == code.ModeAuto || cfg.Team {
 		env.Sandbox.RestrictReads = true
 	}
 	permissions, err := installSafetyPolicy(env, cfg.Policy, cfg.SafetyShadowRoots)

@@ -26,6 +26,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/threads3/coder/internal/t3"
+	"github.com/threads3/coder/internal/team"
 	"github.com/threads3/coder/internal/workspace"
 )
 
@@ -35,12 +36,13 @@ import (
 // navigation. Every data endpoint behind the UI still requires the operator
 // token or an approved local browser session.
 //
-//go:embed console.html console.js console_browser.js console_select.js console_table.js console_table_review.js console_files.js console_sources.js console_bundle.js console_question.js console_log_content.js console_logs.js console_branches.js console_brief.js console_reader.js console_attachments.js console_receipts.js console_review.js console_terminal.js console_preview.js console_cloud.js console_targets.js console_projects.js console_handoff.js console_git.js console_studio.js console_acceptance.js console_markdown.js console_i18n.js console.css
+//go:embed console.html console.js console_browser.js console_team.js console_team.css console_select.js console_table.js console_table_review.js console_files.js console_sources.js console_bundle.js console_question.js console_log_content.js console_logs.js console_branches.js console_brief.js console_reader.js console_attachments.js console_receipts.js console_review.js console_terminal.js console_preview.js console_cloud.js console_targets.js console_projects.js console_handoff.js console_git.js console_studio.js console_acceptance.js console_markdown.js console_i18n.js console.css
 var consoleAssets embed.FS
 
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 type serviceTaskSummary struct {
+	Team                *team.Access             `json:"team,omitempty"`
 	RecordUpdatedMS     int64                    `json:"record_updated_ms,omitempty"`
 	TaskID              string                   `json:"task_id"`
 	Agent               string                   `json:"agent"`
@@ -173,6 +175,7 @@ type serviceArtifactsSummary struct {
 }
 
 type serviceTaskDetailResponse struct {
+	TeamAuthors   map[string]team.Author  `json:"team_authors,omitempty"`
 	ProjectReturn *projectReminder        `json:"project_return,omitempty"`
 	ProjectNotes  map[string]*projectNote `json:"project_notes,omitempty"`
 	Brief         *t3.TaskBrief           `json:"brief,omitempty"`
@@ -297,9 +300,9 @@ func (c serviceControl) serveConsoleAsset(w http.ResponseWriter, r *http.Request
 	switch name {
 	case "console.html":
 		contentType = "text/html; charset=utf-8"
-	case "console.js", "console_browser.js", "console_select.js", "console_table.js", "console_table_review.js", "console_files.js", "console_sources.js", "console_bundle.js", "console_question.js", "console_log_content.js", "console_logs.js", "console_branches.js", "console_brief.js", "console_reader.js", "console_attachments.js", "console_receipts.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_targets.js", "console_projects.js", "console_handoff.js", "console_git.js", "console_studio.js", "console_acceptance.js", "console_markdown.js", "console_i18n.js":
+	case "console.js", "console_browser.js", "console_team.js", "console_select.js", "console_table.js", "console_table_review.js", "console_files.js", "console_sources.js", "console_bundle.js", "console_question.js", "console_log_content.js", "console_logs.js", "console_branches.js", "console_brief.js", "console_reader.js", "console_attachments.js", "console_receipts.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_targets.js", "console_projects.js", "console_handoff.js", "console_git.js", "console_studio.js", "console_acceptance.js", "console_markdown.js", "console_i18n.js":
 		contentType = "text/javascript; charset=utf-8"
-	case "console.css":
+	case "console.css", "console_team.css":
 		contentType = "text/css; charset=utf-8"
 	default:
 		http.NotFound(w, r)
@@ -319,6 +322,11 @@ func (c serviceControl) serveConsoleAsset(w http.ResponseWriter, r *http.Request
 	w.Header().Set("X-Coder-Service", "coder")
 	policy := consoleCSP
 	if name == "console.html" {
+		if c.team != nil {
+			raw = bytes.Replace(raw, []byte("<body "), []byte(`<body data-team="true" `), 1)
+			raw = bytes.Replace(raw, []byte(`<script src="./console_browser.js" defer></script>`), []byte(`<link rel="stylesheet" href="./console_team.css">
+  <script src="./console_team.js" defer></script>`), 1)
+		}
 		if port := c.guidedLoginPort(); port != 0 {
 			raw = bytes.Replace(raw, []byte(`${CODER_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/coder}`),
 				[]byte(fmt.Sprintf(`$HOME/.coder-agent-%d/state`, port)), 1)
@@ -560,6 +568,10 @@ func (c serviceControl) remoteWorkspace(ctx context.Context, id string) (t3.Serv
 // Console rendering must remain useful while one worktree is temporarily moved
 // or broken; the detail endpoint performs the stricter workspace.Open check.
 func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
+	if c.team != nil {
+		c.teamTasks(w, r)
+		return
+	}
 	items, warnings := workspace.ListPartial(c.state)
 	out := serviceTasksResponse{Tasks: make([]serviceTaskSummary, 0, len(items))}
 	assignmentRows, assignmentErr := c.service.ListWorkerAssignments(r.Context())
@@ -632,6 +644,10 @@ func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
 		shown[assignment.Agent] = true
 		out.Tasks = append(out.Tasks, summarizeServiceAssignmentTask(assignment))
 	}
+	c.writeTaskList(w, r, out)
+}
+
+func (c serviceControl) writeTaskList(w http.ResponseWriter, r *http.Request, out serviceTasksResponse) {
 	// Session titles are derived in one bounded SQL read after the inventory is
 	// assembled. A title failure must not hide the authoritative task list: it
 	// is cosmetic metadata, and the console still has repository/task-ID
@@ -642,7 +658,9 @@ func (c serviceControl) tasks(w http.ResponseWriter, r *http.Request) {
 	}
 	openingPrompts, err := c.service.OpeningOperatorPrompts(r.Context(), visibleTaskIDs)
 	if err != nil {
-		out.Warnings = append(out.Warnings, "session titles unavailable: "+err.Error())
+		if c.team == nil {
+			out.Warnings = append(out.Warnings, "session titles unavailable: "+err.Error())
+		}
 	} else {
 		openingTitles := make(map[string]string, len(openingPrompts))
 		for _, opening := range openingPrompts {
