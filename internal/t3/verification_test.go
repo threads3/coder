@@ -109,6 +109,13 @@ func TestVerificationHandoffRepairsAndRechecks(t *testing.T) {
 	var n atomic.Int32
 	msg := transfer("Continue the report.")
 	s := interactiveFixtureAt(t, work, "auto", func(w http.ResponseWriter, _ *http.Request, r modelRequest) {
+		if strings.Contains(requestSystemText(r), "Independent outcome check") {
+			if len(r.Tools) != 0 {
+				t.Error("reviewer may not act")
+			}
+			sseReply(w, map[string]any{"content": `{"status":"verified","note":"The independent test passed on this machine."}`}, "stop")
+			return
+		}
 		if !strings.Contains(requestSystemText(r), "taking over transferred work") {
 			t.Error("missing takeover instruction")
 		}
@@ -163,7 +170,7 @@ func TestVerificationHandoffRepairsAndRechecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	state, err := projectAcceptance(entries)
-	if err != nil || state.handoff == nil || !state.handoff.Test || state.retries != 2 || len(state.evidence) != 2 || state.evidence[0].entry == state.evidence[1].entry || !state.passed() || state.rows[0].Receipts[0].Entry != state.evidence[1].entry {
+	if err != nil || state.handoff == nil || !state.handoff.Test || state.review == nil || state.review.Status != "verified" || state.retries != 2 || len(state.evidence) != 2 || state.evidence[0].entry == state.evidence[1].entry || !state.passed() || state.rows[0].Receipts[0].Entry != state.evidence[1].entry {
 		t.Fatalf("unconfirmed repair: %+v %v", state, err)
 	}
 }
@@ -320,7 +327,7 @@ func TestVerificationClaimBoundaries(t *testing.T) {
 		}
 	}
 	for _, text := range []string{
-		"Done.", "All set.", "Everything is ready.", "All tests passed with no failures.", "I ran the job. The task is complete.",
+		"Done.", "All set.", "Verified the report.", "核验完成。", "Everything is ready.", "All tests passed with no failures.", "I ran the job. The task is complete.",
 		"Tests failed previously, but **all tests passed** now.", "The file was created.",
 		"问题已解决。", "我已经处理完了。", "改好了。", "全部搞定。", "测试均已通过。", "任务已经完成。", "已修复，6 项单测全部通过。", "测试通过了，没有失败。", "验收完成", "已提交代码。", "缓存已删除。",
 	} {

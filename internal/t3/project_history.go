@@ -3,6 +3,7 @@ package t3
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/threads3/threads3/deep"
@@ -116,7 +117,7 @@ func (h *ProjectHistory) project(path []log.Entry, boundary string) ([]string, e
 						parts = nil
 						break
 					}
-					if b.Type == schema.BlockText && b.Text != "" {
+					if b.Type == schema.BlockText && !internalTurn(b.Source) && b.Text != "" {
 						parts = append(parts, b.Text)
 					}
 				}
@@ -167,7 +168,27 @@ func (h *ProjectHistory) project(path []log.Entry, boundary string) ([]string, e
 			return nil, err
 		}
 		for _, row := range state.rows {
-			h.Checks = append(h.Checks, ProjectCheck{Goal: row.Goal, Status: row.Status, Method: row.Method})
+			status := row.Status
+			if state.waitingReview() && status == "passed" {
+				status = "pending"
+			}
+			h.Checks = append(h.Checks, ProjectCheck{Goal: row.Goal, Status: status, Method: row.Method})
+		}
+		// Carry bounded obligations only. A correction retires an earlier
+		// outcome. No observations or file fingerprints cross machines.
+		prior := state.prior
+		if state.contract != nil {
+			prior = state.contract.Keep
+		}
+		for _, g := range prior {
+			if slices.ContainsFunc(h.Checks, func(r ProjectCheck) bool { return r.Goal == g.Goal }) {
+				continue
+			}
+			if len(h.Checks) >= 8 {
+				h.Shortened = true
+				break
+			}
+			h.Checks = append(h.Checks, ProjectCheck{Goal: g.Goal, Method: g.Method, Status: "pending"})
 		}
 	}
 	if !found {

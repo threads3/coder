@@ -24,22 +24,28 @@ const (
 )
 
 type criterion struct {
-	Goal        string `json:"goal" desc:"A concise, observable final outcome in the user's language, not a process step."`
-	Method      string `json:"method" desc:"test (shell assertion or test suite), page (check_page), or file (read_file)."`
-	Width       int    `json:"width,omitempty" desc:"Page goal only. Required viewport width if requested (320 to 1920)."`
-	Download    bool   `json:"download,omitempty" desc:"Page goal only. Require an actual checked download, not just a visible button."`
-	ExportFile  string `json:"export_file,omitempty" desc:"Page goal only. For download:true alongside a detail CSV, give its workspace-root filename. Compare the full download after reset, every byte."`
-	ExportScope string `json:"export_scope,omitempty" desc:"For download:true without a companion file, describe the row selection, columns and why no saved CSV applies, in the user's language. Do not guess counts before computing them."`
+	Window      *sourceWindow `json:"window,omitempty" desc:"Optional web goal check of source coverage or publication date. Use for time-sensitive checks."`
+	Derive      *derivation   `json:"derive,omitempty" desc:"Optional independent calculation for a file goal. Recompute one report value from a raw table on each check."`
+	Goal        string        `json:"goal" desc:"A concise, observable final outcome in the user's language, not a process step."`
+	Method      string        `json:"method" desc:"test (shell assertion or test suite), page (check_page), file (read_file), or web (web_fetch body, not search snippets)."`
+	Width       int           `json:"width,omitempty" desc:"Page goal only. Required viewport width if requested (320 to 1920)."`
+	Download    bool          `json:"download,omitempty" desc:"Page goal only. Require an actual checked download, not just a visible button."`
+	ExportFile  string        `json:"export_file,omitempty" desc:"Page goal only. For download:true alongside a detail CSV, give its workspace-root filename. Compare the full download after reset, every byte."`
+	ExportScope string        `json:"export_scope,omitempty" desc:"For download:true without a companion file, describe the row selection, columns and why no saved CSV applies, in the user's language. Do not guess counts before computing them."`
 }
 
 type acceptancePlan struct {
-	Criteria []criterion `json:"criteria" desc:"1 to 8 distinct outcomes. Do not include id. Coder assigns ids in order from 1."`
+	Criteria  []criterion   `json:"criteria" desc:"1 to 8 distinct outcomes. Do not include id. Coder assigns ids in order from 1."`
+	Preserve  []string      `json:"preserve,omitempty" desc:"Existing source, independent test or other workspace-relative files that must stay byte-identical throughout this change."`
+	Edits     []exactEdit   `json:"edits,omitempty" desc:"For a precise local edit, predict the only allowed text replacements in order. This checks the file, it does not edit it."`
+	Supersede []replacement `json:"supersede,omitempty" desc:"Earlier outcomes replaced by the new instruction. Other requirements stay in context by default."`
+	Review    bool          `json:"review,omitempty" desc:"Request an isolated second reading of the evidence for complex logic, ambiguity or high-impact changes."`
 }
 
 type assertion struct {
 	ID         int    `json:"id" desc:"Criterion id, starting at 1. Repeat the id to require several assertions together."`
 	Evidence   int    `json:"evidence,omitempty" desc:"Omit for automatic matching to the only current result of this method. Otherwise use the exact number from the result, e.g. 7 for E7."`
-	Match      string `json:"match,omitempty" desc:"Exact trimmed test output line, literal file text, or literal inspect text/download sample at step. Never copy a hash."`
+	Match      string `json:"match,omitempty" desc:"Exact trimmed test output line, literal file or source text, or literal inspect text/download sample at step. Never copy a hash."`
 	Step       int    `json:"step,omitempty" desc:"1-based check_page step for inspect or download."`
 	Count      *int   `json:"count,omitempty" desc:"Expected number of matched elements in an inspect step."`
 	CSVRows    *int   `json:"csv_rows,omitempty" desc:"Expected CSV data records after the header. Use with csv_columns and match on the same download step. Derive from independent inputs."`
@@ -61,19 +67,20 @@ type acceptanceCheck struct {
 // A receipt links to the immutable result occurrence, not just a provider
 // call id (which can be reused). Never copy raw tool output into a new log.
 type receipt struct {
-	Entry      string `json:"entry"`
-	Call       string `json:"call"`
-	Step       int    `json:"step,omitempty"`
-	Width      int    `json:"width,omitempty"`
-	Count      *int   `json:"count,omitempty"`
-	CSVRows    *int   `json:"csv_rows,omitempty"`
-	CSVColumns *int   `json:"csv_columns,omitempty"`
-	BOM        bool   `json:"bom,omitempty"`
-	ExactFile  string `json:"exact_file,omitempty"`
-	Status     string `json:"status"`
-	Issue      string `json:"issue,omitempty"`
-	Line       int    `json:"line,omitempty"` // 1-based line in the trimmed tool output.
-	Text       bool   `json:"text,omitempty"`
+	Anchor     *fileAnchor `json:"anchor,omitempty"`
+	Entry      string      `json:"entry"`
+	Call       string      `json:"call"`
+	Step       int         `json:"step,omitempty"`
+	Width      int         `json:"width,omitempty"`
+	Count      *int        `json:"count,omitempty"`
+	CSVRows    *int        `json:"csv_rows,omitempty"`
+	CSVColumns *int        `json:"csv_columns,omitempty"`
+	BOM        bool        `json:"bom,omitempty"`
+	ExactFile  string      `json:"exact_file,omitempty"`
+	Status     string      `json:"status"`
+	Issue      string      `json:"issue,omitempty"`
+	Line       int         `json:"line,omitempty"` // 1-based line in the trimmed tool output.
+	Text       bool        `json:"text,omitempty"`
 }
 
 type checkRow struct {
@@ -85,13 +92,16 @@ type checkRow struct {
 }
 
 type acceptanceEvent struct {
-	Kind              string         `json:"kind"`
-	Call              string         `json:"call,omitempty"`
-	Rows              []checkRow     `json:"rows,omitempty"`
-	Reason            string         `json:"reason,omitempty"`
-	Handoff           *handoffChecks `json:"handoff,omitempty"`
-	Withheld          bool           `json:"withheld,omitempty"`
-	WithheldTestClaim bool           `json:"withheld_test_claim,omitempty"`
+	Lost              []string            `json:"changed_requirements,omitempty"`
+	Contract          *acceptanceContract `json:"contract,omitempty"`
+	Review            *outcomeReview      `json:"review,omitempty"`
+	Kind              string              `json:"kind"`
+	Call              string              `json:"call,omitempty"`
+	Rows              []checkRow          `json:"rows,omitempty"`
+	Reason            string              `json:"reason,omitempty"`
+	Handoff           *handoffChecks      `json:"handoff,omitempty"`
+	Withheld          bool                `json:"withheld,omitempty"`
+	WithheldTestClaim bool                `json:"withheld_test_claim,omitempty"`
 }
 
 var acceptanceLog = log.Register[acceptanceEvent]("coder.acceptance", func(e acceptanceEvent) error {
@@ -102,6 +112,10 @@ var acceptanceLog = log.Register[acceptanceEvent]("coder.acceptance", func(e acc
 		}
 	case "unverified":
 		if e.Reason != "" && len(e.Rows) == 0 {
+			return nil
+		}
+	case "inspection":
+		if e.Review != nil && len(e.Rows) == 0 {
 			return nil
 		}
 	case "change", "retry", "defer":
@@ -116,7 +130,7 @@ var acceptanceLog = log.Register[acceptanceEvent]("coder.acceptance", func(e acc
 	return fmt.Errorf("invalid acceptance event %q", e.Kind)
 })
 
-func planTool() tool.Tool {
+func (f workspaceFiles) planTool() tool.Tool {
 	return tool.Typed(tool.Spec{Name: planAcceptance, Version: "1", Effect: tool.EffectReadOnly, Description: "Before implementing multi-step work, define observable acceptance criteria from the user request. Once per user message. Replaces todo planning for these tasks."}, func(ctx context.Context, c tool.Call, in acceptancePlan) (tool.Result, error) {
 		s, err := stateForCheck(ctx, c)
 		if err != nil {
@@ -138,8 +152,16 @@ func planTool() tool.Tool {
 				}
 				row.Download = true
 			}
-			if !shortLabel(row.Goal) || seen[row.Goal] || !slices.Contains([]string{"test", "page", "file"}, row.Method) {
-				return tool.TextResult("Use distinct single-line goals up to 200 characters and a method of test, page or file.", true), nil
+			if !shortLabel(row.Goal) || seen[row.Goal] || !slices.Contains([]string{"test", "page", "file", "web"}, row.Method) {
+				return tool.TextResult("Use distinct single-line goals up to 200 characters and a method of test, page, web or file.", true), nil
+			}
+			if row.Window != nil {
+				if row.Method != "web" {
+					return tool.TextResult("Only web goals can have a source window.", true), nil
+				}
+				if err := row.Window.validate(); err != nil {
+					return tool.TextResult(err.Error(), true), nil
+				}
 			}
 			if row.Width != 0 && (row.Width < 320 || row.Width > 1920) ||
 				row.ExportFile != "" && !csvName(row.ExportFile) ||
@@ -155,12 +177,20 @@ func planTool() tool.Tool {
 		if !s.handoff.covers(s.rows) {
 			return tool.TextResult("Plan not saved. Keep the transferred verification methods for the applicable outcomes."+s.handoff.required()+" Resend the complete plan, or explain the scope change without claiming verification.", true), nil
 		}
+		if err := s.setContract(ctx, f.forCall(c), in); err != nil {
+			return tool.TextResult("Plan not saved. "+err.Error()+". Revise the check or use ordinary tools under the existing permissions.", true), nil
+		}
 		return s.commit(ctx, "plan")
 	})
 }
 
 func csvName(name string) bool {
 	return shortLabel(name) && workspaceBaseName(name) && strings.EqualFold(filepath.Ext(name), ".csv")
+}
+
+func compactLabel(v string, n int) string {
+	r := []rune(strings.Join(strings.Fields(v), " "))
+	return string(r[:min(n, len(r))])
 }
 
 func shortLabel(v string) bool {
@@ -177,6 +207,8 @@ func (f workspaceFiles) checkTool() tool.Tool {
 		if err := s.evaluate(in.Checks); err != nil {
 			return tool.TextResult(err.Error()+s.summary(), true), nil
 		}
+		s.checkContract(ctx, f.forCall(c))
+		s.scheduleReview()
 		return s.commit(ctx, "check")
 	})
 }
@@ -253,7 +285,11 @@ func (s *acceptanceState) evaluate(checks []assertion) error {
 			if method == "file" && s.onlyTest() {
 				method = "test"
 			}
-			for j := s.retired; j < len(s.evidence); j++ {
+			start := s.retired
+			if method == "web" {
+				start = 0
+			}
+			for j := start; j < len(s.evidence); j++ {
 				if s.evidence[j].method == method {
 					if a.Evidence != 0 {
 						a.Evidence = 0
@@ -291,8 +327,15 @@ func (s *acceptanceState) evaluate(checks []assertion) error {
 			}
 		}
 		status, reason, line := ev.evaluate(a)
+		if status == "passed" && row.Window != nil {
+			if issue, detail := row.Window.check(ev.text, ev.retrieved); issue != "" {
+				status, reason = "failed", issue
+				s.details = append(s.details, fmt.Sprintf("Goal %d: %s", a.ID, detail))
+			}
+		}
 		row.Receipts = append(row.Receipts, receipt{
-			Entry: ev.entry, Call: ev.call, Step: a.Step, Width: a.Width, Count: a.Count, Line: line,
+			Anchor: anchorFor(ev, line),
+			Entry:  ev.entry, Call: ev.call, Step: a.Step, Width: a.Width, Count: a.Count, Line: line,
 			CSVRows: a.CSVRows, CSVColumns: a.CSVColumns,
 			BOM: a.BOM, Text: strings.TrimSpace(a.Match) != "", ExactFile: a.ExactFile, Status: status, Issue: reason,
 		})
@@ -354,7 +397,14 @@ func (a assertion) coverage(method string, counts map[string]int) {
 }
 
 func (s acceptanceState) commit(ctx context.Context, kind string) (tool.Result, error) {
-	e, err := acceptanceLog.New(acceptanceEvent{Kind: kind, Rows: s.rows})
+	event := acceptanceEvent{Kind: kind, Rows: s.rows}
+	if kind == "plan" {
+		event.Contract = s.contract
+	} else {
+		event.Review = s.review
+		event.Lost = s.lost
+	}
+	e, err := acceptanceLog.New(event)
 	if err != nil {
 		return tool.Result{}, err
 	}
@@ -398,7 +448,19 @@ func (s acceptanceState) commit(ctx context.Context, kind string) (tool.Result, 
 			fmt.Fprintln(&b, "  Recheck all previous assertions for this id together. Required:", row.Required)
 		}
 	}
-	if kind == "check" && s.unfinished() {
+	if kind == "plan" {
+		for i, ev := range s.evidence {
+			if ev.method == "web" {
+				fmt.Fprintf(&b, "Web source E%d: %s\n", i+1, ev.path)
+			}
+		}
+	}
+	for _, detail := range s.details {
+		fmt.Fprintln(&b, detail)
+	}
+	if kind == "check" && s.waitingReview() {
+		b.WriteString("Observations matched. An independent check against the original requirements is pending.")
+	} else if kind == "check" && s.unfinished() {
 		b.WriteString(s.summary() + s.repairAdvice())
 	} else if kind == "check" && !slices.ContainsFunc(s.rows, func(row checkRow) bool { return row.Status != "passed" }) {
 		// A long run can put the system guidance far from the actual
@@ -425,6 +487,20 @@ func (s acceptanceState) repairAdvice() string {
 		}
 	}
 	var b strings.Builder
+	for _, row := range s.rows {
+		switch row.Reason {
+		case "match":
+			b.WriteString("\nUse one exact trimmed output line for each test comparison. For a saved file, use a short literal excerpt from read_file. Do not rerun an already successful validator just to change the assertion.")
+		case "value":
+			b.WriteString("\nThe saved value differs from an independent calculation. Check the source filter and units, correct the result if in scope, read it and compare again.")
+		case "source":
+			b.WriteString("\nA pinned input or independent test changed or is inaccessible. Inspect the difference. Never overwrite user changes to force a pass.")
+		case "target":
+			b.WriteString("\nRead the saved target via read_file and check its actual value. The planned capture must identify exactly one complete number.")
+		case "scope_change":
+			b.WriteString("\nThe result differs outside the planned replacement or the edit is incomplete. Check the current diff and preserve unrelated user changes.")
+		}
+	}
 	if tests {
 		b.WriteString("\nRun all safe final tests in ONE bash call, e.g. suiteA && suiteB. Separate calls invalidate one another. No trailing listing, hash command, pipe or echo. Cite each actual output line using the SAME new evidence number. Do not repeat side effects.")
 	}

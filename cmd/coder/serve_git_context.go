@@ -282,7 +282,7 @@ func (p *projectContext) valid() bool {
 		}
 	}
 	for _, r := range p.Checks {
-		if !fits(r.Goal, 320) || !slices.Contains([]string{"", "test", "file", "page"}, r.Method) {
+		if !fits(r.Goal, 320) || !slices.Contains([]string{"", "test", "file", "page", "web"}, r.Method) {
 			return false
 		}
 		switch r.Status {

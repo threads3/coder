@@ -32,7 +32,7 @@ var (
 	wholeSuiteClaim = regexp.MustCompile(`(?i)\b(?:all (?:the )?(?:(?:unit|integration) )?tests|(?:full|entire|whole) test suite)\b` +
 		`|(?:全量|全部|所有|全套)(?:单元测试|测试|单测|用例)|^(?:单元测试|测试|单测|用例)(?:已)?全[部数]通过`)
 	verifiedClaim = regexp.MustCompile(`(?i)\b(?:checks?|validation|verification)\s+(?:(?:has|have|is|are|was|were|all|now|successfully)\s+){0,3}(?:pass(?:es|ed|ing)?|succeeded|successful|green|ok)\b` +
-		`|\bpassed\s+(?:all\s+)?(?:\d+\s+)?checks?\b|(?:验收|检查|校验|验证|复验|复查)(?:\s|[项个条]|\d|已|均|全[部数]?|都|顺利|[:：/]){0,12}(?:通过|成功|完成|全绿)` +
+		`|\bpassed\s+(?:all\s+)?(?:\d+\s+)?checks?\b|(?:验收|检查|校验|验证|核验|复验|复查)(?:\s|[项个条]|\d|已|均|全[部数]?|都|顺利|[:：/]){0,12}(?:通过|成功|完成|全绿)` +
 		`|(?:已|全部)通过(?:了)?(?:所有|全部)?(?:验收|检查|验证|复验)|已(?:经)?(?:核实|验证完毕)`)
 	cleanupClaim = regexp.MustCompile(`(?i)\b(?:removed|deleted|cleared|cleaned up)\b|已(?:经)?(?:删除|移除|清理|清除|清空|删掉)` +
 		`|(?:清理|清除|删除|删掉|移除|清空)(?:了|成功|完成|完毕|干净)|(?:缓存|临时文件)(?:均已?|都已?|已)?(?:不存在|清理|删除)`)
@@ -51,7 +51,7 @@ var (
 	pushClaim   = regexp.MustCompile(`(?i)\bpushed\b|已(?:经)?(?:成功)?推送|推送(?:成功|完成|了代码)`)
 	doneClaim   = regexp.MustCompile(`(?i)^(?:(?:all\s+)?(?:done|complete|completed|finished|success|fixed|verified)|all\s+set)[.! ]*$` +
 		`|\b(?:task|work|job|update|command|request|everything|operation|implementation|cleanup|all steps)\s+(?:(?:is|has|been|was|now|successfully)\s+){0,4}(?:done|completed?|finished|succeeded|successful|verified|ready)\b` +
-		`|\b(?:i|we)(?:['’]ve| have)? (?:successfully )?(?:finished|completed|verified)\b` +
+		`|\b(?:i|we)(?:['’]ve| have)? (?:successfully )?(?:finished|completed|verified)\b|^(?:finished|completed|verified)\s+(?:the|this|your)\b` +
 		`|已(?:经)?(?:全部|成功|顺利)?(?:完成|搞定|处理好|处理完|解决|执行成功)|(?:操作|执行|任务|工作|修改|修复|处理|交接|交付|命令)(?:已|全部|均|顺利)?(?:成功|完成|完毕)|^(?:(?:全部)?(?:完成了?|搞定了?|改好了?|修好了?|处理完毕)|全部通过)$`)
 	claimMarkup = strings.NewReplacer("*", "", "`", "", "~", "")
 )

@@ -128,6 +128,18 @@ func reviewReturned(input json.RawMessage, output string) bool {
 // pass. Only check_acceptance and matching, current receipts can do that.
 func (s acceptanceState) verificationGap(c completionClaims) string {
 	p := s.proof
+	if s.waitingReview() || len(s.rows) == 0 && s.review != nil && s.review.Status != "verified" {
+		return "incomplete"
+	}
+	if len(s.prior) > 0 && p.changed && len(s.rows) == 0 && s.review == nil && c.any() {
+		return "incomplete"
+	}
+	if len(s.sources) == 0 && (s.webDenied || s.webFailures > 0 || s.searched) && (c.verified || c.complete && !p.observed) {
+		if s.webDenied {
+			return "not_run"
+		}
+		return "incomplete"
+	}
 	if c.any() && p.uncertain {
 		return "unknown"
 	}
@@ -152,7 +164,10 @@ func (s acceptanceState) verificationGap(c completionClaims) string {
 		}
 		return "tests"
 	}
-	if c.verified && !p.tested && !s.passed() {
+	// A reviewed readback can support a scoped verification statement.
+	// Claims about running tests still require test evidence above.
+	inspected := len(s.rows) == 0 && s.readback != nil && s.review != nil && s.review.Status == "verified"
+	if c.verified && !p.tested && !s.passed() && !inspected && (len(s.sources) == 0 || p.changed || len(s.rows) != 0) {
 		return "incomplete"
 	}
 	if c.commit && !p.commit || c.push && !p.push {
@@ -175,14 +190,14 @@ func (s acceptanceState) verificationGap(c completionClaims) string {
 	if c.complete && p.editedShell && !s.passed() {
 		return "edited"
 	}
-	if c.complete && !p.observed {
+	if c.complete && !p.observed && len(s.sources) == 0 {
 		return "unobserved"
 	}
 	return ""
 }
 
 func (s acceptanceState) passed() bool {
-	if len(s.rows) == 0 {
+	if len(s.rows) == 0 || s.waitingReview() {
 		return false
 	}
 	for _, r := range s.rows {
@@ -194,7 +209,7 @@ func (s acceptanceState) passed() bool {
 }
 
 func (s acceptanceState) needsVerification() bool {
-	return (s.handoff != nil || len(s.rows) > 0) && !s.passed() || s.proof.edited || s.proof.uncertain || s.proof.problem != ""
+	return s.inspectRevision() || s.review != nil && s.review.Status != "verified" || (s.handoff != nil || len(s.rows) > 0) && !s.passed() || len(s.prior) > 0 && s.proof.changed || s.proof.edited || s.proof.uncertain || s.proof.problem != ""
 }
 
 func (p turnProof) supportsTests(c completionClaims) bool {

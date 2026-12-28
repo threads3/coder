@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -441,7 +442,6 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 			},
 		}))
 	}
-	middleware = append(middleware, acceptanceLoop(cfg.Budget, acceptanceEnabled))
 	if !delegate {
 		deepOptions = append(deepOptions, deep.WithoutGeneralPurpose())
 	} else {
@@ -495,11 +495,11 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 			},
 		))
 	}
-	rules := []policy.Rule{
-		{Tool: "web_fetch", Decision: policy.DecisionDeny},
-		{Tool: "web_search", Decision: policy.DecisionDeny},
+	access, err := configureWeb(os.Getenv, toolRules)
+	if err != nil {
+		return nil, err
 	}
-	rules = append(rules, toolRules...)
+	deepOptions = append(deepOptions, deep.WithSubAgentMiddleware(access.middleware()))
 	name := cfg.AgentName
 	if name == "" {
 		name = "coder"
@@ -508,7 +508,8 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 		Name: name, Workdir: cfg.Workdir, ConfigDir: cfg.ConfigDir, ApprovalMode: mode,
 		StableScratchKey: cfg.StableScratchKey,
 		SessionStore:     cfg.SessionStore,
-		Rules:            rules,
+		Rules:            access.rules,
+		Web:              access.config,
 		SandboxNetwork:   cfg.SandboxNetwork,
 		SandboxReadRoots: append([]string(nil), cfg.SandboxReadRoots...),
 		WritableRoots:    append([]string(nil), cfg.SandboxWritableRoots...),
@@ -536,9 +537,11 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 		return nil, err
 	}
 	files := workspaceFiles{workdir: env.Workdir, permissions: permissions, rules: toolRules}
+	coding.Middleware = append(coding.Middleware, files.acceptanceLoop(cfg.Budget, acceptanceEnabled), access.middleware())
 	coding.ExtraTools = []tool.Tool{files.reportTool()}
 	if acceptanceEnabled {
-		coding.ExtraTools = append(coding.ExtraTools, planTool(), files.checkTool())
+		coding.ExtraTools = append(coding.ExtraTools, files.planTool(), files.checkTool())
+		coding.Middleware = append(coding.Middleware, files.watchEdits())
 		coding.SystemPrompt += acceptanceGuidance
 	}
 	// Do not offer a browser that is known to be forbidden. Even asking for
@@ -851,7 +854,7 @@ func emitMessage(ev agent.Event, emit func(Event) error) error {
 	for _, b := range m.Content {
 		switch b.Type {
 		case schema.BlockText:
-			if m.Role == schema.RoleAssistant {
+			if m.Role == schema.RoleAssistant && !internalTurn(b.Source) {
 				message.WriteString(b.Text)
 			}
 		case schema.BlockToolUse:

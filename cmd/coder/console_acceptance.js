@@ -4,6 +4,7 @@
 // feed user strings to path data, markup, ids or selectors.
 function workIcon(name) {
   const paths = {
+    web: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM3 12h18M12 3c-5 4-5 14 0 18 5-4 5-14 0-18Z',
     archive: 'M3 4h18v5H3zM5 9v11h14V9m-9 4h4',
     folder: 'M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18',
     search: 'M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0Zm-2 5 5 5',
@@ -61,8 +62,9 @@ function workIcon(name) {
 
 const acceptanceUI = (() => {
   const kinds = ['pending', 'passed', 'failed', 'stale', 'blocked'];
-  const methods = { test: ['bash', 'execute'], page: ['check_page'], file: ['read_file'] };
-  const methodLabel = method => ({ test: t('Test output'), page: t('Browser check'), file: t('Saved text') })[method];
+  const methods = { test: ['bash', 'execute'], page: ['check_page'], file: ['read_file'], web: ['web_fetch'] };
+  const evidenceMethod = name => ({ check_page: 'page', read_file: 'file', web_fetch: 'web' })[name] || 'test';
+  const methodLabel = method => ({ test: t('Test output'), page: t('Browser check'), file: t('Saved text'), web: t('Web source') })[method];
   const statusLabel = status => ({
     pending: t('Not checked yet'), passed: t('Passed'), failed: t('Did not pass'),
     blocked: t('Blocked'), stale: t('Recheck needed'), missing: t('Evidence not loaded'),
@@ -70,8 +72,17 @@ const acceptanceUI = (() => {
   const titles = row => {
     if (row.status === 'missing') return t('This part of the transcript is unavailable.');
     if (!row.reason) return '';
-    if (row.status === 'blocked' && row.reason !== 'not_run') return row.reason;
+    if (row.status === 'blocked' && !['not_run', 'review_limit'].includes(row.reason)) return row.reason;
     return ({
+      freshness: t('The publication date is missing or too old.'),
+      coverage: t('Some dates or values could not be verified.'),
+      source_format: t('The required fields were missing or incomplete.'),
+      review: t('The independent check found a gap.'),
+      review_limit: t('The independent check could not confirm this result.'),
+      scope_change: t('The saved file differs from the planned edit.'),
+      source: t('The original data changed or could not be checked.'),
+      value: t('The saved value differs from the calculation using the original data.'),
+      target: t('Read the saved report and check the target value.'),
       partial: t('The recheck left out earlier assertions. Repeat them together before delivery.'),
       changed: t('The workspace may have changed since this check.'),
       concurrent: t('This check ran alongside a possible edit. Run it again after saving.'),
@@ -108,6 +119,7 @@ const acceptanceUI = (() => {
     const handoff = (prior?.type === 'coder.acceptance' && prior.data?.kind === 'handoff') ||
       scope.some(e => e.type === 'coder.acceptance' && e.data?.kind === 'handoff');
     if (!handoff && !scope.some(e => e.type === 'coder.acceptance')) return null;
+    const fetched = webSources.project(scope, pairs).receipts;
     const results = new Map();
     const calls = new Map();
     for (const [use, result] of pairs.resultByUse) calls.set(result, use);
@@ -115,6 +127,7 @@ const acceptanceUI = (() => {
     const pageInputs = new Map();
     const comparisons = new Map();
     let snapshot = null;
+    let contract = null;
     let attempts = 0;
     let gap = '';
     let browserRan = false;
@@ -126,15 +139,16 @@ const acceptanceUI = (() => {
         pageInputs.set(entry.data.call, entry.data.comparisons);
       }
       if (entry.type === 'message') {
-        finalReply = entry.data?.role === 'assistant' && entry.data.content?.some(b => b.type === 'text') &&
+        finalReply = entry.data?.role === 'assistant' && entry.data.content?.some(b => b.type === 'text' && !['coder.review','coder.invalid_call','coder.provisional'].includes(b.source)) &&
           !entry.data.content.some(b => b.type === 'tool_use');
         for (const b of entry.data?.content || []) {
           if (b.type !== 'tool_result' || !calls.has(b)) continue;
           const use = calls.get(b);
           const name = use.tool_name;
           if (name !== b.tool_name || !Object.values(methods).some(names => names.includes(name))) continue;
+          if (name === 'web_fetch' && !fetched.has(b)) continue;
           const outcome = toolOutcomeState(b);
-          const item = { entry: entry.id, use, result: b, input: executedToolInput(use, b), outcome };
+          const item = { entry: entry.id, use, result: b, input: executedToolInput(use, b), outcome, source: fetched.get(b) };
           if (!results.has(entry.id)) results.set(entry.id, new Map());
           results.get(entry.id).set(b.tool_call_id, item);
           if (['warning','error'].includes(outcome.status)) failures.push(item);
@@ -154,6 +168,7 @@ const acceptanceUI = (() => {
       }
       if (entry.type !== 'coder.acceptance') continue;
       const data = entry.data || {};
+      if (data.kind === 'inspection') continue;
       if (data.kind === 'retry') { attempts++; continue; }
       if (data.kind === 'unverified') {
         gap = typeof data.reason === 'string' && data.reason || 'unobserved';
@@ -161,8 +176,9 @@ const acceptanceUI = (() => {
       }
       if (data.kind === 'change') {
         if (browserRan) laterChange = true;
+        if (snapshot) snapshot.review = null;
         for (const row of snapshot?.rows || []) {
-          if (['passed','failed'].includes(row.status)) {
+          if (row.method !== 'web' && ['passed','failed'].includes(row.status)) {
             row.status = 'stale';
             row.reason = 'changed';
           }
@@ -173,7 +189,8 @@ const acceptanceUI = (() => {
           !data.rows.length || data.rows.length > 8 ||
           data.rows.some(r => !r || typeof r.goal !== 'string' || !kinds.includes(r.status) ||
             !Object.hasOwn(methods, r.method) || r.receipts && !Array.isArray(r.receipts))) return null;
-      snapshot = { id: entry.id, rows: data.rows.map((r, index) => {
+      if (data.kind === 'plan') contract = data.contract;
+      snapshot = { id: entry.id, contract, review: data.review, rows: data.rows.map((r, index) => {
         const evidence = (r.receipts || []).map(ref => {
           const item = results.get(ref?.entry)?.get(ref?.call);
           if (!item || !(methods[r.method].includes(item.use.tool_name) ||
@@ -186,6 +203,7 @@ const acceptanceUI = (() => {
           !item || item.outcome.status !== 'done' || item.result.source || r.receipts[i].status !== 'passed'))) status = 'missing';
         if (status === 'passed' && (r.width && !evidence.some(item => item.width === r.width) ||
             r.export_file && !evidence.some(item => item.exactFile === r.export_file))) status = 'missing';
+        if (status === 'passed' && data.review?.status === 'pending') status = 'pending';
         if (status === 'failed') earlier.add(index);
         return { ...r, status, evidence: evidence.filter(Boolean), rechecked: status === 'passed' && earlier.has(index) };
       }) };
@@ -251,11 +269,11 @@ const acceptanceUI = (() => {
 
   function evidenceBlock(item) {
     const { use, input, result, step, outcome, width } = item;
-    const text = transcriptBlockText(result);
+    const text = transcriptBlockText(result).slice(item.source?.header.length || 0);
     const box = el('div', 'acceptance-proof');
     const title = el('div', 'acceptance-source');
-    const method = use.tool_name === 'check_page' ? 'page' : use.tool_name === 'read_file' ? 'file' : 'test';
-    const subject = method === 'test' ? String(input?.command || '').split('\n')[0] : input?.path || input?.file_path;
+    const method = evidenceMethod(use.tool_name);
+    const subject = method === 'test' ? String(input?.command || '').split('\n')[0] : item.source?.url.href || input?.path || input?.file_path;
     title.append(workIcon(method), el('code', '', transcriptText(subject || use.tool_name, 110)));
     const exit = outcome.exitMatch?.[1];
     if (exit !== undefined) title.append(el('span', 'acceptance-exit', t('Exit {code}', {code:exit})));
@@ -310,6 +328,7 @@ const acceptanceUI = (() => {
   function verificationNote(view) {
     if (!view.gap) return t('Checks here use this workspace. Earlier replies and results are for reference only.');
     const notes = {
+      source: t('No original page was verified for this lookup.'),
       edited: t('Only the edited action ran. Omitted steps have no confirmed result.'),
       not_run: t('The proposed action did not run. Check the approval decision before proceeding.'),
       unknown: t('The outcome is unknown. Inspect the existing operation before trying again.'),
@@ -350,6 +369,29 @@ const acceptanceUI = (() => {
       info.append(workIcon(view.gap ? 'warning' : 'repeat'), el('span', '', verificationNote(view)));
       scroll.append(info);
     }
+    const review = ({
+      pending: t('Checking independently'), verified: t('Independent check passed'),
+      revise: t('Correction needed'), insufficient: t('More evidence needed'),
+    })[view.review?.status];
+    if (review) {
+      const note = el('div', 'acceptance-context');
+      const body = el('div');
+      body.append(el('strong', '', review));
+      if (view.review.note) body.append(el('div', '', view.review.note));
+      note.append(workIcon('shield'), body);
+      scroll.append(note);
+    }
+    if (view.contract) {
+      const sources = Object.keys(view.contract.pinned || {});
+      const edits = Object.keys(view.contract.edits || {});
+      const keep = view.contract.keep?.length;
+      const labels = [
+        keep && t('Earlier requirements · {n}', {n:keep}),
+        sources.length && t('Preserve {files}', {files:sources.join(', ')}),
+        edits.length && t('Check exact edits to {files}', {files:edits.join(', ')}),
+      ].filter(Boolean);
+      if (labels.length) scroll.append(el('div', 'acceptance-requirements', labels.join(' · ')));
+    }
     view.rows.forEach((row, index) => {
       const node = el('div', 'acceptance-item');
       node.dataset.state = row.status;
@@ -360,6 +402,9 @@ const acceptanceUI = (() => {
       line.append(icon(row.status), label, el('span', 'acceptance-label', row.rechecked ? t('Passed on recheck') : statusLabel(row.status)));
       node.append(line);
       const requirements = [];
+      if (row.derive) requirements.push(t('Recalculate using {file}', {file:row.derive.source}));
+      if (row.window?.from) requirements.push(row.window.from + ' – ' + row.window.through);
+      if (row.window?.since) requirements.push(t('Published since {date}', {date:row.window.since}));
       if (row.width) requirements.push(t('{width} px screen', { width:row.width }));
       if (row.export_file) requirements.push(t('Compare download with {file}', {file:row.export_file}));
       else if (row.download && !row.export_scope) requirements.push(t('Check downloaded file'));
@@ -398,7 +443,7 @@ const acceptanceUI = (() => {
         const details = el('details', 'acceptance-details');
         details.dataset.section = String(index);
         const summary = el('summary');
-        const sources = new Set(row.evidence.map(item => item.use.tool_name === 'check_page' ? 'page' : item.use.tool_name === 'read_file' ? 'file' : 'test'));
+        const sources = new Set(row.evidence.map(item => evidenceMethod(item.use.tool_name)));
         summary.append(workIcon('next'), el('span', '', [...sources].map(methodLabel).join(' · ')));
         details.append(summary);
         const proofs = new Map();
@@ -440,7 +485,10 @@ const acceptanceUI = (() => {
   }
 
   function show(event) {
-    if (!view || dialog) return;
+    if (!view || dialog?.open) return;
+    // close() removes the open flag synchronously but dispatches close
+    // later. A fast reopen must not inherit a stale dialog or opener.
+    dialog?.remove();
     const panel = el('dialog', 'acceptance-dialog');
     dialog = panel;
     panel.setAttribute('aria-labelledby', 'acceptanceHeading');
@@ -493,6 +541,7 @@ const acceptanceUI = (() => {
     opener = event.currentTarget;
     panel.addEventListener('close', () => {
       panel.remove();
+      if (dialog !== panel) return;
       dialog = null;
       if (opener?.isConnected && taskID === state.selected) opener.focus({preventScroll:true});
       opener = null;
@@ -550,7 +599,8 @@ const acceptanceUI = (() => {
       mark.dataset.state = row.status;
       meter.append(mark);
     }
-    const text = view.gap && view.rows.every(row => row.status === 'passed') ? t('Result needs verification') :
+    const text = view.review?.status === 'pending' ? t('Checking independently') :
+      view.gap && view.rows.every(row => row.status === 'passed') ? t('Result needs verification') :
       view.handoff && view.status === 'passed' ? t('Handoff checks passed here') :
       view.handoff && view.status === 'pending' ? t('Checking transferred work') : ({
       passed:t('Checks passed'), pending:t('Acceptance checks'), failed:t('Checks failed'),
