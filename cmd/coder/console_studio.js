@@ -56,7 +56,6 @@ function createStudio() {
       filters = {};
       updateHistory = null;
       body.replaceChildren();
-      $('studioPath').textContent = '';
       $('studioLocation').textContent = '';
       force = true;
     }
@@ -78,9 +77,7 @@ function createStudio() {
     const location = detail.remote && !agentIDs.identity(id)
       ? t('Remote task') : agentHosts.location(id);
     $('studioLocation').textContent = location;
-    $('studioHost').title = location + ' · ' + t('Cloud hosts');
-    $('studioPath').textContent = detail.workspace || detail.repository || location;
-    $('studioPath').title = $('studioPath').textContent;
+    $('taskContextToggle').title = location + ' · ' + t('Task details');
     const next = JSON.stringify([artifactVersion(detail, 'patch.diff'), patch?.empty, patch?.files,
       detail.thread_id, detail.remote, detail.checkpoint_id, detail.input_files, patch?.file_names, patch?.file_sizes]);
     const identity = JSON.stringify([task, detail.thread_id, detail.workspace, detail.remote]);
@@ -167,6 +164,20 @@ function createStudio() {
     }
     prompt.focus();
     prompt.setSelectionRange(prompt.value.length, prompt.value.length);
+  }
+
+  function showOutput(path) {
+    const detail = state.selectedDetail;
+    if (!task || task !== detail?.task_id || task !== state.selected || !path || singleTaskOutput(detail) !== path) return;
+    preference = choseFile = true;
+    tab = 'preview';
+    expectedOrigin = null;
+    turn = '';
+    file = path;
+    sync(detail, true);
+    if (!wide) window.scrollTo(0, 0);
+    body.focus({ preventScroll: true });
+    updateMobileComposerInset();
   }
 
   function showBranchStart() {
@@ -278,7 +289,13 @@ function createStudio() {
     const revise = selected ? action(t('Branch from this turn'), () => branchAt(selected))
       : action(t('Continue editing'), () => revealDraft(t('Please update {file}', { file: JSON.stringify(path) })));
     revise.classList.add('revise-file');
-    header.append(picker, download, revise);
+    if (choices.length === 1) {
+      const name = el('span', 'studio-filename');
+      name.append(workIcon('file'), el('bdi', '', picker.selectedOptions[0].textContent));
+      header.append(name);
+    } else header.append(picker);
+    if (!selected && singleTaskOutput(detail) === path) header.classList.add('current-output');
+    header.append(download, revise);
     body.append(header);
     if (snapshots.length || selected) {
       versionLine.append(versions);
@@ -477,5 +494,5 @@ function createStudio() {
       sync(state.selectedDetail);
     }).observe(content);
   }
-  return { sync, transcript, install, revealDraft, showBranchStart, showFileOrigin };
+  return { sync, transcript, install, revealDraft, showOutput, showBranchStart, showFileOrigin };
 }

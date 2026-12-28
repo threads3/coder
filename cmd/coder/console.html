@@ -512,23 +512,31 @@
                   <button type="button" class="detail-tab" id="detailTabRuns" data-detail-tab="runs" role="tab" aria-selected="false" aria-controls="detailPanelRuns" tabindex="-1">Activity</button>
                   <button type="button" class="detail-tab" id="detailTabArtifacts" data-detail-tab="artifacts" role="tab" aria-selected="false" aria-controls="detailPanelArtifacts" tabindex="-1">Results</button>
                   <button type="button" class="detail-tab" id="detailTabDelivery" data-detail-tab="delivery" role="tab" aria-selected="false" aria-controls="detailPanelDelivery" tabindex="-1">Publish</button>
-                  <button type="button" class="detail-tab" id="detailTabOperations" data-detail-tab="operations" role="tab" aria-selected="false" aria-controls="detailPanelOperations" tabindex="-1">Advanced</button>
+                  <button type="button" class="detail-tab" id="detailTabOperations" data-detail-tab="operations" role="tab" aria-selected="false" aria-controls="detailPanelOperations" tabindex="-1">Restore and history</button>
                 </div>
 
                 <div class="studio-toolbar">
-                  <button id="studioHost" class="ghost" type="button" data-cloud-open aria-haspopup="dialog"><span id="studioLocation"></span></button>
+                  <button id="taskContextToggle" class="ghost" type="button" popovertarget="taskContext" aria-labelledby="studioLocation contextTitle" title="Task details">
+                    <span id="studioLocation"></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                  <div id="taskContext" class="quick-panel" popover role="group" aria-labelledby="contextTitle">
+                    <div class="quick-panel-heading">
+                      <strong id="contextTitle">Task details</strong>
+                      <button type="button" class="ghost quick-panel-close" popovertarget="taskContext" popovertargetaction="hide" aria-label="Close" title="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+                    </div>
+                    <dl id="detailMeta"></dl>
+                    <div class="task-context-actions">
+                      <button id="studioHost" class="ghost" type="button" data-cloud-open aria-haspopup="dialog">Cloud hosts</button>
+                      <button id="openTaskRecovery" class="ghost" type="button" hidden>Restore and history</button>
+                      <button id="chatArchiveButton" type="button" class="ghost" hidden>Archive session</button>
+                    </div>
+                  </div>
                   <button id="askOnly" type="button" class="secondary" aria-haspopup="dialog" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.3 9a2.8 2.8 0 0 1 5.5.7c0 2-2.8 2-2.8 4M12 17v.1"/></svg><span>Ask only</span></button>
                   <button id="studioToggle" class="secondary" type="button" aria-expanded="false" aria-controls="studioPane"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM13 5v14"/></svg><span>Studio</span></button>
                 </div>
                 </div>
                 <section class="detail-panel chat-panel" id="detailPanelChat" data-detail-panel="chat" role="tabpanel" aria-labelledby="detailTabChat" tabindex="0">
-                  <details class="detail-section meta-section">
-                    <summary><span>Task context</span><span id="chatNotice" role="status" aria-live="polite"></span></summary>
-                    <dl id="detailMeta"></dl>
-                    <div class="task-context-actions">
-                      <button id="chatArchiveButton" type="button" class="secondary" hidden>Archive session</button>
-                    </div>
-                  </details>
+                  <span id="chatNotice" role="status" aria-live="polite"></span>
                   <button type="button" id="acceptanceBar" class="acceptance-card" aria-haspopup="dialog" hidden></button>
                   <div class="chat-scroll-wrap">
                     <div class="chat-scroll" id="chatScroll">
@@ -589,6 +597,7 @@
                       <span id="chatDeliveryCopy" class="muted small">Review the exact files and evidence before publishing.</span>
                     </div>
                     <button id="openDeliveryButton" type="button" class="secondary">Review and publish</button>
+                    <button id="downloadChatFile" type="button" class="ghost" title="Download" aria-label="Download" hidden></button>
                   </div>
                   <form id="revisionForm" class="chat-composer">
                     <div id="revisionReceipt" class="revision-receipt" hidden>
@@ -648,9 +657,10 @@
                     <button type="button" data-studio="files"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h7l2 3h9v11H3zM3 11h18"/></svg>Files</button>
                     <button type="button" data-studio="terminal"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM7 9l3 3-3 3m6 0h4"/></svg>Terminal</button>
                     <button type="button" data-studio="changes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM12 5v14M6 12h3m6 0h3m-1.5-1.5v3"/></svg>Changes</button>
+                    <button type="button" class="ghost" id="studioRefresh" title="Refresh" aria-label="Refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.4 6.2M20 4v7h-7"/></svg></button>
                   </div>
+                  <div id="studioStage" hidden></div>
                   <div id="studioBody" tabindex="0" role="region" aria-label="Task workspace"></div>
-                  <div class="studio-footer"><span id="studioPath" dir="auto"></span><button type="button" class="ghost" id="studioRefresh">Refresh</button></div>
                 </aside>
                 <section class="detail-panel hidden scroll-panel" id="detailPanelRuns" data-detail-panel="runs" role="tabpanel" aria-labelledby="detailTabRuns" tabindex="0" hidden>
                   <div class="panel-copy">
@@ -666,12 +676,15 @@
                     <p class="muted small">What coder changed and how it checked the work. Raw files are available below.</p>
                   </div>
                   <button type="button" id="artifactAcceptanceBar" class="acceptance-card" aria-haspopup="dialog" hidden></button>
-                  <div id="artifactSummary"></div>
-                  <div class="row artifact-actions artifact-switcher" role="group" aria-label="Artifact viewer">
-                    <button id="loadPatchButton" type="button" class="secondary artifact-switch" data-artifact="patch.diff" aria-pressed="false"><span class="artifact-switch-label">File changes</span><span class="artifact-switch-file">patch.diff</span></button>
-                    <button id="loadPatchMetaButton" type="button" class="secondary artifact-switch" data-artifact="patch.json" aria-pressed="false"><span class="artifact-switch-label">Patch details</span><span class="artifact-switch-file">patch.json</span></button>
-                    <button id="loadEvidenceButton" type="button" class="secondary artifact-switch" data-artifact="evidence.json" aria-pressed="false"><span class="artifact-switch-label">Verification evidence</span><span class="artifact-switch-file">evidence.json</span></button>
-                  </div>
+                  <details id="artifactTools" open>
+                    <summary hidden>Technical details</summary>
+                    <div id="artifactSummary"></div>
+                    <div class="row artifact-actions artifact-switcher" role="group" aria-label="Artifact viewer">
+                      <button id="loadPatchButton" type="button" class="secondary artifact-switch" data-artifact="patch.diff" aria-pressed="false"><span class="artifact-switch-label">File changes</span><span class="artifact-switch-file">patch.diff</span></button>
+                      <button id="loadPatchMetaButton" type="button" class="secondary artifact-switch" data-artifact="patch.json" aria-pressed="false"><span class="artifact-switch-label">Patch details</span><span class="artifact-switch-file">patch.json</span></button>
+                      <button id="loadEvidenceButton" type="button" class="secondary artifact-switch" data-artifact="evidence.json" aria-pressed="false"><span class="artifact-switch-label">Verification evidence</span><span class="artifact-switch-file">evidence.json</span></button>
+                    </div>
+                  </details>
                   <div id="artifactView" class="output artifact-view"></div>
                 </section>
 

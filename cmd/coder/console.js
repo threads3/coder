@@ -121,8 +121,8 @@ function loopbackHost() {
   return h === 'localhost' || h === '::1' || h === '[::1]' || /^127\./.test(h);
 }
 
-// Routine acknowledgements fit in the existing context row. Keep errors
-// and decisions requiring action in the full, persistent message area.
+// Keep important notices separate from ordinary progress. Errors and
+// decisions requiring action use the persistent message area.
 let chatNoticeTimer;
 function showChatNotice(text) {
   if (document.body.dataset.view !== 'tasks' || currentDetailTab() !== 'chat' ||
@@ -1181,6 +1181,7 @@ async function selectTask(id) {
   hideQuoteSelectionButton();
   if (selectionChanged) {
     state.currentActivity = null;
+    closeQuickPanels();
     sideQuestion.clear();
     sourceReview.clear();
     taskBrief.clear();
@@ -4166,7 +4167,7 @@ function renderTaskOperations(detail) {
     const archived = !!(detail && detail.archived_at);
     archiveButton.hidden = !(detail && detail.task_id) || !!detail.remote;
     archiveButton.disabled = state.mutatingMigration || state.archivingTask;
-    archiveButton.textContent = archived ? t('Restore to active list') : t('Archive session');
+    archiveButton.replaceChildren(workIcon('archive'), archived ? t('Restore to active list') : t('Archive session'));
     archiveButton.title = archived
       ? t('Bring this session back into the daily list. Nothing about its execution state changes.')
       : t('Move this session out of the daily list into the archived group. Running work continues; archiving is housekeeping, not resource control.');
@@ -4406,6 +4407,13 @@ function renderDetailTabs(detail) {
     relevant.operations = false;
     relevant.delivery = false;
   }
+  // Restoring a checkpoint is a deliberate task action. Keep migration
+  // recovery and history errors visible even with the details menu closed.
+  const recovery = $('openTaskRecovery');
+  const contextual = relevant.operations && !detail.migration && !detail.restore_history_error;
+  recovery.hidden = !contextual || currentDetailTab() === 'operations';
+  if (!recovery.hidden) relevant.operations = false;
+  $('detailTabOperations').textContent = detail?.migration ? t('Migration status') : t('Restore and history');
   let visibleCount = 0;
   document.querySelectorAll('[data-detail-tab]').forEach((button) => {
     const tab = button.dataset.detailTab;
@@ -4425,18 +4433,64 @@ function renderDetailTabs(detail) {
   if (!active || active.hidden) setDetailTab('chat');
 }
 
+function resultsNeedReview(artifacts) {
+  const evidence = artifacts.evidence || {};
+  const patch = artifacts.patch || {};
+  return !!(artifacts.artifact_errors || artifacts.artifact_error_details?.length || patch.excluded_files ||
+    evidence.false_claims || evidence.pending_commands || (evidence.attempted_commands || 0) > (evidence.successful_commands || 0) ||
+    Object.values(patch.file_validations || {}).some(check => check?.valid === false && !check.unchecked));
+}
+
+// Only shortcut a single, known current output. Never convert an input,
+// deletion, unreviewed project diff or truncated manifest into a download.
+function singleTaskOutput(detail) {
+  const artifacts = detail.artifacts || {};
+  const patch = artifacts.patch;
+  if (!detail.empty_workspace || detail.remote || detail.in_place || detail.issue_url ||
+      !patch?.available || patch.empty || !patch.file_names?.length || patch.files !== patch.file_names.length ||
+      detail.input_review?.length || resultsNeedReview(artifacts)) return '';
+  const files = patch.file_names.filter(name => !detail.input_files?.includes(name));
+  return files.length === 1 && Number.isFinite(patch.file_sizes?.[files[0]]) ? files[0] : '';
+}
+
 function renderChatDeliveryNudge(detail) {
+  const file = renderDeliveryActions(detail);
+  // The same eligibility that permits a file shortcut also keeps raw
+  // patch controls secondary. Never collapse real verification evidence.
+  const tools = $('artifactTools');
+  const summary = tools.querySelector('summary');
+  const compact = file && !evidenceHasValidationSignals(detail.artifacts.evidence) &&
+    (!state.openArtifact || state.openArtifact === 'patch.diff');
+  if (!compact) {
+    tools.open = true;
+    summary.hidden = true;
+    delete tools.dataset.task;
+  } else if (tools.dataset.task !== detail.task_id) {
+    tools.dataset.task = detail.task_id;
+    summary.hidden = false;
+    tools.open = tools.contains(document.activeElement);
+  }
+}
+
+function renderDeliveryActions(detail) {
   const nudge = $('chatDeliveryNudge');
-  nudge.classList.remove('interim');
+  nudge.classList.remove('interim', 'file-ready');
   const button = $('openDeliveryButton');
+  const download = $('downloadChatFile');
+  download.hidden = true;
+  const previousVersion = download.dataset.version;
+  delete download.dataset.version;
+  delete button.dataset.targetTab;
+  delete button.dataset.path;
   const checks = acceptanceUI.sync(detail);
+  const stage = $('studioStage');
+  stage.hidden = true;
   if (!detail || state.statuses.get(detail.task_id)?.answerLookupFailed) {
     nudge.classList.add('hidden');
     return;
   }
   const artifacts = detail.artifacts || {};
   const patchAvailable = !!(artifacts.patch && artifacts.patch.available);
-  const evidenceAvailable = !!(artifacts.evidence && artifacts.evidence.available);
   const publicationEntry = state.publications.get(detail.task_id) || {};
   const publication = publicationEntry.data || {};
   const published = !!(publication.published_url || detail.published_url);
@@ -4467,10 +4521,25 @@ function renderChatDeliveryNudge(detail) {
     button.textContent = t('Open results');
     return;
   }
-  if (canDeliver && (published || (patchAvailable && (!artifacts.patch.empty || artifacts.patch.excluded_files > 0)))) {
+  const latest = latestTaskRun(detail, runs.items);
+  const busy = ['queued', 'admitting', 'admitted', 'running', 'cancelling'];
+  const inFlight = busy.includes(thread.status) || runs.items?.some(run => busy.includes(run.status));
+  const waitingApproval = !!thread.pending?.length;
+  const completed = !runs.error && latest?.status === 'done' && thread.status === 'ready';
+  // Keep the decision and the current run in focus. Prior files still have
+  // a Results tab. Never announce an older patch as ready during a revision.
+  if (waitingApproval || inFlight) {
+    if (patchAvailable && !artifacts.patch.empty && !onlyAttachmentPaths(detail)) {
+      stage.textContent = waitingApproval ? t('Waiting for approval. Files may still change.') : t('Working on this task. Files may still change.');
+      stage.hidden = false;
+    }
+    nudge.classList.add('hidden');
+    return;
+  }
+  const incomplete = (checks && checks.status !== 'passed') || resultsNeedReview(artifacts);
+  if (canDeliver && (published || (completed && patchAvailable && (!artifacts.patch.empty || artifacts.patch.excluded_files > 0)))) {
     nudge.classList.remove('hidden');
     button.dataset.targetTab = 'delivery';
-    const incomplete = checks && checks.status !== 'passed';
     nudge.classList.toggle('interim', !!incomplete);
     $('chatDeliveryTitle').textContent = published ? t('Pull request published') : incomplete ? t('Changes available · checks incomplete') : t('Patch ready for review');
     $('chatDeliveryCopy').textContent = incomplete ? t('Review the remaining checks before using these files.') :
@@ -4493,47 +4562,15 @@ function renderChatDeliveryNudge(detail) {
     // deserve a compact chat-level presence for every task, not only GitHub
     // delivery. Empty patch/evidence skeletons do not: they are operational
     // bookkeeping and would teach beginners that nothing happened.
-    // This nudge intentionally links to the artifact viewer instead of copying
-    // patch/evidence bytes into the transcript: digest binding and exact-byte
-    // review remain centralized in the Results/Publish controls.
+    // Patch and evidence review remain centralized in Results and Publish.
     nudge.classList.remove('hidden');
     button.dataset.targetTab = 'artifacts';
-    const parts = [];
-    if (patchAvailable && (!artifacts.patch.empty || artifacts.patch.excluded_files > 0)) parts.push(t('patch'));
-    if (evidenceAvailable && evidenceHasValidationSignals(artifacts.evidence)) parts.push(t('evidence'));
-    if (!parts.length) parts.push(t('artifact details'));
-    // C04: artifacts written mid-task are a stage preview, not the result.
-    // While the thread is still running or waiting on an approval the nudge
-    // must not use completion language — the operator could otherwise walk
-    // away with an intermediate version believing it final.
-    const pendingCount = (thread.pending || []).length;
-    const waitingApproval = pendingCount > 0;
-    const latest = latestTaskRun(detail, runs.items);
-    const busy = ['queued', 'admitting', 'admitted', 'running', 'cancelling'];
-    const inFlight = busy.includes(thread.status) || runs.items?.some((run) => busy.includes(run.status));
-    // The service reports a thread waiting for the next message as ready.
-    // Only a successful run confirms the previous turn actually finished.
-    const completed = !runs.error && latest?.status === 'done' && thread.status === 'ready';
-    if (waitingApproval || inFlight) {
-      if (onlyAttachmentPaths(detail) && !artifacts.artifact_errors) {
-        nudge.classList.add('hidden');
-        delete button.dataset.targetTab;
-        return;
-      }
-      nudge.classList.add('interim');
-      $('chatDeliveryTitle').textContent = waitingApproval
-        ? t('Interim results · waiting for your approval')
-        : t('Interim results · task still in progress');
-      $('chatDeliveryCopy').textContent = waitingApproval
-        ? t('{artifacts} reflect the workspace so far. The task is paused for your decision; final output may differ.', { artifacts: parts.join(t(' and ')) })
-        : t('{artifacts} reflect the workspace so far and may still change before completion.', { artifacts: parts.join(t(' and ')) });
-      button.textContent = t('Preview interim results');
-    } else if (completed && detail.input_review?.length) {
+    if (completed && detail.input_review?.length) {
       nudge.classList.add('interim');
       $('chatDeliveryTitle').textContent = t('Check the original attachments');
       $('chatDeliveryCopy').textContent = t('Changed or unavailable in this workspace: {files}', { files:detail.input_review.join(', ') });
       button.textContent = t('Open results');
-    } else if (completed && checks && checks.status !== 'passed') {
+    } else if (completed && incomplete) {
       nudge.classList.add('interim');
       $('chatDeliveryTitle').textContent = changed ? t('Changes available · checks incomplete') : t('Result needs verification');
       $('chatDeliveryCopy').textContent = changed ? t('Review the remaining checks before using these files.') : t('Check the outstanding items before relying on this answer.');
@@ -4544,6 +4581,19 @@ function renderChatDeliveryNudge(detail) {
       $('chatDeliveryCopy').textContent = t('The task has not finished successfully. These files may be incomplete.');
       button.textContent = t('Open results');
     } else {
+      const path = singleTaskOutput(detail);
+      if (path) {
+        nudge.classList.add('file-ready');
+        $('chatDeliveryTitle').textContent = path;
+        $('chatDeliveryCopy').textContent = t('Saved in this workspace');
+        button.textContent = t('Preview');
+        button.dataset.targetTab = 'preview';
+        button.dataset.path = path;
+        download.dataset.version = JSON.stringify([detail.task_id, path, artifactVersion(detail, 'patch.diff')]);
+        if (previousVersion !== download.dataset.version) download.disabled = false;
+        download.hidden = false;
+        return path;
+      }
       $('chatDeliveryTitle').textContent = t('Results ready');
       const task = state.tasks.find((item) => item.task_id === detail.task_id);
       const names = artifacts.patch?.file_names || task?.artifact_files || [];
@@ -5063,6 +5113,7 @@ function renderDetail(refresh = false) {
     if (redrawChat) renderTranscript(record);
     if (runsChanged) {
       renderRuns(runs || { items: [] });
+      updateRevisionControls();
       record.paintedRuns = runsKey;
     } else if (redrawChat) {
       renderChatRunStatus(runs || { items: [] });
@@ -5111,7 +5162,9 @@ function renderDetail(refresh = false) {
   metaRow(dl, 'status', status);
   metaRow(dl, 'model', detail.model);
   metaRow(dl, 'approval mode', detail.approval_mode && approvalModeLabel(detail.approval_mode));
-  if (!detail.empty_workspace) {
+  if (detail.empty_workspace) {
+    metaRow(dl, 'workspace', detail.workspace);
+  } else {
     metaRow(dl, 'repository', detail.clone_url || detail.repository);
     metaRow(dl, 'Branch', detail.clone_branch);
     if (detail.workspace !== detail.repository || detail.clone_url) metaRow(dl, 'workspace', detail.workspace);
@@ -6573,7 +6626,9 @@ function renderArtifactSummary(artifacts) {
     const copy = noTests
       ? t('Task checks are tracked separately.')
       : t('{passed} passed / {attempted} attempted / {pending} pending', { passed: evidence.successful_commands, attempted: evidence.attempted_commands, pending: evidence.pending_commands });
-    appendArtifactSummaryCard(
+    // An unrecognized test suite is expected for a standalone document.
+    // Keep all check failures and the underlying evidence accessible.
+    if (!noTests || falseClaims || !state.selectedDetail?.empty_workspace) appendArtifactSummaryCard(
       box,
       'evidence',
       noTests && !falseClaims ? t('Test suite') : t('Verification'),
@@ -7455,6 +7510,7 @@ async function sha256HexBytes(bytes) {
 // links (C12). Restore-artifact views intentionally clear every selection:
 // their content is not any of the three primary artifacts.
 function updateArtifactSwitcher(openKey) {
+  if (openKey !== 'patch.diff') $('artifactTools').open = true;
   document.querySelectorAll('.artifact-switch').forEach((button) => {
     const active = button.dataset.artifact === openKey;
     button.classList.toggle('active', active);
@@ -7886,10 +7942,10 @@ function positionQuickPanel(panel) {
   const width = viewport?.width || window.innerWidth;
   const x = viewport?.offsetLeft || 0;
   const model = panel.id === 'quickModelPanel';
-  const trigger = panel.id === 'projectFields' ? $('projectToggle') : panel.id === 'agentPicker' ? $('agentChoice') : model && $('quickModel').hidden
+  const trigger = panel.id === 'taskContext' ? $('taskContextToggle') : panel.id === 'projectFields' ? $('projectToggle') : panel.id === 'agentPicker' ? $('agentChoice') : model && $('quickModel').hidden
     ? $('setupNotice').querySelector('[popovertarget]') : $('quickModel');
   const box = trigger.getBoundingClientRect();
-  const left = width <= 760 ? x + (width - panel.offsetWidth) / 2 : model ? box.right - panel.offsetWidth : box.left;
+  const left = width <= 760 ? x + (width - panel.offsetWidth) / 2 : model || panel.id === 'taskContext' ? box.right - panel.offsetWidth : box.left;
   panel.style.left = Math.max(x + 10, Math.min(x + width - panel.offsetWidth - 10, left)) + 'px';
   const above = box.top - y - 8;
   const below = height + y - box.bottom - 8;
@@ -7983,10 +8039,10 @@ function installQuickControls() {
   });
   if (!nativeQuickPanels) return installInlineQuickPanels();
   const reposition = () => {
-    const panel = form.querySelector('.quick-panel:popover-open');
+    const panel = document.querySelector('.quick-panel:popover-open');
     if (panel) positionQuickPanel(panel);
   };
-  for (const panel of form.querySelectorAll('.quick-panel')) {
+  for (const panel of document.querySelectorAll('.quick-panel')) {
     panel.addEventListener('beforetoggle', (event) => {
       if (panel.id === 'projectFields') {
         if (event.newState === 'open') projectPicker.prepare();
@@ -8004,7 +8060,7 @@ function installQuickControls() {
         window.addEventListener('resize', reposition);
         window.visualViewport?.addEventListener('resize', reposition);
         window.visualViewport?.addEventListener('scroll', reposition);
-      } else if (!form.querySelector('.quick-panel:popover-open')) {
+      } else if (!document.querySelector('.quick-panel:popover-open')) {
         document.removeEventListener('scroll', reposition, true);
         window.removeEventListener('resize', reposition);
         window.visualViewport?.removeEventListener('resize', reposition);
@@ -8195,7 +8251,9 @@ async function postIntake(form, body) {
     clearIntakeDrafts(form, sentDraft);
     if (out.task_id) {
       openCreatedTask(out.task_id);
-      showChatNotice(!target ? t('task queued') : agentHosts.current()?.info?.independent_agent
+      // The live run strip already tracks queue admission. A delayed
+      // acknowledgement must not compete with a new approval request.
+      if (target) showChatNotice(agentHosts.current()?.info?.independent_agent
         ? t('{host} received the task. Its operator confirms it can run independently. Approval pauses work.', {host:agentHosts.label(target)})
         : t('{host} received the task. Keep this computer online until host dependencies are verified.', {host:agentHosts.label(target)}));
     } else refreshTasks();
@@ -8547,18 +8605,21 @@ function updateRevisionControls() {
   const hint = $('revisionHint');
   const deliveryControl = document.querySelector('.delivery-control');
   const delivery = $('deliveryModeSelect');
-  const steerAllowed = !!(detail.task_id && detail.thread_id && !detail.remote);
+  const thread = state.statuses.get(detail.task_id);
+  const running = thread?.status === 'running' || state.runs.get(detail.task_id)?.items?.some(run => run.status === 'running');
+  const steerAllowed = !!(detail.task_id && detail.thread_id && !detail.remote && !thread?.pending?.length &&
+    !thread?.answerLookupFailed && (running || state.recoveryDraftTask === detail.task_id));
+  const receipt = revisionReceipts.pending(detail);
   const steerOption = delivery.querySelector('option[value="steer"]');
   if (steerOption) steerOption.disabled = !steerAllowed;
-  if (!steerAllowed && delivery.value === 'steer') delivery.value = 'input';
-  deliveryControl.classList.toggle('hidden', !detail.task_id);
-  const receipt = revisionReceipts.pending(detail);
+  if (!steerAllowed && !receipt && delivery.value === 'steer') delivery.value = 'input';
+  // Plain follow-ups have one useful route. Preserve an outstanding
+  // receipt's lane until its admission is resolved, even if the run ends.
+  deliveryControl.classList.toggle('hidden', !steerAllowed || !!state.editingOperatorMessage || !!receipt);
   if (receipt && (!detail.remote || receipt.delivery === 'input')) delivery.value = receipt.delivery;
-  delivery.disabled = !detail.task_id || !detail.thread_id || !!state.editingOperatorMessage || !!receipt;
+  delivery.disabled = !steerAllowed || !!state.editingOperatorMessage || !!receipt;
   deliveryControl.classList.toggle('disabled', delivery.disabled);
-  delivery.title = detail.remote
-    ? t('Steering is unavailable for remote workspaces in v0; messages are queued for the next turn instead.')
-    : t('Send next turn queues the message until the current reply finishes; Steer into the current reply tries to reach the agent mid-turn and becomes the next input if the turn already ended.');
+  delivery.title = t('Send after this reply, or add guidance while the task is running.');
   const deliveryText = delivery.value === 'steer' ? t('Steer into the current reply') : t('Send next turn');
   if ($('deliveryModeValue').textContent !== deliveryText) $('deliveryModeValue').textContent = deliveryText;
   $('deliveryModeValue').dataset.compact = delivery.value === 'steer' ? t('Steer') : t('Queue');
@@ -8610,8 +8671,7 @@ function updateRevisionControls() {
   } else if (briefChanged) hint.textContent = t('Review the updated task brief before sending.');
   else if (receipt?.sending) hint.textContent = t('Waiting for a receipt from the service…');
   else hint.textContent = '';
-  // Keep the footer stable while typing. The selected mode is always visible,
-  // with detailed delivery semantics on the select and shortcuts on the field.
+  // Keep keyboard hints available without moving the controls as the user types.
   prompt.title = hint.textContent || t('Enter sends · Shift+Enter inserts a newline') +
     (!hasText && latestRecallableOperatorMessage() ? t(' · ↑ edits the latest queued input') : '');
 }
@@ -9445,6 +9505,7 @@ function updateMobileComposerInset() {
 }
 
 function setDetailTab(tab) {
+  const previous = currentDetailTab();
   if (tab !== 'chat') $('decisionDialog').close();
   if (phoneLayout.matches && document.querySelector('.detail-tab.active')?.dataset.detailTab !== tab) window.scrollTo(0, 0);
   const normalized = ['chat', 'runs', 'artifacts', 'delivery', 'operations'].includes(tab) ? tab : 'chat';
@@ -9460,6 +9521,9 @@ function setDetailTab(tab) {
     panel.classList.toggle('hidden', !active);
     panel.hidden = !active;
   });
+  if (previous !== normalized && (previous === 'operations' || normalized === 'operations')) {
+    renderDetailTabs(state.selectedDetail);
+  }
   studio.sync(state.selectedDetail);
   updateMobileComposerInset();
   syncRoute();
@@ -10149,9 +10213,28 @@ function install() {
     }
   });
   $('openDeliveryButton').addEventListener('click', () => {
-    const target = $('openDeliveryButton').dataset.targetTab || 'delivery';
+    const { targetTab: target, path } = $('openDeliveryButton').dataset;
+    if (target === 'preview') return studio.showOutput(path);
+    if (!target) return;
     setDetailTab(target);
     if (target === 'artifacts') openPatchReviewByDefault();
+  });
+  const download = $('downloadChatFile');
+  download.append(workIcon('download'));
+  download.addEventListener('click', () => {
+    const detail = state.selectedDetail;
+    const path = $('openDeliveryButton').dataset.path;
+    if (download.hidden || !detail || detail.task_id !== state.selected || !path || singleTaskOutput(detail) !== path) return;
+    downloadWorkspaceFile(detail.task_id, path, download);
+  });
+  $('taskContext').querySelector('.task-context-actions').addEventListener('click', event => {
+    if (event.target.closest('button')) closeQuickPanels();
+  }, true);
+  $('studioHost').prepend(workIcon('server'));
+  $('openTaskRecovery').prepend(workIcon('stale'));
+  $('openTaskRecovery').addEventListener('click', () => {
+    setDetailTab('operations');
+    $('detailTabOperations').focus();
   });
   $('chatArchiveButton').addEventListener('click', () => toggleArchiveTask());
   $('migrationRetryButton').addEventListener('click', () => mutateMigration('retry'));
