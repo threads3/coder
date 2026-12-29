@@ -36,14 +36,19 @@ The Models page identifies the default for new tasks and whether it came from th
 
 ## Customize the console
 
-Open **Settings** near the bottom of the sidebar. On a phone, open the top-left menu first. You can also search for a setting such as **Message timestamps**. Choosing the result focuses the control without changing it.
+Open **Settings** near the bottom of the sidebar. On a phone, open the top-left menu first. Search for **Message timestamps** or **Custom instructions** here or in Quick search. Select a result to focus the control without changing it. Use **Modified** to see your changes, then reset individual settings or a whole section.
 
-- **Appearance** adjusts the theme, language, reply size and conversation width. Changing the language reloads the tab. Save edits first and reattach files after reloading.
-- **Conversation** lets you use **⌘ Enter** or **Ctrl+Enter** to send and plain Enter to insert a line break. Turn off **Show replies as they arrive** to wait for full replies while keeping progress and approval controls. You can also change the typing, activity and timestamp defaults.
+- **Appearance** adjusts the theme, interface language, reply size and conversation width. Changing the language reloads the tab. Save edits first and reattach files after reloading.
+- **Conversation** offers **Smart** sending. Press Enter to send a single line or Shift+Enter to start a second line. Once your message spans multiple lines, Enter adds a line and `⌘ Enter` or `Ctrl+Enter` sends. Turn off **Show replies as they arrive** to wait for full replies while keeping progress and approvals visible.
+- **Personalization** lets you choose a reply language, adjust detail and save up to 1,200 characters of reusable instructions. Click **Save instructions** to apply edits. For example, ask for a table and a one-sentence summary when comparing data.
 - **Shortcuts** hides optional entry points. Tasks, permissions and connections stay intact.
-- **Services and access** opens the relevant model, host and browser controls. In team mode, **Team and account** shows the actions available to your role.
+- **Services and access** shows the model and approval defaults reported by the service and links to the relevant controls. Task choices and saved project permissions may override these defaults. In team mode, **Team and account** shows the actions available to your role.
 
-Preferences save automatically in this browser for this console address, separately for each team account. **Reset this section** only restores the current group after confirmation. Other tabs keep their drafts when the language changes. Choose **Reload to apply** when ready.
+On a new text task, expand **My preferences** to review the exact text and choose **Use for this task**. The first message sent to the model includes this text, which can appear in the task and logs. Keep secrets out. Follow-ups, existing conversations and GitHub issues do not get another copy. Removing saved preferences leaves past messages intact.
+
+**Include by default** is off initially. It can preselect preferences for new local tasks or your new team tasks. Choose separately on cloud hosts and restored drafts. When using the SSH forwarding entry point, personalization lasts only for the current connection. Read-only team members only see controls relevant to their access.
+
+Other choices save automatically in this browser for this console address, separately for each team account. If another tab changes the interface language, choose **Reload to apply** when ready.
 
 ![Appearance settings with system theme, large replies and wide conversations selected](console-settings-en.png)
 

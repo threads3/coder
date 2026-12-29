@@ -115,6 +115,7 @@ const $ = (id) => document.getElementById(id);
 // must remain byte-for-byte visible and must not be altered by a dictionary.
 const t = (text, vars, locale) => window.coderI18n ? window.coderI18n.t(text, vars, locale) : text;
 const teamMode = document.body.dataset.team === 'true';
+let taskPreferences;
 const agentHosts = createAgentHosts();
 const browserLogin = teamMode ? createTeamLogin() : createBrowserLogin();
 
@@ -168,6 +169,7 @@ function updateConnectionStatus() {
   if (connected && !teamMode && forwardedConsole) label.textContent = t('Cloud console over SSH');
   $('tokenCard').classList.toggle('hidden', connected);
   $('clearTokenButton').classList.toggle('hidden', !connected || state.desktop);
+  taskPreferences?.connect(connected);
   updateConnectFocus(connected);
 }
 
@@ -1151,6 +1153,7 @@ function restoreTabDrafts() {
   if (!home) return;
   agentHosts.restore(home.target);
   $('quickPrompt').value = home.text;
+  taskPreferences?.reset($('quickIntakeForm'), true);
   // A pre-upgrade pool draft may point to an unrelated checkout on this
   // computer. Keep the prompt and file reminder, never reuse its project.
   const project = typeof home.project === 'string' ? home.project : '';
@@ -3163,6 +3166,7 @@ async function refreshServiceInfo() {
   const info = await api('/coder/v1/service').catch(() => null);
   if (!state.token || request !== state.serviceInfoSeq || typeof info?.default_approval_mode !== 'string') return;
   state.serviceInfo = info;
+  showSettingsDefaults(info);
   if (teamMode) browserLogin.service(info);
   gitProject.reminder();
   updateCreateFormPreviews();
@@ -7752,6 +7756,7 @@ function chooseIntakeSource(issue, focus = true) {
     : t('Describe the task. Add a folder or Git URL only if you need an existing project.');
   $('intakeProjectLabel').textContent = issue ? t('Project folder or Git URL') : t('Project folder or Git URL (optional)');
   clearIntakeFieldError(form);
+  taskPreferences?.refresh();
   if (focus) (issue ? issue_url : prompt).focus();
 }
 
@@ -7791,6 +7796,7 @@ function transferIntakeDraft(from, to) {
     to.elements.repo.value = project;
     projectPicker.rememberHead(to, projectPicker.revision(from));
   }
+  taskPreferences?.mirror(from, to);
   mirroredIntake = JSON.stringify(source);
   updateCreateFormPreviews();
 }
@@ -7811,6 +7817,7 @@ function clearIntakeDrafts(submitted, sentDraft) {
   const clearingHome = clear(quick) && !(submitted === advanced && advanced.elements.prompt.disabled);
   agentHosts.clearPaths();
   if (clear(advanced)) {
+    if (!submitted || !advanced.elements.prompt.disabled) taskPreferences?.reset(advanced);
     const { prompt, issue_url } = advanced.elements;
     // The inactive source may contain an independent, unsent draft.
     const inactive = prompt.disabled ? prompt : issue_url;
@@ -7825,6 +7832,7 @@ function clearIntakeDrafts(submitted, sentDraft) {
     rememberDraft('', '');
     $('attachmentReminder').classList.add('hidden');
     quick.reset();
+    taskPreferences?.reset(quick);
     quick.elements.model.value = '';
     quick.elements.source.value = '';
     closeQuickPanels();
@@ -8137,6 +8145,7 @@ function updateQuickStart() {
 
 function updateQuickSubmit(event) {
   updateQuickStart();
+  updateSendShortcut($('quickPrompt'), $('quickSubmit'));
   const form = $('quickIntakeForm');
   if (event?.target === form.elements.prompt) return;
   const sending = form.dataset.intakeSubmitting === 'true';
@@ -8157,6 +8166,7 @@ function updateQuickSubmit(event) {
     control.disabled = sending;
   }
   for (const button of document.querySelectorAll('[data-suggested-prompt]')) button.disabled = sending;
+  taskPreferences?.refresh();
 }
 
 // C26: validation failures carry a machine-readable field/code pair from the
@@ -8260,6 +8270,11 @@ async function postIntake(form, body) {
     body.browser_preset = preset;
     body.approval_mode = $('quickApproval').options[0].dataset.permission;
   }
+  // Append exactly what was offered to the user. Keep the draft itself
+  // unchanged across failed submissions, recovery and editor switches.
+  const preferences = () => body.prompt && !body.issue_url ? taskPreferences?.current(form) : '';
+  const included = preferences();
+  if (included) body.prompt += '\n\n' + included;
   const sentDraft = JSON.stringify(intakeDraft(form));
   let rejection;
   const unchanged = openingReceipt.snapshot(form);
@@ -8280,7 +8295,7 @@ async function postIntake(form, body) {
     if (connection !== state.connection || target !== agentHosts.selected()) return;
     // The advanced editor stays editable during a project check. Do not
     // send an outdated project or prompt after the operator edits it.
-    if (!unchanged()) {
+    if (!unchanged() || included !== preferences()) {
       setMessage(t('Your draft changed during review. Nothing was sent. Check the project and start again.'), false);
       return;
     }
@@ -8292,6 +8307,10 @@ async function postIntake(form, body) {
       $('quickFeedback').textContent = t('Starting task…');
     }
     if (connection !== state.connection || target !== agentHosts.selected()) return;
+    if (included !== preferences()) {
+      setMessage(t('Your preferences changed. Check the task before starting again.'), false);
+      return;
+    }
     if (body.clone_url) {
       form.dataset.progress = t('Cloning {name} on {host}…', {name:gitProjectName(body.clone_url), host:agentHosts.label(target)});
       updateQuickSubmit();
@@ -8724,7 +8743,7 @@ function updateRevisionControls() {
   else if (!detail.thread_id) hint.textContent = t('This task has no service thread, so chat input cannot be admitted.');
   else if (editing) {
     hint.textContent = editingStillSafe
-      ? t('Editing queued input · {key} updates it in place · Esc restores your previous draft', {key:sendShortcut()})
+      ? t('Editing queued input · {key} updates it in place · Esc restores your previous draft', {key:sendShortcut(prompt)})
       : (editingRow && recallableOperatorMessage(editingRow) && !editingBaseCurrent
         ? t('This queued input changed elsewhere; Esc restores your draft, then press Edit again for the latest text.')
         : t('This queued input is no longer editable; Esc restores your previous draft.'));
@@ -8732,8 +8751,8 @@ function updateRevisionControls() {
   else if (receipt?.sending) hint.textContent = t('Waiting for a receipt from the service…');
   else hint.textContent = '';
   // Keep keyboard hints available without moving the controls as the user types.
-  prompt.title = hint.textContent || sendShortcutHint() +
-    (!hasText && latestRecallableOperatorMessage() ? t(' · ↑ edits the latest queued input') : '');
+  updateSendShortcut(prompt, $('revisionSubmit'), hint.textContent || sendShortcutHint(prompt) +
+    (!hasText && latestRecallableOperatorMessage() ? t(' · ↑ edits the latest queued input') : ''));
 }
 
 async function changeApprovalMode() {
@@ -8849,6 +8868,7 @@ function resetOperationalReadModels() {
   state.serviceInfoSeq = (state.serviceInfoSeq || 0) + 1;
   sideQuestion.clear();
   sessionLogs.close();
+  taskPreferences?.connect(false);
   sourceReview.clear();
   taskBrief.clear();
   messageReader.close();
@@ -8877,6 +8897,7 @@ function resetOperationalReadModels() {
   state.issueWatchFetchError = '';
   state.taskWarnings = [];
   state.serviceInfo = null;
+  showSettingsDefaults(null);
   state.modelConfig = null;
   closeQuickPanels();
   $('quickChoices').replaceChildren();
@@ -9665,7 +9686,7 @@ function drawHomeMark() {
   }
 }
 
-function installWorkspaceNavigation(findSetting) {
+function installWorkspaceNavigation(findSettings) {
   drawHomeMark();
   const dialog = $('launcher');
   const field = $('launcherSearch');
@@ -9714,9 +9735,11 @@ function installWorkspaceNavigation(findSetting) {
     if (document.body.dataset.view === 'tasks' && !$('openSessionLogs').hidden && (!teamMode || state.selectedDetail?.team?.mine)) {
       add('actions', t('Session logs'), t('Model inputs, outputs and session events'), sessionLogs.open, '', 'openSessionLogs');
     }
-    const match = findSetting(query);
-    add('actions', t('Settings'), match?.detail || t('Appearance, conversation and shortcuts'),
-      match?.open || (() => $('openSettings').click()), t('Preferences') + ' settings', 'openSettings');
+    const settings = findSettings(query);
+    if (settings.length) {
+      for (const match of settings) add('actions', t('Settings'), match.detail, match.open, query, 'openSettings');
+    } else add('actions', t('Settings'), t('Appearance, conversation and shortcuts'),
+      () => $('openSettings').click(), t('Preferences') + ' settings', 'openSettings');
     if (!teamMode) add('actions', t('Models'), t('Model settings'), () => setView('models'), '', 'navModelLink');
     if (!teamMode) add('actions', t('Find existing tasks'), t('Look for tasks missing from Sessions'), scanTasks, t('Scan'), 'openSearch');
     if (teamMode) add('actions', t('Team and account'), t('My account'), browserLogin.settings, '', 'teamAccount');
@@ -9964,7 +9987,7 @@ async function install() {
   await browserLogin.install();
   document.body.classList.remove('browser-unverified');
   if (teamMode && !state.token) return;
-  const findSetting = installSettings();
+  const findSettings = installSettings();
   installSplitter();
   $('retryConversation').addEventListener('click', retryConversation);
   $('chatScroll').addEventListener('scroll', updateScrollToBottomButton, { passive: true });
@@ -9988,7 +10011,7 @@ async function install() {
     const code = command.querySelector('code');
     if (code) command.appendChild(copyButton(() => code.textContent, t('Copy to clipboard')));
   }
-  installWorkspaceNavigation(findSetting);
+  installWorkspaceNavigation(findSettings);
   installRailTooltips();
   updateConnectionStatus();
   $('taskFilter').addEventListener('input', (event) => {
@@ -10062,8 +10085,9 @@ async function install() {
       if (receipt) receipt.edited = false;
     }
     autosizeComposer();
-    // Normal typing only changes the send controls at the empty/nonempty boundary.
+    // Smart sending also changes the shortcut at the first newline.
     if (receipt || state.editingOperatorMessage || !!target.value.trim() !== revisionHasText) updateRevisionControls();
+    else if (consolePrefs.get('sendKey') === 'smart') updateSendShortcut(target, $('revisionSubmit'), $('revisionHint').textContent);
     updateMobileComposerInset();
   });
   window.addEventListener('resize', () => {
