@@ -4,6 +4,9 @@
 // feed user strings to path data, markup, ids or selectors.
 function workIcon(name) {
   const paths = {
+    memory: 'M6 3h12a2 2 0 0 1 2 2v16H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM4 19a2 2 0 0 1 2-2h14M10 3v8l3-2 3 2V3',
+    spark: 'M10 4c0 5-3 8-8 8 5 0 8 3 8 8 0-5 3-8 8-8-5 0-8-3-8-8Zm9-2v6m-3-3h6',
+    add: 'M5 12h14M12 5v14',
     conversation: 'M6 18H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-8l-6 4zM7 9h10m-10 4h6',
     account: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21a8 6 0 0 1 16 0',
     members: 'M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM2 20a7 5 0 0 1 14 0M17 4a4 4 0 0 1 0 8m1 3a6 5 0 0 1 4 5',

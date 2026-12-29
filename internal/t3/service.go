@@ -288,10 +288,13 @@ type Service struct {
 	remoteErr       string
 	remoteErrAt     time.Time
 
-	factoriesMu sync.Mutex
-	factories   []*workspaceAgentFactory
-	lifecycleMu sync.Mutex
-	closed      bool
+	factoriesMu      sync.Mutex
+	factories        []*workspaceAgentFactory
+	lifecycleMu      sync.Mutex
+	closed           bool
+	reflections      chan func(context.Context)
+	reflectionCancel context.CancelFunc
+	reflectionDone   chan struct{}
 }
 
 // ThreadStore exposes the service-owned shared conversation log for internal
@@ -330,16 +333,17 @@ var ErrServiceThreadNotFound = errors.New("service thread not found")
 var ErrServiceSteeringRemoteWorkspace = errors.New("steering requires the owning local worker; remote workspace steering is not durable yet")
 
 type workspaceAgentFactory struct {
-	cfg       Config
-	name      string
-	lock      func(context.Context) (func() error, error)
-	reload    func(context.Context) (Config, error)
-	observe   func(context.Context, string, Result)
-	store     log.Store
-	snapshots *ServiceTurnSnapshotStore
-	logs      *serviceModelLogs
-	steering  agent.Middleware
-	replies   agent.Middleware
+	memoryTurn func(MemoryTask, string, Config)
+	cfg        Config
+	name       string
+	lock       func(context.Context) (func() error, error)
+	reload     func(context.Context) (Config, error)
+	observe    func(context.Context, string, Result)
+	store      log.Store
+	snapshots  *ServiceTurnSnapshotStore
+	logs       *serviceModelLogs
+	steering   agent.Middleware
+	replies    agent.Middleware
 
 	mu      sync.Mutex
 	key     string
@@ -377,6 +381,7 @@ func (f *workspaceAgentFactory) workspaceConfig(ctx context.Context) (Config, er
 	// terminal failure would acknowledge and delete durable work without ever
 	// executing it.
 	cfg.SessionStore = f.store
+	cfg.memory = f.cfg.memory
 	return cfg, nil
 }
 
@@ -404,7 +409,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	if f.a != nil && f.key == key {
 		a := f.a
 		f.mu.Unlock()
-		return f.locked(a, cfg.Workdir), nil
+		return f.locked(a, cfg), nil
 	}
 	f.mu.Unlock()
 
@@ -424,7 +429,7 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 		a := f.a
 		f.mu.Unlock()
 		_ = built.Close()
-		return f.locked(a, cfg.Workdir), nil
+		return f.locked(a, cfg), nil
 	}
 	if f.a != nil {
 		// Do not close a superseded agent immediately: an operation that already
@@ -434,12 +439,17 @@ func (f *workspaceAgentFactory) build(ctx context.Context) (serve.Agent, error) 
 	}
 	f.a, f.key = built, key
 	f.mu.Unlock()
-	return f.locked(built, cfg.Workdir), nil
+	return f.locked(built, cfg), nil
 }
 
-func (f *workspaceAgentFactory) locked(a *code.Agent, workdir string) lockedWorkspaceAgent {
+func (f *workspaceAgentFactory) locked(a *code.Agent, cfg Config) lockedWorkspaceAgent {
 	return lockedWorkspaceAgent{Agent: a, lock: f.lock, observe: f.observe, snapshots: f.snapshots,
-		logs: f.logs, task: f.name, workdir: workdir, threads: f.store}
+		afterTurn: func(thread, boundary string) {
+			if f.memoryTurn != nil {
+				f.memoryTurn(MemoryTask{ID: f.name, Thread: thread}, boundary, cfg)
+			}
+		},
+		logs: f.logs, task: f.name, workdir: cfg.Workdir, threads: f.store}
 }
 
 func (f *workspaceAgentFactory) close() error {
@@ -464,6 +474,7 @@ func (f *workspaceAgentFactory) close() error {
 // without pushing product policy into the framework kernel.
 type lockedWorkspaceAgent struct {
 	serve.Agent
+	afterTurn func(string, string)
 	lock      func(context.Context) (func() error, error)
 	observe   func(context.Context, string, Result)
 	snapshots *ServiceTurnSnapshotStore
@@ -692,6 +703,9 @@ func (a lockedWorkspaceAgent) captureTurnSnapshot(ctx context.Context, thread st
 	boundary := state.awaitEntries[inputKey]
 	if boundary == "" {
 		return
+	}
+	if a.afterTurn != nil {
+		defer a.afterTurn(thread, boundary)
 	}
 	if existing, err := a.snapshots.Lookup(snapshotCtx, a.task, boundary); err == nil && existing.Checkpoint != "" {
 		return
@@ -2178,10 +2192,12 @@ func (s *Service) RegisterWorkspace(workspace ServiceWorkspace) error {
 	// its fail-closed validation for untagged threads rather than treating
 	// missing workspace metadata as legacy terminal state.
 	agentCfg.SessionStore = s.store.Threads
+	agentCfg.memory = s.memoryMiddleware(workspace.Name)
 	factory := &workspaceAgentFactory{
 		cfg: agentCfg, name: workspace.Name, lock: workspace.Lock, reload: workspace.Reload,
 		observe: workspace.ObserveRun, store: s.store.Threads, snapshots: s.store.turnSnapshots, logs: s.store.modelLogs,
-		steering: s.activeSteering(workspace.Name),
+		steering:   s.activeSteering(workspace.Name),
+		memoryTurn: s.afterMemoryTurn,
 	}
 	if s.LiveRepliesEnabled() {
 		factory.replies = agent.WithCallbacks(replyObserver{task: workspace.Name, store: s.store})
@@ -2999,6 +3015,10 @@ func (s *Service) Close() error {
 	s.lifecycleMu.Lock()
 	s.closed = true
 	s.lifecycleMu.Unlock()
+	if s.reflectionCancel != nil {
+		s.reflectionCancel()
+		<-s.reflectionDone
+	}
 	// Stop directory renewal before waiting for execution shutdown. The row is
 	// not removed yet: while x/serve drains or interrupts in-flight work the
 	// worker genuinely still exists, and deleting it early would make a slow

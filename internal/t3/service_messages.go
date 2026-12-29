@@ -162,6 +162,9 @@ func newServiceOperatorMessageStore(ctx context.Context, db *sql.DB, d log.SQLDi
 	if _, err := db.ExecContext(ctx, taskBriefDDL(d)); err != nil {
 		return nil, fmt.Errorf("initialize task brief schema: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, memoryDDL(d)); err != nil {
+		return nil, fmt.Errorf("initialize service memory schema: %w", err)
+	}
 	if err := ensureServiceOperatorMessageKindColumn(ctx, db, d); err != nil {
 		return nil, fmt.Errorf("migrate service operator message schema: %w", err)
 	}

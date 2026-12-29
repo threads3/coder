@@ -15,11 +15,13 @@ import (
 // Only the input receipts may supply user text. The product layer selects,
 // redacts and bounds that text before offering it for review.
 type ProjectHistory struct {
-	Requests  []ServiceOperatorMessage
-	Replies   []ProjectReply
-	Plan      []ProjectCheck
-	Checks    []ProjectCheck
-	Shortened bool
+	verified     bool   // all current outcomes have concrete receipts
+	currentInput string // only an input with a completed reply at this exact boundary
+	Requests     []ServiceOperatorMessage
+	Replies      []ProjectReply
+	Plan         []ProjectCheck
+	Checks       []ProjectCheck
+	Shortened    bool
 }
 
 // After identifies the latest operator input at this reply, so an incoming
@@ -90,6 +92,7 @@ func (h *ProjectHistory) project(path []log.Entry, boundary string) ([]string, e
 	var candidate string
 	found := false
 	turnStart := 0
+	input := ""
 	for i, e := range path {
 		if found {
 			if log.Message.Is(e) || forkReceipt(e) != "" || log.Await.Is(e) {
@@ -100,6 +103,7 @@ func (h *ProjectHistory) project(path []log.Entry, boundary string) ([]string, e
 		if id := forkReceipt(e); id != "" && !seen[id] {
 			seen[id] = true
 			ids = append(ids, id)
+			input = id
 		}
 		// Only the last assistant text immediately preceding an input wait
 		// is a completed reply. Exclude thinking, tool calls, results, inbox
@@ -140,10 +144,14 @@ func (h *ProjectHistory) project(path []log.Entry, boundary string) ([]string, e
 				reply.After = ids[len(ids)-1]
 			}
 			h.Replies = append(h.Replies, reply)
+			if e.ID == boundary {
+				h.currentInput = input
+			}
 		}
 		candidate = ""
 		if e.ID != boundary {
 			turnStart = i + 1
+			input = ""
 			continue
 		}
 		found = true
@@ -167,7 +175,11 @@ func (h *ProjectHistory) project(path []log.Entry, boundary string) ([]string, e
 		if err != nil {
 			return nil, err
 		}
+		h.verified = state.passed() && !state.proof.uncertain && state.proof.problem == "" && state.unverified == "" && (state.review == nil || state.review.Status == "verified")
 		for _, row := range state.rows {
+			if len(row.Receipts) == 0 || slices.ContainsFunc(row.Receipts, func(r receipt) bool { return r.Status != "passed" || r.Entry == "" }) {
+				h.verified = false
+			}
 			status := row.Status
 			if state.waitingReview() && status == "passed" {
 				status = "pending"

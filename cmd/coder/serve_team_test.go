@@ -275,6 +275,16 @@ func TestTeamCommandIsolation(t *testing.T) {
 	// On an existing shared server the same login can work privately.
 	// A different view of the same account is not a second authority.
 	const personal = "/spaces/personal"
+	const notes = "/coder/v1/memories"
+	admin.call(notes, nil, 403, nil)
+	member.call(notes, nil, 403, nil)
+	member.call(intake, serviceIntakeRequest{RequestID: strings.Repeat("4", 32), Prompt: "shared", Memory: "use"}, 400, nil)
+	member.call(personal+notes, map[string]any{"action": "save", "base_revision": 0, "title": "Format", "text": "Member-only format"}, 200, nil)
+	if data := admin.call(personal+notes, nil, 200, nil); bytes.Contains(data, []byte("Member-only")) {
+		t.Fatal("admin read another member's private book")
+	}
+	// A shared task may be visible to this account but cannot be bound to a personal book.
+	member.call(personal+notes+"?task_id="+started.TaskID+"&thread_id="+url.QueryEscape(started.Thread), nil, 404, nil)
 	viewer.call(personal+intake, receipt, 403, nil)
 	admin.call(personal+"/coder/team/members", nil, 403, nil)
 	member.call(personal+detail, nil, 404, nil)
@@ -285,6 +295,7 @@ func TestTeamCommandIsolation(t *testing.T) {
 	privateInput := serviceIntakeRequest{RequestID: strings.Repeat("c", 32), Prompt: "notes only for me", Uploads: []serviceUploadResponse{privateUpload}}
 	member.call(intake, privateInput, 403, nil)
 	privateInput.RequestID = key
+	privateInput.Memory = "use"
 	var mine serviceIntakeResponse
 	member.call(personal+intake, privateInput, 201, &mine)
 	if mine.TaskID == started.TaskID || !teamTaskID.MatchString(mine.TaskID) {
@@ -292,6 +303,13 @@ func TestTeamCommandIsolation(t *testing.T) {
 	}
 	member.call(personal+intake, privateInput, 200, nil)
 	privatePath := path + "/" + mine.TaskID
+	personalNotes := personal + notes + "?task_id=" + mine.TaskID + "&thread_id=" + url.QueryEscape(mine.Thread)
+	var book t3.MemoryView
+	member.call(personalNotes, nil, 200, &book)
+	if book.Session == nil || !book.Session.Enabled || len(book.Items) != 1 || book.Items[0].Text != "Member-only format" {
+		t.Fatal("personal task did not use its owner's book")
+	}
+	admin.call(personalNotes, nil, 404, nil)
 	member.call(personal+privatePath, nil, 200, nil)
 	member.call(privatePath, nil, 404, nil)
 	admin.call(personal+privatePath, nil, 404, nil)
