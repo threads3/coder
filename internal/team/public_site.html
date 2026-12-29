@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="{{.Site.Language}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{if eq .Page "privacy"}}{{.Privacy}}{{else if eq .Page "terms"}}{{.Terms}}{{else}}{{.About}}{{end}} · {{.Site.Name}}</title>
+<style nonce="{{.Nonce}}">
+:root { color-scheme:light dark; --brand:#424cc5; --ink:#181c2a; --sub:#525d72; --edge:#e2e5ef; --bg:#fdfdff }
+@media (prefers-color-scheme:dark) {
+  :root { --brand:#b5bbff; --ink:#f3f4ff; --sub:#b7bfd3; --edge:#353a49; --bg:#171924 }
+}
+* { box-sizing:border-box }
+body { margin:auto; max-width:50rem; padding:0 clamp(20px,5vw,42px); background:var(--bg); color:var(--ink);
+  font:16px/1.8 system-ui,sans-serif; overflow-wrap:anywhere }
+header,nav,footer { display:flex; align-items:center; flex-wrap:wrap; gap:8px 20px }
+header { padding:22px 0; justify-content:space-between; border-bottom:1px solid var(--edge) }
+a { color:var(--brand); text-underline-offset:.25em }
+header a { display:inline-flex; align-items:center; min-height:44px; font-size:14px; color:var(--sub); text-decoration:none }
+header a[aria-current],a:hover { color:var(--brand); text-decoration:underline }
+b { font-size:21px; letter-spacing:-.03em }
+main { padding:clamp(32px,7vw,76px) 0 }
+h1 { margin:0 0 26px; letter-spacing:-.035em; font-size:clamp(28px,4vw,42px); line-height:1.35 }
+p { white-space:pre-wrap; color:var(--sub); margin:0 }
+.open { display:inline-block; margin-top:32px; padding:10px 22px; border-radius:12px; background:var(--brand); color:var(--bg);
+  font-weight:600; text-decoration:none }
+.open:hover { color:var(--bg) }
+footer { border-top:1px solid var(--edge); padding:22px 0; font-size:14px; color:var(--sub); gap:4px 12px }
+</style>
+</head>
+<body>
+<header><b>{{.Site.Name}}</b>
+<nav>
+<a href="/coder/account/about"{{if eq .Page "about"}} aria-current="page"{{end}}>{{.About}}</a>
+<a href="/coder/account/privacy"{{if eq .Page "privacy"}} aria-current="page"{{end}}>{{.Privacy}}</a>
+<a href="/coder/account/terms"{{if eq .Page "terms"}} aria-current="page"{{end}}>{{.Terms}}</a>
+</nav>
+</header>
+<main>
+{{if eq .Page "privacy"}}<h1>{{.Privacy}}</h1><p>{{.Site.Privacy}}</p>
+{{else if eq .Page "terms"}}<h1>{{.Terms}}</h1><p>{{.Site.Terms}}</p>
+{{else}}<h1>{{.Site.Name}}</h1><p>{{.Site.Description}}</p>
+<a class="open" href="/coder/console/">{{.Open}} &#8594;</a>{{end}}
+</main>
+<footer>{{.Support}} <a href="mailto:{{.Site.Contact}}">{{.Site.Contact}}</a></footer>
+</body>
+</html>

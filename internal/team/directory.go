@@ -45,6 +45,7 @@ type directoryConfig struct {
 	Google        *oauthClient         `json:"google,omitempty"`
 	GitHub        *oauthClient         `json:"github,omitempty"`
 	Email         *mailConfig          `json:"email,omitempty"`
+	PublicSite    *publicSite          `json:"public_site,omitempty"`
 }
 
 type person struct {
@@ -80,6 +81,7 @@ type Directory struct {
 	origin     *url.URL
 	local      bool
 	providers  []string
+	publicSite *publicSite
 	oauth      map[string]*provider
 	send       func(context.Context, string, string) error
 	mu         sync.Mutex
@@ -128,6 +130,12 @@ func OpenDirectory(state, origin, file string, primary *Server) (*Directory, err
 		challenges: map[string]*challenge{}, teams: map[string]*Server{}, oauth: map[string]*provider{}}
 	if primary != nil && primary.Config.Origin != origin {
 		return nil, errors.New("invalid identity service origin")
+	}
+	if cfg.PublicSite != nil {
+		if d.local || u.Scheme != "https" || !cfg.PublicSite.valid() {
+			return nil, errors.New("public_site requires an HTTPS team service and complete public information")
+		}
+		d.publicSite = cfg.PublicSite
 	}
 	if cfg.AllowDevices {
 		if d.local || u.Scheme != "https" {

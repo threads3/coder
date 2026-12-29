@@ -35,6 +35,9 @@ dialog.account-dialog {
 .account-help summary { cursor: pointer; font-weight: 500; }
 .account-help summary:hover { color: var(--text-strong); }
 .account-help[open] summary { margin-bottom: 8px; }
+.account-site-links { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 0 16px; }
+.account-site-links a { padding: 7px 0; font-size: 12px; color: var(--muted); text-decoration: none; }
+.account-site-links a:is(:hover,:focus-visible) { text-decoration: underline; color: var(--accent); }
 .account-help a { display: inline-flex; gap: 4px; align-items: center; margin-top: 8px; color: var(--accent); }
 .account-help .space-icon { width: 14px; height: 14px; }
 .account-form .account-field { text-transform: none; letter-spacing: normal; font-size: 13px; font-weight: 550; gap: 6px; color: var(--text-strong); }
