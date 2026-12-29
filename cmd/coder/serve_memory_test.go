@@ -58,6 +58,26 @@ func TestMemoryScopeAndAccess(t *testing.T) {
 		t.Fatalf("leaked local path or missing data %s", result)
 	}
 	request("POST", scoped, token, save, 409)
+	preview := map[string]string{"action": "preview", "keywords": `"release notes",更新说明`, "sample": "Prepare release notes."}
+	request("POST", endpoint, "", preview, 401)
+	request("POST", scoped+"x", token, preview, 404)
+	for _, path := range []string{endpoint, scoped} {
+		data := request("POST", path, token, preview, 200)
+		if strings.TrimSpace(string(data)) != `{"match":"keywords"}` {
+			t.Fatalf("preview should only return a reason: %s", data)
+		}
+	}
+	preview["sample"] = "Take notes for our release planning."
+	if data := request("POST", scoped, token, preview, 200); strings.TrimSpace(string(data)) != `{"match":""}` {
+		t.Fatalf("unexpected match: %s", data)
+	}
+	preview["keywords"] = `"notes`
+	if data := request("POST", scoped, token, preview, 400); !bytes.Contains(data, []byte("memory_keywords")) {
+		t.Fatalf("missing keyword guidance: %s", data)
+	}
+	if data := request("GET", scoped, token, nil, 200); !bytes.Equal(data, result) {
+		t.Fatalf("preview changed saved state: %s", data)
+	}
 	meta := request("GET", scoped+"&summary=1", token, nil, 200)
 	if bytes.Contains(meta, []byte("Only count")) || !bytes.Contains(meta, []byte(`"saved":1`)) {
 		t.Fatalf("invalid summary %s", meta)

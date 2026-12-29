@@ -72,6 +72,8 @@ func writeMemoryError(w http.ResponseWriter, err error) {
 		status, code = 409, "memory_conflict"
 	case errors.Is(err, t3.ErrMemoryBusy):
 		status, code = 409, "memory_busy"
+	case errors.Is(err, t3.ErrMemoryKeywords):
+		code = "memory_keywords"
 	case errors.Is(err, t3.ErrMemorySensitive):
 		code = "memory_sensitive"
 	case errors.Is(err, t3.ErrMemorySource):
@@ -119,9 +121,23 @@ func (c serviceControl) memories(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		var input struct {
 			t3.MemoryChange
-			Model string `json:"model,omitempty"`
+			Model  string `json:"model,omitempty"`
+			Sample string `json:"sample,omitempty"`
 		}
 		if !decodeServiceJSONLimit(w, r, &input, 12<<10) {
+			return
+		}
+		if input.Action == "preview" {
+			match, err := input.MemoryText.MatchExample(input.Sample)
+			if err != nil {
+				writeMemoryError(w, err)
+				return
+			}
+			writeServiceJSON(w, http.StatusOK, map[string]string{"match": match})
+			return
+		}
+		if input.Sample != "" {
+			writeMemoryError(w, t3.ErrMemoryInvalid)
 			return
 		}
 		var err error

@@ -254,3 +254,59 @@ func TestMemoryStoreSurvivesRestartAndRejectsCrossOwner(t *testing.T) {
 		t.Fatal("clear did not revoke older task bindings")
 	}
 }
+
+func TestMemoryKeywordPhrases(t *testing.T) {
+	const topics = `退款、"Release notes"；“Meeting minutes”,Go 日本語`
+	if got := memoryTopics(topics); !slices.Equal(got, []string{"退款", "release notes", "meeting minutes", "go", "日本語"}) {
+		t.Fatalf("topics: %q", got)
+	}
+	for _, tt := range []struct {
+		keywords, query string
+		want            bool
+	}{
+		{topics, "Take notes for the planning discussion about our next release.", false},
+		{topics, "Summarize that meeting", false},
+		{topics, "请整理RELEASE   notes", true},
+		{topics, "export meeting\nminutes.", true},
+		{topics, "prerelease notes", false},
+		{topics, "meeting minutes_v2", false},
+		{topics, "MongoDB", false},
+		{topics, "Go项目", true},
+		{topics, "申请退款", true},
+		{"release notes", "release candidate", true}, // Existing space-separated topics keep their semantics.
+		{`"reports, weekly"`, "weekly", false},
+		{`"reports, weekly"`, "reports, weekly", true},
+	} {
+		if got := memoryMatch(tt.keywords, tt.query); got != tt.want {
+			t.Errorf("match(%q, %q) = %v", tt.keywords, tt.query, got)
+		}
+	}
+	for _, invalid := range []string{`""`, "“ ”", `notes “release`, `"release notes"abc`, `“meeting minutes"`} {
+		m := MemoryText{Title: "Notes", Text: "List the changes", Keywords: invalid}
+		if m.validate() == nil || memoryMatch(invalid, "notes release meeting minutes") {
+			t.Errorf("unexpectedly accepted %q", invalid)
+		}
+	}
+}
+
+func TestMemoryExampleUsesDraftTopicOnly(t *testing.T) {
+	m := MemoryText{Title: "Reports", Text: "Roll up totals", When: "Calculate weekly invoice totals", Verify: "Check against a clean sum"}
+	for _, q := range []string{"Calculate weekly invoice totals", "Summarize the release notes", "Check against a clean sum"} {
+		for _, kw := range []string{"", `"release notes"`} {
+			m.Keywords = kw
+			got, err := m.MatchExample(q)
+			item := MemoryItem{MemoryVersion: MemoryVersion{MemoryText: m}}
+			if err != nil || got != item.matchTopic(q) || (got != "") != (kw == "" && q == m.When || kw != "" && q == "Summarize the release notes") {
+				t.Errorf("example %q, keywords %q: %q %v", q, kw, got, err)
+			}
+		}
+	}
+	if got, err := (MemoryText{}).MatchExample("Notes"); got != "default" || err != nil {
+		t.Errorf("general draft: %q %v", got, err)
+	}
+	for _, sample := range []string{" ", strings.Repeat("a", 501), "password=test-only"} {
+		if _, err := m.MatchExample(sample); err == nil {
+			t.Errorf("accepted bad example %q", sample)
+		}
+	}
+}

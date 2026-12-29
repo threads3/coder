@@ -133,7 +133,23 @@ func procedureOverlap(text, query, exclude string, width int) (int, int) {
 	return matched, len(terms)
 }
 
-func (m MemoryItem) matchTopic(q string) string {
+// MatchExample checks a single draft against a hypothetical first turn.
+// It does not read a memory book, apply ranking or record use.
+func (m MemoryText) MatchExample(sample string) (string, error) {
+	sample = strings.TrimSpace(sample)
+	if sample == "" || utf8.RuneCountInString(sample) > 500 {
+		return "", ErrMemoryInvalid
+	}
+	if err := m.validateTopic(); err != nil {
+		return "", err
+	}
+	if !safeMemoryText(m.When + "\n" + m.Text + "\n" + m.Keywords + "\n" + sample) {
+		return "", ErrMemorySensitive
+	}
+	return m.matchTopic(sample), nil
+}
+
+func (m MemoryText) matchTopic(q string) string {
 	if m.Keywords != "" {
 		if memoryMatch(m.Keywords, q) {
 			return "keywords"
