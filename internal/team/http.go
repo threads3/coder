@@ -27,6 +27,8 @@ type session struct {
 	rev      int64
 	browser  string
 	tag      string
+	deviceID string
+	agent    string
 	expires  time.Time
 	lifetime context.Context
 	cancel   context.CancelFunc
@@ -257,7 +259,11 @@ func (h *Server) issue(w http.ResponseWriter, r *http.Request, me Account, brows
 	}
 	h.expire(h.sessionKey(r))
 	lifetime, cancel := context.WithCancel(context.Background())
-	h.sessions[digest(value)] = session{me.ID, me.Revision, browser, opaque(16), h.now().Add(maxSession), lifetime, cancel}
+	h.sessions[digest(value)] = session{
+		user: me.ID, rev: me.Revision, browser: browser, tag: opaque(16),
+		deviceID: opaque(16), agent: sessionLabel(r.UserAgent()),
+		expires: h.now().Add(maxSession), lifetime: lifetime, cancel: cancel,
+	}
 	h.cookie(w, h.cookieName(), value, int(maxSession.Seconds()), http.SameSiteStrictMode)
 	return nil
 }
@@ -307,8 +313,12 @@ func (h *Server) invitation(w http.ResponseWriter, r *http.Request) {
 		failure(w, errExpired)
 		return
 	}
-	var login string
-	err := h.db.QueryRowContext(r.Context(), `SELECT login FROM accounts WHERE invitation=? AND expires>? AND issuer='' AND status IN ('invited','recovering')`, digest(body.Code), h.now().Unix()).Scan(&login)
+	// The initial administrator also starts in "recovering" state.
+	// Only an existing account with a previous login is resetting a password.
+	var login, purpose string
+	err := h.db.QueryRowContext(r.Context(), `SELECT login, CASE WHEN last_login>0 THEN 'reset' ELSE 'activate' END
+		FROM accounts WHERE invitation=? AND expires>? AND issuer='' AND status IN ('invited','recovering')`,
+		digest(body.Code), h.now().Unix()).Scan(&login, &purpose)
 	if err == sql.ErrNoRows {
 		err = errExpired
 	}
@@ -316,7 +326,7 @@ func (h *Server) invitation(w http.ResponseWriter, r *http.Request) {
 		failure(w, err)
 		return
 	}
-	respond(w, 200, map[string]string{"login": login})
+	respond(w, 200, map[string]string{"login": login, "purpose": purpose})
 }
 
 func (h *Server) signIn(w http.ResponseWriter, r *http.Request, activate bool) {
@@ -342,6 +352,12 @@ func (h *Server) signIn(w http.ResponseWriter, r *http.Request, activate bool) {
 	}
 	if err == nil {
 		err = h.issue(w, r, me, client(r))
+		if activate && err != nil {
+			// The password change committed before session creation. A retry
+			// must use the new password, not replay a consumed link.
+			reject(w, http.StatusServiceUnavailable, "activation_saved")
+			return
+		}
 	}
 	if err != nil {
 		// Keep attempted names, credentials, links and identity tokens out
@@ -357,6 +373,9 @@ func (h *Server) signIn(w http.ResponseWriter, r *http.Request, activate bool) {
 func (h *Server) manage(w http.ResponseWriter, r *http.Request, me Account, path string) {
 	ctx := r.Context()
 	switch path {
+	case "sessions", "end-sessions":
+		h.accountSessions(w, r, me, path)
+		return
 	case "logout":
 		var empty struct{}
 		if !parse(w, r, &empty) {

@@ -271,24 +271,26 @@ func desktopProofHandler(token string) http.Handler {
 	})
 }
 
-// The Linux installer starts the service with its own CODER_HOME. A separate
-// SSH login shell does not inherit it. Recognize only the fixed installer
-// layout, never rendering a user path or token in the public sign-in page.
-func (c serviceControl) guidedLoginPort() int {
+// A separate terminal may not inherit the launcher's CODER_HOME. Only
+// recognize fixed installer layouts. Never inject a private path or token
+// from the environment, a command line argument or a request into HTML.
+func (c serviceControl) guidedLoginRoot() string {
 	home, err := os.UserHomeDir()
-	if err != nil || !filepath.IsAbs(home) {
-		return 0
+	if err != nil || !filepath.IsAbs(home) || c.tokenFile != filepath.Join(c.state, "threads3", "sessions", "service", "operator-token") {
+		return ""
+	}
+	if c.state == filepath.Join(home, ".local", "state", "coder-local") {
+		return "$HOME/.local/state/coder-local"
 	}
 	const prefix = ".coder-agent-"
 	n, err := strconv.Atoi(strings.TrimPrefix(filepath.Base(filepath.Dir(c.state)), prefix))
 	if err != nil || n < 1024 || n > 65535 {
-		return 0
+		return ""
 	}
-	state := filepath.Join(home, prefix+strconv.Itoa(n), "state")
-	if c.state != state || c.tokenFile != filepath.Join(state, "threads3", "sessions", "service", "operator-token") {
-		return 0
+	if c.state != filepath.Join(home, prefix+strconv.Itoa(n), "state") {
+		return ""
 	}
-	return n
+	return fmt.Sprintf("$HOME/.coder-agent-%d/state", n)
 }
 
 func (c serviceControl) serveConsoleAsset(w http.ResponseWriter, r *http.Request) {
@@ -327,9 +329,10 @@ func (c serviceControl) serveConsoleAsset(w http.ResponseWriter, r *http.Request
 			raw = bytes.Replace(raw, []byte(`<script src="./console_browser.js" defer></script>`), []byte(`<link rel="stylesheet" href="./console_team.css">
   <script src="./console_team.js" defer></script>`), 1)
 		}
-		if port := c.guidedLoginPort(); port != 0 {
-			raw = bytes.Replace(raw, []byte(`${CODER_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/coder}`),
-				[]byte(fmt.Sprintf(`$HOME/.coder-agent-%d/state`, port)), 1)
+		if root := c.guidedLoginRoot(); root != "" {
+			raw = bytes.Replace(raw, []byte(`${CODER_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/coder}`), []byte(root), 1)
+		} else if c.tokenFile != "" && c.tokenFile != filepath.Join(c.state, "threads3", "sessions", "service", "operator-token") {
+			raw = bytes.Replace(raw, []byte(`id="tokenGuide"`), []byte(`id="tokenGuide" data-token-source="custom"`), 1)
 		}
 		// Sandboxed srcdoc frames inherit the document policy. Authorize
 		// the isolated preview's stylesheet without enabling inline style

@@ -27,6 +27,7 @@ type result struct {
 	Device                               Device
 	Devices                              []Device
 	Presets                              []preset
+	ExpiresIn                            int `json:"expires_in"`
 }
 
 func run(t *testing.T, s *Server, route, cred string, q request) result {
@@ -87,7 +88,7 @@ func connect(t *testing.T, s *Server, remember bool) (*ecdsa.PrivateKey, result)
 	t.Helper()
 	k, pub := identity(t)
 	c := run(t, s, "challenge", "", request{Public: pub, Remember: remember})
-	if len(c.Code) != 6 || c.Nonce == "" {
+	if len(c.Code) != 6 || c.Nonce == "" || c.ExpiresIn != int(challengeLife.Seconds()) {
 		t.Fatal("no comparison number", c.Error)
 	}
 	req := proof(t, k, s.addr, c.Nonce)

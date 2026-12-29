@@ -2506,13 +2506,34 @@ async function testTeamConsole(cdp, tmp, model) {
     await see(`document.querySelector('#teamLogin-name') && !location.hash &&
       document.querySelector('#teamLogin-login').value === 'admin' && document.activeElement.id === 'teamLogin-name'`, 'invitation');
     await runAccessibilityScan(cdp, 'team activation');
-    const activate = () => cdp.evaluate(`(() => {
-      const key = crypto.randomUUID();
+    const activate = (password = crypto.randomUUID()) => cdp.evaluate(`(() => {
+      const key = ${JSON.stringify(password)};
       $('teamLogin-password').value = key;
       $('teamLogin-repeat').value = key;
       $('teamLogin').requestSubmit();
     })()`);
+    // Lose the response after the browser accepted the cookie. Recheck the
+    // session instead of retrying the already consumed activation link.
+    await cdp.evaluate(`(() => {
+      const original = window.fetch;
+      window.fetch = async (...args) => {
+        const response = await original(...args);
+        if (response.url.endsWith('/coder/team/activate') && response.ok) {
+          window.fetch = async (...retry) => {
+            window.fetch = original;
+            if (new URL(retry[0],location.href).pathname === '/coder/team/session') throw new TypeError('offline');
+            return original(...retry);
+          };
+          await response.text();
+          throw new TypeError('lost activation response');
+        }
+        return response;
+      };
+    })()`);
     await activate();
+    await see(`!!document.querySelector('#teamVerify') && !$('teamLogin') && !location.hash`, 'session check retry');
+    await runAccessibilityScan(cdp, 'team login verification');
+    await cdp.evaluate(`$('teamVerify').click()`);
     await see(`document.body.dataset.teamRole === 'admin' && $('teamAccount') && state.serviceInfo`, 'admin home');
     assert.equal(await cdp.evaluate(`(async () => {
       const original = window.fetch;
@@ -2564,9 +2585,21 @@ async function testTeamConsole(cdp, tmp, model) {
     const next = await cdp.evaluate(`$('teamInviteURL').value`);
     await cdp.evaluate(`$('teamPanel').close(); $('teamAccount').click(); $('teamLogout').click()`);
     await see(`!!document.querySelector('#teamLogin-login:not([readonly])')`, 'logout');
+    assert.deepEqual(await cdp.evaluate(`(() => {
+      const input = $('teamLogin-password');
+      const reveal = document.querySelector('#teamLogin .team-reveal');
+      $('teamForgot').click();
+      reveal.click();
+      const visible = input.type === 'text';
+      reveal.click();
+      return [!$('teamRecovery').hidden, $('teamForgot').getAttribute('aria-expanded'), visible, input.type,
+        input.autocomplete, $('teamLogin-login').autocomplete, !location.hash];
+    })()`), [true, 'true', true, 'password', 'current-password', 'username', true]);
+    await runAccessibilityScan(cdp, 'team password help');
     await cdp.send('Page.navigate', {url:next});
     await see(`!!document.querySelector('#teamLogin-name') && !location.hash && $('teamLogin-login').value === 'reader'`, 'second account');
-    await activate();
+    const readerKey = crypto.randomUUID();
+    await activate(readerKey);
     await see(`document.body.dataset.teamRole === 'viewer' && $('teamAccount') && state.serviceInfo`, 'viewer home');
     assert.equal(await cdp.evaluate(`$('quickIntakeForm').getClientRects().length + $('navCompose').getClientRects().length`), 0);
     await runAccessibilityScan(cdp, 'team read-only home');
@@ -2582,7 +2615,22 @@ async function testTeamConsole(cdp, tmp, model) {
       $('transcriptList').innerText.includes('@admin') && !$('teamReadOnly').hidden`, 'author on a shared task');
     assert.equal(await cdp.evaluate(`$('revisionForm').getClientRects().length + $('openSessionLogs').getClientRects().length`), 0);
     await runAccessibilityScan(cdp, 'team shared task');
-    await cdp.evaluate(`$('teamAccount').click()`);
+    // End the cookie server-side without navigating away from the task.
+    // The next read should navigate back only after a fresh sign-in.
+    await cdp.evaluate(`(async () => {
+      await browserLogin.send('/coder/team/logout', {method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+      refreshTasks();
+    })()`);
+    await see(`!!document.querySelector('#teamLogin-login:not([readonly])') && location.hash === '#tasks/${shared}' &&
+      $('browserIntro').textContent === t('Your session ended. Sign in to reopen this task.')`, 'expired session with task destination');
+    await cdp.evaluate(`$('teamLogin-login').value = 'reader'; $('teamLogin-password').value = ${JSON.stringify(readerKey)};
+      $('teamLogin').requestSubmit()`);
+    await see(`document.body.dataset.teamRole === 'viewer' && state.selected === '${shared}' &&
+      $('transcriptList').innerText.includes('Team isolation verified.') && !$('teamReadOnly').hidden`, 'reauthorized task');
+    await cdp.evaluate(`$('teamAccount').click(); $('teamSessions').click()`);
+    await see(`!!document.querySelector('.team-device .team-pill') && !$('teamEndOthers')`, 'own login only');
+    await runAccessibilityScan(cdp, 'viewer devices');
+    await cdp.evaluate(`document.querySelector('#teamPanel .team-back').click()`);
     assert.equal(await cdp.evaluate(`!!document.querySelector('[data-tab=members]')`), false);
     await cdp.evaluate(`$('teamLogout').click()`);
     await see(`!!document.querySelector('#teamLogin-login:not([readonly])')`, 'viewer signed out');
@@ -3208,14 +3256,16 @@ async function main() {
     await runAccessibilityScan(cdp, 'local browser sign-in');
     await cdp.evaluate(`$('browserStart').click()`);
     await waitFor(() => cdp.evaluate(`!!$('browserCommandText').textContent`), 'pending browser request');
+    assert.match(await cdp.evaluate(`$('browserCountdown').textContent`), /^[12]:[0-5][0-9]$/);
     await composerKey(cdp, 'Escape');
-    await waitFor(() => cdp.evaluate(`!$('browserSetup').hidden && !$('browserCommandText').textContent &&
+    await waitFor(() => cdp.evaluate(`!$('browserSetup').hidden && !$('browserCommandText').textContent && !$('browserCountdown').textContent &&
       document.activeElement === $('browserStart')`), 'cancel pairing and restore focus');
     await cdp.evaluate(`$('browserManual').click()`);
     const onboarding = await cdp.evaluate(`(() => {
       const card = document.querySelector('#tokenCard').getBoundingClientRect();
       return {
-        steps: document.querySelectorAll('#tokenCard .connect-steps > li').length,
+        helpClosed: $('tokenGuide').hidden && $('tokenHelp').getAttribute('aria-expanded') === 'false',
+        ready: document.activeElement === $('tokenInput'),
         copyButtons: document.querySelectorAll('#manualSteps .connect-command button.copy-button').length,
         tokenCommand: document.querySelector('#connectTokenCommand')?.textContent || '',
         workspaceInert: getComputedStyle(document.querySelector('#view-tasks')).pointerEvents === 'none',
@@ -3224,26 +3274,38 @@ async function main() {
       };
     })()`);
     assert.deepEqual(onboarding, {
-      steps: 3,
-      copyButtons: 2,
+      helpClosed: true,
+      ready: true,
+      copyButtons: 1,
       tokenCommand: 'cat "${CODER_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/coder}/threads3/sessions/service/operator-token"',
       workspaceInert: true,
       centered: true,
       noHorizontalOverflow: true,
     }, 'first run is a guided, centered connect flow and the unusable workspace behind it is inert');
-    // A rejected credential must not strand the operator on a connected-looking
-    // but dead workspace: the guided card must stay up, the bad token must be
-    // dropped from session storage, and the feedback must be actionable copy
-    // rather than raw server text.
+    await cdp.evaluate(`$('tokenHelp').click()`);
+    await runAccessibilityScan(cdp, 'manual operator help');
+    await composerKey(cdp, 'Escape');
+    // Reject an invalid credential before opening the workspace. Clear the
+    // input, show a useful message and keep credentials out of storage.
     await cdp.evaluate(`(() => {
-      document.querySelector('#tokenInput').value = 'wrong-token-fixture';
-      document.querySelector('#saveTokenButton').click();
+      const card = $('tokenCard');
+      window.loginFlash = false;
+      window.loginObserver = new MutationObserver(() => {
+        if (card.classList.contains('hidden') || state.token) window.loginFlash = true;
+      });
+      window.loginObserver.observe(card,{attributes:true,attributeFilter:['class']});
+      $('tokenInput').value = 'wrong-token-fixture';
+      $('saveTokenButton').click();
     })()`);
     await waitFor(async () => await cdp.evaluate(`(() => {
       const cardUp = !document.querySelector('#tokenCard').classList.contains('hidden');
-      const feedback = document.querySelector('#message').textContent;
-      return cardUp && feedback.includes('token was rejected') && !sessionStorage.getItem('coder-console-token');
+      const feedback = $('tokenFeedback').textContent;
+      return cardUp && !$('tokenInput').value && feedback.includes('token was rejected') && !sessionStorage.getItem('coder-console-token');
     })()`), 'rejected token recovery');
+    assert.equal(await cdp.evaluate(`(() => {
+      window.loginObserver.disconnect();
+      return !window.loginFlash && !state.token && document.activeElement === $('tokenInput');
+    })()`), true, 'never reveal a workspace before authentication');
     await cdp.evaluate(`$('browserManual').click(); $('browserStart').click()`);
     await waitFor(async () => await cdp.evaluate(`!!$('browserCommandText').textContent`), 'local pairing command');
     const pairing = await cdp.evaluate(`$('browserCommandText').textContent`);

@@ -56,7 +56,7 @@ coder team init --name "研发团队"
 coder team serve
 ```
 
-第一次私下打开 `~/.local/state/coder-team/activate-admin.url` 内的链接，设置管理员密码。以后访问[团队控制台](http://127.0.0.1:7790/coder/console/)。侧栏账号下可以邀请成员、管理角色和查看操作记录。新任务默认仅自己可见，所有者可按任务开放团队查看或协作，模型日志仅自己能看。
+第一次私下打开 `~/.local/state/coder-team/activate-admin.url` 内的链接，设置管理员密码。以后访问[团队控制台](http://127.0.0.1:7790/coder/console/)。点侧栏账号可查看登录设备并退出其他设备。管理员还可以邀请成员、管理角色和查看操作记录。新任务默认仅自己可见，所有者可按任务开放团队查看或协作，模型日志仅自己能看。
 
 默认仅供本机试用。多人从不同电脑接入时，配置专用 HTTPS 地址、团队模型和仓库。支持可选或强制的 OpenID Connect 单点登录。详见[团队部署、权限表与账号恢复](docs/team-access.md)。
 
