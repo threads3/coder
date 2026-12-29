@@ -135,3 +135,43 @@ dialog.memory-dialog {
   .mem-field :is(input,textarea),.mem-search input[type=search] { font-size:16px; }
   .memory-draft:not([hidden]) { gap:4px; padding:4px; }
 }
+
+.memory-draft .task-include[hidden],.mem-field[hidden] { display:none !important; }
+.memory-draft button.task-include:last-child { grid-area:1/3; }
+.memory-draft:not([hidden]):has(> button:nth-child(3):not([hidden])) {
+  grid-template-columns:minmax(0,1fr) auto auto; align-items:center;
+}
+.mem-filters { display:flex; flex-wrap:wrap; gap:6px; margin-top:12px; }
+.mem-filters button.ghost { min-height:29px; padding:4px 9px; font-size:12px; border-radius:8px; }
+.mem-filters button span { font-size:11px; font-variant-numeric:tabular-nums; }
+.mem-procedure {
+  display:grid; grid-template-columns:fit-content(32%) minmax(0,1fr); gap:7px 16px; align-items:baseline;
+  padding:12px 15px; margin:2px 0; border-radius:11px; background:var(--bg-soft);
+}
+.mem-procedure dt { font-size:12px; font-weight:550; color:var(--muted); }
+.mem-procedure dd { margin:0; color:var(--text); }
+.mem-procedure dt:last-of-type { color:var(--accent); }
+.mem-tag.method { color:var(--success); background:color-mix(in srgb,var(--success) 9%,transparent); }
+.mem-before .mem-procedure { padding-inline:0; }
+.mem-current { display:grid; gap:5px; margin:18px 0; padding:12px 14px; border-radius:11px; background:var(--bg-soft); }
+.mem-current strong,.mem-requests legend { padding:0; font-size:13px; }
+.mem-requests { border:0; padding:0; min-width:0; }
+.mem-requests label {
+  display:flex; align-items:flex-start; gap:10px; padding:10px 12px; margin-top:9px;
+  border:1px solid var(--border); border-radius:10px; cursor:pointer; font:inherit;
+}
+.mem-requests input[type=checkbox] { flex:none; width:16px; height:16px; margin:3px 0 0; accent-color:var(--accent); }
+.mem-requests label:hover { background:var(--bg-soft); }
+.mem-requests label:has(:checked) { background:var(--accent-soft); border-color:var(--accent); }
+@media (max-width:480px) {
+  .mem-procedure { grid-template-columns:minmax(0,1fr); gap:2px; }
+  .mem-procedure dd:not(:last-child) { margin-bottom:7px; }
+  .memory-draft:has(> button:nth-child(3):not([hidden])) button.ghost { padding-inline:3px; gap:4px; }
+}
+
+.mem-text mark {
+  color:var(--text-strong); border-radius:3px;
+  background:color-mix(in srgb,var(--success) 17%,transparent);
+  text-decoration:underline; text-underline-offset:3px; text-decoration-color:var(--success);
+}
+.mem-requests .mem-text { display:block; min-width:0; }

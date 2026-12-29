@@ -101,6 +101,12 @@ func (s *Service) Memories(ctx context.Context, owner string, t MemoryTask) (Mem
 			binding = memoryBinding{MemorySession: MemorySession{Project: t.Project}}
 		}
 		binding.Used = slices.DeleteFunc(binding.Used, func(u MemoryUse) bool { return view.find(u.ID) == nil })
+		if p := binding.Priority; p != nil {
+			item := view.find(p.ID)
+			if item == nil || !binding.prioritizes(*item) || !view.canPrioritize(*item, binding.MemorySession, time.Now()) {
+				binding.Priority = nil
+			}
+		}
 		view.Session = &binding.MemorySession
 	}
 	return view, nil
@@ -146,7 +152,7 @@ func (s *Service) updateMemory(ctx context.Context, owner string, t MemoryTask, 
 	if err = fn(&b, binding); err != nil {
 		return err
 	}
-	if b.Revision != before {
+	if b.Revision != before || b.activityChanged {
 		if err = m.memoryWrite(ctx, tx, memoryBookKey(owner), b); err != nil {
 			return err
 		}
@@ -182,13 +188,13 @@ func (s *Service) ChangeMemory(ctx context.Context, owner string, t MemoryTask, 
 
 // An intake opt-in only selects this service's own remembered context. The
 // second flag is separately required for the extra, billable reflection call.
-func (s *Service) BindMemory(ctx context.Context, owner string, t MemoryTask, learn bool) error {
+func (s *Service) BindMemory(ctx context.Context, owner string, t MemoryTask, use, learn bool) error {
 	if t.ID == "" {
 		return ErrMemoryUnavailable
 	}
 	return s.updateMemory(ctx, owner, t, func(b *MemoryBook, binding *memoryBinding) error {
-		binding.Enabled = !b.Paused
-		binding.Learn = binding.Enabled && learn && b.Automatic
+		binding.Enabled = use && !b.Paused
+		binding.Learn = !b.Paused && learn && b.Automatic
 		return nil
 	})
 }
@@ -200,7 +206,7 @@ func (s *Service) memoryContext(ctx context.Context, t MemoryTask) (memoryBindin
 	if err != nil || !taskOwnsThread(t.ID, t.Thread) {
 		return row, b, ErrMemoryUnavailable
 	}
-	if err = m.memoryRead(ctx, m.db, t.key(), &row); err != nil || !row.Enabled || row.Owner == "" {
+	if err = m.memoryRead(ctx, m.db, t.key(), &row); err != nil || (!row.Enabled && !row.Learn) || row.Owner == "" {
 		return row, b, ErrMemoryUnavailable
 	}
 	err = m.memoryRead(ctx, m.db, memoryBookKey(row.Owner), &b)
@@ -211,10 +217,14 @@ func (s *Service) memoryContext(ctx context.Context, t MemoryTask) (memoryBindin
 }
 
 func (s *Service) recordMemoryUse(ctx context.Context, t MemoryTask, binding memoryBinding, items []MemoryItem) {
+	// Keep the most recent usage day accurate even for a months-long
+	// conversation, without incrementing its count or writing every token.
+	now := time.Now().UnixMilli()
+	day := (24 * time.Hour).Milliseconds()
 	var fresh []MemoryUse
 	for _, item := range items {
-		if !slices.ContainsFunc(binding.Used, func(u MemoryUse) bool { return u.ID == item.ID && u.Version == item.Version }) {
-			fresh = append(fresh, MemoryUse{ID: item.ID, Version: item.Version, At: time.Now().UnixMilli()})
+		if item.LastUsed/day < now/day || !slices.ContainsFunc(binding.Used, func(u MemoryUse) bool { return u.ID == item.ID && u.Version == item.Version }) {
+			fresh = append(fresh, MemoryUse{ID: item.ID, Version: item.Version, At: now, Reason: item.match})
 		}
 	}
 	if len(fresh) == 0 {
@@ -222,13 +232,22 @@ func (s *Service) recordMemoryUse(ctx context.Context, t MemoryTask, binding mem
 	}
 	t.Project = binding.Project
 	_ = s.updateMemory(ctx, binding.Owner, t, func(b *MemoryBook, cur *memoryBinding) error {
+		if cur.Generation != binding.Generation || !cur.Enabled || b.Paused {
+			return nil
+		}
 		for _, u := range fresh {
 			item := b.find(u.ID)
-			if item == nil || item.Version != u.Version {
+			if item == nil || item.Version != u.Version || !cur.eligible(*item, time.Now()) {
 				continue
 			}
 			if !slices.ContainsFunc(cur.Used, func(v MemoryUse) bool { return v.ID == u.ID && v.Version == u.Version }) {
 				cur.Used = append(cur.Used, u)
+				item.Sessions++
+				b.activityChanged = true
+			}
+			if item.LastUsed < u.At {
+				item.LastUsed = u.At
+				b.activityChanged = true
 			}
 		}
 		cur.Used = slices.DeleteFunc(cur.Used, func(u MemoryUse) bool {

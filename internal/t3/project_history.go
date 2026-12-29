@@ -16,6 +16,7 @@ import (
 // redacts and bounds that text before offering it for review.
 type ProjectHistory struct {
 	verified     bool   // all current outcomes have concrete receipts
+	retried      bool   // an acceptance retry was requested during this turn
 	currentInput string // only an input with a completed reply at this exact boundary
 	Requests     []ServiceOperatorMessage
 	Replies      []ProjectReply
@@ -175,6 +176,7 @@ func (h *ProjectHistory) project(path []log.Entry, boundary string) ([]string, e
 		if err != nil {
 			return nil, err
 		}
+		h.retried = state.retries > 0
 		h.verified = state.passed() && !state.proof.uncertain && state.proof.problem == "" && state.unverified == "" && (state.review == nil || state.review.Status == "verified")
 		for _, row := range state.rows {
 			if len(row.Receipts) == 0 || slices.ContainsFunc(row.Receipts, func(r receipt) bool { return r.Status != "passed" || r.Entry == "" }) {

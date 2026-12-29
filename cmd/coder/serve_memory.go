@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/threads3/coder/internal/t3"
@@ -75,6 +76,8 @@ func writeMemoryError(w http.ResponseWriter, err error) {
 		code = "memory_sensitive"
 	case errors.Is(err, t3.ErrMemorySource):
 		code = "memory_source"
+	case errors.Is(err, t3.ErrMemoryProof):
+		code = "memory_proof"
 	case errors.Is(err, t3.ErrMemoryModel):
 		status, code = 502, "memory_model"
 	case errors.Is(err, t3.ErrMemoryFull):
@@ -145,12 +148,13 @@ func (c serviceControl) memories(w http.ResponseWriter, r *http.Request) {
 		// Passive UI refreshes never download rule text or history.
 		pending := 0
 		for _, d := range view.Suggestions {
-			if task.ID == "" || d.Source.Task == task.ID {
+			if task.ID == "" || d.Source.Task == task.ID || slices.Contains(d.AlsoSeen, task.ID) {
 				pending++
 			}
 		}
 		writeServiceJSON(w, 200, map[string]any{
 			"paused": view.Paused, "automatic": view.Automatic, "saved": len(view.Items), "pending": pending, "session": view.Session,
+			"automatic_limited": c.launch.Budget != (t3.Budget{}),
 		})
 		return
 	}
