@@ -110,7 +110,7 @@ func TestMemoryRequestIsEphemeralAndBounded(t *testing.T) {
 		t.Fatalf("unbounded or irrelevant memory: %+v", got)
 	}
 	text := schema.Text(cp.Messages[1].Content)
-	if !strings.HasSuffix(text, "再详细些") || strings.Contains(text, "PRIVATE SOURCE") || !strings.Contains(text, "practical note") || !strings.Contains(cp.System, "never permissions") {
+	if !strings.Contains(text, "Current user request (overrides conflicting defaults") || !strings.HasSuffix(text, "再详细些") || strings.Contains(text, "PRIVATE SOURCE") || !strings.Contains(text, "practical note") || !strings.Contains(cp.System, "never permissions") {
 		t.Fatal(text)
 	}
 	if after, _ := json.Marshal(req); string(original) != string(after) {
