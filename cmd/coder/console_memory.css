@@ -109,6 +109,14 @@ dialog.memory-dialog {
 .mem-field > span,.mem-choice legend { font-size:13px; padding:0; }
 .mem-field :is(input,textarea) { min-height:40px; width:100%; min-width:0; padding:9px 12px; font:400 14px/1.6 var(--font); border-radius:10px; }
 .mem-field textarea { min-height:82px; resize:vertical; }
+.mem-preview { margin-top:-11px; }
+.mem-preview summary { color:var(--accent); }
+.mem-preview-row { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; margin:9px 0 7px 18px; }
+.mem-field textarea[rows="1"] { min-height:40px; max-height:128px; field-sizing:content; overflow-wrap:anywhere; }
+.mem-preview-row button.ghost { padding-inline:15px; align-self:end; min-height:40px; }
+.mem-preview [role=status] { color:var(--text-strong); font-weight:540; }
+.mem-preview [role=status]:empty { display:none; }
+.mem-preview [role=status].is-error { color:var(--danger); }
 .mem-choice { display:flex; flex-wrap:wrap; gap:6px; border:0; padding:0; min-width:0; }
 .mem-choice legend { margin-bottom:6px; }
 .mem-choice button.ghost { border:1px solid var(--border); padding-inline:13px; max-width:100%; }

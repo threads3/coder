@@ -127,6 +127,7 @@ type MemoryChange struct {
 var (
 	ErrMemoryChanged     = errors.New("memory changed, reload before editing")
 	ErrMemoryInvalid     = errors.New("check the memory fields and scope")
+	ErrMemoryKeywords    = errors.New("check keyword separators and paired double quotes")
 	ErrMemorySensitive   = errors.New("remove sensitive information before saving")
 	ErrMemoryFull        = errors.New("memory limit reached")
 	ErrMemoryConflict    = errors.New("review the existing memory before replacing it")
@@ -148,14 +149,28 @@ func safeMemoryText(v string) bool {
 	}) < 0
 }
 
-func (v *MemoryText) validate() error {
-	v.Title, v.Text, v.Keywords = strings.TrimSpace(v.Title), strings.TrimSpace(v.Text), strings.TrimSpace(v.Keywords)
-	v.When, v.Verify = strings.TrimSpace(v.When), strings.TrimSpace(v.Verify)
-	if (v.When == "") != (v.Verify == "") || utf8.RuneCountInString(v.When) > 120 || utf8.RuneCountInString(v.Verify) > 180 || strings.ContainsAny(v.When, "\n\t") {
+func (v *MemoryText) validateTopic() error {
+	v.When, v.Text, v.Keywords = strings.TrimSpace(v.When), strings.TrimSpace(v.Text), strings.TrimSpace(v.Keywords)
+	if utf8.RuneCountInString(v.When) > 120 || utf8.RuneCountInString(v.Text) > 400 || utf8.RuneCountInString(v.Keywords) > 100 ||
+		strings.ContainsAny(v.When+v.Keywords, "\n\t") {
 		return ErrMemoryInvalid
 	}
-	if v.Title == "" || v.Text == "" || utf8.RuneCountInString(v.Title) > 60 || utf8.RuneCountInString(v.Text) > 400 || utf8.RuneCountInString(v.Keywords) > 100 ||
-		strings.ContainsAny(v.Title+v.Keywords, "\n\t") || v.Keywords != "" && len(memoryTopics(v.Keywords)) == 0 {
+	if v.Keywords != "" && len(memoryTopics(v.Keywords)) == 0 {
+		if strings.ContainsAny(v.Keywords, "\"“”") {
+			return ErrMemoryKeywords
+		}
+		return ErrMemoryInvalid
+	}
+	return nil
+}
+
+func (v *MemoryText) validate() error {
+	if err := v.validateTopic(); err != nil {
+		return err
+	}
+	v.Title, v.Verify = strings.TrimSpace(v.Title), strings.TrimSpace(v.Verify)
+	if (v.When == "") != (v.Verify == "") || utf8.RuneCountInString(v.Verify) > 180 ||
+		v.Title == "" || v.Text == "" || utf8.RuneCountInString(v.Title) > 60 || strings.ContainsAny(v.Title, "\n\t") {
 		return ErrMemoryInvalid
 	}
 	if !safeMemoryText(v.Title + "\n" + v.Text + "\n" + v.Keywords + "\n" + v.When + "\n" + v.Verify) {
@@ -377,12 +392,50 @@ func (m MemoryItem) active(now time.Time) bool {
 	return !m.Disabled && (m.Expires == 0 || m.Expires > now.UnixMilli())
 }
 
+// Quoting is opt-in. An unquoted space keeps separating legacy topics.
+// Reject malformed lists as a whole rather than silently widening a rule.
 func memoryTopics(keywords string) []string {
-	return strings.FieldsFunc(strings.ToLower(keywords), func(r rune) bool { return unicode.IsSpace(r) || strings.ContainsRune(",;，、；", r) })
+	separator := func(r rune) bool { return unicode.IsSpace(r) || strings.ContainsRune(",;，、；", r) }
+	var topics []string
+	rest := strings.ToLower(keywords)
+	for {
+		rest = strings.TrimLeftFunc(rest, separator)
+		if rest == "" {
+			return topics
+		}
+		first, n := utf8.DecodeRuneInString(rest)
+		if first == '"' || first == '“' {
+			end := `"`
+			if first == '“' {
+				end = "”"
+			}
+			phrase, tail, ok := strings.Cut(rest[n:], end)
+			next, _ := utf8.DecodeRuneInString(tail)
+			phrase = strings.Join(strings.Fields(phrase), " ")
+			if !ok || (tail != "" && !separator(next)) || strings.TrimFunc(phrase, separator) == "" {
+				return nil
+			}
+			topics = append(topics, phrase)
+			rest = tail
+			continue
+		}
+		i := strings.IndexFunc(rest, separator)
+		if i < 0 {
+			i = len(rest)
+		}
+		if strings.ContainsAny(rest[:i], "\"“”") {
+			return nil
+		}
+		topics = append(topics, rest[:i])
+		rest = rest[i:]
+	}
 }
 
 func memoryMatch(keywords, query string) bool {
 	lower := strings.ToLower(query)
+	if strings.ContainsAny(keywords, "\"“") {
+		lower = strings.Join(strings.Fields(lower), " ")
+	}
 	return slices.ContainsFunc(memoryTopics(keywords), func(word string) bool { return containsMemoryTerm(lower, word) })
 }
 

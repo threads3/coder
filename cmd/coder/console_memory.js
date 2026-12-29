@@ -259,6 +259,7 @@ function createSessionMemory() {
     function message(e) {
       return ({
         memory_invalid:t('Check the title, advice and scope.'),
+        memory_keywords:t('Separate keywords with commas. Close each quoted phrase.'),
         memory_sensitive:t('Remove secrets, private paths and sensitive details.'),
         memory_changed:t('Memory or this conversation changed. Refresh before continuing.'),
         memory_busy:t('This turn has already been reviewed or is being reviewed.'),
@@ -752,6 +753,74 @@ function createSessionMemory() {
       box.append(controls);
       return box;
     }
+    const keywordText = field => field.value.trim().replace(/[\r\n\t]+/g,' ');
+    // Preview just the draft topic, independent of saved records and session history.
+    function matchPreview(form, terms, when, advice) {
+      const box = el('details','mem-details mem-preview');
+      const summary = el('summary');
+      summary.append(workIcon('next'),el('span','',t('Test a match')));
+      const row = el('div','mem-preview-row');
+      const label = el('label','mem-field');
+      const sample = el('textarea');
+      sample.rows = 1;
+      sample.setAttribute('aria-label',t('Example request'));
+      sample.dir = 'auto';
+      sample.autocomplete = 'off';
+      sample.maxLength = 500;
+      sample.placeholder = t('Try a future request');
+      const result = el('p');
+      result.setAttribute('role','status');
+      const test = button(t('Test'),preview,'','ghost mem-add');
+      let seq = 0;
+      function reset() {
+        ++seq;
+        result.textContent = '';
+        result.classList.remove('is-error');
+        test.disabled = !sample.value.trim();
+      }
+      async function preview() {
+        if (test.disabled || busy || !alive() || discardAction) return;
+        if (!when.disabled && !when.reportValidity()) return;
+        const request = ++seq;
+        const current = () => request === seq && alive() && form.isConnected;
+        test.disabled = true;
+        result.classList.remove('is-error');
+        result.textContent = t('Testing…');
+        const keywords = keywordText(terms);
+        try {
+          const {match} = await api(path(detail), {target:'', signal:controller.signal, method:'POST',
+            body:{action:'preview', sample:sample.value.trim(), keywords,
+              when:when.disabled ? '' : when.value.trim(), text:when.disabled ? '' : advice.value.trim()}});
+          if (!current()) return;
+          result.textContent = ({
+            keywords:t('Matches a keyword. Selection also depends on scope and ranking.'),
+            situation:t('Matches the situation. Selection also depends on scope and ranking.'),
+            default:t('General preference. Applies to any topic within its scope.'),
+          })[match] || (keywords ? t('No keyword matches. Try another term or add a synonym.') :
+            t('No situation match. Try a more specific situation or add keywords.'));
+        } catch (e) {
+          if (!current()) return;
+          result.classList.add('is-error');
+          result.textContent = message(e);
+        } finally {
+          if (current()) test.disabled = false;
+        }
+      }
+      sample.onkeydown = e => {
+        if (e.key !== 'Enter' || e.isComposing) return;
+        e.preventDefault();
+        preview();
+      };
+      sample.oninput = e => { e.stopPropagation(); reset(); };
+      for (const input of [terms,when,advice]) input.addEventListener('input',reset);
+      label.append(sample);
+      row.append(label,test);
+      box.append(summary,el('p','',t('Use double quotes for phrases, e.g. “release notes”.')),
+        row,result,el('p','',t('Only checks this topic on the current service. No model call or saved example.')));
+      form.append(box);
+      reset();
+      return reset;
+    }
     function edit(existing, suggestion, input) {
       clearTimeout(poll);
       editing = true;
@@ -789,8 +858,11 @@ function createSessionMemory() {
       const advice = field(t('What to remember'),'text',400,t('For weekly reports, calculate the rate from totals.'),true);
       const verify = field(t('How to verify'),'verify',180,t('Recalculate from the source totals and compare both results.'),true);
       verify.rows = 2;
-      const terms = field(t('Keywords (optional)'),'keywords',100,'');
+      const terms = field(t('Keywords (optional)'),'keywords',100,'',true);
+      terms.rows = 1;
+      const resetPreview = matchPreview(form,terms,when,advice);
       function showType(method) {
+        resetPreview();
         procedure = method;
         for (const field of [when,verify]) {
           field.parentElement.hidden = field.disabled = !method;
@@ -842,7 +914,7 @@ function createSessionMemory() {
         filter = 'all';
         load({action:'save',message:input?.id,id:replacing ? previous.id : undefined,suggestion:suggestion?.id,project:local,days,
           when:procedure ? when.value.trim() : '', verify:procedure ? verify.value.trim() : '',
-          title:title.value.trim(),text:advice.value.trim(),keywords:terms.value.trim()}, task && !book.session.enabled && !book.paused ? t('Saved. Memory is off for this conversation.') : t('Memory saved.'),'saved');
+          title:title.value.trim(),text:advice.value.trim(),keywords:keywordText(terms)}, task && !book.session.enabled && !book.paused ? t('Saved. Memory is off for this conversation.') : t('Memory saved.'),'saved');
       };
       content.replaceChildren(form);
       content.scrollTop = 0;
