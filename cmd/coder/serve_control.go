@@ -160,6 +160,7 @@ type serviceIntakeRequest struct {
 	Model         string                  `json:"model,omitempty"`
 	ApprovalMode  string                  `json:"approval_mode,omitempty"`
 	BrowserPreset string                  `json:"browser_preset,omitempty"`
+	Memory        string                  `json:"memory,omitempty"`
 	InPlace       bool                    `json:"in_place,omitempty"`
 	// Legacy single-service clients can still provide IDs alone. Paired
 	// requests must bind each ID to a reviewed filename, size and digest.
@@ -342,6 +343,8 @@ func (c serviceControl) handler(token string, framework http.Handler) http.Handl
 	}
 	c.installTargets(mux, token)
 	c.installConsole(mux, token)
+	mux.Handle("GET /coder/v1/memories", operatorAuth(token, http.HandlerFunc(c.memories)))
+	mux.Handle("POST /coder/v1/memories", operatorAuth(token, http.HandlerFunc(c.memories)))
 	mux.Handle("POST /coder/v1/projects/inspect", operatorAuth(token, http.HandlerFunc(c.inspectProject)))
 	mux.Handle("POST /coder/v1/projects/folders", operatorAuth(token, http.HandlerFunc(c.projectFolders)))
 	mux.Handle("POST /coder/v1/tasks/intake/receipt", operatorAuth(token, http.HandlerFunc(c.intakeReceipt)))
@@ -420,7 +423,7 @@ func controlStoreMutation(r *http.Request) bool {
 		return false
 	}
 	path := r.URL.Path
-	if path == "/coder/v1/tasks/intake" || path == handoffSendPath || path == handoffReceivePath || strings.HasPrefix(path, projectPrefix) || path == "/coder/v1/placements/decommission" {
+	if path == "/coder/v1/memories" || path == "/coder/v1/tasks/intake" || path == handoffSendPath || path == handoffReceivePath || strings.HasPrefix(path, projectPrefix) || path == "/coder/v1/placements/decommission" {
 		return true
 	}
 	if strings.HasPrefix(path, "/coder/v1/provisions/") || strings.HasPrefix(path, "/coder/v1/issue-watches") {
@@ -1376,6 +1379,7 @@ func (c serviceControl) serviceInfo(w http.ResponseWriter, r *http.Request) {
 	if c.team != nil {
 		writeServiceJSON(w, 200, map[string]any{
 			"default_model": model, "model_source": source, "has_workers": true, "intake_receipts": true,
+			"memory":    c.memoryOwner(r) != "",
 			"git_clone": !team.IsPersonal(r.Context()) && len(c.team.Config.Projects) > 0, "max_files": serviceUploadMaxCount, "max_file_bytes": serviceUploadMaxBytes,
 			"model_setup_required": err != nil, "model_pinned": true, "default_approval_mode": "ask",
 		})
@@ -1388,6 +1392,7 @@ func (c serviceControl) serviceInfo(w http.ResponseWriter, r *http.Request) {
 		"independent_agent":      c.independent && !c.controlOnly,
 		"has_workers":            !c.controlOnly,
 		"intake_receipts":        true,
+		"memory":                 c.memoryOwner(r) != "",
 		"git_clone":              true,
 		"file_handoff":           true,
 		"git_handoff":            true,
@@ -1589,6 +1594,11 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 		return
 	}
 	if request.RequestID != "" && c.existingIntake(w, r, request) {
+		return
+	}
+	if request.Memory != "" && (request.Memory != "use" && request.Memory != "learn" ||
+		c.memoryOwner(r) == "" || request.Placement != "" || request.IssueURL != "" || request.handoff != nil || request.project != nil || request.continuation != nil) {
+		writeServiceFieldError(w, 400, "memory", "memory_unavailable", "memory requires an eligible personal text task")
 		return
 	}
 	if request.BrowserPreset != "" && (paired || !c.browserPresets() || request.InPlace || request.Placement != "" ||
@@ -1995,6 +2005,12 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 	if err := c.service.RegisterWorkspace(exported); err != nil && !errors.Is(err, t3.ErrServiceWorkspaceExists) {
 		writeServiceError(w, http.StatusInternalServerError, fmt.Errorf("register workspace agent: %w", err))
 		return
+	}
+	if request.Memory != "" {
+		if err := c.service.BindMemory(r.Context(), c.memoryOwner(r), memoryTask(taskWorkspace), request.Memory == "learn"); err != nil {
+			writeMemoryError(w, err)
+			return
+		}
 	}
 	// A concurrent scan may have registered this exact task after workspace.json
 	// was saved but before intake reached registration. That duplicate is benign:

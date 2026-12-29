@@ -36,7 +36,7 @@ import (
 // navigation. Every data endpoint behind the UI still requires the operator
 // token or an approved local browser session.
 //
-//go:embed console.html console_google.png console.js console_spaces.js console_spaces.css console_account.js console_account.css console_settings.js console_personalization.js console_settings.css console_browser.js console_team.js console_team.css console_select.js console_table.js console_table_review.js console_files.js console_sources.js console_bundle.js console_question.js console_log_content.js console_logs.js console_branches.js console_brief.js console_reader.js console_attachments.js console_receipts.js console_review.js console_terminal.js console_preview.js console_cloud.js console_targets.js console_projects.js console_handoff.js console_git.js console_studio.js console_acceptance.js console_markdown.js console_i18n.js console.css
+//go:embed console.html console_google.png console.js console_spaces.js console_spaces.css console_account.js console_account.css console_settings.js console_personalization.js console_settings.css console_memory.js console_memory.css console_browser.js console_team.js console_team.css console_select.js console_table.js console_table_review.js console_files.js console_sources.js console_bundle.js console_question.js console_log_content.js console_logs.js console_branches.js console_brief.js console_reader.js console_attachments.js console_receipts.js console_review.js console_terminal.js console_preview.js console_cloud.js console_targets.js console_projects.js console_handoff.js console_git.js console_studio.js console_acceptance.js console_markdown.js console_i18n.js console.css
 var consoleAssets embed.FS
 
 const consoleCSP = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -304,9 +304,9 @@ func (c serviceControl) serveConsoleAsset(w http.ResponseWriter, r *http.Request
 		contentType = "text/html; charset=utf-8"
 	case "console_google.png":
 		contentType = "image/png"
-	case "console.js", "console_spaces.js", "console_account.js", "console_settings.js", "console_personalization.js", "console_browser.js", "console_team.js", "console_select.js", "console_table.js", "console_table_review.js", "console_files.js", "console_sources.js", "console_bundle.js", "console_question.js", "console_log_content.js", "console_logs.js", "console_branches.js", "console_brief.js", "console_reader.js", "console_attachments.js", "console_receipts.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_targets.js", "console_projects.js", "console_handoff.js", "console_git.js", "console_studio.js", "console_acceptance.js", "console_markdown.js", "console_i18n.js":
+	case "console.js", "console_spaces.js", "console_account.js", "console_settings.js", "console_personalization.js", "console_memory.js", "console_browser.js", "console_team.js", "console_select.js", "console_table.js", "console_table_review.js", "console_files.js", "console_sources.js", "console_bundle.js", "console_question.js", "console_log_content.js", "console_logs.js", "console_branches.js", "console_brief.js", "console_reader.js", "console_attachments.js", "console_receipts.js", "console_review.js", "console_terminal.js", "console_preview.js", "console_cloud.js", "console_targets.js", "console_projects.js", "console_handoff.js", "console_git.js", "console_studio.js", "console_acceptance.js", "console_markdown.js", "console_i18n.js":
 		contentType = "text/javascript; charset=utf-8"
-	case "console.css", "console_spaces.css", "console_account.css", "console_team.css", "console_settings.css":
+	case "console.css", "console_spaces.css", "console_account.css", "console_team.css", "console_settings.css", "console_memory.css":
 		contentType = "text/css; charset=utf-8"
 	default:
 		http.NotFound(w, r)

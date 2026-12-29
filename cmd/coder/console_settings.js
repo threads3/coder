@@ -385,6 +385,10 @@ function installSettings() {
         ? t('Preselect these preferences for new text tasks in this team.')
         : t('Preselect for new local tasks. Cloud hosts always require a separate choice.'));
     }
+    if (!teamMode || accountSpace) {
+      destination(personal, 'memory', 'memory', t('Memory and learning'),
+        t('Review suggestions and manage preferences and project practices across conversations.'), () => sessionMemory.open());
+    }
     const intake = installTaskPreferences(profile, () => open(searchable.find(entry => entry.name === 'instructions')));
     let signedIn = false;
     taskPreferences = {

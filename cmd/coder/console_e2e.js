@@ -2571,6 +2571,43 @@ async function testConsoleSettings(cdp) {
   log('settings, section reset, keyboard navigation, draft focus and custom submit validated');
 }
 
+async function testPersonalMemory(cdp) {
+  const ready = `document.querySelector('.memory-dialog[aria-busy=false] .mem-tabs') != null`;
+  const see = (script, label) => waitFor(() => cdp.evaluate(script), 'memory ' + label);
+  const open = async () => {
+    await cdp.evaluate(`$('openSettings').click(); $('settingsTab-personal').click(); $('settings-memory').click()`);
+    await see(ready, 'personal library');
+  };
+  await open();
+  await runAccessibilityScan(cdp, 'personal memory');
+  await clickControl(cdp, '.mem-bar .mem-add');
+  await cdp.evaluate(`(() => {
+    const f = document.querySelector('.mem-editor');
+    f.elements.title.value = 'Report format';
+    f.elements.text.value = 'Distinct tickets over all requests';
+    f.elements.text.dispatchEvent(new Event('input', {bubbles:true}));
+  })()`);
+  await runAccessibilityScan(cdp, 'new memory');
+  await composerKey(cdp,'Escape');
+  await see(`!!document.querySelector('.mem-status .mem-danger')`,'unsaved changes protected');
+  await clickControl(cdp, '.mem-status button:first-of-type');
+  await clickControl(cdp, '.mem-footer .primary');
+  await see(ready + ` && !!document.querySelector('.mem-entry')`, 'saved');
+  assert.equal(await cdp.evaluate(`[localStorage,sessionStorage].some(s =>
+    Object.values(s).some(v => v.includes('Distinct tickets over all requests')))`), false, 'notes stay out of browser storage');
+  await composerKey(cdp, 'Escape');
+  await see(`!document.querySelector('.memory-dialog') && sessionMemory.mode($('quickIntakeForm')) === 'use'`, 'draft opt-in');
+  await clickControl(cdp, '#quickIntakeForm .memory-draft .task-include');
+  assert.equal(await cdp.evaluate(`sessionMemory.mode($('quickIntakeForm'))`), '');
+  await open();
+  assert.equal(await cdp.evaluate(`document.querySelector('.mem-entry .mem-text').textContent`), 'Distinct tickets over all requests');
+  await clickControl(cdp, '.mem-footer .mem-danger');
+  await clickControl(cdp, '.mem-footer .danger');
+  await see(ready + ` && !document.querySelector('.mem-entry') && document.querySelector('.mem-setting button').ariaChecked === 'false'`, 'cleared and paused');
+  await composerKey(cdp, 'Escape');
+  await see(`!document.querySelector('.memory-dialog')`, 'closed');
+}
+
 async function testTeamConsole(cdp, tmp, model) {
   const binary = path.join(tmp, 'coder');
   const home = path.join(tmp, 'team-state');
@@ -2650,9 +2687,12 @@ async function testTeamConsole(cdp, tmp, model) {
     await see(`document.body?.dataset.accountSpace && typeof state !== 'undefined' && state.serviceInfo && state.routeRestored`,
       'account personal space');
     assert.deepEqual(await cdp.evaluate(`[state.tasks.length, state.serviceInfo.git_clone, $('teamAccess').hidden]`),[0,false,true]);
+    await testPersonalMemory(cdp);
     await cdp.evaluate(`$('spaceSwitch').click(); document.querySelector('#spacePicker [data-space=""]').click()`);
     await see(`document.body?.dataset.teamRole === 'admin' && !document.body.dataset.accountSpace &&
       state.selected === '${shared}' && state.selectedDetail?.team?.sharing === 'read'`, 'restore shared conversation');
+    assert.equal(await cdp.evaluate(`!!$('settings-memory') || !!document.querySelector('.reply-actions .memory-action')`), false,
+      'shared tasks have no personal memory controls');
     await cdp.evaluate(`$('openSettings').click(); $('settingsTab-personal').click();
       $('settings-instructions').value = 'Admin preference';
       $('settings-instructions').dispatchEvent(new Event('input'));

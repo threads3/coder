@@ -189,6 +189,7 @@ function updateConnectFocus(connected) {
     $('branchChoices')?.close();
     sideQuestion.clear();
     sessionLogs.close();
+    sessionMemory.close();
     sourceReview.clear();
     taskBrief.clear();
     messageReader.close();
@@ -1114,6 +1115,7 @@ function restoreTabDrafts() {
   agentHosts.restore(home.target);
   $('quickPrompt').value = home.text;
   taskPreferences?.reset($('quickIntakeForm'), true);
+  sessionMemory.reset($('quickIntakeForm'), true);
   // A pre-upgrade pool draft may point to an unrelated checkout on this
   // computer. Keep the prompt and file reminder, never reuse its project.
   const project = typeof home.project === 'string' ? home.project : '';
@@ -1157,6 +1159,7 @@ async function selectTask(id) {
     closeQuickPanels();
     sideQuestion.clear();
     sessionLogs.close();
+    sessionMemory.close();
     sourceReview.clear();
     taskBrief.clear();
     messageReader.close();
@@ -3010,6 +3013,7 @@ function keyedOperatorPrompts(branch) {
     const row = prompts.get(key);
     byEntry.set(entry.id, {
       text: row?.operator_prompt ?? null,
+      bookmark: row?.state === 'admitted' ? row.id : '',
       author: row && detail.team_authors?.[row.id],
       note: row && detail.project_notes?.[row.id],
       guidance: row?.kind === 'steer' ? path : '',
@@ -3126,6 +3130,7 @@ async function refreshServiceInfo() {
   const info = await api('/coder/v1/service').catch(() => null);
   if (!state.token || request !== state.serviceInfoSeq || typeof info?.default_approval_mode !== 'string') return;
   state.serviceInfo = info;
+  sessionMemory.connect(info);
   showSettingsDefaults(info);
   if (teamMode) browserLogin.service(info);
   gitProject.reminder();
@@ -3562,6 +3567,7 @@ function appendTranscriptEntryCard(parent, entry, operatorPromptByEntry, brancha
   else if (displayRole === 'user' && teamMode) visibleRole = authorLabel(source?.author);
   const role = appendTranscriptRole(card, visibleRole, entry.time);
   if (displayRole === 'user') {
+    if (source?.bookmark) sessionMemory.bookmark(role, source.bookmark, operatorText);
     if (source?.guidance) {
       const note = el('span', 'transcript-guidance', source.guidance === 'current'
         ? t('Added during this turn') : t('Started the next turn'));
@@ -4030,6 +4036,7 @@ function renderTranscript(record) {
     }
     if (appendTranscriptEntryCard(box, unit.entry, operatorPromptByEntry, branchableReplies, fetched.get(unit.entry))) rendered++;
   }
+  sessionMemory.reply(box);
   rendered += appendQueuedOperatorMessages(box, inputKeys);
   rendered += renderLiveReply(record);
   if (!rendered) box.appendChild(el('div', 'empty', t('No conversation messages in the visible branch tail.')));
@@ -5138,6 +5145,7 @@ function renderDetail(refresh = false) {
   renderDetailTabs(detail);
   sideQuestion.sync(detail);
   sessionLogs.sync(detail);
+  sessionMemory.sync(detail);
   sourceReview.sync(detail);
   renderBranchLineage(detail);
   studio.sync(detail);
@@ -7717,6 +7725,7 @@ function chooseIntakeSource(issue, focus = true) {
   $('intakeProjectLabel').textContent = issue ? t('Project folder or Git URL') : t('Project folder or Git URL (optional)');
   clearIntakeFieldError(form);
   taskPreferences?.refresh();
+  sessionMemory.refresh();
   if (focus) (issue ? issue_url : prompt).focus();
 }
 
@@ -7757,6 +7766,7 @@ function transferIntakeDraft(from, to) {
     projectPicker.rememberHead(to, projectPicker.revision(from));
   }
   taskPreferences?.mirror(from, to);
+  sessionMemory.mirror(from, to);
   mirroredIntake = JSON.stringify(source);
   updateCreateFormPreviews();
 }
@@ -7777,7 +7787,10 @@ function clearIntakeDrafts(submitted, sentDraft) {
   const clearingHome = clear(quick) && !(submitted === advanced && advanced.elements.prompt.disabled);
   agentHosts.clearPaths();
   if (clear(advanced)) {
-    if (!submitted || !advanced.elements.prompt.disabled) taskPreferences?.reset(advanced);
+    if (!submitted || !advanced.elements.prompt.disabled) {
+      taskPreferences?.reset(advanced);
+      sessionMemory.reset(advanced);
+    }
     const { prompt, issue_url } = advanced.elements;
     // The inactive source may contain an independent, unsent draft.
     const inactive = prompt.disabled ? prompt : issue_url;
@@ -7793,6 +7806,7 @@ function clearIntakeDrafts(submitted, sentDraft) {
     $('attachmentReminder').classList.add('hidden');
     quick.reset();
     taskPreferences?.reset(quick);
+    sessionMemory.reset(quick);
     quick.elements.model.value = '';
     quick.elements.source.value = '';
     closeQuickPanels();
@@ -8127,6 +8141,7 @@ function updateQuickSubmit(event) {
   }
   for (const button of document.querySelectorAll('[data-suggested-prompt]')) button.disabled = sending;
   taskPreferences?.refresh();
+  sessionMemory.refresh();
 }
 
 // C26: validation failures carry a machine-readable field/code pair from the
@@ -8234,6 +8249,9 @@ async function postIntake(form, body) {
   // unchanged across failed submissions, recovery and editor switches.
   const preferences = () => body.prompt && !body.issue_url ? taskPreferences?.current(form) : '';
   const included = preferences();
+  const memory = () => body.prompt && !body.issue_url && !target ? sessionMemory.mode(form) : '';
+  const memoryMode = memory();
+  if (memoryMode) body.memory = memoryMode;
   if (included) body.prompt += '\n\n' + included;
   const sentDraft = JSON.stringify(intakeDraft(form));
   let rejection;
@@ -8255,7 +8273,7 @@ async function postIntake(form, body) {
     if (connection !== state.connection || target !== agentHosts.selected()) return;
     // The advanced editor stays editable during a project check. Do not
     // send an outdated project or prompt after the operator edits it.
-    if (!unchanged() || included !== preferences()) {
+    if (!unchanged() || included !== preferences() || memoryMode !== memory()) {
       setMessage(t('Your draft changed during review. Nothing was sent. Check the project and start again.'), false);
       return;
     }
@@ -8267,7 +8285,7 @@ async function postIntake(form, body) {
       $('quickFeedback').textContent = t('Starting task…');
     }
     if (connection !== state.connection || target !== agentHosts.selected()) return;
-    if (included !== preferences()) {
+    if (included !== preferences() || memoryMode !== memory()) {
       setMessage(t('Your preferences changed. Check the task before starting again.'), false);
       return;
     }
@@ -8829,6 +8847,7 @@ function resetOperationalReadModels() {
   state.serviceInfoSeq = (state.serviceInfoSeq || 0) + 1;
   sideQuestion.clear();
   sessionLogs.close();
+  sessionMemory.disconnect();
   taskPreferences?.connect(false);
   sourceReview.clear();
   taskBrief.clear();
@@ -9449,6 +9468,7 @@ function setView(view, updateHash = true) {
     $('branchChoices')?.close();
     sideQuestion.clear();
     sessionLogs.close();
+    sessionMemory.close();
     sourceReview.clear();
     taskBrief.close();
     messageReader.close();
@@ -10306,6 +10326,7 @@ const gitProject = createGitProject();
 const studio = createStudio();
 const sideQuestion = createSideQuestion();
 const sessionLogs = createSessionLogs();
+const sessionMemory = createSessionMemory();
 const taskBrief = createTaskBrief();
 const revisionReceipts = createRevisionReceipts();
 install();

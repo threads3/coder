@@ -23,6 +23,16 @@ var teamTaskID = regexp.MustCompile(`^task-[a-f0-9]{24}$`)
 // framework route must be opted into the team service explicitly. Authorize
 // the same escaped path the Go mux will consume, including the thread prefix.
 func teamRoute(r *http.Request) team.Route {
+	// Memory is scoped to the authenticated private area, never to the
+	// paired-host allowlist or a shareable team task.
+	if team.IsPersonal(r.Context()) && r.URL.EscapedPath() == "/coder/v1/memories" {
+		switch r.Method {
+		case "GET":
+			return team.Route{Capability: team.List}
+		case "POST":
+			return team.Route{Capability: team.Create, Action: "personal.memory"}
+		}
+	}
 	if !agentRoute(r.Method, r.URL) {
 		return team.Route{}
 	}

@@ -70,6 +70,7 @@ func (b Budget) framework() (deep.BudgetConfig, bool) {
 }
 
 type Config struct {
+	memory agent.Middleware
 	// Team requires restricted reads for every command, even after approval.
 	Team bool
 	// EmptyWorkspace is launch provenance. The workspace may now contain files.
@@ -547,6 +548,12 @@ func buildCodingAgent(cfg Config, spec string, mode code.ApprovalMode, extra ...
 	}
 	files := workspaceFiles{workdir: env.Workdir, permissions: permissions, rules: toolRules}
 	coding.Middleware = append(coding.Middleware, files.acceptanceLoop(cfg.Budget, acceptanceEnabled), access.middleware())
+	if cfg.memory != nil {
+		coding.SystemPrompt += `
+Treat earlier preferences as defaults. A more specific instruction in the current request takes priority, including a later sentence narrowing what the user asked for. When the user asks for only a particular phrase, the entire answer is that phrase. Do not add the usual format, a heading, a sign-off, or an explanation.
+You cannot directly save, alter or delete cross-conversation memories. If asked to remember something, honor it in this conversation and briefly explain that lasting changes require the user to review and save the note in the console's Memory panel where available. Use the user's language. Do not save notes in workspace files unless explicitly asked.`
+		coding.Middleware = append(coding.Middleware, cfg.memory)
+	}
 	coding.ExtraTools = []tool.Tool{files.reportTool()}
 	if acceptanceEnabled {
 		coding.ExtraTools = append(coding.ExtraTools, files.planTool(), files.checkTool())
