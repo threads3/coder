@@ -6,7 +6,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 // web console that Electron's main process will authenticate loopback API
 // requests, but it never exposes the operator token, service paths, or any
 // privileged Node/Electron primitive to renderer JavaScript.
-contextBridge.exposeInMainWorld('coderDesktop', Object.freeze({
+if (window.location.pathname === '/coder/console/') contextBridge.exposeInMainWorld('coderDesktop', Object.freeze({
   enabled: true,
   platform: process.platform,
   cloud: ['darwin', 'linux'].includes(process.platform) ? Object.freeze({

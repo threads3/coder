@@ -1,6 +1,6 @@
 'use strict';
 
-// Only loaded by the dedicated team listener. Consume the one-use invitation
+// Loaded for managed accounts on both mounted and standalone spaces. Consume the one-use invitation
 // before installing the hash router. Neither credentials nor invitation links
 // are kept in browser storage, request URLs or the console's draft cache.
 function createTeamLogin() {
@@ -12,8 +12,8 @@ function createTeamLogin() {
   const linkedTask = taskRoute.exec(mark)?.[1];
   let invitation = mark.startsWith('#join=') ? mark.slice(6) : '';
   if (invitation || mark.startsWith('#sso=')) history.replaceState(null, '', location.pathname);
-  const changed = 'coder-team-session-change';
-  const clientKey = 'coder-team-browser';
+  const changed = spaceStorageKey('coder-team-session-change', mountedSpaceID);
+  const clientKey = spaceStorageKey('coder-team-browser', mountedSpaceID);
   let info = {};
   let browser = '';
   let reachable = true;
@@ -72,7 +72,7 @@ function createTeamLogin() {
     if (info.session) headers.set('X-Coder-Session', info.session);
     let res;
     try {
-      res = await fetch(url, {...init, headers, cache:'no-store', credentials:'same-origin', redirect:'error'});
+      res = await fetch(spaceRequestURL(url), {...init, headers, cache:'no-store', credentials:'same-origin', redirect:'error'});
     } catch (e) {
       if (e instanceof TypeError && !init.signal?.aborted) connection(false);
       throw e;
@@ -232,6 +232,11 @@ function createTeamLogin() {
     $('browserIntro').textContent = hint;
     const card = $('tokenCard');
     card.querySelector('.team-login')?.remove();
+    if (mountedSpaceID) {
+      const back = button(t('Back to personal space'), () => openPersonalSpace(), 'ghost space-login-back');
+      back.id = 'backToPersonal';
+      body.append(back);
+    }
     card.append(body);
     card.classList.remove('hidden');
     document.body.classList.add('team-auth');
@@ -403,10 +408,14 @@ function createTeamLogin() {
   function clearPreviousDrafts() {
     // Session storage survives account changes and back/forward navigation.
     // Keep the active session's receipts on reload, discard all older ones.
-    const owner = 'coder-team-tab';
-    if (info.session && sessionStorage.getItem(owner) === info.session) return;
-    for (const key of Object.keys(sessionStorage)) if (key.startsWith('coder-')) sessionStorage.removeItem(key);
-    if (info.session) sessionStorage.setItem(owner,info.session);
+    // Account-based personal and team views use the same login. A change
+    // of identity invalidates both, but never a sibling team's drafts.
+    for (const id of mountedSpaceID ? [mountedSpaceID] : ['', 'personal']) {
+      const owner = spaceStorageKey('coder-team-tab', id);
+      if (info.session && sessionStorage.getItem(owner) === info.session) continue;
+      clearSpaceTab(sessionStorage, id);
+      if (info.session) sessionStorage.setItem(owner,info.session);
+    }
   }
   function retryButton() {
     const retry = button(t('Retry'), async () => {
@@ -426,18 +435,13 @@ function createTeamLogin() {
   async function bootstrap(retry) {
     let storage = true;
     try {
-      browser = localStorage.getItem(clientKey);
-      if (!/^[a-f0-9]{64}$/.test(browser || '')) {
-        browser = Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2,'0')).join('');
-        localStorage.setItem(clientKey,browser);
-        if (localStorage.getItem(clientKey) !== browser) throw new Error();
-      }
+      browser = teamBrowserID(mountedSpaceID);
       storage = false;
       info = await apiTeam('session');
       if (typeof info.password !== 'boolean' || !info.name || (!info.sso && !info.password) ||
           (info.user && (!info.session || !info.expires || !info.server_time))) throw new Error();
       storage = true;
-      if (!info.user && !notice && sessionStorage.getItem('coder-team-tab')) notice = 'ended';
+      if (!info.user && !notice && sessionStorage.getItem(spaceStorageKey('coder-team-tab'))) notice = 'ended';
       clearPreviousDrafts();
       if (info.user && !invitation && !mark.startsWith('#sso=')) {
         consolePrefs.account(info.user.id);
@@ -931,7 +935,7 @@ function createTeamLogin() {
     const parts = name.split('.');
     const last = parts.at(-1);
     const messages = {
-      'account.recover':t('Local account activation'), 'account.activate':t('Account activated'),
+      'space.create':t('Create team space'), 'account.recover':t('Local account activation'), 'account.activate':t('Account activated'),
       'session.end_other':t('Sign out a device'), 'session.end_others':t('Sign out other devices'),
       'session.login':t('Sign in'), 'session.logout':t('Sign out'), 'account.password':t('Change password'),
       'member.renew':t('Renew invitation'),'member.cancel':t('Cancel invitation'),'member.revoke':t('Sign out all devices'),
@@ -991,7 +995,7 @@ function createTeamLogin() {
     if (!info.user || panel.open) return;
     showNavigation(false);
     search = '';
-    select(info.user.role === 'admin' && ['members','events'].includes(page) ? page : 'account');
+    select(!accountSpace && info.user.role === 'admin' && ['members','events'].includes(page) ? page : 'account');
     panel.showModal();
   }
   function buildPanel() {
@@ -1000,7 +1004,7 @@ function createTeamLogin() {
     tabs.setAttribute('role','group');
     tabs.setAttribute('aria-label',t('Team and account'));
     const options = {account:t('My account')};
-    if (info.user.role === 'admin') Object.assign(options,{members:t('Members'),events:t('Activity log')});
+    if (!accountSpace && info.user.role === 'admin') Object.assign(options,{members:t('Members'),events:t('Activity log')});
     for (const [name,title] of Object.entries(options)) {
       const btn = button(title, () => select(name),'ghost');
       btn.dataset.tab = name;
@@ -1025,7 +1029,7 @@ function createTeamLogin() {
   function showAccess() {
     const detail = state.selectedDetail;
     const a = detail?.team;
-    if (!a || share.open) return;
+    if (accountSpace || !a || share.open) return;
     const task = detail.task_id;
     share.dataset.task = task;
     const content = el('div','team-section');
@@ -1065,7 +1069,7 @@ function createTeamLogin() {
       url.readOnly = true;
       url.setAttribute('aria-label',t('Task link'));
       url.addEventListener('click', () => url.select());
-      url.value = location.origin + '/coder/console/#tasks/' + encodeURIComponent(task);
+      url.value = location.origin + spaceMount(mountedSpaceID) + '/coder/console/#tasks/' + encodeURIComponent(task);
       line.append(url,copy(url.value,t('Copy task link')));
       form.append(line);
     }
@@ -1102,7 +1106,7 @@ function createTeamLogin() {
     doc.dataset.teamManage = String(!!a?.manage);
     doc.dataset.teamMine = String(!!a?.mine);
     const access = $('teamAccess');
-    access.hidden = !a;
+    access.hidden = !a || accountSpace;
     if (!a) {
       share.close();
       return;
@@ -1179,11 +1183,20 @@ function createTeamLogin() {
     const title = document.querySelector('.home-hero > h2');
     const help = document.querySelector('.home-hero > p');
     if (canCreate()) {
-      help.textContent = t('New tasks are private. Share a conversation when you are ready to work together.');
-      projects();
+      help.textContent = accountSpace ? t('Only you can open these tasks. They run on {name} using its model and permissions.',{name:info.name}) :
+        t('New tasks are private. Share a conversation when you are ready to work together.');
+      if (!accountSpace) projects();
       const model = el('span','team-model');
       model.id = 'teamModel';
       $('quickSubmit').before(model);
+      if (hasSpaceHost() && info.user.role === 'admin') {
+        const configure = button(t('Set up a team model'));
+        configure.id = 'spaceModelSetup';
+        $('setupNotice').append(configure);
+      }
+    } else if (accountSpace) {
+      title.textContent = t('Personal space');
+      help.textContent = t('Your viewer role allows reading existing tasks only.');
     } else {
       title.textContent = t('Shared with you');
       help.textContent = t('Select a shared task to read its conversation and download files.');
@@ -1198,9 +1211,11 @@ function createTeamLogin() {
     model.textContent = info.model_setup_required ? t('Model unavailable') : shortModel(info.default_model || '');
     model.title = info.default_model || '';
     $('setupNotice').classList.toggle('hidden', !info.model_setup_required);
-    $('setupNotice').querySelector('span').textContent = t('Ask your server operator to configure a team model.');
+    $('setupNotice').querySelector('span').textContent = $('spaceModelSetup') ?
+      t('This team needs a model before starting its first task.') : t('Ask your server operator to configure a team model.');
     updateQuickStart();
   }
   return {install, send, focus, update, service, settings, canCreate, icon, sharing,
+    space: () => ({id:mountedSpaceID, name:info.name, account:info.user?.login, role:role(info.user?.role)}),
     online:() => reachable, managed:() => true, presentPreset:() => null, reject:() => restart()};
 }

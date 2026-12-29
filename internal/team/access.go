@@ -26,11 +26,22 @@ func (a *Access) project(user Account) bool {
 	return a.Mine || a.Sharing == Read || a.Sharing == Edit
 }
 
+type personalSpace struct{}
+
+// IsPersonal identifies a member's private area on a shared server. Host
+// privileges, account checks and sandbox policy are independent of this flag.
+func IsPersonal(ctx context.Context) bool { return ctx.Value(personalSpace{}) == true }
+
+// Apply the same owner/space boundary to list, individual, stream and
+// author lookups. A personal task can never be shared with another account.
+const inSpace = ` AND (EXISTS(SELECT 1 FROM personal_tasks p WHERE p.id=t.id))=?
+    AND (t.owner=? OR (?=0 AND t.sharing IN ('read','edit')))`
+
 const selectAccess = `SELECT t.owner,u.name,t.sharing,t.revision FROM tasks t JOIN accounts u ON t.owner=u.id`
 
 func permission(ctx context.Context, q queryer, me Account, task string) (Access, error) {
 	var a Access
-	err := q.QueryRowContext(ctx, selectAccess+" WHERE t.id=?", task).Scan(&a.Owner, &a.Name, &a.Sharing, &a.Revision)
+	err := q.QueryRowContext(ctx, selectAccess+" WHERE t.id=?"+inSpace, task, IsPersonal(ctx), me.ID, IsPersonal(ctx)).Scan(&a.Owner, &a.Name, &a.Sharing, &a.Revision)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && !a.project(me) {
 		return Access{}, errAbsent
 	}
@@ -47,7 +58,7 @@ func (s *Store) TaskAccess(ctx context.Context, task string) (Access, error) {
 
 func (s *Store) Visible(ctx context.Context, me Account) (map[string]Access, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT t.id,t.owner,u.name,t.sharing,t.revision FROM tasks t
-        JOIN accounts u ON t.owner=u.id WHERE t.owner=? OR t.sharing IN ('read','edit')`, me.ID)
+        JOIN accounts u ON t.owner=u.id WHERE 1=1`+inSpace, IsPersonal(ctx), me.ID, IsPersonal(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +94,7 @@ func (s *Store) share(ctx context.Context, me Account, change sharing) (Access, 
 		if err != nil {
 			return err
 		}
-		if !a.Manage {
+		if IsPersonal(ctx) || !a.Manage {
 			return errDenied
 		}
 		if a.Revision != change.Revision {
@@ -117,6 +128,9 @@ func (s *Store) RecordUpload(ctx context.Context, me Account, id string) error {
 			return err
 		}
 		_, err = tx.Exec("INSERT INTO uploads(id,owner,created) VALUES(?,?,?)", id, actor.ID, s.now().Unix())
+		if err == nil && IsPersonal(ctx) {
+			_, err = tx.Exec("INSERT INTO personal_uploads(id) VALUES(?)", id)
+		}
 		return err
 	})
 }
@@ -133,7 +147,8 @@ func (s *Store) Reserve(ctx context.Context, me Account, task string, uploadIDs 
 			return errDenied
 		}
 		for _, id := range uploadIDs {
-			res, err := tx.Exec("DELETE FROM uploads WHERE id=? AND owner=? AND created>?", id, me.ID, s.now().Add(-24*time.Hour).Unix())
+			res, err := tx.Exec(`DELETE FROM uploads WHERE id=? AND owner=? AND created>?
+                AND (EXISTS(SELECT 1 FROM personal_uploads p WHERE p.id=uploads.id))=?`, id, me.ID, s.now().Add(-24*time.Hour).Unix(), IsPersonal(ctx))
 			if err != nil {
 				return err
 			}
@@ -143,6 +158,12 @@ func (s *Store) Reserve(ctx context.Context, me Account, task string, uploadIDs 
 		}
 		if _, err = tx.Exec("INSERT INTO tasks(id,owner) VALUES(?,?)", task, me.ID); err != nil {
 			return err
+		}
+		if IsPersonal(ctx) {
+			if _, err = tx.Exec("INSERT INTO personal_tasks(id) VALUES(?)", task); err != nil {
+				return err
+			}
+			return s.record(tx, me.ID, "task.reserve", task, "personal")
 		}
 		return s.record(tx, me.ID, "task.reserve", task, "private")
 	})
@@ -268,7 +289,7 @@ func (s *Store) Authors(ctx context.Context, task string) (map[string]Author, er
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT s.message,u.name,u.login,s.account=? FROM speakers s
       JOIN accounts u ON u.id=s.account JOIN tasks t ON t.id=s.task
-      WHERE s.task=? AND (t.owner=? OR t.sharing IN ('read','edit'))`, me.ID, task, me.ID)
+      WHERE s.task=?`+inSpace, me.ID, task, IsPersonal(ctx), me.ID, IsPersonal(ctx))
 	if err != nil {
 		return nil, err
 	}

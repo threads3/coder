@@ -96,7 +96,7 @@ func (c serviceControl) readIntake(w http.ResponseWriter, r *http.Request, key, 
 		writeServiceError(w, 403, errors.New("team identity required"))
 		return true
 	}
-	raw, err := os.ReadFile(c.intakePath(intakeStorageKey(me.ID, key)))
+	raw, err := os.ReadFile(c.intakePath(intakeStorageKey(teamReceiptOwner(r, me), key)))
 	if os.IsNotExist(err) {
 		return false
 	}
@@ -162,7 +162,7 @@ func (c serviceControl) reserveIntake(w http.ResponseWriter, r *http.Request, re
 		for _, file := range req.Uploads {
 			ids = append(ids, file.ID)
 		}
-		if !ok || me.ID != req.teamOwner || c.team.Reserve(r.Context(), me, task, ids) != nil {
+		if !ok || teamReceiptOwner(r, me) != req.teamOwner || c.team.Reserve(r.Context(), me, task, ids) != nil {
 			writeServiceFieldError(w, 403, "file", "team_admission_denied", "verify your account and upload attachments again")
 			return false
 		}

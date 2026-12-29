@@ -3,8 +3,9 @@
 // A closed list of presentation and input choices. No prompt text, server
 // options, permission grants or credentials belong to the preferences store.
 function createConsolePreferences(host, team) {
+  const mounted = typeof mountedSpaceID === 'string' && !!mountedSpaceID;
   const choices = {
-    theme: team ? ['system', 'dark', 'light'] : ['dark', 'light', 'system'],
+    theme: team && !mounted ? ['system', 'dark', 'light'] : ['dark', 'light', 'system'],
     language: ['auto', 'zh-CN', 'en'],
     textSize: ['standard', 'small', 'large'],
     wide: ['off', 'on'],
@@ -22,7 +23,7 @@ function createConsolePreferences(host, team) {
   };
   const names = Object.keys(choices);
   const values = Object.create(null);
-  const profile = 'coder-team-ui';
+  const profile = typeof spaceStorageKey === 'function' ? spaceStorageKey('coder-team-ui', mountedSpaceID) : 'coder-team-ui';
   let suffix = '';
   // This hint only selects the language for static markup before sign-in
   // resolves. The session response is authoritative before any edits.
@@ -30,10 +31,23 @@ function createConsolePreferences(host, team) {
     try { suffix = ':' + (host.sessionStorage.getItem(profile) || 'guest'); }
     catch (_) { suffix = ':guest'; }
   }
-  const key = name => 'coder-console-' + name + suffix;
+  const key = name => {
+    const base = 'coder-console-' + name + suffix;
+    if (typeof spaceStorageKey !== 'function') return base;
+    // Present one account consistently. Its task instructions and input
+    // defaults remain private to the space where they were configured.
+    return name === 'theme' || name === 'language' ? spaceStorageKey(base, mountedSpaceID) : spaceStorageKey(base);
+  };
   function read(name) {
     let value;
-    try { value = host.localStorage.getItem(key(name)); } catch (_) {}
+    try {
+      value = host.localStorage.getItem(key(name));
+      // Inherit only the device's presentation on first use. Accounts
+      // can override it without writing into the operator's preferences.
+      if (mounted && !value && (name === 'theme' || name === 'language')) {
+        value = host.localStorage.getItem('coder-console-' + name);
+      }
+    } catch (_) {}
     values[name] = choices[name].includes(value) ? value : choices[name][0];
   }
   names.forEach(read);
@@ -57,7 +71,7 @@ function createConsolePreferences(host, team) {
         for (const name of fields) {
           const k = key(name);
           const old = storage.getItem(k);
-          const next = changes[name] === choices[name][0] ? null : changes[name];
+          const next = changes[name] === choices[name][0] && !(mounted && (name === 'theme' || name === 'language')) ? null : changes[name];
           if (old === next) continue;
           if (next === null) storage.removeItem(k);
           else storage.setItem(k, next);
@@ -418,11 +432,11 @@ function installSettings() {
   register(services, 'defaults', scope, t('Default approval'), summary, [t('Default model')]);
   if (teamMode) {
     destination(services, 'account', 'account', t('My account'), t('View your role and manage sign-in.'), () => browserLogin.settings());
-    if (document.body.dataset.teamRole === 'admin') {
+    if (!accountSpace && document.body.dataset.teamRole === 'admin') {
       destination(services, 'members', 'members', t('Members'), t('Invite people and manage their roles.'), () => browserLogin.settings('members'));
       destination(services, 'events', 'activity', t('Activity log'), t('Check recent sign-ins and team changes.'), () => browserLogin.settings('events'));
     }
-    services.panel.append(el('p', 'settings-intro', t('The server operator manages the team model and available projects.')));
+    services.panel.append(el('p', 'settings-intro', accountSpace ? t('Only you can open these tasks. They run on {name} using its model and permissions.', {name:browserLogin.space().name}) : t('The server operator manages the team model and available projects.')));
   } else {
     destination(services, 'manageModels', 'layers', t('Model settings'), t('Choose a default model and configure providers.'), () => setView('models'));
     if (hasHosts) destination(services, 'manageCloud', 'server', t('Cloud hosts'), t('Manage connections to your own hosts.'), () => document.querySelector('[data-cloud-open]').click());

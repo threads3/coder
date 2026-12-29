@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/threads3/coder/internal/team"
 	"github.com/threads3/threads3/integrations/model/provider"
 	"github.com/threads3/threads3/model"
 	"github.com/threads3/threads3/schema"
@@ -259,9 +260,20 @@ func openModel(cfg Config, spec string) (model.Model, error) {
 	return openModelLoaded(cfg, spec, loaded)
 }
 
+// A hosted team shares a process with its operator, never the operator's
+// provider keys or endpoint overrides. Apply this even to a missing file,
+// to a side question and to a model probe, not just to task creation.
+func modelLookup(dir string, loaded ModelConfig, providerName string) func(string) string {
+	var env func(string) string
+	if team.SpaceHome(filepath.Dir(dir)) {
+		env = func(string) string { return "" }
+	}
+	return modelConfigGetenv(loaded, providerName, env)
+}
+
 func openModelLoaded(cfg Config, spec string, loaded ModelConfig) (model.Model, error) {
 	providerName, _, _ := strings.Cut(strings.TrimSpace(spec), ":")
-	getenv := modelConfigGetenv(loaded, providerName, nil)
+	getenv := modelLookup(cfg.ConfigDir, loaded, providerName)
 	if cfg.SessionStore == nil {
 		return provider.OpenWith(spec, provider.Options{Getenv: getenv})
 	}
@@ -293,12 +305,18 @@ func DefaultModel(configDir string) (string, error) {
 // when the operator has just configured that very key in models.json instead
 // of the environment.
 func ResolveModelWithConfig(configDir, spec string) (string, error) {
-	providerName, modelName, _ := strings.Cut(strings.TrimSpace(spec), ":")
 	loaded, err := LoadModelConfig(configDir)
 	if err != nil {
 		return "", err
 	}
-	resolved, err := provider.Resolve(modelConfigGetenv(loaded, providerName, nil), providerName, modelName, "", "")
+	return ResolveModelSettings(configDir, loaded, spec)
+}
+
+// ResolveModelSettings validates a proposed setting under the destination
+// space's actual credential policy without making a request or writing it.
+func ResolveModelSettings(configDir string, loaded ModelConfig, spec string) (string, error) {
+	providerName, modelName, _ := strings.Cut(strings.TrimSpace(spec), ":")
+	resolved, err := provider.Resolve(modelLookup(configDir, loaded, providerName), providerName, modelName, "", "")
 	if err != nil {
 		return "", err
 	}

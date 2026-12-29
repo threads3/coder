@@ -57,7 +57,7 @@ function installCloudDialog() {
   const disconnect = $('cloudDisconnect');
   const profiles = $('cloudProfiles');
   const localPort = $('cloudLocalPort');
-  const storeKey = 'coder-cloud-addresses-v1';
+  const storeKey = typeof spaceStorageKey === 'function' ? spaceStorageKey('coder-cloud-addresses-v1') : 'coder-cloud-addresses-v1';
   const setup = $('cloudSetup');
   const pair = $('cloudGuidePair');
   let active = false;

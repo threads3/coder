@@ -85,14 +85,14 @@ func (h *Server) Close() {
 // Cookies alone have no port isolation, including on loopback. A separate
 // public session tag keeps an old draft from posting as a newly signed-in user.
 func (h *Server) cookieName() string {
-	name := "coder_team_" + digest(h.Config.Origin)[:12]
-	if h.origin.Scheme == "https" {
+	name := "coder_team_" + digest(h.Config.Origin + h.Config.Mount())[:12]
+	if h.origin.Scheme == "https" && h.Config.Space == "" {
 		return "__Host-" + name
 	}
 	return name
 }
 func (h *Server) cookie(w http.ResponseWriter, name, value string, age int, policy http.SameSite) {
-	http.SetCookie(w, &http.Cookie{Name: name, Value: value, Path: "/", HttpOnly: true, Secure: h.origin.Scheme == "https",
+	http.SetCookie(w, &http.Cookie{Name: name, Value: value, Path: h.Config.Mount() + "/", HttpOnly: true, Secure: h.origin.Scheme == "https",
 		SameSite: policy, MaxAge: age})
 }
 func (h *Server) sessionKey(r *http.Request) string {
@@ -288,7 +288,9 @@ func (h *Server) sessionInfo(w http.ResponseWriter, r *http.Request) {
 		out["session"] = s.tag
 		out["expires"] = s.expires.Unix()
 		out["server_time"] = h.now().Unix()
-		out["projects"] = h.Config.Projects
+		if !IsPersonal(r.Context()) {
+			out["projects"] = h.Config.Projects
+		}
 	} else if err != errDenied {
 		failure(w, err)
 		return
@@ -425,7 +427,7 @@ func (h *Server) manage(w http.ResponseWriter, r *http.Request, me Account, path
 		respond(w, 200, access)
 		return
 	default:
-		if me.Role != Admin {
+		if IsPersonal(ctx) || me.Role != Admin {
 			failure(w, errDenied)
 			return
 		}
@@ -492,7 +494,7 @@ func (h *Server) manage(w http.ResponseWriter, r *http.Request, me Account, path
 			return
 		}
 		if code != "" {
-			respond(w, 200, map[string]string{"invite": h.Config.Origin + "/coder/console/#join=" + code})
+			respond(w, 200, map[string]string{"invite": h.Config.consoleURL() + "#join=" + code})
 			return
 		}
 	}
@@ -502,7 +504,7 @@ func (h *Server) manage(w http.ResponseWriter, r *http.Request, me Account, path
 // Authorize every endpoint before crossing into the single-operator runtime.
 // Sessions and the operator credential are never forwarded to each other.
 func (h *Server) Wrap(console, app http.Handler, identify func(*http.Request) Route) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serve := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -514,7 +516,11 @@ func (h *Server) Wrap(console, app http.Handler, identify func(*http.Request) Ro
 		escaped := r.URL.EscapedPath()
 		if r.Method == "GET" && (escaped == "/coder/console" || strings.HasPrefix(escaped, "/coder/console/") || escaped == "/") {
 			if escaped == "/" || escaped == "/coder/console" {
-				http.Redirect(w, r, "/coder/console/", http.StatusSeeOther)
+				mount := h.Config.Mount()
+				if IsPersonal(r.Context()) {
+					mount = personalMount
+				}
+				http.Redirect(w, r, mount+"/coder/console/", http.StatusSeeOther)
 				return
 			}
 			console.ServeHTTP(w, r)
@@ -594,7 +600,21 @@ func (h *Server) Wrap(console, app http.Handler, identify func(*http.Request) Ro
 		}
 		app.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), identity{}, me)))
 	})
+	if h.Config.Space != "" {
+		// The parent Coder already provides a personal space on this origin.
+		return serve
+	}
+	personal := http.StripPrefix(personalMount, serve)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.EscapedPath(), personalMount+"/") {
+			personal.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), personalSpace{}, true)))
+			return
+		}
+		serve.ServeHTTP(w, r)
+	})
 }
+
+const personalMount = "/spaces/personal"
 
 type taskReader struct {
 	user    string

@@ -37,7 +37,7 @@ function createFileHandoff() {
   const notice = $('handoffNotice');
   const homeNotice = $('gitHomeNotice');
   const checks = $('handoffChecks');
-  const storage = 'coder-handoff-v1';
+  const storage = spaceStorageKey('coder-handoff-v1');
   const path = '/coder/v1/handoffs';
   const pending = new Map();
   let active;

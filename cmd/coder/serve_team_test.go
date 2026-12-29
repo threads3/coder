@@ -262,6 +262,45 @@ func TestTeamCommandIsolation(t *testing.T) {
 		member.call("/coder/team/share", map[string]any{"task_id": started.TaskID, "revision": access.Revision, "sharing": mode}, 200, &access)
 	}
 	change(team.Read)
+	// On an existing shared server the same login can work privately.
+	// A different view of the same account is not a second authority.
+	const personal = "/spaces/personal"
+	viewer.call(personal+intake, receipt, 403, nil)
+	admin.call(personal+"/coder/team/members", nil, 403, nil)
+	member.call(personal+detail, nil, 404, nil)
+	member.call(personal+core+"/entries", nil, 404, nil)
+	member.call(personal+intake+"/receipt", receipt, 404, nil)
+	var privateUpload serviceUploadResponse
+	member.call(personal+"/coder/v1/uploads", map[string]string{"name": "mine.txt", "content_base64": "SGVsbG8K"}, 200, &privateUpload)
+	privateInput := serviceIntakeRequest{RequestID: strings.Repeat("c", 32), Prompt: "notes only for me", Uploads: []serviceUploadResponse{privateUpload}}
+	member.call(intake, privateInput, 403, nil)
+	privateInput.RequestID = key
+	var mine serviceIntakeResponse
+	member.call(personal+intake, privateInput, 201, &mine)
+	if mine.TaskID == started.TaskID || !teamTaskID.MatchString(mine.TaskID) {
+		t.Fatal("the same admission key must be independent across spaces")
+	}
+	member.call(personal+intake, privateInput, 200, nil)
+	privatePath := path + "/" + mine.TaskID
+	member.call(personal+privatePath, nil, 200, nil)
+	member.call(privatePath, nil, 404, nil)
+	admin.call(personal+privatePath, nil, 404, nil)
+	viewer.call(personal+privatePath, nil, 404, nil)
+	sharePrivate := map[string]any{"task_id": mine.TaskID, "revision": 1, "sharing": team.Edit}
+	member.call("/coder/team/share", sharePrivate, 404, nil)
+	member.call(personal+"/coder/team/share", sharePrivate, 403, nil)
+	for _, check := range []struct{ prefix, want, hidden string }{{"", started.TaskID, mine.TaskID}, {personal, mine.TaskID, started.TaskID}} {
+		for _, suffix := range []string{"", "/intake/receipt"} {
+			var body any
+			if suffix != "" {
+				body = receipt
+			}
+			data := member.call(check.prefix+path+suffix, body, 200, nil)
+			if !bytes.Contains(data, []byte(check.want)) || bytes.Contains(data, []byte(check.hidden)) {
+				t.Fatal("task list or intake receipt crossed spaces")
+			}
+		}
+	}
 	viewer.call(detail, nil, 200, &d)
 	if d.Team.Mine || d.Team.Approve || d.Team.Write || d.Team.Manage {
 		t.Fatal("read-only task has elevated rights")

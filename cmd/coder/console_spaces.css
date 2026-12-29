@@ -1,0 +1,106 @@
+/* Space navigation stays in the brand slot on wide and collapsed rails. */
+.space-icon {
+  width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor;
+  stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
+button.space-switch {
+  min-width: 0; height: 44px; gap: 10px; margin: -6px 5px -6px -8px; padding: 0 8px;
+  border: 0; border-radius: 11px; background: transparent; font-weight: 500;
+  color: var(--text-strong); text-align: left; box-shadow: none;
+}
+.space-switch .brand-mark { flex: none; }
+.space-switch > svg { color: var(--muted); width: 16px; }
+.space-switch[aria-expanded=true] > svg { transform: rotate(180deg); }
+button.space-switch:hover, button.space-switch[aria-expanded=true] { background: var(--panel-muted); }
+.space-current, .space-copy { display: grid; min-width: 0; gap: 2px; }
+.space-current strong { font-size: 19px; font-weight: 700; line-height: 1.05; letter-spacing: -.045em; }
+[data-team=true]:not([data-account-space=true]) .space-current strong { font-size: 14px; letter-spacing: 0; line-height: 1.35; }
+.space-current small { font-size: 11px; line-height: 1.35; color: var(--muted); }
+.space-current > *, .space-copy > * { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+@media (min-width:761px) {
+  .sidebar-collapsed button.space-switch { margin-inline: 0; }
+  .sidebar-collapsed .space-current, .sidebar-collapsed .space-switch > svg { display: none; }
+}
+dialog.space-dialog {
+  color: var(--text); background: var(--panel); border: 1px solid var(--border);
+  border-radius: 16px; padding: 8px; font: 13px/1.5 var(--font);
+  width: min(300px, calc(100vw - 24px)); max-width: none; max-height: calc(100dvh - 84px);
+  margin: 0; inset: 66px auto auto 14px; overflow: auto; overscroll-behavior: contain;
+  box-shadow: var(--shadow-2);
+}
+.space-dialog::backdrop { background: transparent; }
+.space-dialog[open] { display: flex; flex-direction: column; }
+.space-dialog .space-heading { display: flex; align-items: center; flex: none; gap: 6px; padding: 2px 4px 6px 10px; }
+.space-dialog h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 auto 0 0; }
+.space-list, .space-teams, .space-actions { display: grid; gap: 2px; grid-template-columns: minmax(0,1fr); }
+.space-list { min-height: 68px; overflow: auto; scrollbar-width: thin; padding: 2px; }
+.space-save:not([hidden]) { display: flex; align-items: center; gap: 8px; font-weight: 400; font-size: 13px; cursor: pointer; }
+.space-save input { accent-color: var(--accent); width: 16px; height: 16px; flex: none; margin: 0; }
+.space-dialog .space-option:disabled { cursor: default; opacity: .75; }
+.space-entry { display: flex; gap: 2px; align-items: center; min-width: 0; border-radius: 11px; }
+.space-dialog :is(.space-action,.space-option,.space-small) {
+  background: transparent; color: var(--text); border: 0; border-radius: 10px; box-shadow: none;
+  padding: 9px; display: flex; align-items: center; gap: 10px; min-width: 0; height: auto;
+  text-align: left; white-space: normal; font-size: 13px; font-weight: 500;
+}
+.space-dialog button.space-option { flex: 1; min-height: 58px; }
+.space-dialog .space-small { flex: none; width: 32px; height: 32px; padding: 7px; color: var(--muted); }
+.space-entry > .space-small { margin-right: 6px; }
+.space-dialog .space-action { padding-inline: 17px; min-height: 40px; }
+.space-dialog .space-action > svg { color: var(--muted); }
+.space-dialog :is(.space-option,.space-action,.space-small):is(:hover,:focus-visible) { background: var(--bg-soft); }
+.space-dialog button.space-small:hover { background: var(--panel-muted); color: var(--accent); }
+.space-dialog button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.space-entry.is-current { background: var(--accent-soft); }
+.space-option[aria-current=true] > svg { margin-left: auto; color: var(--accent); stroke-width: 2.3; }
+.space-option[aria-current=true] strong { color: var(--accent); }
+.space-copy strong { font-size: 13.5px; color: var(--text-strong); font-weight: 600; }
+.space-copy small { color: var(--muted); font-weight: 400; font-size: 12px; }
+.space-symbol {
+  display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 10px;
+  color: var(--muted); background: var(--panel-muted);
+}
+.is-current .space-symbol { background: var(--panel); color: var(--accent); box-shadow: var(--shadow-1); }
+.space-actions { flex: none; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); }
+.space-dialog :is(.space-status,.space-preview,.space-error,.space-hint) {
+  font-size: 12.5px; color: var(--muted); margin: 0; line-height: 1.65; overflow-wrap: anywhere;
+}
+.space-dialog .space-status:not(:empty) { padding: 6px 12px; }
+#spaceModelSetup { margin-left: auto; white-space: nowrap; }
+#tokenCard .space-login-link { justify-self: center; display: flex; align-items: center; gap: 7px; color: var(--accent); }
+#tokenCard:has(#browserStart[aria-busy="true"]) .space-login-link { display: none; }
+.space-login-link .space-icon { width: 16px; height: 16px; }
+.space-dialog.space-editor :is(.space-heading, .space-hint, .space-form) { flex: none; }
+.space-dialog .space-error { color: var(--danger); }
+.space-dialog :is(.space-status,.space-preview,.space-error):empty { display: none; }
+dialog.space-editor {
+  margin: auto; inset: 0; width: min(430px,calc(100vw - 28px)); max-height: calc(100dvh - 36px);
+  padding: 20px 24px 22px; border-radius: 20px; box-shadow: var(--shadow-3);
+}
+.space-editor::backdrop { background: rgb(10 15 30 / 34%); backdrop-filter: blur(3px); }
+.space-editor .space-heading { padding: 0 0 9px; margin-inline: -7px; }
+.space-editor h2 { color: var(--text-strong); font-size: 17px; letter-spacing: -.02em; }
+.space-form { display: grid; gap: 15px; grid-template-columns: minmax(0,1fr); margin-top: 18px; }
+.space-field { display: grid; gap: 6px; font-size: 13px; font-weight: 550; color: var(--text-strong); }
+.space-field :is(input,textarea) {
+  box-sizing: border-box; width: 100%; min-width: 0; height: auto; min-height: 41px; padding: 9px 11px;
+  background: var(--bg-soft); color: var(--text-strong); border: 1px solid var(--border);
+  font-size: 14px; font-weight: 400; border-radius: 10px;
+}
+.space-field textarea { min-height: 72px; resize: vertical; }
+.space-field :is(input,textarea):focus { border-color: var(--accent); outline: 3px solid var(--accent-soft); background: var(--bg); }
+.space-projects summary { color: var(--muted); cursor: pointer; }
+.space-projects .space-field { margin-top: 10px; }
+.space-footer { display: flex; gap: 6px; align-items: center; justify-content: flex-end; padding-top: 4px; }
+.space-dialog .space-footer button { min-height: 38px; padding-inline: 16px; border-radius: 10px; }
+.space-dialog button.space-primary { background: var(--accent); color: var(--bg); border: 0; }
+.space-dialog button.space-primary:hover { background: color-mix(in srgb,var(--accent) 90%,var(--text-strong)); }
+.space-dialog[aria-busy=true] { cursor: progress; }
+@media (max-width:760px) {
+  dialog.space-dialog:not(.space-editor) { inset: auto 12px 12px; width: auto; max-height: calc(100dvh - 30px); padding: 10px; }
+  .space-dialog::backdrop { background: rgb(10 15 30 / 30%); }
+  .space-dialog .space-action { min-height: 46px; }
+  .space-dialog .space-small { width: 38px; height: 38px; padding: 10px; }
+  .space-field :is(input,textarea) { font-size: 16px; }
+  dialog.space-editor { padding: 14px 18px 18px; }
+}
