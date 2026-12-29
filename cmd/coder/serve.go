@@ -58,11 +58,8 @@ func newServiceHTTPServer(handler http.Handler) *http.Server {
 // existing workspaces, explicit dynamic intake/scan, the framework REST/SSE
 // kernel, and a small operator console over one shared SQL thread log and
 // durable queue. Workspace-aware queue placement keeps dynamically scanned
-// workers on rows they can construct, while remote execution, multi-tenant
-// identity and richer console workflows remain later product slices; the
-// invariant proven here is that
-// every control operation crosses the same authenticated service boundary
-// without weakening workspace execution isolation.
+// workers on rows they can construct. Shared identity never substitutes
+// for the authenticated operator or per-team execution boundary.
 func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return serveConfigured(ctx, args, stdout, stderr, nil)
 }
@@ -78,6 +75,7 @@ func serveConfigured(ctx context.Context, args []string, stdout, stderr io.Write
 	flags := flag.NewFlagSet("coder serve", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	addr := flags.String("addr", "127.0.0.1:7788", "loopback listen address")
+	identityFile := flags.String("identity-file", "", "private Coder account configuration (default: <state>/identity.json)")
 	browserApproval := flags.String("browser-approval", "auto", "loopback browser sign-in: auto, terminal, native (macOS or Linux desktop), or off")
 	pauseAgentIntake := flags.Bool("pause-agent-intake", false, "pause new device grants, uploads and new tasks from paired devices while keeping existing sessions accessible")
 	independent := flags.Bool("independent-agent", false, "host operator confirms service, storage and model access survive client disconnects")
@@ -101,7 +99,7 @@ func serveConfigured(ctx context.Context, args []string, stdout, stderr io.Write
 	}
 	fail := func(err error) int { return commandError(ctx, stderr, err) }
 	if flags.NArg() != 0 || *workers < 0 || *issuePollInterval < 0 || *issuePollInterval != 0 && *issuePollInterval < 5*time.Second {
-		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--browser-approval auto|terminal|native|off] [--workers 4] [--independent-agent] [--pause-agent-intake] [--token-file <path>] [--tls-cert-file <path> --tls-key-file <path>] [--tls-client-ca-file <path>] [--model provider:name] [--approve-mode mode] [--issue-poll-interval 30s] [--github-webhook-secret-file <path>] [run governance flags]; issue poll interval must be 0 or at least 5s"))
+		return fail(errors.New("usage: coder serve [--addr 127.0.0.1:7788] [--identity-file <path>] [--browser-approval auto|terminal|native|off] [--workers 4] [--independent-agent] [--pause-agent-intake] [--token-file <path>] [--tls-cert-file <path> --tls-key-file <path>] [--tls-client-ca-file <path>] [--model provider:name] [--approve-mode mode] [--issue-poll-interval 30s] [--github-webhook-secret-file <path>] [run governance flags]; issue poll interval must be 0 or at least 5s"))
 	}
 	switch *browserApproval {
 	case "auto", "terminal", "off":
@@ -233,6 +231,11 @@ func serveConfigured(ctx context.Context, args []string, stdout, stderr io.Write
 		_ = service.Close()
 		return fail(err)
 	}
+	closeOnError := func(err error) int {
+		_ = listener.Close()
+		_ = service.Close()
+		return fail(err)
+	}
 	issueWebhookWake := make(chan serviceIssueWebhookWake, githubWebhookWakeDepth)
 	links := agentlink.New(state)
 	defer links.Close()
@@ -242,11 +245,47 @@ func serveConfigured(ctx context.Context, args []string, stdout, stderr io.Write
 		detachedWork: newServiceWorkTracker(), githubWebhookSecret: webhookSecret,
 		githubWebhookWake: issueWebhookWake, issuePollInterval: *issuePollInterval,
 	}
+	var primary *team.Server
+	localSpaces := shared == nil && tlsConfig == nil && *workers > 0 && validateLoopbackAddr(listener.Addr().String()) == nil
+	origin := "http://" + listener.Addr().String()
 	if shared != nil {
-		control.team = shared.server.Store
-	} else if tlsConfig == nil && *workers > 0 && validateLoopbackAddr(listener.Addr().String()) == nil {
-		control.spaces = newSpaceHub(ctx, state, listener.Addr().String(), stderr)
-		defer control.spaces.close()
+		primary = shared.server
+		control.team = primary.Store
+		origin = primary.Config.Origin
+	}
+	if localSpaces || primary != nil {
+		if *identityFile == "" {
+			path := filepath.Join(state, "identity.json")
+			if _, e := os.Lstat(path); !errors.Is(e, os.ErrNotExist) {
+				*identityFile = path
+			}
+		}
+		if *identityFile != "" {
+			if err := validateSecurityFileOutsideWorkspaces(*identityFile, "identity file", workspaces); err != nil {
+				return closeOnError(err)
+			}
+		}
+		// A stand-alone team opts in explicitly. Existing enterprise
+		// installations keep their configured login and approval policy.
+		if localSpaces || *identityFile != "" {
+			control.directory, err = team.OpenDirectory(state, origin, *identityFile, primary)
+			if err != nil {
+				return closeOnError(err)
+			}
+			defer control.directory.Close()
+			if primary == nil || !primary.RequiresSSO() {
+				// A hosted deployment can explicitly pin its model for all
+				// teams. Local teams never inherit the operator's selection.
+				var pin string
+				if primary != nil {
+					pin = *model
+				}
+				control.spaces = openSpaceHub(ctx, state, origin, control.directory, pin, stderr)
+				defer control.spaces.close()
+			}
+		}
+	} else if *identityFile != "" {
+		return closeOnError(errors.New("accounts require a loopback service with embedded workers or coder team serve"))
 	}
 	// Embedded serve intentionally has no workspace filesystem watcher, but
 	// already admitted migration and provisioning rows cannot wait for a manual
@@ -359,12 +398,18 @@ func serveConfigured(ctx context.Context, args []string, stdout, stderr io.Write
 		close(retireWatchDone)
 	}
 	handler := control.handler(token, service.Handler())
-	if control.spaces != nil {
-		handler = control.spaces.wrap(handler, token)
-	}
 	if shared != nil {
 		handler = control.teamHandler(shared.server, token, handler)
-	} else if *browserApproval != "off" && tlsConfig == nil {
+		if control.spaces != nil {
+			handler = control.spaces.wrap(handler, "")
+		}
+	} else if control.spaces != nil {
+		handler = control.spaces.wrap(handler, token)
+	}
+	if control.directory != nil {
+		handler = control.directory.Wrap(handler)
+	}
+	if shared == nil && *browserApproval != "off" && tlsConfig == nil {
 		var confirm browserauth.Confirm
 		if *browserApproval == "native" || *browserApproval == "auto" && localInteractiveDesktop(stdout) {
 			confirm = confirmBrowser

@@ -12,7 +12,7 @@ import (
 	"golang.org/x/crypto/argon2"
 )
 
-// Passwords are only used for deliberately invited local accounts.
+// Coder and team passwords are verified independently.
 // Limit concurrent memory-hard derivations regardless of the client address.
 var errPassword = errors.New("password_length")
 var slots = make(chan struct{}, 3)

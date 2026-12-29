@@ -24,6 +24,8 @@ import (
 // standalone deployment, with its own database, cookie and worker kernel.
 // No arbitrary proxy destination or filesystem path is accepted from a UI.
 type spaceHub struct {
+	directory    *team.Directory
+	model        string
 	root, origin string
 	writes       sync.Mutex // slow password hashing must not stall unrelated traffic
 	mu           sync.RWMutex
@@ -47,6 +49,7 @@ type spaceEntry struct {
 }
 
 type spaceSetup struct {
+	Account  bool     `json:"account,omitempty"`
 	ID       string   `json:"id"`
 	Name     string   `json:"name"`
 	Login    string   `json:"login"`
@@ -55,7 +58,11 @@ type spaceSetup struct {
 }
 
 func newSpaceHub(ctx context.Context, state, addr string, diagnostic io.Writer) *spaceHub {
-	h := &spaceHub{root: filepath.Join(state, "spaces"), origin: "http://" + addr, spaces: make(map[string]*hostedSpace), unavailable: make(map[string]spaceEntry)}
+	return openSpaceHub(ctx, state, "http://"+addr, nil, "", diagnostic)
+}
+
+func openSpaceHub(ctx context.Context, state, origin string, accounts *team.Directory, model string, diagnostic io.Writer) *spaceHub {
+	h := &spaceHub{root: filepath.Join(state, "spaces"), origin: origin, directory: accounts, model: model, spaces: make(map[string]*hostedSpace), unavailable: make(map[string]spaceEntry)}
 	if err := h.privateRoot(false); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintln(diagnostic, "coder: cannot open private spaces directory")
@@ -162,8 +169,11 @@ func (h *spaceHub) open(ctx context.Context, home string, diagnostic io.Writer) 
 		return nil, err
 	}
 	s.control = serviceControl{
-		state: home, team: store, service: kernel, links: agentlink.New(home), detachedWork: newServiceWorkTracker(),
-		launch: taskLaunchSettings{ApprovalMode: "ask", Policy: policy},
+		state: home, team: store, directory: h.directory, service: kernel, links: agentlink.New(home), detachedWork: newServiceWorkTracker(),
+		launch: taskLaunchSettings{Model: h.model, ApprovalMode: "ask", Policy: policy},
+	}
+	if h.directory != nil {
+		h.directory.Attach(s.identity)
 	}
 	c := s.control
 	s.handler = http.StripPrefix(store.Config.Mount(), c.teamHandler(s.identity, token, c.handler(token, kernel.Handler())))
@@ -210,6 +220,10 @@ func (s *hostedSpace) entry() spaceEntry {
 func (h *spaceHub) wrap(next http.Handler, token string) http.Handler {
 	manage := operatorAuth(token, http.HandlerFunc(h.manage))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if token == "" && strings.HasPrefix(r.URL.EscapedPath(), "/spaces/personal/") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/spaces/") {
 			raw, ok := strings.CutPrefix(r.URL.EscapedPath(), "/spaces/")
 			id, _, slash := strings.Cut(raw, "/")
@@ -223,7 +237,7 @@ func (h *spaceHub) wrap(next http.Handler, token string) http.Handler {
 			s.handler.ServeHTTP(w, r)
 			return
 		}
-		if r.URL.EscapedPath() == "/coder/v1/spaces" || r.URL.EscapedPath() == "/coder/v1/spaces/model" {
+		if token != "" && (r.URL.EscapedPath() == "/coder/v1/spaces" || r.URL.EscapedPath() == "/coder/v1/spaces/model" || r.URL.EscapedPath() == "/coder/v1/spaces/device") {
 			if r.TLS != nil || r.URL.IsAbs() || r.URL.RawQuery != "" || "http://"+r.Host != h.origin ||
 				len(r.Header.Values("Authorization")) > 1 || len(r.Header.Values("Origin")) > 1 ||
 				(r.Header.Get("Origin") != "" && r.Header.Get("Origin") != h.origin) ||
@@ -261,6 +275,20 @@ func (h *spaceHub) manage(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != "POST" {
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL.Path == "/coder/v1/spaces/device" {
+		var in struct {
+			Remove bool `json:"remove"`
+		}
+		if !decodeServiceJSONLimit(w, r, &in, 512) {
+			return
+		}
+		if h.directory == nil || h.directory.BindLocal(r, in.Remove) != nil {
+			writeServiceFieldError(w, 403, "device", "device_conflict", "check account and local device ownership")
+			return
+		}
+		writeServiceJSON(w, 200, map[string]bool{"ok": true})
 		return
 	}
 	if r.URL.Path == "/coder/v1/spaces/model" {
@@ -303,7 +331,12 @@ func (h *spaceHub) manage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer os.RemoveAll(stage)
 	pending := filepath.Join(stage, "spaces", cfg.Space)
-	if err = team.InitSpace(pending, cfg, req.Login, req.Password); err != nil {
+	if req.Account {
+		if h.directory == nil || req.Login != "" || req.Password != "" || h.directory.InitOwnedSpace(r, pending, cfg) != nil {
+			writeServiceFieldError(w, 403, "account", "account_changed", "sign in to Coder again")
+			return
+		}
+	} else if err = team.InitSpace(pending, cfg, req.Login, req.Password); err != nil {
 		writeServiceFieldError(w, 400, "login", "space_init_failed", "check the owner credentials and space storage")
 		return
 	}

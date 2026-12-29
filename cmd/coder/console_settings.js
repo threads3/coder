@@ -430,8 +430,11 @@ function installSettings() {
   if (!teamMode) summary.append(el('p', 'settings-description', t('A task or saved project permission may override these defaults.')));
   services.panel.append(summary);
   register(services, 'defaults', scope, t('Default approval'), summary, [t('Default model')]);
+  if (coderAccount?.available()) {
+    destination(services, 'coderAccount', 'account', t('Coder account'), t('Sign in or manage linked accounts, devices and spaces.'), () => coderAccount.open());
+  }
   if (teamMode) {
-    destination(services, 'account', 'account', t('My account'), t('View your role and manage sign-in.'), () => browserLogin.settings());
+    destination(services, 'account', 'account', coderAccount?.available() ? t('Team profile') : t('My account'), t('View your role and manage sign-in.'), () => browserLogin.settings());
     if (!accountSpace && document.body.dataset.teamRole === 'admin') {
       destination(services, 'members', 'members', t('Members'), t('Invite people and manage their roles.'), () => browserLogin.settings('members'));
       destination(services, 'events', 'activity', t('Activity log'), t('Check recent sign-ins and team changes.'), () => browserLogin.settings('events'));

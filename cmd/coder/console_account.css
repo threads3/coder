@@ -1,0 +1,147 @@
+/* Coder identity is shared across spaces and independent of the local
+   browser approval, even when both choices occupy the same welcome card. */
+dialog.account-dialog {
+  color: var(--text); background: var(--panel); border: 1px solid var(--border);
+  box-shadow: var(--shadow-3); border-radius: 20px; padding: 22px 26px 24px;
+  width: min(418px,calc(100vw - 28px)); max-height: calc(100dvh - 36px);
+  margin: auto; inset: 0; overflow: auto; overscroll-behavior: contain; font: 14px/1.55 var(--font);
+}
+.account-dialog::backdrop { background: rgb(20 23 47 / 32%); backdrop-filter: blur(3px); }
+.account-dialog .account-head { display: flex; align-items: center; gap: 8px; margin: 0 -7px 18px 0; }
+.account-head h2 {
+  flex: 1; margin: 0; min-width: 0; color: var(--text-strong); font-size: 18px;
+  line-height: 1.35; letter-spacing: -.02em; font-weight: 650; overflow-wrap: anywhere;
+}
+.account-head h2:focus { outline: none; }
+.account-dialog .account-small {
+  min-width: 32px; width: 32px; height: 32px; min-height: 32px; padding: 0;
+  border-radius: 9px; background: transparent; border: 0; color: var(--muted); box-shadow: none;
+}
+.account-head .account-small:first-child { margin-left: -8px; }
+.account-offer, .account-form, .account-field, .account-body, .account-section {
+  display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; min-width: 0;
+}
+.account-body { gap: 13px; }
+.account-dialog .account-hint, .account-dialog .account-error, .account-dialog .account-success {
+  color: var(--muted); margin: 0; font-size: 13px; overflow-wrap: anywhere;
+}
+.account-dialog .account-error { margin-top: 12px; color: var(--danger); }
+.account-dialog .account-success { color: var(--success); }
+.account-error:empty { display: none; }
+.account-help {
+  border-top: 1px solid var(--border); padding-top: 12px; font-size: 13px;
+  color: var(--muted); line-height: 1.55;
+}
+.account-help summary { cursor: pointer; font-weight: 500; }
+.account-help summary:hover { color: var(--text-strong); }
+.account-help[open] summary { margin-bottom: 8px; }
+.account-help a { display: inline-flex; gap: 4px; align-items: center; margin-top: 8px; color: var(--accent); }
+.account-help .space-icon { width: 14px; height: 14px; }
+.account-form .account-field { text-transform: none; letter-spacing: normal; font-size: 13px; font-weight: 550; gap: 6px; color: var(--text-strong); }
+.account-form .account-field > label { text-transform: none; font: inherit; letter-spacing: normal; color: inherit; }
+.account-field input {
+  box-sizing: border-box; font: 14px var(--font); width: 100%; min-height: 43px;
+  color: var(--text-strong); border: 1px solid var(--border); border-radius: 10px;
+  padding: 9px 12px; background: var(--bg-soft); min-width: 0;
+}
+.account-field input:focus { border-color: var(--accent); outline: 3px solid var(--accent-soft); background: var(--panel); }
+#account-code { font: 20px var(--mono); text-align: center; letter-spacing: .24em; }
+:is(.account-dialog,#tokenCard) button.account-button, :is(.account-dialog,#tokenCard) button.account-primary,
+.account-dialog button.account-danger, #tokenCard:has(#accountLoginEntry) #browserStart {
+  display: inline-flex; align-items: center; justify-content: center; gap: 9px;
+  height: auto; min-height: 43px; padding: 9px 14px; border: 1px solid var(--border);
+  border-radius: 11px; box-shadow: var(--shadow-1); font-size: 14px; font-weight: 550;
+  color: var(--text-strong); background: var(--panel); white-space: normal; overflow-wrap: anywhere;
+}
+.account-button .space-icon { width: 19px; height: 19px; }
+/* The mark occupies the center 20x20 of the official 40x40 light button.
+   https://developers.google.com/identity/branding-guidelines */
+.account-google-mark {
+  display: inline-block; background: white url('./console_google.png') center / 192% 192% no-repeat;
+  border-radius: 50%;
+}
+.account-dialog button.account-danger { background: var(--panel); color:var(--danger); border-color: currentColor; }
+:is(.account-dialog,#tokenCard) button.account-primary { color: var(--bg); background: var(--accent); border-color: transparent; }
+:is(.account-dialog,#tokenCard) button.account-primary:hover:not(:disabled) {
+  background: color-mix(in srgb,var(--accent) 90%,var(--text-strong));
+}
+:is(.account-dialog,#tokenCard) button.account-link, .account-dialog .account-browser {
+  font-size: 13px; font-weight: 550; color: var(--accent); background: transparent;
+  height: auto; min-height: 32px; border: 0; padding: 4px 8px; border-radius: 8px; box-shadow: none;
+}
+.account-dialog .account-browser { text-align: center; }
+.account-form .account-primary { margin-top: 4px; }
+.account-or { display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--muted); }
+.account-or::before,.account-or::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.account-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; justify-content: flex-end; }
+.account-profile, .account-line, .account-dialog button.account-row {
+  display: flex; gap: 12px; align-items: center; min-width: 0; text-align: left;
+}
+.account-profile { padding-bottom: 16px; border-bottom: 1px solid var(--border); }
+.account-avatar {
+  display: grid; place-items: center; width: 42px; height: 42px; flex: none;
+  font-size: 19px; font-weight: 650; color: var(--accent); background: var(--accent-soft); border-radius: 50%;
+}
+.account-section { gap: 2px; }
+.account-section h3 { margin: 0 0 4px; color: var(--muted); font-size: 12px; font-weight: 560; overflow-wrap: anywhere; }
+.account-section button.account-row {
+  justify-content: start; height: auto; min-height: 48px; padding: 9px 8px; margin: 0; background: transparent; border-radius: 11px;
+  color: var(--muted); border: 0; box-shadow: none; white-space: normal;
+}
+.account-section .account-button { margin: 3px 0; }
+.account-row > svg:last-child { width: 15px; height: 15px; }
+.account-meta { display: grid; gap: 2px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.account-meta strong { font-size: 14px; font-weight: 560; line-height: 1.45; color: var(--text-strong); }
+.account-profile strong { font-size: 16px; }
+.account-meta small,.account-active { color: var(--muted); font-size: 12px; line-height: 1.45; font-weight: 400; }
+.account-line { padding: 10px 0; }
+.account-line + .account-line { border-top: 1px solid var(--border); }
+.account-active { color: var(--success); }
+.account-dialog :is(.account-button,.account-small,.account-link,.account-row):hover:not(:disabled),
+#tokenCard:has(#accountLoginEntry) #browserStart:hover:not(:disabled) { background: var(--bg-soft); }
+.account-dialog[aria-busy="true"] { cursor: progress; }
+.account-dialog button:disabled { opacity: .65; }
+.account-local-teams summary { font-size: 12px; color: var(--muted); cursor: pointer; padding: 10px; }
+#spaceAccount span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#accountLogout { color: var(--muted); }
+#accountLogout:hover { color: var(--danger); }
+#accountLoginEntry { gap: 18px; }
+#tokenCard:has(#accountLoginEntry) { gap: 16px; }
+#tokenCard:has(#accountLoginEntry) .browser-choice { padding: 8px 2px; border: 0; background: transparent; }
+#tokenCard:has(#accountLoginEntry) #browserSetup { gap: 10px; }
+#tokenCard:has(#accountLoginEntry) .space-login-link { margin-top: -14px; }
+#tokenCard .account-offer { gap: 10px; }
+#tokenCard .account-offer .account-or { margin: 8px 0 0; }
+#tokenCard .account-offer .account-button:hover { background: var(--bg-soft); border-color: var(--border-strong); }
+#tokenCard .account-button svg, #tokenCard .account-primary svg { width: 18px; height: 18px; }
+.account-alternative { border-top: 1px solid var(--border); padding-top: 14px; }
+.account-alternative summary { text-align: center; cursor: pointer; color: var(--muted); font-weight: 550; line-height: 2; }
+.account-alternative[open] form { margin-top: 12px; }
+#accountTeamContinue { min-width: 0; }
+@media (max-width:760px) {
+  dialog.account-dialog { max-height: calc(100dvh - 20px); padding: 16px 20px 18px; }
+  .account-field input { font-size: 16px; }
+  .account-dialog .account-small { width: 38px; height: 38px; }
+}
+.account-code, #account-device-code {
+  color: var(--text-strong); font: 600 22px var(--mono); text-align: center;
+  background: var(--bg-soft); user-select: all; letter-spacing: .09em; text-transform: uppercase;
+}
+.account-code { border-radius: 12px; padding: 18px 8px; }
+.account-dialog .account-open {
+  display: flex; align-items: center; justify-content: center; gap: 9px;
+  background: var(--accent); color: var(--bg); border-radius: 11px; padding: 12px 15px;
+  text-decoration: none; overflow-wrap: anywhere;
+}
+.account-dialog .account-open svg { width: 16px; height: 16px; }
+.account-dialog .account-open:hover { filter: brightness(.94); }
+
+.team-secret { position:relative; min-width:0; }
+div.team-secret input { padding-right:46px; }
+.team-secret button.team-reveal {
+  position:absolute; right:4px; top:50%; transform:translateY(-50%);
+  min-height:32px; width:36px; padding:0; color:var(--muted);
+}
+.team-secret .team-reveal:hover { color:var(--text-strong); }
+.team-secret .space-icon { width:18px; height:18px; }
+.account-field .team-caution { color: var(--warning); }

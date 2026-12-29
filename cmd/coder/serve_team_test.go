@@ -61,9 +61,9 @@ func TestTeamRoutes(t *testing.T) {
 }
 
 type teamTestBrowser struct {
-	t                     *testing.T
-	origin, clientID, tag string
-	client                *http.Client
+	t                              *testing.T
+	origin, clientID, tag, account string
+	client                         *http.Client
 }
 
 func testBrowser(t *testing.T, origin, char string) *teamTestBrowser {
@@ -92,6 +92,10 @@ func (b *teamTestBrowser) call(path string, body any, status int, out any) []byt
 	}
 	req.Header.Set("X-Coder-Client", b.clientID)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	if b.account != "" {
+		req.Header.Set("X-Coder-Account", b.account)
+		req.Header.Set("X-Coder-Device", b.clientID)
+	}
 	if b.tag != "" {
 		req.Header.Set("X-Coder-Session", b.tag)
 	}
@@ -142,34 +146,9 @@ func (b *teamTestBrowser) activate(link, login string) {
 	b.tag = info.Session
 }
 
-// Exercise the real command, control plane and worker against an isolated
-// model endpoint. An administrator does not inherit a private conversation.
-func TestTeamCommandIsolation(t *testing.T) {
-	provider := simpleServiceProvider(t)
-	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
-	t.Setenv("OPENAI_API_KEY", "offline-fixture")
-	t.Setenv("THREADS3_OPENAI_API", "chat")
-	root := coderTestRoot(t)
-	t.Setenv("CODER_HOME", filepath.Join(root, "personal"))
-	t.Setenv("THREADS3_CONFIG_DIR", filepath.Join(root, "config"))
-	sock, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	origin := "http://" + sock.Addr().String()
-	sock.Close()
-	home := filepath.Join(root, "team")
+func startTestTeam(t *testing.T, home string) {
+	t.Helper()
 	var output lockedBuffer
-	if code := teamCommand(t.Context(), []string{"init", "--home", home, "--origin", origin}, &output, &output); code != 0 {
-		t.Fatal(output.String())
-	}
-	link, err := os.ReadFile(team.InvitePath(home, "admin"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(output.String(), "#join=") {
-		t.Fatal("invitation must not be printed")
-	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan int, 1)
 	go func() {
@@ -201,6 +180,37 @@ func TestTeamCommandIsolation(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, "threads3", "sessions", "service", "operator-token")); !os.IsNotExist(err) {
 		t.Fatal("team listener created a bearer file")
 	}
+}
+
+// Exercise the real command, control plane and worker against an isolated
+// model endpoint. An administrator does not inherit a private conversation.
+func TestTeamCommandIsolation(t *testing.T) {
+	provider := simpleServiceProvider(t)
+	t.Setenv("OPENAI_BASE_URL", provider.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "offline-fixture")
+	t.Setenv("THREADS3_OPENAI_API", "chat")
+	root := coderTestRoot(t)
+	t.Setenv("CODER_HOME", filepath.Join(root, "personal"))
+	t.Setenv("THREADS3_CONFIG_DIR", filepath.Join(root, "config"))
+	sock, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := "http://" + sock.Addr().String()
+	sock.Close()
+	home := filepath.Join(root, "team")
+	var output lockedBuffer
+	if code := teamCommand(t.Context(), []string{"init", "--home", home, "--origin", origin}, &output, &output); code != 0 {
+		t.Fatal(output.String())
+	}
+	link, err := os.ReadFile(team.InvitePath(home, "admin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(output.String(), "#join=") {
+		t.Fatal("invitation must not be printed")
+	}
+	startTestTeam(t, home)
 	admin := testBrowser(t, origin, "a")
 	member := testBrowser(t, origin, "b")
 	viewer := testBrowser(t, origin, "c")
@@ -343,4 +353,136 @@ func TestTeamCommandIsolation(t *testing.T) {
 	if bytes.Contains(raw, []byte("private fixture")) || bytes.Contains(raw, []byte("fixture-password")) || !bytes.Contains(raw, []byte("task.share.private")) {
 		t.Fatal("bad audit data")
 	}
+}
+
+// Use the same account on two teams, including a task on an independently
+// configured child. Test access to the result, not just the space listing.
+func TestTeamAccountSpaces(t *testing.T) {
+	root := coderTestRoot(t)
+	home := filepath.Join(root, "team")
+	t.Setenv("CODER_HOME", filepath.Join(root, "local"))
+	t.Setenv("THREADS3_CONFIG_DIR", filepath.Join(root, "config"))
+	t.Setenv("OPENAI_API_KEY", "not-the-child-key")
+	t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
+	sock, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := "http://" + sock.Addr().String()
+	sock.Close()
+	var msg bytes.Buffer
+	cmd := func(args ...string) {
+		t.Helper()
+		if teamCommand(t.Context(), args, &msg, &msg) != 0 || strings.Contains(msg.String(), "#join=") {
+			t.Fatal("could not provision team with private invitation")
+		}
+	}
+	cmd("init", "--home", home, "--name", "Main", "--origin", origin)
+	cmd("add-space", "--home", home, "--name", "Projects")
+	children, err := os.ReadDir(filepath.Join(home, "spaces"))
+	if err != nil || len(children) != 1 {
+		t.Fatal("missing team")
+	}
+	id := children[0].Name()
+	mount := "/spaces/" + id
+	child := filepath.Join(home, "spaces", id)
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer child-key" {
+			t.Error("child did not use its own credential")
+			w.WriteHeader(403)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: "+`{"id":"test","model":"fixture","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello from the child."},"finish_reason":null}]}`+"\n\ndata: "+`{"id":"test","model":"fixture","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+	}))
+	t.Cleanup(provider.Close)
+	cfg := t3.ModelConfig{Providers: map[string]t3.ModelProviderConfig{"openai": {BaseURL: provider.URL + "/v1", APIKey: "child-key"}}}
+	if err := t3.WriteModelConfig(filepath.Join(child, "threads3"), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "identity.json"), []byte(`{"origin":"`+origin+`","password":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	startTestTeam(t, home)
+	b := testBrowser(t, origin, "b")
+	const account = "/coder/account/"
+	const teamAPI = "/coder/team/"
+	const service = "/coder/v1/service"
+	const tasks = "/coder/v1/tasks"
+	var s struct {
+		Session string
+		Spaces  []spaceEntry
+	}
+	b.call(account+"register", map[string]string{"login": "owner", "password": "owner-password"}, 200, nil)
+	b.call(account+"session", nil, 200, &s)
+	if s.Session == "" || len(s.Spaces) > 0 {
+		t.Fatal("unexpected membership at registration")
+	}
+	b.account = s.Session
+	enter := func(dir, mount string) string {
+		t.Helper()
+		b.tag = ""
+		b.call(mount+service, nil, 401, nil)
+		invite, err := os.ReadFile(team.InvitePath(dir, "admin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, code, _ := strings.Cut(strings.TrimSpace(string(invite)), "#join=")
+		b.call(mount+teamAPI+"account", map[string]string{"action": "accept", "code": code}, 200, nil)
+		var info struct {
+			Session string
+			User    team.Account
+		}
+		b.call(mount+teamAPI+"session", nil, 200, &info)
+		if info.Session == "" || info.User.Role != team.Admin {
+			t.Fatal("could not activate administrator")
+		}
+		return info.Session
+	}
+	main := enter(home, "")
+	other := enter(child, mount)
+	b.call(account+"session", nil, 200, &s)
+	if len(s.Spaces) != 2 || s.Spaces[0].Name != "Main" || s.Spaces[1].ID != id {
+		t.Fatal("missing team memberships")
+	}
+	b.tag = other
+	var model struct {
+		Model      string `json:"default_model"`
+		NeedsSetup bool   `json:"model_setup_required"`
+	}
+	b.call(mount+service, nil, 200, &model)
+	if model.Model != "openai:fixture" || model.NeedsSetup {
+		t.Fatal("child did not use the pinned model")
+	}
+	var created serviceIntakeResponse
+	b.call(mount+tasks+"/intake", serviceIntakeRequest{RequestID: strings.Repeat("b", 32), Prompt: "Say hello"}, 201, &created)
+	if !teamTaskID.MatchString(created.TaskID) || created.ApprovalMode != "ask" {
+		t.Fatal("wrong task or policy")
+	}
+	thread := "/v1/threads/" + url.PathEscape(created.Thread)
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		var runs struct{ Runs []struct{ Status string } }
+		b.call(mount+thread+"/runs", nil, 200, &runs)
+		if len(runs.Runs) != 0 && runs.Runs[0].Status == "done" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no completed run from the isolated worker: %+v", runs)
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	entries := thread + "/entries?from=0&limit=80"
+	if !bytes.Contains(b.call(mount+entries, nil, 200, nil), []byte("Hello from the child.")) {
+		t.Fatal("missing reply in completed task")
+	}
+	b.tag = main
+	b.call(tasks+"/"+created.TaskID, nil, 404, nil)
+	b.call(entries, nil, 404, nil)
+	b.call(mount+service, nil, 401, nil)
+	b.call(service, nil, 200, nil)
+	b.call(account+"logout", struct{}{}, 200, nil)
+	b.call(service, nil, 401, nil)
+	b.tag = other
+	b.call(mount+entries, nil, 401, nil)
 }

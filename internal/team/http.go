@@ -23,6 +23,7 @@ const (
 )
 
 type session struct {
+	parent   *accountSession
 	user     string
 	rev      int64
 	browser  string
@@ -43,6 +44,7 @@ type attempt struct {
 // accepts the personal operator token or a user identity supplied by a proxy.
 type Server struct {
 	*Store
+	directory    *Directory
 	singleSignOn *provider
 	origin       *url.URL
 	mu           sync.Mutex
@@ -103,8 +105,8 @@ func (h *Server) sessionKey(r *http.Request) string {
 	return digest(cookies[0].Value)
 }
 
-func (h *Server) originOK(r *http.Request) bool {
-	if h.origin.Host != r.Host || r.URL.IsAbs() || r.URL.Host != "" || r.Method == http.MethodConnect || (r.TLS != nil) != (h.origin.Scheme == "https") {
+func originOK(origin *url.URL, r *http.Request) bool {
+	if origin.Host != r.Host || r.URL.IsAbs() || r.URL.Host != "" || r.Method == http.MethodConnect || (r.TLS != nil) != (origin.Scheme == "https") {
 		return false
 	}
 	if r.TLS == nil {
@@ -122,8 +124,12 @@ func (h *Server) originOK(r *http.Request) bool {
 }
 
 func client(r *http.Request) string { return r.Header.Get("X-Coder-Client") }
-func (h *Server) sameOrigin(r *http.Request) bool {
-	if len(r.Header.Values("X-Coder-Client")) != 1 || len(client(r)) != 64 || strings.Trim(client(r), "0123456789abcdef") != "" ||
+func validClient(r *http.Request, header string) bool {
+	v := r.Header.Get(header)
+	return len(r.Header.Values(header)) == 1 && len(v) == 64 && strings.Trim(v, "0123456789abcdef") == ""
+}
+func sameOrigin(origin string, r *http.Request) bool {
+	if !validClient(r, "X-Coder-Client") ||
 		r.Header.Get("Sec-Fetch-Site") != "same-origin" || len(r.Header.Values("Authorization")) != 0 {
 		return false
 	}
@@ -131,7 +137,7 @@ func (h *Server) sameOrigin(r *http.Request) bool {
 	if len(origins) == 0 {
 		return r.Method == "GET"
 	}
-	return len(origins) == 1 && origins[0] == h.Config.Origin
+	return len(origins) == 1 && origins[0] == origin
 }
 func respond(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -144,6 +150,10 @@ func reject(w http.ResponseWriter, status int, code string) {
 
 func failure(w http.ResponseWriter, err error) {
 	switch err {
+	case errRecent, errCode, errAuth:
+		reject(w, 400, err.Error())
+	case errProvider:
+		reject(w, 503, err.Error())
 	case errDenied:
 		reject(w, 403, "access_denied")
 	case errLogin:
@@ -184,7 +194,7 @@ func (h *Server) expire(key string) {
 func (h *Server) prune() {
 	now := h.now()
 	for k, s := range h.sessions {
-		if !s.expires.After(now) {
+		if !s.expires.After(now) || (s.parent != nil && s.parent.life.Err() != nil) {
 			h.expire(k)
 		}
 	}
@@ -211,32 +221,40 @@ func (h *Server) invalidate(user string, rev int64) {
 }
 
 func (h *Server) throttle(r *http.Request, account string) bool {
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.prune()
+	return allowAttempt(h.attempts, h.now(), r, account, maxAttempts)
+}
+
+func allowAttempt(attempts map[string]attempt, now time.Time, r *http.Request, account string, maxPerAccount int) bool {
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 	limit := func(key string, max int) bool {
-		a, ok := h.attempts[key]
+		a, ok := attempts[key]
 		if !ok {
-			if len(h.attempts) >= 4096 {
+			if len(attempts) >= 4096 {
 				return false
 			}
-			a.until = h.now().Add(time.Minute)
+			a.until = now.Add(time.Minute)
 		}
 		if a.n >= max {
 			return false
 		}
 		a.n++
-		h.attempts[key] = a
+		attempts[key] = a
 		return true
 	}
 	if !limit("host:"+ip, 60) {
 		return false
 	}
-	return account == "" || limit("name:"+digest(account), maxAttempts)
+	return account == "" || limit("name:"+digest(account), maxPerAccount)
 }
 
 func (h *Server) issue(w http.ResponseWriter, r *http.Request, me Account, browser string) error {
+	return h.issueFor(w, r, me, browser, nil)
+}
+
+func (h *Server) issueFor(w http.ResponseWriter, r *http.Request, me Account, browser string, parent *accountSession) error {
 	value := opaque(32)
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -258,11 +276,17 @@ func (h *Server) issue(w http.ResponseWriter, r *http.Request, me Account, brows
 		return err
 	}
 	h.expire(h.sessionKey(r))
-	lifetime, cancel := context.WithCancel(context.Background())
+	ctx := context.Background()
+	expires := h.now().Add(maxSession)
+	if parent != nil {
+		ctx = parent.life
+		expires = parent.until
+	}
+	lifetime, cancel := context.WithCancel(ctx)
 	h.sessions[digest(value)] = session{
 		user: me.ID, rev: me.Revision, browser: browser, tag: opaque(16),
 		deviceID: opaque(16), agent: sessionLabel(r.UserAgent()),
-		expires: h.now().Add(maxSession), lifetime: lifetime, cancel: cancel,
+		expires: expires, parent: parent, lifetime: lifetime, cancel: cancel,
 	}
 	h.cookie(w, h.cookieName(), value, int(maxSession.Seconds()), http.SameSiteStrictMode)
 	return nil
@@ -273,10 +297,13 @@ func (h *Server) current(r *http.Request) (Account, session, error) {
 	h.prune()
 	s, ok := h.sessions[h.sessionKey(r)]
 	h.mu.Unlock()
-	if !ok || s.browser != client(r) {
+	if !ok || s.browser != client(r) || s.parent != nil && (h.directory == nil || s.parent.key != h.directory.key(r)) {
 		return Account{}, session{}, errDenied
 	}
 	a, err := active(r.Context(), h.db, s.user, s.rev)
+	if err == errDenied {
+		return Account{}, session{}, errDenied
+	}
 	return a, s, err
 }
 
@@ -285,6 +312,11 @@ func (h *Server) sessionInfo(w http.ResponseWriter, r *http.Request) {
 	me, s, err := h.current(r)
 	if err == nil {
 		out["user"] = me
+		if h.directory != nil {
+			out["linked"] = h.linked(r.Context(), me.ID)
+			out["via_account"] = s.parent != nil
+			out["can_password"] = h.canPassword(r.Context(), me.ID)
+		}
 		out["session"] = s.tag
 		out["expires"] = s.expires.Unix()
 		out["server_time"] = h.now().Unix()
@@ -318,7 +350,7 @@ func (h *Server) invitation(w http.ResponseWriter, r *http.Request) {
 	// The initial administrator also starts in "recovering" state.
 	// Only an existing account with a previous login is resetting a password.
 	var login, purpose string
-	err := h.db.QueryRowContext(r.Context(), `SELECT login, CASE WHEN last_login>0 THEN 'reset' ELSE 'activate' END
+	err := h.db.QueryRowContext(r.Context(), `SELECT login, CASE WHEN last_login>0 THEN 'reset' WHEN status='invited' THEN 'join' ELSE 'activate' END
 		FROM accounts WHERE invitation=? AND expires>? AND issuer='' AND status IN ('invited','recovering')`,
 		digest(body.Code), h.now().Unix()).Scan(&login, &purpose)
 	if err == sql.ErrNoRows {
@@ -481,10 +513,7 @@ func (h *Server) manage(w http.ResponseWriter, r *http.Request, me Account, path
 			if !parse(w, r, &in) {
 				return
 			}
-			code, err = h.change(ctx, me, in)
-			if err == nil {
-				h.invalidate(in.ID, in.Revision)
-			}
+			code, err = h.changeMember(ctx, me, in)
 		default:
 			failure(w, errAbsent)
 			return
@@ -509,7 +538,7 @@ func (h *Server) Wrap(console, app http.Handler, identify func(*http.Request) Ro
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
-		if !h.originOK(r) {
+		if !originOK(h.origin, r) {
 			failure(w, errDenied)
 			return
 		}
@@ -530,7 +559,7 @@ func (h *Server) Wrap(console, app http.Handler, identify func(*http.Request) Ro
 			h.callback(w, r)
 			return
 		}
-		if !h.sameOrigin(r) {
+		if !sameOrigin(h.Config.Origin, r) {
 			failure(w, errDenied)
 			return
 		}
@@ -541,6 +570,9 @@ func (h *Server) Wrap(console, app http.Handler, identify func(*http.Request) Ro
 				return
 			}
 			h.sessionInfo(w, r)
+			return
+		case prefix + "account":
+			h.useAccount(w, r)
 			return
 		case prefix + "invitation":
 			h.invitation(w, r)
@@ -666,3 +698,5 @@ func (w *observation) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 func (w *observation) Flush() { _ = http.NewResponseController(w.ResponseWriter).Flush() }
+
+func (h *Server) RequiresSSO() bool { return h.onlySSO }
