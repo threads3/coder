@@ -2419,7 +2419,55 @@ async function testConsoleSettings(cdp) {
   })()`);
   assert.equal(await cdp.evaluate(`document.activeElement === $('settings-timestamps') && $('settings-timestamps').checked`),
     true, 'search focuses a setting without changing it');
-  await cdp.evaluate(`$('settingsClose').click()`);
+  await clickControl(cdp, '#settingsSearch');
+  await cdp.send('Input.insertText', {text:'Reply language'});
+  await runAccessibilityScan(cdp, 'settings search');
+  await composerKey(cdp, 'Enter');
+  assert.equal(await cdp.evaluate(`document.activeElement.name`), 'settings-replyLanguage');
+  await clickControl(cdp, 'input[name=settings-replyDetail][value=concise]');
+  await clickControl(cdp, '#settings-instructions');
+  await cdp.send('Input.insertText', {text:'List checked files.'});
+  await composerKey(cdp, 'Escape');
+  assert.equal(await cdp.evaluate(`!$('settingsConfirm').hidden && !$('quickIntakeForm').innerText.includes('List checked files.')`), true);
+  await composerKey(cdp, 'Escape');
+  await clickControl(cdp, '.settings-editor-actions button:not(.ghost)');
+  await runAccessibilityScan(cdp, 'personalization');
+  await clickControl(cdp, '#settingsChanged');
+  assert.deepEqual(await cdp.evaluate(`[...$('settingsResults').children].map(b => b.dataset.setting).filter(k =>
+    ['instructions','replyLanguage','replyDetail'].includes(k))`), ['replyDetail','instructions']);
+  await clickControl(cdp, '#settingsSearch');
+  await cdp.send('Input.insertText', {text:'checked files'});
+  assert.equal(await cdp.evaluate(`$('settingsResults').children.length`), 0, 'search does not index saved text');
+  await composerKey(cdp, 'Escape');
+  await clickControl(cdp, '#settingsUndo-replyDetail');
+  assert.equal(await cdp.evaluate(`document.activeElement.value`), 'auto');
+  await composerKey(cdp, 'Escape');
+  await clickControl(cdp, '#quickIntakeForm .task-preferences summary');
+  await runAccessibilityScan(cdp, 'preference preview');
+  assert.equal(await cdp.evaluate(`taskPreferences.current($('quickIntakeForm'))`), '', 'opt-in by default');
+  await clickControl(cdp, '#quickIntakeForm .task-include');
+  assert.equal(await cdp.evaluate(`(() => {
+    const form = $('quickIntakeForm');
+    const preview = form.querySelector('.task-preferences-preview').innerText;
+    return preview.endsWith('List checked files.') && taskPreferences.current(form) === preview &&
+      !JSON.stringify(intakeDraft(form)).includes('List checked files.');
+  })()`), true);
+  await clickControl(cdp, '#quickIntakeForm .task-preferences details button');
+  await cdp.send('Input.insertText', {text:'Draft edit'});
+  await clickControl(cdp, '#settingsUndo-instructions');
+  assert.match(await cdp.evaluate(`$('settingsConfirm').innerText`), /unsaved changes/);
+  await clickControl(cdp, '#settingsCancel');
+  assert.equal(await cdp.evaluate(`$('settings-instructions').value.includes('Draft edit')`), true);
+  await clickControl(cdp, '#settingsUndo-instructions');
+  await clickControl(cdp, '#settingsRestore');
+  assert.equal(await cdp.evaluate(`$('settings-instructions').value`), '');
+  assert.equal(await cdp.evaluate(`$('settingsTab-personal').classList.contains('has-edits')`), false);
+  await clickControl(cdp, 'input[name=settings-replyDetail][value=detailed]');
+  await clickControl(cdp, '#settingsReset');
+  await clickControl(cdp, '#settingsRestore');
+  await composerKey(cdp, 'Escape');
+  assert.equal(await cdp.evaluate(`$('quickIntakeForm').querySelector('.task-preferences').hidden`), true);
+  log('search, modified filter, draft protection, per-setting reset and opt-in personalization validated');
   log('settings, section reset, keyboard navigation, draft focus and custom submit validated');
 }
 
@@ -2477,7 +2525,11 @@ async function testTeamConsole(cdp, tmp, model) {
     await cdp.evaluate(`$('teamShare').querySelector('input[value=read]').click(); $('teamShare').querySelector('form').requestSubmit()`);
     await see(`!$('teamShare').open && state.selectedDetail.team.sharing === 'read'`, 'shared read-only task');
     const shared = await cdp.evaluate(`state.selected`);
-    await cdp.evaluate(`$('openSettings').click(); $('settingsTab-conversation').click(); $('settings-timestamps').click();
+    await cdp.evaluate(`$('openSettings').click(); $('settingsTab-personal').click();
+      $('settings-instructions').value = 'Admin preference';
+      $('settings-instructions').dispatchEvent(new Event('input'));
+      document.querySelector('.settings-editor-actions button:not(.ghost)').click();
+      $('settingsTab-conversation').click(); $('settings-timestamps').click();
       $('settingsTab-services').click()`);
     assert.deepEqual(await cdp.evaluate(`[!!$('settings-members'), !!$('settings-manageModels'), !!$('settings-manageCloud'),
       $('settings-timestamps').checked]`), [true, false, false, false]);
@@ -2502,8 +2554,9 @@ async function testTeamConsole(cdp, tmp, model) {
     await runAccessibilityScan(cdp, 'team read-only home');
     await cdp.evaluate(`$('openSettings').click(); $('settingsTab-conversation').click()`);
     assert.deepEqual(await cdp.evaluate(`[$('settings-timestamps').checked, !!$('settings-members'), !!$('settings-events'),
-      !!$('settings-capture'), !!$('settingsTab-features'), !!$('settings-account')]`),
-      [true, false, false, false, false, true], 'viewer preferences are separate from the previous admin');
+      !!$('settings-capture'), !!$('settingsTab-features'), !!$('settings-account'), !!$('settingsTab-personal'),
+      document.body.textContent.includes('Admin preference')]`),
+      [true, false, false, false, false, true, false, false], 'viewer preferences are separate from the previous admin');
     await runAccessibilityScan(cdp, 'read-only conversation settings');
     await cdp.evaluate(`$('settingsClose').click()`);
     await cdp.send('Page.navigate', {url:url+'/coder/console/#tasks/'+shared});
@@ -2547,6 +2600,14 @@ async function testPairedHost(cdp, tmp, model) {
     await cdp.evaluate(`(async () => {
       await selectTask('');
       clearIntakeDrafts();
+      $('openSettings').click();
+      $('settingsTab-personal').click();
+      $('settings-instructions').value = 'Review scope check';
+      $('settings-instructions').dispatchEvent(new Event('input'));
+      document.querySelector('.settings-editor-actions button:not(.ghost)').click();
+      $('settings-autoInclude').click();
+      $('settingsClose').click();
+      if (!taskPreferences.current($('quickIntakeForm'))) throw Error('missing local task default');
       $('quickPrompt').value = 'PAIRED_REPORT';
       $('quickSource').value = '/private/local-only-project';
       const fields = $('quickIntakeForm').elements;
@@ -2587,11 +2648,21 @@ async function testPairedHost(cdp, tmp, model) {
     })()`), ['PAIRED_REPORT', '', 'ask', '', 1, false, 'Journey Linux']);
     await cdp.evaluate(`$('quickSubmit').click()`);
     await waitFor(() => cdp.evaluate(`$('agentReview').open && $('agentManifest').textContent.includes('source.csv')`), 'preflight review');
+    assert.equal(await cdp.evaluate(`$('agentManifest').textContent.includes('Review scope check')`), false,
+      'local defaults do not follow the draft to a paired host');
     await runAccessibilityScan(cdp, 'remote materials review');
     assert.deepEqual((await apiRequest(base, token, '/coder/v1/tasks')).tasks || [], []);
     assert(!fs.existsSync(path.join(home, 'uploads')), 'no materials staged before review');
     await cdp.evaluate(`$('agentReview').close('cancel')`);
     await waitFor(() => cdp.evaluate(`!intakeSubmitting() && quickAttachments().length === 1`), 'cancel and retain local attachment');
+    await clickControl(cdp, '#quickIntakeForm .task-include');
+    await clickControl(cdp, '#quickSubmit');
+    await waitFor(() => cdp.evaluate(`$('agentReview').open &&
+      $('agentManifest').textContent.includes('Review scope check')`), 'explicit inclusion is visible in the host review');
+    await cdp.evaluate(`$('agentReview').close('cancel')`);
+    await waitFor(() => cdp.evaluate(`!intakeSubmitting()`), 'cancel preference review');
+    await cdp.evaluate(`$('openSettings').click(); $('settingsTab-personal').click();
+      $('settingsReset').click(); $('settingsRestore').click(); $('settingsClose').click()`);
     await cdp.evaluate(`(() => {
       const original = window.fetch;
       window.pairedWrites = 0;

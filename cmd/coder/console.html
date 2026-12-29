@@ -8,6 +8,7 @@
   <script src="./console_markdown.js" defer></script>
   <link rel="stylesheet" href="./console_settings.css">
   <script src="./console_settings.js" defer></script>
+  <script src="./console_personalization.js" defer></script>
   <script src="./console_i18n.js" defer></script>
   <script src="./console_preview.js" defer></script>
   <script src="./console_table.js" defer></script>
@@ -92,11 +93,23 @@
     <dialog id="settingsDialog" aria-labelledby="settingsTitle">
       <header class="settings-heading">
         <h2 id="settingsTitle">Settings</h2>
+        <div class="settings-tools" role="search">
+          <div class="settings-search">
+            <input id="settingsSearch" type="text" autocomplete="off" spellcheck="false" placeholder="Search settings" aria-label="Search settings" aria-controls="settingsMatches" aria-keyshortcuts="Control+f Meta+f">
+            <button type="button" id="settingsClear" class="ghost" aria-label="Clear search" hidden></button>
+          </div>
+          <button type="button" id="settingsChanged" class="ghost" aria-pressed="false"><span>Modified</span><span id="settingsCount">0</span></button>
+        </div>
         <button type="button" id="settingsClose" class="icon-action" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
       </header>
       <div class="settings-layout">
         <div id="settingsTabs" role="tablist" aria-labelledby="settingsTitle" aria-orientation="vertical"></div>
-        <div id="settingsContent"></div>
+        <div id="settingsContent">
+          <section id="settingsMatches" aria-labelledby="settingsFound" hidden>
+            <h3 id="settingsFound" aria-live="polite"></h3>
+            <div id="settingsResults"></div>
+          </section>
+        </div>
       </div>
       <footer class="settings-footer">
         <span id="settingsStatus" role="status"></span>

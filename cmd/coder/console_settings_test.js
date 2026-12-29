@@ -6,9 +6,10 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(__dirname + '/console_settings.js', 'utf8');
-const { createConsolePreferences, sendsMessage } = vm.runInNewContext(
-  source + '\n;({createConsolePreferences, sendsMessage})',
-  { window:{}, document:{body:{dataset:{}}} },
+const profiles = fs.readFileSync(__dirname + '/console_personalization.js', 'utf8');
+const { createConsolePreferences, sendsMessage, createTaskProfile, profileText, matchSettings } = vm.runInNewContext(
+  source + '\n' + profiles + '\n;({createConsolePreferences, sendsMessage, createTaskProfile, profileText, matchSettings})',
+  { window:{}, document:{body:{dataset:{}}}, t:text => text },
 );
 
 function storage() {
@@ -93,7 +94,7 @@ test('send shortcuts leave newlines, composition and handled events alone', () =
   const enter = {key:'Enter'};
   assert.equal(sendsMessage(enter, 'enter'), true);
   assert.equal(sendsMessage(enter, 'modifier'), false);
-  for (const mode of ['enter','modifier']) {
+  for (const mode of ['enter','modifier','smart']) {
     for (const modifier of [{ctrlKey:true},{metaKey:true}]) {
       const chord = {...enter, ...modifier};
       assert.equal(sendsMessage(chord, mode), true);
@@ -102,4 +103,95 @@ test('send shortcuts leave newlines, composition and handled events alone', () =
       }
     }
   }
+});
+
+test('smart sending distinguishes multi-line and single-line drafts, including a trailing line break', () => {
+  for (const value of ['summary', '中文', 'one\ntwo', 'paste\r\ntwo', 'line\n']) {
+    const event = {key:'Enter', currentTarget:{value}};
+    assert.equal(sendsMessage(event, 'smart'), !/[\r\n]/.test(value));
+    assert.equal(sendsMessage({...event, metaKey:true}, 'smart'), true);
+    assert.equal(sendsMessage({...event, isComposing:true}, 'smart'), false);
+    assert.equal(sendsMessage({...event, shiftKey:true}, 'smart'), false);
+  }
+});
+
+test('task profiles are opt-in, account-specific, and not mixed into UI or service configuration', () => {
+  const host = {localStorage:storage(), sessionStorage:storage()};
+  const prefs = createConsolePreferences(host, true);
+  prefs.account('a');
+  const a = createTaskProfile(host, prefs.key('personalization-v1'));
+  assert.equal(a.get('autoInclude'), 'off');
+  assert.equal(profileText(a), '');
+  assert.equal(a.save({autoInclude:'on'}), true);
+  assert.equal(profileText(a), '');
+  assert.equal(a.save({replyLanguage:'en', replyDetail:'concise', instructions:'List affected files.'}), true);
+  const expected = profileText(a);
+  assert.match(expected, /Reply in English\.\nLead with the result/);
+  assert.ok(expected.endsWith('List affected files.'));
+  assert.equal(prefs.get('language'), 'auto');
+  assert.equal(prefs.save({instructions:'not a UI preference'}), false);
+  prefs.account('b');
+  const b = createTaskProfile(host, prefs.key('personalization-v1'));
+  b.sync(true);
+  assert.equal(profileText(b), '');
+  assert.equal(b.save({instructions:'Other format'}), true);
+  a.sync(false);
+  assert.equal(profileText(a), '');
+  a.sync(true);
+  assert.equal(profileText(a), expected);
+  const reset = Object.fromEntries(['instructions', 'autoInclude', 'replyLanguage', 'replyDetail'].map(name => [name, a.default(name)]));
+  assert.equal(a.save(reset), true);
+  assert.equal(host.localStorage.getItem(a.key), null);
+  assert.deepEqual(host.localStorage.keys(), [b.key]);
+});
+
+test('invalid or unavailable profile storage never injects text, accepts grants or reports a successful write', () => {
+  const localStorage = storage();
+  const profile = createTaskProfile({localStorage}, 'preferences');
+  const valid = {autoInclude:'on', instructions:'Check all files.', replyLanguage:'auto', replyDetail:'auto'};
+  assert.equal(profile.save(valid), true);
+  for (const change of [{instructions:'x'.repeat(1201)}, {instructions:null}, {role:'system'}, {approval_mode:'auto'},
+      {autoInclude:true}, {replyLanguage:'invalid'}, {replyDetail:'invalid'}]) {
+    assert.equal(profile.save(change), false);
+    localStorage.setItem(profile.key, JSON.stringify({...valid, ...change}));
+    profile.sync(true);
+    assert.equal(profileText(profile), '');
+    assert.equal(profile.get('autoInclude'), 'off');
+  }
+  localStorage.setItem(profile.key, 'invalid JSON');
+  profile.sync(true);
+  assert.equal(profileText(profile), '');
+  assert.equal(profile.save({instructions:'First'}), true);
+  localStorage.setItem = () => { throw Error('quota'); };
+  assert.equal(profile.save({instructions:'Second'}), false);
+  assert.equal(profile.get('instructions'), 'First');
+  const denied = createTaskProfile({get localStorage() { throw Error('denied'); }}, 'profile');
+  denied.sync(true);
+  assert.equal(profileText(denied), '');
+  assert.equal(denied.save(valid), false);
+});
+
+test('settings search prefers names to incidental descriptions and only indexes explicit public copy', () => {
+  const entries = [
+    {title:'Text size', search:'text size preview reply'},
+    {title:'Reply language', search:'reply language english'},
+    {title:'Custom instructions', search:'custom instructions', value:'private note'},
+  ];
+  assert.equal(matchSettings(entries, 'REPLY')[0], entries[1]);
+  assert.equal(matchSettings(entries, ' english   reply ')[0], entries[1]);
+  assert.equal(matchSettings(entries, 'private').length, 0);
+  assert.equal(matchSettings(entries, '').length, 3);
+});
+
+test('an SSH session does not load, persist or reuse a previous connection’s profile', () => {
+  let accesses = 0;
+  const profile = createTaskProfile({get localStorage() { accesses++; throw Error('not a trusted origin'); }}, null);
+  profile.sync(true);
+  assert.equal(profile.save({instructions:'Use this format'}), true);
+  profile.sync(true);
+  assert.match(profileText(profile), /Use this format/);
+  profile.sync(false);
+  profile.sync(true);
+  assert.equal(profileText(profile), '');
+  assert.equal(accesses, 0);
 });
