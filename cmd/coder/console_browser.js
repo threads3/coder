@@ -250,6 +250,7 @@ function createBrowserLogin() {
       intro.textContent = t('Allow this browser to view your conversations and manage tasks on this computer.');
       start.textContent = native ? t('Confirm on this computer') : t('Get a pairing command');
     }
+    coderAccount?.localEntry();
   }
 
   function focus() {
@@ -420,7 +421,7 @@ function createBrowserLogin() {
       if (active !== holder) throw changed();
       const secret = holder.secret;
       const response = await fetch(url, {
-        ...init, credentials: 'omit', redirect: 'error', cache: 'no-store',
+        ...init, credentials: init.headers?.['X-Coder-Account'] ? 'same-origin' : 'omit', redirect: 'error', cache: 'no-store',
         headers: { ...init.headers, Authorization: 'CoderBrowser ' + secret },
       });
       if (active !== holder) throw changed();

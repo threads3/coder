@@ -34,6 +34,7 @@ import (
 // These endpoints let a local operator register work created after startup and
 // submit one reviewed intake request without restarting the worker process.
 type serviceControl struct {
+	directory        *team.Directory
 	spaces           *spaceHub
 	team             *team.Store
 	links            *agentlink.Links

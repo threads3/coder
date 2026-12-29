@@ -102,6 +102,9 @@ function rememberSpaceRoute() {
   } catch (_) {}
 }
 function personalSpaceURL() {
+  if (mountedSpaceID && coderAccount?.hosted()) {
+    return coderAccount.memberships().some(s=>!s.id) ? '/spaces/personal/coder/console/' + lastSpaceRoute('personal') : '';
+  }
   if (mountedSpaceID) return '/coder/console/' + lastSpaceRoute('');
   return teamMode && state.token && !accountSpace ? '/spaces/personal/coder/console/' + lastSpaceRoute('personal') : '';
 }
@@ -113,6 +116,11 @@ function openPersonalSpace() {
 }
 
 function spaceIcon(kind) {
+  if (kind === 'google') {
+    const logo = el('span','space-icon account-google-mark');
+    logo.setAttribute('aria-hidden','true');
+    return logo;
+  }
   const drawings = {
     person:'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1',
     group:'M3 20v-1a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v1M13 7.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0M16 4a3.6 3.6 0 0 1 0 7M18 14a5 5 0 0 1 3 4.5V20',
@@ -124,11 +132,25 @@ function spaceIcon(kind) {
     close:'M6 6l12 12M18 6 6 18',
     model:'m3 7 9-4 9 4-9 4-9-4Zm0 5 9 4 9-4M3 17l9 4 9-4',
     external:'M7 17 17 7M7 7h10v10',
+    forward:'m9 6 6 6-6 6',
+    eye:'M2 12s3.7-7 10-7 10 7 10 7-3.7 7-10 7S2 12 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+    hide:'M3 3l18 18M10 5a10 10 0 0 1 2 0c6.3 0 10 7 10 7a21 21 0 0 1-2.6 3.4M6 7C3.5 9 2 12 2 12s3.7 7 10 7c1.9 0 3.6-.6 5-1.4M10 10a3 3 0 0 0 4 4',
+    laptop:'M4 4h16v13H4ZM2 20h20',
+    key:'M13 7a5 5 0 1 1 3 6l-7 7H4v-5l7-7 2-1m4 1h.1M5 15l3 3',
+    coder:'M20 8 12 3 4 8v8l8 5 8-5-4-2.5-4 2.5-4-2.5v-3L12 8l4 2.5Z',
+    email:'M4 4h16c1 0 2 1 2 2v12c0 1-1 2-2 2H4a2 2 0 0 1-2-2V6c0-1 1-2 2-2ZM2 6l10 7L22 6',
+    sso:'M4 21h16M6 21V4h12v17M9 8h1m4 0h1m-6 4h1m4 0h1m-4 9v-5h4v5',
+    // https://brand.github.com/foundations/logo
+    github:'M41.4395 69.3848C28.8066 67.8535 19.9062 58.7617 19.9062 46.9902C19.9062 42.2051 21.6289 37.0371 24.5 33.5918C23.2559 30.4336 23.4473 23.7344 24.8828 20.959C28.7109 20.4805 33.8789 22.4902 36.9414 25.2656C40.5781 24.1172 44.4062 23.543 49.0957 23.543C53.7852 23.543 57.6133 24.1172 61.0586 25.1699C64.0254 22.4902 69.2891 20.4805 73.1172 20.959C74.457 23.543 74.6484 30.2422 73.4043 33.4961C76.4668 37.1328 78.0937 42.0137 78.0937 46.9902C78.0937 58.7617 69.1934 67.6621 56.3691 69.2891C59.623 71.3945 61.8242 75.9883 61.8242 81.252L61.8242 91.2051C61.8242 94.0762 64.2168 95.7031 67.0879 94.5547C84.4102 87.9512 98 70.6289 98 49.1914C98 22.1074 75.9883 6.69539e-07 48.9043 4.309e-07C21.8203 1.92261e-07 -1.9479e-07 22.1074 -4.3343e-07 49.1914C-6.20631e-07 70.4375 13.4941 88.0469 31.6777 94.6504C34.2617 95.6074 36.75 93.8848 36.75 91.3008L36.75 83.6445C35.4102 84.2188 33.6875 84.6016 32.1562 84.6016C25.8398 84.6016 22.1074 81.1563 19.4277 74.7441C18.375 72.1602 17.2266 70.6289 15.0254 70.3418C13.877 70.2461 13.4941 69.7676 13.4941 69.1934C13.4941 68.0449 15.4082 67.1836 17.3223 67.1836C20.0977 67.1836 22.4902 68.9063 24.9785 72.4473C26.8926 75.2227 28.9023 76.4668 31.2949 76.4668C33.6875 76.4668 35.2187 75.6055 37.4199 73.4043C39.0469 71.7773 40.291 70.3418 41.4395 69.3848Z',
   };
   const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
   const path = document.createElementNS(svg.namespaceURI,'path');
   path.setAttribute('d',drawings[kind]);
-  svg.setAttribute('viewBox','0 0 24 24');
+  svg.setAttribute('viewBox',kind === 'github' ? '0 0 98 96' : '0 0 24 24');
+  if (kind === 'github') {
+    path.setAttribute('fill','currentColor');
+    path.setAttribute('stroke','none');
+  }
   svg.setAttribute('aria-hidden','true');
   svg.classList.add('space-icon');
   svg.append(path);
@@ -247,9 +269,26 @@ function installSpaceSwitcher() {
     return true;
   }
   $('spaceModelSetup')?.addEventListener('click', () => visit(personalSpaceURL(), true));
-  function visit(url, configure = false) {
+  function visit(url, configure = false, member = null) {
     if (!url || !readyToSwitch()) return;
-    function navigate() {
+    async function navigate() {
+      if (member) {
+        pending = true;
+        box.setAttribute('aria-busy','true');
+        try {
+          await coderAccount.enter(member.id,member.mine);
+          box.close();
+        } catch (err) {
+          pending = false;
+          await open();
+          const status = box.querySelector('.space-status');
+          if (status) status.textContent = err.message;
+        } finally {
+          pending = false;
+          box.removeAttribute('aria-busy');
+        }
+        return;
+      }
       // Only ask to show the editor after the user confirms navigation.
       // Both opening and saving require the host's own operator session.
       if (configure && mountedSpaceID) {
@@ -280,7 +319,9 @@ function installSpaceSwitcher() {
     const group = el('div','space-entry');
     const button = spaceButton('',null,() => {
       if (selected) return close();
+      if (mine && coderAccount?.hosted() && mountedSpaceID && coderAccount.active()) return openMember('',true);
       if (mine) return visit(personalSpaceURL());
+      if (space.membership) return openMember(space.id);
       visit(spaceMount(space.id) + '/coder/console/' + lastSpaceRoute(space.id));
     },'space-option');
     button.dataset.space = mine ? 'personal' : space.id;
@@ -291,6 +332,7 @@ function installSpaceSwitcher() {
     let detail = space.model || (local && space.model === '' ? t('Set up a team model') : t('Team space'));
     if (space.unavailable) detail = t('Unavailable · Check the Coder service');
     else if (mine) detail = teamMode && !mountedSpaceID ? t('Private on {name}',{name:active.name}) : t('Only you');
+    else if (space.membership) detail = '@' + space.login + ' · ' + ({admin:t('Administrator'),member:t('Member'),viewer:t('Viewer')})[space.role];
     else if (selected) detail = '@' + active.account + ' · ' + active.role;
     labels.append(el('small','',detail));
     button.append(avatar,labels);
@@ -310,6 +352,14 @@ function installSpaceSwitcher() {
     return group;
   }
 
+  function openMember(id, mine=false) {
+    if (!readyToSwitch()) return;
+    coderAccount.close();
+    const url = mine ? personalSpaceURL() : spaceMount(id) + '/coder/console/';
+    const member = mine && !coderAccount.hosted() ? null : {id,mine};
+    visit(url,false,member);
+  }
+  coderAccount?.setNavigator(openMember);
   function shortcut(target, status) {
     const group = el('div','space-entry');
     const link = spaceButton('',null,()=>{
@@ -319,10 +369,14 @@ function installSpaceSwitcher() {
     const avatar = el('span','space-symbol');
     avatar.append(spaceIcon('external'));
     const labels = el('span','space-copy');
-    const name = target.host + (target.id ? ' · '+target.id.slice(0,6) : '');
-    labels.append(el('strong','',name),el('small','',t('Team address · Opens in a new tab')));
+    const name = target.name || target.host + (target.id ? ' · '+target.id.slice(0,6) : '');
+    labels.append(el('strong','',name),el('small','',target.name ? target.host+' · '+t('Open in browser') : t('Team address · Opens in a new tab')));
     link.title = target.address;
     link.append(avatar,labels);
+    if (target.name) {
+      group.append(link);
+      return group;
+    }
     const remove = spaceButton('','close',()=>{
       try {
         updateShortcut(target,false);
@@ -345,9 +399,23 @@ function installSpaceSwitcher() {
     const list = el('div','space-list');
     const status = el('p','space-status');
     status.setAttribute('role','status');
-    list.append(row({name:t('Personal space')},true));
+    const signed = coderAccount?.active();
+    const drawPersonal = () => {
+      const current = list.querySelector('[data-space="personal"]')?.parentElement;
+      if (!personal && !personalSpaceURL()) {
+        current?.remove();
+      } else if (!current) list.prepend(row({name:t('Personal space')},true));
+    };
     const teams = el('div','space-teams');
+    const links = el('div','space-teams');
     const show = () => {
+      drawPersonal();
+      const remote = coderAccount?.shortcuts() || [];
+      const shortcuts = teamMode ? [] : spaceShortcuts().filter(s=>!remote.some(x=>x.address===s.address));
+      const targets = [...remote,...shortcuts];
+      const linkIndex = [...links.children].findIndex(item=>item.contains(document.activeElement));
+      links.replaceChildren(...targets.map(item=>shortcut(item,status)));
+      if (linkIndex>=0) links.children[linkIndex]?.querySelector('button')?.focus({preventScroll:true});
       const focused = document.activeElement?.closest('.space-entry');
       const previous = focused?.querySelector('[data-space]')?.dataset.space;
       const edit = document.activeElement?.classList.contains('space-small');
@@ -358,11 +426,22 @@ function installSpaceSwitcher() {
       }
     };
     if (teamMode && !mountedSpaceID) rows = [active];
+    if (signed) rows = accountRows();
+    function accountRows() {
+      const items = coderAccount.memberships().map(s=>({...s,membership:true}));
+      if (teamMode && !items.some(s=>s.id===active.id)) items.unshift(active);
+      return items;
+    }
     show();
-    list.append(teams);
-    if (!teamMode) list.append(...spaceShortcuts().map(item=>shortcut(item,status)));
+    list.append(teams,links);
     if (temporary()) status.textContent = t('Temporary sign-in. Teams open in another tab to keep this session.');
     const actions = el('div','space-actions');
+    if (coderAccount?.available()) {
+      const account=spaceButton(coderAccount.label(),'person',()=>{box.close();coderAccount.open();});
+      account.id='spaceAccount';
+      if (signed) account.append(spaceIcon('forward'));
+      actions.append(account);
+    }
     const joinButton = spaceButton(t('Join a team'),'join',join);
     joinButton.id = 'spaceJoin';
     actions.append(joinButton);
@@ -379,12 +458,28 @@ function installSpaceSwitcher() {
     if (!box.open) box.showModal();
     trigger.setAttribute('aria-expanded','true');
     listFocus();
-    if (!local) return;
+    if (!local && !signed) return;
     try {
+      if (signed) {
+        await coderAccount.refresh();
+        if (!box.open || generation!==serial) return;
+        if (!coderAccount.active()) return open();
+        rows = accountRows();
+        show();
+      }
+      if (!local) return;
       const data = await api('/coder/v1/spaces');
       if (!box.open || generation !== serial) return;
-      rows = data.spaces.map(item => ({...item, model:item.model || ''}));
-      rememberSpaces(rows.filter(s=>!s.unavailable), true);
+      const hosted = data.spaces.map(item => ({...item, model:item.model || ''}));
+      if (signed) {
+        const others = hosted.filter(item=>!rows.some(s=>s.id===item.id));
+        if (others.length) {
+          const more = el('details','account-local-teams');
+          more.append(el('summary','',t('Other teams on this computer')),...others.map(item=>row(item,false)));
+          list.append(more);
+        }
+      } else rows = hosted;
+      rememberSpaces(hosted.filter(s=>!s.unavailable), true);
       show();
     } catch (_) {
       if (!box.open || generation !== serial) return;
@@ -494,6 +589,7 @@ function installSpaceSwitcher() {
     const ui = editor(t('Create team space'), t('This space runs on this computer. Only people using this host can join. Personal files and model keys stay in your personal space.'));
     const name = ui.field('name',t('Space name'),t('e.g. Design team'));
     name.maxLength = 60;
+    const owned = coderAccount?.active();
     const login = ui.field('owner',t('Administrator username'));
     login.value = 'admin';
     login.maxLength = 48;
@@ -502,6 +598,11 @@ function installSpaceSwitcher() {
     password.minLength = 12;
     password.maxLength = 512;
     password.autocomplete = 'new-password';
+    if (owned) {
+      login.parentElement.remove();
+      password.parentElement.remove();
+      ui.form.append(el('p','space-hint',t('{name} will be the administrator.',{name:coderAccount.label()})));
+    }
     const more = el('details','space-projects');
     more.append(el('summary','',t('Team repositories (optional)')));
     const repos = ui.field('projects',t('One HTTPS Git address per line'),'https://…','textarea',false);
@@ -512,13 +613,13 @@ function installSpaceSwitcher() {
     ui.submit(t('Create and enter'),async()=>{
       const owner = login.value.trim();
       if (!/^[a-z0-9][a-z0-9_.-]{1,47}$/.test(owner)) throw new Error(t('Use 2–48 lowercase letters, numbers, dots, underscores or hyphens.'));
-      if (Array.from(password.value).length<12 || new TextEncoder().encode(password.value).length>512) throw new Error(t('Use at least 12 characters and at most 512 bytes.'));
-      const payload = {id,name:name.value.trim(),login:owner,password:password.value,
+      if (!owned && (Array.from(password.value).length<12 || new TextEncoder().encode(password.value).length>512)) throw new Error(t('Use at least 12 characters and at most 512 bytes.'));
+      const payload = {id,name:name.value.trim(),...(owned?{account:true}:{login:owner,password:password.value}),
         projects:[...new Set(repos.value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean))]};
       if (!payload.name) throw new Error(t('Enter a space name.'));
       let space;
       try {
-        space = await api('/coder/v1/spaces',{method:'POST',body:payload,signal:AbortSignal.timeout(30000)});
+        space = await api('/coder/v1/spaces',{method:'POST',account:owned,body:payload,signal:AbortSignal.timeout(30000)});
       } catch (e) {
         if (e.code === 'invalid_project') throw new Error(t('Check the HTTPS Git addresses.'));
         if (e.code === 'invalid_space') throw new Error(t('Check the space name and repository list.'));
@@ -535,12 +636,21 @@ function installSpaceSwitcher() {
       rememberSpaces(rows,true);
       password.value = '';
       try {
-        // Issue a normal team session using only the owner's new password.
-        // A lost response is resolved by the destination's session check.
-        await fetch(spaceMount(id)+'/coder/team/login',{method:'POST',credentials:'same-origin',
-          redirect:'error',cache:'no-store',signal:AbortSignal.timeout(15000),
-          headers:{'Content-Type':'application/json','X-Coder-Client':teamBrowserID(id)},
-          body:JSON.stringify({login:owner,password:payload.password})});
+        if (owned) {
+          await coderAccount.refresh();
+          if (!coderAccount.memberships().some(s=>s.id===id)) throw new Error();
+          if (!temporary()) return () => openMember(id);
+          await fetch(spaceMount(id)+'/coder/team/account',{method:'POST',credentials:'same-origin',
+            redirect:'error',cache:'no-store',signal:AbortSignal.timeout(15000),
+            headers:{'Content-Type':'application/json','X-Coder-Client':teamBrowserID(id),...coderAccount.headers()},
+            body:JSON.stringify({action:'open'})});
+        } else {
+          // A lost response is resolved by the destination's session check.
+          await fetch(spaceMount(id)+'/coder/team/login',{method:'POST',credentials:'same-origin',
+            redirect:'error',cache:'no-store',signal:AbortSignal.timeout(15000),
+            headers:{'Content-Type':'application/json','X-Coder-Client':teamBrowserID(id)},
+            body:JSON.stringify({login:owner,password:payload.password})});
+        }
       } catch (_) {}
       // Safari and other browsers can block a window opened only after
       // the network operations. A temporary login needs a fresh user click.

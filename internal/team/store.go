@@ -1,5 +1,5 @@
 // Package team owns the identity and authorization boundary for one
-// dedicated, self-hosted Coder team. The personal service never opens it.
+// dedicated, self-hosted Coder team and its optional account directory.
 package team
 
 import (
@@ -178,7 +178,11 @@ func IsHome(home string) bool {
 }
 
 func connect(home string) (*Store, error) {
-	file := filepath.Join(home, dbName)
+	return privateDB(home, dbName)
+}
+
+func privateDB(home, fileName string) (*Store, error) {
+	file := filepath.Join(home, fileName)
 	if err := managed(home, true); err != nil {
 		return nil, err
 	}
@@ -195,7 +199,7 @@ func connect(home string) (*Store, error) {
 }
 
 func Init(home string, cfg Config, login string) error {
-	return initialize(home, cfg, login, nil, nil)
+	return initialize(home, cfg, login, nil, nil, nil)
 }
 
 // InitSpace creates a new owner with their own password. Opening a space
@@ -208,10 +212,10 @@ func InitSpace(home string, cfg Config, login, password string) error {
 	if err != nil {
 		return err
 	}
-	return initialize(home, cfg, login, salt, key)
+	return initialize(home, cfg, login, salt, key, nil)
 }
 
-func initialize(home string, cfg Config, login string, salt, key []byte) error {
+func initialize(home string, cfg Config, login string, salt, key []byte, owner *person) error {
 	if !filepath.IsAbs(home) || !username.MatchString(login) {
 		return errors.New("choose a new absolute home and a 2-48 character lowercase admin login")
 	}
@@ -240,6 +244,20 @@ func initialize(home string, cfg Config, login string, salt, key []byte) error {
 		return err
 	}
 	id := opaque(16)
+	if owner != nil {
+		if _, err = store.db.Exec(personalSchema); err != nil {
+			return err
+		}
+		return store.mutate(context.Background(), func(tx *sql.Tx) error {
+			if _, err := tx.Exec("INSERT INTO accounts(id,login,name,role,status) VALUES(?,?,?,'admin','active')", id, login, owner.Name); err != nil {
+				return err
+			}
+			if err := store.link(tx, id, owner.ID); err != nil {
+				return err
+			}
+			return store.record(tx, id, "space.create", cfg.Name, "ok")
+		})
+	}
 	if len(key) != 0 {
 		return store.mutate(context.Background(), func(tx *sql.Tx) error {
 			if _, err := tx.Exec("INSERT INTO accounts(id,login,name,role,status,salt,password) VALUES(?,?,?,'admin','active',?,?)", id, login, login, salt, key); err != nil {
@@ -259,6 +277,11 @@ func initialize(home string, cfg Config, login string, salt, key []byte) error {
 // mark only new account-owned work. A missing or failed migration must stop
 // startup instead of silently mixing the two views.
 const personalSchema = `
+CREATE TABLE IF NOT EXISTS account_links (
+    account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, person TEXT UNIQUE NOT NULL);
+CREATE TRIGGER IF NOT EXISTS detach_on_recovery AFTER UPDATE OF status ON accounts
+WHEN NEW.status = 'recovering'
+BEGIN DELETE FROM account_links WHERE account=NEW.id; END;
 CREATE TABLE IF NOT EXISTS personal_tasks (id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS personal_uploads (id TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE);
 CREATE TRIGGER IF NOT EXISTS prevent_personal_share BEFORE UPDATE OF sharing ON tasks

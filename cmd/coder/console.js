@@ -117,6 +117,7 @@ const t = (text, vars, locale) => window.coderI18n ? window.coderI18n.t(text, va
 const teamMode = document.body.dataset.team === 'true';
 let taskPreferences;
 const agentHosts = createAgentHosts();
+const coderAccount = document.body.dataset.directory === 'true' && !forwardedConsole ? createCoderAccount() : null;
 const browserLogin = teamMode ? createTeamLogin() : createBrowserLogin();
 
 function loopbackHost() {
@@ -269,6 +270,10 @@ async function api(path, options = {}) {
     throw offline;
   }
   const headers = authHeaders();
+  if (options.account && coderAccount && !teamMode && !routed.target &&
+      (path === '/coder/v1/spaces' || path === '/coder/v1/spaces/device')) {
+    Object.assign(headers,coderAccount.headers());
+  }
   let body;
   if (options.bodyText !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -9896,7 +9901,9 @@ async function install() {
   $('connectScope').textContent = teamMode && !accountSpace ? t('Team space') : forwardedConsole ? t('SSH host') : t('Personal space');
   // Remove credentials left by legacy versions before either sign-in flow.
   try { sessionStorage.removeItem('coder-console-token'); } catch (_) {}
+  await coderAccount?.install();
   await browserLogin.install();
+  coderAccount?.connect();
   document.body.classList.remove('browser-unverified');
   if (teamMode && !state.token) return;
   installSpaceSwitcher();

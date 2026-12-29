@@ -50,9 +50,13 @@ func TestOIDCLoginAndMembership(t *testing.T) {
 			id, secret, ok := r.BasicAuth()
 			code := r.FormValue("code")
 			q := states[code]
+			callback := testOrigin + prefix + "callback"
+			if strings.HasPrefix(code, "directory-") {
+				callback = testOrigin + accountPrefix + "callback/sso"
+			}
 			delete(states, code)
 			if !ok || id != "team-client" || secret != "test-only" || r.Method != "POST" || q == nil ||
-				r.FormValue("redirect_uri") != testOrigin+prefix+"callback" || digest(r.FormValue("code_verifier")) != q.Get("code_challenge") {
+				r.FormValue("redirect_uri") != callback || digest(r.FormValue("code_verifier")) != q.Get("code_challenge") {
 				t.Error("incorrect client authentication, redirect or PKCE")
 				w.WriteHeader(400)
 				return
@@ -207,7 +211,54 @@ func TestOIDCLoginAndMembership(t *testing.T) {
 		t.Fatal("SSO account incorrectly linked or auto-approved")
 	}
 	pending := users[0]
+	d, err := OpenDirectory(t.TempDir(), testOrigin, "", h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	acct := testDirectoryBrowser(t, d, "c")
+	signIn := func(code string) {
+		t.Helper()
+		w := acct.run("start", map[string]string{"provider": "sso"}, 200)
+		var info struct{ Ticket, URL string }
+		if json.Unmarshal(w.Body.Bytes(), &info) != nil {
+			t.Fatal("account SSO challenge")
+		}
+		u, err := url.Parse(info.URL)
+		if err != nil || u.Query().Get("redirect_uri") != testOrigin+accountPrefix+"callback/sso" {
+			t.Fatal("account callback URL")
+		}
+		mu.Lock()
+		states[code] = u.Query()
+		mu.Unlock()
+		acct.run("callback/sso?state="+u.Query().Get("state")+"&code="+code, nil, 303, func(r *http.Request) {
+			r.Header.Del("Origin")
+			r.Header.Set("Sec-Fetch-Site", "cross-site")
+			r.AddCookie(w.Result().Cookies()[0])
+		})
+		acct.run("finish", map[string]string{"ticket": info.Ticket}, 200)
+		acct.reload()
+	}
+	signIn("directory-pending")
+	if acct.summary.Method != "sso" || len(acct.summary.Spaces) != 1 || acct.summary.Spaces[0].Status != "pending" {
+		t.Fatal("account skipped SSO approval")
+	}
+	personID := acct.summary.Person.ID
+	space := acct.team(h)
+	open := map[string]string{"action": "open"}
+	space.call(t, prefix+"account", open, 403, nil)
 	root.call(t, prefix+"member", change{pending.ID, pending.Revision, "approve", Member}, 200, nil)
+	space.call(t, prefix+"account", open, 200, nil)
+	space.session(t)
+	if space.me.ID != pending.ID || space.me.Role != Member {
+		t.Fatal("account did not reuse the approved enterprise member")
+	}
+	acct.run("logout", struct{}{}, 200)
+	acct.reload()
+	space.session(t)
+	if space.me.ID != "" {
+		t.Fatal("SSO team kept a session after sign-out")
+	}
 	callback(start("approved"), "")
 	b.session(t)
 	if b.me.ID != pending.ID || b.me.Role != Member || b.me.Issuer != issuer {
@@ -232,6 +283,11 @@ func TestOIDCLoginAndMembership(t *testing.T) {
 	h.onlySSO = false
 	root.call(t, prefix+"member", change{b.me.ID, b.me.Revision, "disable", ""}, 200, nil)
 	callback(start("disabled"), "#sso=failed")
+	signIn("directory-disabled")
+	if acct.summary.Person.ID != personID || len(acct.summary.Spaces) != 0 {
+		t.Fatal("disabled team affected the wrong account")
+	}
+	space.call(t, prefix+"account", open, 403, nil)
 	rows, _ := h.events(t.Context(), 0)
 	raw, _ := json.Marshal(rows)
 	for _, secret := range []string{"test-only", "unique-42", "test-access", "admin@example.org"} {

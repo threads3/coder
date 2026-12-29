@@ -2374,6 +2374,7 @@ async function testLocalDefaults(parent, tmp, home, port, base) {
 // Local service workers and the actual remembered browser login exercise
 // the same switch as the desktop app, without a test-only auth shortcut.
 async function testMountedSpaceSwitching(cdp) {
+  const teamKey=crypto.randomUUID();
   const personal = await cdp.evaluate(`state.selected`);
   await cdp.evaluate(`$('spaceSwitch').click()`);
   const see = (script, label) => waitFor(() => cdp.evaluate(script), label);
@@ -2383,7 +2384,7 @@ async function testMountedSpaceSwitching(cdp) {
   await runAccessibilityScan(cdp, 'create team space');
   await cdp.evaluate(`(() => {
     $('space-name').value = 'QA team';
-    $('space-password').value = crypto.randomUUID();
+    $('space-password').value = ${JSON.stringify(teamKey)};
     $('space-name').form.requestSubmit();
   })()`);
   await see(`document.body?.dataset.space && document.body.dataset.teamRole === 'admin' &&
@@ -2407,6 +2408,48 @@ async function testMountedSpaceSwitching(cdp) {
   await see(`document.body?.dataset.space === '${id}' && document.getElementById('quickPrompt')?.value === 'Draft for QA only'`,
     'restore team draft without a second login');
   log('space creation, scoped model and drafts, personal task restoration validated');
+
+  // A matching login must not inherit the existing administrator membership.
+  // Bind using that team's password, then sign back in via the directory.
+  const key=crypto.randomUUID();
+  await cdp.evaluate(`$('spaceSwitch').click(); $('spaceAccount').click()`);
+  await see(`!!$('accountRegister')`,'Coder sign-in');
+  await clickControl(cdp, '#accountDialog .account-help summary');
+  assert.equal(await cdp.evaluate(`document.querySelector('#accountDialog .account-help a').rel`), 'noopener noreferrer');
+  await runAccessibilityScan(cdp, 'Coder sign-in');
+  await clickControl(cdp, '#accountDialog .account-help summary');
+  const reveal='button[aria-controls="account-password"]';
+  await clickControl(cdp, reveal);
+  assert.equal(await cdp.evaluate(`$('account-password').type`), 'text');
+  await clickControl(cdp, reveal);
+  assert.equal(await cdp.evaluate(`$('account-password').type`), 'password');
+  await cdp.evaluate(`$('accountRegister').click();
+    $('account-username').value='owner';
+    $('account-password').value=$('account-repeat').value=${JSON.stringify(key)};
+    $('accountSubmit').click()`);
+  await see(`!!$('accountBindTeam') && !document.querySelector('[data-membership]')`,'unlinked account');
+  await runAccessibilityScan(cdp,'account and device management');
+  await cdp.evaluate(`$('accountBindTeam').click();
+    $('account-team-password').value=${JSON.stringify(teamKey)};
+    $('accountSubmit').click()`);
+  await see(`document.body?.dataset.teamRole==='admin' && typeof browserLogin!=='undefined' &&
+    browserLogin.accountInfo()?.via_account && !!$('spaceSwitch')`,'link existing team login');
+  await cdp.evaluate(`$('openSettings').click(); $('settingsTab-services').click();
+    $('settings-coderAccount').click()`);
+  await see(`!!document.querySelector('[data-membership="${id}"]')`,'linked space from settings');
+  await cdp.evaluate(`$('accountDevices').click();$('accountRenameDevice').click();
+    $('account-name').value='Test browser'; $('accountSubmit').click()`);
+  await see(`$('accountDialog')?.textContent.includes('Test browser') && !!$('accountRenameDevice')`,'device name');
+  await composerKey(cdp,'Escape');
+  await see(`!!$('accountLogout')`,'account page');
+  await cdp.evaluate(`$('accountLogout').click(); $('accountConfirm').click()`);
+  await see(`!!document.getElementById('accountTeamContinue') && !document.body?.dataset.teamRole`,'sign out across spaces');
+  await cdp.evaluate(`$('accountTeamContinue').click()`);
+  await see(`!!$('accountRegister')`,'Coder login');
+  await cdp.evaluate(`$('account-username').value='owner'; $('account-password').value=${JSON.stringify(key)};
+    $('accountSubmit').click()`);
+  await see(`document.body?.dataset.teamRole==='admin' && !!document.getElementById('spaceSwitch')`,'one login to reopen a linked team');
+  log('Coder account creation, explicit linking, device name, sign-out and sign-in validated');
 }
 
 async function testConsoleSettings(cdp) {

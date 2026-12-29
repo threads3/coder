@@ -10,6 +10,7 @@ function createTeamLogin() {
   if (notice) history.replaceState(null,'',location.href);
   const taskRoute = /^#tasks\/(task-[0-9a-f]{24})(?:\/(?:chat|runs|artifacts))?$/;
   const linkedTask = taskRoute.exec(mark)?.[1];
+  let invitationPreview = null;
   let invitation = mark.startsWith('#join=') ? mark.slice(6) : '';
   if (invitation || mark.startsWith('#sso=')) history.replaceState(null, '', location.pathname);
   const changed = spaceStorageKey('coder-team-session-change', mountedSpaceID);
@@ -123,8 +124,6 @@ function createTeamLogin() {
       copy:'M9 9h12v12H9zM15 6V3H3v12h3',
       check:'M4 12l5 5L20 6',
       more:'M9 5l7 7-7 7',
-      eye:'M2 12s3.7-7 10-7 10 7 10 7-3.7 7-10 7S2 12 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
-      hide:'M3 3l18 18M10 5a10 10 0 0 1 2 0c6.3 0 10 7 10 7a21 21 0 0 1-2.6 3.4M6 7C3.5 9 2 12 2 12s3.7 7 10 7c1.9 0 3.6-.6 5-1.4M10 10a3 3 0 0 0 4 4',
       device:'M4 4h16v12H4zM2 20h20',
       plus:'M5 12h14M12 5v14',
     };
@@ -137,35 +136,6 @@ function createTeamLogin() {
     svg.append(p);
     return svg;
   }
-  function passwordField(group, input) {
-    const wrap = el('div','team-secret');
-    const toggle = button('', () => {
-      reveal(input.type === 'password');
-      input.focus();
-    },'ghost team-reveal');
-    toggle.setAttribute('aria-controls', input.id);
-    function reveal(visible) {
-      input.type = visible ? 'text' : 'password';
-      toggle.title = visible ? t('Hide password') : t('Show password');
-      toggle.setAttribute('aria-label',toggle.title);
-      toggle.replaceChildren(icon(visible ? 'hide' : 'eye'));
-    }
-    reveal(false);
-    input.spellcheck = false;
-    input.autocapitalize = 'none';
-    input.setAttribute('autocorrect','off');
-    const caps = el('span','team-caution',t('Caps Lock is on.'));
-    caps.hidden = true;
-    caps.setAttribute('role','status');
-    const checkCaps = e => { caps.hidden = !e.getModifierState('CapsLock'); };
-    input.addEventListener('keydown',checkCaps);
-    input.addEventListener('keyup',checkCaps);
-    input.addEventListener('blur',() => { caps.hidden = true; });
-    input.form.addEventListener('submit',() => reveal(false));
-    wrap.append(input,toggle);
-    group.append(wrap,caps);
-  }
-
   function field(form, text, name, type = 'text', autocomplete = 'off') {
     const group = el('div','team-field');
     const label = el('label','',text);
@@ -232,7 +202,7 @@ function createTeamLogin() {
     $('browserIntro').textContent = hint;
     const card = $('tokenCard');
     card.querySelector('.team-login')?.remove();
-    if (mountedSpaceID) {
+    if (mountedSpaceID && personalSpaceURL()) {
       const back = button(t('Back to personal space'), () => openPersonalSpace(), 'ghost space-login-back');
       back.id = 'backToPersonal';
       body.append(back);
@@ -280,7 +250,7 @@ function createTeamLogin() {
     let hint = '';
     if (joining) {
       hint = reset ? t('Choose a new password for {team}. Your tasks will still be here.',{team:info.name}) :
-        t('Set a password for your team account.');
+        ['join','activate'].includes(preview.purpose) && coderAccount?.available() ? t('Use your Coder account or set a team password.') : t('Set a password for your team account.');
       if (info.user) body.append(el('p','team-signin-note',t('This will replace the current sign-in for {user}.',{user:info.user.login})));
     } else if (mark === '#sso=pending') {
       hint = t('Your request was sent. Sign in again after an administrator approves it.');
@@ -293,11 +263,11 @@ function createTeamLogin() {
     } else if (notice === 'unknownChange') {
       hint = t('Your session ended. The password change could not be confirmed. Try signing in with the new password.');
     } else if (notice === 'logout') {
-      hint = t('Signed out of coder on this browser.');
+      hint = coderAccount?.active() ? t('You left this team. Your Coder account is still signed in.') : t('Signed out of coder on this browser.');
     } else if (linkedTask) {
       hint = t('Sign in to open the shared task.');
     }
-    if (!joining && info.sso) {
+    if (!joining && info.sso && !coderAccount?.available()) {
       const sso = button(t('Sign in with SSO'), () => act(sso, error, async () => {
         const result = await apiTeam('sso',{task_id:linkedTask});
         location.assign(result.url);
@@ -388,13 +358,15 @@ function createTeamLogin() {
     } else {
       body.append(error);
     }
+    coderAccount?.offerTeam(body,info,invitation,preview);
     if (problem) error.textContent = problem;
+    if (error.textContent && error.closest('details')) error.closest('details').open=true;
     if (joining) body.append(button(t('Back to sign in'), () => restart(), 'ghost'));
     display(body,title,hint);
   }
   function focus() {
     const body = $('tokenCard').querySelector('.team-login');
-    (body?.querySelector('#teamSSO, input:not([readonly])') || body?.querySelector('button'))?.focus();
+    (body?.querySelector('.account-offer button, #teamSSO, input:not([readonly])') || body?.querySelector('button'))?.focus();
   }
   function linkError(e) {
     const body = el('div','team-login');
@@ -465,8 +437,8 @@ function createTeamLogin() {
         return;
       }
       try {
-        const preview = await apiTeam('invitation',{code:invitation});
-        signIn(preview);
+        invitationPreview = await apiTeam('invitation',{code:invitation});
+        signIn(invitationPreview);
       } catch (e) { linkError(e); }
       return;
     }
@@ -620,7 +592,7 @@ function createTeamLogin() {
     }
     line(t('Team'),info.name);
     line(t('Username'),me.login);
-    line(t('Signed in with'),me.issuer || t('Password'));
+    line(t('Signed in with'),info.via_account ? t('Coder account') : me.issuer || t('Password'));
     line(t('Session expires'),fmtTime(info.expires));
     const error = note();
     content.append(details,error);
@@ -631,7 +603,13 @@ function createTeamLogin() {
     devices.id = 'teamSessions';
     devices.prepend(icon('device'));
     const controls = [devices];
-    if (!me.issuer) controls.push(button(t('Change password'),changePassword,'secondary'));
+    if (!me.issuer && info.can_password!==false) controls.push(button(t('Change password'),changePassword,'secondary'));
+    if (coderAccount?.available()) {
+      const manage = button(t('Coder account'),()=>{panel.close();coderAccount.open();});
+      manage.id = 'teamCoderAccount';
+      controls.push(manage);
+      out.textContent=t('Sign out of this team');
+    }
     footer(content,...controls,out);
   }
   async function sessions() {
@@ -647,6 +625,7 @@ function createTeamLogin() {
     const actions = el('div','team-actions');
     const refresh = button(t('Refresh'),() => act(refresh,error,load));
     const back = content.querySelector('.team-back');
+    if (coderAccount?.available()) content.append(el('p','muted',t('These sessions only cover this team. Manage other devices in your Coder account.')));
     content.append(list,message,error,actions);
     back.focus();
     function confirm(control, device) {
@@ -1216,6 +1195,8 @@ function createTeamLogin() {
     updateQuickStart();
   }
   return {install, send, focus, update, service, settings, canCreate, icon, sharing,
+    accountInfo: () => info,
+    accountChanged: () => { if (!state.token && info.name) signIn(invitationPreview || {}); },
     space: () => ({id:mountedSpaceID, name:info.name, account:info.user?.login, role:role(info.user?.role)}),
     online:() => reachable, managed:() => true, presentPreset:() => null, reject:() => restart()};
 }

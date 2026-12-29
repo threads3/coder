@@ -55,15 +55,23 @@ func newProvider(ctx context.Context, origin, file string) (*provider, error) {
 	if dec.Decode(&cfg) != nil || dec.Decode(new(any)) != io.EOF {
 		return nil, errors.New("invalid OIDC configuration")
 	}
+	transport, err := identityTransport(cfg.CAFile)
+	if err != nil {
+		return nil, err
+	}
+	return discover(ctx, origin, cfg, transport)
+}
+
+func identityTransport(caFile string) (http.RoundTripper, error) {
 	transport := http.DefaultTransport
-	if cfg.CAFile != "" {
+	if caFile != "" {
 		// A private enterprise CA is scoped to this identity provider. It
 		// never changes system trust or the clients used by task agents.
-		if !filepath.IsAbs(cfg.CAFile) {
+		if !filepath.IsAbs(caFile) {
 			return nil, errors.New("OIDC ca_file must be an absolute path")
 		}
 		pool := x509.NewCertPool()
-		pem, err := os.ReadFile(cfg.CAFile)
+		pem, err := os.ReadFile(caFile)
 		base, ok := transport.(*http.Transport)
 		if err != nil || !pool.AppendCertsFromPEM(pem) || !ok {
 			return nil, errors.New("unable to load OIDC trust bundle")
@@ -72,7 +80,7 @@ func newProvider(ctx context.Context, origin, file string) (*provider, error) {
 		tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 		transport = tr
 	}
-	return discover(ctx, origin, cfg, transport)
+	return transport, nil
 }
 
 func secureEndpoint(raw string) bool {
