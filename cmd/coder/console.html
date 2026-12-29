@@ -390,10 +390,11 @@
       <div id="message" class="toast" role="status" aria-live="polite"></div>
       <div id="browserSupportNotice" class="browser-support-notice" role="alert">Browser compatibility could not be verified. If this message remains visible, use Chrome/Edge 111+, Safari 16.2+, or Firefox 121+; this browser cannot safely run the coder console.</div>
 
+      <div id="loginChecking" role="status">Checking connection…</div>
       <main class="content">
       <datalist id="modelSpecOptions"></datalist>
         <section class="card connection-card" id="tokenCard" aria-labelledby="connectTitle" role="dialog" aria-modal="true">
-          <div class="connect-brand" aria-hidden="true"><span class="home-brand-mark"><svg class="coder-glyph" viewBox="0 0 48 48" aria-hidden="true"><path fill="currentColor" d="M24 2 44 13 34 19 24 13 13 19 13 30 24 36 34 30 44 36 24 47 3 35 3 14Z"/><path fill="currentColor" opacity=".66" d="m24 18 11 6-11 7-6-3.5 5.5-3.5-5.5-3z"/></svg></span><span class="home-brand-name">coder</span></div>
+          <div class="connect-brand"><span class="home-brand-mark"><svg class="coder-glyph" viewBox="0 0 48 48" aria-hidden="true"><path fill="currentColor" d="M24 2 44 13 34 19 24 13 13 19 13 30 24 36 34 30 44 36 24 47 3 35 3 14Z"/><path fill="currentColor" opacity=".66" d="m24 18 11 6-11 7-6-3.5 5.5-3.5-5.5-3z"/></svg></span><span class="home-brand-name">coder</span><span id="connectScope"></span></div>
           <div class="connect-copy">
             <h2 id="connectTitle">Connect to Coder</h2>
             <p class="muted small" id="browserIntro">Checking this browser…</p>
@@ -404,7 +405,7 @@
               <span><strong>Trust this browser for 30 days</strong>
                 <span class="small muted" id="browserRememberHint">Only on a computer you control.</span>
               </span>
-              <input id="browserRemember" type="checkbox" checked aria-label="Trust this browser for 30 days">
+              <input id="browserRemember" type="checkbox" checked role="switch" aria-describedby="browserRememberHint" aria-label="Trust this browser for 30 days">
             </label>
             <button id="browserStart" type="button">Connect this browser</button>
           </div>
@@ -417,38 +418,30 @@
               <div class="connect-command"><code id="browserCommandText" dir="ltr"></code></div>
               <p class="muted small">Only run a command from your own request. It expires in two minutes.</p>
             </div>
+            <div class="pairing-status">
+              <span>Waiting for approval</span>
+              <span id="browserCountdown" role="timer" aria-label="Time remaining" dir="ltr"></span>
+            </div>
             <button class="secondary" id="browserCancel" type="button">Cancel</button>
           </div>
+          <div class="browser-step" id="manualSteps" hidden>
+            <div class="token-field">
+              <div class="token-label">
+                <label for="tokenInput">Operator token</label>
+                <button id="tokenHelp" type="button" class="ghost" aria-controls="tokenGuide" aria-expanded="false">Where do I find it?</button>
+              </div>
+              <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="Paste the operator token" aria-label="Operator token" aria-describedby="tokenFeedback">
+              <p id="tokenFeedback" role="alert"></p>
+            </div>
+            <div id="tokenGuide" hidden>
+              <p class="muted small" id="tokenGuideText">Run this command in your terminal to show the token. If you changed the location, use the path printed at startup.</p>
+              <div class="connect-command"><code id="connectTokenCommand">cat "${CODER_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/coder}/threads3/sessions/service/operator-token"</code></div>
+            </div>
+            <button id="saveTokenButton" type="button">Connect</button>
+          </div>
           <p id="browserFeedback" class="small" role="status" aria-live="polite"></p>
+          <button id="browserRetry" type="button" hidden>Retry</button>
           <button id="browserManual" type="button" class="ghost" aria-controls="manualSteps" aria-expanded="false" hidden>Use an operator token</button>
-          <ol class="connect-steps" id="manualSteps" hidden>
-            <li>
-              <span class="connect-step-index" aria-hidden="true">1</span>
-              <div class="connect-step-body" id="connectStepStart">
-                <strong id="connectStepStartTitle">Start the local service</strong>
-                <span class="muted small" id="connectStepStartCopy">Run this in a terminal and keep it open.</span>
-                <div class="connect-command" id="connectStepStartCommand"><code id="connectServeCommand">coder serve</code></div>
-              </div>
-            </li>
-            <li>
-              <span class="connect-step-index" aria-hidden="true">2</span>
-              <div class="connect-step-body">
-                <strong>Copy the operator token</strong>
-                <span class="muted small">Run this command in your terminal to show the token. If you changed the location, use the path printed at startup.</span>
-                <div class="connect-command"><code id="connectTokenCommand">cat "${CODER_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/coder}/threads3/sessions/service/operator-token"</code></div>
-              </div>
-            </li>
-            <li>
-              <span class="connect-step-index" aria-hidden="true">3</span>
-              <div class="connect-step-body">
-                <strong>Paste it here</strong>
-                <div class="row connect-row">
-                  <input id="tokenInput" type="password" autocomplete="off" placeholder="operator bearer token" aria-label="Operator bearer token">
-                  <button id="saveTokenButton" type="button">Connect</button>
-                </div>
-              </div>
-            </li>
-          </ol>
         </section>
 
         <section class="view" id="view-tasks" data-view-section="tasks" aria-label="Sessions workspace">

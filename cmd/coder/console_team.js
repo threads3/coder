@@ -6,7 +6,10 @@
 function createTeamLogin() {
   const prefix = '/coder/team/';
   const mark = location.hash;
-  const linkedTask = /^#tasks\/(task-[0-9a-f]{24})$/.exec(mark)?.[1];
+  let notice = history.state?.teamNotice;
+  if (notice) history.replaceState(null,'',location.href);
+  const taskRoute = /^#tasks\/(task-[0-9a-f]{24})(?:\/(?:chat|runs|artifacts))?$/;
+  const linkedTask = taskRoute.exec(mark)?.[1];
   let invitation = mark.startsWith('#join=') ? mark.slice(6) : '';
   if (invitation || mark.startsWith('#sso=')) history.replaceState(null, '', location.pathname);
   const changed = 'coder-team-session-change';
@@ -22,15 +25,15 @@ function createTeamLogin() {
   const role = value => ({admin:t('Administrator'),member:t('Member'),viewer:t('Viewer')})[value];
   const sharing = value => ({private:t('Only me'),read:t('Team can view'),edit:t('Team can collaborate')})[value];
   const canCreate = () => !!info.user && info.user.role !== 'viewer';
-  const fmtTime = n => n ? new Date(n * 1000).toLocaleString(document.documentElement.lang, {
-    month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false,
+  const fmtTime = (n, seconds = false) => n ? new Date(n * 1000).toLocaleString(document.documentElement.lang, {
+    month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:seconds ? '2-digit' : undefined,hour12:false,
   }) : '—';
   const friendly = code => ({
     access_denied:t('You no longer have permission for this action.'),
     invalid_login:t('Check the username and password or contact your administrator.'),
     invalid_request:t('Check the fields and try again.'),
     password_length:t('Use at least 12 characters and at most 512 bytes.'),
-    invalid_invitation:t('This invitation has expired or was already used. Ask for a new link.'),
+    invalid_invitation:t('This link expired or was already used. Request a new one.'),
     account_changed:t('The username is taken or another admin made a change. Refresh and try again.'),
     last_admin:t('Keep at least one active administrator who can sign in.'),
     member_limit:t('Too many pending requests. Ask an administrator to review them.'),
@@ -38,7 +41,7 @@ function createTeamLogin() {
     not_found:t('This item is no longer available.'),
   })[code] || t('Could not reach the team service. Try again.');
 
-  function restart(broadcast = false, preserve = false) {
+  function restart(broadcast = false, preserve = false, reason = '') {
     if (leaving) return;
     leaving = true;
     state.connection.abort();
@@ -47,7 +50,10 @@ function createTeamLogin() {
     if (broadcast) {
       try { localStorage.setItem(changed, crypto.randomUUID()); } catch (_) {}
     }
-    history.replaceState(null, '', location.pathname + (preserve && linkedTask ? mark : ''));
+    // Carry only a task route through re-authentication. Never carry the
+    // invitation, a callback, form contents or a user-provided redirect.
+    const task = preserve && taskRoute.test(location.hash) ? location.hash : '';
+    history.replaceState(reason ? {teamNotice:reason} : null, '', location.pathname + task);
     // A hash-only change does not reload scripts or clear the previous DOM.
     location.reload();
   }
@@ -72,7 +78,7 @@ function createTeamLogin() {
       throw e;
     }
     connection(true);
-    if (res.status === 401 && info.user && url.pathname !== prefix + 'login' && url.pathname !== prefix + 'password') restart();
+    if (res.status === 401 && info.user && url.pathname !== prefix + 'login' && url.pathname !== prefix + 'password') restart(false,true,'ended');
     if (res.status === 404 && state.selected && url.pathname === '/coder/v1/tasks/' + state.selected &&
         state.selectedDetail?.team && !state.selectedDetail.team.mine) {
       // Discard the transcript, downloads, cached history and pending prompts
@@ -83,12 +89,23 @@ function createTeamLogin() {
   }
   async function apiTeam(path, body) {
     const options = body === undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(),15000);
     let res, data;
     try {
-      res = await send(prefix + path, options);
+      res = await send(prefix + path, {...options,signal:controller.signal});
       data = await res.json();
-    } catch (_) { throw new Error(friendly()); }
-    if (!res.ok) throw new Error(friendly(data.code));
+    } catch (_) {
+      throw new Error(friendly());
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!res.ok) {
+      if (info.user && data.code === 'session_ended') restart(false,true,'ended');
+      const error = new Error(friendly(data.code));
+      error.code = data.code;
+      throw error;
+    }
     return data;
   }
   function button(text, action, className = 'secondary') {
@@ -106,6 +123,9 @@ function createTeamLogin() {
       copy:'M9 9h12v12H9zM15 6V3H3v12h3',
       check:'M4 12l5 5L20 6',
       more:'M9 5l7 7-7 7',
+      eye:'M2 12s3.7-7 10-7 10 7 10 7-3.7 7-10 7S2 12 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+      hide:'M3 3l18 18M10 5a10 10 0 0 1 2 0c6.3 0 10 7 10 7a21 21 0 0 1-2.6 3.4M6 7C3.5 9 2 12 2 12s3.7 7 10 7c1.9 0 3.6-.6 5-1.4M10 10a3 3 0 0 0 4 4',
+      device:'M4 4h16v12H4zM2 20h20',
       plus:'M5 12h14M12 5v14',
     };
     const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
@@ -117,12 +137,43 @@ function createTeamLogin() {
     svg.append(p);
     return svg;
   }
+  function passwordField(group, input) {
+    const wrap = el('div','team-secret');
+    const toggle = button('', () => {
+      reveal(input.type === 'password');
+      input.focus();
+    },'ghost team-reveal');
+    toggle.setAttribute('aria-controls', input.id);
+    function reveal(visible) {
+      input.type = visible ? 'text' : 'password';
+      toggle.title = visible ? t('Hide password') : t('Show password');
+      toggle.setAttribute('aria-label',toggle.title);
+      toggle.replaceChildren(icon(visible ? 'hide' : 'eye'));
+    }
+    reveal(false);
+    input.spellcheck = false;
+    input.autocapitalize = 'none';
+    input.setAttribute('autocorrect','off');
+    const caps = el('span','team-caution',t('Caps Lock is on.'));
+    caps.hidden = true;
+    caps.setAttribute('role','status');
+    const checkCaps = e => { caps.hidden = !e.getModifierState('CapsLock'); };
+    input.addEventListener('keydown',checkCaps);
+    input.addEventListener('keyup',checkCaps);
+    input.addEventListener('blur',() => { caps.hidden = true; });
+    input.form.addEventListener('submit',() => reveal(false));
+    wrap.append(input,toggle);
+    group.append(wrap,caps);
+  }
+
   function field(form, text, name, type = 'text', autocomplete = 'off') {
-    const label = el('label','team-field',text);
+    const group = el('div','team-field');
+    const label = el('label','',text);
     const input = el('input');
     input.type = type;
     input.name = name;
     input.id = form.id + '-' + name;
+    label.htmlFor = input.id;
     input.autocomplete = autocomplete;
     input.required = true;
     input.maxLength = type === 'password' ? 512 : 60;
@@ -132,8 +183,9 @@ function createTeamLogin() {
       input.maxLength = 48;
     }
     if (autocomplete === 'new-password') input.minLength = 12;
-    label.append(input);
-    form.append(label);
+    group.append(label,input);
+    form.append(group);
+    if (type === 'password') passwordField(group,input);
     return input;
   }
   function submit(text) {
@@ -175,23 +227,73 @@ function createTeamLogin() {
       return password.value;
     };
   }
-  function signIn(account, problem) {
+  function display(body, title, hint) {
+    $('connectTitle').textContent = title;
+    $('browserIntro').textContent = hint;
     const card = $('tokenCard');
+    card.querySelector('.team-login')?.remove();
+    card.append(body);
+    card.classList.remove('hidden');
+    document.body.classList.add('team-auth');
+    document.querySelector('.sidebar').inert = true;
+    document.querySelector('.topbar').inert = true;
+    document.title = title + ' · coder';
+    requestAnimationFrame(focus);
+  }
+  // A lost POST response can still leave a valid cookie. Only check the
+  // session on retry. Never resend a password or a one-time link automatically.
+  async function verifySignIn(username, acknowledged) {
+    const check = await apiTeam('session').catch(() => null);
+    if (!check || typeof check.password !== 'boolean') {
+      const body = el('div','team-login');
+      const retry = button(t('Check sign-in again'), async () => {
+        retry.disabled = true;
+        retry.textContent = t('Checking sign-in…');
+        await verifySignIn(username,acknowledged);
+      },'team-primary');
+      retry.id = 'teamVerify';
+      body.append(retry,button(t('Back to sign in'),() => restart(false,true),'ghost'));
+      display(body,t('Could not confirm sign-in'),t('Check your connection. You can retry without sending your password again.'));
+      return;
+    }
+    if (check.session && check.session !== info.session && check.user?.login === username && !check.user.issuer) {
+      restart(true,true);
+      return;
+    }
+    if (!acknowledged && invitation) {
+      linkError(new Error(t('Check the link again or sign in with your new password if it was saved.')));
+      return;
+    }
+    signIn({login:username},acknowledged ? t('Allow cookies for this site and sign in again.') : friendly());
+  }
+  function signIn(preview = {}, problem = '') {
     const joining = !!invitation;
-    const title = $('connectTitle');
-    const intro = $('browserIntro');
-    title.textContent = joining ? t('Join {team}',{team:info.name}) : t('Sign in to {team}',{team:info.name});
-    intro.textContent = joining ? t('Set a password for your team account.') :
-      t('Use the account your team administrator approved.');
+    const reset = preview.purpose === 'reset';
+    const title = reset ? t('Reset your password') : joining ? t('Join {team}',{team:info.name}) : t('Sign in to {team}',{team:info.name});
     const body = el('div','team-login');
     const error = note();
-    if (mark === '#sso=pending') {
-      intro.textContent = t('Your request was sent. Sign in again after an administrator approves it.');
+    let hint = '';
+    if (joining) {
+      hint = reset ? t('Choose a new password for {team}. Your tasks will still be here.',{team:info.name}) :
+        t('Set a password for your team account.');
+      if (info.user) body.append(el('p','team-signin-note',t('This will replace the current sign-in for {user}.',{user:info.user.login})));
+    } else if (mark === '#sso=pending') {
+      hint = t('Your request was sent. Sign in again after an administrator approves it.');
     } else if (mark === '#sso=failed') {
       error.textContent = t('Single sign-on failed. Try again or ask your administrator to check access.');
+    } else if (notice === 'ended') {
+      hint = linkedTask ? t('Your session ended. Sign in to reopen this task.') : t('Your session ended. Sign in again to continue.');
+    } else if (notice === 'password') {
+      hint = t('Password changed. Sign in again on each device.');
+    } else if (notice === 'unknownChange') {
+      hint = t('Your session ended. The password change could not be confirmed. Try signing in with the new password.');
+    } else if (notice === 'logout') {
+      hint = t('Signed out of coder on this browser.');
+    } else if (linkedTask) {
+      hint = t('Sign in to open the shared task.');
     }
     if (!joining && info.sso) {
-      const sso = button(t('Continue with single sign-on'), () => act(sso, error, async () => {
+      const sso = button(t('Sign in with SSO'), () => act(sso, error, async () => {
         const result = await apiTeam('sso',{task_id:linkedTask});
         location.assign(result.url);
       }), info.password ? 'secondary team-sso' : 'team-primary team-sso');
@@ -200,57 +302,103 @@ function createTeamLogin() {
       body.append(sso);
       if (info.password) body.append(el('div','team-separator',t('or')));
     }
-    if (problem) {
-      intro.textContent = '';
-      error.textContent = problem;
-    } else if (info.password) {
+    if (info.password) {
       const form = el('form','team-form');
       form.id = 'teamLogin';
-      let username, password;
+      const login = field(form,t('Username'),'login','text','username');
+      login.value = preview.login || '';
+      let name, password;
       if (joining) {
-        const login = field(form,t('Username'),'login','text','username');
-        login.value = account;
         login.readOnly = true;
-        username = field(form,t('Display name (optional)'),'name','text','nickname');
-        username.required = false;
+        if (!reset) {
+          name = field(form,t('Display name (optional)'),'name','text','nickname');
+          name.required = false;
+        }
         password = credentials(form);
       } else {
-        username = field(form,t('Username'),'login','text','username');
         const input = field(form,t('Password'),'password','password','current-password');
         password = () => input.value;
+        const help = el('div','team-signin-note');
+        help.id = 'teamRecovery';
+        help.hidden = true;
+        help.append(el('strong','',t('Recover your account')),
+          el('p','',t('Ask the team server operator to verify your identity and send a one-time password reset link. Never share your password.')));
+        if (info.sso) help.append(el('p','',t('For single sign-on, reset your password with your organization.')));
+        const forgot = button(t('Forgot password?'),() => {
+          help.hidden = !help.hidden;
+          forgot.setAttribute('aria-expanded',String(!help.hidden));
+        },'ghost team-help');
+        forgot.id = 'teamForgot';
+        forgot.setAttribute('aria-controls',help.id);
+        forgot.setAttribute('aria-expanded','false');
+        input.closest('.team-field').append(forgot);
+        form.append(help);
       }
-      const enter = submit(joining ? t('Activate and sign in') : t('Sign in'));
-      form.append(enter);
+      const enter = submit(reset ? t('Reset and sign in') : joining ? t('Activate and sign in') : t('Sign in'));
+      const label = enter.textContent;
+      form.append(error,enter);
+      form.addEventListener('input',() => { error.textContent = ''; });
       form.addEventListener('submit', event => {
         event.preventDefault();
-        act(enter, error, async () => {
+        act(enter,error,async () => {
           const secret = password();
-          if (joining) {
-            await apiTeam('activate',{code:invitation,name:username.value.trim(),password:secret});
-            invitation = '';
-          } else {
-            await apiTeam('login',{login:username.value.trim().toLowerCase(),password:secret});
+          const username = login.value.trim().toLowerCase();
+          if (!username) {
+            login.focus();
+            throw new Error(t('Enter your username.'));
+          }
+          enter.textContent = t('Signing in…');
+          const inputs = Array.from(form.elements).filter(node => node !== enter);
+          for (const input of inputs) input.disabled = true;
+          let acknowledged = false;
+          try {
+            const response = joining ?
+              await apiTeam('activate',{code:invitation,name:name?.value.trim() || '',password:secret}) :
+              await apiTeam('login',{login:username,password:secret});
+            acknowledged = response?.ok === true;
+            if (acknowledged) invitation = '';
+          } catch (e) {
+            if (e.code === 'invalid_invitation') return linkError(e);
+            if (e.code === 'activation_saved') {
+              invitation = '';
+              form.reset();
+              return signIn({login:username},t('Password saved. Sign in with your new password.'));
+            }
+            if (e.code) {
+              for (const input of inputs) input.disabled = false;
+              enter.textContent = label;
+              if (e.code === 'invalid_login') {
+                form.elements.password.value = '';
+                form.elements.password.focus();
+              }
+              throw e;
+            }
           }
           form.reset();
-          restart(true,true);
+          enter.textContent = t('Checking sign-in…');
+          await verifySignIn(username,acknowledged);
         });
       });
       body.append(form);
-    } else if (joining) {
-      error.textContent = t('This team requires single sign-on.');
+    } else {
+      body.append(error);
     }
-    body.append(error);
+    if (problem) error.textContent = problem;
     if (joining) body.append(button(t('Back to sign in'), () => restart(), 'ghost'));
-    card.append(body);
-    card.classList.remove('hidden');
-    document.body.classList.add('team-auth');
-    document.querySelector('.sidebar').inert = true;
-    document.querySelector('.topbar').inert = true;
-    document.title = title.textContent + ' · coder';
-    requestAnimationFrame(focus);
+    display(body,title,hint);
   }
   function focus() {
-    $('tokenCard').querySelector('.team-login :is(input:not([readonly]),button)')?.focus();
+    const body = $('tokenCard').querySelector('.team-login');
+    (body?.querySelector('#teamSSO, input:not([readonly])') || body?.querySelector('button'))?.focus();
+  }
+  function linkError(e) {
+    const body = el('div','team-login');
+    const error = note();
+    error.textContent = e.message;
+    body.append(error);
+    if (e.code !== 'invalid_invitation') body.append(retryButton());
+    body.append(button(t('Back to sign in'), () => restart(), 'secondary'));
+    display(body,t('Cannot open this link'),'');
   }
   function clearPreviousDrafts() {
     // Session storage survives account changes and back/forward navigation.
@@ -260,50 +408,88 @@ function createTeamLogin() {
     for (const key of Object.keys(sessionStorage)) if (key.startsWith('coder-')) sessionStorage.removeItem(key);
     if (info.session) sessionStorage.setItem(owner,info.session);
   }
+  function retryButton() {
+    const retry = button(t('Retry'), async () => {
+      retry.disabled = true;
+      retry.textContent = t('Checking connection…');
+      await bootstrap(true);
+    },'team-primary');
+    retry.id = 'teamRetry';
+    return retry;
+  }
   async function install() {
-    window.addEventListener('pageshow', e => { if (e.persisted) restart(); });
+    window.addEventListener('pageshow', e => { if (e.persisted) restart(false,true); });
     window.addEventListener('storage', e => { if (e.key === changed || e.key === clientKey) restart(); });
     window.addEventListener('hashchange', () => { if (/^#(join|sso)=/.test(location.hash)) location.reload(); });
+    await bootstrap(false);
+  }
+  async function bootstrap(retry) {
+    let storage = true;
     try {
       browser = localStorage.getItem(clientKey);
       if (!/^[a-f0-9]{64}$/.test(browser || '')) {
         browser = Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2,'0')).join('');
         localStorage.setItem(clientKey,browser);
+        if (localStorage.getItem(clientKey) !== browser) throw new Error();
       }
+      storage = false;
       info = await apiTeam('session');
+      if (typeof info.password !== 'boolean' || !info.name || (!info.sso && !info.password) ||
+          (info.user && (!info.session || !info.expires || !info.server_time))) throw new Error();
+      storage = true;
+      if (!info.user && !notice && sessionStorage.getItem('coder-team-tab')) notice = 'ended';
       clearPreviousDrafts();
       if (info.user && !invitation && !mark.startsWith('#sso=')) {
         consolePrefs.account(info.user.id);
-        // Only a different account language needs fresh static markup.
-        if (window.coderI18n.resolve(consolePrefs.get('language')) !== document.documentElement.lang) {
+        // A retry after a failed bootstrap also needs to install the rest of the app.
+        if (retry || window.coderI18n.resolve(consolePrefs.get('language')) !== document.documentElement.lang) {
           return restart(false, true);
         }
       }
     } catch (_) {
-      $('connectTitle').textContent = t('Team sign-in unavailable');
-      $('browserIntro').textContent = t('Allow site storage and check the team server before retrying.');
-      const retry = button(t('Retry'),() => location.reload());
-      retry.classList.add('team-login');
-      $('tokenCard').append(retry);
-      $('tokenCard').classList.remove('hidden');
-      document.body.classList.add('team-auth');
+      const body = el('div','team-login');
+      body.append(retryButton());
+      if (invitation) body.append(button(t('Back to sign in'), () => restart(), 'ghost'));
+      display(body,t('Team sign-in unavailable'),storage ?
+        t('Allow this site to store session data in your browser, then retry.') : friendly());
       return;
     }
-    if (invitation && info.password) {
-      try { signIn((await apiTeam('invitation',{code:invitation})).login); }
-      catch (e) { signIn('', e.message); }
+    if (invitation) {
+      if (!info.password) {
+        invitation = '';
+        signIn({},t('This team requires single sign-on.'));
+        return;
+      }
+      try {
+        const preview = await apiTeam('invitation',{code:invitation});
+        signIn(preview);
+      } catch (e) { linkError(e); }
       return;
     }
-    if (!info.user || invitation || mark.startsWith('#sso=')) {
+    if (!info.user || mark.startsWith('#sso=')) {
       signIn();
       return;
     }
     state.token = 'team-managed';
     document.body.dataset.teamRole = info.user.role;
     installTools();
-    // A workstation clock ahead of the server must not force a reload loop.
+    // Use the server clock. Never extend the session on activity or keep
+    // an unsent draft for whoever signs in next.
     clockOffset = info.server_time * 1000 - Date.now();
-    window.setTimeout(() => restart(), Math.max(0, (info.expires - info.server_time) * 1000));
+    const lifetime = Math.max(0, (info.expires - info.server_time) * 1000);
+    window.setTimeout(warnBeforeExpiry,Math.max(0,lifetime - 5 * 60 * 1000));
+    window.setTimeout(() => restart(false,true,'ended'),lifetime);
+  }
+  function warnBeforeExpiry() {
+    if (leaving) return;
+    const bar = el('div','team-expiry');
+    const notice = el('span','',t('Your session ends at {time}. Save any unsent text before signing in again.',{time:fmtTime(info.expires)}));
+    notice.setAttribute('role','status');
+    const dismiss = button('',() => bar.remove(),'icon-action');
+    dismiss.setAttribute('aria-label',t('Dismiss'));
+    dismiss.append(icon('close'));
+    bar.append(icon('lock'),notice,dismiss);
+    document.querySelector('.topbar').after(bar);
   }
 
   function dialog(id, title, small = false) {
@@ -401,6 +587,23 @@ function createTeamLogin() {
     actions.append(...buttons);
     content.append(actions);
   }
+  async function endSignIn(action, body) {
+    try {
+      await apiTeam(action,body);
+    } catch (e) {
+      if (e.code || leaving) throw e;
+      // A lost response does not prove a password change. Discard the old
+      // workspace if the session ended, and never replay a credential change.
+      const current = await apiTeam('session').catch(() => null);
+      if (!current || typeof current.password !== 'boolean' || current.session === info.session) {
+        throw new Error(action === 'logout' ? t('Could not confirm sign-out. Check your connection and sign out again.') :
+          t('Could not confirm the password change. Check your connection and sign in again.'));
+      }
+      if (current.user) return restart();
+      if (action === 'password') return restart(true,false,'unknownChange');
+    }
+    restart(true,false,action);
+  }
   function account() {
     const content = section();
     const me = info.user;
@@ -418,14 +621,100 @@ function createTeamLogin() {
     const error = note();
     content.append(details,error);
     if (me.issuer) content.append(el('p','muted',t('Signing out here keeps your identity provider session active.')));
-    const out = button(t('Sign out'),() => act(out,error,async () => {
-      await apiTeam('logout',{});
-      restart(true);
-    }),'secondary team-danger');
+    const out = button(t('Sign out'),() => act(out,error,() => endSignIn('logout',{})),'secondary team-danger');
     out.id = 'teamLogout';
-    const controls = [];
+    const devices = button(t('Signed-in devices'),sessions);
+    devices.id = 'teamSessions';
+    devices.prepend(icon('device'));
+    const controls = [devices];
     if (!me.issuer) controls.push(button(t('Change password'),changePassword,'secondary'));
     footer(content,...controls,out);
+  }
+  async function sessions() {
+    const content = section(t('Signed-in devices'), () => {
+      account();
+      $('teamSessions').focus();
+    });
+    const version = view;
+    const list = el('div','team-list team-sessions');
+    const message = el('p','muted',t('Loading…'));
+    message.setAttribute('role','status');
+    const error = note();
+    const actions = el('div','team-actions');
+    const refresh = button(t('Refresh'),() => act(refresh,error,load));
+    const back = content.querySelector('.team-back');
+    content.append(list,message,error,actions);
+    back.focus();
+    function confirm(control, device) {
+      if (busy) return;
+      const box = el('div','team-confirm');
+      const action = device ? t('Sign out this device?') : t('Sign out all other devices?');
+      const cancel = button(t('Cancel'),() => {
+        box.remove();
+        list.inert = actions.hidden = false;
+        control.focus();
+      });
+      cancel.id = 'teamCancelEndSession';
+      const problem = note();
+      const end = button(t('Sign out'),() => act(end,problem,async () => {
+        cancel.disabled = true;
+        try {
+          const result = await apiTeam('end-sessions',device ? {id:device.id} : {others:true});
+          if (version !== view) return;
+          box.remove();
+          list.inert = actions.hidden = false;
+          render(result);
+          message.textContent = device ? t('Device signed out.') : t('All other devices signed out.');
+          refresh.focus();
+        } finally { cancel.disabled = false; }
+      }),'secondary team-danger');
+      box.setAttribute('role','group');
+      box.setAttribute('aria-label',action);
+      box.append(el('strong','',action));
+      if (device) box.append(el('p','muted',summary(device)));
+      box.append(el('p','muted',t('This browser stays signed in. Running tasks will continue.')),problem);
+      footer(box,cancel,end);
+      list.inert = actions.hidden = true;
+      actions.before(box);
+      cancel.focus();
+    }
+    const label = device => device.agent || t('Browser');
+    const signedIn = device => t('Signed in {when}',{when:fmtTime(device.signed_in,true)});
+    const summary = device => label(device) + ' · ' + signedIn(device);
+    function render({devices}) {
+      if (version !== view) return;
+      list.replaceChildren();
+      actions.replaceChildren(refresh);
+      message.textContent = devices.length === 1 ? t('Only this browser is signed in.') :
+        t('Each sign-in is listed separately, even on the same computer.');
+      for (const device of devices) {
+        const row = el('div','team-row team-device');
+        const text = el('div','team-name');
+        text.append(el('strong','',label(device)),
+          el('span','muted',signedIn(device)));
+        row.append(icon('device'),text);
+        if (device.current) {
+          row.append(el('span','team-pill',t('This browser')));
+        } else {
+          const end = button(t('Sign out'),() => confirm(end,device),'ghost team-danger');
+          end.setAttribute('aria-label',t('Sign out') + ' · ' + summary(device));
+          row.append(end);
+        }
+        list.append(row);
+      }
+      if (devices.length > 2) {
+        const others = button(t('Sign out other devices'),() => confirm(others),'secondary team-danger');
+        others.id = 'teamEndOthers';
+        actions.prepend(others);
+      }
+    }
+    async function load() { render(await apiTeam('sessions')); }
+    try { await load(); }
+    catch (e) {
+      message.textContent = '';
+      error.textContent = e.message;
+      actions.append(refresh);
+    }
   }
   function changePassword() {
     const content = section(t('Change password'),account);
@@ -440,9 +729,21 @@ function createTeamLogin() {
     form.addEventListener('submit',e => {
       e.preventDefault();
       act(apply,error,async () => {
-        await apiTeam('password',{current:current.value,password:password()});
-        form.reset();
-        restart(true);
+        const change = {current:current.value,password:password()};
+        const controls = Array.from(form.elements).filter(node => node !== apply);
+        for (const control of controls) control.disabled = true;
+        try {
+          await endSignIn('password',change);
+          form.reset();
+        } catch (e) {
+          for (const control of controls) control.disabled = false;
+          if (e.code === 'invalid_login') {
+            current.value = '';
+            current.focus();
+            throw new Error(t('Check your current password.'));
+          }
+          throw e;
+        }
       });
     });
     content.append(form);
@@ -631,6 +932,7 @@ function createTeamLogin() {
     const last = parts.at(-1);
     const messages = {
       'account.recover':t('Local account activation'), 'account.activate':t('Account activated'),
+      'session.end_other':t('Sign out a device'), 'session.end_others':t('Sign out other devices'),
       'session.login':t('Sign in'), 'session.logout':t('Sign out'), 'account.password':t('Change password'),
       'member.renew':t('Renew invitation'),'member.cancel':t('Cancel invitation'),'member.revoke':t('Sign out all devices'),
       'member.disable':t('Disable account'),'sso.request':t('Single sign-on request'),
@@ -707,6 +1009,12 @@ function createTeamLogin() {
     tabs.hidden = tabs.children.length === 1;
     body = el('div','team-body');
     panel.append(tabs,body);
+    panel.addEventListener('cancel', event => {
+      const cancel = $('teamCancelEndSession');
+      if (!cancel) return;
+      event.preventDefault();
+      cancel.click();
+    });
     panel.addEventListener('close', () => {
       view++;
       body.replaceChildren();

@@ -121,7 +121,7 @@ const browserLogin = teamMode ? createTeamLogin() : createBrowserLogin();
 
 function loopbackHost() {
   const h = location.hostname;
-  return h === 'localhost' || h === '::1' || h === '[::1]' || /^127\./.test(h);
+  return h === 'localhost' || h === '::1' || h === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(h);
 }
 
 // Keep important notices separate from ordinary progress. Errors and
@@ -176,30 +176,6 @@ function updateConnectionStatus() {
 // C25: the connect card is a modal decision point. While it is visible the
 // workspace behind it is inert so keyboard focus cannot land on controls the
 // operator cannot see. Keyboard focus follows the selected login method.
-// C24: when this page itself came from the service, the service is by
-// definition already running — telling the operator to open a terminal and
-// start it again is the onboarding bug the report measured. The first step
-// becomes a confirmation in the manual fallback.
-
-function updateConnectServiceState() {
-  const title = $('connectStepStartTitle');
-  const copy = $('connectStepStartCopy');
-  const command = $('connectStepStartCommand');
-  if (!title || !copy || !command) return;
-  if (location.protocol === 'http:' || location.protocol === 'https:') {
-    if (forwardedConsole) {
-      title.textContent = t('Cloud console over SSH');
-      copy.textContent = t('Use the cloud service token, never your local token.') + ' ' + t('Reloading this window requires signing in again.');
-      $('connectTokenCommand').parentElement.previousElementSibling.textContent = t('Run this in a separate SSH session on the host. With a custom directory, use the token path printed during setup.');
-      command.classList.add('hidden');
-      return;
-    }
-    title.textContent = t('The local service is already running');
-    copy.textContent = t('Service connected. Paste your token below to continue.');
-    command.classList.add('hidden');
-  }
-}
-
 function updateConnectFocus(connected) {
   const card = $('tokenCard');
   if (!card) return;
@@ -226,11 +202,7 @@ function updateConnectFocus(connected) {
     if (connected) child.removeAttribute('inert');
     else child.setAttribute('inert', '');
   }
-  const input = $('tokenInput');
-  const button = $('saveTokenButton');
-  if (!input || !button) return;
   if (!connected) {
-    button.disabled = false;
     requestAnimationFrame(() => browserLogin.focus());
   } else if (document.activeElement && card.contains(document.activeElement)) {
     const target = $('quickPrompt') || $('taskFilter');
@@ -238,24 +210,6 @@ function updateConnectFocus(connected) {
     else document.activeElement.blur();
   }
 }
-
-document.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' && event.target && event.target.id === 'tokenInput') {
-    const button = $('saveTokenButton');
-    if (button && !button.disabled) {
-      event.preventDefault();
-      button.click();
-    }
-  }
-});
-
-document.addEventListener('input', (event) => {
-  if (event.target && event.target.id === 'tokenInput') {
-    const note = document.getElementById('tokenEmptyNote');
-    if (note) note.remove();
-    event.target.classList.remove('field-invalid');
-  }
-});
 
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Tab') return;
@@ -8939,55 +8893,8 @@ function resetOperationalReadModels() {
   renderDetail();
 }
 
-function saveToken() {
-  if (state.desktop) return;
-  const input = $('tokenInput');
-  if (!input.value.trim()) {
-    const prior = document.getElementById('tokenEmptyNote');
-    if (prior) prior.remove();
-    const note = el('div', 'field-error-note', t('Paste the operator token first — the field is empty.'));
-    note.id = 'tokenEmptyNote';
-    note.setAttribute('role', 'alert');
-    input.classList.add('field-invalid');
-    const host = input.closest('.connect-row') || input.parentElement;
-    if (host) host.appendChild(note);
-    input.focus();
-    return;
-  }
-  // Rotating credentials is a trust boundary even before the next authenticated
-  // read finishes. Remove the previous token's session data first so
-  // a slow or failed refresh cannot present them under the new credential.
-  resetOperationalReadModels();
-  state.token = input.value.trim();
-  // Manual operator credentials remain in memory only, including on SSH.
-  $('tokenInput').value = '';
-  updateConnectionStatus();
-  refreshTasks();
-  loadModelsConfig().then(loadModelDatalist, () => {});
-}
-
-// A 401 is a definitive verdict on the credential, not a transient failure:
-// the saved token is wrong, rotated, or expired. Keeping it would strand the
-// operator on a workspace that looks connected yet cannot load anything,
-// because token presence — not authentication success — is what hides the
-// connect card. Drop the credential so the guided connection flow returns.
-// Idempotent by design: a polling cycle can surface several in-flight 401s.
 function handleUnauthorizedToken() {
-  if (state.desktop || !state.token) return;
-  if (browserLogin.managed()) return browserLogin.reject();
-  state.token = '';
-  try { sessionStorage.removeItem('coder-console-token'); } catch (_) {}
-  resetOperationalReadModels();
-  updateConnectionStatus();
-  setMessage(t('The token was rejected. Copy the current operator token and paste it again.'));
-}
-
-function clearToken() {
-  if (state.desktop) return;
-  state.token = '';
-  resetOperationalReadModels();
-  updateConnectionStatus();
-  setMessage(t('token cleared'), false);
+  if (!state.desktop && state.token) browserLogin.reject();
 }
 
 const VIEW_TITLES = {
@@ -9461,7 +9368,7 @@ function loadModelDatalist() {
 
 // Deep-linkable task routes (C28): the hash carries the view plus, inside the
 // tasks view, the selected task id and active detail tab — never the operator
-// token, which stays in session storage. A refresh, a copied link or the
+// token, which stays in page memory. A refresh, a copied link or the
 // browser's back/forward buttons then land on the same conversation instead
 // of dropping the operator back at the empty intake prompt.
 function parseRoute() {
@@ -9984,6 +9891,9 @@ async function install() {
   studio.install();
   $('browserSupportNotice').classList.add('hidden');
   applyTheme(consolePrefs.get('theme'));
+  $('connectScope').textContent = teamMode ? t('Team edition') : forwardedConsole ? t('SSH host') : t('Personal edition');
+  // Remove credentials left by legacy versions before either sign-in flow.
+  try { sessionStorage.removeItem('coder-console-token'); } catch (_) {}
   await browserLogin.install();
   document.body.classList.remove('browser-unverified');
   if (teamMode && !state.token) return;
@@ -10162,7 +10072,6 @@ async function install() {
   document.addEventListener('scroll', updateQuoteSelectionButton, true);
   setView(parseRoute().view || 'tasks', false);
   window.addEventListener('hashchange', () => { applyRoute(); });
-  if (!teamMode) $('saveTokenButton').addEventListener('click', saveToken);
   $('clearTokenButton').addEventListener('click', browserLogin.settings);
   $('refreshButton').addEventListener('click', refreshTasks);
   $('projectIssue').addEventListener('click', () => {
@@ -10217,7 +10126,6 @@ async function install() {
     }
   });
   $('intakeForm').addEventListener('reset', () => chooseIntakeSource(false, false));
-  updateConnectServiceState();
   // C16: the raw mode tokens (ask/auto/yolo) are internal policy identifiers,
   // not operator-facing language. Every select reuses the canonical labels so
   // choosing, displaying, and reviewing a mode all speak the same words.

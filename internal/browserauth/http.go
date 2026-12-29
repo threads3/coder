@@ -219,7 +219,7 @@ func (s *Server) begin(w http.ResponseWriter, r *http.Request, in request) {
 	}
 	nonce := "b_" + randomID()
 	s.pending[nonce] = c
-	send(w, 200, map[string]any{"nonce": nonce, "code": c.approval.Code, "native": s.confirm != nil})
+	send(w, 200, map[string]any{"nonce": nonce, "code": c.approval.Code, "native": s.confirm != nil, "expires_in": int(challengeLife.Seconds())})
 }
 
 // The nonce is random and bound to exactly one grant or new public key.
