@@ -1,6 +1,6 @@
 'use strict';
 
-const desktopBridge = window.coderDesktop && window.coderDesktop.enabled ? window.coderDesktop : null;
+const desktopBridge = document.body.dataset.team !== 'true' && window.coderDesktop && window.coderDesktop.enabled ? window.coderDesktop : null;
 
 // A forwarded loopback port may be reused for a different service. Never
 // restore or cache an operator token on an SSH entry point.
@@ -182,6 +182,7 @@ function updateConnectFocus(connected) {
   const main = card.closest('main') || document.body;
   if (!connected) {
     $('decisionDialog').close();
+    $('spacePicker')?.close();
     $('settingsDialog').close();
     $('cloudDialog').close();
     $('branchChoices')?.close();
@@ -1066,7 +1067,7 @@ function renderTasks(warnings) {
 
 // Drafts stay in this tab, with separate slots for each conversation.
 // Never serialize attachments, provider fields or edited approval payloads.
-const draftsKey = 'coder-console-drafts-v1';
+const draftsKey = spaceStorageKey('coder-console-drafts-v1');
 const drafts = new Map();
 function rememberDraft(id, text, project = '', files = [], intakeKey, revision) {
   if (!state.token) return;
@@ -3720,7 +3721,7 @@ function branchRequestKey(taskID, entryID) {
 }
 
 function branchIdempotencyStorageKey(taskID, entryID) {
-  return 'coder-branch-key:' + taskID + ':' + entryID;
+  return spaceStorageKey('coder-branch-key:' + taskID + ':' + entryID);
 }
 
 function branchIdempotencyKey(taskID, entryID) {
@@ -3780,7 +3781,7 @@ async function reconcileBranchIdempotencyKeys(branch) {
   if (!boundaries.size) return;
   const rows = state.provisions.filter((row) => row && row.spec && row.spec.source_kind === 'branch' && row.spec.source === detail.task_id);
   if (!rows.length) return;
-  const prefix = 'coder-branch-key:' + detail.task_id + ':';
+  const prefix = branchIdempotencyStorageKey(detail.task_id, '');
   const keys = [];
   try {
     for (let index = 0; index < sessionStorage.length; index++) {
@@ -8813,6 +8814,7 @@ async function submitRevision(event, retry = null) {
 }
 
 function resetOperationalReadModels() {
+  clearPersonalSpaceHistory();
   state.connection.abort();
   state.connection = new AbortController();
   state.refreshing = state.pollingSessions = state.refreshingOperations = state.listChanged = false;
@@ -8866,7 +8868,7 @@ function resetOperationalReadModels() {
   state.approvalGrants.clear();
   state.toolDisclosure.clear();
   state.autoSubmittedApprovals.clear();
-  try { sessionStorage.removeItem('coder-console-approval-grants'); } catch (_) {}
+  try { sessionStorage.removeItem(spaceStorageKey('coder-console-approval-grants')); } catch (_) {}
   state.statuses.clear();
   state.runs.clear();
   state.cancelingRuns.clear();
@@ -9891,12 +9893,13 @@ async function install() {
   studio.install();
   $('browserSupportNotice').classList.add('hidden');
   applyTheme(consolePrefs.get('theme'));
-  $('connectScope').textContent = teamMode ? t('Team edition') : forwardedConsole ? t('SSH host') : t('Personal edition');
+  $('connectScope').textContent = teamMode && !accountSpace ? t('Team space') : forwardedConsole ? t('SSH host') : t('Personal space');
   // Remove credentials left by legacy versions before either sign-in flow.
   try { sessionStorage.removeItem('coder-console-token'); } catch (_) {}
   await browserLogin.install();
   document.body.classList.remove('browser-unverified');
   if (teamMode && !state.token) return;
+  installSpaceSwitcher();
   const findSettings = installSettings();
   installSplitter();
   $('retryConversation').addEventListener('click', retryConversation);

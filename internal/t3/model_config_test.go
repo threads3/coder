@@ -264,3 +264,27 @@ func TestWriteModelConfigAtomicPermissions(t *testing.T) {
 		t.Fatalf("written file is not json: %v", err)
 	}
 }
+
+func TestSpaceModelLookup(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "operator-key")
+	t.Setenv("OPENAI_BASE_URL", "https://personal.invalid/v1")
+	root := t.TempDir()
+	dir := filepath.Join(root, "spaces", strings.Repeat("a", 32), "threads3")
+	if _, err := ResolveModelWithConfig(dir, "openai:new"); err == nil {
+		t.Fatal("team unexpectedly used operator credentials")
+	}
+	if _, err := ResolveModelWithConfig(filepath.Join(root, "threads3"), "openai:new"); err != nil {
+		t.Fatalf("personal credentials no longer work: %v", err)
+	}
+	model := ModelConfig{DefaultModel: "openai:team", Providers: map[string]ModelProviderConfig{"openai": {APIKey: "team-key", BaseURL: "https://team.invalid/v1"}}}
+	if err := WriteModelConfig(dir, model); err != nil {
+		t.Fatal(err)
+	}
+	lookup := modelLookup(dir, model, "openai")
+	if lookup("OPENAI_API_KEY") != "team-key" || lookup("OPENAI_BASE_URL") != "https://team.invalid/v1" || lookup("HOME") != "" {
+		t.Fatal("operator environment leaked into mounted space")
+	}
+	if _, err := ResolveModelWithConfig(dir, model.DefaultModel); err != nil {
+		t.Fatal(err)
+	}
+}

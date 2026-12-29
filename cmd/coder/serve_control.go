@@ -34,6 +34,7 @@ import (
 // These endpoints let a local operator register work created after startup and
 // submit one reviewed intake request without restarting the worker process.
 type serviceControl struct {
+	spaces           *spaceHub
 	team             *team.Store
 	links            *agentlink.Links
 	controlOnly      bool
@@ -1374,7 +1375,7 @@ func (c serviceControl) serviceInfo(w http.ResponseWriter, r *http.Request) {
 	if c.team != nil {
 		writeServiceJSON(w, 200, map[string]any{
 			"default_model": model, "model_source": source, "has_workers": true, "intake_receipts": true,
-			"git_clone": len(c.team.Config.Projects) > 0, "max_files": serviceUploadMaxCount, "max_file_bytes": serviceUploadMaxBytes,
+			"git_clone": !team.IsPersonal(r.Context()) && len(c.team.Config.Projects) > 0, "max_files": serviceUploadMaxCount, "max_file_bytes": serviceUploadMaxBytes,
 			"model_setup_required": err != nil, "model_pinned": true, "default_approval_mode": "ask",
 		})
 		return

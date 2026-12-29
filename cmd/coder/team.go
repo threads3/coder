@@ -103,6 +103,9 @@ func teamCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		}
 		defer unlock()
 		if op == "serve" {
+			if store.Config.Space != "" {
+				return fail(errors.New("this space is managed by its Coder host; start coder serve there"))
+			}
 			if workers < 1 {
 				return fail(errors.New("team service requires embedded workers"))
 			}
@@ -139,6 +142,10 @@ func teamCommand(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		}
 		if err = store.Recover(owner); err != nil {
 			return fail(err)
+		}
+		if store.Config.Space != "" {
+			fmt.Fprintf(stdout, "Restart the original coder serve host and open the private link in %q within 24 hours. Keep this file secret.\n", team.InvitePath(dir, owner))
+			return 0
 		}
 	}
 	fmt.Fprintf(stdout, "Team account %q is ready to activate. Start coder team serve --home %q and open the private link stored in %q within 24 hours. Keep this file secret.\n", owner, dir, team.InvitePath(dir, owner))

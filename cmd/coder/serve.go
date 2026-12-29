@@ -67,6 +67,13 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	return serveConfigured(ctx, args, stdout, stderr, nil)
 }
 
+func teamPolicy() ([]byte, error) {
+	return safety.Snapshot(safety.Policy{ToolRules: []safety.ToolRule{
+		{Tool: "*:outside_sandbox", Decision: "deny"},
+		{Tool: "check_page", Decision: "deny"},
+	}})
+}
+
 func serveConfigured(ctx context.Context, args []string, stdout, stderr io.Writer, shared *teamRuntime) int {
 	flags := flag.NewFlagSet("coder serve", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -149,10 +156,7 @@ func serveConfigured(ctx context.Context, args []string, stdout, stderr io.Write
 		if len(policySnapshot) != 0 || sandboxNetwork || len(sandboxReadRoots) != 0 {
 			return fail(errors.New("team mode requires the built-in workspace isolation policy"))
 		}
-		policySnapshot, err = safety.Snapshot(safety.Policy{ToolRules: []safety.ToolRule{
-			{Tool: "*:outside_sandbox", Decision: "deny"},
-			{Tool: "check_page", Decision: "deny"},
-		}})
+		policySnapshot, err = teamPolicy()
 		if err != nil {
 			return fail(err)
 		}
@@ -240,6 +244,9 @@ func serveConfigured(ctx context.Context, args []string, stdout, stderr io.Write
 	}
 	if shared != nil {
 		control.team = shared.server.Store
+	} else if tlsConfig == nil && *workers > 0 && validateLoopbackAddr(listener.Addr().String()) == nil {
+		control.spaces = newSpaceHub(ctx, state, listener.Addr().String(), stderr)
+		defer control.spaces.close()
 	}
 	// Embedded serve intentionally has no workspace filesystem watcher, but
 	// already admitted migration and provisioning rows cannot wait for a manual
@@ -352,6 +359,9 @@ func serveConfigured(ctx context.Context, args []string, stdout, stderr io.Write
 		close(retireWatchDone)
 	}
 	handler := control.handler(token, service.Handler())
+	if control.spaces != nil {
+		handler = control.spaces.wrap(handler, token)
+	}
 	if shared != nil {
 		handler = control.teamHandler(shared.server, token, handler)
 	} else if *browserApproval != "off" && tlsConfig == nil {

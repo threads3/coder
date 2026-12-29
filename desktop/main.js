@@ -164,8 +164,18 @@ function stopEmbeddedService() {
   if (serviceProcess && !serviceProcess.killed) serviceProcess.kill();
 }
 
-function installLoopbackAuth(url, token) {
+function installLoopbackAuth(window, url, token) {
   const serviceOrigin = url.origin;
+  const contents = window.webContents;
+  // The same listener now hosts team documents. Commit the authority of a
+  // top-level document only on a full navigation, never on history.pushState.
+  let personal = false;
+  contents.on('did-start-navigation', ({isSameDocument, isMainFrame}) => {
+    if (isMainFrame && !isSameDocument) personal = false;
+  });
+  contents.on('did-navigate', (_event, address) => {
+    personal = address.split(/[?#]/)[0] === serviceOrigin + '/coder/console/';
+  });
   session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
     let target;
     try {
@@ -175,7 +185,8 @@ function installLoopbackAuth(url, token) {
       return;
     }
     const apiPath = target.pathname.startsWith('/coder/v1/') || target.pathname.startsWith('/v1/');
-    if (target.origin === serviceOrigin && apiPath) {
+    if (personal && target.origin === serviceOrigin && apiPath && !contents.isDestroyed() &&
+        details.webContentsId === contents.id && details.frame === contents.mainFrame) {
       details.requestHeaders.Authorization = 'Bearer ' + token;
     }
     callback({ requestHeaders: details.requestHeaders });
@@ -230,7 +241,6 @@ async function boot() {
   if (!(await verifyDesktopService(serveURL, token))) {
     throw new Error('loopback service could not prove possession of the coder operator token; refusing desktop credential injection');
   }
-  installLoopbackAuth(serveURL, token);
 
   const window = new BrowserWindow({
     width: 1440,
@@ -250,6 +260,7 @@ async function boot() {
       allowRunningInsecureContent: false,
     },
   });
+  installLoopbackAuth(window, serveURL, token);
   installNavigationGuard(window, serveURL);
   if (process.platform === 'linux' || process.platform === 'darwin') {
     require('./cloud').installCloud({ BrowserWindow, dialog, ipcMain: require('electron').ipcMain }, window, serveURL.origin);

@@ -1,9 +1,9 @@
-/* Dedicated team listener only. Permissions are enforced again for each HTTP
+/* Managed accounts only. Permissions are enforced again for each HTTP
    request, independently of which controls are displayed. */
 body.team-leaving { visibility: hidden; }
 #tokenCard > :not(.connect-brand,.connect-copy,.team-login),
 .team-auth .topbar, .team-auth .view, #navModelLink, #clearTokenButton, [data-cloud-open],
-#agentChoice, #quickOptions, #quickModel, #setupNotice button, body:not(.team-projects) #projectToggle,
+#agentChoice, #quickOptions, #quickModel, #setupNotice button:not(#spaceModelSetup), body:not(.team-projects) #projectToggle,
 #detailTabDelivery, #detailTabOperations, #openTaskRecovery, .permission-control:not(.delivery-control),
 #chatDeliveryNudge:not(:has(#downloadChatFile:not([hidden]))), #openDeliveryButton, .patch-handoff,
 [data-team-role="viewer"] :is(#navCompose,#newConversationButton,#openTemplates,#quickIntakeForm,.home-suggestions,.starter-heading,#setupNotice,[data-scope="templates"]),

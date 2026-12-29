@@ -2361,6 +2361,7 @@ async function testLocalDefaults(parent, tmp, home, port, base) {
     await clickControl(cdp,'#browserPresetList button');
     await waitFor(() => cdp.evaluate(`!$('browserPresetList').querySelector('.browser-row') && !$('quickApproval').dataset.preset`), 'remove saved permissions');
     assert.equal(await cdp.evaluate(`state.selectedDetail.approval_mode`), 'auto', 'existing task permissions unchanged');
+    await testMountedSpaceSwitching(cdp);
     assert.deepEqual(cdp.exceptions, []);
     log('trusted browser permission review, isolated execution, no clone inheritance and removal validated');
   } finally {
@@ -2368,6 +2369,44 @@ async function testLocalDefaults(parent, tmp, home, port, base) {
     await parent.send('Target.closeTarget', {targetId});
     await parent.send('Page.bringToFront');
   }
+}
+
+// Local service workers and the actual remembered browser login exercise
+// the same switch as the desktop app, without a test-only auth shortcut.
+async function testMountedSpaceSwitching(cdp) {
+  const personal = await cdp.evaluate(`state.selected`);
+  await cdp.evaluate(`$('spaceSwitch').click()`);
+  const see = (script, label) => waitFor(() => cdp.evaluate(script), label);
+  await see(`$('spacePicker').open && !!$('spaceCreate')`, 'personal space menu');
+  await runAccessibilityScan(cdp, 'space menu');
+  await cdp.evaluate(`$('spaceCreate').click()`);
+  await runAccessibilityScan(cdp, 'create team space');
+  await cdp.evaluate(`(() => {
+    $('space-name').value = 'QA team';
+    $('space-password').value = crypto.randomUUID();
+    $('space-name').form.requestSubmit();
+  })()`);
+  await see(`document.body?.dataset.space && document.body.dataset.teamRole === 'admin' &&
+    state.serviceInfo?.model_setup_required && !!$('spaceModelSetup')`, 'isolated model setup');
+  const id = await cdp.evaluate(`mountedSpaceID`);
+  assert.match(id, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await cdp.evaluate(`[state.tasks.length,$('quickPrompt').value]`), [0,'']);
+  await cdp.evaluate(`(() => {
+    $('quickPrompt').value = 'Draft for QA only';
+    $('quickPrompt').dispatchEvent(new Event('input',{bubbles:true}));
+    $('spaceSwitch').click();
+  })()`);
+  await runAccessibilityScan(cdp, 'switch from a team');
+  await cdp.evaluate(`document.querySelector('#spacePicker [data-space="personal"]').click()`);
+  await see(`document.body?.dataset.spaces && typeof state !== 'undefined' &&
+    state.selected === '${personal}' && state.selectedDetail?.approval_mode === 'auto'`, 'resume personal task and permissions');
+  assert.notEqual(await cdp.evaluate(`$('quickPrompt').value`),'Draft for QA only');
+  await cdp.evaluate(`$('spaceSwitch').click()`);
+  await see(`!!document.querySelector('#spacePicker [data-space="${id}"]')`, 'saved team entry');
+  await cdp.evaluate(`document.querySelector('#spacePicker [data-space="${id}"]').click()`);
+  await see(`document.body?.dataset.space === '${id}' && document.getElementById('quickPrompt')?.value === 'Draft for QA only'`,
+    'restore team draft without a second login');
+  log('space creation, scoped model and drafts, personal task restoration validated');
 }
 
 async function testConsoleSettings(cdp) {
@@ -2564,6 +2603,13 @@ async function testTeamConsole(cdp, tmp, model) {
     await cdp.evaluate(`$('teamShare').querySelector('input[value=read]').click(); $('teamShare').querySelector('form').requestSubmit()`);
     await see(`!$('teamShare').open && state.selectedDetail.team.sharing === 'read'`, 'shared read-only task');
     const shared = await cdp.evaluate(`state.selected`);
+    await cdp.evaluate(`$('spaceSwitch').click(); document.querySelector('#spacePicker [data-space="personal"]').click()`);
+    await see(`document.body?.dataset.accountSpace && typeof state !== 'undefined' && state.serviceInfo && state.routeRestored`,
+      'account personal space');
+    assert.deepEqual(await cdp.evaluate(`[state.tasks.length, state.serviceInfo.git_clone, $('teamAccess').hidden]`),[0,false,true]);
+    await cdp.evaluate(`$('spaceSwitch').click(); document.querySelector('#spacePicker [data-space=""]').click()`);
+    await see(`document.body?.dataset.teamRole === 'admin' && !document.body.dataset.accountSpace &&
+      state.selected === '${shared}' && state.selectedDetail?.team?.sharing === 'read'`, 'restore shared conversation');
     await cdp.evaluate(`$('openSettings').click(); $('settingsTab-personal').click();
       $('settings-instructions').value = 'Admin preference';
       $('settings-instructions').dispatchEvent(new Event('input'));
@@ -3931,13 +3977,15 @@ async function main() {
       document.querySelector('#quickIntakeForm').requestSubmit();
     })()`);
     await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.task-row')].length`), 'task row', 15000);
+    // A provisional row can appear before the opening message is durable.
+    // Read the server title only after the conversation has its first message.
+    await waitFor(async () => await cdp.evaluate(`state.selectedDetail?.task_id === state.selected && !!document.querySelector('#revisionPrompt').getClientRects().length`), 'task detail');
+    await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.markdown-text .markdown-heading')].some((node) => node.textContent === 'Initial goal')`), 'opening prompt projection');
     const tasksAfterIntake = await apiRequest(baseURL, token, '/coder/v1/tasks');
     assert.equal((tasksAfterIntake.tasks || []).length, 1, 'quick intake creates exactly one task');
     assert.equal(tasksAfterIntake.tasks[0].opening_title, 'Initial goal', 'task list derives a compact title from the durable opening prompt');
     const intake = { task_id: tasksAfterIntake.tasks[0].task_id };
     assert.ok(intake.task_id, 'quick intake returns a selectable task');
-    await waitFor(async () => await cdp.evaluate(`state.selectedDetail?.task_id === state.selected && !!document.querySelector('#revisionPrompt').getClientRects().length`), 'task detail');
-    await waitFor(async () => await cdp.evaluate(`[...document.querySelectorAll('.markdown-text .markdown-heading')].some((node) => node.textContent === 'Initial goal')`), 'opening prompt projection');
     const openingState = await cdp.evaluate(`(() => ({
       missingError: document.querySelector('#transcriptList')?.textContent.includes('Transcript unavailable') || false,
       status: document.querySelector('.task-row .status-pill')?.textContent.trim() || '',

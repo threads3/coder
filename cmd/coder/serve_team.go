@@ -117,14 +117,23 @@ func (c serviceControl) teamHandler(h *team.Server, token string, next http.Hand
 	}), teamRoute)
 }
 
+// The receipt's storage key must not be interchangeable between two
+// workspaces belonging to the same authenticated account.
+func teamReceiptOwner(r *http.Request, me team.Account) string {
+	if team.IsPersonal(r.Context()) {
+		return "personal/" + me.ID
+	}
+	return me.ID
+}
+
 func (c serviceControl) teamIntake(r *http.Request, req *serviceIntakeRequest) bool {
 	me, ok := team.Actor(r.Context())
 	if !ok || req.RequestID == "" || req.Repo != "" || req.InPlace || req.IssueURL != "" || req.Model != "" ||
 		req.Placement != "" || req.BrowserPreset != "" || req.BaseCommit != "" || req.BaseBranch != "" || len(req.UploadIDs) > 0 ||
-		req.ApprovalMode != "" && req.ApprovalMode != "ask" || req.CloneURL != "" && !slices.Contains(c.team.Config.Projects, req.CloneURL) {
+		req.ApprovalMode != "" && req.ApprovalMode != "ask" || req.CloneURL != "" && (team.IsPersonal(r.Context()) || !slices.Contains(c.team.Config.Projects, req.CloneURL)) {
 		return false
 	}
-	req.teamOwner = me.ID
+	req.teamOwner = teamReceiptOwner(r, me)
 	req.ApprovalMode = "ask"
 	return true
 }

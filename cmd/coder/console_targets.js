@@ -707,7 +707,7 @@ async function reviewAgentInput(host, body, files) {
 // Keep only the target and request key across refreshes, never the prompt,
 // credential, model settings or file bytes. An absent receipt is inconclusive.
 const openingReceipt = (() => {
-  const storage = 'coder-intake-receipt-v1';
+  const storage = typeof spaceStorageKey === 'function' ? spaceStorageKey('coder-intake-receipt-v1') : 'coder-intake-receipt-v1';
   const records = new Map();
   const active = () => records.has(agentHosts.selected());
   const current = item => records.get(item.target) === item;

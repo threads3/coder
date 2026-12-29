@@ -51,6 +51,26 @@ type Config struct {
 	Name     string   `json:"name"`
 	Origin   string   `json:"origin"`
 	Projects []string `json:"projects,omitempty"`
+	Space    string   `json:"space,omitempty"`
+}
+
+var spaceID = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+// The mount is part of a space's identity. It is never selected by an
+// incoming header, a task identifier or a team member's display name.
+func (c Config) Mount() string {
+	if c.Space == "" {
+		return ""
+	}
+	return "/spaces/" + c.Space
+}
+
+func (c Config) consoleURL() string { return c.Origin + c.Mount() + "/coder/console/" }
+
+// SpaceHome also identifies the model configuration boundary before a
+// workspace's agent is constructed, even if its model file is absent.
+func SpaceHome(home string) bool {
+	return filepath.Base(filepath.Dir(home)) == "spaces" && spaceID.MatchString(filepath.Base(home))
 }
 
 // A service has one public origin, one authorization database and one
@@ -63,7 +83,7 @@ func (c Config) Validate() error {
 		u.Scheme == "https" && u.Port() == "443" || u.Scheme == "http" && u.Port() == "80" {
 		return errors.New("set a canonical HTTPS origin without a path or default port, or use numeric loopback HTTP")
 	}
-	if !label(c.Name) || len(c.Projects) > 64 {
+	if !label(c.Name) || len(c.Projects) > 64 || c.Space != "" && !spaceID.MatchString(c.Space) {
 		return errors.New("invalid team name or project list")
 	}
 	for _, p := range c.Projects {
@@ -175,6 +195,23 @@ func connect(home string) (*Store, error) {
 }
 
 func Init(home string, cfg Config, login string) error {
+	return initialize(home, cfg, login, nil, nil)
+}
+
+// InitSpace creates a new owner with their own password. Opening a space
+// later always requires a team session, including for the host operator.
+func InitSpace(home string, cfg Config, login, password string) error {
+	if !SpaceHome(home) || cfg.Space != filepath.Base(home) {
+		return errInvalid
+	}
+	salt, key, err := newPassword(password)
+	if err != nil {
+		return err
+	}
+	return initialize(home, cfg, login, salt, key)
+}
+
+func initialize(home string, cfg Config, login string, salt, key []byte) error {
 	if !filepath.IsAbs(home) || !username.MatchString(login) {
 		return errors.New("choose a new absolute home and a 2-48 character lowercase admin login")
 	}
@@ -203,12 +240,31 @@ func Init(home string, cfg Config, login string) error {
 		return err
 	}
 	id := opaque(16)
+	if len(key) != 0 {
+		return store.mutate(context.Background(), func(tx *sql.Tx) error {
+			if _, err := tx.Exec("INSERT INTO accounts(id,login,name,role,status,salt,password) VALUES(?,?,?,'admin','active',?,?)", id, login, login, salt, key); err != nil {
+				return err
+			}
+			return store.record(tx, id, "space.create", cfg.Name, "ok")
+		})
+	}
 	if _, err = store.db.Exec("INSERT INTO accounts(id,login,name,role,status) VALUES(?,?,?,'admin','recovering')", id, login, login); err != nil {
 		return err
 	}
 	store.Config = cfg
 	return store.Recover(login)
 }
+
+// Existing tasks and uploads stay in the team space. These additive indexes
+// mark only new account-owned work. A missing or failed migration must stop
+// startup instead of silently mixing the two views.
+const personalSchema = `
+CREATE TABLE IF NOT EXISTS personal_tasks (id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS personal_uploads (id TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE);
+CREATE TRIGGER IF NOT EXISTS prevent_personal_share BEFORE UPDATE OF sharing ON tasks
+WHEN NEW.sharing <> 'private' AND EXISTS(SELECT 1 FROM personal_tasks WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, 'personal task'); END;
+`
 
 func Open(home string) (*Store, error) {
 	s, err := connect(home)
@@ -220,6 +276,10 @@ func Open(home string) (*Store, error) {
 		json.Unmarshal([]byte(raw), &s.Config) != nil || s.Config.Validate() != nil {
 		s.Close()
 		return nil, errors.New("invalid or uninitialized team home")
+	}
+	if _, err := s.db.Exec(personalSchema); err != nil {
+		s.Close()
+		return nil, errors.New("cannot open personal space index")
 	}
 	return s, nil
 }
@@ -240,7 +300,7 @@ func (s *Store) Recover(login string) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	_, err = tmp.WriteString(s.Config.Origin + "/coder/console/#join=" + code + "\n")
+	_, err = tmp.WriteString(s.Config.consoleURL() + "#join=" + code + "\n")
 	closeErr := tmp.Close()
 	if err != nil || closeErr != nil {
 		return errors.New("could not write activation link")

@@ -4,7 +4,7 @@
 // Persist the operation before sending and look it up without submitting it
 // again. The operator must explicitly request any second write.
 function createRevisionReceipts() {
-  const key = 'coder-revision-receipts-v1';
+  const key = spaceStorageKey('coder-revision-receipts-v1');
   const records = new Map();
   const box = $('revisionReceipt');
   const checkButton = $('receiptCheck');
