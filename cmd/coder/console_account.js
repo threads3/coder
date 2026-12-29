@@ -333,6 +333,18 @@ function createCoderAccount() {
     }
   }
 
+  function siteLinks(parent) {
+    if (!info?.public_site) return;
+    const links=el('div','account-site-links');
+    for (const [page,title] of [['about',t('About Coder')],['privacy',t('Privacy policy')],['terms',t('Terms of service')]]) {
+      const a=el('a','',title);
+      a.href='/coder/account/'+page;
+      a.target='_blank';
+      a.rel='noopener noreferrer';
+      links.append(a);
+    }
+    parent.append(links);
+  }
   function signInHelp() {
     if (!info.local || info.providers.length!==1 || info.providers[0]!=='password') return;
     const help=el('details','account-help');
@@ -392,6 +404,7 @@ function createCoderAccount() {
       emailForm(false);
     }
     if (info.providers.includes('password')) content.append(btn(t('Use a username and password'),()=>password(false),'account-link','accountPassword'));
+    siteLinks(content);
   }
   function emailForm(link,resume=null,cancelVerify=null) {
     if (link && !resume) pane(t('Link email'),t('Use a mailbox you control. We will send you a one-time code.'),()=>methods());
@@ -855,6 +868,7 @@ function createCoderAccount() {
       member ? t('Continue as {name}',{name:info.person.name}) : signed?t('My spaces'):t('Sign in to Coder');
     entryButtons(offer,proceed,text,'accountTeamContinue');
     if (signed) offer.append(btn(t('Manage account'),()=>open(),'account-link'));
+    siteLinks(offer);
     const form=body.querySelector('#teamLogin');
     if (form) {
       const alternate=el('details','account-alternative');

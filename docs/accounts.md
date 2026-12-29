@@ -78,6 +78,35 @@
 
 回调要逐字匹配实际服务地址。登录窗口会自动返回原页面。桌面应用或弹窗被拦截时，按提示在系统浏览器完成验证，再将一次性确认码填回原窗口。Coder 不将 Google 或 GitHub 的访问令牌作为仓库凭据保存。强制 `sso_only` 时只允许组织登录，不能同时启用其他登录方式或挂载附加团队。
 
+### 为登录域名添加公开说明
+
+独立 HTTPS 服务可以在 `identity.json` 中添加可选的 `public_site` 对象。登录前也能访问这些页面，方便申请第三方登录时提供同一域名下的产品介绍和政策链接。保留原来的登录方式配置。以下联系地址和正文仅作占位，发布前请替换为运营者审核过的实际说明。
+
+```json
+{
+  "public_site": {
+    "name": "Coder",
+    "language": "zh-CN",
+    "description": "说明服务用途、主要功能和使用范围。",
+    "contact": "support@example.com",
+    "privacy": "说明收集哪些身份信息、用途、共享范围、保存及删除方式。",
+    "terms": "说明服务范围、使用规则和联系方式。"
+  }
+}
+```
+
+`language` 取 `zh-CN` 或 `en`，决定导航和页面语言。所有字段必填。正文使用纯文本，段落用 JSON 换行符 `\n`，不执行 HTML 或脚本。整个配置文件最多 16 KiB。只把可以直接对外公布的内容写进该对象，不要放入密钥、邀请链接和私有数据。
+
+重启并从未登录的浏览器分别检查以下地址，实际域名和端口以 `origin` 为准。
+
+| 用途 | 路径 |
+| --- | --- |
+| 应用首页 | `/coder/account/about` |
+| 隐私政策 | `/coder/account/privacy` |
+| 服务条款 | `/coder/account/terms` |
+
+原来的 `/coder/console/` 仍是登录和打开工作区的入口。以上页面不读取任务、成员或会话数据。未配置 `public_site` 时不提供这三页。Google 正式发布还要按[应用首页要求](https://developers.google.com/identity/protocols/oauth2/policies)和[品牌验证说明](https://developers.google.com/identity/protocols/oauth2/production-readiness/brand-verification)核对域名、授权范围、数据处理和对外信息。
+
 ## 在同一服务上增加团队
 
 已有主团队的情况下，停止该服务再执行以下命令，保留原来的主目录和启动参数。不要重复初始化主团队。

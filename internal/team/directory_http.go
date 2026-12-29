@@ -129,6 +129,9 @@ func (d *Directory) snapshot(r *http.Request) (map[string]any, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	out := map[string]any{"providers": d.providers, "local": d.local, "allow_devices": d.grants != nil}
+	if d.publicSite != nil {
+		out["public_site"] = true
+	}
 	if d.server != nil {
 		out["account_server"] = d.server.issuer
 	}
@@ -316,6 +319,14 @@ func (d *Directory) Wrap(next http.Handler) http.Handler {
 		}
 		if len(r.Header.Values("Authorization")) != 0 {
 			failure(w, errDenied)
+			return
+		}
+		if d.publicSite != nil && (path == "about" || path == "privacy" || path == "terms") {
+			if (r.Method != "GET" && r.Method != "HEAD") || r.URL.RawQuery != "" || r.URL.ForceQuery {
+				failure(w, errDenied)
+				return
+			}
+			d.publicSite.serve(w, r, path)
 			return
 		}
 		if id, ok := strings.CutPrefix(path, "external/"); ok && r.Method == "GET" {
