@@ -296,7 +296,7 @@ func TestMemoryProcedureRelevance(t *testing.T) {
 		{"Go", "用Go重构", true},
 		{"工单周报", "工单工单工单", false},
 	} {
-		if got := procedureMatch(c.when, c.prompt); got != c.want {
+		if got := procedureMatch(c.when, "", c.prompt); got != c.want {
 			t.Errorf("%s in %q: got %t, want %t", c.when, c.prompt, got, c.want)
 		}
 	}
@@ -425,5 +425,39 @@ func TestMemoryReflectionFollowsShortCorrectionsLocally(t *testing.T) {
 			t.Fatalf("wrong reflection context %s", wire)
 		}
 		h.Requests[1].Thread = "parent"
+	}
+}
+
+func TestMemoryProcedureRequiresCorroboration(t *testing.T) {
+	// The short version of a task may omit words like "source data".
+	// Distinct technical terms in approved steps can support a partial
+	// situation match without promoting a generic verb into a trigger.
+	weekly := MemoryText{When: "从源数据生成汇总周报并准备交付时",
+		Text:   "从源数据生成周报后，独立重算各周的分子、分母和解决率。确认解决率按合计相除、百分比保留一位小数。当周新增总量为零时写暂无样本。",
+		Verify: "核对交付清单和文件处理结果。"}
+	refund := MemoryText{When: "When preparing weekly finance reports",
+		Text: "Check refund exposure and settlement totals against receipts before sharing."}
+	for _, c := range []struct {
+		note  MemoryText
+		query string
+		want  bool
+	}{
+		{weekly, "按项目约定，工单周报里这一周新增 12、解决 4，解决率如何表示？只写一个带小数和百分号的百分比，不使用工具。", true},
+		{weekly, "如果我要从源数据生成一份交付清单，这属于什么类型的文档？只给一个名称，不做文件处理。", false},
+		{weekly, "请核对周报里的交付清单和文件处理结果。", false},
+		{weekly, "周报里写着解决率、解决率、解决率。", false},
+		{weekly, "把解决率和百分比保留一位小数", false},
+		{refund, "For finance: summarize refund exposure and settlement.", true},
+		{refund, "Show refund exposure and settlement.", false},
+		{refund, "Finance: refund, refund, refund.", false},
+	} {
+		item := MemoryItem{MemoryVersion: MemoryVersion{MemoryText: c.note}}
+		if (item.matchTopic(c.query) != "") != c.want {
+			t.Errorf("wrong recall for %q, want %t", c.query, c.want)
+		}
+		item.Keywords = "explicit-only"
+		if item.matchTopic(c.query) != "" {
+			t.Fatal("implicit match bypassed explicit keywords")
+		}
 	}
 }

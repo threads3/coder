@@ -51,10 +51,10 @@ func continueMemoryTopic(query string, previous []string) bool {
 // domain. This never affects explicit keywords or an exact description.
 var situationFiller = regexp.MustCompile(`\b(?:the|and|for|when|to|of|in|on|from|with|using|generate|generating|create|creating|prepare|preparing|deliver|delivering)\b|(?:生成|使用|创建|准备|交付|根据|进行|需要|^从|的|并且|时$)`)
 
-// Match only the reviewed description, never the steps, proof, history
-// or model output. Count independent fragments: the two overlapping
-// bigrams of a three-character word provide only one piece of evidence.
-func procedureMatch(when, query string) bool {
+// Applicability always needs a match in the reviewed situation. On a
+// partial match, distinct details in approved steps may corroborate it.
+// Never use the verification text, source quote, transcript or tool output.
+func procedureMatch(when, steps, query string) bool {
 	when, query = strings.ToLower(when), strings.ToLower(query)
 	if when == "" || query == "" {
 		return false
@@ -69,10 +69,26 @@ func procedureMatch(when, query string) bool {
 	if description != when && utf8.RuneCountInString(description) > 1 && containsMemoryTerm(query, description) {
 		return true
 	}
+	matched, terms := procedureOverlap(description, query, "", 2)
+	need := min(4, max(2, (terms+4)/5))
+	if matched >= need {
+		return true
+	}
+	if matched == 0 || steps == "" {
+		return false
+	}
+	details := situationFiller.ReplaceAllString(strings.ToLower(steps), " ")
+	support, _ := procedureOverlap(details, query, when, 3)
+	return support >= max(2, need-matched)
+}
+
+// Count non-overlapping matches only once. Corroborating fragments must
+// add information beyond the situation, not repeat the same words.
+func procedureOverlap(text, query, exclude string, width int) (int, int) {
 	terms := map[string]bool{}
 	matched := 0
 	check := func(term string) bool {
-		if terms[term] {
+		if terms[term] || strings.Contains(exclude, term) {
 			return false
 		}
 		terms[term] = true
@@ -85,33 +101,36 @@ func procedureMatch(when, query string) bool {
 	isCJK := func(r rune) bool {
 		return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul)
 	}
-	var prev rune
-	var word strings.Builder
+	var run, word []rune
 	flush := func() {
-		if word.Len() > 1 {
-			check(word.String())
+		if len(word) >= width && (exclude == "" || slices.ContainsFunc(word, unicode.IsLetter)) {
+			check(string(word))
 		}
-		word.Reset()
+		word = word[:0]
 	}
-	for _, r := range description {
-		switch {
-		case isCJK(r):
+	for _, r := range text {
+		if isCJK(r) {
 			flush()
-			if prev != 0 && check(string([]rune{prev, r})) {
-				prev = 0
-			} else {
-				prev = r
+			run = append(run, r)
+			if len(run) == width {
+				if check(string(run)) {
+					run = run[:0]
+				} else {
+					copy(run, run[1:])
+					run = run[:width-1]
+				}
 			}
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			prev = 0
-			word.WriteRune(r)
-		default:
-			prev = 0
+			continue
+		}
+		run = run[:0]
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			word = append(word, r)
+		} else {
 			flush()
 		}
 	}
 	flush()
-	return matched >= min(4, max(2, (len(terms)+4)/5))
+	return matched, len(terms)
 }
 
 func (m MemoryItem) matchTopic(q string) string {
@@ -120,7 +139,7 @@ func (m MemoryItem) matchTopic(q string) string {
 			return "keywords"
 		}
 	} else if m.When != "" {
-		if procedureMatch(m.When, q) {
+		if procedureMatch(m.When, m.Text, q) {
 			return "situation"
 		}
 	} else {
