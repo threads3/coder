@@ -76,6 +76,7 @@ class CDPConnection {
     this.url = url;
     this.nextID = 1;
     this.pending = new Map();
+    this.downloads = new Map();
     this.exceptions = [];
     this.consoleErrors = [];
   }
@@ -114,6 +115,13 @@ class CDPConnection {
       else pending.resolve(message.result || {});
       return;
     }
+    if (message.method === 'Browser.downloadWillBegin') {
+      this.downloads.set(message.params.guid, {name: message.params.suggestedFilename});
+    }
+    if (message.method === 'Browser.downloadProgress') {
+      const entry = this.downloads.get(message.params.guid);
+      if (entry && message.params.state !== 'inProgress') entry.state = message.params.state;
+    }
     if (message.method === 'Network.requestWillBeSent' && message.params.request.url.includes('preview-must-not-load')) {
       this.previewNetwork.push(message.params.request.url);
     }
@@ -137,6 +145,16 @@ class CDPConnection {
       this.pending.set(id, { resolve, reject, timer });
       this.ws.send(payload);
     });
+  }
+
+  async downloadedFile(file, description) {
+    // Chrome may reserve the final filename before writing the payload.
+    // Consume each completed download once, even for a repeated filename.
+    const name = path.basename(file);
+    const [guid, entry] = await waitFor(() => [...this.downloads].find(([, d]) => d.name === name && d.state), description);
+    this.downloads.delete(guid);
+    assert.equal(entry.state, 'completed', description);
+    return waitFor(() => fs.readFileSync(file), description);
   }
 
   async evaluate(expression) {
@@ -1921,15 +1939,15 @@ async function testFileHandoff(cdp, base, token, tmp) {
   const viewport = await cdp.evaluate(`({ width:innerWidth, height:innerHeight, deviceScaleFactor:1, mobile:false })`);
   const folder = path.join(tmp, 'chat-downloads');
   fs.mkdirSync(folder);
-  await cdp.send('Browser.setDownloadBehavior', { behavior:'allow', downloadPath:folder });
+  await cdp.send('Browser.setDownloadBehavior', { behavior:'allow', downloadPath:folder, eventsEnabled:true });
   try {
     await cdp.send('Emulation.setDeviceMetricsOverride', { width:390, height:844, deviceScaleFactor:1, mobile:true });
     await waitFor(() => cdp.evaluate(`$('studioPane').hidden && !!$('downloadChatFile').offsetWidth`), 'mobile delivery actions');
     assert.equal(await cdp.evaluate(`document.querySelector('.delivery-control').checkVisibility()`), false, 'no steering menu at rest');
     await cdp.evaluate(`$('downloadChatFile').scrollIntoView({ block:'center' })`);
     await clickControl(cdp, '#downloadChatFile');
-    await waitFor(() => fs.existsSync(path.join(folder, 'result.csv')), 'current file from chat');
-    assert.equal(fs.readFileSync(path.join(folder, 'result.csv'), 'utf8'), 'score\n37\n');
+    const csv = await cdp.downloadedFile(path.join(folder, 'result.csv'), 'current file from chat');
+    assert.equal(csv.toString('utf8'), 'score\n37\n');
     await clickControl(cdp, '#openDeliveryButton');
     await waitFor(() => cdp.evaluate(`!!$('studioBody').querySelector('.file-preview-table')`), 'one-click preview');
     assert.equal(await cdp.evaluate(`$('studioBody').querySelector('.studio-filename')?.textContent`), 'result.csv');
@@ -6681,7 +6699,7 @@ async function main() {
     assert.notEqual(later, original);
     const downloads = path.join(tmp, 'downloads');
     fs.mkdirSync(downloads);
-    await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
+    await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads, eventsEnabled: true });
     await waitFor(async () => {
       await cdp.evaluate('refreshDetail(false)');
       return cdp.evaluate(`!!document.querySelector('#studioBody .file-version option[data-version]') &&
@@ -6690,8 +6708,8 @@ async function main() {
     try {
       fs.writeFileSync(report, later);
       await cdp.evaluate(`document.querySelector('#studioBody .download-file').click()`);
-      await waitFor(async () => fs.existsSync(path.join(downloads, 'report.csv')), 'download from visible preview');
-      assert.equal(fs.readFileSync(path.join(downloads, 'report.csv'), 'utf8'), original);
+      const previewCSV = await cdp.downloadedFile(path.join(downloads, 'report.csv'), 'download from visible preview');
+      assert.equal(previewCSV.toString('utf8'), original);
       await cdp.evaluate(`document.querySelector('[data-studio="preview"]').click()`);
       await waitFor(async () => cdp.evaluate(`document.querySelector('#studioBody table')?.textContent.includes('North195')`), 'reopened live file');
       await cdp.evaluate(`document.querySelector('#studioBody .compare-file').click()`);
@@ -6731,8 +6749,8 @@ async function main() {
       const number = await cdp.evaluate(`document.querySelector('#studioBody .download-file').dataset.version`);
       await cdp.evaluate(`document.querySelector('#studioBody .download-file').click()`);
       const past = path.join(downloads, 'report-v' + number + '.csv');
-      await waitFor(async () => fs.existsSync(past), 'actual historical download');
-      assert.equal(fs.readFileSync(past, 'utf8'), original);
+      const previousCSV = await cdp.downloadedFile(past, 'actual historical download');
+      assert.equal(previousCSV.toString('utf8'), original);
       assert.equal(fs.readFileSync(report, 'utf8'), later);
       // Correct CSV structure does not prove that a reported rate survived
       // a revision. Read actual workspace bytes with an outdated total.
@@ -6798,8 +6816,7 @@ async function main() {
       await waitFor(async () => cdp.evaluate(`document.querySelector('#detailContent').classList.contains('studio-wide')`), 'restore split workspace');
       await cdp.evaluate(`document.querySelector('.bundle-download').click()`);
       const zipPath = path.join(downloads, 'coder-files-v' + number + '.zip');
-      await waitFor(async () => fs.existsSync(zipPath), 'bundle ZIP saved through browser');
-      const archive = fs.readFileSync(zipPath);
+      const archive = await cdp.downloadedFile(zipPath, 'bundle ZIP saved through browser');
       assert.equal(archive.readUInt32LE(), 0x04034b50);
       assert.ok(archive.includes('report.csv') && archive.includes('studio.css'));
       // File persistence and the native dialog close event run independently.
@@ -6827,11 +6844,11 @@ async function main() {
       })()`), [false, false, number]);
       const savedDownloads = path.join(downloads, 'results');
       fs.mkdirSync(savedDownloads);
-      await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: savedDownloads });
+      await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: savedDownloads, eventsEnabled: true });
       await cdp.evaluate(`${resultRow}.querySelector('.download-file').click()`);
       const saved = path.join(savedDownloads, path.basename(past));
-      await waitFor(async () => fs.existsSync(saved), 'historical Results download');
-      assert.equal(fs.readFileSync(saved, 'utf8'), original);
+      const savedCSV = await cdp.downloadedFile(saved, 'historical Results download');
+      assert.equal(savedCSV.toString('utf8'), original);
       await selectResultVersion(0);
       await waitFor(async () => cdp.evaluate(`${resultRow}.nextElementSibling.textContent.includes('North195')`), 'current Results preview');
       const prepared = await cdp.evaluate(`(() => {
