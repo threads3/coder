@@ -33,7 +33,7 @@ type reflectionPacket struct {
 	supersede string
 	sources   []string
 	ids       []string
-	previous  string // local matching only, never part of the provider request
+	previous  []string // local matching only, never part of the provider request
 	message   string
 	task      string
 }
@@ -61,14 +61,14 @@ func reflectionSource(history ProjectHistory, t MemoryTask) (reflectionPacket, e
 		return reflectionPacket{}, ErrMemorySource
 	}
 	p := reflectionPacket{task: t.ID, Project: t.Project.Key != "", Request: text, message: row.ID}
-	// Short follow-up corrections often omit the topic. Match the same
-	// two user messages as recall, but do not send the previous one or
-	// let a previous turn supply the quotation supporting a new rule.
-	if len(history.Requests) > 1 {
-		prev := history.Requests[len(history.Requests)-2]
-		if prev.Task == t.ID && prev.Thread == t.Thread && prev.State == ServiceOperatorMessageAdmitted {
-			p.previous = memoryTopicQuery(prev.OperatorPrompt)
+	// Mirror the local topic window without sending the prior messages
+	// or treating an unselected turn as evidence for a new rule.
+	for i := len(history.Requests) - 2; i >= 0 && continueMemoryTopic(text, p.previous); i-- {
+		prev := history.Requests[i]
+		if prev.Task != t.ID || prev.Thread != t.Thread || prev.State != ServiceOperatorMessageAdmitted {
+			break
 		}
+		p.previous = append(p.previous, memoryTopicQuery(prev.OperatorPrompt))
 	}
 	if history.verified {
 		for _, check := range history.Checks {

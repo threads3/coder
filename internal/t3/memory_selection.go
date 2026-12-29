@@ -35,6 +35,18 @@ func (b MemoryBook) canPrioritize(m MemoryItem, s MemorySession, now time.Time) 
 // to the agent. An explicit topic in the new turn always wins.
 var memoryContinuation = regexp.MustCompile(`(?i)^(?:(?:请|麻烦|能否|以后|这次|还是|那就|那)?(?:继续|再|改成|改为|换成|调整为|上面|前面|之前|刚才|同样|更正|按这个|照这个|不对|上一|这个|这样|其余|其他不变)|(?:again|continue|instead|shorter|longer|same|that|this|revise|redo|change it|make it|make that|try again|go on)\b)`)
 
+// Read at most three preceding operator turns, newest first. Stop after
+// including the first non-elliptic request, even if no note matches it.
+func continueMemoryTopic(query string, previous []string) bool {
+	if len(previous) >= 3 {
+		return false
+	}
+	if len(previous) != 0 {
+		query = previous[len(previous)-1]
+	}
+	return utf8.RuneCountInString(query) <= 96 && memoryContinuation.MatchString(query)
+}
+
 // Discount boilerplate in a situation description, independently of the
 // domain. This never affects explicit keywords or an exact description.
 var situationFiller = regexp.MustCompile(`\b(?:the|and|for|when|to|of|in|on|from|with|using|generate|generating|create|creating|prepare|preparing|deliver|delivering)\b|(?:生成|使用|创建|准备|交付|根据|进行|需要|^从|的|并且|时$)`)
@@ -118,13 +130,13 @@ func (m MemoryItem) matchTopic(q string) string {
 }
 
 func (b MemoryBook) recall(s MemorySession, query string, now time.Time) []MemoryItem {
-	return b.selectMemories(s, query, "", now)
+	return b.selectMemories(s, query, nil, now)
 }
 
 // Keep recall bounded. Only approved fields of the selected version
 // travel with the active guidance. An explicit selection is still subject
 // to scope, pause, expiry, feedback, and version checks on every call.
-func (b MemoryBook) selectMemories(s MemorySession, query, previous string, now time.Time) []MemoryItem {
+func (b MemoryBook) selectMemories(s MemorySession, query string, previous []string, now time.Time) []MemoryItem {
 	if b.Paused || !s.Enabled {
 		return nil
 	}
@@ -149,12 +161,21 @@ func (b MemoryBook) selectMemories(s MemorySession, query, previous string, now 
 		}
 		candidates = append(candidates, m)
 	}
-	follow := !hasTopic && previous != "" && utf8.RuneCountInString(query) <= 96 && memoryContinuation.MatchString(query)
+	// Stop on the closest matching topic for the entire set. Looking back
+	// independently per item can resurrect a topic the user already left.
+	for _, topic := range previous {
+		if hasTopic {
+			break
+		}
+		for i, m := range candidates {
+			if m.match == "" && m.matchTopic(topic) != "" {
+				candidates[i].match = "followup"
+				hasTopic = true
+			}
+		}
+	}
 	var hits []hit
 	for _, m := range candidates {
-		if m.match == "" && follow && m.matchTopic(previous) != "" {
-			m.match = "followup"
-		}
 		if m.match == "" {
 			continue
 		}

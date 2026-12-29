@@ -49,9 +49,22 @@ func memoryTopicQuery(text string) string {
 	return commandExcerpt(memoryOperatorText(text), 600, 250, "")
 }
 
+// Match the actual instruction, not product guidance such as "GitHub" or
+// "work in progress". Do not split on a marker embedded in operator text.
+func modelMessageTopic(m schema.Message) string {
+	text := schema.Text(m.Content)
+	if rest, ok := strings.CutPrefix(text, RevisionPreamble); ok {
+		text = rest
+	} else {
+		text = strings.TrimPrefix(text, SteeringPreamble)
+	}
+	return memoryTopicQuery(text)
+}
+
 func (b MemoryBook) rememberedRequest(req *agent.ModelRequest, session MemorySession, now time.Time) (*agent.ModelRequest, []MemoryItem) {
 	last := -1
-	var query, previous string
+	var query string
+	var previous []string
 	for i := len(req.Messages) - 1; i >= 0; i-- {
 		m := req.Messages[i]
 		if !isSemanticReviewUserBoundary(m) {
@@ -59,11 +72,13 @@ func (b MemoryBook) rememberedRequest(req *agent.ModelRequest, session MemorySes
 		}
 		if last < 0 {
 			last = i
-			query = memoryTopicQuery(schema.Text(m.Content))
-			continue
+			query = modelMessageTopic(m)
+		} else {
+			previous = append(previous, modelMessageTopic(m))
 		}
-		previous = memoryTopicQuery(schema.Text(m.Content))
-		break
+		if !continueMemoryTopic(query, previous) {
+			break
+		}
 	}
 	if last < 0 {
 		return req, nil

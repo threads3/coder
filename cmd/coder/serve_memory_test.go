@@ -160,6 +160,7 @@ func TestMemoryReviewAndRecallAcrossTasks(t *testing.T) {
 		}
 	}
 	var lastMessage string
+	var active serviceIntakeResponse
 	run := func(repo, prompt, mode string, want bool) string {
 		t.Helper()
 		var r serviceIntakeResponse
@@ -177,6 +178,7 @@ func TestMemoryReviewAndRecallAcrossTasks(t *testing.T) {
 		if err != nil || len(rows) != 1 || rows[0].OperatorPrompt != prompt || strings.Contains(rows[0].Prompt, "Previously approved notes") {
 			t.Fatalf("polluted user message: %v, %v", rows, err)
 		}
+		active = r
 		lastMessage = r.OperatorMessageID
 		return endpoint + "?task_id=" + r.TaskID + "&thread_id=" + url.QueryEscape(r.Thread)
 	}
@@ -222,6 +224,20 @@ func TestMemoryReviewAndRecallAcrossTasks(t *testing.T) {
 	request("GET", matched, nil, 200, &used)
 	if used.Session == nil || len(used.Session.Used) != 1 || used.Session.Used[0].ID != v.Items[0].ID {
 		t.Fatalf("missing usage: %+v", used)
+	}
+	// A real revision includes the operator guidance prefix. It must reach
+	// the provider intact without changing how a short follow-up is matched.
+	var revision serviceReviseResponse
+	request("POST", "/coder/v1/tasks/"+active.TaskID+"/revise", map[string]string{
+		"prompt": "再短些", "thread_id": active.Thread, "idempotency_key": strings.Repeat("d", 32),
+	}, 202, &revision)
+	select {
+	case raw := <-calls:
+		if !strings.Contains(raw, preference) || !strings.Contains(raw, "Operator revision instruction:") || !strings.Contains(raw, "再短些") {
+			t.Fatal("wrapped follow-up lost its topic or its original instruction")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("revision was not sent to the model")
 	}
 	run(b, "汇总金额", "use", false)
 	run(a, "汇总金额", "", false)

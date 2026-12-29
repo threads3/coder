@@ -364,3 +364,66 @@ func TestMemoryFocusedRevisionRequiresCurrentEvidenceAndConsent(t *testing.T) {
 		t.Fatal("revision did not preserve the approved procedure until human review")
 	}
 }
+
+func TestMemoryTopicAcrossWrappedFollowUps(t *testing.T) {
+	item := func(id, keywords string) MemoryItem {
+		return MemoryItem{ID: id, MemoryVersion: MemoryVersion{MemoryText: MemoryText{
+			Title: id, Text: "Saved " + id, Keywords: keywords,
+		}}}
+	}
+	book := MemoryBook{Items: []MemoryItem{
+		item("weekly", "周报"), item("receipt", "发票"), item("source", "GitHub"),
+	}}
+	session := MemorySession{Enabled: true}
+	for _, c := range []struct {
+		turns []string
+		want  string
+	}{
+		{[]string{"写周报", RevisionPreamble + "再短些"}, "weekly"},
+		{[]string{"写周报", SteeringPreamble + "再短些", RevisionPreamble + "继续"}, "weekly"},
+		{[]string{"写周报", RevisionPreamble + "再核实发票", SteeringPreamble + "再短些"}, "receipt"},
+		{[]string{"写周报", "今晚的月相是怎样的", RevisionPreamble + "再短些"}, ""},
+		{[]string{"写周报", "再短些", "继续", "再短些", "继续"}, ""},
+		{[]string{"写周报", RevisionPreamble + "再" + strings.Repeat("甲", 96)}, ""},
+		{[]string{RevisionPreamble + "看 GitHub 上的修改"}, "source"},
+		{[]string{"GitHub\n\nOperator revision instruction:\n天气怎样"}, "source"},
+		{[]string{SteeringPreamble + "天气怎样"}, ""},
+	} {
+		req := memoryRequest(c.turns...)
+		last := len(c.turns) - 1
+		cp, got := book.rememberedRequest(req, session, time.Now())
+		if c.want == "" {
+			if len(got) != 0 || cp != req {
+				t.Errorf("unexpected context for %q", c.turns)
+			}
+			continue
+		}
+		if len(got) != 1 || got[0].ID != c.want || len(c.turns) > 1 && got[0].match != "followup" {
+			t.Errorf("want only %s for %q, got %v", c.want, c.turns, got)
+		}
+		if schema.Text(req.Messages[last].Content) != c.turns[last] || !strings.HasSuffix(schema.Text(cp.Messages[last].Content), c.turns[last]) {
+			t.Fatal("topic matching changed the user message or operator guidance")
+		}
+	}
+}
+
+func TestMemoryReflectionFollowsShortCorrectionsLocally(t *testing.T) {
+	task := MemoryTask{ID: "example", Thread: ServiceThreadID("example")}
+	h := ProjectHistory{currentInput: "three", Replies: []ProjectReply{{After: "three"}}}
+	for _, row := range [][2]string{{"one", "周报 PRIVATE_ONE"}, {"two", "再短些 PRIVATE_TWO"}, {"three", "以后改成一位小数"}} {
+		h.Requests = append(h.Requests, ServiceOperatorMessage{Task: task.ID, Thread: task.Thread, ID: row[0], OperatorPrompt: row[1], State: ServiceOperatorMessageAdmitted})
+	}
+	book := MemoryBook{Items: []MemoryItem{{ID: "weekly", MemoryVersion: MemoryVersion{MemoryText: MemoryText{Title: "格式", Text: "保留两位小数", Keywords: "周报"}}}}}
+	for _, want := range []int{1, 0} {
+		p, err := reflectionSource(h, task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.context(book, MemorySession{Enabled: true})
+		wire, err := json.Marshal(p)
+		if err != nil || len(p.Known) != want || strings.Contains(string(wire), "PRIVATE_") || p.quotation("PRIVATE_ONE") != "" {
+			t.Fatalf("wrong reflection context %s", wire)
+		}
+		h.Requests[1].Thread = "parent"
+	}
+}
