@@ -296,7 +296,7 @@ func TestMemoryProcedureRelevance(t *testing.T) {
 		{"Go", "用Go重构", true},
 		{"工单周报", "工单工单工单", false},
 	} {
-		if got := procedureMatch(c.when, c.prompt); got != c.want {
+		if got := procedureMatch(c.when, "", c.prompt); got != c.want {
 			t.Errorf("%s in %q: got %t, want %t", c.when, c.prompt, got, c.want)
 		}
 	}
@@ -362,5 +362,102 @@ func TestMemoryFocusedRevisionRequiresCurrentEvidenceAndConsent(t *testing.T) {
 	}
 	if b.propose(p, project, []reflectionDraft{d}, now) != 1 || len(b.Suggestions) != 2 || b.Suggestions[0].Replaces != "m" || b.Suggestions[0].Base != 2 || b.Suggestions[1].ID != "other" || b.Items[0].Text != method.Text {
 		t.Fatal("revision did not preserve the approved procedure until human review")
+	}
+}
+
+func TestMemoryTopicAcrossWrappedFollowUps(t *testing.T) {
+	item := func(id, keywords string) MemoryItem {
+		return MemoryItem{ID: id, MemoryVersion: MemoryVersion{MemoryText: MemoryText{
+			Title: id, Text: "Saved " + id, Keywords: keywords,
+		}}}
+	}
+	book := MemoryBook{Items: []MemoryItem{
+		item("weekly", "周报"), item("receipt", "发票"), item("source", "GitHub"),
+	}}
+	session := MemorySession{Enabled: true}
+	for _, c := range []struct {
+		turns []string
+		want  string
+	}{
+		{[]string{"写周报", RevisionPreamble + "再短些"}, "weekly"},
+		{[]string{"写周报", SteeringPreamble + "再短些", RevisionPreamble + "继续"}, "weekly"},
+		{[]string{"写周报", RevisionPreamble + "再核实发票", SteeringPreamble + "再短些"}, "receipt"},
+		{[]string{"写周报", "今晚的月相是怎样的", RevisionPreamble + "再短些"}, ""},
+		{[]string{"写周报", "再短些", "继续", "再短些", "继续"}, ""},
+		{[]string{"写周报", RevisionPreamble + "再" + strings.Repeat("甲", 96)}, ""},
+		{[]string{RevisionPreamble + "看 GitHub 上的修改"}, "source"},
+		{[]string{"GitHub\n\nOperator revision instruction:\n天气怎样"}, "source"},
+		{[]string{SteeringPreamble + "天气怎样"}, ""},
+	} {
+		req := memoryRequest(c.turns...)
+		last := len(c.turns) - 1
+		cp, got := book.rememberedRequest(req, session, time.Now())
+		if c.want == "" {
+			if len(got) != 0 || cp != req {
+				t.Errorf("unexpected context for %q", c.turns)
+			}
+			continue
+		}
+		if len(got) != 1 || got[0].ID != c.want || len(c.turns) > 1 && got[0].match != "followup" {
+			t.Errorf("want only %s for %q, got %v", c.want, c.turns, got)
+		}
+		if schema.Text(req.Messages[last].Content) != c.turns[last] || !strings.HasSuffix(schema.Text(cp.Messages[last].Content), c.turns[last]) {
+			t.Fatal("topic matching changed the user message or operator guidance")
+		}
+	}
+}
+
+func TestMemoryReflectionFollowsShortCorrectionsLocally(t *testing.T) {
+	task := MemoryTask{ID: "example", Thread: ServiceThreadID("example")}
+	h := ProjectHistory{currentInput: "three", Replies: []ProjectReply{{After: "three"}}}
+	for _, row := range [][2]string{{"one", "周报 PRIVATE_ONE"}, {"two", "再短些 PRIVATE_TWO"}, {"three", "以后改成一位小数"}} {
+		h.Requests = append(h.Requests, ServiceOperatorMessage{Task: task.ID, Thread: task.Thread, ID: row[0], OperatorPrompt: row[1], State: ServiceOperatorMessageAdmitted})
+	}
+	book := MemoryBook{Items: []MemoryItem{{ID: "weekly", MemoryVersion: MemoryVersion{MemoryText: MemoryText{Title: "格式", Text: "保留两位小数", Keywords: "周报"}}}}}
+	for _, want := range []int{1, 0} {
+		p, err := reflectionSource(h, task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.context(book, MemorySession{Enabled: true})
+		wire, err := json.Marshal(p)
+		if err != nil || len(p.Known) != want || strings.Contains(string(wire), "PRIVATE_") || p.quotation("PRIVATE_ONE") != "" {
+			t.Fatalf("wrong reflection context %s", wire)
+		}
+		h.Requests[1].Thread = "parent"
+	}
+}
+
+func TestMemoryProcedureRequiresCorroboration(t *testing.T) {
+	// The short version of a task may omit words like "source data".
+	// Distinct technical terms in approved steps can support a partial
+	// situation match without promoting a generic verb into a trigger.
+	weekly := MemoryText{When: "从源数据生成汇总周报并准备交付时",
+		Text:   "从源数据生成周报后，独立重算各周的分子、分母和解决率。确认解决率按合计相除、百分比保留一位小数。当周新增总量为零时写暂无样本。",
+		Verify: "核对交付清单和文件处理结果。"}
+	refund := MemoryText{When: "When preparing weekly finance reports",
+		Text: "Check refund exposure and settlement totals against receipts before sharing."}
+	for _, c := range []struct {
+		note  MemoryText
+		query string
+		want  bool
+	}{
+		{weekly, "按项目约定，工单周报里这一周新增 12、解决 4，解决率如何表示？只写一个带小数和百分号的百分比，不使用工具。", true},
+		{weekly, "如果我要从源数据生成一份交付清单，这属于什么类型的文档？只给一个名称，不做文件处理。", false},
+		{weekly, "请核对周报里的交付清单和文件处理结果。", false},
+		{weekly, "周报里写着解决率、解决率、解决率。", false},
+		{weekly, "把解决率和百分比保留一位小数", false},
+		{refund, "For finance: summarize refund exposure and settlement.", true},
+		{refund, "Show refund exposure and settlement.", false},
+		{refund, "Finance: refund, refund, refund.", false},
+	} {
+		item := MemoryItem{MemoryVersion: MemoryVersion{MemoryText: c.note}}
+		if (item.matchTopic(c.query) != "") != c.want {
+			t.Errorf("wrong recall for %q, want %t", c.query, c.want)
+		}
+		item.Keywords = "explicit-only"
+		if item.matchTopic(c.query) != "" {
+			t.Fatal("implicit match bypassed explicit keywords")
+		}
 	}
 }
