@@ -211,7 +211,7 @@ func TestMemoryStoreSurvivesRestartAndRejectsCrossOwner(t *testing.T) {
 	}
 	task := MemoryTask{ID: "task-memory", Thread: ServiceThreadID("task-memory")}
 	s := open()
-	if err := s.BindMemory(ctx, "A", task, true); err != nil {
+	if err := s.BindMemory(ctx, "A", task, true, true); err != nil {
 		t.Fatal(err)
 	}
 	var revision int64
@@ -228,7 +228,7 @@ func TestMemoryStoreSurvivesRestartAndRejectsCrossOwner(t *testing.T) {
 	if _, err := s.Memories(ctx, "B", task); !errors.Is(err, ErrMemoryUnavailable) {
 		t.Fatalf("wrong actor: %v", err)
 	}
-	if err := s.BindMemory(ctx, "B", task, false); !errors.Is(err, ErrMemoryUnavailable) {
+	if err := s.BindMemory(ctx, "B", task, true, false); !errors.Is(err, ErrMemoryUnavailable) {
 		t.Fatalf("owner transfer: %v", err)
 	}
 	if child, err := s.Memories(ctx, "B", MemoryTask{}); err != nil || len(child.Items) != 0 {

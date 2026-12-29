@@ -1,7 +1,6 @@
 package t3
 
 import (
-	"cmp"
 	"crypto/rand"
 	"errors"
 	"regexp"
@@ -10,20 +9,19 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/threads3/threads3/memory"
 )
 
 // A memory is advice approved by an operator. No executable skills, permission
 // grants, agent configuration or historical success flags belong to this book.
 type MemoryBook struct {
 	// Clear revokes all earlier task bindings even if recall is later resumed.
-	Generation  int64              `json:"generation,omitempty"`
-	Revision    int64              `json:"revision"`
-	Paused      bool               `json:"paused"`
-	Automatic   bool               `json:"automatic"`
-	Items       []MemoryItem       `json:"items"`
-	Suggestions []MemorySuggestion `json:"suggestions"`
+	Generation      int64              `json:"generation,omitempty"`
+	Revision        int64              `json:"revision"`
+	Paused          bool               `json:"paused"`
+	Automatic       bool               `json:"automatic"`
+	Items           []MemoryItem       `json:"items"`
+	Suggestions     []MemorySuggestion `json:"suggestions"`
+	activityChanged bool               // usage telemetry must not invalidate an editor or pending reflection
 }
 
 type MemoryProject struct {
@@ -37,20 +35,26 @@ type MemorySource struct {
 	Quote   string `json:"quote,omitempty"`
 	Method  string `json:"method,omitempty"`
 	Check   string `json:"check,omitempty"`
+	Retried bool   `json:"retried,omitempty"`
 }
 
 type MemoryText struct {
 	Title    string `json:"title"`
 	Text     string `json:"text"`
 	Keywords string `json:"keywords,omitempty"`
+	// A procedure has both fields. Its text is the steps, never a script.
+	When   string `json:"when,omitempty"`
+	Verify string `json:"verify,omitempty"`
 }
 
 type MemoryVersion struct {
 	MemoryText
-	Version int64        `json:"version"`
-	Updated int64        `json:"updated"`
-	Expires int64        `json:"expires,omitempty"`
-	Source  MemorySource `json:"source"`
+	Version  int64        `json:"version"`
+	Updated  int64        `json:"updated"`
+	Expires  int64        `json:"expires,omitempty"`
+	Source   MemorySource `json:"source"`
+	Sessions int          `json:"sessions,omitempty"`
+	LastUsed int64        `json:"last_used,omitempty"`
 }
 
 type MemoryItem struct {
@@ -61,6 +65,7 @@ type MemoryItem struct {
 	Positive int             `json:"positive,omitempty"`
 	Negative int             `json:"negative,omitempty"`
 	History  []MemoryVersion `json:"history,omitempty"`
+	match    string          // request-local explanation, persisted only in the use receipt
 }
 
 type MemorySuggestion struct {
@@ -71,40 +76,52 @@ type MemorySuggestion struct {
 	Replaces string        `json:"replaces,omitempty"`
 	Base     int64         `json:"base,omitempty"`
 	Created  int64         `json:"created"`
+	// Distinct, bounded support. One source per task, never extra prompt text.
+	AlsoSeen []string `json:"also_seen,omitempty"`
 }
 
 type MemoryUse struct {
 	ID       string `json:"id"`
 	Version  int64  `json:"version"`
 	At       int64  `json:"at"`
+	Reason   string `json:"reason,omitempty"`
 	Feedback int    `json:"feedback,omitempty"`
 }
 
+type MemoryReference struct {
+	ID      string `json:"id"`
+	Version int64  `json:"version"`
+}
+
 type MemorySession struct {
-	Enabled          bool          `json:"enabled"`
-	Learn            bool          `json:"learn"`
-	Project          MemoryProject `json:"project"`
-	Used             []MemoryUse   `json:"used,omitempty"`
-	Reflection       string        `json:"reflection,omitempty"`
-	ReflectedMessage string        `json:"reflected_message,omitempty"`
-	ReflectedAt      int64         `json:"reflected_at,omitempty"`
+	Priority            *MemoryReference `json:"priority,omitempty"`
+	ReviewedWithContext bool             `json:"reviewed_with_context,omitempty"`
+	Enabled             bool             `json:"enabled"`
+	Learn               bool             `json:"learn"`
+	Project             MemoryProject    `json:"project"`
+	Used                []MemoryUse      `json:"used,omitempty"`
+	Reflection          string           `json:"reflection,omitempty"`
+	ReflectedMessage    string           `json:"reflected_message,omitempty"`
+	ReflectedAt         int64            `json:"reflected_at,omitempty"`
 }
 
 // An HTTP client may select its current project, but cannot provide a scope
 // key, provenance, usage counts or evidence. Those are resolved by the host.
 type MemoryChange struct {
 	MemoryText
-	Action     string `json:"action"`
-	Base       *int64 `json:"base_revision"`
-	ID         string `json:"id,omitempty"`
-	Suggestion string `json:"suggestion,omitempty"`
-	Message    string `json:"message,omitempty"`
-	Version    int64  `json:"version,omitempty"`
-	Days       *int   `json:"days,omitempty"`
-	Project    bool   `json:"project,omitempty"`
-	Enabled    *bool  `json:"enabled,omitempty"`
-	Automatic  *bool  `json:"automatic,omitempty"`
-	Feedback   int    `json:"feedback,omitempty"`
+	Action     string           `json:"action"`
+	Base       *int64           `json:"base_revision"`
+	Earlier    []string         `json:"earlier,omitempty"`
+	Improve    *MemoryReference `json:"improve,omitempty"`
+	ID         string           `json:"id,omitempty"`
+	Suggestion string           `json:"suggestion,omitempty"`
+	Message    string           `json:"message,omitempty"`
+	Version    int64            `json:"version,omitempty"`
+	Days       *int             `json:"days,omitempty"`
+	Project    bool             `json:"project,omitempty"`
+	Enabled    *bool            `json:"enabled,omitempty"`
+	Automatic  *bool            `json:"automatic,omitempty"`
+	Feedback   int              `json:"feedback,omitempty"`
 }
 
 var (
@@ -133,11 +150,15 @@ func safeMemoryText(v string) bool {
 
 func (v *MemoryText) validate() error {
 	v.Title, v.Text, v.Keywords = strings.TrimSpace(v.Title), strings.TrimSpace(v.Text), strings.TrimSpace(v.Keywords)
+	v.When, v.Verify = strings.TrimSpace(v.When), strings.TrimSpace(v.Verify)
+	if (v.When == "") != (v.Verify == "") || utf8.RuneCountInString(v.When) > 120 || utf8.RuneCountInString(v.Verify) > 180 || strings.ContainsAny(v.When, "\n\t") {
+		return ErrMemoryInvalid
+	}
 	if v.Title == "" || v.Text == "" || utf8.RuneCountInString(v.Title) > 60 || utf8.RuneCountInString(v.Text) > 400 || utf8.RuneCountInString(v.Keywords) > 100 ||
 		strings.ContainsAny(v.Title+v.Keywords, "\n\t") || v.Keywords != "" && len(memoryTopics(v.Keywords)) == 0 {
 		return ErrMemoryInvalid
 	}
-	if !safeMemoryText(v.Title + "\n" + v.Text + "\n" + v.Keywords) {
+	if !safeMemoryText(v.Title + "\n" + v.Text + "\n" + v.Keywords + "\n" + v.When + "\n" + v.Verify) {
 		return ErrMemorySensitive
 	}
 	return nil
@@ -196,7 +217,22 @@ func (b *MemoryBook) apply(c MemoryChange, task string, session *MemorySession, 
 			return ErrMemoryInvalid
 		}
 		session.Enabled = *c.Enabled
-		session.Learn = session.Enabled && b.Automatic && c.Automatic != nil && *c.Automatic
+		session.Learn = b.Automatic && c.Automatic != nil && *c.Automatic
+		if !session.Enabled {
+			session.Priority = nil
+		}
+	case "priority":
+		if session == nil || c.Enabled == nil {
+			return ErrMemoryInvalid
+		}
+		if !*c.Enabled {
+			session.Priority = nil
+		} else {
+			if item == nil || item.Version != c.Version || !b.canPrioritize(*item, *session, now) {
+				return ErrMemoryChanged
+			}
+			session.Priority = &MemoryReference{ID: item.ID, Version: item.Version}
+		}
 	case "dismiss":
 		if !slices.ContainsFunc(b.Suggestions, func(d MemorySuggestion) bool { return d.ID == c.Suggestion }) {
 			return ErrMemoryChanged
@@ -245,6 +281,9 @@ func (b *MemoryBook) apply(c MemoryChange, task string, session *MemorySession, 
 			item.Positive += max(0, c.Feedback) - max(0, u.Feedback)
 			item.Negative += max(0, -c.Feedback) - max(0, -u.Feedback)
 			u.Feedback = c.Feedback
+			if c.Feedback < 0 && session.prioritizes(*item) {
+				session.Priority = nil
+			}
 		}
 	default:
 		return ErrMemoryInvalid
@@ -329,6 +368,7 @@ func (b *MemoryBook) save(c MemoryChange, item *MemoryItem, task string, session
 func (m *MemoryItem) replace(v MemoryVersion, now time.Time) {
 	m.History = append([]MemoryVersion{m.MemoryVersion}, m.History[:min(len(m.History), memoryHistory-1)]...)
 	v.Version, v.Updated = m.Version+1, now.UnixMilli()
+	v.Sessions, v.LastUsed = 0, 0
 	m.MemoryVersion = v
 	m.Positive, m.Negative = 0, 0
 }
@@ -337,87 +377,33 @@ func (m MemoryItem) active(now time.Time) bool {
 	return !m.Disabled && (m.Expires == 0 || m.Expires > now.UnixMilli())
 }
 
-// Keep recall bounded. Source quotes, past answers and previous versions
-// never travel with the active guidance. A conditional entry is opt-in by
-// topic; an unconditional entry remains eligible even for a short follow-up.
-func (b MemoryBook) recall(s MemorySession, query string, now time.Time) []MemoryItem {
-	if b.Paused || !s.Enabled {
-		return nil
-	}
-	query = strings.TrimSpace(query)
-	type hit struct {
-		item  MemoryItem
-		score int
-	}
-	var hits []hit
-	var entries []memory.Entry
-	for _, m := range b.Items {
-		if !m.active(now) || (m.Project.Key != "" && m.Project.Key != s.Project.Key) {
-			continue
-		}
-		if slices.ContainsFunc(s.Used, func(u MemoryUse) bool { return u.ID == m.ID && u.Version == m.Version && u.Feedback < 0 }) {
-			continue
-		}
-		if m.Keywords != "" {
-			if query == "" || !memoryMatch(m.Keywords, query) {
-				continue
-			}
-		}
-		score := min(m.Positive, 4) - min(m.Negative*3, 10)
-		if m.Project.Key != "" {
-			score += 5
-		}
-		hits = append(hits, hit{m, score})
-		entries = append(entries, memory.Entry{ID: m.ID, Content: m.Title + " " + m.Text + " " + m.Keywords, CreatedAt: time.UnixMilli(m.Updated)})
-	}
-	if query != "" {
-		ranked := memory.Search(entries, query, 0)
-		for i := range hits {
-			if rank := slices.IndexFunc(ranked, func(e memory.Entry) bool { return e.ID == hits[i].item.ID }); rank >= 0 {
-				hits[i].score += 8 + max(0, 4-rank)
-			}
-		}
-	}
-	slices.SortStableFunc(hits, func(a, b hit) int {
-		return cmp.Or(cmp.Compare(b.score, a.score), cmp.Compare(b.item.Updated, a.item.Updated), cmp.Compare(a.item.ID, b.item.ID))
-	})
-	// The same subject can have a personal default and a narrower project override.
-	projects := map[string]bool{}
-	for _, h := range hits {
-		if h.item.Project.Key != "" {
-			projects[memorySubject(h.item.Title)] = true
-		}
-	}
-	var result []MemoryItem
-	left := 1000
-	for _, h := range hits {
-		m := h.item
-		if m.Project.Key == "" && projects[memorySubject(m.Title)] {
-			continue
-		}
-		cost := utf8.RuneCountInString(m.Title + m.Text)
-		if cost > left || slices.ContainsFunc(result, func(v MemoryItem) bool { return v.Text == m.Text }) {
-			continue
-		}
-		result = append(result, m)
-		left -= cost
-		if len(result) == recallLimit {
-			break
-		}
-	}
-	return result
-}
-
 func memoryTopics(keywords string) []string {
 	return strings.FieldsFunc(strings.ToLower(keywords), func(r rune) bool { return unicode.IsSpace(r) || strings.ContainsRune(",;，、；", r) })
 }
 
 func memoryMatch(keywords, query string) bool {
 	lower := strings.ToLower(query)
-	for _, word := range memoryTopics(keywords) {
-		if strings.Contains(lower, word) {
+	return slices.ContainsFunc(memoryTopics(keywords), func(word string) bool { return containsMemoryTerm(lower, word) })
+}
+
+// A short keyword such as "go" must not match "MongoDB". CJK phrases
+// do not require spaces, including those next to an English identifier.
+func containsMemoryTerm(query, word string) bool {
+	if word == "" {
+		return false
+	}
+	edge := func(c byte) bool { return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' }
+	for off := 0; off < len(query); {
+		idx := strings.Index(query[off:], word)
+		if idx < 0 {
+			return false
+		}
+		start := off + idx
+		end := start + len(word)
+		if (start == 0 || !edge(word[0]) || !edge(query[start-1])) && (end == len(query) || !edge(word[len(word)-1]) || !edge(query[end])) {
 			return true
 		}
+		off = end
 	}
 	return false
 }

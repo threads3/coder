@@ -105,6 +105,9 @@ func TestMemoryReviewAndRecallAcrossTasks(t *testing.T) {
 		answer := reply
 		if strings.Contains(body, "Suggest at most two") {
 			if reflections.Add(1) == 3 {
+				if strings.Contains(body, `\"known\":`) {
+					t.Error("suggestions-only mode leaked existing notes to reflection")
+				}
 				close(started)
 				select {
 				case <-release:
@@ -198,6 +201,12 @@ func TestMemoryReviewAndRecallAcrossTasks(t *testing.T) {
 	reflect["base_revision"] = v.Revision
 	request("POST", source, reflect, 409, nil)
 	other := run(a, "列出金额", "use", false)
+	reflect["earlier"] = []string{lastMessage}
+	request("POST", source, reflect, 400, nil)
+	delete(reflect, "earlier")
+	if reflections.Load() != 1 {
+		t.Fatal("other task input accepted by retrospective")
+	}
 	bookmark := map[string]any{"action": "save", "message": lastMessage, "title": "Invoices", "text": "Keep cents", "base_revision": v.Revision}
 	request("POST", source, bookmark, 400, nil)
 	var bookmarked t3.MemoryView
@@ -236,7 +245,7 @@ func TestMemoryReviewAndRecallAcrossTasks(t *testing.T) {
 
 	// Revoking consent must neither wait on the provider nor let late output
 	// repopulate the book. A second request cannot issue a duplicate call.
-	blocked := run(b, correction, "learn", false)
+	blocked := run(a, correction, "suggest", false)
 	select {
 	case <-started:
 	case <-time.After(10 * time.Second):
@@ -244,6 +253,9 @@ func TestMemoryReviewAndRecallAcrossTasks(t *testing.T) {
 	}
 	var before t3.MemoryView
 	request("GET", blocked, nil, 200, &before)
+	if before.Session.Enabled || !before.Session.Learn || len(before.Session.Used) > 0 {
+		t.Fatalf("wrong suggest-only session %+v", before.Session)
+	}
 	reflect["base_revision"], reflect["message"] = before.Revision, lastMessage
 	request("POST", blocked, reflect, 409, nil)
 	request("POST", endpoint, map[string]any{"action": "clear", "base_revision": before.Revision}, 200, nil)

@@ -1596,7 +1596,7 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 	if request.RequestID != "" && c.existingIntake(w, r, request) {
 		return
 	}
-	if request.Memory != "" && (request.Memory != "use" && request.Memory != "learn" ||
+	if request.Memory != "" && (request.Memory != "use" && request.Memory != "learn" && request.Memory != "suggest" ||
 		c.memoryOwner(r) == "" || request.Placement != "" || request.IssueURL != "" || request.handoff != nil || request.project != nil || request.continuation != nil) {
 		writeServiceFieldError(w, 400, "memory", "memory_unavailable", "memory requires an eligible personal text task")
 		return
@@ -2007,7 +2007,7 @@ func (c serviceControl) acceptIntake(w http.ResponseWriter, r *http.Request, req
 		return
 	}
 	if request.Memory != "" {
-		if err := c.service.BindMemory(r.Context(), c.memoryOwner(r), memoryTask(taskWorkspace), request.Memory == "learn"); err != nil {
+		if err := c.service.BindMemory(r.Context(), c.memoryOwner(r), memoryTask(taskWorkspace), request.Memory != "suggest", request.Memory != "use"); err != nil {
 			writeMemoryError(w, err)
 			return
 		}
